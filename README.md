@@ -18,6 +18,17 @@ cargo run -p rustle-cli -- sync
 cargo run -p rustle-app
 ```
 
+In the window: click folders and messages, drag the thin lines between panes to resize them (sizes are remembered), and use the keyboard:
+
+| Key | Does |
+|---|---|
+| ↑ / ↓ (or k / j) | previous / next message |
+| Home / End | first / last message |
+| Alt+↑ / Alt+↓ | previous / next folder |
+| F5 | sync now |
+| Ctrl+` | show or hide the activity log |
+| Ctrl+Q | quit |
+
 Gmail and Outlook need OAuth client ids first: see [docs/oauth-setup.md](docs/oauth-setup.md).
 
 ## Seeing what happens inside

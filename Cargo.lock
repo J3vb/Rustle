@@ -5155,6 +5155,9 @@ dependencies = [
  "rustle-engine",
  "rustle-storage",
  "rustle-telemetry",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tracing",
 ]
 

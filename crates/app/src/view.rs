@@ -3,9 +3,11 @@
 
 use std::time::Duration;
 
+use gpui::prelude::*;
 use gpui::{
-    App, Context, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, actions, div, prelude::FluentBuilder, px, uniform_list,
+    App, Context, DragMoveEvent, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding,
+    ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle,
+    Window, actions, div, prelude::FluentBuilder, px, uniform_list,
 };
 use rustle_domain::{AuthKind, MessageSummary};
 use rustle_engine::{Command, EngineHandle};
@@ -13,24 +15,73 @@ use rustle_storage::Store;
 use rustle_telemetry::{LogBuffer, LogEntry};
 use tracing::Level;
 
+use crate::layout::{HANDLE, Layout, LayoutFile};
 use crate::state::{MailState, Status};
 use crate::theme::Theme;
 
-actions!(rustle, [SyncAll, ToggleActivity, Quit]);
+actions!(
+    rustle,
+    [SyncAll, ToggleActivity, Quit, SelectNext, SelectPrev, SelectFirst, SelectLast, NextFolder, PrevFolder]
+);
 
 const ACTIVITY_ROWS: usize = 400;
+const TITLE_BAR_H: f32 = 36.0;
+const STATUS_BAR_H: f32 = 24.0;
+
+pub fn key_bindings() -> Vec<KeyBinding> {
+    let ctx = Some("MailView");
+    vec![
+        KeyBinding::new("f5", SyncAll, ctx),
+        KeyBinding::new("ctrl-`", ToggleActivity, ctx),
+        KeyBinding::new("down", SelectNext, ctx),
+        KeyBinding::new("j", SelectNext, ctx),
+        KeyBinding::new("up", SelectPrev, ctx),
+        KeyBinding::new("k", SelectPrev, ctx),
+        KeyBinding::new("home", SelectFirst, ctx),
+        KeyBinding::new("end", SelectLast, ctx),
+        KeyBinding::new("alt-down", NextFolder, ctx),
+        KeyBinding::new("alt-up", PrevFolder, ctx),
+        KeyBinding::new("ctrl-q", Quit, None),
+    ]
+}
+
+/// Which pane edge is being dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeHandle {
+    Sidebar,
+    List,
+    Activity,
+}
+
+/// Nothing is drawn under the cursor while resizing.
+struct DragGhost;
+
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
 
 pub struct MailView {
     state: MailState,
     engine: EngineHandle,
     logs: LogBuffer,
     log_seen: u64,
-    show_activity: bool,
+    layout: Layout,
+    layout_file: LayoutFile,
+    layout_dirty: bool,
+    list_scroll: UniformListScrollHandle,
     focus: FocusHandle,
 }
 
 impl MailView {
-    pub fn new(store: Store, engine: EngineHandle, logs: LogBuffer, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: Store,
+        engine: EngineHandle,
+        logs: LogBuffer,
+        layout_file: LayoutFile,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let events = engine.events.clone();
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
@@ -45,13 +96,19 @@ impl MailView {
         })
         .detach();
 
-        // Redraw the activity panel when new log lines arrive.
+        // Redraw the activity panel when new log lines arrive, and save the layout after a resize.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(400)).await;
                 let alive = this.update(cx, |view, cx| {
+                    if view.layout_dirty {
+                        view.layout_dirty = false;
+                        if let Some(path) = &view.layout_file.0 {
+                            view.layout.save(path);
+                        }
+                    }
                     let latest = view.logs.latest_seq();
-                    if view.show_activity && latest != view.log_seen {
+                    if view.layout.show_activity && latest != view.log_seen {
                         view.log_seen = latest;
                         cx.notify();
                     }
@@ -63,7 +120,18 @@ impl MailView {
         })
         .detach();
 
-        Self { state: MailState::new(store), engine, logs, log_seen: 0, show_activity: false, focus: cx.focus_handle() }
+        let layout = layout_file.0.as_deref().map(Layout::load).unwrap_or_default();
+        Self {
+            state: MailState::new(store),
+            engine,
+            logs,
+            log_seen: 0,
+            layout,
+            layout_file,
+            layout_dirty: false,
+            list_scroll: UniformListScrollHandle::new(),
+            focus: cx.focus_handle(),
+        }
     }
 
     pub fn focus_handle_clone(&self) -> FocusHandle {
@@ -77,8 +145,66 @@ impl MailView {
     }
 
     fn toggle_activity(&mut self, _: &ToggleActivity, _: &mut Window, cx: &mut Context<Self>) {
-        self.show_activity = !self.show_activity;
+        self.layout.show_activity = !self.layout.show_activity;
+        self.layout_dirty = true;
         cx.notify();
+    }
+
+    fn after_selection(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(ix) = ix {
+            self.list_scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.state.move_selection(1);
+        self.after_selection(ix, cx);
+    }
+
+    fn select_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.state.move_selection(-1);
+        self.after_selection(ix, cx);
+    }
+
+    fn select_first(&mut self, _: &SelectFirst, _: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.state.select_first();
+        self.after_selection(ix, cx);
+    }
+
+    fn select_last(&mut self, _: &SelectLast, _: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.state.select_last();
+        self.after_selection(ix, cx);
+    }
+
+    fn next_folder(&mut self, _: &NextFolder, _: &mut Window, cx: &mut Context<Self>) {
+        self.state.move_folder(1);
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn prev_folder(&mut self, _: &PrevFolder, _: &mut Window, cx: &mut Context<Self>) {
+        self.state.move_folder(-1);
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn on_resize(&mut self, e: &DragMoveEvent<ResizeHandle>, window: &mut Window, cx: &mut Context<Self>) {
+        let pos = e.event.position;
+        let size = window.viewport_size();
+        let before = self.layout;
+        match e.drag(cx) {
+            ResizeHandle::Sidebar => self.layout.drag_sidebar(pos.x.into(), size.width.into()),
+            ResizeHandle::List => self.layout.drag_list(pos.x.into(), size.width.into()),
+            ResizeHandle::Activity => {
+                let bottom: f32 = f32::from(size.height) - STATUS_BAR_H;
+                self.layout.drag_activity(pos.y.into(), bottom, TITLE_BAR_H)
+            }
+        }
+        if self.layout != before {
+            self.layout_dirty = true;
+            cx.notify();
+        }
     }
 
     fn folder_title(&self) -> String {
@@ -95,7 +221,7 @@ impl MailView {
             .flex_none()
             .items_center()
             .gap_3()
-            .h(px(36.))
+            .h(px(TITLE_BAR_H))
             .px_3()
             .bg(Theme::bar())
             .border_b_1()
@@ -115,7 +241,7 @@ impl MailView {
                     .on_click(cx.listener(|this, _, w, cx| this.sync_all(&SyncAll, w, cx))),
             )
             .child(
-                hint_button("activity", if self.show_activity { "Hide activity" } else { "Activity" }, "Ctrl `")
+                hint_button("activity", if self.layout.show_activity { "Hide activity" } else { "Activity" }, "Ctrl `")
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_activity(&ToggleActivity, w, cx))),
             )
     }
@@ -126,12 +252,10 @@ impl MailView {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(220.))
+            .w(px(self.layout.sidebar_w))
             .h_full()
             .overflow_y_scroll()
             .bg(Theme::sidebar())
-            .border_r_1()
-            .border_color(Theme::border())
             .px(px(6.))
             .py(px(10.))
             .text_sm();
@@ -170,6 +294,7 @@ impl MailView {
                 col = col.child(
                     div()
                         .id(("folder", id.0 as u64))
+                        .debug_selector(|| format!("folder-{}", f.path))
                         .flex()
                         .flex_none()
                         .items_center()
@@ -182,8 +307,10 @@ impl MailView {
                         .text_color(if selected { Theme::bright() } else { Theme::text() })
                         .when(selected, |d| d.bg(Theme::selected()))
                         .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            window.focus(&this.focus, cx);
                             this.state.select_folder(id);
+                            this.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
                             cx.notify();
                         }))
                         .child(div().truncate().child(f.display_name().to_string()))
@@ -227,10 +354,8 @@ impl MailView {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(470.))
+            .w(px(self.layout.list_w))
             .h_full()
-            .border_r_1()
-            .border_color(Theme::border())
             .child(header)
             .when(count == 0, |d| {
                 d.child(
@@ -254,7 +379,8 @@ impl MailView {
                                 .map(|ix| {
                                     let selected = this.state.selected_message == Some(ix);
                                     message_row(&this.state.messages[ix], ix, selected).on_click(cx.listener(
-                                        move |this, _, _, cx| {
+                                        move |this, _, window, cx| {
+                                            window.focus(&this.focus, cx);
                                             this.state.select_message(ix);
                                             cx.notify();
                                         },
@@ -263,6 +389,7 @@ impl MailView {
                                 .collect()
                         }),
                     )
+                    .track_scroll(&self.list_scroll)
                     .flex_1(),
                 )
             })
@@ -370,10 +497,8 @@ impl MailView {
             .flex()
             .flex_col()
             .flex_none()
-            .h(px(200.))
+            .h(px(self.layout.activity_h))
             .bg(Theme::sidebar())
-            .border_t_1()
-            .border_color(Theme::border())
             .child(
                 div()
                     .px_3()
@@ -411,7 +536,7 @@ impl MailView {
             .flex_none()
             .items_center()
             .gap_4()
-            .h(px(24.))
+            .h(px(STATUS_BAR_H))
             .px_3()
             .bg(Theme::bar())
             .border_t_1()
@@ -427,6 +552,25 @@ impl MailView {
     }
 }
 
+/// A thin draggable edge between panes.
+fn resize_handle(id: &'static str, handle: ResizeHandle) -> impl IntoElement {
+    let vertical = handle != ResizeHandle::Activity;
+    let line = div().bg(Theme::border());
+    let line = if vertical { line.w(px(1.)).h_full() } else { line.h(px(1.)).w_full() };
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .when(vertical, |d| d.w(px(HANDLE)).h_full().cursor_col_resize())
+        .when(!vertical, |d| d.h(px(HANDLE)).w_full().cursor_row_resize())
+        .hover(|s| s.bg(Theme::selected()))
+        .child(line)
+        .on_drag(handle, |_, _, _, cx| cx.new(|_| DragGhost))
+}
+
 fn message_row(m: &MessageSummary, ix: usize, selected: bool) -> gpui::Stateful<gpui::Div> {
     let unread = !m.flags.seen;
     let fg = if unread || selected { Theme::bright() } else { Theme::text_read() };
@@ -434,6 +578,7 @@ fn message_row(m: &MessageSummary, ix: usize, selected: bool) -> gpui::Stateful<
     let subject = if m.subject.is_empty() { "(no subject)".to_string() } else { m.subject.clone() };
     div()
         .id(ix)
+        .debug_selector(move || format!("message-{ix}"))
         .flex()
         .items_center()
         .gap(px(10.))
@@ -551,6 +696,13 @@ impl Render for MailView {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::sync_all))
             .on_action(cx.listener(Self::toggle_activity))
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::select_prev))
+            .on_action(cx.listener(Self::select_first))
+            .on_action(cx.listener(Self::select_last))
+            .on_action(cx.listener(Self::next_folder))
+            .on_action(cx.listener(Self::prev_folder))
+            .on_drag_move(cx.listener(Self::on_resize))
             .flex()
             .flex_col()
             .size_full()
@@ -564,10 +716,14 @@ impl Render for MailView {
                     .flex_1()
                     .min_h_0()
                     .child(self.render_sidebar(cx))
+                    .child(resize_handle("sidebar-handle", ResizeHandle::Sidebar))
                     .child(self.render_message_list(cx))
+                    .child(resize_handle("list-handle", ResizeHandle::List))
                     .child(self.render_reading_pane()),
             )
-            .when(self.show_activity, |d| d.child(self.render_activity()))
+            .when(self.layout.show_activity, |d| {
+                d.child(resize_handle("activity-handle", ResizeHandle::Activity)).child(self.render_activity())
+            })
             .child(self.render_status_bar())
     }
 }
@@ -576,7 +732,7 @@ impl Render for MailView {
 mod tests {
     use std::sync::Arc;
 
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext};
     use rustle_accounts::{MemorySecrets, OAuthClients, StoredCredentials, preset};
     use rustle_domain::{Address, Flags, FolderRole, MessageHeaders, Provider};
     use rustle_engine::fake::FakeBackend;
@@ -615,7 +771,82 @@ mod tests {
             sync_options: SyncOptions::default(),
         });
         let logs = LogBuffer::new(50);
-        cx.add_window_view(move |_, cx| MailView::new(store, engine, logs, cx))
+        cx.update(|cx| cx.bind_keys(key_bindings()));
+        let (view, cx) = cx.add_window_view(move |_, cx| MailView::new(store, engine, logs, LayoutFile::default(), cx));
+        cx.update(|window, cx| {
+            let handle = view.read(cx).focus_handle_clone();
+            window.focus(&handle, cx);
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn center(cx: &mut VisualTestContext, selector: &'static str) -> gpui::Point<gpui::Pixels> {
+        cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} not drawn")).center()
+    }
+
+    #[gpui::test]
+    fn clicking_a_folder_and_a_message_selects_them(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let archive = center(cx, "folder-Archive/2026");
+        cx.simulate_click(archive, Modifiers::none());
+        view.read_with(cx, |v, _| {
+            let f = v.state.folder(v.state.selected_folder.unwrap()).unwrap();
+            assert_eq!(f.path, "Archive/2026");
+            assert!(v.state.messages.is_empty());
+        });
+
+        let inbox = center(cx, "folder-INBOX");
+        cx.simulate_click(inbox, Modifiers::none());
+        let row = center(cx, "message-2");
+        cx.simulate_click(row, Modifiers::none());
+        view.read_with(cx, |v, _| assert_eq!(v.state.selected().unwrap().subject, "Subject 28"));
+    }
+
+    #[gpui::test]
+    fn dragging_the_sidebar_edge_resizes_it(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let before = view.read_with(cx, |v, _| v.layout.sidebar_w);
+        let start = center(cx, "sidebar-handle");
+        let end = gpui::point(start.x + px(80.), start.y);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(gpui::point(start.x + px(10.), start.y), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        let after = view.read_with(cx, |v, _| v.layout.sidebar_w);
+        assert!((after - (before + 80.)).abs() < 4.0, "before {before}, after {after}");
+        view.read_with(cx, |v, _| assert!(v.layout_dirty));
+    }
+
+    #[gpui::test]
+    fn dragging_the_list_edge_resizes_the_list(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let before = view.read_with(cx, |v, _| v.layout.list_w);
+        let start = center(cx, "list-handle");
+        let end = gpui::point(start.x - px(60.), start.y);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(gpui::point(start.x - px(10.), start.y), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        let after = view.read_with(cx, |v, _| v.layout.list_w);
+        assert!((after - (before - 60.)).abs() < 4.0, "before {before}, after {after}");
+    }
+
+    #[gpui::test]
+    fn arrow_keys_move_through_messages_and_folders(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        cx.simulate_keystrokes("down down");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(1)));
+        cx.simulate_keystrokes("up");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
+        cx.simulate_keystrokes("end");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(29)));
+        cx.simulate_keystrokes("home");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
+        cx.simulate_keystrokes("alt-down");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.folder(v.state.selected_folder.unwrap()).unwrap().path, "Archive/2026");
+        });
     }
 
     #[gpui::test]
@@ -644,13 +875,9 @@ mod tests {
     #[gpui::test]
     fn activity_panel_toggles(cx: &mut TestAppContext) {
         let (view, cx) = open(cx);
-        view.read_with(cx, |v, _| assert!(!v.show_activity));
-        cx.update(|window, cx| {
-            let handle = view.read(cx).focus_handle_clone();
-            window.focus(&handle, cx);
-        });
-        cx.dispatch_action(ToggleActivity);
-        cx.run_until_parked();
-        view.read_with(cx, |v, _| assert!(v.show_activity));
+        view.read_with(cx, |v, _| assert!(!v.layout.show_activity));
+        cx.simulate_keystrokes("ctrl-`");
+        view.read_with(cx, |v, _| assert!(v.layout.show_activity));
+        assert!(cx.debug_bounds("activity-handle").is_some());
     }
 }

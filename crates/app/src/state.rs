@@ -114,6 +114,50 @@ impl MailState {
         }
     }
 
+    /// Move the message selection by `delta` rows (negative is up). Returns the new index.
+    pub fn move_selection(&mut self, delta: isize) -> Option<usize> {
+        if self.messages.is_empty() {
+            return None;
+        }
+        let last = self.messages.len() as isize - 1;
+        let next = match self.selected_message {
+            Some(i) => (i as isize + delta).clamp(0, last),
+            None if delta >= 0 => 0,
+            None => last,
+        } as usize;
+        self.selected_message = Some(next);
+        Some(next)
+    }
+
+    pub fn select_first(&mut self) -> Option<usize> {
+        self.selected_message = (!self.messages.is_empty()).then_some(0);
+        self.selected_message
+    }
+
+    pub fn select_last(&mut self) -> Option<usize> {
+        self.selected_message = self.messages.len().checked_sub(1);
+        self.selected_message
+    }
+
+    /// All folders of all accounts, in sidebar order.
+    fn folder_order(&self) -> Vec<FolderId> {
+        self.accounts.iter().flat_map(|t| t.folders.iter().map(|f| f.id)).collect()
+    }
+
+    /// Move to the folder above (-1) or below (+1) in the sidebar.
+    pub fn move_folder(&mut self, delta: isize) {
+        let order = self.folder_order();
+        if order.is_empty() {
+            return;
+        }
+        let current = self.selected_folder.and_then(|id| order.iter().position(|f| *f == id));
+        let next = match current {
+            Some(i) => (i as isize + delta).clamp(0, order.len() as isize - 1) as usize,
+            None => 0,
+        };
+        self.select_folder(order[next]);
+    }
+
     pub fn selected(&self) -> Option<&MessageSummary> {
         self.selected_message.and_then(|i| self.messages.get(i))
     }
@@ -261,6 +305,47 @@ mod tests {
         assert!(matches!(&s.status, Status::Error(m) if m.contains("bad password")));
         s.apply_event(&Event::SyncFinished { account: acc, report: SyncReport::default() });
         assert!(!s.accounts[0].needs_sign_in);
+    }
+
+    #[test]
+    fn keyboard_selection_moves_and_clamps() {
+        let (store, ..) = store_with_mail();
+        let mut s = MailState::new(store);
+        assert_eq!(s.move_selection(1), Some(0));
+        assert_eq!(s.move_selection(1), Some(1));
+        assert_eq!(s.move_selection(1), Some(1));
+        assert_eq!(s.move_selection(-5), Some(0));
+        assert_eq!(s.select_last(), Some(1));
+        assert_eq!(s.select_first(), Some(0));
+    }
+
+    #[test]
+    fn up_with_nothing_selected_picks_last() {
+        let (store, ..) = store_with_mail();
+        let mut s = MailState::new(store);
+        assert_eq!(s.move_selection(-1), Some(1));
+    }
+
+    #[test]
+    fn folder_navigation_walks_sidebar_order() {
+        let (store, _, inbox, sent) = store_with_mail();
+        let mut s = MailState::new(store);
+        assert_eq!(s.selected_folder, Some(inbox));
+        s.move_folder(1);
+        assert_eq!(s.selected_folder, Some(sent));
+        s.move_folder(1);
+        assert_eq!(s.selected_folder, Some(sent));
+        s.move_folder(-1);
+        assert_eq!(s.selected_folder, Some(inbox));
+    }
+
+    #[test]
+    fn navigation_on_empty_store_does_nothing() {
+        let mut s = MailState::new(Store::open_in_memory().unwrap());
+        assert_eq!(s.move_selection(1), None);
+        assert_eq!(s.select_last(), None);
+        s.move_folder(1);
+        assert_eq!(s.selected_folder, None);
     }
 
     #[test]

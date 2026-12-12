@@ -5,6 +5,7 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod layout;
 mod state;
 mod theme;
 mod view;
@@ -14,7 +15,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use gpui::prelude::*;
-use gpui::{App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use rustle_accounts::{
     KeyringSecrets, MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials, preset,
 };
@@ -25,7 +26,8 @@ use rustle_storage::Store;
 use rustle_storage::paths::AppPaths;
 use rustle_telemetry::TelemetryOptions;
 
-use crate::view::{MailView, Quit, SyncAll, ToggleActivity};
+use crate::layout::LayoutFile;
+use crate::view::{MailView, Quit, key_bindings};
 
 fn main() -> Result<()> {
     let demo = std::env::args().any(|a| a == "--demo");
@@ -42,13 +44,10 @@ fn main() -> Result<()> {
     let engine = Engine::start(engine_cfg);
     engine.send(Command::SyncAll);
     let logs = telemetry.buffer.clone();
+    let layout_file = LayoutFile(Some(paths.config_dir.join("layout.json")));
 
     gpui_platform::application().run(move |cx: &mut App| {
-        cx.bind_keys([
-            KeyBinding::new("f5", SyncAll, Some("MailView")),
-            KeyBinding::new("ctrl-`", ToggleActivity, Some("MailView")),
-            KeyBinding::new("ctrl-q", Quit, None),
-        ]);
+        cx.bind_keys(key_bindings());
         cx.on_action(|_: &Quit, cx| cx.quit());
 
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
@@ -59,7 +58,7 @@ fn main() -> Result<()> {
                 ..Default::default()
             },
             |window, cx| {
-                let view = cx.new(|cx| MailView::new(store, engine, logs, cx));
+                let view = cx.new(|cx| MailView::new(store, engine, logs, layout_file, cx));
                 window.focus(&view.read(cx).focus_handle_clone(), cx);
                 view
             },
