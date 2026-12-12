@@ -56,4 +56,37 @@ pub const MIGRATIONS: &[&str] = &[
         fetched_at  INTEGER NOT NULL DEFAULT (unixepoch())
     );
     "#,
+    // 3: full-text search over headers and the text of downloaded messages
+    r#"
+    CREATE VIRTUAL TABLE message_search USING fts5(
+        subject, sender, recipients, body,
+        tokenize = 'unicode61 remove_diacritics 2'
+    );
+
+    INSERT INTO message_search (rowid, subject, sender, recipients, body)
+        SELECT id, subject, coalesce(from_name, '') || ' ' || coalesce(from_email, ''), to_json, ''
+        FROM messages;
+
+    CREATE TRIGGER message_search_insert AFTER INSERT ON messages BEGIN
+        INSERT INTO message_search (rowid, subject, sender, recipients, body)
+        VALUES (new.id, new.subject, coalesce(new.from_name, '') || ' ' || coalesce(new.from_email, ''), new.to_json, '');
+    END;
+
+    CREATE TRIGGER message_search_update AFTER UPDATE OF subject, from_name, from_email, to_json ON messages
+    WHEN old.subject IS NOT new.subject OR old.from_name IS NOT new.from_name
+      OR old.from_email IS NOT new.from_email OR old.to_json IS NOT new.to_json
+    BEGIN
+        UPDATE message_search SET
+            subject = new.subject,
+            sender = coalesce(new.from_name, '') || ' ' || coalesce(new.from_email, ''),
+            recipients = new.to_json
+        WHERE rowid = new.id;
+    END;
+
+    CREATE TRIGGER message_search_delete AFTER DELETE ON messages BEGIN
+        DELETE FROM message_search WHERE rowid = old.id;
+    END;
+
+    ALTER TABLE message_bodies ADD COLUMN indexed INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];

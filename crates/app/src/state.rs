@@ -42,6 +42,8 @@ pub struct MailState {
     pub status: Status,
     pub last_sync: Option<chrono::DateTime<chrono::Local>>,
     pub body: BodyView,
+    /// While set, the list shows search results from all folders instead of one folder.
+    pub search: Option<String>,
     syncing: HashSet<AccountId>,
 }
 
@@ -56,6 +58,7 @@ impl MailState {
             status: Status::Idle,
             last_sync: None,
             body: BodyView::Nothing,
+            search: None,
             syncing: HashSet::new(),
         };
         s.reload();
@@ -98,12 +101,16 @@ impl MailState {
 
     fn reload_messages(&mut self) {
         let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
-        self.messages = match self.selected_folder {
-            Some(f) => self.store.list_messages(f, MESSAGE_PAGE, 0).unwrap_or_else(|e| {
+        self.messages = match (&self.search, self.selected_folder) {
+            (Some(q), _) => self.store.search(q, MESSAGE_PAGE).unwrap_or_else(|e| {
+                error!(error = %e, "search failed");
+                Vec::new()
+            }),
+            (None, Some(f)) => self.store.list_messages(f, MESSAGE_PAGE, 0).unwrap_or_else(|e| {
                 error!(error = %e, "could not load messages");
                 Vec::new()
             }),
-            None => Vec::new(),
+            (None, None) => Vec::new(),
         };
         // Keep the same message selected after a refresh, even if its position moved.
         self.selected_message = selected_uid.and_then(|id| self.messages.iter().position(|m| m.id == id));
@@ -112,8 +119,24 @@ impl MailState {
         }
     }
 
+    /// Show messages from every folder that match `query`. An empty query goes back to the folder.
+    pub fn set_search(&mut self, query: &str) {
+        let query = query.trim();
+        let next = (!query.is_empty()).then(|| query.to_string());
+        if next == self.search {
+            return;
+        }
+        if self.search.is_none() || next.is_none() {
+            self.selected_message = None;
+        }
+        self.search = next;
+        self.reload_messages();
+        debug!(searching = self.search.is_some(), results = self.messages.len(), "search changed");
+    }
+
     pub fn select_folder(&mut self, folder: FolderId) {
-        if self.selected_folder == Some(folder) {
+        let was_searching = self.search.take().is_some();
+        if self.selected_folder == Some(folder) && !was_searching {
             return;
         }
         debug!(%folder, "folder selected");
@@ -246,13 +269,19 @@ impl MailState {
 
     /// Move messages to another folder. Messages already in that folder are skipped.
     pub fn move_messages(&mut self, ids: &[MessageId], to: FolderId) -> Vec<Command> {
-        if self.selected_folder == Some(to) || ids.is_empty() {
+        let Some(target) = self.folder(to) else { return Vec::new() };
+        let target_account = target.account_id;
+        let moving: Vec<&MessageSummary> =
+            self.messages.iter().filter(|m| ids.contains(&m.id) && m.folder_id != to).collect();
+        if moving.is_empty() {
             return Vec::new();
         }
-        if !self.move_targets().iter().any(|f| f.id == to) {
+        if moving.iter().any(|m| self.folder(m.folder_id).map(|f| f.account_id) != Some(target_account)) {
             self.status = Status::Error("Messages can only move between folders of the same account".into());
             return Vec::new();
         }
+        let ids: Vec<MessageId> = moving.iter().map(|m| m.id).collect();
+        let ids = &ids[..];
         self.take_out(ids);
         info!(count = ids.len(), %to, "move requested");
         vec![Command::Move { messages: ids.to_vec(), to }]
@@ -265,7 +294,9 @@ impl MailState {
 
     /// Folders the selected message can be moved to: the other folders of its account.
     pub fn move_targets(&self) -> Vec<Folder> {
-        let Some(current) = self.selected_folder else { return Vec::new() };
+        let Some(current) = self.selected().map(|m| m.folder_id).or(self.selected_folder) else {
+            return Vec::new();
+        };
         self.accounts
             .iter()
             .find(|t| t.folders.iter().any(|f| f.id == current))
@@ -736,5 +767,51 @@ mod tests {
         s.apply_event(&Event::RelocateFailed { error: "offline".into() });
         assert!(matches!(&s.status, Status::Error(e) if e.contains("offline")));
         assert_eq!(s.messages.len(), 2);
+    }
+
+    #[test]
+    fn search_shows_matches_from_all_folders_and_clears_back() {
+        let (store, _, inbox, sent) = store_with_mail();
+        store.upsert_messages(sent, &[MessageHeaders { subject: "s1 reply".into(), ..headers(9, 5) }]).unwrap();
+        let mut s = MailState::new(store);
+        s.select_message(0);
+        s.set_search("s1");
+        assert_eq!(s.search.as_deref(), Some("s1"));
+        let folders: Vec<_> = s.messages.iter().map(|m| m.folder_id).collect();
+        assert_eq!(folders, vec![inbox, sent]);
+        assert_eq!(s.selected_message, None, "entering search clears the selection");
+        s.select_message(1);
+        s.set_search("s1 ");
+        assert_eq!(s.selected_message, Some(1), "same query keeps the selection");
+        s.set_search("");
+        assert_eq!(s.search, None);
+        assert_eq!(s.messages.len(), 2);
+        assert_eq!(s.selected_folder, Some(inbox));
+    }
+
+    #[test]
+    fn picking_a_folder_ends_the_search() {
+        let (store, _, inbox, _) = store_with_mail();
+        let mut s = MailState::new(store);
+        s.set_search("nothing-matches-this");
+        assert!(s.messages.is_empty());
+        s.select_folder(inbox);
+        assert_eq!(s.search, None);
+        assert_eq!(s.messages.len(), 2);
+    }
+
+    #[test]
+    fn search_results_refresh_after_sync_and_can_be_moved() {
+        let (store, acc, inbox, sent) = store_with_mail();
+        let mut s = MailState::new(store.clone());
+        s.set_search("s2");
+        assert_eq!(s.messages.len(), 1);
+        store.upsert_messages(inbox, &[MessageHeaders { subject: "s2 again".into(), ..headers(3, 30) }]).unwrap();
+        s.apply_event(&Event::SyncFinished { account: acc, report: SyncReport::default() });
+        assert_eq!(s.messages.len(), 2, "results follow new mail");
+        s.select_message(0);
+        assert_eq!(s.move_targets().iter().map(|f| f.id).collect::<Vec<_>>(), vec![sent]);
+        let id = s.messages[0].id;
+        assert_eq!(s.move_selected(sent), vec![Command::Move { messages: vec![id], to: sent }]);
     }
 }

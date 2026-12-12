@@ -147,6 +147,9 @@ impl SessionPool {
                 .ok_or_else(|| EngineError::Server("message no longer on the server".into()))?;
             self.store.save_body(message, &raw)?;
             info!(bytes = raw.len(), "body cached");
+            if let Err(e) = crate::search::index_one(&self.store, message, &raw) {
+                warn!(error = %e, "could not make message searchable");
+            }
             Ok(())
         }
         .instrument(span)

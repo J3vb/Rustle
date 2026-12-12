@@ -376,7 +376,7 @@ impl Store {
     pub fn save_body(&self, id: MessageId, raw: &[u8]) -> Result<()> {
         self.conn().execute(
             "INSERT INTO message_bodies (message_id, raw) VALUES (?1, ?2)
-             ON CONFLICT (message_id) DO UPDATE SET raw = excluded.raw, fetched_at = unixepoch()",
+             ON CONFLICT (message_id) DO UPDATE SET raw = excluded.raw, fetched_at = unixepoch(), indexed = 0",
             params![id.0, raw],
         )?;
         Ok(())
@@ -389,11 +389,85 @@ impl Store {
             .optional()?)
     }
 
+    /// Make the readable text of a downloaded message searchable.
+    pub fn index_body_text(&self, id: MessageId, text: &str) -> Result<()> {
+        let conn = self.conn();
+        conn.execute("UPDATE message_search SET body = ?2 WHERE rowid = ?1", params![id.0, text])?;
+        conn.execute("UPDATE message_bodies SET indexed = 1 WHERE message_id = ?1", [id.0])?;
+        Ok(())
+    }
+
+    /// Downloaded messages whose text is not searchable yet.
+    pub fn unindexed_bodies(&self, limit: u32) -> Result<Vec<(MessageId, Vec<u8>)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT message_id, raw FROM message_bodies WHERE indexed = 0 LIMIT ?1")?;
+        let rows = stmt.query_map([limit], |r| Ok((MessageId(r.get(0)?), r.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Search all accounts and folders, newest first. See [`search_query`] for the syntax.
+    #[instrument(skip(self, query), fields(len = query.len()))]
+    pub fn search(&self, query: &str, limit: u32) -> Result<Vec<MessageSummary>> {
+        let Some(fts) = search_query(query) else { return Ok(Vec::new()) };
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.uid, m.subject, m.from_name, m.from_email, m.to_json, m.date, m.flags, m.size,
+                    m.message_id_header, m.folder_id
+             FROM message_search s JOIN messages m ON m.id = s.rowid
+             WHERE message_search MATCH ?1
+             ORDER BY m.date DESC, m.id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![fts, limit], |r| {
+            let from_email: Option<String> = r.get(4)?;
+            let to_json: String = r.get(5)?;
+            Ok(MessageSummary {
+                id: MessageId(r.get(0)?),
+                folder_id: FolderId(r.get(10)?),
+                uid: r.get::<_, i64>(1)? as u32,
+                subject: r.get(2)?,
+                from: from_email.map(|email| Address { name: r.get(3).ok().flatten(), email }),
+                to: serde_json::from_str(&to_json).unwrap_or_default(),
+                date: r.get(6)?,
+                flags: Flags::from_bits(r.get(7)?),
+                size: r.get::<_, i64>(8)? as u32,
+                message_id_header: r.get(9)?,
+            })
+        })?;
+        let found: Vec<_> = rows.collect::<std::result::Result<_, _>>()?;
+        debug!(found = found.len(), "search done");
+        Ok(found)
+    }
+
     pub fn count_messages(&self, folder: FolderId) -> Result<u32> {
         Ok(self.conn().query_row("SELECT COUNT(*) FROM messages WHERE folder_id = ?1", [folder.0], |r| {
             r.get::<_, i64>(0).map(|v| v as u32)
         })?)
     }
+}
+
+/// Turn what the user typed into an FTS5 query. Every word must match, as a
+/// word start ("inv" finds "invoice"). `from:`, `to:` and `subject:` limit a
+/// word to that field. Quotes and FTS operators in the input are treated as text.
+pub fn search_query(input: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for word in input.split_whitespace() {
+        let (column, term) = match word.split_once(':') {
+            Some(("from", t)) => (Some("sender"), t),
+            Some(("to", t)) => (Some("recipients"), t),
+            Some(("subject", t)) => (Some("subject"), t),
+            _ => (None, word),
+        };
+        // Keep letters and digits only; punctuation splits words just like the index does.
+        let cleaned: String = term.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+        for token in cleaned.split_whitespace() {
+            let phrase = format!("\"{token}\"*");
+            parts.push(match column {
+                Some(c) => format!("{c}:{phrase}"),
+                None => phrase,
+            });
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" AND "))
 }
 
 fn migrate(conn: &mut Connection) -> Result<()> {

@@ -196,6 +196,12 @@ impl Engine {
 
     async fn run(self: Arc<Self>, commands: Receiver<Command>) {
         info!(interval = ?self.cfg.sync_interval, "engine started");
+        let store = self.cfg.store.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = crate::search::index_pending(&store) {
+                warn!(error = %e, "search indexing stopped");
+            }
+        });
         let mut ticker = self.cfg.sync_interval.map(|d| {
             let mut t = tokio::time::interval(d);
             t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

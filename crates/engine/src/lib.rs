@@ -7,6 +7,7 @@ pub mod actions;
 pub mod backend;
 pub mod fake;
 mod runtime;
+pub mod search;
 pub mod setup;
 pub mod sync;
 
