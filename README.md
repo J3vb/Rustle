@@ -6,6 +6,8 @@ Status: early foundation. It syncs folders and message headers from IMAP account
 
 ## Try it
 
+Needs Rust 1.100 or newer. The repo pins it in `rust-toolchain.toml`, so with rustup installed, the first `cargo` command downloads the right version by itself. If you see "rustc 1.9x is not supported", run `rustup update`.
+
 ```powershell
 # UI with a fake mailbox, no account needed
 cargo run -p rustle-app -- --demo
