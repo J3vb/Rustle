@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 
-use rustle_domain::{Account, AccountId, Folder, FolderId, FolderRole, MessageSummary};
-use rustle_engine::Event;
+use rustle_domain::{Account, AccountId, Folder, FolderId, FolderRole, MessageBody, MessageId, MessageSummary};
+use rustle_engine::{Command, Event, FlagChange};
 use rustle_storage::Store;
 use tracing::{debug, error};
 
@@ -16,6 +16,15 @@ pub enum Status {
     Syncing(usize),
     Ok(String),
     Error(String),
+}
+
+/// What the reading pane shows for the selected message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodyView {
+    Nothing,
+    Loading(MessageId),
+    Ready(MessageId, MessageBody),
+    Failed(MessageId, String),
 }
 
 pub struct AccountTree {
@@ -32,6 +41,7 @@ pub struct MailState {
     pub selected_message: Option<usize>,
     pub status: Status,
     pub last_sync: Option<chrono::DateTime<chrono::Local>>,
+    pub body: BodyView,
     syncing: HashSet<AccountId>,
 }
 
@@ -45,6 +55,7 @@ impl MailState {
             selected_message: None,
             status: Status::Idle,
             last_sync: None,
+            body: BodyView::Nothing,
             syncing: HashSet::new(),
         };
         s.reload();
@@ -96,6 +107,9 @@ impl MailState {
         };
         // Keep the same message selected after a refresh, even if its position moved.
         self.selected_message = selected_uid.and_then(|id| self.messages.iter().position(|m| m.id == id));
+        if self.selected_message.is_none() {
+            self.body = BodyView::Nothing;
+        }
     }
 
     pub fn select_folder(&mut self, folder: FolderId) {
@@ -158,6 +172,87 @@ impl MailState {
         self.select_folder(order[next]);
     }
 
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Show the selected message: from the local cache if we have it, otherwise
+    /// ask the engine to download it. Unread messages are marked read.
+    /// Returns the commands to send to the engine.
+    pub fn open_selected(&mut self) -> Vec<Command> {
+        let Some(ix) = self.selected_message else {
+            self.body = BodyView::Nothing;
+            return Vec::new();
+        };
+        let (id, seen) = {
+            let m = &self.messages[ix];
+            (m.id, m.flags.seen)
+        };
+        let mut cmds = Vec::new();
+        let already_shown = matches!(&self.body, BodyView::Ready(b, _) | BodyView::Loading(b) if *b == id);
+        if !already_shown {
+            match self.load_cached(id) {
+                Some(body) => self.body = BodyView::Ready(id, body),
+                None => {
+                    self.body = BodyView::Loading(id);
+                    cmds.push(Command::FetchBody(id));
+                }
+            }
+        }
+        if !seen {
+            self.set_local_seen(ix, true);
+            cmds.push(Command::SetFlags { message: id, change: FlagChange { seen: Some(true), flagged: None } });
+        }
+        cmds
+    }
+
+    /// Try again after a failed download.
+    pub fn retry_body(&mut self) -> Vec<Command> {
+        if let BodyView::Failed(id, _) = self.body {
+            self.body = BodyView::Loading(id);
+            return vec![Command::FetchBody(id)];
+        }
+        Vec::new()
+    }
+
+    pub fn toggle_read(&mut self) -> Vec<Command> {
+        let Some(ix) = self.selected_message else { return Vec::new() };
+        let (id, seen) = (self.messages[ix].id, self.messages[ix].flags.seen);
+        self.set_local_seen(ix, !seen);
+        vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(!seen), flagged: None } }]
+    }
+
+    pub fn toggle_flag(&mut self) -> Vec<Command> {
+        let Some(ix) = self.selected_message else { return Vec::new() };
+        let m = &mut self.messages[ix];
+        m.flags.flagged = !m.flags.flagged;
+        vec![Command::SetFlags { message: m.id, change: FlagChange { seen: None, flagged: Some(m.flags.flagged) } }]
+    }
+
+    /// Update the list and the folder's unread count right away, before the server answers.
+    fn set_local_seen(&mut self, ix: usize, seen: bool) {
+        let m = &mut self.messages[ix];
+        if m.flags.seen == seen {
+            return;
+        }
+        m.flags.seen = seen;
+        let folder = m.folder_id;
+        if let Some(f) = self.accounts.iter_mut().flat_map(|t| t.folders.iter_mut()).find(|f| f.id == folder) {
+            f.unread = if seen { f.unread.saturating_sub(1) } else { f.unread + 1 };
+        }
+    }
+
+    fn load_cached(&self, id: MessageId) -> Option<MessageBody> {
+        match self.store.get_body(id) {
+            Ok(Some(raw)) => Some(rustle_protocol::mime::parse_body(&raw)),
+            Ok(None) => None,
+            Err(e) => {
+                error!(error = %e, "could not read cached body");
+                None
+            }
+        }
+    }
+
     pub fn selected(&self) -> Option<&MessageSummary> {
         self.selected_message.and_then(|i| self.messages.get(i))
     }
@@ -206,9 +301,40 @@ impl MailState {
                     .unwrap_or_default();
                 self.status = Status::Error(format!("{email}: {error}"));
             }
+            Event::BodyReady { message } => {
+                if self.body == BodyView::Loading(*message) {
+                    self.body = match self.load_cached(*message) {
+                        Some(b) => BodyView::Ready(*message, b),
+                        None => BodyView::Failed(*message, "downloaded message could not be read".into()),
+                    };
+                }
+            }
+            Event::BodyFailed { message, error } => {
+                if self.body == BodyView::Loading(*message) {
+                    self.body = BodyView::Failed(*message, error.clone());
+                }
+            }
+            Event::FlagsUpdated { message, flags } => {
+                if let Some(m) = self.messages.iter_mut().find(|m| m.id == *message) {
+                    m.flags = *flags;
+                }
+                self.refresh_counts();
+            }
+            Event::ActionFailed { error, .. } => {
+                self.status = Status::Error(error.clone());
+            }
         }
         if !self.syncing.is_empty() {
             self.status = Status::Syncing(self.syncing.len());
+        }
+    }
+
+    /// Re-read unread/total counts for the sidebar without touching the list.
+    fn refresh_counts(&mut self) {
+        for t in &mut self.accounts {
+            if let Ok(folders) = self.store.list_folders(t.account.id) {
+                t.folders = folders;
+            }
         }
     }
 
@@ -354,5 +480,83 @@ mod tests {
         let mut s = MailState::new(store);
         s.select_message(99);
         assert_eq!(s.selected_message, None);
+    }
+
+    #[test]
+    fn opening_uncached_unread_message_fetches_and_marks_read() {
+        let (store, ..) = store_with_mail();
+        let mut s = MailState::new(store);
+        s.select_message(0);
+        let id = s.selected().unwrap().id;
+        let cmds = s.open_selected();
+        assert_eq!(cmds[0], Command::FetchBody(id));
+        assert!(matches!(cmds[1], Command::SetFlags { change: FlagChange { seen: Some(true), .. }, .. }));
+        assert_eq!(s.body, BodyView::Loading(id));
+        assert!(s.selected().unwrap().flags.seen);
+        assert_eq!(s.total_unread(), 1, "unread count drops right away");
+        // Opening it again does not fetch or mark again.
+        assert!(s.open_selected().is_empty());
+    }
+
+    #[test]
+    fn cached_body_shows_without_fetching() {
+        let (store, ..) = store_with_mail();
+        let mut s = MailState::new(store.clone());
+        s.select_message(0);
+        let id = s.selected().unwrap().id;
+        store.save_body(id, b"Subject: s2\r\n\r\nHello there\r\n").unwrap();
+        let cmds = s.open_selected();
+        assert!(!cmds.contains(&Command::FetchBody(id)));
+        match &s.body {
+            BodyView::Ready(i, b) => assert!(*i == id && b.text.contains("Hello there")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn body_events_only_apply_to_the_message_on_screen() {
+        let (store, ..) = store_with_mail();
+        let mut s = MailState::new(store.clone());
+        s.select_message(0);
+        let first = s.selected().unwrap().id;
+        s.open_selected();
+        s.select_message(1);
+        let second = s.selected().unwrap().id;
+        s.open_selected();
+        store.save_body(first, b"Subject: a\r\n\r\nfirst\r\n").unwrap();
+        s.apply_event(&Event::BodyReady { message: first });
+        assert_eq!(s.body, BodyView::Loading(second), "late answer for the old message is ignored");
+        s.apply_event(&Event::BodyFailed { message: second, error: "offline".into() });
+        assert_eq!(s.body, BodyView::Failed(second, "offline".into()));
+        assert_eq!(s.retry_body(), vec![Command::FetchBody(second)]);
+        assert_eq!(s.body, BodyView::Loading(second));
+    }
+
+    #[test]
+    fn toggles_flip_flags_and_counts() {
+        let (store, ..) = store_with_mail();
+        let mut s = MailState::new(store);
+        s.select_message(0);
+        s.toggle_read();
+        assert!(s.selected().unwrap().flags.seen);
+        assert_eq!(s.total_unread(), 1);
+        let cmds = s.toggle_read();
+        assert!(matches!(cmds[0], Command::SetFlags { change: FlagChange { seen: Some(false), .. }, .. }));
+        assert_eq!(s.total_unread(), 2);
+        s.toggle_flag();
+        assert!(s.selected().unwrap().flags.flagged);
+    }
+
+    #[test]
+    fn flags_updated_event_corrects_local_view() {
+        let (store, ..) = store_with_mail();
+        let mut s = MailState::new(store);
+        s.select_message(0);
+        let id = s.selected().unwrap().id;
+        s.toggle_read();
+        // The server refused: the engine reports the real flags back.
+        s.apply_event(&Event::FlagsUpdated { message: id, flags: Flags::default() });
+        assert!(!s.selected().unwrap().flags.seen);
+        assert_eq!(s.total_unread(), 2);
     }
 }

@@ -35,6 +35,7 @@ directories = "6"
 futures = "0.3"
 gpui = "0.3"
 gpui_platform = "0.3"
+html2text = "0.17"
 keyring = "4.2"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "pool", "tokio1", "tokio1-rustls", "ring", "rustls-platform-verifier"] }
 mail-parser = "1"

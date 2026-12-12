@@ -297,6 +297,35 @@ pub struct MessageHeaders {
     pub message_id_header: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentInfo {
+    /// Position among the message's attachments, used to fetch its bytes later.
+    pub index: usize,
+    pub filename: String,
+    pub mime: String,
+    pub size: usize,
+}
+
+/// The readable content of a message.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MessageBody {
+    /// Plain text to show. Comes from the text part, or from the HTML part converted to text.
+    pub text: String,
+    /// True if `text` was made from HTML.
+    pub from_html: bool,
+    pub attachments: Vec<AttachmentInfo>,
+}
+
+/// Where a message lives on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageLocation {
+    pub account: AccountId,
+    pub folder: FolderId,
+    pub folder_path: String,
+    pub uid: u32,
+    pub uid_validity: Option<u32>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,10 +8,11 @@ use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use rustle_accounts::CredentialSource;
-use rustle_domain::AccountId;
+use rustle_domain::{AccountId, Flags, MessageId};
 use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
 
+use crate::actions::{FlagChange, SessionPool};
 use crate::backend::MailBackend;
 use crate::sync::{SyncOptions, SyncReport, sync_account};
 
@@ -19,14 +20,45 @@ use crate::sync::{SyncOptions, SyncReport, sync_account};
 pub enum Command {
     SyncAll,
     SyncAccount(AccountId),
+    /// Download a message's full content so it can be shown.
+    FetchBody(MessageId),
+    SetFlags {
+        message: MessageId,
+        change: FlagChange,
+    },
     Shutdown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    SyncStarted { account: AccountId },
-    SyncFinished { account: AccountId, report: SyncReport },
-    SyncFailed { account: AccountId, error: String, needs_sign_in: bool },
+    SyncStarted {
+        account: AccountId,
+    },
+    SyncFinished {
+        account: AccountId,
+        report: SyncReport,
+    },
+    SyncFailed {
+        account: AccountId,
+        error: String,
+        needs_sign_in: bool,
+    },
+    BodyReady {
+        message: MessageId,
+    },
+    BodyFailed {
+        message: MessageId,
+        error: String,
+    },
+    /// Flags now in effect. Sent after success, and after a failed change was undone.
+    FlagsUpdated {
+        message: MessageId,
+        flags: Flags,
+    },
+    ActionFailed {
+        message: MessageId,
+        error: String,
+    },
 }
 
 pub struct EngineConfig {
@@ -74,6 +106,7 @@ pub struct Engine {
     cfg: EngineConfig,
     running: Mutex<HashSet<AccountId>>,
     events: Sender<Event>,
+    pool: SessionPool,
 }
 
 impl Engine {
@@ -95,7 +128,8 @@ impl Engine {
                         return;
                     }
                 };
-                let engine = Arc::new(Engine { cfg, running: Mutex::new(HashSet::new()), events: ev_tx });
+                let pool = SessionPool::new(cfg.store.clone(), cfg.backend.clone(), cfg.credentials.clone());
+                let engine = Arc::new(Engine { cfg, running: Mutex::new(HashSet::new()), events: ev_tx, pool });
                 rt.block_on(engine.run(cmd_rx));
                 rt.shutdown_timeout(Duration::from_secs(5));
                 info!("engine stopped");
@@ -121,7 +155,10 @@ impl Engine {
             };
             debug!(?cmd, "engine command");
             match cmd {
-                Command::Shutdown => break,
+                Command::Shutdown => {
+                    self.pool.close_all().await;
+                    break;
+                }
                 Command::SyncAll => match self.cfg.store.list_accounts() {
                     Ok(accounts) => {
                         for a in accounts {
@@ -131,6 +168,35 @@ impl Engine {
                     Err(e) => error!(error = %e, "could not list accounts"),
                 },
                 Command::SyncAccount(id) => self.clone().spawn_sync(id),
+                Command::FetchBody(message) => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let ev = match me.pool.fetch_body(message).await {
+                            Ok(()) => Event::BodyReady { message },
+                            Err(e) => {
+                                warn!(message = message.0, error = %e, "body fetch failed");
+                                Event::BodyFailed { message, error: e.to_string() }
+                            }
+                        };
+                        let _ = me.events.send(ev).await;
+                    });
+                }
+                Command::SetFlags { message, change } => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        match me.pool.set_flags(message, change).await {
+                            Ok(flags) => {
+                                let _ = me.events.send(Event::FlagsUpdated { message, flags }).await;
+                            }
+                            Err(e) => {
+                                if let Ok(flags) = me.cfg.store.message_flags(message) {
+                                    let _ = me.events.send(Event::FlagsUpdated { message, flags }).await;
+                                }
+                                let _ = me.events.send(Event::ActionFailed { message, error: e.to_string() }).await;
+                            }
+                        }
+                    });
+                }
             }
         }
     }

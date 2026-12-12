@@ -122,3 +122,53 @@ async fn full_engine_sync_over_real_imap() {
     assert_eq!(inbox.total, 4);
     assert_eq!(inbox.unread, 4);
 }
+
+#[tokio::test]
+#[ignore = "needs GreenMail"]
+async fn open_message_and_mark_read_over_real_imap() {
+    let user = unique_user();
+    deliver(&user, "Read me").await;
+    wait_for_messages(&user, 1).await;
+
+    let store = Store::open_in_memory().unwrap();
+    let id = store
+        .insert_account(&AccountConfig {
+            display_name: "Test".into(),
+            email: user.clone(),
+            provider: Provider::Custom,
+            username: user.clone(),
+            auth: AuthKind::Password,
+            imap: imap(),
+            smtp: smtp_server(),
+        })
+        .unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets.set(id, SecretKind::Password, &user).unwrap();
+    let creds = Arc::new(StoredCredentials::new(secrets, OAuthClients::default()));
+    let account = store.get_account(id).unwrap();
+    sync_account(&store, &ImapBackend, creds.as_ref(), &account, &SyncOptions::default()).await.unwrap();
+
+    let inbox = store.list_folders(id).unwrap().into_iter().find(|f| f.path == "INBOX").unwrap();
+    let msg = store.list_messages(inbox.id, 10, 0).unwrap().remove(0);
+    let pool = rustle_engine::SessionPool::new(store.clone(), Arc::new(ImapBackend), creds.clone());
+
+    pool.fetch_body(msg.id).await.unwrap();
+    let raw = store.get_body(msg.id).unwrap().unwrap();
+    let body = rustle_protocol::mime::parse_body(&raw);
+    assert!(body.text.contains("body text"), "{:?}", body.text);
+
+    pool.set_flags(msg.id, rustle_engine::FlagChange { seen: Some(true), flagged: Some(true) }).await.unwrap();
+    pool.close_all().await;
+
+    // Fetching the body must not have marked it read on its own (PEEK), but STORE did.
+    let mut c = ImapConnection::connect(&imap(), &user, &Credentials::Password(user.clone())).await.unwrap();
+    c.examine("INBOX").await.unwrap();
+    let flags = c.fetch_flags(&[msg.uid]).await.unwrap();
+    assert!(flags[0].1.seen && flags[0].1.flagged, "{flags:?}");
+    c.logout().await;
+
+    // A fresh sync keeps the server's view.
+    sync_account(&store, &ImapBackend, creds.as_ref(), &account, &SyncOptions::default()).await.unwrap();
+    let inbox = store.list_folders(id).unwrap().into_iter().find(|f| f.path == "INBOX").unwrap();
+    assert_eq!(inbox.unread, 0);
+}

@@ -2,6 +2,7 @@
 
 pub mod headers;
 pub mod imap;
+pub mod mime;
 pub mod smtp;
 mod tls;
 pub mod uidset;

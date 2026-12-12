@@ -148,6 +148,43 @@ impl ImapConnection {
         Ok(out)
     }
 
+    /// Open a folder read-write (needed to change flags).
+    #[instrument(skip(self), fields(host = %self.host))]
+    pub async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
+        let mb = self.session.select(path).await?;
+        Ok(RemoteFolderStatus { uid_validity: mb.uid_validity.unwrap_or(0), uid_next: mb.uid_next, exists: mb.exists })
+    }
+
+    /// The full source of one message in the selected folder, without marking it read.
+    #[instrument(skip(self), fields(host = %self.host))]
+    pub async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, ProtocolError> {
+        let fetches: Vec<Fetch> =
+            self.session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").await?.try_collect().await?;
+        let raw = fetches.iter().find(|f| f.uid == Some(uid)).and_then(|f| f.body()).map(<[u8]>::to_vec);
+        debug!(bytes = raw.as_ref().map(Vec::len), "message source fetched");
+        Ok(raw)
+    }
+
+    /// Add and remove flags on messages in the selected folder.
+    #[instrument(skip(self), fields(host = %self.host))]
+    pub async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), ProtocolError> {
+        let set = uidset::format(uids);
+        if !add.is_empty() {
+            let _: Vec<Fetch> =
+                self.session.uid_store(&set, format!("+FLAGS.SILENT ({})", add.join(" "))).await?.try_collect().await?;
+        }
+        if !remove.is_empty() {
+            let _: Vec<Fetch> = self
+                .session
+                .uid_store(&set, format!("-FLAGS.SILENT ({})", remove.join(" ")))
+                .await?
+                .try_collect()
+                .await?;
+        }
+        debug!(?add, ?remove, "flags stored");
+        Ok(())
+    }
+
     pub async fn logout(mut self) {
         if let Err(e) = self.session.logout().await {
             debug!(error = %e, "logout failed (ignored)");

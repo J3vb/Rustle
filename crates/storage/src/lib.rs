@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use rusqlite::{Connection, OptionalExtension, params};
 use rustle_domain::{
     Account, AccountConfig, AccountId, Address, AuthKind, Flags, Folder, FolderId, FolderRole, MessageHeaders,
-    MessageId, MessageSummary, Provider, Security, ServerConfig,
+    MessageId, MessageLocation, MessageSummary, Provider, Security, ServerConfig,
 };
 use tracing::{debug, info, instrument};
 
@@ -324,6 +324,56 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Account, folder and UID of a message, for talking to the server about it.
+    pub fn message_location(&self, id: MessageId) -> Result<MessageLocation> {
+        self.conn()
+            .query_row(
+                "SELECT f.account_id, f.id, f.path, m.uid, f.uid_validity
+                 FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1",
+                [id.0],
+                |r| {
+                    Ok(MessageLocation {
+                        account: AccountId(r.get(0)?),
+                        folder: FolderId(r.get(1)?),
+                        folder_path: r.get(2)?,
+                        uid: r.get::<_, i64>(3)? as u32,
+                        uid_validity: r.get::<_, Option<i64>>(4)?.map(|v| v as u32),
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("message#{}", id.0)))
+    }
+
+    pub fn message_flags(&self, id: MessageId) -> Result<Flags> {
+        self.conn()
+            .query_row("SELECT flags FROM messages WHERE id = ?1", [id.0], |r| r.get(0))
+            .optional()?
+            .map(Flags::from_bits)
+            .ok_or_else(|| StoreError::NotFound(format!("message#{}", id.0)))
+    }
+
+    pub fn set_message_flags(&self, id: MessageId, flags: Flags) -> Result<()> {
+        self.conn().execute("UPDATE messages SET flags = ?2 WHERE id = ?1", params![id.0, flags.to_bits()])?;
+        Ok(())
+    }
+
+    pub fn save_body(&self, id: MessageId, raw: &[u8]) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO message_bodies (message_id, raw) VALUES (?1, ?2)
+             ON CONFLICT (message_id) DO UPDATE SET raw = excluded.raw, fetched_at = unixepoch()",
+            params![id.0, raw],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_body(&self, id: MessageId) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT raw FROM message_bodies WHERE message_id = ?1", [id.0], |r| r.get(0))
+            .optional()?)
     }
 
     pub fn count_messages(&self, folder: FolderId) -> Result<u32> {

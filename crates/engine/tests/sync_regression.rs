@@ -13,7 +13,7 @@ use rustle_storage::Store;
 struct Setup {
     store: Store,
     server: FakeBackend,
-    creds: StoredCredentials,
+    creds: Arc<StoredCredentials>,
     account: Account,
 }
 
@@ -31,7 +31,7 @@ fn setup() -> Setup {
         account: store.get_account(id).unwrap(),
         store,
         server,
-        creds: StoredCredentials::new(secrets, OAuthClients::default()),
+        creds: Arc::new(StoredCredentials::new(secrets, OAuthClients::default())),
     }
 }
 
@@ -41,7 +41,7 @@ impl Setup {
     }
 
     async fn sync_with(&self, opts: &SyncOptions) -> rustle_engine::SyncReport {
-        sync_account(&self.store, &self.server, &self.creds, &self.account, opts).await.unwrap()
+        sync_account(&self.store, &self.server, self.creds.as_ref(), &self.account, opts).await.unwrap()
     }
 
     fn inbox(&self) -> rustle_domain::Folder {
@@ -167,7 +167,8 @@ async fn one_broken_folder_does_not_stop_the_rest() {
 async fn rejected_login_is_an_auth_error() {
     let s = setup();
     s.server.reject_login(true);
-    let err = sync_account(&s.store, &s.server, &s.creds, &s.account, &SyncOptions::default()).await.unwrap_err();
+    let err =
+        sync_account(&s.store, &s.server, s.creds.as_ref(), &s.account, &SyncOptions::default()).await.unwrap_err();
     assert!(err.is_auth());
 }
 
@@ -217,7 +218,7 @@ fn engine_reports_auth_failure_as_needs_sign_in() {
     let handle = Engine::start(EngineConfig {
         store: s.store.clone(),
         backend: Arc::new(s.server.clone()),
-        credentials: Arc::new(s.creds),
+        credentials: s.creds.clone(),
         sync_interval: None,
         sync_options: SyncOptions::default(),
     });
@@ -231,5 +232,145 @@ fn engine_reports_auth_failure_as_needs_sign_in() {
         v
     });
     assert!(matches!(events[1], Event::SyncFailed { needs_sign_in: true, .. }), "{events:?}");
+    handle.shutdown();
+}
+
+// ---- Reading messages: bodies and flags ----
+
+impl Setup {
+    fn pool(&self) -> rustle_engine::SessionPool {
+        rustle_engine::SessionPool::new(self.store.clone(), Arc::new(self.server.clone()), self.creds.clone())
+    }
+
+    fn first_inbox_message(&self) -> rustle_domain::MessageSummary {
+        self.store.list_messages(self.inbox().id, 10, 0).unwrap().remove(0)
+    }
+}
+
+#[tokio::test]
+async fn body_is_fetched_once_then_cached() {
+    let s = setup();
+    s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    let pool = s.pool();
+    pool.fetch_body(m.id).await.unwrap();
+    pool.fetch_body(m.id).await.unwrap();
+    assert_eq!(s.server.raw_fetch_count(), 1);
+    let raw = s.store.get_body(m.id).unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&raw).contains("Body of Hello"));
+}
+
+#[tokio::test]
+async fn pool_reuses_one_connection() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    let before = s.server.connect_count();
+    let pool = s.pool();
+    for m in s.store.list_messages(s.inbox().id, 10, 0).unwrap() {
+        pool.fetch_body(m.id).await.unwrap();
+    }
+    assert_eq!(s.server.connect_count() - before, 1);
+}
+
+#[tokio::test]
+async fn closed_pooled_connection_is_replaced() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    let msgs = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+    let pool = s.pool();
+    pool.fetch_body(msgs[0].id).await.unwrap();
+    s.server.drop_connections();
+    pool.fetch_body(msgs[1].id).await.unwrap();
+    assert!(s.store.get_body(msgs[1].id).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn mark_read_reaches_server() {
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    let flags =
+        s.pool().set_flags(m.id, rustle_engine::FlagChange { seen: Some(true), flagged: Some(true) }).await.unwrap();
+    assert!(flags.seen && flags.flagged);
+    let server = s.server.flags("INBOX", uid).unwrap();
+    assert!(server.seen && server.flagged);
+    assert_eq!(s.inbox().unread, 0);
+    // The next sync must not undo it.
+    s.sync().await;
+    assert!(s.store.message_flags(m.id).unwrap().seen);
+}
+
+#[tokio::test]
+async fn failed_flag_change_is_undone_locally() {
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    s.server.fail_actions(true);
+    let r = s.pool().set_flags(m.id, rustle_engine::FlagChange { seen: Some(true), ..Default::default() }).await;
+    assert!(r.is_err());
+    assert!(!s.store.message_flags(m.id).unwrap().seen);
+    assert!(!s.server.flags("INBOX", uid).unwrap().seen);
+}
+
+#[tokio::test]
+async fn failed_body_fetch_caches_nothing() {
+    let s = setup();
+    s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    s.server.fail_actions(true);
+    assert!(s.pool().fetch_body(m.id).await.is_err());
+    assert!(s.store.get_body(m.id).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn body_fetch_refuses_after_uid_validity_change() {
+    let s = setup();
+    s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    s.server.reset_uid_validity("INBOX");
+    let err = s.pool().fetch_body(m.id).await.unwrap_err();
+    assert!(err.to_string().contains("sync"), "{err}");
+    assert_eq!(s.server.raw_fetch_count(), 0);
+}
+
+#[test]
+fn engine_fetch_body_and_set_flags_send_events() {
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(s.sync());
+    let m = s.first_inbox_message();
+    let handle = Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+    });
+    let next = || {
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap()
+        })
+    };
+    handle.send(Command::FetchBody(m.id));
+    assert_eq!(next(), Event::BodyReady { message: m.id });
+    handle.send(Command::SetFlags {
+        message: m.id,
+        change: rustle_engine::FlagChange { seen: Some(true), ..Default::default() },
+    });
+    match next() {
+        Event::FlagsUpdated { message, flags } => assert!(message == m.id && flags.seen),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(s.server.flags("INBOX", uid).unwrap().seen);
     handle.shutdown();
 }

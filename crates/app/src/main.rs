@@ -5,7 +5,9 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod attachments;
 mod layout;
+mod link;
 mod state;
 mod theme;
 mod view;
@@ -58,7 +60,7 @@ fn main() -> Result<()> {
                 ..Default::default()
             },
             |window, cx| {
-                let view = cx.new(|cx| MailView::new(store, engine, logs, layout_file, cx));
+                let view = cx.new(|cx| MailView::new(store, link::EngineLink::new(engine), logs, layout_file, cx));
                 window.focus(&view.read(cx).focus_handle_clone(), cx);
                 view
             },

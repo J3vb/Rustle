@@ -48,4 +48,12 @@ pub const MIGRATIONS: &[&str] = &[
 
     CREATE INDEX messages_folder_date ON messages(folder_id, date DESC);
     "#,
+    // 2: cached full message source, fetched when a message is opened
+    r#"
+    CREATE TABLE message_bodies (
+        message_id  INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        raw         BLOB NOT NULL,
+        fetched_at  INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+    "#,
 ];
