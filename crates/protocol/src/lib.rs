@@ -1,6 +1,7 @@
 //! Talking to mail servers: IMAP for reading, SMTP for sending.
 
 pub mod caldav;
+pub mod graph;
 pub mod headers;
 pub mod imap;
 pub mod mime;

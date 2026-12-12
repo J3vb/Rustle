@@ -12,6 +12,7 @@ rustle-accounts.workspace = true
 rustle-protocol.workspace = true
 async-channel.workspace = true
 async-trait.workspace = true
+chrono.workspace = true
 futures.workspace = true
 imagesize.workspace = true
 reqwest.workspace = true

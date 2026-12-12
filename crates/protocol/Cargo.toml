@@ -17,6 +17,7 @@ mail-parser.workspace = true
 reqwest.workspace = true
 roxmltree.workspace = true
 rustls.workspace = true
+serde_json.workspace = true
 rustls-platform-verifier.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

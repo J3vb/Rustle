@@ -30,6 +30,11 @@ impl std::fmt::Debug for Credentials {
 #[async_trait]
 pub trait CredentialSource: Send + Sync {
     async fn credentials(&self, account: &Account) -> Result<Credentials, AccountsError>;
+    /// Login for the account's calendar server. Usually the same as for mail;
+    /// Microsoft needs a separate token for Graph.
+    async fn calendar_credentials(&self, account: &Account) -> Result<Credentials, AccountsError> {
+        self.credentials(account).await
+    }
     /// Forget any cached token, e.g. after the server rejected it.
     fn invalidate(&self, account: AccountId);
 }
@@ -39,11 +44,39 @@ pub struct StoredCredentials {
     secrets: Arc<dyn SecretStore>,
     oauth: OAuthClients,
     cache: Mutex<HashMap<AccountId, TokenSet>>,
+    calendar_cache: Mutex<HashMap<AccountId, TokenSet>>,
 }
 
 impl StoredCredentials {
     pub fn new(secrets: Arc<dyn SecretStore>, oauth: OAuthClients) -> Self {
-        Self { secrets, oauth, cache: Mutex::new(HashMap::new()) }
+        Self { secrets, oauth, cache: Mutex::new(HashMap::new()), calendar_cache: Mutex::new(HashMap::new()) }
+    }
+
+    /// A fresh access token for `scopes`, from the stored refresh token.
+    async fn oauth_token(&self, account: &Account, calendar: bool) -> Result<String, AccountsError> {
+        let cache = if calendar { &self.calendar_cache } else { &self.cache };
+        if let Some(t) = cache.lock().unwrap().get(&account.id)
+            && !t.is_expired()
+        {
+            return Ok(t.access_token.clone());
+        }
+        let refresh_token = self
+            .secrets
+            .get(account.id, SecretKind::RefreshToken)?
+            .ok_or(AccountsError::MissingSecret { account: account.id.0, kind: SecretKind::RefreshToken })?;
+        let provider = self.oauth.provider(account.config.provider)?;
+        let scopes = if calendar { &provider.calendar_scopes } else { &provider.mail_scopes };
+        let tokens = oauth::refresh_with(&provider, &refresh_token, scopes).await?;
+        // Microsoft rotates refresh tokens; keep the newest one.
+        if let Some(new_rt) = &tokens.refresh_token
+            && *new_rt != refresh_token
+        {
+            self.secrets.set(account.id, SecretKind::RefreshToken, new_rt)?;
+            debug!("refresh token rotated");
+        }
+        let access_token = tokens.access_token.clone();
+        cache.lock().unwrap().insert(account.id, tokens);
+        Ok(access_token)
     }
 }
 
@@ -60,33 +93,25 @@ impl CredentialSource for StoredCredentials {
                 Ok(Credentials::Password(pw))
             }
             AuthKind::OAuth2 => {
-                if let Some(t) = self.cache.lock().unwrap().get(&account.id)
-                    && !t.is_expired()
-                {
-                    return Ok(Credentials::OAuth2 { access_token: t.access_token.clone() });
-                }
-                let refresh_token = self
-                    .secrets
-                    .get(account.id, SecretKind::RefreshToken)?
-                    .ok_or(AccountsError::MissingSecret { account: account.id.0, kind: SecretKind::RefreshToken })?;
-                let provider = self.oauth.provider(account.config.provider)?;
-                let tokens = oauth::refresh(&provider, &refresh_token).await?;
-                // Microsoft rotates refresh tokens; keep the newest one.
-                if let Some(new_rt) = &tokens.refresh_token
-                    && *new_rt != refresh_token
-                {
-                    self.secrets.set(account.id, SecretKind::RefreshToken, new_rt)?;
-                    debug!("refresh token rotated");
-                }
-                let access_token = tokens.access_token.clone();
-                self.cache.lock().unwrap().insert(account.id, tokens);
+                let access_token = self.oauth_token(account, false).await?;
                 Ok(Credentials::OAuth2 { access_token })
             }
         }
     }
 
+    #[instrument(skip_all, fields(account = %account.id))]
+    async fn calendar_credentials(&self, account: &Account) -> Result<Credentials, AccountsError> {
+        // Only Microsoft needs a separate calendar (Graph) token.
+        if account.config.auth == AuthKind::OAuth2 && account.config.provider == rustle_domain::Provider::Microsoft {
+            let access_token = self.oauth_token(account, true).await?;
+            return Ok(Credentials::OAuth2 { access_token });
+        }
+        self.credentials(account).await
+    }
+
     fn invalidate(&self, account: AccountId) {
         self.cache.lock().unwrap().remove(&account);
+        self.calendar_cache.lock().unwrap().remove(&account);
     }
 }
 
