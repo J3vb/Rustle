@@ -3,6 +3,7 @@
 //! The engine writes, the UI reads. Each side opens its own [`Store`]; SQLite in
 //! WAL mode lets readers and one writer work at the same time.
 
+mod calendars;
 mod migrations;
 pub mod paths;
 
@@ -16,6 +17,7 @@ use rustle_domain::{
 };
 use tracing::{debug, info, instrument};
 
+pub use calendars::DavEndpoint;
 pub use migrations::MIGRATIONS;
 
 #[derive(Debug, thiserror::Error)]

@@ -543,6 +543,14 @@ impl MailState {
             .sum()
     }
 
+    pub fn account_email(&self, account: AccountId) -> String {
+        self.accounts
+            .iter()
+            .find(|t| t.account.id == account)
+            .map(|t| t.account.config.email.clone())
+            .unwrap_or_default()
+    }
+
     pub fn is_syncing(&self, account: AccountId) -> bool {
         self.syncing.contains(&account)
     }
@@ -579,6 +587,20 @@ impl MailState {
                     self.update = Update::Available(v.clone());
                 }
                 self.status = Status::Error(format!("Update: {error}"));
+            }
+            Event::CalendarSynced { .. } => {}
+            Event::CalendarFailed { account, error, needs_sign_in } => {
+                let email = self
+                    .accounts
+                    .iter()
+                    .find(|t| t.account.id == *account)
+                    .map(|t| t.account.config.email.clone())
+                    .unwrap_or_default();
+                self.status = Status::Error(if *needs_sign_in {
+                    format!("{email}: calendar needs you to sign in again (click the account)")
+                } else {
+                    format!("{email} calendar: {error}")
+                });
             }
             Event::SyncFailed { account, error, needs_sign_in } => {
                 self.syncing.remove(account);

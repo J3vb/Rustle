@@ -1,0 +1,379 @@
+//! Turn events (repeating or not) into the concrete times they happen.
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, Duration, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use rrule::{RRule, Tz as RTz, Unvalidated};
+use tracing::debug;
+
+use crate::ics::{EventTime, VEvent};
+
+/// The time zone the calendar is shown in.
+#[derive(Debug, Clone, Copy)]
+pub enum DisplayZone {
+    /// The computer's own zone.
+    Local,
+    Zone(chrono_tz::Tz),
+}
+
+impl DisplayZone {
+    fn show(&self, t: DateTime<Utc>) -> NaiveDateTime {
+        match self {
+            DisplayZone::Local => t.with_timezone(&chrono::Local).naive_local(),
+            DisplayZone::Zone(z) => t.with_timezone(z).naive_local(),
+        }
+    }
+}
+
+/// One time an event happens, in the display zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Occurrence {
+    pub uid: String,
+    pub summary: String,
+    pub location: String,
+    pub description: String,
+    pub start: NaiveDateTime,
+    pub end: NaiveDateTime,
+    pub all_day: bool,
+}
+
+/// Most times one repeating event is listed in one range. Stops runaway rules.
+const MAX_PER_EVENT: u16 = 1000;
+
+/// Times are worked out in the event's own zone. Dates, floating times and
+/// zones we don't know are kept as plain clock times.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Frame {
+    Real(chrono_tz::Tz),
+    Clock,
+}
+
+fn known_zone(tzid: &str) -> Option<chrono_tz::Tz> {
+    if let Ok(z) = tzid.parse::<chrono_tz::Tz>() {
+        return Some(z);
+    }
+    // Some programs write `/mozilla.org/20050126_1/Europe/Brussels`.
+    let parts: Vec<&str> = tzid.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 2
+        && let Ok(z) = format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]).parse()
+    {
+        return Some(z);
+    }
+    // Outlook writes Windows zone names.
+    let iana = match tzid {
+        "Romance Standard Time" => "Europe/Brussels",
+        "W. Europe Standard Time" => "Europe/Berlin",
+        "Central Europe Standard Time" => "Europe/Budapest",
+        "Central European Standard Time" => "Europe/Warsaw",
+        "GMT Standard Time" => "Europe/London",
+        "Greenwich Standard Time" => "Atlantic/Reykjavik",
+        "E. Europe Standard Time" => "Europe/Chisinau",
+        "FLE Standard Time" => "Europe/Kiev",
+        "GTB Standard Time" => "Europe/Bucharest",
+        "Eastern Standard Time" => "America/New_York",
+        "Central Standard Time" => "America/Chicago",
+        "Mountain Standard Time" => "America/Denver",
+        "Pacific Standard Time" => "America/Los_Angeles",
+        "UTC" | "Coordinated Universal Time" => "UTC",
+        _ => return None,
+    };
+    iana.parse().ok()
+}
+
+fn frame_of(t: &EventTime) -> Frame {
+    match t {
+        EventTime::Utc(_) => Frame::Real(chrono_tz::UTC),
+        EventTime::Zoned { tzid, .. } => known_zone(tzid).map(Frame::Real).unwrap_or(Frame::Clock),
+        EventTime::Date(_) | EventTime::Floating(_) => Frame::Clock,
+    }
+}
+
+/// An event time as a point in the given frame. Clock frames use UTC as a stand-in.
+fn in_frame(t: &EventTime, frame: Frame) -> DateTime<RTz> {
+    let (zone, naive_in_zone) = match frame {
+        Frame::Clock => (chrono_tz::UTC, t.naive()),
+        Frame::Real(z) => {
+            let local = match t {
+                EventTime::Utc(u) => u.with_timezone(&z).naive_local(),
+                EventTime::Zoned { local, tzid } => match known_zone(tzid) {
+                    Some(own) if own != z => own
+                        .from_local_datetime(local)
+                        .earliest()
+                        .map(|d| d.with_timezone(&z).naive_local())
+                        .unwrap_or(*local),
+                    _ => *local,
+                },
+                other => other.naive(),
+            };
+            (z, local)
+        }
+    };
+    let rz = RTz::Tz(zone);
+    rz.from_local_datetime(&naive_in_zone)
+        .earliest()
+        .or_else(|| rz.from_local_datetime(&(naive_in_zone + Duration::hours(1))).earliest())
+        .unwrap_or_else(|| rz.from_utc_datetime(&naive_in_zone))
+}
+
+fn to_display(t: DateTime<RTz>, frame: Frame, zone: &DisplayZone) -> NaiveDateTime {
+    match frame {
+        Frame::Clock => t.naive_local(),
+        Frame::Real(_) => zone.show(t.with_timezone(&Utc)),
+    }
+}
+
+/// A display-zone time in the event's frame (to limit how far rules run).
+fn window_in_frame(t: NaiveDateTime, frame: Frame) -> DateTime<RTz> {
+    // A day of slack on both sides covers every zone offset.
+    let rz = match frame {
+        Frame::Clock => RTz::Tz(chrono_tz::UTC),
+        Frame::Real(z) => RTz::Tz(z),
+    };
+    rz.from_utc_datetime(&t)
+}
+
+/// Every occurrence that overlaps `[from, to)` in the display zone, sorted by start.
+pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &DisplayZone) -> Vec<Occurrence> {
+    // Changed instances of repeating events, by uid and original start.
+    let mut overridden: HashMap<&str, HashSet<NaiveDateTime>> = HashMap::new();
+    for ev in events {
+        if let (Some(rid), Some(start)) = (&ev.recurrence_id, &ev.start) {
+            let frame = frame_of(start);
+            let key = to_display(in_frame(rid, frame), frame, zone);
+            overridden.entry(ev.uid.as_str()).or_default().insert(key);
+        }
+    }
+
+    let mut out = Vec::new();
+    for ev in events {
+        if ev.cancelled {
+            continue;
+        }
+        let (Some(start), Some(end)) = (ev.start.clone(), ev.end_or_default()) else { continue };
+        let frame = frame_of(&start);
+        let start_f = in_frame(&start, frame);
+        let length = (in_frame(&end, frame) - start_f).max(Duration::zero());
+        let all_day = start.is_date();
+
+        let starts: Vec<DateTime<RTz>> = match (&ev.rrule, &ev.recurrence_id) {
+            (Some(rule), None) => repeat(ev, rule, start_f, length, frame, from, to).unwrap_or_else(|e| {
+                debug!(uid = %ev.uid, error = %e, "repeat rule not understood; showing the first time only");
+                vec![start_f]
+            }),
+            _ => {
+                let mut v = vec![start_f];
+                v.extend(ev.rdates.iter().map(|d| in_frame(d, frame)));
+                v
+            }
+        };
+        let skip = if ev.recurrence_id.is_none() { overridden.get(ev.uid.as_str()) } else { None };
+        for s in starts {
+            let shown_start = to_display(s, frame, zone);
+            if skip.is_some_and(|set| set.contains(&shown_start)) {
+                continue;
+            }
+            let shown_end = to_display(s + length, frame, zone);
+            let overlaps = if shown_end > shown_start {
+                shown_start < to && shown_end > from
+            } else {
+                shown_start >= from && shown_start < to
+            };
+            if overlaps {
+                out.push(Occurrence {
+                    uid: ev.uid.clone(),
+                    summary: ev.summary.clone(),
+                    location: ev.location.clone(),
+                    description: ev.description.clone(),
+                    start: shown_start,
+                    end: shown_end,
+                    all_day,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| (!a.all_day, a.start, &a.summary).cmp(&(!b.all_day, b.start, &b.summary)));
+    out
+}
+
+fn repeat(
+    ev: &VEvent,
+    rule: &str,
+    start: DateTime<RTz>,
+    length: Duration,
+    frame: Frame,
+    from: NaiveDateTime,
+    to: NaiveDateTime,
+) -> Result<Vec<DateTime<RTz>>, String> {
+    // UNTIL is applied here, so its zone can never clash with DTSTART's.
+    let mut until = None;
+    let mut kept = Vec::new();
+    for part in rule.split(';').filter(|p| !p.is_empty()) {
+        match part.split_once('=') {
+            Some((k, v)) if k.eq_ignore_ascii_case("UNTIL") => until = parse_until(v, frame),
+            _ => kept.push(part),
+        }
+    }
+    let parsed: RRule<Unvalidated> = kept.join(";").parse().map_err(|e: rrule::RRuleError| e.to_string())?;
+    let mut set = parsed.build(start).map_err(|e| e.to_string())?;
+    for d in &ev.exdates {
+        set = set.exdate(in_frame(d, frame));
+    }
+    for d in &ev.rdates {
+        set = set.rdate(in_frame(d, frame));
+    }
+    let after = window_in_frame(from - Duration::days(1), frame) - length;
+    let mut before = window_in_frame(to + Duration::days(1), frame);
+    if let Some(u) = until
+        && u < before
+    {
+        before = u;
+    }
+    if before < start {
+        return Ok(Vec::new());
+    }
+    let result = set.after(after).before(before).all(MAX_PER_EVENT);
+    Ok(result.dates)
+}
+
+fn parse_until(value: &str, frame: Frame) -> Option<DateTime<RTz>> {
+    let value = value.trim();
+    let rz = match frame {
+        Frame::Clock => RTz::Tz(chrono_tz::UTC),
+        Frame::Real(z) => RTz::Tz(z),
+    };
+    if value.len() == 8 {
+        let d = chrono::NaiveDate::parse_from_str(value, "%Y%m%d").ok()?;
+        return rz.from_local_datetime(&d.and_time(NaiveTime::from_hms_opt(23, 59, 59)?)).earliest();
+    }
+    if let Some(utc) = value.strip_suffix(['Z', 'z']) {
+        let t = NaiveDateTime::parse_from_str(utc, "%Y%m%dT%H%M%S").ok()?;
+        return Some(match frame {
+            Frame::Clock => rz.from_utc_datetime(&t),
+            Frame::Real(_) => Utc.from_utc_datetime(&t).with_timezone(&rz),
+        });
+    }
+    let t = NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").ok()?;
+    rz.from_local_datetime(&t).earliest()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ics::parse;
+    use chrono::NaiveDate;
+
+    const BRUSSELS: DisplayZone = DisplayZone::Zone(chrono_tz::Europe::Brussels);
+
+    fn at(y: i32, m: u32, d: u32, h: u32, min: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, min, 0).unwrap()
+    }
+
+    fn month(y: i32, m: u32) -> (NaiveDateTime, NaiveDateTime) {
+        let next = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+        (at(y, m, 1, 0, 0), at(next.0, next.1, 1, 0, 0))
+    }
+
+    fn cal(body: &str) -> Vec<VEvent> {
+        parse(&format!("BEGIN:VCALENDAR\n{body}\nEND:VCALENDAR"))
+    }
+
+    #[test]
+    fn weekly_meeting_with_a_skipped_week() {
+        let evs = cal("BEGIN:VEVENT\nUID:w\nSUMMARY:Standup\nDTSTART;TZID=Europe/Brussels:20261207T093000\n\
+DTEND;TZID=Europe/Brussels:20261207T100000\nRRULE:FREQ=WEEKLY;COUNT=4\n\
+EXDATE;TZID=Europe/Brussels:20261214T093000\nEND:VEVENT");
+        let (from, to) = month(2026, 12);
+        let days: Vec<u32> =
+            expand(&evs, from, to, &BRUSSELS).iter().map(|o| chrono::Datelike::day(&o.start)).collect();
+        assert_eq!(days, vec![7, 21, 28]);
+        let first = &expand(&evs, from, to, &BRUSSELS)[0];
+        assert_eq!((first.start, first.end), (at(2026, 12, 7, 9, 30), at(2026, 12, 7, 10, 0)));
+    }
+
+    #[test]
+    fn times_move_to_the_display_zone_and_follow_summer_time() {
+        // 09:00 in New York is 15:00 in Brussels in winter...
+        let evs = cal(
+            "BEGIN:VEVENT\nUID:ny\nDTSTART;TZID=America/New_York:20261201T090000\nDTEND;TZID=America/New_York:20261201T100000\nEND:VEVENT",
+        );
+        let (from, to) = month(2026, 12);
+        assert_eq!(expand(&evs, from, to, &BRUSSELS)[0].start, at(2026, 12, 1, 15, 0));
+        // ...and a weekly Brussels event stays at 09:00 across the switch to summer time.
+        let evs = cal(
+            "BEGIN:VEVENT\nUID:b\nDTSTART;TZID=Europe/Brussels:20270322T090000\nDTEND;TZID=Europe/Brussels:20270322T093000\nRRULE:FREQ=WEEKLY;COUNT=3\nEND:VEVENT",
+        );
+        let (from, to) = month(2027, 3);
+        let mut got = expand(&evs, from, to, &BRUSSELS);
+        got.extend(expand(&evs, month(2027, 4).0, month(2027, 4).1, &BRUSSELS));
+        assert!(got.iter().all(|o| o.start.format("%H:%M").to_string() == "09:00"), "{got:?}");
+        assert_eq!(got.len(), 3);
+    }
+
+    #[test]
+    fn utc_and_windows_zone_names() {
+        let evs = cal("BEGIN:VEVENT\nUID:u\nDTSTART:20261201T080000Z\nDTEND:20261201T090000Z\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:o\nDTSTART;TZID=Romance Standard Time:20261202T140000\nDTEND;TZID=Romance Standard Time:20261202T150000\nEND:VEVENT");
+        let (from, to) = month(2026, 12);
+        let got = expand(&evs, from, to, &BRUSSELS);
+        assert_eq!(got[0].start, at(2026, 12, 1, 9, 0));
+        assert_eq!(got[1].start, at(2026, 12, 2, 14, 0));
+    }
+
+    #[test]
+    fn all_day_events_come_first_and_span_days() {
+        let evs = cal(
+            "BEGIN:VEVENT\nUID:t\nSUMMARY:Trip\nDTSTART;VALUE=DATE:20261230\nDTEND;VALUE=DATE:20270102\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:m\nSUMMARY:Morning\nDTSTART:20261231T070000Z\nDTEND:20261231T080000Z\nEND:VEVENT",
+        );
+        let got = expand(&evs, at(2026, 12, 31, 0, 0), at(2027, 1, 1, 0, 0), &BRUSSELS);
+        assert_eq!(got.iter().map(|o| o.summary.as_str()).collect::<Vec<_>>(), vec!["Trip", "Morning"]);
+        assert!(got[0].all_day);
+        assert!(
+            expand(&evs, at(2027, 1, 2, 0, 0), at(2027, 1, 3, 0, 0), &BRUSSELS).is_empty(),
+            "end date is not included"
+        );
+    }
+
+    #[test]
+    fn a_moved_instance_replaces_the_original() {
+        let evs = cal(
+            "BEGIN:VEVENT\nUID:r\nSUMMARY:Gym\nDTSTART;TZID=Europe/Brussels:20261201T180000\nDTEND;TZID=Europe/Brussels:20261201T190000\nRRULE:FREQ=DAILY;COUNT=3\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:r\nRECURRENCE-ID;TZID=Europe/Brussels:20261202T180000\nSUMMARY:Gym (late)\nDTSTART;TZID=Europe/Brussels:20261202T200000\nDTEND;TZID=Europe/Brussels:20261202T210000\nEND:VEVENT",
+        );
+        let (from, to) = month(2026, 12);
+        let got: Vec<(String, NaiveDateTime)> =
+            expand(&evs, from, to, &BRUSSELS).into_iter().map(|o| (o.summary, o.start)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("Gym".into(), at(2026, 12, 1, 18, 0)),
+                ("Gym (late)".into(), at(2026, 12, 2, 20, 0)),
+                ("Gym".into(), at(2026, 12, 3, 18, 0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn until_and_long_running_rules() {
+        let evs = cal(
+            "BEGIN:VEVENT\nUID:d\nDTSTART;TZID=Europe/Brussels:20200101T080000\nDTEND;TZID=Europe/Brussels:20200101T081500\nRRULE:FREQ=DAILY;UNTIL=20261203T225959Z\nEND:VEVENT",
+        );
+        let (from, to) = month(2026, 12);
+        assert_eq!(expand(&evs, from, to, &BRUSSELS).len(), 3, "daily since 2020, ends on the 3rd");
+        let evs =
+            cal("BEGIN:VEVENT\nUID:y\nSUMMARY:Birthday\nDTSTART;VALUE=DATE:19900315\nRRULE:FREQ=YEARLY\nEND:VEVENT");
+        let got = expand(&evs, month(2027, 3).0, month(2027, 3).1, &BRUSSELS);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].start, at(2027, 3, 15, 0, 0));
+    }
+
+    #[test]
+    fn bad_rules_and_cancelled_events() {
+        let evs = cal("BEGIN:VEVENT\nUID:x\nSUMMARY:Odd\nDTSTART:20261205T100000Z\nRRULE:FREQ=SOMETIMES\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:c\nSTATUS:CANCELLED\nDTSTART:20261206T100000Z\nEND:VEVENT");
+        let (from, to) = month(2026, 12);
+        let got = expand(&evs, from, to, &BRUSSELS);
+        assert_eq!(got.len(), 1, "a rule we can't read still shows the first time");
+        assert_eq!(got[0].summary, "Odd");
+    }
+}

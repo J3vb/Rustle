@@ -50,6 +50,16 @@ jobs:
         run: cargo test
       - name: End-to-end tests against GreenMail
         run: cargo test -p rustle-engine --test greenmail -- --ignored
+      - name: Start Radicale (calendar server)
+        run: |
+          pipx install radicale==3.9.3
+          mkdir -p "$RUNNER_TEMP/radicale"
+          nohup radicale --server-hosts 127.0.0.1:5232 --auth-type none \
+            --storage-filesystem-folder "$RUNNER_TEMP/radicale" > "$RUNNER_TEMP/radicale.log" 2>&1 &
+          for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:5232/ && exit 0; sleep 1; done
+          cat "$RUNNER_TEMP/radicale.log"; exit 1
+      - name: End-to-end tests against Radicale
+        run: cargo test -p rustle-protocol --test radicale -- --ignored
 
   windows:
     name: Build and test (Windows)

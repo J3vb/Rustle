@@ -3,6 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 default-members = [
     "crates/domain",
+    "crates/calendar",
     "crates/telemetry",
     "crates/storage",
     "crates/accounts",
@@ -19,6 +20,7 @@ rust-version = "1.100"
 
 [workspace.dependencies]
 rustle-domain = { path = "crates/domain" }
+rustle-calendar = { path = "crates/calendar" }
 rustle-telemetry = { path = "crates/telemetry" }
 rustle-storage = { path = "crates/storage" }
 rustle-accounts = { path = "crates/accounts" }
@@ -30,6 +32,7 @@ async-channel = "2.5"
 async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
 clap = { version = "4.6", features = ["derive", "env"] }
 directories = "6"
 futures = "0.3"
@@ -40,6 +43,8 @@ keyring = "4.2"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "pool", "tokio1", "tokio1-rustls", "ring", "rustls-platform-verifier"] }
 mail-parser = "1"
 oauth2 = "5"
+roxmltree = "0.21"
+rrule = "0.14"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 imagesize = "0.15"
 open = "5"

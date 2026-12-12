@@ -168,6 +168,17 @@ pub enum Event {
     ImagesReady {
         message: MessageId,
     },
+    /// The account's calendars were synced. `changed`: events were added, changed or removed.
+    CalendarSynced {
+        account: AccountId,
+        changed: bool,
+    },
+    /// Calendar sync failed. Mail is not affected.
+    CalendarFailed {
+        account: AccountId,
+        error: String,
+        needs_sign_in: bool,
+    },
 }
 
 pub struct EngineConfig {
@@ -511,6 +522,27 @@ impl Engine {
         }
     }
 
+    /// Calendars sync right after mail, on the same schedule.
+    async fn sync_calendars(&self, account: AccountId) -> Option<Event> {
+        let acc = self.cfg.store.get_account(account).ok()?;
+        match crate::calendar::sync_calendars(
+            &self.cfg.store,
+            self.cfg.backend.as_ref(),
+            self.cfg.credentials.as_ref(),
+            &acc,
+        )
+        .await
+        {
+            Ok(Some(report)) => Some(Event::CalendarSynced { account, changed: report.changed() }),
+            Ok(None) => None,
+            Err(e) => {
+                let needs_sign_in = e.is_auth();
+                warn!(%account, error = %e, needs_sign_in, "calendar sync failed");
+                Some(Event::CalendarFailed { account, error: e.to_string(), needs_sign_in })
+            }
+        }
+    }
+
     fn spawn_sync(self: Arc<Self>, account: AccountId) {
         if !self.running.lock().unwrap().insert(account) {
             debug!(%account, "sync already running, skipped");
@@ -543,8 +575,12 @@ impl Engine {
                 }
                 Err(e) => Event::SyncFailed { account, error: e.to_string(), needs_sign_in: false },
             };
-            self.running.lock().unwrap().remove(&account);
+            let mail_ok = matches!(event, Event::SyncFinished { .. });
             let _ = self.events.send(event).await;
+            if mail_ok && let Some(ev) = self.sync_calendars(account).await {
+                let _ = self.events.send(ev).await;
+            }
+            self.running.lock().unwrap().remove(&account);
         });
     }
 }

@@ -1,0 +1,173 @@
+//! Calendar sync against the in-memory fake server.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustle_accounts::{MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials, preset};
+use rustle_domain::{Account, AuthKind, FolderRole, Provider};
+use rustle_engine::calendar::{CALDAV, RETRY_MISSING_SECS, start_url, sync_calendars_at};
+use rustle_engine::fake::FakeBackend;
+use rustle_engine::{Command, Engine, EngineConfig, Event, SyncOptions};
+use rustle_storage::Store;
+
+const HOME: &str = "https://dav.example.org/cal/me/";
+const WORK: &str = "https://dav.example.org/cal/me/work/";
+
+fn ics(uid: &str, summary: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:{summary}\r\nDTSTART:20261214T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+}
+
+struct Setup {
+    store: Store,
+    server: FakeBackend,
+    creds: Arc<StoredCredentials>,
+    account: Account,
+}
+
+fn setup() -> Setup {
+    let _ = tracing_subscriber::fmt().with_test_writer().with_env_filter("debug").try_init();
+    let store = Store::open_in_memory().unwrap();
+    let id = store.insert_account(&preset(Provider::Custom, "me@example.org", "Me")).unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    // Any value works with the fake server; made at run time so no password sits in the code.
+    secrets.set(id, SecretKind::Password, &std::process::id().to_string()).unwrap();
+    let server = FakeBackend::new();
+    server.add_folder("INBOX", Some(FolderRole::Inbox));
+    Setup {
+        account: store.get_account(id).unwrap(),
+        store,
+        server,
+        creds: Arc::new(StoredCredentials::new(secrets, OAuthClients::default())),
+    }
+}
+
+impl Setup {
+    async fn sync_at(&self, now: i64) -> Option<rustle_engine::calendar::CalendarReport> {
+        sync_calendars_at(&self.store, &self.server, self.creds.as_ref(), &self.account, now).await.unwrap()
+    }
+
+    fn work_events(&self) -> Vec<String> {
+        let cal = self.store.list_calendars(self.account.id).unwrap().into_iter().find(|c| c.url == WORK).unwrap();
+        self.store.calendar_objects(cal.id).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn first_sync_finds_calendars_and_downloads_events() {
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.server.put_event(WORK, "https://dav.example.org/cal/me/work/1.ics", &ics("1", "Standup"));
+    s.server.put_event(WORK, "https://dav.example.org/cal/me/work/2.ics", &ics("2", "Review"));
+    let r = s.sync_at(1000).await.expect("has a calendar server");
+    assert_eq!((r.calendars, r.fetched, r.removed), (1, 2, 0));
+    assert_eq!(s.server.calendar_starts(), vec!["https://example.org/.well-known/caldav"]);
+    assert_eq!(s.work_events().len(), 2);
+    assert_eq!(s.store.dav_endpoint(s.account.id, CALDAV).unwrap().unwrap().url.as_deref(), Some(HOME));
+}
+
+#[tokio::test]
+async fn unchanged_calendar_is_skipped_and_changes_are_picked_up() {
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let one = "https://dav.example.org/cal/me/work/1.ics";
+    let two = "https://dav.example.org/cal/me/work/2.ics";
+    s.server.put_event(WORK, one, &ics("1", "Standup"));
+    s.server.put_event(WORK, two, &ics("2", "Review"));
+    s.sync_at(1000).await;
+    let (lists, fetched) = s.server.calendar_traffic();
+
+    let r = s.sync_at(1100).await.unwrap();
+    assert!(!r.changed());
+    assert_eq!(s.server.calendar_traffic(), (lists, fetched), "same ctag: nothing listed or downloaded");
+
+    s.server.put_event(WORK, one, &ics("1", "Standup (moved)"));
+    s.server.delete_event(WORK, two);
+    let r = s.sync_at(1200).await.unwrap();
+    assert_eq!((r.fetched, r.removed), (1, 1), "only the changed file is downloaded");
+    let events = s.work_events();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].contains("Standup (moved)"));
+}
+
+#[tokio::test]
+async fn removed_calendar_is_forgotten() {
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.server.add_calendar("https://dav.example.org/cal/me/home/", "Home");
+    s.sync_at(1000).await;
+    assert_eq!(s.store.list_calendars(s.account.id).unwrap().len(), 2);
+    s.server.remove_calendar(WORK);
+    s.sync_at(1100).await;
+    let names: Vec<String> = s.store.list_calendars(s.account.id).unwrap().into_iter().map(|c| c.name).collect();
+    assert_eq!(names, vec!["Home"]);
+}
+
+#[tokio::test]
+async fn no_calendar_server_is_remembered_for_a_week() {
+    let s = setup();
+    assert_eq!(s.sync_at(1000).await, None);
+    assert_eq!(s.server.calendar_starts().len(), 1);
+    assert_eq!(s.sync_at(1000 + 3600).await, None);
+    assert_eq!(s.server.calendar_starts().len(), 1, "not asked again within the week");
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    assert!(s.sync_at(1000 + RETRY_MISSING_SECS + 1).await.is_some(), "asked again after a week");
+}
+
+#[tokio::test]
+async fn gmail_without_calendar_access_is_an_auth_error_but_others_just_have_no_calendar() {
+    let mut s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.reject_calendar_login(true);
+    // A random domain refusing us is not our calendar server.
+    assert_eq!(s.sync_at(1000).await, None);
+
+    let mut gmail = preset(Provider::Gmail, "me@gmail.com", "Me");
+    gmail.auth = AuthKind::Password; // stored creds are a password in this test
+    let id = s.store.insert_account(&gmail).unwrap();
+    s.account = s.store.get_account(id).unwrap();
+    assert_eq!(start_url(&s.account), None, "Google refuses app passwords for calendars");
+
+    let mut oauth = s.account.clone();
+    oauth.config.auth = AuthKind::OAuth2;
+    assert_eq!(start_url(&oauth).as_deref(), Some("https://apidata.googleusercontent.com/caldav/v2/me@gmail.com/user"));
+    let outlook = preset(Provider::Microsoft, "me@outlook.com", "Me");
+    let outlook = Account { id: s.account.id, config: outlook };
+    assert_eq!(start_url(&outlook), None, "Outlook calendars come through Microsoft Graph");
+}
+
+#[test]
+fn engine_syncs_calendars_after_mail() {
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.server.put_event(WORK, "https://dav.example.org/cal/me/work/1.ics", &ics("1", "Standup"));
+    let handle = Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+    });
+    handle.send(Command::SyncAll);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let mut seen = Vec::new();
+    while !seen.iter().any(|e| matches!(e, Event::CalendarSynced { .. } | Event::CalendarFailed { .. })) {
+        let ev = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await })
+            .expect("calendar event in time")
+            .unwrap();
+        seen.push(ev);
+    }
+    assert!(matches!(seen[1], Event::SyncFinished { .. }), "mail first: {seen:?}");
+    assert_eq!(seen.last(), Some(&Event::CalendarSynced { account: s.account.id, changed: true }));
+    handle.shutdown();
+}

@@ -7,6 +7,7 @@ use rustle_protocol::smtp::OutgoingMessage;
 use rustle_protocol::{ImapConnection, RemoteFolder, RemoteFolderStatus};
 
 use crate::EngineError;
+use crate::calendar::DavSession;
 
 #[async_trait]
 pub trait MailBackend: Send + Sync {
@@ -15,6 +16,8 @@ pub trait MailBackend: Send + Sync {
     async fn send(&self, account: &Account, creds: &Credentials, message: OutgoingMessage) -> Result<(), EngineError>;
     /// Download a picture a message shows from the web. Returns (mime type, bytes).
     async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), EngineError>;
+    /// A client for the account's calendar server.
+    async fn dav(&self, account: &Account, creds: Credentials) -> Result<Box<dyn DavSession>, EngineError>;
 }
 
 #[async_trait]
@@ -54,6 +57,11 @@ impl MailBackend for ImapBackend {
 
     async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), EngineError> {
         crate::images::download(url).await
+    }
+
+    async fn dav(&self, account: &Account, creds: Credentials) -> Result<Box<dyn DavSession>, EngineError> {
+        let trusted = crate::calendar::trusted_hosts(account);
+        Ok(Box::new(rustle_protocol::caldav::DavClient::new(&account.config.username, creds, trusted)?))
     }
 }
 

@@ -142,7 +142,11 @@ impl OAuthProvider {
             name: "Google",
             auth_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
             token_url: "https://oauth2.googleapis.com/token".into(),
-            scopes: vec!["https://mail.google.com/".into()],
+            scopes: vec![
+                "https://mail.google.com/".into(),
+                // Calendars over CalDAV.
+                "https://www.googleapis.com/auth/calendar".into(),
+            ],
             client,
             redirect_host: "127.0.0.1",
             // Without these Google does not hand out a refresh token.

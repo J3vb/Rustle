@@ -1,0 +1,13 @@
+[package]
+name = "rustle-calendar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "iCalendar parsing and recurring-event expansion. No I/O."
+
+[dependencies]
+chrono.workspace = true
+chrono-tz.workspace = true
+rrule.workspace = true
+tracing.workspace = true
