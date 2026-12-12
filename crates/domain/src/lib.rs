@@ -490,6 +490,8 @@ pub struct OutgoingDraft {
     pub replying_to: Option<MessageId>,
     /// Send along the attachments of this (forwarded) message.
     pub attachments_from: Option<MessageId>,
+    /// Files from disk to attach. The engine reads them when sending.
+    pub files: Vec<std::path::PathBuf>,
 }
 
 /// A file to attach to an outgoing message.

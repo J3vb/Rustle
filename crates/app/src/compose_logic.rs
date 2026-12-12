@@ -217,6 +217,7 @@ pub fn to_draft(seed: &Seed, to: &str, cc: &str, subject: &str, body: &str) -> R
         references: seed.references.clone(),
         replying_to: seed.replying_to,
         attachments_from: seed.attachments_from,
+        files: Vec::new(),
     })
 }
 

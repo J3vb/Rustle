@@ -133,7 +133,7 @@ pub enum Mode {
 }
 
 pub enum FormEvent {
-    Send(Command),
+    Send(Box<Command>),
     Close,
 }
 
@@ -282,7 +282,7 @@ impl AccountForm {
         };
         self.busy = true;
         self.error = None;
-        cx.emit(FormEvent::Send(cmd));
+        cx.emit(FormEvent::Send(Box::new(cmd)));
         cx.notify();
     }
 
@@ -298,7 +298,7 @@ impl AccountForm {
             return;
         }
         self.busy = true;
-        cx.emit(FormEvent::Send(Command::RemoveAccount(account)));
+        cx.emit(FormEvent::Send(Box::new(Command::RemoveAccount(account))));
     }
 
     fn focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {

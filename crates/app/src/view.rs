@@ -261,7 +261,7 @@ impl MailView {
     pub fn open_form(&mut self, mode: Mode, cx: &mut Context<Self>) {
         let form = cx.new(|cx| AccountForm::new(mode, cx));
         self._form_sub = Some(cx.subscribe(&form, |this: &mut Self, _, ev: &FormEvent, cx| match ev {
-            FormEvent::Send(cmd) => this.engine.send(cmd.clone()),
+            FormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
             FormEvent::Close => this.close_form(cx),
         }));
         self.pending_focus = Some(form.read(cx).first_field(cx));
@@ -339,7 +339,7 @@ impl MailView {
         tracing::info!(?kind, %account, "compose opened");
         let view = cx.new(|cx| ComposeView::new(kind, seed, senders, account, cx));
         self._compose_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &ComposeEvent, cx| match ev {
-            ComposeEvent::Send(cmd) => this.engine.send(cmd.clone()),
+            ComposeEvent::Send(cmd) => this.engine.send((**cmd).clone()),
             ComposeEvent::Discard => this.close_compose(cx),
         }));
         self.pending_focus = Some(view.read(cx).first_field(cx));
@@ -1429,7 +1429,7 @@ fn image_format(mime: &str) -> Option<gpui::ImageFormat> {
     })
 }
 
-fn human_size(bytes: usize) -> String {
+pub(crate) fn human_size(bytes: usize) -> String {
     match bytes {
         0..1024 => format!("{bytes} B"),
         1024..1_048_576 => format!("{:.0} KB", bytes as f64 / 1024.0),
@@ -1968,6 +1968,32 @@ mod tests {
         rec.events.try_send(Event::MessageSent { account, saved_copy: true }).unwrap();
         cx.run_until_parked();
         assert!(compose_of(&view, cx).is_none(), "compose closes once sent");
+    }
+
+    /// Test report: compose had no way to attach a file.
+    #[gpui::test]
+    fn attached_files_go_out_with_the_message(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("plan.pdf"), dir.path().join("photo.jpg"));
+        std::fs::write(&a, b"%PDF").unwrap();
+        std::fs::write(&b, vec![0u8; 3000]).unwrap();
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        let new = center(cx, "new-message");
+        cx.simulate_click(new, Modifiers::none());
+        cx.simulate_input("anna@example.be");
+        let compose = compose_of(&view, cx).unwrap();
+        compose.update(cx, |c, cx| c.add_files([a.clone(), b.clone(), a.clone(), dir.path().to_path_buf()], cx));
+        cx.run_until_parked();
+        assert_eq!(compose.read_with(cx, |c, _| c.files()), [a.clone(), b.clone()], "no doubles, no folders");
+        assert!(cx.debug_bounds("compose-file-1").is_some(), "chips are shown");
+        assert!(cx.debug_bounds("compose-attach").is_some(), "attach button is shown");
+        let remove = center(cx, "compose-remove-file-1");
+        cx.simulate_click(remove, Modifiers::none());
+        cx.simulate_keystrokes("ctrl-enter");
+        match &rec.take()[..] {
+            [Command::Send { draft, .. }] => assert_eq!(draft.files, [a]),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[gpui::test]
