@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use rustle_accounts::Credentials;
 use rustle_domain::{Account, Address, Flags, FolderRole, MessageHeaders};
+use rustle_protocol::smtp::OutgoingMessage;
 use rustle_protocol::{RemoteFolder, RemoteFolderStatus};
 
 use crate::EngineError;
@@ -30,6 +31,8 @@ struct State {
     raw_fetches: u32,
     fail_actions: bool,
     generation: u32,
+    sent: Vec<Vec<u8>>,
+    fail_send: bool,
 }
 
 /// Clone it freely; clones share the same mailbox.
@@ -144,6 +147,25 @@ impl FakeBackend {
         self.state.lock().unwrap().fail_folder = path.map(str::to_string);
     }
 
+    /// Raw messages handed to the fake SMTP server, oldest first.
+    pub fn sent(&self) -> Vec<Vec<u8>> {
+        self.state.lock().unwrap().sent.clone()
+    }
+
+    /// Make the fake SMTP server refuse messages.
+    pub fn fail_send(&self, fail: bool) {
+        self.state.lock().unwrap().fail_send = fail;
+    }
+
+    /// Raw source of a message on the server.
+    pub fn raw(&self, path: &str, uid: u32) -> Option<Vec<u8>> {
+        self.state.lock().unwrap().folders.get(path).and_then(|f| f.raw.get(&uid).cloned())
+    }
+
+    pub fn uids(&self, path: &str) -> Vec<u32> {
+        self.state.lock().unwrap().folders.get(path).map(|f| f.messages.keys().copied().collect()).unwrap_or_default()
+    }
+
     /// Simulate the server closing every open connection (idle timeout).
     pub fn drop_connections(&self) {
         self.state.lock().unwrap().generation += 1;
@@ -200,6 +222,23 @@ impl MailBackend for FakeBackend {
             return Err(EngineError::Auth("fake server rejected login".into()));
         }
         Ok(Box::new(FakeSession { state: self.state.clone(), selected: None, generation: st.generation }))
+    }
+
+    async fn send(
+        &self,
+        _account: &Account,
+        _creds: &Credentials,
+        message: OutgoingMessage,
+    ) -> Result<(), EngineError> {
+        let mut st = self.state.lock().unwrap();
+        if st.reject_login {
+            return Err(EngineError::Auth("fake SMTP rejected login".into()));
+        }
+        if st.fail_send {
+            return Err(EngineError::Server("fake SMTP refused the message".into()));
+        }
+        st.sent.push(message.formatted());
+        Ok(())
     }
 }
 
@@ -300,6 +339,32 @@ impl MailSession for FakeSession {
                 m.flags = Flags::from_imap(names);
             }
         }
+        Ok(())
+    }
+
+    async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), EngineError> {
+        let mut st = self.state.lock().unwrap();
+        if st.fail_actions {
+            return Err(EngineError::Server("simulated append failure".into()));
+        }
+        let f = st.folders.get_mut(path).ok_or_else(|| EngineError::Server(format!("no folder {path}")))?;
+        let h = rustle_protocol::headers::parse(raw);
+        let uid = f.next_uid;
+        f.next_uid += 1;
+        f.raw.insert(uid, raw.to_vec());
+        f.messages.insert(
+            uid,
+            MessageHeaders {
+                uid,
+                subject: h.subject,
+                from: h.from,
+                to: h.to,
+                date: h.date.unwrap_or(0),
+                flags: Flags::from_imap(flags.iter().copied()),
+                size: raw.len() as u32,
+                message_id_header: h.message_id,
+            },
+        );
         Ok(())
     }
 

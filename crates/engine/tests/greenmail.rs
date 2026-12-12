@@ -157,7 +157,9 @@ async fn open_message_and_mark_read_over_real_imap() {
     let body = rustle_protocol::mime::parse_body(&raw);
     assert!(body.text.contains("body text"), "{:?}", body.text);
 
-    pool.set_flags(msg.id, rustle_engine::FlagChange { seen: Some(true), flagged: Some(true) }).await.unwrap();
+    pool.set_flags(msg.id, rustle_engine::FlagChange { seen: Some(true), flagged: Some(true), answered: None })
+        .await
+        .unwrap();
     pool.close_all().await;
 
     // Fetching the body must not have marked it read on its own (PEEK), but STORE did.

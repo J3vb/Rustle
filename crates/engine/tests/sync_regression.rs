@@ -299,8 +299,11 @@ async fn mark_read_reaches_server() {
     let uid = s.server.deliver("INBOX", "Hello", "a@example.com", 100);
     s.sync().await;
     let m = s.first_inbox_message();
-    let flags =
-        s.pool().set_flags(m.id, rustle_engine::FlagChange { seen: Some(true), flagged: Some(true) }).await.unwrap();
+    let flags = s
+        .pool()
+        .set_flags(m.id, rustle_engine::FlagChange { seen: Some(true), flagged: Some(true), answered: None })
+        .await
+        .unwrap();
     assert!(flags.seen && flags.flagged);
     let server = s.server.flags("INBOX", uid).unwrap();
     assert!(server.seen && server.flagged);
@@ -568,6 +571,125 @@ mod account_setup {
             Event::SyncFinished { report, .. } => assert_eq!(report.new_messages, 1),
             other => panic!("{other:?}"),
         }
+        handle.shutdown();
+    }
+}
+
+// ---- Sending ----
+
+mod sending {
+    use super::*;
+    use rustle_domain::OutgoingDraft;
+
+    fn draft(to: &str) -> OutgoingDraft {
+        OutgoingDraft { to: vec![to.into()], subject: "Hello".into(), body: "Hi there".into(), ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn sent_mail_goes_out_and_a_copy_lands_in_sent() {
+        let s = setup();
+        s.sync().await;
+        let report = s.pool().send(s.account.id, draft("anna@example.be")).await.unwrap();
+        assert!(report.saved_copy);
+        let sent = s.server.sent();
+        assert_eq!(sent.len(), 1);
+        let raw = String::from_utf8_lossy(&sent[0]);
+        assert!(raw.contains("To: anna@example.be") && raw.contains("From: Me <me@telenet.be>"), "{raw}");
+        let copies = s.server.uids("Sent");
+        assert_eq!(copies.len(), 1);
+        assert!(s.server.flags("Sent", copies[0]).unwrap().seen);
+        assert_eq!(s.server.raw("Sent", copies[0]).unwrap(), sent[0], "the copy is the exact message sent");
+    }
+
+    #[tokio::test]
+    async fn reply_threads_and_marks_original_answered() {
+        let s = setup();
+        let uid = s.server.deliver("INBOX", "Question", "anna@example.be", 100);
+        s.sync().await;
+        let original = s.first_inbox_message();
+        let mut d = draft("anna@example.be");
+        d.subject = "Re: Question".into();
+        d.in_reply_to = Some(format!("<{uid}.100@fake>"));
+        d.replying_to = Some(original.id);
+        s.pool().send(s.account.id, d).await.unwrap();
+        let raw = String::from_utf8_lossy(&s.server.sent()[0]).into_owned();
+        assert!(raw.contains(&format!("In-Reply-To: <{uid}.100@fake>")), "{raw}");
+        assert!(s.server.flags("INBOX", uid).unwrap().answered);
+        assert!(s.store.message_flags(original.id).unwrap().answered);
+    }
+
+    #[tokio::test]
+    async fn forward_carries_the_attachments() {
+        let s = setup();
+        let raw = b"From: billing@example.com\r\nSubject: Invoice\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nSee attached\r\n--b\r\nContent-Type: application/pdf; name=\"inv.pdf\"\r\nContent-Disposition: attachment; filename=\"inv.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b--\r\n";
+        s.server.deliver_with_raw("INBOX", "Invoice", "billing@example.com", 100, raw.to_vec());
+        s.sync().await;
+        let original = s.first_inbox_message();
+        let mut d = draft("bookkeeper@example.be");
+        d.subject = "Fwd: Invoice".into();
+        d.attachments_from = Some(original.id);
+        s.pool().send(s.account.id, d).await.unwrap();
+        let out = rustle_protocol::mime::all_attachments(&s.server.sent()[0]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].filename, "inv.pdf");
+        assert_eq!(out[0].data, b"%PDF-1.4\n");
+    }
+
+    #[tokio::test]
+    async fn refused_message_saves_no_copy() {
+        let s = setup();
+        s.sync().await;
+        s.server.fail_send(true);
+        assert!(s.pool().send(s.account.id, draft("anna@example.be")).await.is_err());
+        assert!(s.server.uids("Sent").is_empty());
+    }
+
+    #[tokio::test]
+    async fn bad_recipient_is_caught_before_sending() {
+        let s = setup();
+        s.sync().await;
+        let err = s.pool().send(s.account.id, draft("not an address")).await.unwrap_err();
+        assert!(matches!(err, rustle_engine::EngineError::Invalid(_)), "{err:?}");
+        assert!(s.server.sent().is_empty());
+        let mut none = draft("x@y.be");
+        none.to.clear();
+        assert!(s.pool().send(s.account.id, none).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sent_copy_failure_still_counts_as_sent() {
+        let s = setup();
+        s.sync().await;
+        s.server.fail_actions(true);
+        let report = s.pool().send(s.account.id, draft("anna@example.be")).await.unwrap();
+        assert!(!report.saved_copy);
+        assert_eq!(s.server.sent().len(), 1);
+    }
+
+    #[test]
+    fn engine_send_reports_and_resyncs() {
+        let s = setup();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(s.sync());
+        let handle = Engine::start(EngineConfig {
+            store: s.store.clone(),
+            backend: Arc::new(s.server.clone()),
+            credentials: s.creds.clone(),
+            secrets: Arc::new(MemorySecrets::default()),
+            authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+            sync_interval: None,
+            sync_options: SyncOptions::default(),
+        });
+        handle.send(Command::Send { account: s.account.id, draft: draft("anna@example.be") });
+        let mut events = Vec::new();
+        rt.block_on(async {
+            while !matches!(events.last(), Some(Event::SyncFinished { .. } | Event::SendFailed { .. })) {
+                events.push(tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap());
+            }
+        });
+        assert_eq!(events[0], Event::MessageSent { account: s.account.id, saved_copy: true });
+        let sent_folder = s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == "Sent").unwrap();
+        assert_eq!(sent_folder.total, 1, "the copy shows up after the resync");
         handle.shutdown();
     }
 }

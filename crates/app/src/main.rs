@@ -11,6 +11,7 @@ mod input;
 mod layout;
 mod link;
 mod state;
+mod textarea;
 mod theme;
 mod view;
 

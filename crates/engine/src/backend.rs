@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use rustle_accounts::Credentials;
 use rustle_domain::{Account, Flags, MessageHeaders};
+use rustle_protocol::smtp::OutgoingMessage;
 use rustle_protocol::{ImapConnection, RemoteFolder, RemoteFolderStatus};
 
 use crate::EngineError;
@@ -10,6 +11,8 @@ use crate::EngineError;
 #[async_trait]
 pub trait MailBackend: Send + Sync {
     async fn connect(&self, account: &Account, creds: &Credentials) -> Result<Box<dyn MailSession>, EngineError>;
+    /// Hand a message to the account's outgoing (SMTP) server.
+    async fn send(&self, account: &Account, creds: &Credentials, message: OutgoingMessage) -> Result<(), EngineError>;
 }
 
 #[async_trait]
@@ -24,6 +27,7 @@ pub trait MailSession: Send {
     async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, EngineError>;
     /// Flag names are IMAP system flags like `\Seen`.
     async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), EngineError>;
+    async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), EngineError>;
     async fn logout(self: Box<Self>);
 }
 
@@ -36,6 +40,10 @@ impl MailBackend for ImapBackend {
     async fn connect(&self, account: &Account, creds: &Credentials) -> Result<Box<dyn MailSession>, EngineError> {
         let conn = ImapConnection::connect(&account.config.imap, &account.config.username, creds).await?;
         Ok(Box::new(conn))
+    }
+
+    async fn send(&self, account: &Account, creds: &Credentials, message: OutgoingMessage) -> Result<(), EngineError> {
+        Ok(rustle_protocol::smtp::send(&account.config.smtp, &account.config.username, creds, message).await?)
     }
 }
 
@@ -64,6 +72,9 @@ impl MailSession for ImapConnection {
     }
     async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), EngineError> {
         Ok(ImapConnection::store_flags(self, uids, add, remove).await?)
+    }
+    async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), EngineError> {
+        Ok(ImapConnection::append(self, path, raw, flags).await?)
     }
     async fn logout(self: Box<Self>) {
         ImapConnection::logout(*self).await

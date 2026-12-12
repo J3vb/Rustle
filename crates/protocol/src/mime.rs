@@ -1,7 +1,7 @@
 //! Turning a raw message into something readable: text, and a list of attachments.
 
 use mail_parser::{MessageParser, PartKind};
-use rustle_domain::{AttachmentInfo, MessageBody};
+use rustle_domain::{AttachmentInfo, MessageBody, OutgoingAttachment};
 
 const WRAP_WIDTH: usize = 100;
 
@@ -51,6 +51,36 @@ pub fn parse_body(raw: &[u8]) -> MessageBody {
 pub fn attachment_bytes(raw: &[u8], index: usize) -> Option<Vec<u8>> {
     let msg = MessageParser::default().parse(raw)?;
     msg.attachments().nth(index).map(|p| p.decoded().into_owned())
+}
+
+/// All attachments with their bytes, for forwarding.
+pub fn all_attachments(raw: &[u8]) -> Vec<OutgoingAttachment> {
+    let Some(msg) = MessageParser::default().parse(raw) else { return Vec::new() };
+    let infos = parse_body(raw).attachments;
+    msg.attachments()
+        .zip(infos)
+        .map(|(part, info)| OutgoingAttachment {
+            filename: info.filename,
+            mime: info.mime,
+            data: part.decoded().into_owned(),
+        })
+        .collect()
+}
+
+/// Threading headers of a message: its Message-ID and its References chain.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ThreadInfo {
+    pub message_id: Option<String>,
+    pub references: Vec<String>,
+}
+
+pub fn thread_info(raw: &[u8]) -> ThreadInfo {
+    let Some(msg) = MessageParser::default().parse(raw) else { return ThreadInfo::default() };
+    let wrap = |id: &str| format!("<{}>", id.trim_matches(|c| c == '<' || c == '>'));
+    ThreadInfo {
+        message_id: msg.message_id().map(wrap),
+        references: msg.references().map(|l| l.iter().map(wrap).collect()).unwrap_or_default(),
+    }
 }
 
 pub fn html_to_text(html: &str) -> String {
@@ -127,5 +157,29 @@ Content-Type: multipart/mixed; boundary=\"XX\"\r\n\r\n\
     fn junk_does_not_panic() {
         let _ = parse_body(b"");
         let _ = parse_body(&[0xff, 0x00, 0x13]);
+    }
+}
+
+#[cfg(test)]
+mod thread_tests {
+    use super::*;
+
+    #[test]
+    fn thread_headers_are_read() {
+        let raw = b"Message-ID: <abc@x.be>\r\nReferences: <one@x.be> <two@x.be>\r\nSubject: s\r\n\r\nbody\r\n";
+        let t = thread_info(raw);
+        assert_eq!(t.message_id.as_deref(), Some("<abc@x.be>"));
+        assert_eq!(t.references, vec!["<one@x.be>", "<two@x.be>"]);
+        assert_eq!(thread_info(b"Subject: none\r\n\r\n").message_id, None);
+    }
+
+    #[test]
+    fn forwarded_attachments_keep_bytes() {
+        let raw = b"Subject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: application/pdf; name=\"a.pdf\"\r\nContent-Disposition: attachment; filename=\"a.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b--\r\n";
+        let all = all_attachments(raw);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].filename, "a.pdf");
+        assert_eq!(all[0].mime, "application/pdf");
+        assert_eq!(all[0].data, b"%PDF-1.4\n");
     }
 }
