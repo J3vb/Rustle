@@ -368,6 +368,50 @@ impl MailSession for FakeSession {
         Ok(())
     }
 
+    async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), EngineError> {
+        let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
+        let mut st = self.state.lock().unwrap();
+        if st.fail_actions {
+            return Err(EngineError::Server("simulated move failure".into()));
+        }
+        if !st.folders.contains_key(dest) {
+            return Err(EngineError::Server(format!("no folder {dest}")));
+        }
+        let mut moving = Vec::new();
+        {
+            let src = st.folders.get_mut(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
+            for uid in uids {
+                if let Some(m) = src.messages.remove(uid) {
+                    moving.push((m, src.raw.remove(uid)));
+                }
+            }
+        }
+        let dst = st.folders.get_mut(dest).expect("checked above");
+        for (mut m, raw) in moving {
+            m.uid = dst.next_uid;
+            dst.next_uid += 1;
+            if let Some(raw) = raw {
+                dst.raw.insert(m.uid, raw);
+            }
+            dst.messages.insert(m.uid, m);
+        }
+        Ok(())
+    }
+
+    async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), EngineError> {
+        let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
+        let mut st = self.state.lock().unwrap();
+        if st.fail_actions {
+            return Err(EngineError::Server("simulated expunge failure".into()));
+        }
+        let f = st.folders.get_mut(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
+        for uid in uids {
+            f.messages.remove(uid);
+            f.raw.remove(uid);
+        }
+        Ok(())
+    }
+
     async fn logout(self: Box<Self>) {}
 }
 

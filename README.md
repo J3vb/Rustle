@@ -37,6 +37,8 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Esc | discard (asks first if you typed something) |
 | U | mark read / unread |
 | F | flag / unflag |
+| Delete (or Ctrl+D) | move to Trash; inside Trash it deletes for good |
+| M | move to another folder (Esc closes the list). You can also drag a message onto a folder. |
 | Ctrl+` | show or hide the activity log |
 | Ctrl+Q | quit |
 

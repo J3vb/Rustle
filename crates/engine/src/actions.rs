@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rustle_accounts::CredentialSource;
-use rustle_domain::{AccountId, Flags, FolderRole, MessageId, MessageLocation, OutgoingDraft, Provider};
+use rustle_domain::{AccountId, Flags, FolderId, FolderRole, MessageId, MessageLocation, OutgoingDraft, Provider};
 use rustle_storage::Store;
 use tokio::sync::Mutex;
 use tracing::{Instrument, debug, info, info_span, warn};
@@ -262,6 +262,94 @@ impl SessionPool {
                 warn!(error = %e, "could not mark the original as answered");
             }
             Ok(SendReport { saved_copy })
+        }
+        .instrument(span)
+        .await
+    }
+}
+
+/// Where a delete or move goes on the server.
+enum Target {
+    Folder(String),
+    Expunge,
+}
+
+impl SessionPool {
+    /// Move messages to another folder of the same account.
+    pub async fn move_messages(&self, ids: &[MessageId], dest: FolderId) -> Result<AccountId, EngineError> {
+        let dest_folder = self.store.folder(dest)?;
+        self.relocate(ids, dest_folder.account_id, |_| Target::Folder(dest_folder.path.clone())).await
+    }
+
+    /// Delete messages: move them to Trash, or delete for good when they are
+    /// already in Trash or the account has no Trash folder.
+    pub async fn delete_messages(&self, ids: &[MessageId]) -> Result<AccountId, EngineError> {
+        let Some(first) = ids.first() else { return Err(EngineError::Invalid("nothing selected".into())) };
+        let account = self.store.message_location(*first)?.account;
+        let trash = self.store.list_folders(account)?.into_iter().find(|f| f.role == Some(FolderRole::Trash));
+        self.relocate(ids, account, |loc| match &trash {
+            Some(t) if t.id != loc.folder => Target::Folder(t.path.clone()),
+            _ => Target::Expunge,
+        })
+        .await
+    }
+
+    /// Remove the messages from the local list right away, then do the work on the server,
+    /// grouped per folder. Returns the account, which needs a sync afterwards either way.
+    async fn relocate(
+        &self,
+        ids: &[MessageId],
+        account: AccountId,
+        target: impl Fn(&MessageLocation) -> Target,
+    ) -> Result<AccountId, EngineError> {
+        let mut groups: Vec<(MessageLocation, Vec<u32>)> = Vec::new();
+        for id in ids {
+            let loc = self.store.message_location(*id)?;
+            if loc.account != account {
+                return Err(EngineError::Invalid("messages can only move within one account".into()));
+            }
+            match groups.iter_mut().find(|(l, _)| l.folder == loc.folder) {
+                Some((_, uids)) => uids.push(loc.uid),
+                None => {
+                    let uid = loc.uid;
+                    groups.push((loc, vec![uid]));
+                }
+            }
+        }
+        for (loc, uids) in &groups {
+            if let Target::Folder(path) = target(loc)
+                && path == loc.folder_path
+            {
+                continue;
+            }
+            self.store.delete_uids(loc.folder, uids)?;
+        }
+        let span = info_span!("relocate", %account, count = ids.len());
+        async {
+            for (loc, uids) in groups {
+                let t = target(&loc);
+                if matches!(&t, Target::Folder(p) if *p == loc.folder_path) {
+                    continue;
+                }
+                self.run(account, |s| {
+                    let (loc, uids) = (loc.clone(), uids.clone());
+                    let t = match &t {
+                        Target::Folder(p) => Target::Folder(p.clone()),
+                        Target::Expunge => Target::Expunge,
+                    };
+                    Box::pin(async move {
+                        let status = s.select(&loc.folder_path).await?;
+                        check_validity(&loc, status.uid_validity)?;
+                        match t {
+                            Target::Folder(dest) => s.move_messages(&uids, &dest).await,
+                            Target::Expunge => s.expunge_messages(&uids).await,
+                        }
+                    })
+                })
+                .await?;
+                info!(from = %loc.folder_path, count = uids.len(), "messages relocated");
+            }
+            Ok(account)
         }
         .instrument(span)
         .await

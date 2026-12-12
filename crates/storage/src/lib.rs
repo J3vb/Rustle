@@ -192,6 +192,19 @@ impl Store {
         Ok(folders)
     }
 
+    /// One folder by id, with its counts.
+    pub fn folder(&self, id: FolderId) -> Result<Folder> {
+        let account: i64 = self
+            .conn()
+            .query_row("SELECT account_id FROM folders WHERE id = ?1", [id.0], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        self.list_folders(AccountId(account))?
+            .into_iter()
+            .find(|f| f.id == id)
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))
+    }
+
     pub fn folder_sync_state(&self, folder: FolderId) -> Result<FolderSyncState> {
         let conn = self.conn();
         let uid_validity: Option<i64> = conn

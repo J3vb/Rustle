@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use rustle_domain::{Account, AccountId, Folder, FolderId, FolderRole, MessageBody, MessageId, MessageSummary};
 use rustle_engine::{Command, Event, FlagChange};
 use rustle_storage::Store;
-use tracing::{debug, error};
+use tracing::{debug, error, info};
 
 /// How many messages the list loads. Paging comes later.
 pub const MESSAGE_PAGE: u32 = 500;
@@ -235,6 +235,64 @@ impl MailState {
         }]
     }
 
+    /// Delete the selected message: it leaves the list now and the next one is selected.
+    pub fn delete_selected(&mut self) -> Vec<Command> {
+        let Some(ix) = self.selected_message else { return Vec::new() };
+        let id = self.messages[ix].id;
+        self.take_out(&[id]);
+        info!(message = id.0, "delete requested");
+        vec![Command::Delete(vec![id])]
+    }
+
+    /// Move messages to another folder. Messages already in that folder are skipped.
+    pub fn move_messages(&mut self, ids: &[MessageId], to: FolderId) -> Vec<Command> {
+        if self.selected_folder == Some(to) || ids.is_empty() {
+            return Vec::new();
+        }
+        if !self.move_targets().iter().any(|f| f.id == to) {
+            self.status = Status::Error("Messages can only move between folders of the same account".into());
+            return Vec::new();
+        }
+        self.take_out(ids);
+        info!(count = ids.len(), %to, "move requested");
+        vec![Command::Move { messages: ids.to_vec(), to }]
+    }
+
+    pub fn move_selected(&mut self, to: FolderId) -> Vec<Command> {
+        let Some(id) = self.selected().map(|m| m.id) else { return Vec::new() };
+        self.move_messages(&[id], to)
+    }
+
+    /// Folders the selected message can be moved to: the other folders of its account.
+    pub fn move_targets(&self) -> Vec<Folder> {
+        let Some(current) = self.selected_folder else { return Vec::new() };
+        self.accounts
+            .iter()
+            .find(|t| t.folders.iter().any(|f| f.id == current))
+            .map(|t| t.folders.iter().filter(|f| f.id != current).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Remove messages from the visible list, keeping the selection on the row that
+    /// takes the place of the first removed one.
+    fn take_out(&mut self, ids: &[MessageId]) {
+        let selected = self.selected_message;
+        let first_removed = self.messages.iter().position(|m| ids.contains(&m.id));
+        self.messages.retain(|m| !ids.contains(&m.id));
+        let showing = match &self.body {
+            BodyView::Ready(id, _) | BodyView::Loading(id) | BodyView::Failed(id, _) => Some(*id),
+            BodyView::Nothing => None,
+        };
+        if showing.is_some_and(|id| ids.contains(&id)) {
+            self.body = BodyView::Nothing;
+        }
+        self.selected_message = match (selected, first_removed) {
+            _ if self.messages.is_empty() => None,
+            (Some(sel), Some(_)) => Some(sel.min(self.messages.len() - 1)),
+            (sel, _) => sel,
+        };
+    }
+
     /// Update the list and the folder's unread count right away, before the server answers.
     fn set_local_seen(&mut self, ix: usize, seen: bool) {
         let m = &mut self.messages[ix];
@@ -349,6 +407,15 @@ impl MailState {
             }
             Event::SendFailed { error, .. } => {
                 self.status = Status::Error(format!("Not sent: {error}"));
+            }
+            Event::Relocated { count, .. } => {
+                let noun = if *count == 1 { "message" } else { "messages" };
+                self.status = Status::Ok(format!("Moved {count} {noun}"));
+                self.refresh_counts();
+            }
+            Event::RelocateFailed { error } => {
+                self.status = Status::Error(format!("Could not move or delete: {error}"));
+                self.reload();
             }
         }
         if !self.syncing.is_empty() {
@@ -585,5 +652,89 @@ mod tests {
         s.apply_event(&Event::FlagsUpdated { message: id, flags: Flags::default() });
         assert!(!s.selected().unwrap().flags.seen);
         assert_eq!(s.total_unread(), 2);
+    }
+
+    #[test]
+    fn delete_takes_the_message_out_and_selects_the_next() {
+        let (store, _, inbox, _) = store_with_mail();
+        store.upsert_messages(inbox, &[headers(3, 30)]).unwrap();
+        let mut s = MailState::new(store);
+        s.select_message(0);
+        let first = s.messages[0].id;
+        let next = s.messages[1].id;
+        assert_eq!(s.delete_selected(), vec![Command::Delete(vec![first])]);
+        assert_eq!(s.messages.len(), 2);
+        assert_eq!(s.selected().unwrap().id, next);
+        s.select_last();
+        s.delete_selected();
+        assert_eq!(s.selected_message, Some(0), "last row deleted: selection moves up");
+        s.delete_selected();
+        assert_eq!(s.selected_message, None);
+        assert!(s.delete_selected().is_empty());
+    }
+
+    #[test]
+    fn deleting_the_open_message_clears_the_reading_pane() {
+        let (store, _, _, _) = store_with_mail();
+        let mut s = MailState::new(store);
+        s.select_message(0);
+        s.open_selected();
+        assert_ne!(s.body, BodyView::Nothing);
+        s.delete_selected();
+        assert_eq!(s.body, BodyView::Nothing);
+    }
+
+    #[test]
+    fn move_targets_are_the_other_folders_of_the_account() {
+        let (store, _, inbox, sent) = store_with_mail();
+        let other = store.insert_account(&preset(Provider::Telenet, "you@telenet.be", "You")).unwrap();
+        store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let mut s = MailState::new(store);
+        s.select_folder(inbox);
+        let targets: Vec<_> = s.move_targets().iter().map(|f| f.id).collect();
+        assert_eq!(targets, vec![sent]);
+        let elsewhere = s.accounts[1].folders[0].id;
+        s.select_message(0);
+        assert!(s.move_selected(elsewhere).is_empty());
+        assert!(matches!(s.status, Status::Error(_)));
+        assert_eq!(s.messages.len(), 2);
+    }
+
+    #[test]
+    fn move_sends_command_but_not_into_the_same_folder() {
+        let (store, _, inbox, sent) = store_with_mail();
+        let mut s = MailState::new(store);
+        s.select_message(1);
+        assert!(s.move_selected(inbox).is_empty());
+        let id = s.messages[1].id;
+        assert_eq!(s.move_selected(sent), vec![Command::Move { messages: vec![id], to: sent }]);
+        assert_eq!(s.messages.len(), 1);
+        assert_eq!(s.selected_message, Some(0));
+    }
+
+    #[test]
+    fn dragging_an_unselected_row_keeps_the_selection() {
+        let (store, _, inbox, sent) = store_with_mail();
+        store.upsert_messages(inbox, &[headers(3, 30)]).unwrap();
+        let mut s = MailState::new(store);
+        s.select_message(2);
+        let kept = s.messages[2].id;
+        let dragged = s.messages[0].id;
+        s.move_messages(&[dragged], sent);
+        assert_eq!(s.selected().unwrap().id, kept);
+    }
+
+    #[test]
+    fn relocate_events_set_status_and_failure_restores_list() {
+        let (store, acc, _, _) = store_with_mail();
+        let mut s = MailState::new(store);
+        s.select_message(0);
+        s.delete_selected();
+        s.apply_event(&Event::Relocated { account: acc, count: 1 });
+        assert_eq!(s.status, Status::Ok("Moved 1 message".into()));
+        // The engine never removed it locally in this test, so a failure brings it back.
+        s.apply_event(&Event::RelocateFailed { error: "offline".into() });
+        assert!(matches!(&s.status, Status::Error(e) if e.contains("offline")));
+        assert_eq!(s.messages.len(), 2);
     }
 }

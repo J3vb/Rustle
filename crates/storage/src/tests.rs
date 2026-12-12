@@ -216,3 +216,13 @@ fn message_location_and_flags() {
     assert!(store.message_flags(id).unwrap().seen);
     assert!(matches!(store.message_location(MessageId(999)), Err(StoreError::NotFound(_))));
 }
+
+#[test]
+fn folder_by_id() {
+    let s = Store::open_in_memory().unwrap();
+    let acc = s.insert_account(&sample_config("a@b.be")).unwrap();
+    let f = s.upsert_folder(acc, "Archive", Some("/"), None).unwrap();
+    let got = s.folder(f).unwrap();
+    assert_eq!((got.path.as_str(), got.account_id), ("Archive", acc));
+    assert!(s.folder(FolderId(999)).is_err());
+}

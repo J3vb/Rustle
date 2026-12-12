@@ -34,6 +34,8 @@ pub struct RemoteFolderStatus {
 pub struct ImapConnection {
     session: async_imap::Session<MaybeTls>,
     host: String,
+    /// (MOVE, UIDPLUS) support, asked once per connection.
+    caps: Option<(bool, bool)>,
 }
 
 struct XOAuth2(String);
@@ -80,7 +82,7 @@ impl ImapConnection {
                 .map_err(|(e, _)| ProtocolError::Auth(e.to_string()))?,
         };
         info!("IMAP logged in");
-        Ok(Self { session, host: server.host.clone() })
+        Ok(Self { session, host: server.host.clone(), caps: None })
     }
 
     #[instrument(skip(self), fields(host = %self.host))]
@@ -182,6 +184,64 @@ impl ImapConnection {
                 .await?;
         }
         debug!(?add, ?remove, "flags stored");
+        Ok(())
+    }
+
+    async fn caps(&mut self) -> Result<(bool, bool), ProtocolError> {
+        if let Some(c) = self.caps {
+            return Ok(c);
+        }
+        let caps = self.session.capabilities().await?;
+        let c = (caps.has_str("MOVE"), caps.has_str("UIDPLUS"));
+        debug!(r#move = c.0, uidplus = c.1, "server capabilities");
+        self.caps = Some(c);
+        Ok(c)
+    }
+
+    /// Move messages from the selected folder to `dest`. Uses MOVE when the
+    /// server has it, otherwise copy, mark deleted and expunge.
+    #[instrument(skip(self, uids), fields(host = %self.host, count = uids.len()))]
+    pub async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), ProtocolError> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        let (has_move, _) = self.caps().await?;
+        for chunk in uids.chunks(500) {
+            let set = uidset::format(chunk);
+            if has_move {
+                self.session.uid_mv(&set, dest).await?;
+            } else {
+                self.session.uid_copy(&set, dest).await?;
+                self.expunge_messages(chunk).await?;
+            }
+        }
+        debug!(has_move, "messages moved");
+        Ok(())
+    }
+
+    /// Delete messages in the selected folder for good.
+    #[instrument(skip(self, uids), fields(host = %self.host, count = uids.len()))]
+    pub async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), ProtocolError> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        let (_, uidplus) = self.caps().await?;
+        let set = uidset::format(uids);
+        let _: Vec<Fetch> = self.session.uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect().await?;
+        if uidplus {
+            let _: Vec<_> = self.session.uid_expunge(&set).await?.try_collect().await?;
+        } else {
+            let _: Vec<_> = self.session.expunge().await?.try_collect().await?;
+        }
+        debug!(uidplus, "messages expunged");
+        Ok(())
+    }
+
+    /// Create a folder on the server.
+    #[instrument(skip(self), fields(host = %self.host))]
+    pub async fn create_folder(&mut self, path: &str) -> Result<(), ProtocolError> {
+        self.session.create(path).await?;
+        debug!("folder created");
         Ok(())
     }
 
