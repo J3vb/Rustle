@@ -207,6 +207,7 @@ fn engine_runs_sync_on_command_and_reports_events() {
         authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
         sync_interval: None,
         sync_options: SyncOptions::default(),
+        updates: None,
     });
     handle.send(Command::SyncAll);
 
@@ -237,6 +238,7 @@ fn sync_timer_does_not_fire_at_startup() {
         authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
         sync_interval: Some(Duration::from_millis(400)),
         sync_options: SyncOptions::default(),
+        updates: None,
     });
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     let early = rt.block_on(async { tokio::time::timeout(Duration::from_millis(150), handle.events.recv()).await });
@@ -261,6 +263,7 @@ fn engine_reports_auth_failure_as_needs_sign_in() {
         authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
         sync_interval: None,
         sync_options: SyncOptions::default(),
+        updates: None,
     });
     handle.send(Command::SyncAccount(s.account.id));
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
@@ -415,6 +418,7 @@ fn engine_fetch_body_and_set_flags_send_events() {
         authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
         sync_interval: None,
         sync_options: SyncOptions::default(),
+        updates: None,
     });
     let next = || {
         rt.block_on(async {
@@ -608,6 +612,7 @@ mod account_setup {
             authorizer: Arc::new(FakeAuthorizer { refuse: false }),
             sync_interval: None,
             sync_options: SyncOptions::default(),
+            updates: None,
         });
         handle.send(Command::AddAccount { config: telenet(), password: Some(Secret::new("pw")) });
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
@@ -767,6 +772,7 @@ mod sending {
             authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
             sync_interval: None,
             sync_options: SyncOptions::default(),
+            updates: None,
         });
         s.server.take_examined();
         handle.send(Command::Send { account: s.account.id, draft: draft("anna@example.be") });
@@ -910,6 +916,7 @@ mod relocate {
             authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
             sync_interval: None,
             sync_options: SyncOptions::default(),
+            updates: None,
         });
         s.server.take_examined();
         handle.send(Command::Delete(vec![m.id]));
@@ -977,6 +984,7 @@ mod search {
             authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
             sync_interval: None,
             sync_options: SyncOptions::default(),
+            updates: None,
         });
         let mut found = false;
         for _ in 0..100 {
@@ -1050,6 +1058,7 @@ mod pictures {
             authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
             sync_interval: None,
             sync_options: SyncOptions::default(),
+            updates: None,
         });
         handle.send(Command::FetchImages { message: m.id, urls: vec!["https://img.x.be/a.png".into()] });
         let ev = rt.block_on(async {

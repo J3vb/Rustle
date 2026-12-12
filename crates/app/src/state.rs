@@ -48,6 +48,19 @@ pub fn attachment_key(index: usize) -> String {
     format!("attachment:{index}")
 }
 
+/// Where an update stands, as the status bar shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Update {
+    #[default]
+    None,
+    Available(String),
+    Downloading(String),
+    Ready {
+        version: String,
+        path: std::path::PathBuf,
+    },
+}
+
 pub struct MailState {
     store: Store,
     pub accounts: Vec<AccountTree>,
@@ -67,6 +80,7 @@ pub struct MailState {
     /// An unread message that was opened: it becomes read once it stayed open for
     /// a moment (see `mark_read_if_still_open`), not while arrowing past it.
     pub read_later: Option<MessageId>,
+    pub update: Update,
     /// Deleting from Trash is for good, so the first Delete press only asks.
     confirm_delete: Option<MessageId>,
     /// Commands that came out of handling an engine event; the view sends them.
@@ -91,6 +105,7 @@ impl MailState {
             pictures_unblocked: None,
             confirm_delete: None,
             read_later: None,
+            update: Update::None,
             pending: Vec::new(),
             syncing: HashSet::new(),
         };
@@ -263,6 +278,14 @@ impl MailState {
         }
         self.read_later = (!seen).then_some(id);
         cmds
+    }
+
+    /// The user clicked "Download" on an available update.
+    pub fn download_update(&mut self) -> Vec<Command> {
+        let Update::Available(v) = &self.update else { return Vec::new() };
+        info!(version = %v, "update download requested");
+        self.update = Update::Downloading(v.clone());
+        vec![Command::DownloadUpdate]
     }
 
     /// Mark the message read if it is still the open one and still unread.
@@ -541,6 +564,22 @@ impl MailState {
                 self.reload();
             }
             Event::FoldersRefreshed { .. } => self.reload(),
+            Event::UpdateAvailable { version } => {
+                // A newer check never undoes a download in progress or done.
+                if matches!(self.update, Update::None | Update::Available(_)) {
+                    self.update = Update::Available(version.clone());
+                }
+            }
+            Event::UpdateReady { version, path } => {
+                self.update = Update::Ready { version: version.clone(), path: path.clone() };
+                self.status = Status::Ok(format!("Rustle {version} is downloaded. Restart to update."));
+            }
+            Event::UpdateFailed { error } => {
+                if let Update::Downloading(v) = &self.update {
+                    self.update = Update::Available(v.clone());
+                }
+                self.status = Status::Error(format!("Update: {error}"));
+            }
             Event::SyncFailed { account, error, needs_sign_in } => {
                 self.syncing.remove(account);
                 self.set_sign_in(*account, *needs_sign_in);

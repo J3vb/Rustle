@@ -1,0 +1,38 @@
+name: Release
+
+# Push a tag like v0.2.0 to publish rustle.exe on GitHub Releases. Installed
+# copies of Rustle find it there and offer the update.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Build and publish (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tag must match the version in Cargo.toml
+        shell: bash
+        run: |
+          want="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          if [ "$want" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml ($want)"; exit 1
+          fi
+      - run: cargo test --workspace
+      - run: cargo build --release -p rustle-app
+      - name: Checksum
+        shell: bash
+        run: |
+          cp target/release/rustle.exe rustle.exe
+          sha256sum rustle.exe > rustle.exe.sha256
+          cat rustle.exe.sha256
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" rustle.exe rustle.exe.sha256 --title "Rustle ${GITHUB_REF_NAME#v}" --generate-notes

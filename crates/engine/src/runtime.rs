@@ -20,6 +20,8 @@ use crate::sync::{SyncOptions, SyncReport, sync_account, sync_some_folders};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     SyncAll,
+    /// Download the newer version that `UpdateAvailable` announced.
+    DownloadUpdate,
     SyncAccount(AccountId),
     /// Download a message's full content so it can be shown.
     FetchBody(MessageId),
@@ -62,6 +64,7 @@ impl Command {
     pub fn summary(&self) -> String {
         match self {
             Command::SyncAll => "SyncAll".into(),
+            Command::DownloadUpdate => "DownloadUpdate".into(),
             Command::SyncAccount(a) => format!("SyncAccount {a}"),
             Command::FetchBody(m) => format!("FetchBody message={}", m.0),
             Command::SetFlags { message, change } => format!("SetFlags message={} {change:?}", message.0),
@@ -97,6 +100,18 @@ pub enum Event {
         account: AccountId,
         error: String,
         needs_sign_in: bool,
+    },
+    /// A newer Rustle is published. Nothing is downloaded until `DownloadUpdate`.
+    UpdateAvailable {
+        version: String,
+    },
+    /// The newer Rustle is downloaded and checked; it installs on restart.
+    UpdateReady {
+        version: String,
+        path: std::path::PathBuf,
+    },
+    UpdateFailed {
+        error: String,
     },
     /// Some folders of the account were synced after a move, delete or send.
     FoldersRefreshed {
@@ -164,6 +179,8 @@ pub struct EngineConfig {
     /// Sync every account on this interval. `None` means only on request.
     pub sync_interval: Option<Duration>,
     pub sync_options: SyncOptions,
+    /// Look for new Rustle versions. `None` turns auto-update off (tests, demo, dev builds).
+    pub updates: Option<crate::update::UpdateConfig>,
 }
 
 pub struct EngineHandle {
@@ -242,6 +259,21 @@ impl Engine {
                 warn!(error = %e, "search indexing stopped");
             }
         });
+        if let Some(updates) = self.cfg.updates.clone() {
+            let events = self.events.clone();
+            tokio::spawn(async move {
+                loop {
+                    match crate::update::find(&crate::update::WebGet, &updates).await {
+                        Ok(Some(offer)) => {
+                            let _ = events.send(Event::UpdateAvailable { version: offer.version }).await;
+                        }
+                        Ok(None) => {}
+                        Err(e) => warn!(error = %e, "update check failed"),
+                    }
+                    tokio::time::sleep(updates.interval).await;
+                }
+            });
+        }
         let mut ticker = self.cfg.sync_interval.map(|d| {
             // The app asks for a sync at startup itself, so the first tick waits a full period.
             let mut t = tokio::time::interval_at(tokio::time::Instant::now() + d, d);
@@ -271,6 +303,22 @@ impl Engine {
                     Err(e) => error!(error = %e, "could not list accounts"),
                 },
                 Command::SyncAccount(id) => self.clone().spawn_sync(id),
+                Command::DownloadUpdate => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let ev = match &me.cfg.updates {
+                            None => Event::UpdateFailed { error: "updates are off in this build".into() },
+                            Some(cfg) => match crate::update::download(&crate::update::WebGet, cfg).await {
+                                Ok(r) => Event::UpdateReady { version: r.version, path: r.path },
+                                Err(e) => {
+                                    warn!(error = %e, "update download failed");
+                                    Event::UpdateFailed { error: e.to_string() }
+                                }
+                            },
+                        };
+                        let _ = me.events.send(ev).await;
+                    });
+                }
                 Command::AddAccount { config, password } => {
                     let me = self.clone();
                     tokio::spawn(async move {

@@ -10,6 +10,7 @@ mod attachments;
 mod compose;
 mod compose_logic;
 mod input;
+mod installer;
 mod layout;
 mod link;
 mod pdf;
@@ -83,6 +84,21 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Auto-update only for release builds on Windows (that is what GitHub Releases
+/// publish). Set RUSTLE_NO_UPDATE=1 to turn it off.
+fn update_config(paths: &AppPaths) -> Option<rustle_engine::update::UpdateConfig> {
+    if !cfg!(windows) || cfg!(debug_assertions) || std::env::var_os("RUSTLE_NO_UPDATE").is_some() {
+        tracing::info!("auto-update is off for this build");
+        return None;
+    }
+    Some(rustle_engine::update::UpdateConfig {
+        current_version: env!("CARGO_PKG_VERSION").into(),
+        releases_url: rustle_engine::update::RELEASES_URL.into(),
+        dir: paths.data_dir.join("updates"),
+        interval: Duration::from_secs(24 * 60 * 60),
+    })
+}
+
 fn real_setup(paths: &AppPaths) -> Result<(Store, EngineConfig)> {
     let store = Store::open(paths.db_path())?;
     let oauth = OAuthClients::load(&paths.oauth_clients())?;
@@ -95,6 +111,7 @@ fn real_setup(paths: &AppPaths) -> Result<(Store, EngineConfig)> {
         authorizer: Arc::new(BrowserAuthorizer::new(oauth).with_config_path(paths.oauth_clients())),
         sync_interval: Some(Duration::from_secs(5 * 60)),
         sync_options: SyncOptions::default(),
+        updates: update_config(paths),
     };
     Ok((store, cfg))
 }
@@ -115,6 +132,7 @@ fn demo_setup() -> Result<(Store, EngineConfig)> {
         authorizer: Arc::new(FakeAuthorizer { refuse: false }),
         sync_interval: Some(Duration::from_secs(30)),
         sync_options: SyncOptions::default(),
+        updates: None,
     };
     Ok((store, cfg))
 }
