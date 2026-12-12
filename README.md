@@ -27,7 +27,7 @@ cargo run -p rustle-app
 
 Adding an account: pick Gmail, Outlook or IMAP / SMTP and type your address. For IMAP / SMTP accounts, known providers are filled in for you; for others, type your provider's server names. Rustle checks the login before saving anything. Passwords go to Windows Credential Manager, never to disk or logs. Click an account's name in the sidebar to sign in again or remove it.
 
-Gmail and Outlook use your browser to sign in, and need a one-time setup first (an `oauth_clients.toml` file): see [docs/oauth-setup.md](docs/oauth-setup.md).
+Gmail and Outlook use your browser to sign in. Released builds come with Rustle's own sign-in ids, so there is nothing to set up. Gmail can also use an app password instead (pick **Use an app password** on the Gmail tab). If you build Rustle yourself, or want to use your own ids, see [docs/oauth-setup.md](docs/oauth-setup.md).
 
 There is also a command-line tool, `rustle-cli`, for scripting and debugging (`cargo run -p rustle-cli -- --help`).
 

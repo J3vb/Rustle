@@ -43,7 +43,12 @@ pub struct Values {
     pub imap_port: String,
     pub smtp_host: String,
     pub smtp_port: String,
+    /// Gmail tab: sign in with a Google app password instead of the browser.
+    pub app_password: bool,
 }
+
+/// Where people create a Gmail app password.
+pub const GMAIL_APP_PASSWORDS: &str = "https://myaccount.google.com/apppasswords";
 
 /// Settings Rustle already knows for this address, so no server fields are needed.
 pub fn known_settings(email: &str) -> Option<AccountConfig> {
@@ -88,7 +93,13 @@ pub fn build_config(kind: Kind, v: &Values) -> Result<AccountConfig, String> {
     }
     let name = if v.name.trim().is_empty() { email.to_string() } else { v.name.trim().to_string() };
     let cfg = match kind {
-        Kind::Gmail => preset(Provider::Gmail, email, &name),
+        Kind::Gmail => {
+            let mut c = preset(Provider::Gmail, email, &name);
+            if v.app_password {
+                c.auth = AuthKind::Password;
+            }
+            c
+        }
         Kind::Outlook => preset(Provider::Microsoft, email, &name),
         Kind::Imap => match known_settings(email) {
             Some(mut c) => {
@@ -116,7 +127,11 @@ pub fn build_config(kind: Kind, v: &Values) -> Result<AccountConfig, String> {
             }
         },
     };
-    let password = Secret::new(v.password.clone());
+    let typed = if kind == Kind::Gmail && v.app_password { v.password.replace(' ', "") } else { v.password.clone() };
+    let password = Secret::new(typed);
+    if kind == Kind::Gmail && v.app_password && password.expose().is_empty() {
+        return Err("Enter the 16-letter app password from your Google account.".into());
+    }
     rustle_engine::setup::validate(&cfg, (cfg.auth == AuthKind::Password).then_some(&password))?;
     Ok(cfg)
 }
@@ -149,6 +164,8 @@ pub struct AccountForm {
     smtp_port: Entity<TextInput>,
     pub busy: bool,
     pub error: Option<String>,
+    /// Gmail tab: use an app password instead of signing in through the browser.
+    pub app_password: bool,
     confirm_remove: bool,
     /// Server fields the user edited; those are no longer filled in automatically.
     servers_touched: bool,
@@ -198,6 +215,7 @@ impl AccountForm {
             smtp_port,
             busy: false,
             error: None,
+            app_password: false,
             confirm_remove: false,
             servers_touched: false,
             suggested: Default::default(),
@@ -224,6 +242,7 @@ impl AccountForm {
             imap_port: t(&self.imap_port),
             smtp_host: t(&self.smtp_host),
             smtp_port: t(&self.smtp_port),
+            app_password: self.app_password,
         }
     }
 
@@ -255,9 +274,15 @@ impl AccountForm {
         cx.notify();
     }
 
+    pub fn set_app_password(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.app_password = on;
+        self.error = None;
+        cx.notify();
+    }
+
     fn uses_password(&self) -> bool {
         match &self.mode {
-            Mode::Add => self.kind == Kind::Imap,
+            Mode::Add => self.kind == Kind::Imap || (self.kind == Kind::Gmail && self.app_password),
             Mode::Existing { auth, .. } => *auth == AuthKind::Password,
         }
     }
@@ -267,7 +292,8 @@ impl AccountForm {
             return;
         }
         let v = self.values(cx);
-        let password = self.uses_password().then(|| Secret::new(v.password.clone()));
+        let typed = if self.app_password { v.password.replace(' ', "") } else { v.password.clone() };
+        let password = self.uses_password().then(|| Secret::new(typed));
         let cmd = match &self.mode {
             Mode::Add => match build_config(self.kind, &v) {
                 Ok(config) => Command::AddAccount { config, password },
@@ -469,11 +495,36 @@ impl Render for AccountForm {
                             }
                         }
                     }
-                    Kind::Gmail | Kind::Outlook => {
-                        let who = if self.kind == Kind::Gmail { "Google" } else { "Microsoft" };
-                        body = body.child(div().text_xs().text_color(Theme::muted()).child(format!(
-                            "Your browser opens so you can sign in with {who}. Rustle never sees your password."
-                        )));
+                    Kind::Gmail => {
+                        body = body.child(
+                            div()
+                                .flex()
+                                .gap(px(6.))
+                                .child(
+                                    tab("gmail-browser", "Sign in with Google", !self.app_password)
+                                        .on_click(cx.listener(|t, _, _, cx| t.set_app_password(false, cx))),
+                                )
+                                .child(
+                                    tab("gmail-app-password", "Use an app password", self.app_password)
+                                        .on_click(cx.listener(|t, _, _, cx| t.set_app_password(true, cx))),
+                                ),
+                        );
+                        if self.app_password {
+                            body = body.child(label("App password", self.password.clone())).child(
+                                div().text_xs().text_color(Theme::muted()).child(format!(
+                                    "Create one at {GMAIL_APP_PASSWORDS} (needs 2-step verification). Rustle connects to imap.gmail.com and smtp.gmail.com."
+                                )),
+                            );
+                        } else {
+                            body = body.child(div().text_xs().text_color(Theme::muted()).child(
+                                "Your browser opens so you can sign in with Google. Rustle never sees your password.",
+                            ));
+                        }
+                    }
+                    Kind::Outlook => {
+                        body = body.child(div().text_xs().text_color(Theme::muted()).child(
+                            "Your browser opens so you can sign in with Microsoft. Rustle never sees your password.",
+                        ));
                     }
                 }
             }
@@ -514,7 +565,7 @@ impl Render for AccountForm {
         }
 
         let primary = match (&self.mode, self.kind) {
-            (Mode::Add, Kind::Imap) => "Add account",
+            (Mode::Add, _) if self.uses_password() => "Add account",
             (Mode::Add, _) => "Sign in and add",
             (Mode::Existing { .. }, _) => "Sign in again",
         };
@@ -642,6 +693,22 @@ mod tests {
         assert!(build_config(Kind::Imap, &v).unwrap_err().contains("port"));
         v.imap_port = "143".into();
         assert!(build_config(Kind::Imap, &v).unwrap_err().contains("993"));
+    }
+
+    #[test]
+    fn gmail_app_password_uses_plain_login_on_gmail_servers() {
+        let mut v = values("me@gmail.com", "abcd efgh ijkl mnop");
+        v.app_password = true;
+        let c = build_config(Kind::Gmail, &v).unwrap();
+        assert_eq!(c.provider, Provider::Gmail);
+        assert_eq!(c.auth, AuthKind::Password);
+        assert_eq!(c.imap.host, "imap.gmail.com");
+        assert_eq!(c.imap.port, 993);
+        assert_eq!(c.smtp.host, "smtp.gmail.com");
+        assert_eq!(c.username, "me@gmail.com");
+
+        v.password = "   ".into();
+        assert!(build_config(Kind::Gmail, &v).unwrap_err().contains("app password"));
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! OAuth2 sign-in for Gmail and Microsoft, using the "installed app" flow:
 //! open the browser, catch the redirect on a local port, swap the code for tokens.
 //!
-//! Client ids are not in the source. Put them in `oauth_clients.toml` in the
-//! config folder (see `docs/oauth-setup.md`).
+//! Client ids are not in the source. Release builds get Rustle's own ids at
+//! build time from CI secrets (see `OAuthClients::built_in`). Anyone can use
+//! their own instead by putting them in `oauth_clients.toml` in the config
+//! folder (see `docs/oauth-setup.md`); that file wins over the built-in ids.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -64,6 +66,47 @@ impl OAuthClients {
 
     pub fn parse(text: &str) -> Result<Self, OAuthError> {
         toml::from_str(text).map_err(|e| OAuthError::Config(e.to_string()))
+    }
+
+    /// Rustle's own client ids, baked in when the release is built. Empty in
+    /// local builds unless these variables are set while compiling.
+    pub fn built_in() -> Self {
+        Self::from_build_values(
+            option_env!("RUSTLE_GOOGLE_CLIENT_ID"),
+            option_env!("RUSTLE_GOOGLE_CLIENT_SECRET"),
+            option_env!("RUSTLE_MICROSOFT_CLIENT_ID"),
+        )
+    }
+
+    fn from_build_values(google_id: Option<&str>, google_secret: Option<&str>, microsoft_id: Option<&str>) -> Self {
+        // An unset GitHub secret arrives as an empty string.
+        let filled = |v: Option<&str>| v.map(str::trim).filter(|v| !v.is_empty()).map(String::from);
+        Self {
+            google: filled(google_id).map(|client_id| ClientConfig { client_id, client_secret: filled(google_secret) }),
+            microsoft: filled(microsoft_id).map(|client_id| ClientConfig { client_id, client_secret: None }),
+        }
+    }
+
+    /// Each provider set here wins; the others come from `defaults`.
+    pub fn or(self, defaults: Self) -> Self {
+        Self { google: self.google.or(defaults.google), microsoft: self.microsoft.or(defaults.microsoft) }
+    }
+
+    /// The user's `oauth_clients.toml`, filled up with the built-in ids.
+    pub fn load_with_built_in(path: &Path) -> Result<Self, OAuthError> {
+        let own = Self::load(path)?;
+        let built_in = Self::built_in();
+        let source = |own: bool, built: bool| match (own, built) {
+            (true, _) => "oauth_clients.toml",
+            (false, true) => "built-in",
+            (false, false) => "none",
+        };
+        info!(
+            google = source(own.google.is_some(), built_in.google.is_some()),
+            microsoft = source(own.microsoft.is_some(), built_in.microsoft.is_some()),
+            "OAuth clients ready"
+        );
+        Ok(own.or(built_in))
     }
 
     pub fn provider(&self, provider: Provider) -> Result<OAuthProvider, OAuthError> {
@@ -318,6 +361,39 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let empty = OAuthClients::load(&dir.path().join("missing.toml")).unwrap();
         assert!(matches!(empty.provider(Provider::Gmail), Err(OAuthError::NotConfigured(_))));
+    }
+
+    #[test]
+    fn build_values_ignore_empty_secrets() {
+        let c = OAuthClients::from_build_values(Some(""), Some("s"), Some("  "));
+        assert!(c.google.is_none() && c.microsoft.is_none());
+
+        let c = OAuthClients::from_build_values(Some("g"), Some(""), Some("m"));
+        let g = c.google.unwrap();
+        assert_eq!(g.client_id, "g");
+        assert!(g.client_secret.is_none());
+        assert_eq!(c.microsoft.unwrap().client_id, "m");
+
+        let c = OAuthClients::from_build_values(None, None, None);
+        assert!(c.google.is_none() && c.microsoft.is_none());
+    }
+
+    #[test]
+    fn own_file_wins_over_built_in_per_provider() {
+        let own = OAuthClients::parse("[google]\nclient_id = \"mine\"\n").unwrap();
+        let built = OAuthClients::from_build_values(Some("rustle-g"), Some("x"), Some("rustle-m"));
+        let c = own.or(built);
+        assert_eq!(c.provider(Provider::Gmail).unwrap().client.client_id, "mine");
+        assert_eq!(c.provider(Provider::Microsoft).unwrap().client.client_id, "rustle-m");
+    }
+
+    #[test]
+    fn missing_file_falls_back_to_built_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = OAuthClients::load_with_built_in(&dir.path().join("missing.toml")).unwrap();
+        let built = OAuthClients::built_in();
+        assert_eq!(c.google.map(|g| g.client_id), built.google.map(|g| g.client_id));
+        assert_eq!(c.microsoft.map(|m| m.client_id), built.microsoft.map(|m| m.client_id));
     }
 
     #[test]

@@ -24,7 +24,12 @@ jobs:
             echo "Tag $GITHUB_REF_NAME does not match Cargo.toml ($want)"; exit 1
           fi
       - run: cargo test --workspace
-      - run: cargo build --release -p rustle-app
+      - name: Build
+        run: cargo build --release -p rustle-app
+        env:
+          RUSTLE_GOOGLE_CLIENT_ID: ${{ secrets.RUSTLE_GOOGLE_CLIENT_ID }}
+          RUSTLE_GOOGLE_CLIENT_SECRET: ${{ secrets.RUSTLE_GOOGLE_CLIENT_SECRET }}
+          RUSTLE_MICROSOFT_CLIENT_ID: ${{ secrets.RUSTLE_MICROSOFT_CLIENT_ID }}
       - name: Checksum
         shell: bash
         run: |
