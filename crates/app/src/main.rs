@@ -12,6 +12,7 @@ mod compose_logic;
 mod input;
 mod layout;
 mod link;
+mod pdf;
 mod state;
 mod textarea;
 mod theme;

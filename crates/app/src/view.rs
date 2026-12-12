@@ -154,6 +154,8 @@ pub struct MailView {
     move_menu: bool,
     /// Decoded pictures of the open message, with their size in pixels.
     pictures: HashMap<String, (Arc<gpui::Image>, (f32, f32))>,
+    /// PDF previews of the open message, by attachment index.
+    pdfs: HashMap<(MessageId, usize), PdfView>,
     search: Entity<TextInput>,
     _search_sub: Subscription,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
@@ -236,6 +238,7 @@ impl MailView {
             _compose_sub: None,
             move_menu: false,
             pictures: HashMap::new(),
+            pdfs: HashMap::new(),
             search,
             _search_sub: search_sub,
             pending_focus: None,
@@ -1087,6 +1090,11 @@ impl MailView {
                 );
             }
             col = col.child(chips);
+            for att in body.attachments.iter().filter(|a| is_pdf(a)) {
+                if let Some(preview) = self.render_pdf_preview(id, att, cx) {
+                    col = col.child(preview);
+                }
+            }
             for att in &body.attachments {
                 let Some((img, (w, h))) = self.pictures.get(&crate::state::attachment_key(att.index)) else { continue };
                 // Fit inside 680 x 360 without stretching.
@@ -1152,6 +1160,120 @@ impl MailView {
             let size = imagesize::blob_size(&pic.data).map(|s| (s.width as f32, s.height as f32)).unwrap_or((0., 0.));
             self.pictures.insert(src.clone(), (Arc::new(gpui::Image::from_bytes(format, pic.data.to_vec())), size));
         }
+    }
+
+    /// Start drawing previews for the PDFs of the open message; forget the others.
+    fn sync_pdfs(&mut self, cx: &mut Context<Self>) {
+        let BodyView::Ready(id, body) = &self.state.body else {
+            self.pdfs.clear();
+            return;
+        };
+        let id = *id;
+        self.pdfs.retain(|(m, _), _| *m == id);
+        let wanted: Vec<AttachmentInfo> = body
+            .attachments
+            .iter()
+            .filter(|a| is_pdf(a) && a.size <= crate::pdf::MAX_BYTES && !self.pdfs.contains_key(&(id, a.index)))
+            .cloned()
+            .collect();
+        for att in wanted {
+            self.pdfs.insert((id, att.index), PdfView::Loading);
+            let store = self.state.store().clone();
+            let index = att.index;
+            let task = cx.background_spawn(async move {
+                let raw = store.get_body(id).map_err(|e| e.to_string())?.ok_or("message is not downloaded")?;
+                let data = rustle_protocol::mime::attachment_bytes(&raw, index).ok_or("attachment not found")?;
+                crate::pdf::render_preview(data, PDF_PAGE_W)
+            });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |view, cx| {
+                    let Some(slot) = view.pdfs.get_mut(&(id, index)) else { return };
+                    *slot = match result {
+                        Ok(p) => PdfView::Ready {
+                            pages: p
+                                .pages
+                                .into_iter()
+                                .map(|pg| {
+                                    (
+                                        Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, pg.png)),
+                                        (pg.width, pg.height),
+                                    )
+                                })
+                                .collect(),
+                            total: p.total_pages,
+                        },
+                        Err(e) => {
+                            tracing::warn!(message_id = id.0, error = %e, "PDF preview failed");
+                            PdfView::Failed(e)
+                        }
+                    };
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// A PDF attachment: a bar with its name and an "Open in PDF app" button, then its first pages.
+    fn render_pdf_preview(
+        &self,
+        id: MessageId,
+        att: &AttachmentInfo,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let state = self.pdfs.get(&(id, att.index))?;
+        let ix = att.index;
+        let a = att.clone();
+        let note = match state {
+            PdfView::Loading => "Drawing preview…".to_string(),
+            PdfView::Failed(e) => format!("No preview: {e}"),
+            PdfView::Ready { pages, total } if *total > pages.len() => {
+                format!("Pages 1–{} of {total}. Open it to see the rest.", pages.len())
+            }
+            PdfView::Ready { total, .. } => {
+                if *total == 1 {
+                    "1 page".into()
+                } else {
+                    format!("{total} pages")
+                }
+            }
+        };
+        let bar = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .child(div().text_color(Theme::bright()).child(att.filename.clone()))
+            .child(div().flex_1().min_w_0().truncate().text_color(Theme::muted()).child(note))
+            .child(
+                hint_button(("open-pdf", ix), "Open in PDF app", "")
+                    .debug_selector(move || format!("open-pdf-{ix}"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_attachment(id, a.clone(), cx))),
+            );
+        let mut col = div()
+            .id(("pdf-preview", ix))
+            .debug_selector(move || format!("pdf-preview-{ix}"))
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_2()
+            .pb_3()
+            .child(bar);
+        if let PdfView::Ready { pages, .. } = state {
+            for (n, (img, (w, h))) in pages.iter().enumerate() {
+                col = col.child(
+                    div().flex().child(
+                        div()
+                            .debug_selector(move || format!("pdf-{ix}-page-{n}"))
+                            .border_1()
+                            .border_color(Theme::border())
+                            .child(gpui::img(img.clone()).w(px(*w)).h(px(*h)).object_fit(gpui::ObjectFit::Contain)),
+                    ),
+                );
+            }
+        }
+        Some(col.into_any_element())
     }
 
     fn render_body_line(&self, ix: usize, line: &BodyLine, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -1411,7 +1533,7 @@ fn log_row(e: &LogEntry) -> impl IntoElement {
 }
 
 /// A small text button with its keyboard shortcut shown in mono.
-fn hint_button(id: &'static str, label: &'static str, key: &'static str) -> gpui::Stateful<gpui::Div> {
+fn hint_button(id: impl Into<gpui::ElementId>, label: &'static str, key: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex()
@@ -1435,6 +1557,19 @@ fn app_icon() -> Arc<gpui::Image> {
         Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png.to_vec()))
     })
     .clone()
+}
+
+/// Width of a PDF page in the reading pane.
+const PDF_PAGE_W: f32 = 640.;
+
+enum PdfView {
+    Loading,
+    Ready { pages: Vec<(Arc<gpui::Image>, (f32, f32))>, total: usize },
+    Failed(String),
+}
+
+fn is_pdf(att: &AttachmentInfo) -> bool {
+    att.mime == "application/pdf" || att.filename.to_ascii_lowercase().ends_with(".pdf")
 }
 
 fn image_format(mime: &str) -> Option<gpui::ImageFormat> {
@@ -1501,6 +1636,7 @@ impl Render for MailView {
             window.focus(&handle, cx);
         }
         self.sync_pictures();
+        self.sync_pdfs(cx);
         self.fitted = self.layout.fit(f32::from(window.viewport_size().width));
         let main = div()
             .key_context("MailView")
@@ -1770,6 +1906,33 @@ mod tests {
         assert_eq!(f32::from(preview.size.width), 40.0, "small pictures keep their size");
         assert!(cx.debug_bounds("attachment-1").is_some(), "the PDF chip is there");
         assert!(cx.debug_bounds("attachment-preview-1").is_none(), "no picture preview for a PDF");
+    }
+
+    fn raw_with_pdf() -> Vec<u8> {
+        let mut raw = b"From: Anna <anna@example.be>\r\nSubject: Subject 30\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nThe plan.\r\n--b\r\nContent-Type: application/pdf; name=\"plan.pdf\"\r\nContent-Disposition: attachment; filename=\"plan.pdf\"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n".to_vec();
+        raw.extend(crate::pdf::tests::sample_pdf());
+        raw.extend_from_slice(b"\r\n--b--\r\n");
+        raw
+    }
+
+    /// Asked for: PDFs preview in the app, with a button to open them in the PDF app.
+    #[gpui::test]
+    fn pdf_attachments_preview_with_an_open_button(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+        view.read_with(cx, |v, _| v.state.store().save_body(id, &raw_with_pdf()).unwrap());
+        let row = center(cx, "message-0");
+        cx.simulate_click(row, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pdf-preview-0").is_some(), "preview block drawn");
+        assert!(cx.debug_bounds("open-pdf-0").is_some(), "open-in-PDF-app button is there");
+        let page = cx.debug_bounds("pdf-0-page-0").expect("first page drawn");
+        assert!((f32::from(page.size.width) - (PDF_PAGE_W + 2.)).abs() < 1., "{page:?}");
+        assert!(cx.debug_bounds("pdf-0-page-1").is_some(), "second page drawn");
+        view.read_with(cx, |v, _| match v.pdfs.get(&(id, 0)) {
+            Some(PdfView::Ready { total, .. }) => assert_eq!(*total, 2),
+            _ => panic!("preview not ready"),
+        });
     }
 
     #[gpui::test]
