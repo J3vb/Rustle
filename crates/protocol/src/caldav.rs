@@ -42,17 +42,40 @@ pub struct DavClient {
     http: reqwest::Client,
     username: String,
     creds: Credentials,
+    /// Hosts (and their subdomains) that may see the password or token.
+    trusted: Vec<String>,
+}
+
+/// Is `host` one of `trusted`, or a subdomain of one?
+pub fn host_is_trusted(host: &str, trusted: &[String]) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    trusted.iter().any(|t| {
+        let t = t.trim_end_matches('.').to_ascii_lowercase();
+        !t.is_empty() && (host == t || host.ends_with(&format!(".{t}")))
+    })
+}
+
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 impl DavClient {
-    pub fn new(username: &str, creds: Credentials) -> Result<Self, ProtocolError> {
+    /// `trusted`: the only hosts (with their subdomains) that get the login.
+    /// Every other host, even one a redirect or reply points to, is asked
+    /// without it.
+    pub fn new(username: &str, creds: Credentials, trusted: Vec<String>) -> Result<Self, ProtocolError> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("Rustle")
             .build()
             .map_err(|e| ProtocolError::Http(e.to_string()))?;
-        Ok(Self { http, username: username.to_string(), creds })
+        Ok(Self { http, username: username.to_string(), creds, trusted })
     }
 
     /// Send a WebDAV request, following redirects by hand so the method and
@@ -67,10 +90,14 @@ impl DavClient {
                 .header("Depth", depth.to_string())
                 .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
                 .body(body.clone());
-            req = match &self.creds {
-                Credentials::Password(pw) => req.basic_auth(&self.username, Some(pw)),
-                Credentials::OAuth2 { access_token } => req.bearer_auth(access_token),
-            };
+            if self.may_send_login(&url) {
+                req = match &self.creds {
+                    Credentials::Password(pw) => req.basic_auth(&self.username, Some(pw)),
+                    Credentials::OAuth2 { access_token } => req.bearer_auth(access_token),
+                };
+            } else {
+                debug!(host = url.host_str().unwrap_or(""), "host not trusted; asking without the login");
+            }
             let resp = req.send().await.map_err(|e| ProtocolError::Http(e.without_url().to_string()))?;
             let status = resp.status();
             debug!(method = %method, host = url.host_str().unwrap_or(""), status = status.as_u16(), "dav request");
@@ -98,6 +125,12 @@ impl DavClient {
             return Ok((url, text));
         }
         Err(ProtocolError::Http("too many redirects".into()))
+    }
+
+    /// The login only goes to trusted hosts, and only over https (or to this computer).
+    fn may_send_login(&self, url: &Url) -> bool {
+        let secure = url.scheme() == "https" || is_loopback(url);
+        secure && url.host_str().is_some_and(|h| host_is_trusted(h, &self.trusted))
     }
 
     /// Find the folder that holds the user's calendars, starting from a server
@@ -317,6 +350,21 @@ END:VCALENDAR</calendar-data></prop></propstat></response></multistatus>"#;
         assert_eq!(all[1].url, "https://dav.example.org/dav/calendars/me/work/a%20b.ics");
         assert_eq!(all[1].etag.as_deref(), Some("\"e1\""));
         assert!(all[1].calendar_data.as_deref().unwrap().starts_with("BEGIN:VCALENDAR"));
+    }
+
+    #[test]
+    fn login_only_goes_to_trusted_hosts_over_https() {
+        let dav = DavClient::new("me", Credentials::Password(String::new()), vec!["example.org".into()]).unwrap();
+        let ok = |u: &str| dav.may_send_login(&Url::parse(u).unwrap());
+        assert!(ok("https://example.org/.well-known/caldav"));
+        assert!(ok("https://dav.Example.org/cal/"));
+        assert!(!ok("https://attacker.example/cal/"), "redirect or href to another host");
+        assert!(!ok("https://evilexample.org/"), "not a subdomain, just similar");
+        assert!(!ok("http://dav.example.org/"), "never over plain http");
+        let local = DavClient::new("me", Credentials::Password(String::new()), vec!["127.0.0.1".into()]).unwrap();
+        assert!(local.may_send_login(&Url::parse("http://127.0.0.1:5232/").unwrap()), "test servers on this computer");
+        let none = DavClient::new("me", Credentials::Password(String::new()), vec![String::new()]).unwrap();
+        assert!(!none.may_send_login(&Url::parse("https://example.org/").unwrap()));
     }
 
     #[test]

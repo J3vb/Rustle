@@ -58,7 +58,7 @@ DTSTART;TZID=Europe/Brussels:20261214T090000\r\nDTEND;TZID=Europe/Brussels:20261
 async fn finds_calendars_and_downloads_events() {
     let user = unique_user();
     seed(&user).await;
-    let dav = DavClient::new(&user, Credentials::Password(any_password())).unwrap();
+    let dav = DavClient::new(&user, Credentials::Password(any_password()), vec!["127.0.0.1".into()]).unwrap();
 
     let home = dav.find_calendar_home(&format!("{SERVER}/.well-known/caldav")).await.unwrap().expect("home");
     assert_eq!(home, format!("{SERVER}/{user}/"));

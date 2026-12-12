@@ -61,6 +61,36 @@ pub fn start_url(account: &Account) -> Option<String> {
     }
 }
 
+/// The hosts allowed to see the account's login during calendar sync.
+///
+/// Not the email domain's own web server: that is often run by someone else
+/// than the mail provider. Instead the mail server's domain: `imap.example.org`
+/// trusts `example.org` and its subdomains (like `dav.example.org`).
+/// Discovery that starts elsewhere follows redirects without the login.
+pub fn trusted_hosts(account: &Account) -> Vec<String> {
+    match account.config.provider {
+        Provider::Gmail => vec!["apidata.googleusercontent.com".into()],
+        _ => vec![base_domain(&account.config.imap.host)],
+    }
+}
+
+/// `imap.mail.example.org` → `example.org`; `mail.example.co.uk` → `example.co.uk`.
+fn base_domain(host: &str) -> String {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return host;
+    }
+    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
+    if labels.len() <= 2 {
+        return labels.join(".");
+    }
+    // Two-part public suffixes like co.uk, com.au, ac.be.
+    let second = labels[labels.len() - 2];
+    let short_tld = labels[labels.len() - 1].len() == 2;
+    let keep = if short_tld && matches!(second, "co" | "com" | "org" | "net" | "ac" | "gov" | "edu") { 3 } else { 2 };
+    labels[labels.len() - keep..].join(".")
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CalendarReport {
     pub calendars: usize,
@@ -162,4 +192,19 @@ pub async fn sync_calendars_at(
     }
     info!(calendars = report.calendars, fetched = report.fetched, removed = report.removed, "calendars synced");
     Ok(Some(report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_domains() {
+        assert_eq!(base_domain("imap.telenet.be"), "telenet.be");
+        assert_eq!(base_domain("imap.mail.example.org"), "example.org");
+        assert_eq!(base_domain("mail.example.co.uk"), "example.co.uk");
+        assert_eq!(base_domain("example.org"), "example.org");
+        assert_eq!(base_domain("127.0.0.1"), "127.0.0.1");
+        assert_eq!(base_domain(""), "");
+    }
 }

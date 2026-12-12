@@ -60,7 +60,8 @@ impl MailBackend for ImapBackend {
     }
 
     async fn dav(&self, account: &Account, creds: Credentials) -> Result<Box<dyn DavSession>, EngineError> {
-        Ok(Box::new(rustle_protocol::caldav::DavClient::new(&account.config.username, creds)?))
+        let trusted = crate::calendar::trusted_hosts(account);
+        Ok(Box::new(rustle_protocol::caldav::DavClient::new(&account.config.username, creds, trusted)?))
     }
 }
 
