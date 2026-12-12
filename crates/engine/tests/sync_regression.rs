@@ -134,6 +134,18 @@ async fn folders_deleted_on_server_are_removed() {
     assert_eq!(paths, ["INBOX", "Sent"]);
 }
 
+/// Test report: "[Gmail]" can't be opened (\\Noselect) but showed up as a normal folder.
+#[tokio::test]
+async fn container_folders_are_stored_but_not_selectable() {
+    let s = setup();
+    s.server.add_container("[Gmail]");
+    s.server.add_folder("[Gmail]/Trash", Some(FolderRole::Trash));
+    s.sync().await;
+    let folders = s.store.list_folders(s.account.id).unwrap();
+    let state: Vec<_> = folders.iter().map(|f| (f.path.as_str(), f.selectable)).collect();
+    assert_eq!(state, [("INBOX", true), ("Sent", true), ("[Gmail]", false), ("[Gmail]/Trash", true)]);
+}
+
 #[tokio::test]
 async fn first_sync_respects_initial_window() {
     let s = setup();

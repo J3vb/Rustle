@@ -56,6 +56,8 @@ pub struct MailState {
     /// Web pictures are not loaded for mail in Junk until asked, so spammers can't see it was opened.
     pub pictures_blocked: bool,
     pictures_unblocked: Option<MessageId>,
+    /// Deleting from Trash is for good, so the first Delete press only asks.
+    confirm_delete: Option<MessageId>,
     /// Commands that came out of handling an engine event; the view sends them.
     pending: Vec<Command>,
     syncing: HashSet<AccountId>,
@@ -76,6 +78,7 @@ impl MailState {
             pictures: std::collections::HashMap::new(),
             pictures_blocked: false,
             pictures_unblocked: None,
+            confirm_delete: None,
             pending: Vec::new(),
             syncing: HashSet::new(),
         };
@@ -153,6 +156,9 @@ impl MailState {
     }
 
     pub fn select_folder(&mut self, folder: FolderId) {
+        if self.folder(folder).is_some_and(|f| !f.selectable) {
+            return;
+        }
         let was_searching = self.search.take().is_some();
         if self.selected_folder == Some(folder) && !was_searching {
             return;
@@ -196,7 +202,7 @@ impl MailState {
 
     /// All folders of all accounts, in sidebar order.
     fn folder_order(&self) -> Vec<FolderId> {
-        self.accounts.iter().flat_map(|t| t.folders.iter().map(|f| f.id)).collect()
+        self.accounts.iter().flat_map(|t| t.folders.iter().filter(|f| f.selectable).map(|f| f.id)).collect()
     }
 
     /// Move to the folder above (-1) or below (+1) in the sidebar.
@@ -283,9 +289,24 @@ impl MailState {
     pub fn delete_selected(&mut self) -> Vec<Command> {
         let Some(ix) = self.selected_message else { return Vec::new() };
         let id = self.messages[ix].id;
+        if self.deletes_for_good(self.messages[ix].folder_id) && self.confirm_delete != Some(id) {
+            self.confirm_delete = Some(id);
+            self.status = Status::Error("This deletes the message for good. Press Delete again to confirm.".into());
+            return Vec::new();
+        }
+        self.confirm_delete = None;
         self.take_out(&[id]);
         info!(message_id = id.0, "delete requested");
         vec![Command::Delete(vec![id])]
+    }
+
+    /// True when Delete in this folder can't be undone: it is the Trash, or the
+    /// account has no Trash at all.
+    fn deletes_for_good(&self, folder: FolderId) -> bool {
+        let Some(tree) = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder)) else {
+            return false;
+        };
+        tree.folders.iter().find(|f| f.role == Some(FolderRole::Trash)).is_none_or(|trash| trash.id == folder)
     }
 
     /// Move messages to another folder. Messages already in that folder are skipped.
@@ -321,7 +342,7 @@ impl MailState {
         self.accounts
             .iter()
             .find(|t| t.folders.iter().any(|f| f.id == current))
-            .map(|t| t.folders.iter().filter(|f| f.id != current).cloned().collect())
+            .map(|t| t.folders.iter().filter(|f| f.id != current && f.selectable).cloned().collect())
             .unwrap_or_default()
     }
 
@@ -794,6 +815,7 @@ mod tests {
     fn delete_takes_the_message_out_and_selects_the_next() {
         let (store, _, inbox, _) = store_with_mail();
         store.upsert_messages(inbox, &[headers(3, 30)]).unwrap();
+        store.upsert_folder(s_account(&store), "Trash", Some("/"), Some(FolderRole::Trash)).unwrap();
         let mut s = MailState::new(store);
         s.select_message(0);
         let first = s.messages[0].id;
@@ -809,9 +831,50 @@ mod tests {
         assert!(s.delete_selected().is_empty());
     }
 
+    fn s_account(store: &Store) -> AccountId {
+        store.list_accounts().unwrap()[0].id
+    }
+
+    /// Test report: deleting in Trash removed mail for good without asking.
+    #[test]
+    fn delete_in_trash_or_without_trash_asks_first() {
+        let (store, acc, inbox, _) = store_with_mail();
+        let trash = store.upsert_folder(acc, "Trash", Some("/"), Some(FolderRole::Trash)).unwrap();
+        store.upsert_messages(trash, &[headers(5, 50)]).unwrap();
+        let mut s = MailState::new(store);
+        s.select_message(0);
+        assert_eq!(s.delete_selected().len(), 1, "Inbox with a Trash: no question");
+        s.select_folder(trash);
+        s.select_message(0);
+        let id = s.messages[0].id;
+        assert!(s.delete_selected().is_empty(), "first press only asks");
+        assert!(matches!(&s.status, Status::Error(m) if m.contains("for good")));
+        assert_eq!(s.messages.len(), 1);
+        assert_eq!(s.delete_selected(), vec![Command::Delete(vec![id])]);
+        assert!(s.messages.is_empty());
+        let _ = inbox;
+    }
+
+    #[test]
+    fn container_folders_cannot_be_opened_or_moved_into() {
+        let (store, acc, inbox, sent) = store_with_mail();
+        let gmail = store.upsert_folder(acc, "[Gmail]", Some("/"), None).unwrap();
+        store.set_folder_selectable(acc, "[Gmail]", false).unwrap();
+        let mut s = MailState::new(store);
+        s.select_folder(gmail);
+        assert_eq!(s.selected_folder, Some(inbox));
+        s.select_message(0);
+        let targets: Vec<_> = s.move_targets().iter().map(|f| f.id).collect();
+        assert_eq!(targets, vec![sent]);
+        s.move_folder(1);
+        s.move_folder(1);
+        assert_ne!(s.selected_folder, Some(gmail), "arrow keys skip it");
+    }
+
     #[test]
     fn deleting_the_open_message_clears_the_reading_pane() {
-        let (store, _, _, _) = store_with_mail();
+        let (store, acc, _, _) = store_with_mail();
+        store.upsert_folder(acc, "Trash", Some("/"), Some(FolderRole::Trash)).unwrap();
         let mut s = MailState::new(store);
         s.select_message(0);
         s.open_selected();

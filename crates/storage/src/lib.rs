@@ -146,6 +146,14 @@ impl Store {
         Ok(FolderId(id))
     }
 
+    pub fn set_folder_selectable(&self, account: AccountId, path: &str, selectable: bool) -> Result<()> {
+        self.conn().execute(
+            "UPDATE folders SET selectable = ?3 WHERE account_id = ?1 AND path = ?2",
+            params![account.0, path, selectable],
+        )?;
+        Ok(())
+    }
+
     /// Delete local folders that no longer exist on the server.
     pub fn remove_folders_except(&self, account: AccountId, keep: &[&str]) -> Result<usize> {
         let existing = self.list_folders(account)?;
@@ -165,7 +173,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT f.id, f.path, f.delimiter, f.role, f.uid_validity,
                 COALESCE(SUM(CASE WHEN (m.flags & 1) = 0 THEN 1 ELSE 0 END), 0),
-                COUNT(m.id)
+                COUNT(m.id), f.selectable
              FROM folders f LEFT JOIN messages m ON m.folder_id = f.id
              WHERE f.account_id = ?1
              GROUP BY f.id",
@@ -181,14 +189,11 @@ impl Store {
                 uid_validity: r.get::<_, Option<i64>>(4)?.map(|v| v as u32),
                 unread: r.get::<_, i64>(5)? as u32,
                 total: r.get::<_, i64>(6)? as u32,
+                selectable: r.get::<_, i64>(7)? != 0,
             })
         })?;
         let mut folders = rows.collect::<std::result::Result<Vec<_>, _>>()?;
-        folders.sort_by(|a, b| {
-            FolderRole::sort_rank(a.role)
-                .cmp(&FolderRole::sort_rank(b.role))
-                .then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
-        });
+        sort_as_tree(&mut folders);
         Ok(folders)
     }
 
@@ -431,28 +436,41 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT m.id, m.uid, m.subject, m.from_name, m.from_email, m.to_json, m.date, m.flags, m.size,
-                    m.message_id_header, m.folder_id
-             FROM message_search s JOIN messages m ON m.id = s.rowid
+                    m.message_id_header, m.folder_id, f.account_id, f.role
+             FROM message_search s JOIN messages m ON m.id = s.rowid JOIN folders f ON f.id = m.folder_id
              WHERE message_search MATCH ?1
              ORDER BY m.date DESC, m.id DESC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![fts, limit], |r| {
+        // Copies are dropped below, so ask for more rows than we show.
+        let rows = stmt.query_map(params![fts, limit.saturating_mul(4)], |r| {
             let from_email: Option<String> = r.get(4)?;
             let to_json: String = r.get(5)?;
-            Ok(MessageSummary {
-                id: MessageId(r.get(0)?),
-                folder_id: FolderId(r.get(10)?),
-                uid: r.get::<_, i64>(1)? as u32,
-                subject: r.get(2)?,
-                from: from_email.map(|email| Address { name: r.get(3).ok().flatten(), email }),
-                to: serde_json::from_str(&to_json).unwrap_or_default(),
-                date: r.get(6)?,
-                flags: Flags::from_bits(r.get(7)?),
-                size: r.get::<_, i64>(8)? as u32,
-                message_id_header: r.get(9)?,
-            })
+            let role: Option<String> = r.get(12)?;
+            let copy_rank = match role.as_deref().and_then(FolderRole::parse) {
+                Some(FolderRole::Trash | FolderRole::Junk) => 2,
+                Some(FolderRole::All) => 1,
+                _ => 0,
+            };
+            let key = (r.get::<_, i64>(11)?, r.get::<_, Option<String>>(9)?);
+            Ok((
+                key,
+                copy_rank,
+                MessageSummary {
+                    id: MessageId(r.get(0)?),
+                    folder_id: FolderId(r.get(10)?),
+                    uid: r.get::<_, i64>(1)? as u32,
+                    subject: r.get(2)?,
+                    from: from_email.map(|email| Address { name: r.get(3).ok().flatten(), email }),
+                    to: serde_json::from_str(&to_json).unwrap_or_default(),
+                    date: r.get(6)?,
+                    flags: Flags::from_bits(r.get(7)?),
+                    size: r.get::<_, i64>(8)? as u32,
+                    message_id_header: r.get(9)?,
+                },
+            ))
         })?;
-        let found: Vec<_> = rows.collect::<std::result::Result<_, _>>()?;
+        let rows: Vec<_> = rows.collect::<std::result::Result<_, _>>()?;
+        let found = drop_label_copies(rows, limit as usize);
         debug!(found = found.len(), "search done");
         Ok(found)
     }
@@ -462,6 +480,32 @@ impl Store {
             r.get::<_, i64>(0).map(|v| v as u32)
         })?)
     }
+}
+
+type SearchRow = ((i64, Option<String>), u8, MessageSummary);
+
+/// Gmail keeps one copy of a message per label (Inbox, All Mail, ...). Show each
+/// message once per account: the copy in Inbox or a normal folder beats All Mail,
+/// which beats Trash and Junk. Rows come in date order and keep it.
+fn drop_label_copies(rows: Vec<SearchRow>, limit: usize) -> Vec<MessageSummary> {
+    use std::collections::HashMap;
+    let mut best: HashMap<(i64, String), (usize, u8)> = HashMap::new();
+    let mut keep = vec![true; rows.len()];
+    for (ix, ((account, mid), rank, _)) in rows.iter().enumerate() {
+        let Some(mid) = mid else { continue };
+        match best.get_mut(&(*account, mid.clone())) {
+            None => {
+                best.insert((*account, mid.clone()), (ix, *rank));
+            }
+            Some((kept, kept_rank)) if *rank < *kept_rank => {
+                keep[*kept] = false;
+                *kept = ix;
+                *kept_rank = *rank;
+            }
+            Some(_) => keep[ix] = false,
+        }
+    }
+    rows.into_iter().zip(keep).filter(|(_, k)| *k).map(|((_, _, m), _)| m).take(limit).collect()
 }
 
 /// Turn what the user typed into an FTS5 query. Every word must match, as a
@@ -487,6 +531,40 @@ pub fn search_query(input: &str) -> Option<String> {
         }
     }
     (!parts.is_empty()).then(|| parts.join(" AND "))
+}
+
+/// Order folders as a tree: every folder right after its parent. Siblings go
+/// Inbox first, then the special folders (Drafts, Sent, ...), then by name. A
+/// parent that holds special folders (Gmail's "[Gmail]") sorts with them.
+pub fn sort_as_tree(folders: &mut [Folder]) {
+    use std::collections::HashMap;
+    let split = |f: &Folder| -> Vec<String> {
+        match f.delimiter.as_deref().filter(|d| !d.is_empty()) {
+            Some(d) => f.path.split(d).map(str::to_string).collect(),
+            None => vec![f.path.clone()],
+        }
+    };
+    // The best (lowest) rank found at or below each path prefix.
+    let mut rank: HashMap<Vec<String>, u8> = HashMap::new();
+    for f in folders.iter() {
+        let parts = split(f);
+        let r = FolderRole::sort_rank(f.role);
+        for n in 1..=parts.len() {
+            let e = rank.entry(parts[..n].to_vec()).or_insert(u8::MAX);
+            *e = (*e).min(r);
+        }
+    }
+    let key = |f: &Folder| -> Vec<(u8, String)> {
+        let parts = split(f);
+        (1..=parts.len())
+            .map(|n| {
+                // Every level ranks by the best role in its subtree, so a parent
+                // always sorts right before its own children.
+                (rank[&parts[..n]], parts[n - 1].to_lowercase())
+            })
+            .collect()
+    };
+    folders.sort_by_cached_key(key);
 }
 
 fn migrate(conn: &mut Connection) -> Result<()> {

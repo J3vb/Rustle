@@ -96,6 +96,43 @@ fn folders_sorted_inbox_first_with_counts() {
     assert_eq!(folders[0].unread, 1);
 }
 
+/// Test report: with role-first sorting, Gmail's "[Gmail]/Sent Mail" landed far
+/// away from "[Gmail]" and the tree looked scrambled.
+#[test]
+fn folders_sort_as_a_tree_with_children_under_their_parent() {
+    let (store, acc, _inbox) = setup();
+    let add = |p: &str, role| store.upsert_folder(acc, p, Some("/"), role).unwrap();
+    add("Work", None);
+    add("Work/Clients", None);
+    add("[Gmail]", None);
+    add("[Gmail]/Trash", Some(FolderRole::Trash));
+    add("[Gmail]/Sent Mail", Some(FolderRole::Sent));
+    add("[Gmail]/Starred", None);
+    add("[Gmail]/Drafts", Some(FolderRole::Drafts));
+    add("Archive2024", None);
+    add("INBOX/Receipts", None);
+    store.set_folder_selectable(acc, "[Gmail]", false).unwrap();
+    let folders = store.list_folders(acc).unwrap();
+    let paths: Vec<_> = folders.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "INBOX",
+            "INBOX/Receipts",
+            "[Gmail]",
+            "[Gmail]/Drafts",
+            "[Gmail]/Sent Mail",
+            "[Gmail]/Trash",
+            "[Gmail]/Starred",
+            "Archive2024",
+            "Work",
+            "Work/Clients",
+        ]
+    );
+    let selectable: Vec<_> = folders.iter().filter(|f| !f.selectable).map(|f| f.path.as_str()).collect();
+    assert_eq!(selectable, ["[Gmail]"]);
+}
+
 #[test]
 fn remove_folders_except_drops_missing_ones() {
     let (store, acc, _) = setup();
@@ -262,7 +299,7 @@ fn search_finds_headers_across_folders_newest_first() {
             ],
         )
         .unwrap();
-    store.upsert_messages(archive, &[mail(1, "Factuur oktober", ("Proximus", "billing@proximus.be"), 5)]).unwrap();
+    store.upsert_messages(archive, &[mail(3, "Factuur oktober", ("Proximus", "billing@proximus.be"), 5)]).unwrap();
 
     assert_eq!(subjects(&store.search("factuur", 50).unwrap()), vec!["Factuur november", "Factuur oktober"]);
     assert_eq!(subjects(&store.search("fact", 50).unwrap()).len(), 2, "word starts match");
@@ -273,6 +310,40 @@ fn search_finds_headers_across_folders_newest_first() {
     let found = store.search("oktober", 50).unwrap();
     assert_eq!(found[0].folder_id, archive);
     assert_eq!(store.search("factuur", 1).unwrap().len(), 1, "limit");
+}
+
+/// Test report: on Gmail every search hit showed up twice or more (Inbox, All Mail,
+/// Trash...) because Gmail keeps one copy per label.
+#[test]
+fn search_shows_gmail_label_copies_once() {
+    let (store, acc, inbox) = setup();
+    let all = store.upsert_folder(acc, "[Gmail]/All Mail", Some("/"), Some(FolderRole::All)).unwrap();
+    let trash = store.upsert_folder(acc, "[Gmail]/Trash", Some("/"), Some(FolderRole::Trash)).unwrap();
+    let label = store.upsert_folder(acc, "Bills", Some("/"), None).unwrap();
+    // The same message (same Message-ID) in three folders, under other UIDs.
+    let copy = |uid| MessageHeaders {
+        message_id_header: Some("<bill@x.be>".into()),
+        ..mail(uid, "Factuur", ("P", "p@x.be"), 9)
+    };
+    store.upsert_messages(all, &[copy(50)]).unwrap();
+    store.upsert_messages(inbox, &[copy(7)]).unwrap();
+    store.upsert_messages(label, &[copy(3)]).unwrap();
+    // Only in Trash and All Mail: All Mail wins.
+    let gone = |uid| MessageHeaders {
+        message_id_header: Some("<old@x.be>".into()),
+        ..mail(uid, "Factuur oud", ("P", "p@x.be"), 1)
+    };
+    store.upsert_messages(trash, &[gone(4)]).unwrap();
+    store.upsert_messages(all, &[gone(51)]).unwrap();
+    // No Message-ID: never merged.
+    let bare = |uid| MessageHeaders { message_id_header: None, ..mail(uid, "Factuur los", ("P", "p@x.be"), 5) };
+    store.upsert_messages(inbox, &[bare(8), bare(9)]).unwrap();
+
+    let found = store.search("factuur", 50).unwrap();
+    assert_eq!(subjects(&found), vec!["Factuur", "Factuur los", "Factuur los", "Factuur oud"]);
+    assert!([inbox, label].contains(&found[0].folder_id));
+    assert_eq!(found[3].folder_id, all);
+    assert_eq!(store.search("factuur", 2).unwrap().len(), 2, "limit counts shown rows");
 }
 
 #[test]

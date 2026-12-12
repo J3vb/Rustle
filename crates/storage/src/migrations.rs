@@ -98,4 +98,8 @@ pub const MIGRATIONS: &[&str] = &[
         fetched_at  INTEGER NOT NULL DEFAULT (unixepoch())
     );
     "#,
+    // 5: folders that only hold other folders (IMAP \Noselect) can't hold mail
+    r#"
+    ALTER TABLE folders ADD COLUMN selectable INTEGER NOT NULL DEFAULT 1;
+    "#,
 ];
