@@ -720,7 +720,11 @@ impl MailView {
             .text_color(Theme::muted())
             .child(div().text_color(Theme::text()).font_weight(FontWeight::SEMIBOLD).child(self.folder_title()))
             .child(div().flex_1())
-            .child(div().font_family(Theme::mono_family()).child(format!("{count} messages")));
+            .child(div().font_family(Theme::mono_family()).child(if count == 1 {
+                "1 message".to_string()
+            } else {
+                format!("{count} messages")
+            }));
 
         div()
             .flex()

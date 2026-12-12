@@ -35,7 +35,7 @@ pub fn index_pending(store: &Store) -> Result<usize, EngineError> {
         }
         for (id, raw) in &batch {
             if let Err(e) = index_one(store, *id, raw) {
-                warn!(message = id.0, error = %e, "could not index message");
+                warn!(message_id = id.0, error = %e, "could not index message");
                 return Err(e);
             }
         }

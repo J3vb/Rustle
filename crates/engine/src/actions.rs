@@ -132,7 +132,7 @@ impl SessionPool {
             return Ok(());
         }
         let loc = self.store.message_location(message)?;
-        let span = info_span!("fetch_body", message = message.0, folder = %loc.folder_path, uid = loc.uid);
+        let span = info_span!("fetch_body", message_id = message.0, folder = %loc.folder_path, uid = loc.uid);
         async {
             let raw = self
                 .run(loc.account, |s| {
@@ -166,7 +166,7 @@ impl SessionPool {
         }
         self.store.set_message_flags(message, after)?;
         let loc = self.store.message_location(message)?;
-        let span = info_span!("set_flags", message = message.0, folder = %loc.folder_path, uid = loc.uid);
+        let span = info_span!("set_flags", message_id = message.0, folder = %loc.folder_path, uid = loc.uid);
         let (add, remove) = change.imap_lists();
         let result = self
             .run(loc.account, |s| {
@@ -182,11 +182,11 @@ impl SessionPool {
             .await;
         match result {
             Ok(()) => {
-                debug!(message = message.0, ?after, "flags updated");
+                debug!(message_id = message.0, ?after, "flags updated");
                 Ok(after)
             }
             Err(e) => {
-                warn!(message = message.0, error = %e, "flag change failed, undone locally");
+                warn!(message_id = message.0, error = %e, "flag change failed, undone locally");
                 self.store.set_message_flags(message, before)?;
                 Err(e)
             }

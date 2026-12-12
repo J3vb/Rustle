@@ -28,6 +28,35 @@ pub fn build(d: &Draft<'_>) -> Result<Message, ProtocolError> {
     b.header(ContentType::TEXT_PLAIN).body(d.body.to_string()).map_err(|e| ProtocolError::Smtp(e.to_string()))
 }
 
+/// Read one recipient as the user (or a reply) wrote it: `addr`, `Name <addr>` or
+/// `"Name, with comma" <addr>`. Names with `@`, commas or quotes are fine; a name
+/// that is just the address again is dropped.
+pub fn parse_recipient(entry: &str) -> Result<Mailbox, ProtocolError> {
+    let bad = |e: &dyn std::fmt::Display| ProtocolError::Smtp(format!("bad address {entry}: {e}"));
+    let e = entry.trim();
+    let (name, addr) = match (e.rfind('<'), e.rfind('>')) {
+        (Some(a), Some(b)) if a < b => (e[..a].trim(), e[a + 1..b].trim()),
+        _ => ("", e),
+    };
+    let name = name.trim_matches('"').replace("\\\"", "\"").trim().to_string();
+    let address = addr.parse().map_err(|err| bad(&err))?;
+    let name = (!name.is_empty() && !name.eq_ignore_ascii_case(addr)).then_some(name);
+    Ok(Mailbox::new(name, address))
+}
+
+/// A Message-ID on the sender's own domain; spam filters distrust `@localhost`.
+pub fn message_id_for(from_email: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let domain =
+        from_email.rsplit_once('@').map(|(_, d)| d.trim()).filter(|d| !d.is_empty()).unwrap_or("rustle.invalid");
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&(nanos, n, std::process::id()), &mut h);
+    format!("<{:x}.{:016x}@{domain}>", nanos, std::hash::Hasher::finish(&h))
+}
+
 /// Build a full message from what the user wrote: recipients, threading headers, attachments.
 pub fn compose(
     from_name: &str,
@@ -36,19 +65,27 @@ pub fn compose(
     attachments: &[OutgoingAttachment],
 ) -> Result<Message, ProtocolError> {
     let bad = |s: &str, e: &dyn std::fmt::Display| ProtocolError::Smtp(format!("bad address {s}: {e}"));
+    let name = from_name.trim();
     let from = from_email
+        .trim()
         .parse()
-        .map(|addr| Mailbox::new((!from_name.trim().is_empty()).then(|| from_name.trim().to_string()), addr))
+        .map(|addr| {
+            Mailbox::new(
+                (!name.is_empty() && !name.eq_ignore_ascii_case(from_email.trim())).then(|| name.to_string()),
+                addr,
+            )
+        })
         .map_err(|e| bad(from_email, &e))?;
-    let mut b = Message::builder().from(from).subject(d.subject.trim()).message_id(None).date_now();
+    let mut b =
+        Message::builder().from(from).subject(d.subject.trim()).message_id(Some(message_id_for(from_email))).date_now();
     if d.to.is_empty() && d.cc.is_empty() {
         return Err(ProtocolError::Smtp("no recipients".into()));
     }
     for to in &d.to {
-        b = b.to(to.parse::<Mailbox>().map_err(|e| bad(to, &e))?);
+        b = b.to(parse_recipient(to)?);
     }
     for cc in &d.cc {
-        b = b.cc(cc.parse::<Mailbox>().map_err(|e| bad(cc, &e))?);
+        b = b.cc(parse_recipient(cc)?);
     }
     if let Some(id) = &d.in_reply_to {
         b = b.in_reply_to(id.clone());
@@ -187,5 +224,50 @@ mod tests {
         assert!(compose("", "me@telenet.be", &d, &[]).is_err());
         d.to = vec!["not an address".into()];
         assert!(compose("", "me@telenet.be", &d, &[]).is_err());
+    }
+
+    /// Test report: replying failed with "bad address" when the name held an @ or a comma.
+    #[test]
+    fn names_with_at_sign_comma_or_quotes_are_sent() {
+        let d = OutgoingDraft {
+            to: vec![
+                "dragon@gmail.com <dragon@gmail.com>".into(),
+                "\"Anthropic Ireland, Limited\" <invoice+x@stripe.com>".into(),
+                "Bart (work) <bart@x.be>".into(),
+            ],
+            subject: "Re: hi".into(),
+            body: "ok".into(),
+            ..Default::default()
+        };
+        let m = compose("dragon@gmail.com", "dragon@gmail.com", &d, &[]).unwrap();
+        let raw = String::from_utf8(m.formatted()).unwrap();
+        assert!(raw.contains("From: dragon@gmail.com\r\n"), "a name equal to the address is dropped: {raw}");
+        let parsed = mail_parser::MessageParser::default().parse(raw.as_bytes()).unwrap();
+        let to: Vec<(Option<String>, String)> = parsed
+            .to()
+            .unwrap()
+            .mailboxes()
+            .map(|m| (m.name().map(str::to_string), m.address().unwrap().to_string()))
+            .collect();
+        assert_eq!(
+            to,
+            vec![
+                (None, "dragon@gmail.com".into()),
+                (Some("Anthropic Ireland, Limited".into()), "invoice+x@stripe.com".into()),
+                (Some("Bart (work)".into()), "bart@x.be".into()),
+            ]
+        );
+        assert!(parse_recipient("not an address").is_err());
+        assert!(parse_recipient("Name <>").is_err());
+    }
+
+    /// Test report: Message-IDs ended in @localhost.
+    #[test]
+    fn message_id_uses_the_sender_domain_and_is_unique() {
+        let m = compose("Jeroen", "me@example.be", &draft(), &[]).unwrap();
+        let raw = String::from_utf8(m.formatted()).unwrap();
+        let line = raw.lines().find(|l| l.to_ascii_lowercase().starts_with("message-id:")).unwrap();
+        assert!(line.ends_with("@example.be>"), "{line}");
+        assert_ne!(message_id_for("a@x.be"), message_id_for("a@x.be"));
     }
 }

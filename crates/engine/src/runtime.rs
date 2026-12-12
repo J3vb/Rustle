@@ -316,7 +316,7 @@ impl Engine {
                         let ev = match me.pool.fetch_body(message).await {
                             Ok(()) => Event::BodyReady { message },
                             Err(e) => {
-                                warn!(message = message.0, error = %e, "body fetch failed");
+                                warn!(message_id = message.0, error = %e, "body fetch failed");
                                 Event::BodyFailed { message, error: e.to_string() }
                             }
                         };
