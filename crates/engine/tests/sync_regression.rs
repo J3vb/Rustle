@@ -1075,9 +1075,10 @@ fn command_log_lines_hold_no_mail_text_or_web_addresses() {
     };
     let line = send.summary();
     for secret in ["Private", "anna@x.be"] {
-        assert!(!line.contains(secret), "{line}");
+        // The message names no data: a failing test must not print the line either.
+        assert!(!line.contains(secret), "the Send log line holds mail text or an address");
     }
     let fetch =
         Command::FetchImages { message: rustle_domain::MessageId(3), urls: vec!["https://track.x.be/?user=me".into()] };
-    assert!(!fetch.summary().contains("track.x.be"), "{}", fetch.summary());
+    assert!(!fetch.summary().contains("track.x.be"), "the FetchImages log line holds a web address");
 }
