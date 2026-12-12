@@ -178,6 +178,9 @@ impl FakeBackend {
             b.deliver("Sent", &format!("Re: Demo message {}", i + 1), "me@example.com", base + i * 7200);
         }
         b.deliver("Projects/Rustle", "Architecture notes", "team@rustle.dev", base);
+        let latest = base + 61 * 3600;
+        b.deliver_with_raw("INBOX", "Your invoice for December", "billing@example.com", latest, DEMO_INVOICE.to_vec());
+        b.deliver_with_raw("INBOX", "Weekend newsletter", "news@shop.example", latest + 60, DEMO_HTML.to_vec());
         b
     }
 }
@@ -302,3 +305,7 @@ impl MailSession for FakeSession {
 
     async fn logout(self: Box<Self>) {}
 }
+
+const DEMO_INVOICE: &[u8] = b"From: Billing <billing@example.com>\r\nTo: me@example.com\r\nSubject: Your invoice for December\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"x\"\r\n\r\n--x\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello,\r\n\r\nYour invoice for December is attached.\r\nThe amount will be collected on the 15th.\r\n\r\nKind regards,\r\nThe billing team\r\n--x\r\nContent-Type: text/plain; name=\"invoice-december.txt\"\r\nContent-Disposition: attachment; filename=\"invoice-december.txt\"\r\n\r\nInvoice 2026-12: 42.00 EUR\r\n--x--\r\n";
+
+const DEMO_HTML: &[u8] = b"From: Shop <news@shop.example>\r\nTo: me@example.com\r\nSubject: Weekend newsletter\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><h1>Weekend deals</h1><p>This message was <b>HTML</b>. Rustle shows it as plain text.</p><ul><li>First item</li><li>Second item</li></ul><p><a href=\"https://example.com\">Visit the shop</a></p></body></html>\r\n";

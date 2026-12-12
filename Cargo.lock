@@ -5226,17 +5226,22 @@ name = "rustle-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel 2.5.0",
  "chrono",
+ "directories",
  "gpui",
  "gpui_platform",
+ "open",
  "rustle-accounts",
  "rustle-domain",
  "rustle-engine",
+ "rustle-protocol",
  "rustle-storage",
  "rustle-telemetry",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
  "tracing",
 ]
 

@@ -26,6 +26,8 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Home / End | first / last message |
 | Alt+↑ / Alt+↓ | previous / next folder |
 | F5 | sync now |
+| U | mark read / unread |
+| F | flag / unflag |
 | Ctrl+` | show or hide the activity log |
 | Ctrl+Q | quit |
 

@@ -9,19 +9,32 @@ use gpui::{
     ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle,
     Window, actions, div, prelude::FluentBuilder, px, uniform_list,
 };
-use rustle_domain::{AuthKind, MessageSummary};
-use rustle_engine::{Command, EngineHandle};
+use rustle_domain::{AttachmentInfo, AuthKind, MessageBody, MessageId, MessageSummary};
+use rustle_engine::Command;
 use rustle_storage::Store;
 use rustle_telemetry::{LogBuffer, LogEntry};
 use tracing::Level;
 
 use crate::layout::{HANDLE, Layout, LayoutFile};
-use crate::state::{MailState, Status};
+use crate::link::EngineLink;
+use crate::state::{BodyView, MailState, Status};
 use crate::theme::Theme;
 
 actions!(
     rustle,
-    [SyncAll, ToggleActivity, Quit, SelectNext, SelectPrev, SelectFirst, SelectLast, NextFolder, PrevFolder]
+    [
+        SyncAll,
+        ToggleActivity,
+        Quit,
+        SelectNext,
+        SelectPrev,
+        SelectFirst,
+        SelectLast,
+        NextFolder,
+        PrevFolder,
+        ToggleRead,
+        ToggleFlag
+    ]
 );
 
 const ACTIVITY_ROWS: usize = 400;
@@ -41,6 +54,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("end", SelectLast, ctx),
         KeyBinding::new("alt-down", NextFolder, ctx),
         KeyBinding::new("alt-up", PrevFolder, ctx),
+        KeyBinding::new("u", ToggleRead, ctx),
+        KeyBinding::new("f", ToggleFlag, ctx),
         KeyBinding::new("ctrl-q", Quit, None),
     ]
 }
@@ -64,7 +79,7 @@ impl Render for DragGhost {
 
 pub struct MailView {
     state: MailState,
-    engine: EngineHandle,
+    engine: EngineLink,
     logs: LogBuffer,
     log_seen: u64,
     layout: Layout,
@@ -77,12 +92,12 @@ pub struct MailView {
 impl MailView {
     pub fn new(
         store: Store,
-        engine: EngineHandle,
+        engine: EngineLink,
         logs: LogBuffer,
         layout_file: LayoutFile,
         cx: &mut Context<Self>,
     ) -> Self {
-        let events = engine.events.clone();
+        let events = engine.events();
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 let alive = this.update(cx, |view, cx| {
@@ -150,11 +165,66 @@ impl MailView {
         cx.notify();
     }
 
+    fn send_all(&self, cmds: Vec<Command>) {
+        for c in cmds {
+            self.engine.send(c);
+        }
+    }
+
     fn after_selection(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
         if let Some(ix) = ix {
             self.list_scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
         }
+        let cmds = self.state.open_selected();
+        self.send_all(cmds);
         cx.notify();
+    }
+
+    fn toggle_read(&mut self, _: &ToggleRead, _: &mut Window, cx: &mut Context<Self>) {
+        let cmds = self.state.toggle_read();
+        self.send_all(cmds);
+        cx.notify();
+    }
+
+    fn toggle_flag(&mut self, _: &ToggleFlag, _: &mut Window, cx: &mut Context<Self>) {
+        let cmds = self.state.toggle_flag();
+        self.send_all(cmds);
+        cx.notify();
+    }
+
+    fn retry_body(&mut self, cx: &mut Context<Self>) {
+        let cmds = self.state.retry_body();
+        self.send_all(cmds);
+        cx.notify();
+    }
+
+    /// Save an attachment to Downloads and open it with its default app, off the UI thread.
+    fn open_attachment(&mut self, message: MessageId, att: AttachmentInfo, cx: &mut Context<Self>) {
+        let Some(dir) = crate::attachments::download_dir() else {
+            self.state.status = Status::Error("no Downloads folder found".into());
+            cx.notify();
+            return;
+        };
+        let store = self.state.store().clone();
+        let task = cx.background_spawn(async move {
+            let path = crate::attachments::save(&store, message, att.index, &att.filename, &dir)?;
+            open::that_detached(&path)?;
+            anyhow::Ok(path)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.status = match result {
+                    Ok(path) => Status::Ok(format!("Saved {}", path.display())),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not open attachment");
+                        Status::Error(format!("Attachment: {e}"))
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
@@ -382,7 +452,7 @@ impl MailView {
                                         move |this, _, window, cx| {
                                             window.focus(&this.focus, cx);
                                             this.state.select_message(ix);
-                                            cx.notify();
+                                            this.after_selection(None, cx);
                                         },
                                     ))
                                 })
@@ -395,7 +465,7 @@ impl MailView {
             })
     }
 
-    fn render_reading_pane(&self) -> impl IntoElement {
+    fn render_reading_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pane = div().id("reading").flex().flex_col().flex_1().min_w_0().h_full().overflow_y_scroll();
         let Some(m) = self.state.selected() else {
             return pane.items_center().justify_center().text_sm().text_color(Theme::muted()).child("Select a message");
@@ -480,10 +550,95 @@ impl MailView {
                                 ),
                         ),
                 )
-                .child(
-                    div().text_sm().text_color(Theme::muted()).child("Message bodies arrive in the next milestone."),
-                ),
+                .child(self.render_message_actions(m, cx))
+                .child(self.render_body(m.id, cx)),
         )
+    }
+
+    fn render_message_actions(&self, m: &MessageSummary, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .gap_2()
+            .text_xs()
+            .child(
+                hint_button("toggle-read", if m.flags.seen { "Mark unread" } else { "Mark read" }, "U")
+                    .debug_selector(|| "toggle-read".into())
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_read(&ToggleRead, w, cx))),
+            )
+            .child(
+                hint_button("toggle-flag", if m.flags.flagged { "Unflag" } else { "Flag" }, "F")
+                    .debug_selector(|| "toggle-flag".into())
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_flag(&ToggleFlag, w, cx))),
+            )
+    }
+
+    fn render_body(&self, id: MessageId, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let muted = |text: String| div().text_sm().text_color(Theme::muted()).child(text);
+        match &self.state.body {
+            BodyView::Ready(b, body) if *b == id => self.render_body_text(id, body, cx).into_any_element(),
+            BodyView::Failed(b, err) if *b == id => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_sm().text_color(Theme::error()).child(format!("Could not load this message: {err}")))
+                .child(
+                    hint_button("retry-body", "Try again", "")
+                        .debug_selector(|| "retry-body".into())
+                        .on_click(cx.listener(|this, _, _, cx| this.retry_body(cx))),
+                )
+                .into_any_element(),
+            _ => muted("Loading…".into()).debug_selector(|| "body-loading".into()).into_any_element(),
+        }
+    }
+
+    fn render_body_text(&self, id: MessageId, body: &MessageBody, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut col = div().flex().flex_col().text_sm().text_color(Theme::text()).debug_selector(|| "body".into());
+        if !body.attachments.is_empty() {
+            let mut chips = div().flex().flex_wrap().gap_2().pb_3();
+            for att in &body.attachments {
+                let a = att.clone();
+                chips = chips.child(
+                    div()
+                        .id(("attachment", att.index))
+                        .debug_selector({
+                            let ix = att.index;
+                            move || format!("attachment-{ix}")
+                        })
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .h(px(26.))
+                        .px_2()
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(Theme::border())
+                        .bg(Theme::sidebar())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(Theme::hover()))
+                        .text_xs()
+                        .child(div().text_color(Theme::bright()).child(att.filename.clone()))
+                        .child(
+                            div()
+                                .font_family(Theme::mono_family())
+                                .text_color(Theme::muted())
+                                .child(human_size(att.size)),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_attachment(id, a.clone(), cx))),
+                );
+            }
+            col = col.child(chips);
+        }
+        if body.text.trim().is_empty() {
+            return col.child(div().text_color(Theme::muted()).child("(this message has no text)"));
+        }
+        for line in body.text.lines() {
+            col = col.child(if line.trim().is_empty() {
+                div().h(px(10.))
+            } else {
+                div().min_h(px(20.)).child(SharedString::from(line.to_string()))
+            });
+        }
+        col
     }
 
     fn render_activity(&self) -> impl IntoElement {
@@ -604,6 +759,7 @@ fn message_row(m: &MessageSummary, ix: usize, selected: bool) -> gpui::Stateful<
                 .child(from),
         )
         .child(div().flex_1().min_w_0().truncate().text_color(fg).child(subject))
+        .when(m.flags.flagged, |d| d.child(div().flex_none().text_xs().text_color(Theme::accent()).child("⚑")))
         .child(
             div()
                 .flex_none()
@@ -654,6 +810,14 @@ fn hint_button(id: &'static str, label: &'static str, key: &'static str) -> gpui
         .child(div().font_family(Theme::mono_family()).text_color(Theme::muted()).child(key))
 }
 
+fn human_size(bytes: usize) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.0} KB", bytes as f64 / 1024.0),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+    }
+}
+
 fn initials(name: &str) -> String {
     let letters: String = name
         .split(|c: char| c.is_whitespace() || c == '.' || c == '@')
@@ -702,6 +866,8 @@ impl Render for MailView {
             .on_action(cx.listener(Self::select_last))
             .on_action(cx.listener(Self::next_folder))
             .on_action(cx.listener(Self::prev_folder))
+            .on_action(cx.listener(Self::toggle_read))
+            .on_action(cx.listener(Self::toggle_flag))
             .on_drag_move(cx.listener(Self::on_resize))
             .flex()
             .flex_col()
@@ -719,7 +885,7 @@ impl Render for MailView {
                     .child(resize_handle("sidebar-handle", ResizeHandle::Sidebar))
                     .child(self.render_message_list(cx))
                     .child(resize_handle("list-handle", ResizeHandle::List))
-                    .child(self.render_reading_pane()),
+                    .child(self.render_reading_pane(cx)),
             )
             .when(self.layout.show_activity, |d| {
                 d.child(resize_handle("activity-handle", ResizeHandle::Activity)).child(self.render_activity())
@@ -736,7 +902,7 @@ mod tests {
     use rustle_accounts::{MemorySecrets, OAuthClients, StoredCredentials, preset};
     use rustle_domain::{Address, Flags, FolderRole, MessageHeaders, Provider};
     use rustle_engine::fake::FakeBackend;
-    use rustle_engine::{Engine, EngineConfig, SyncOptions};
+    use rustle_engine::{Event, SyncOptions};
 
     use super::*;
 
@@ -762,23 +928,24 @@ mod tests {
     }
 
     fn open(cx: &mut TestAppContext) -> (gpui::Entity<MailView>, &mut VisualTestContext) {
-        let store = store_with_mail();
-        let engine = Engine::start(EngineConfig {
-            store: store.clone(),
-            backend: Arc::new(FakeBackend::new()),
-            credentials: Arc::new(StoredCredentials::new(Arc::new(MemorySecrets::default()), OAuthClients::default())),
-            sync_interval: None,
-            sync_options: SyncOptions::default(),
-        });
-        let logs = LogBuffer::new(50);
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        (view, cx)
+    }
+
+    fn open_with(
+        cx: &mut TestAppContext,
+        store: Store,
+    ) -> (gpui::Entity<MailView>, crate::link::Recorder, &mut VisualTestContext) {
+        let (link, rec) = EngineLink::recording();
         cx.update(|cx| cx.bind_keys(key_bindings()));
-        let (view, cx) = cx.add_window_view(move |_, cx| MailView::new(store, engine, logs, LayoutFile::default(), cx));
+        let (view, cx) =
+            cx.add_window_view(move |_, cx| MailView::new(store, link, LogBuffer::new(50), LayoutFile::default(), cx));
         cx.update(|window, cx| {
             let handle = view.read(cx).focus_handle_clone();
             window.focus(&handle, cx);
         });
         cx.run_until_parked();
-        (view, cx)
+        (view, rec, cx)
     }
 
     fn center(cx: &mut VisualTestContext, selector: &'static str) -> gpui::Point<gpui::Pixels> {
@@ -879,5 +1046,107 @@ mod tests {
         cx.simulate_keystrokes("ctrl-`");
         view.read_with(cx, |v, _| assert!(v.layout.show_activity));
         assert!(cx.debug_bounds("activity-handle").is_some());
+    }
+
+    const RAW_WITH_ATTACHMENT: &[u8] = b"From: Anna <anna@example.be>\r\nSubject: Subject 30\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nHello Jeroen,\r\n\r\nSee attached.\r\n--b\r\nContent-Type: application/pdf; name=\"factuur.pdf\"\r\nContent-Disposition: attachment; filename=\"factuur.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b--\r\n";
+
+    #[gpui::test]
+    fn opening_a_cached_message_shows_text_and_attachments(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+        view.read_with(cx, |v, _| v.state.store().save_body(id, RAW_WITH_ATTACHMENT).unwrap());
+        let row = center(cx, "message-0");
+        cx.simulate_click(row, Modifiers::none());
+        view.read_with(cx, |v, _| match &v.state.body {
+            BodyView::Ready(i, b) => {
+                assert_eq!(*i, id);
+                assert!(b.text.contains("See attached."));
+                assert_eq!(b.attachments[0].filename, "factuur.pdf");
+            }
+            other => panic!("{other:?}"),
+        });
+        assert!(cx.debug_bounds("body").is_some());
+        assert!(cx.debug_bounds("attachment-0").is_some());
+        // Subject 30 was unread (even uids are read); opening marks it read.
+        view.read_with(cx, |v, _| assert!(v.state.messages[0].flags.seen));
+    }
+
+    #[gpui::test]
+    fn u_and_f_keys_toggle_read_and_flag(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        cx.simulate_keystrokes("down");
+        view.read_with(cx, |v, _| assert!(v.state.selected().unwrap().flags.seen));
+        cx.simulate_keystrokes("u");
+        view.read_with(cx, |v, _| assert!(!v.state.selected().unwrap().flags.seen));
+        cx.simulate_keystrokes("f");
+        view.read_with(cx, |v, _| assert!(v.state.selected().unwrap().flags.flagged));
+        let button = center(cx, "toggle-flag");
+        cx.simulate_click(button, Modifiers::none());
+        view.read_with(cx, |v, _| assert!(!v.state.selected().unwrap().flags.flagged));
+    }
+
+    #[gpui::test]
+    fn uncached_message_is_downloaded_from_the_server(cx: &mut TestAppContext) {
+        let store = Store::open_in_memory().unwrap();
+        let acc = store.insert_account(&preset(Provider::Telenet, "me@telenet.be", "Me")).unwrap();
+        let secrets = Arc::new(MemorySecrets::default());
+        rustle_accounts::SecretStore::set(secrets.as_ref(), acc, rustle_accounts::SecretKind::Password, "pw").unwrap();
+        let creds = Arc::new(StoredCredentials::new(secrets, OAuthClients::default()));
+        let server = FakeBackend::new();
+        server.add_folder("INBOX", Some(FolderRole::Inbox));
+        server.deliver("INBOX", "From the server", "bob@example.be", 1_797_000_000);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let account = store.get_account(acc).unwrap();
+        rt.block_on(rustle_engine::sync_account(&store, &server, creds.as_ref(), &account, &SyncOptions::default()))
+            .unwrap();
+        let pool = rustle_engine::SessionPool::new(store.clone(), Arc::new(server.clone()), creds);
+
+        let (view, rec, cx) = open_with(cx, store);
+        cx.simulate_keystrokes("down");
+        assert!(cx.debug_bounds("body-loading").is_some());
+
+        // Play the engine's part on this thread.
+        for cmd in rec.take() {
+            match cmd {
+                Command::FetchBody(id) => {
+                    rt.block_on(pool.fetch_body(id)).unwrap();
+                    rec.events.try_send(Event::BodyReady { message: id }).unwrap();
+                }
+                Command::SetFlags { message, change } => {
+                    let flags = rt.block_on(pool.set_flags(message, change)).unwrap();
+                    rec.events.try_send(Event::FlagsUpdated { message, flags }).unwrap();
+                }
+                other => panic!("unexpected command {other:?}"),
+            }
+        }
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| match &v.state.body {
+            BodyView::Ready(_, b) => assert!(b.text.contains("Body of From the server"), "{:?}", b.text),
+            other => panic!("{other:?}"),
+        });
+        assert!(cx.debug_bounds("body").is_some());
+        assert_eq!(server.raw_fetch_count(), 1);
+        assert!(server.flags("INBOX", 1).unwrap().seen);
+        view.read_with(cx, |v, _| assert_eq!(v.state.total_unread(), 0));
+    }
+
+    #[gpui::test]
+    fn failed_download_offers_retry(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_keystrokes("down");
+        let id = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
+        rec.take();
+        rec.events.try_send(Event::BodyFailed { message: id, error: "offline".into() }).unwrap();
+        cx.run_until_parked();
+        let retry = center(cx, "retry-body");
+        cx.simulate_click(retry, Modifiers::none());
+        assert_eq!(rec.take(), vec![Command::FetchBody(id)]);
+    }
+
+    #[test]
+    fn sizes_are_human_readable() {
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(2048), "2 KB");
+        assert_eq!(human_size(3 * 1_048_576), "3.0 MB");
     }
 }
