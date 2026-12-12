@@ -104,7 +104,7 @@ fn update_config(paths: &AppPaths) -> Option<rustle_engine::update::UpdateConfig
 
 fn real_setup(paths: &AppPaths) -> Result<(Store, EngineConfig)> {
     let store = Store::open(paths.db_path())?;
-    let oauth = OAuthClients::load(&paths.oauth_clients())?;
+    let oauth = OAuthClients::load_with_built_in(&paths.oauth_clients())?;
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecrets);
     let cfg = EngineConfig {
         store: store.clone(),

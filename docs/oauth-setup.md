@@ -1,8 +1,12 @@
 # Gmail and Outlook sign-in (OAuth2)
 
-Gmail and Microsoft no longer accept plain passwords for IMAP/SMTP. Rustle signs in through the browser instead, and you register Rustle once with each provider to get a client id. This is free and takes about 10 minutes each.
+Gmail and Microsoft no longer accept plain passwords for IMAP/SMTP. Rustle signs in through the browser instead, which needs a "client id" registered with each provider.
 
-Put the ids in `oauth_clients.toml` in the config folder. On Windows that is `%APPDATA%\Rustle\config\oauth_clients.toml` (`rustle-cli paths` shows the exact place, and the app names it when Gmail or Outlook sign-in is not set up yet). See `oauth_clients.example.toml`.
+- **Released builds** (from GitHub Releases) already contain Rustle's own client ids. Users just sign in.
+- **Gmail without browser sign-in:** on the Gmail tab pick **Use an app password**. Create one at https://myaccount.google.com/apppasswords (your Google account needs 2-step verification). Rustle then logs in to imap.gmail.com and smtp.gmail.com with it.
+- **Your own build, or your own ids:** register Rustle yourself as below. This is free and takes about 10 minutes each. Your own ids always win over the built-in ones.
+
+Put your own ids in `oauth_clients.toml` in the config folder. On Windows that is `%APPDATA%\Rustle\config\oauth_clients.toml` (`rustle-cli paths` shows the exact place, and the app names it when Gmail or Outlook sign-in is not set up yet). See `oauth_clients.example.toml`.
 
 ## Google (Gmail)
 
@@ -21,6 +25,22 @@ Note: while the app is in "Testing" status, Google expires refresh tokens after 
 3. Redirect URI: platform **Public client/native (mobile & desktop)**, value `http://localhost`.
 4. API permissions → Add → **APIs my organization uses** → search "Office 365 Exchange Online" → Delegated → `IMAP.AccessAsUser.All` and `SMTP.Send`. Also add `offline_access` (Microsoft Graph, delegated).
 5. Copy the Application (client) id into `[microsoft]`. No secret is needed.
+
+## For the maintainer: the built-in ids
+
+The Release workflow bakes the ids into `rustle.exe` from these GitHub Actions secrets (repo → Settings → Secrets and variables → Actions → New repository secret). They are never in the source.
+
+| Secret | Value |
+| --- | --- |
+| `RUSTLE_MICROSOFT_CLIENT_ID` | Application (client) id from the Microsoft steps above |
+| `RUSTLE_GOOGLE_CLIENT_ID` | Client id from the Google steps above |
+| `RUSTLE_GOOGLE_CLIENT_SECRET` | Client secret from the Google steps above |
+
+A missing secret just means that provider has no built-in id; users can still bring their own or, for Gmail, use an app password.
+
+For Google, set the consent screen to **In production**. Without Google's verification it then works for up to 100 users, who see an "unverified app" warning when they sign in. Full verification of the `https://mail.google.com/` scope needs a privacy policy, a verified domain and a yearly paid security audit. Microsoft shows "unverified" until you do (free) publisher verification.
+
+Local builds pick the ids up the same way if these variables are set while compiling.
 
 ## Then
 
