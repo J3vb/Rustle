@@ -1,0 +1,363 @@
+//! Plain data types shared by every Rustle crate. No I/O lives here.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AccountId(pub i64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FolderId(pub i64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct MessageId(pub i64);
+
+impl fmt::Display for AccountId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "account#{}", self.0)
+    }
+}
+
+impl fmt::Display for FolderId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "folder#{}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    Telenet,
+    Gmail,
+    Microsoft,
+    Custom,
+}
+
+impl Provider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Provider::Telenet => "telenet",
+            Provider::Gmail => "gmail",
+            Provider::Microsoft => "microsoft",
+            Provider::Custom => "custom",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "telenet" => Provider::Telenet,
+            "gmail" => Provider::Gmail,
+            "microsoft" => Provider::Microsoft,
+            "custom" => Provider::Custom,
+            _ => return None,
+        })
+    }
+}
+
+/// How the TCP connection is secured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Security {
+    /// TLS from the first byte (IMAP 993, SMTP 465).
+    Tls,
+    /// Plain connect, then upgrade with STARTTLS (SMTP 587).
+    StartTls,
+    /// No encryption. Only for local test servers.
+    Plain,
+}
+
+impl Security {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Security::Tls => "tls",
+            Security::StartTls => "starttls",
+            Security::Plain => "plain",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "tls" => Security::Tls,
+            "starttls" => Security::StartTls,
+            "plain" => Security::Plain,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthKind {
+    Password,
+    OAuth2,
+}
+
+impl AuthKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuthKind::Password => "password",
+            AuthKind::OAuth2 => "oauth2",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "password" => AuthKind::Password,
+            "oauth2" => AuthKind::OAuth2,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub security: Security,
+}
+
+/// Everything needed to reach an account, except the secret itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountConfig {
+    pub display_name: String,
+    pub email: String,
+    pub provider: Provider,
+    pub username: String,
+    pub auth: AuthKind,
+    pub imap: ServerConfig,
+    pub smtp: ServerConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub id: AccountId,
+    pub config: AccountConfig,
+}
+
+/// Well-known folder purposes, from IMAP SPECIAL-USE or the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderRole {
+    Inbox,
+    Sent,
+    Drafts,
+    Trash,
+    Junk,
+    Archive,
+    All,
+}
+
+impl FolderRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FolderRole::Inbox => "inbox",
+            FolderRole::Sent => "sent",
+            FolderRole::Drafts => "drafts",
+            FolderRole::Trash => "trash",
+            FolderRole::Junk => "junk",
+            FolderRole::Archive => "archive",
+            FolderRole::All => "all",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "inbox" => FolderRole::Inbox,
+            "sent" => FolderRole::Sent,
+            "drafts" => FolderRole::Drafts,
+            "trash" => FolderRole::Trash,
+            "junk" => FolderRole::Junk,
+            "archive" => FolderRole::Archive,
+            "all" => FolderRole::All,
+            _ => return None,
+        })
+    }
+
+    /// Sort order in the folder list: Inbox first, then the usual suspects.
+    pub fn sort_rank(role: Option<FolderRole>) -> u8 {
+        match role {
+            Some(FolderRole::Inbox) => 0,
+            Some(FolderRole::Drafts) => 1,
+            Some(FolderRole::Sent) => 2,
+            Some(FolderRole::Archive) => 3,
+            Some(FolderRole::All) => 4,
+            Some(FolderRole::Junk) => 5,
+            Some(FolderRole::Trash) => 6,
+            None => 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folder {
+    pub id: FolderId,
+    pub account_id: AccountId,
+    /// Full IMAP path, e.g. "INBOX" or "[Gmail]/Sent Mail".
+    pub path: String,
+    pub delimiter: Option<String>,
+    pub role: Option<FolderRole>,
+    pub uid_validity: Option<u32>,
+    pub unread: u32,
+    pub total: u32,
+}
+
+impl Folder {
+    /// Last segment of the path, for display.
+    pub fn display_name(&self) -> &str {
+        match &self.delimiter {
+            Some(d) if !d.is_empty() => self.path.rsplit(d.as_str()).next().unwrap_or(&self.path),
+            _ => &self.path,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Flags {
+    pub seen: bool,
+    pub flagged: bool,
+    pub answered: bool,
+    pub deleted: bool,
+    pub draft: bool,
+}
+
+impl Flags {
+    /// Parse IMAP flag strings like `\Seen`. Unknown flags are ignored.
+    pub fn from_imap<'a>(flags: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut out = Flags::default();
+        for f in flags {
+            match f.to_ascii_lowercase().as_str() {
+                "\\seen" => out.seen = true,
+                "\\flagged" => out.flagged = true,
+                "\\answered" => out.answered = true,
+                "\\deleted" => out.deleted = true,
+                "\\draft" => out.draft = true,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    pub fn to_bits(self) -> i64 {
+        (self.seen as i64)
+            | (self.flagged as i64) << 1
+            | (self.answered as i64) << 2
+            | (self.deleted as i64) << 3
+            | (self.draft as i64) << 4
+    }
+
+    pub fn from_bits(bits: i64) -> Self {
+        Flags {
+            seen: bits & 1 != 0,
+            flagged: bits & 2 != 0,
+            answered: bits & 4 != 0,
+            deleted: bits & 8 != 0,
+            draft: bits & 16 != 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Address {
+    pub name: Option<String>,
+    pub email: String,
+}
+
+impl Address {
+    pub fn display(&self) -> &str {
+        self.name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&self.email)
+    }
+}
+
+/// Header-level info about a message, as shown in the message list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageSummary {
+    pub id: MessageId,
+    pub folder_id: FolderId,
+    pub uid: u32,
+    pub subject: String,
+    pub from: Option<Address>,
+    pub to: Vec<Address>,
+    /// Unix seconds.
+    pub date: i64,
+    pub flags: Flags,
+    pub size: u32,
+    pub message_id_header: Option<String>,
+}
+
+/// Header data for one message as it comes off the server, before it has a local id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageHeaders {
+    pub uid: u32,
+    pub subject: String,
+    pub from: Option<Address>,
+    pub to: Vec<Address>,
+    pub date: i64,
+    pub flags: Flags,
+    pub size: u32,
+    pub message_id_header: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_roundtrip_through_bits() {
+        for bits in 0..32 {
+            assert_eq!(Flags::from_bits(bits).to_bits(), bits);
+        }
+    }
+
+    #[test]
+    fn flags_parse_imap_case_insensitive() {
+        let f = Flags::from_imap(["\\Seen", "\\FLAGGED", "$Junk"]);
+        assert!(f.seen && f.flagged && !f.answered);
+    }
+
+    #[test]
+    fn enum_strings_roundtrip() {
+        for p in [Provider::Telenet, Provider::Gmail, Provider::Microsoft, Provider::Custom] {
+            assert_eq!(Provider::parse(p.as_str()), Some(p));
+        }
+        for s in [Security::Tls, Security::StartTls, Security::Plain] {
+            assert_eq!(Security::parse(s.as_str()), Some(s));
+        }
+        for a in [AuthKind::Password, AuthKind::OAuth2] {
+            assert_eq!(AuthKind::parse(a.as_str()), Some(a));
+        }
+        for r in [
+            FolderRole::Inbox,
+            FolderRole::Sent,
+            FolderRole::Drafts,
+            FolderRole::Trash,
+            FolderRole::Junk,
+            FolderRole::Archive,
+            FolderRole::All,
+        ] {
+            assert_eq!(FolderRole::parse(r.as_str()), Some(r));
+        }
+    }
+
+    #[test]
+    fn folder_display_name_uses_last_segment() {
+        let f = Folder {
+            id: FolderId(1),
+            account_id: AccountId(1),
+            path: "[Gmail]/Sent Mail".into(),
+            delimiter: Some("/".into()),
+            role: Some(FolderRole::Sent),
+            uid_validity: None,
+            unread: 0,
+            total: 0,
+        };
+        assert_eq!(f.display_name(), "Sent Mail");
+    }
+
+    #[test]
+    fn address_display_prefers_name() {
+        let a = Address { name: Some("Jan".into()), email: "jan@example.com".into() };
+        assert_eq!(a.display(), "Jan");
+        let b = Address { name: Some(String::new()), email: "jan@example.com".into() };
+        assert_eq!(b.display(), "jan@example.com");
+    }
+}

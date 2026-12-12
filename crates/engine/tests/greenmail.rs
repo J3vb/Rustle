@@ -1,0 +1,124 @@
+//! End-to-end tests against a real IMAP/SMTP server (GreenMail).
+//! Ignored by default; CI starts GreenMail and runs them with `--ignored`.
+//!
+//! Locally:
+//!   docker run --rm -p 3025:3025 -p 3143:3143 -e GREENMAIL_OPTS="-Dgreenmail.setup.test.smtp -Dgreenmail.setup.test.imap -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users=alice:secret@localhost" greenmail/standalone:2.1.17
+//!   cargo test -p rustle-engine --test greenmail -- --ignored
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rustle_accounts::{Credentials, MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials};
+use rustle_domain::{Account, AccountConfig, AuthKind, Provider, Security, ServerConfig};
+use rustle_engine::{ImapBackend, SyncOptions, sync_account};
+use rustle_protocol::{ImapConnection, smtp};
+use rustle_storage::Store;
+
+fn host() -> String {
+    std::env::var("RUSTLE_TEST_MAIL_HOST").unwrap_or_else(|_| "127.0.0.1".into())
+}
+
+fn imap() -> ServerConfig {
+    ServerConfig { host: host(), port: 3143, security: Security::Plain }
+}
+
+fn smtp_server() -> ServerConfig {
+    ServerConfig { host: host(), port: 3025, security: Security::Plain }
+}
+
+/// GreenMail creates a mailbox on first delivery, with login and password equal to the address.
+fn unique_user() -> String {
+    let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    format!("u{n}@localhost")
+}
+
+async fn deliver(to: &str, subject: &str) {
+    let msg = smtp::build(&smtp::Draft { from: "sender@localhost", to: &[to], subject, body: "body text" }).unwrap();
+    smtp::send(&smtp_server(), "alice", &Credentials::Password("secret".into()), msg).await.unwrap();
+}
+
+async fn wait_for_messages(user: &str, count: usize) {
+    for _ in 0..50 {
+        if let Ok(mut c) = ImapConnection::connect(&imap(), user, &Credentials::Password(user.into())).await {
+            c.examine("INBOX").await.unwrap();
+            let n = c.all_uids().await.unwrap().len();
+            c.logout().await;
+            if n >= count {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{count} messages never arrived for {user}");
+}
+
+#[tokio::test]
+#[ignore = "needs GreenMail"]
+async fn smtp_send_then_imap_fetch_headers() {
+    let user = unique_user();
+    deliver(&user, "Hallo café").await;
+    wait_for_messages(&user, 1).await;
+
+    let mut c = ImapConnection::connect(&imap(), &user, &Credentials::Password(user.clone())).await.unwrap();
+    let folders = c.list_folders().await.unwrap();
+    assert!(folders.iter().any(|f| f.path == "INBOX"));
+    let status = c.examine("INBOX").await.unwrap();
+    assert!(status.uid_validity > 0);
+    let uids = c.all_uids().await.unwrap();
+    let headers = c.fetch_headers(&uids).await.unwrap();
+    assert_eq!(headers.len(), 1);
+    assert_eq!(headers[0].subject, "Hallo café");
+    assert_eq!(headers[0].from.as_ref().unwrap().email, "sender@localhost");
+    assert!(!headers[0].flags.seen);
+    c.logout().await;
+}
+
+#[tokio::test]
+#[ignore = "needs GreenMail"]
+async fn wrong_password_is_auth_error() {
+    let err = ImapConnection::connect(&imap(), "alice", &Credentials::Password("wrong".into()))
+        .await
+        .err()
+        .expect("login should fail");
+    assert!(err.is_auth(), "{err}");
+}
+
+#[tokio::test]
+#[ignore = "needs GreenMail"]
+async fn full_engine_sync_over_real_imap() {
+    let user = unique_user();
+    for i in 0..3 {
+        deliver(&user, &format!("Message {i}")).await;
+    }
+    wait_for_messages(&user, 3).await;
+
+    let store = Store::open_in_memory().unwrap();
+    let id = store
+        .insert_account(&AccountConfig {
+            display_name: "Test".into(),
+            email: user.clone(),
+            provider: Provider::Custom,
+            username: user.clone(),
+            auth: AuthKind::Password,
+            imap: imap(),
+            smtp: smtp_server(),
+        })
+        .unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets.set(id, SecretKind::Password, &user).unwrap();
+    let creds = StoredCredentials::new(secrets, OAuthClients::default());
+    let account: Account = store.get_account(id).unwrap();
+
+    let r = sync_account(&store, &ImapBackend, &creds, &account, &SyncOptions::default()).await.unwrap();
+    assert_eq!(r.new_messages, 3);
+    assert!(r.folder_errors.is_empty(), "{:?}", r.folder_errors);
+
+    deliver(&user, "Message 3").await;
+    wait_for_messages(&user, 4).await;
+    let r = sync_account(&store, &ImapBackend, &creds, &account, &SyncOptions::default()).await.unwrap();
+    assert_eq!(r.new_messages, 1);
+
+    let inbox = store.list_folders(id).unwrap().into_iter().find(|f| f.path == "INBOX").unwrap();
+    assert_eq!(inbox.total, 4);
+    assert_eq!(inbox.unread, 4);
+}

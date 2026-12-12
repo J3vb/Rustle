@@ -1,0 +1,178 @@
+//! One sync pass for one account.
+//!
+//! Per folder:
+//! 1. EXAMINE → if UIDVALIDITY changed, drop the local cache for that folder.
+//! 2. Get every UID on the server. Local UIDs that are gone get deleted.
+//! 3. Fetch headers for UIDs we don't have (only the newest `initial_window` on first sync).
+//! 4. Refresh flags for the UIDs we already had.
+//!
+//! One failing folder is logged and skipped; it does not stop the others.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use rustle_accounts::CredentialSource;
+use rustle_domain::Account;
+use rustle_storage::Store;
+use tracing::{Instrument, debug, info, info_span, warn};
+
+use crate::EngineError;
+use crate::backend::{MailBackend, MailSession};
+
+#[derive(Debug, Clone)]
+pub struct SyncOptions {
+    /// On a folder's first sync, only fetch this many of the newest messages.
+    pub initial_window: usize,
+}
+
+impl Default for SyncOptions {
+    fn default() -> Self {
+        Self { initial_window: 2000 }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    pub folders: usize,
+    pub new_messages: usize,
+    pub flag_changes: usize,
+    pub removed_messages: usize,
+    pub folder_errors: Vec<(String, String)>,
+    pub duration: Duration,
+}
+
+pub async fn sync_account(
+    store: &Store,
+    backend: &dyn MailBackend,
+    creds: &dyn CredentialSource,
+    account: &Account,
+    opts: &SyncOptions,
+) -> Result<SyncReport, EngineError> {
+    let span = info_span!("sync", account = account.id.0, email = %account.config.email);
+    async move {
+        let started = Instant::now();
+        let credentials = creds.credentials(account).await?;
+        let mut session = match backend.connect(account, &credentials).await {
+            Ok(s) => s,
+            Err(e) => {
+                if e.is_auth() {
+                    creds.invalidate(account.id);
+                }
+                return Err(e);
+            }
+        };
+
+        let result = sync_folders(store, session.as_mut(), account, opts).await;
+        session.logout().await;
+        let mut report = result?;
+        report.duration = started.elapsed();
+        info!(
+            folders = report.folders,
+            new = report.new_messages,
+            flags = report.flag_changes,
+            removed = report.removed_messages,
+            errors = report.folder_errors.len(),
+            ms = report.duration.as_millis() as u64,
+            "sync finished"
+        );
+        Ok(report)
+    }
+    .instrument(span)
+    .await
+}
+
+async fn sync_folders(
+    store: &Store,
+    session: &mut dyn MailSession,
+    account: &Account,
+    opts: &SyncOptions,
+) -> Result<SyncReport, EngineError> {
+    let mut report = SyncReport::default();
+    let remote = session.list_folders().await?;
+
+    let mut keep = Vec::new();
+    for rf in &remote {
+        store.upsert_folder(account.id, &rf.path, rf.delimiter.as_deref(), rf.role)?;
+        keep.push(rf.path.as_str());
+    }
+    let gone = store.remove_folders_except(account.id, &keep)?;
+    if gone > 0 {
+        info!(gone, "removed folders deleted on server");
+    }
+
+    let local_folders = store.list_folders(account.id)?;
+    for rf in remote.iter().filter(|f| f.selectable) {
+        let Some(local) = local_folders.iter().find(|f| f.path == rf.path) else { continue };
+        let span = info_span!("folder", path = %rf.path);
+        match sync_folder(store, session, local.id, &rf.path, opts).instrument(span).await {
+            Ok(r) => {
+                report.folders += 1;
+                report.new_messages += r.new_messages;
+                report.flag_changes += r.flag_changes;
+                report.removed_messages += r.removed_messages;
+            }
+            Err(e) if e.is_auth() => return Err(e),
+            Err(e) => {
+                warn!(folder = %rf.path, error = %e, "folder sync failed, skipping");
+                report.folder_errors.push((rf.path.clone(), e.to_string()));
+            }
+        }
+    }
+    Ok(report)
+}
+
+async fn sync_folder(
+    store: &Store,
+    session: &mut dyn MailSession,
+    folder: rustle_domain::FolderId,
+    path: &str,
+    opts: &SyncOptions,
+) -> Result<SyncReport, EngineError> {
+    let mut report = SyncReport::default();
+    let status = session.examine(path).await?;
+    if store.set_uid_validity(folder, status.uid_validity)? {
+        info!("UIDVALIDITY changed; refetching folder");
+    }
+
+    let server_uids = session.all_uids().await?;
+    let server_set: HashSet<u32> = server_uids.iter().copied().collect();
+    let local_uids = store.list_uids(folder)?;
+    let local_set: HashSet<u32> = local_uids.iter().copied().collect();
+
+    let removed: Vec<u32> = local_uids.iter().copied().filter(|u| !server_set.contains(u)).collect();
+    if !removed.is_empty() {
+        report.removed_messages = store.delete_uids(folder, &removed)?;
+    }
+
+    let mut missing: Vec<u32> = server_uids.iter().copied().filter(|u| !local_set.contains(u)).collect();
+    if local_uids.is_empty() && missing.len() > opts.initial_window {
+        let skip = missing.len() - opts.initial_window;
+        debug!(skipped = skip, "first sync: only fetching newest messages");
+        missing.drain(..skip);
+    } else if let Some(&oldest_local) = local_uids.first() {
+        // Older messages we skipped on purpose during first sync stay skipped.
+        missing.retain(|&u| u >= oldest_local);
+    }
+
+    if !missing.is_empty() {
+        let headers = session.fetch_headers(&missing).await?;
+        store.upsert_messages(folder, &headers)?;
+        report.new_messages = headers.len();
+    }
+
+    let existing: Vec<u32> = local_uids.iter().copied().filter(|u| server_set.contains(u)).collect();
+    if !existing.is_empty() {
+        let flags = session.fetch_flags(&existing).await?;
+        report.flag_changes = store.update_flags(folder, &flags)?;
+    }
+
+    store.mark_folder_synced(folder)?;
+    debug!(
+        server = server_uids.len(),
+        new = report.new_messages,
+        flags = report.flag_changes,
+        removed = report.removed_messages,
+        "folder synced"
+    );
+    Ok(report)
+}

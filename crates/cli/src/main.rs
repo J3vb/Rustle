@@ -1,0 +1,290 @@
+//! `rustle-cli`: the engine without the UI. Useful for setting up accounts,
+//! testing a server connection and watching sync logs in a terminal.
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use rustle_accounts::oauth::{self, OAuthClients};
+use rustle_accounts::presets::guess_provider;
+use rustle_accounts::{
+    CredentialSource, KeyringSecrets, MemorySecrets, SecretKind, SecretStore, StoredCredentials, preset,
+};
+use rustle_domain::{AccountId, AuthKind, FolderId, Provider, Security};
+use rustle_engine::fake::FakeBackend;
+use rustle_engine::{ImapBackend, MailBackend, SyncOptions, sync_account};
+use rustle_storage::Store;
+use rustle_storage::paths::AppPaths;
+use rustle_telemetry::TelemetryOptions;
+
+#[derive(Parser)]
+#[command(name = "rustle-cli", about = "Rustle mail engine from the command line")]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Show where the database, logs and config live.
+    Paths,
+    #[command(subcommand)]
+    Accounts(AccountsCmd),
+    /// Sync one account, or all of them.
+    Sync {
+        #[arg(long)]
+        account: Option<i64>,
+    },
+    /// List folders with unread/total counts.
+    Folders {
+        #[arg(long)]
+        account: Option<i64>,
+    },
+    /// List the newest messages in a folder.
+    Messages {
+        folder: i64,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+    /// Send a plain-text test message.
+    Send {
+        #[arg(long)]
+        account: i64,
+        #[arg(long)]
+        to: String,
+        #[arg(long, default_value = "Test from Rustle")]
+        subject: String,
+        #[arg(long, default_value = "Sent by rustle-cli.")]
+        body: String,
+    },
+    /// Add a demo account filled from the built-in fake server (no network).
+    Demo,
+}
+
+#[derive(Subcommand)]
+enum AccountsCmd {
+    List,
+    /// Add an account. Telenet, Gmail and Outlook settings are filled in from the email address.
+    Add {
+        #[arg(long)]
+        email: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// telenet, gmail, microsoft or custom. Guessed from the email if left out.
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long)]
+        imap_host: Option<String>,
+        #[arg(long)]
+        imap_port: Option<u16>,
+        /// tls or plain
+        #[arg(long)]
+        imap_security: Option<String>,
+        #[arg(long)]
+        smtp_host: Option<String>,
+        #[arg(long)]
+        smtp_port: Option<u16>,
+        /// tls, starttls or plain
+        #[arg(long)]
+        smtp_security: Option<String>,
+    },
+    /// Enter the password again, or redo the OAuth sign-in.
+    Signin {
+        id: i64,
+    },
+    Remove {
+        id: i64,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let paths = AppPaths::resolve();
+    let _telemetry = rustle_telemetry::init(TelemetryOptions {
+        log_dir: Some(paths.log_dir()),
+        file_prefix: "rustle-cli".into(),
+        console: true,
+        ..Default::default()
+    });
+    let cli = Cli::parse();
+    let store = Store::open(paths.db_path()).context("opening database")?;
+    let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecrets);
+    let oauth_clients = OAuthClients::load(&paths.oauth_clients())?;
+
+    match cli.command {
+        Cmd::Paths => {
+            println!("database: {}", paths.db_path().display());
+            println!("logs:     {}", paths.log_dir().display());
+            println!("oauth:    {}", paths.oauth_clients().display());
+        }
+        Cmd::Accounts(cmd) => accounts(cmd, &store, secrets, &oauth_clients).await?,
+        Cmd::Sync { account } => {
+            let creds = StoredCredentials::new(secrets, oauth_clients);
+            for acc in store.list_accounts()?.into_iter().filter(|a| account.is_none_or(|id| a.id.0 == id)) {
+                let r = sync_account(&store, &ImapBackend, &creds, &acc, &SyncOptions::default()).await;
+                match r {
+                    Ok(r) => println!(
+                        "{}: {} folders, {} new, {} flag changes, {} removed, {} folder errors in {:.1}s",
+                        acc.config.email,
+                        r.folders,
+                        r.new_messages,
+                        r.flag_changes,
+                        r.removed_messages,
+                        r.folder_errors.len(),
+                        r.duration.as_secs_f32()
+                    ),
+                    Err(e) => println!("{}: FAILED: {e}", acc.config.email),
+                }
+            }
+        }
+        Cmd::Folders { account } => {
+            for acc in store.list_accounts()?.into_iter().filter(|a| account.is_none_or(|id| a.id.0 == id)) {
+                println!("{} ({})", acc.config.email, acc.id);
+                for f in store.list_folders(acc.id)? {
+                    println!("  [{:>4}] {:<40} {:>5} unread / {:>6}", f.id.0, f.path, f.unread, f.total);
+                }
+            }
+        }
+        Cmd::Messages { folder, limit } => {
+            for m in store.list_messages(FolderId(folder), limit, 0)? {
+                let date = chrono::DateTime::from_timestamp(m.date, 0)
+                    .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_default();
+                let from = m.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default();
+                let mark = if m.flags.seen { ' ' } else { '*' };
+                println!("{mark} {date}  {from:<30.30}  {}", m.subject);
+            }
+        }
+        Cmd::Send { account, to, subject, body } => {
+            let acc = store.get_account(AccountId(account))?;
+            let creds = StoredCredentials::new(secrets, oauth_clients).credentials(&acc).await?;
+            let msg = rustle_protocol::smtp::build(&rustle_protocol::smtp::Draft {
+                from: &acc.config.email,
+                to: &[to.as_str()],
+                subject: &subject,
+                body: &body,
+            })?;
+            rustle_protocol::smtp::send(&acc.config.smtp, &acc.config.username, &creds, msg).await?;
+            println!("sent");
+        }
+        Cmd::Demo => {
+            let mut cfg = preset(Provider::Custom, "demo@rustle.local", "Demo account");
+            cfg.imap.host = "demo.invalid".into();
+            cfg.smtp.host = "demo.invalid".into();
+            let id = store.insert_account(&cfg)?;
+            let demo_secrets = Arc::new(MemorySecrets::default());
+            demo_secrets.set(id, SecretKind::Password, "demo")?;
+            let creds = StoredCredentials::new(demo_secrets, OAuthClients::default());
+            let backend: &dyn MailBackend = &FakeBackend::with_demo_data();
+            let r = sync_account(&store, backend, &creds, &store.get_account(id)?, &SyncOptions::default()).await?;
+            println!("demo account {} added with {} messages", id.0, r.new_messages);
+        }
+    }
+    Ok(())
+}
+
+async fn accounts(
+    cmd: AccountsCmd,
+    store: &Store,
+    secrets: Arc<dyn SecretStore>,
+    clients: &OAuthClients,
+) -> Result<()> {
+    match cmd {
+        AccountsCmd::List => {
+            for a in store.list_accounts()? {
+                let c = &a.config;
+                println!(
+                    "[{}] {} <{}> {} imap={}:{} smtp={}:{} auth={}",
+                    a.id.0,
+                    c.display_name,
+                    c.email,
+                    c.provider.as_str(),
+                    c.imap.host,
+                    c.imap.port,
+                    c.smtp.host,
+                    c.smtp.port,
+                    c.auth.as_str()
+                );
+            }
+        }
+        AccountsCmd::Add {
+            email,
+            name,
+            provider,
+            username,
+            imap_host,
+            imap_port,
+            imap_security,
+            smtp_host,
+            smtp_port,
+            smtp_security,
+        } => {
+            let provider = match provider {
+                Some(p) => Provider::parse(&p).with_context(|| format!("unknown provider {p}"))?,
+                None => guess_provider(&email),
+            };
+            let mut cfg = preset(provider, &email, name.as_deref().unwrap_or(&email));
+            if let Some(u) = username {
+                cfg.username = u;
+            }
+            if let Some(h) = imap_host {
+                cfg.imap.host = h;
+            }
+            if let Some(p) = imap_port {
+                cfg.imap.port = p;
+            }
+            if let Some(s) = imap_security {
+                cfg.imap.security = Security::parse(&s).with_context(|| format!("bad security {s}"))?;
+            }
+            if let Some(h) = smtp_host {
+                cfg.smtp.host = h;
+            }
+            if let Some(p) = smtp_port {
+                cfg.smtp.port = p;
+            }
+            if let Some(s) = smtp_security {
+                cfg.smtp.security = Security::parse(&s).with_context(|| format!("bad security {s}"))?;
+            }
+            if cfg.imap.host.is_empty() || cfg.smtp.host.is_empty() {
+                bail!("custom provider needs --imap-host and --smtp-host");
+            }
+            let id = store.insert_account(&cfg)?;
+            if let Err(e) = sign_in(store, id, secrets, clients).await {
+                store.delete_account(id)?;
+                return Err(e);
+            }
+            println!("account {} added; run `rustle-cli sync --account {}`", id.0, id.0);
+        }
+        AccountsCmd::Signin { id } => sign_in(store, AccountId(id), secrets, clients).await?,
+        AccountsCmd::Remove { id } => {
+            store.delete_account(AccountId(id))?;
+            secrets.delete_all(AccountId(id))?;
+            println!("removed");
+        }
+    }
+    Ok(())
+}
+
+async fn sign_in(store: &Store, id: AccountId, secrets: Arc<dyn SecretStore>, clients: &OAuthClients) -> Result<()> {
+    let acc = store.get_account(id)?;
+    match acc.config.auth {
+        AuthKind::Password => {
+            let pw = match std::env::var("RUSTLE_PASSWORD") {
+                Ok(pw) => pw,
+                Err(_) => rpassword::prompt_password(format!("Password for {}: ", acc.config.email))?,
+            };
+            secrets.set(id, SecretKind::Password, &pw)?;
+        }
+        AuthKind::OAuth2 => {
+            let provider = clients.provider(acc.config.provider)?;
+            println!("A browser window opens for {} sign-in...", provider.name);
+            let tokens = oauth::authorize_interactive(&provider, &acc.config.email).await?;
+            let rt = tokens.refresh_token.context("provider did not return a refresh token")?;
+            secrets.set(id, SecretKind::RefreshToken, &rt)?;
+        }
+    }
+    println!("credentials saved to the system keychain");
+    Ok(())
+}

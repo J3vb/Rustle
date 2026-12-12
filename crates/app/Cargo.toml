@@ -1,0 +1,28 @@
+[package]
+name = "rustle-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustle"
+path = "src/main.rs"
+
+[dependencies]
+rustle-domain.workspace = true
+rustle-telemetry.workspace = true
+rustle-storage.workspace = true
+rustle-accounts.workspace = true
+rustle-engine.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+gpui = { workspace = true, features = ["test-support"] }

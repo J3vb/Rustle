@@ -1,0 +1,78 @@
+//! Parsing raw RFC 5322 headers into what the message list needs.
+
+use mail_parser::{AddressList, Mailbox, MessageParser};
+use rustle_domain::Address;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParsedHeaders {
+    pub subject: String,
+    pub from: Option<Address>,
+    pub to: Vec<Address>,
+    /// Unix seconds from the Date header, if it parsed.
+    pub date: Option<i64>,
+    pub message_id: Option<String>,
+}
+
+fn convert(m: Mailbox<'_>) -> Option<Address> {
+    Some(Address { name: m.name().map(str::to_string), email: m.address()?.to_string() })
+}
+
+fn addresses(v: Option<AddressList<'_>>) -> Vec<Address> {
+    v.map(|list| list.mailboxes().filter_map(convert).collect()).unwrap_or_default()
+}
+
+/// Parse a header block. Never fails: missing or broken headers become empty values.
+pub fn parse(raw: &[u8]) -> ParsedHeaders {
+    let Some(msg) = MessageParser::default().parse_headers(raw) else {
+        return ParsedHeaders::default();
+    };
+    let message_id = msg.message_id().map(|id| format!("<{id}>"));
+    ParsedHeaders {
+        subject: msg.subject().unwrap_or_default().trim().to_string(),
+        from: addresses(msg.from()).into_iter().next(),
+        to: addresses(msg.to()),
+        date: msg.date().map(|d| d.to_timestamp()),
+        message_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_common_headers() {
+        let raw = b"From: \"Jan Peeters\" <jan@example.be>\r\n\
+To: me@example.com, Other <o@example.com>\r\n\
+Subject: Hallo daar\r\n\
+Date: Sat, 12 Dec 2026 10:00:00 +0100\r\n\
+Message-ID: <abc@example.be>\r\n\r\n";
+        let h = parse(raw);
+        assert_eq!(h.subject, "Hallo daar");
+        let from = h.from.unwrap();
+        assert_eq!(from.name.as_deref(), Some("Jan Peeters"));
+        assert_eq!(from.email, "jan@example.be");
+        assert_eq!(h.to.len(), 2);
+        assert_eq!(h.to[1].name.as_deref(), Some("Other"));
+        assert_eq!(h.date, Some(1_797_066_000));
+        assert_eq!(h.message_id.as_deref(), Some("<abc@example.be>"));
+    }
+
+    #[test]
+    fn decodes_encoded_words() {
+        let raw = b"Subject: =?UTF-8?B?Q2Fmw6kgb3BlbmluZw==?=\r\n\r\n";
+        assert_eq!(parse(raw).subject, "Caf\u{e9} opening");
+    }
+
+    #[test]
+    fn missing_headers_are_empty() {
+        let h = parse(b"X-Nothing: here\r\n\r\n");
+        assert_eq!(h, ParsedHeaders::default());
+    }
+
+    #[test]
+    fn garbage_does_not_panic() {
+        let _ = parse(&[0xff, 0xfe, 0x00, b'\n']);
+        let _ = parse(b"");
+    }
+}

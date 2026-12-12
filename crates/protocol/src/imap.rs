@@ -1,0 +1,239 @@
+//! A thin, logged wrapper around `async-imap` with the few operations sync needs.
+
+use std::time::Duration;
+
+use async_imap::types::{Fetch, Flag, NameAttribute};
+use futures::TryStreamExt;
+use rustle_accounts::Credentials;
+use rustle_accounts::oauth::xoauth2_string;
+use rustle_domain::{Flags, FolderRole, MessageHeaders, Security, ServerConfig};
+use tokio::net::TcpStream;
+use tracing::{debug, info, instrument, warn};
+
+use crate::tls::{MaybeTls, wrap_tls};
+use crate::{ProtocolError, headers, uidset};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const FETCH_BATCH: usize = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteFolder {
+    pub path: String,
+    pub delimiter: Option<String>,
+    pub role: Option<FolderRole>,
+    pub selectable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteFolderStatus {
+    pub uid_validity: u32,
+    pub uid_next: Option<u32>,
+    pub exists: u32,
+}
+
+pub struct ImapConnection {
+    session: async_imap::Session<MaybeTls>,
+    host: String,
+}
+
+struct XOAuth2(String);
+
+impl async_imap::Authenticator for XOAuth2 {
+    type Response = String;
+    fn process(&mut self, _challenge: &[u8]) -> String {
+        // A second challenge means the server sent an error as JSON; answer empty to finish.
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl ImapConnection {
+    #[instrument(skip(creds), fields(host = %server.host, port = server.port))]
+    pub async fn connect(server: &ServerConfig, username: &str, creds: &Credentials) -> Result<Self, ProtocolError> {
+        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((server.host.as_str(), server.port)))
+            .await
+            .map_err(|_| ProtocolError::Timeout(CONNECT_TIMEOUT.as_secs()))?
+            .map_err(|source| ProtocolError::Connect { host: server.host.clone(), port: server.port, source })?;
+        let stream = match server.security {
+            Security::Tls => MaybeTls::Tls(Box::new(wrap_tls(tcp, &server.host).await?)),
+            Security::Plain => {
+                warn!("using an unencrypted IMAP connection");
+                MaybeTls::Plain(tcp)
+            }
+            Security::StartTls => return Err(ProtocolError::Unsupported("IMAP STARTTLS; use port 993 with TLS")),
+        };
+
+        let mut client = async_imap::Client::new(stream);
+        let greeting = client.read_response().await.map_err(|source| ProtocolError::Connect {
+            host: server.host.clone(),
+            port: server.port,
+            source,
+        })?;
+        debug!(greeting = ?greeting.as_ref().map(|g| format!("{:?}", g.parsed())), "server greeting");
+
+        let session = match creds {
+            Credentials::Password(pw) => {
+                client.login(username, pw).await.map_err(|(e, _)| ProtocolError::Auth(e.to_string()))?
+            }
+            Credentials::OAuth2 { access_token } => client
+                .authenticate("XOAUTH2", XOAuth2(xoauth2_string(username, access_token)))
+                .await
+                .map_err(|(e, _)| ProtocolError::Auth(e.to_string()))?,
+        };
+        info!("IMAP logged in");
+        Ok(Self { session, host: server.host.clone() })
+    }
+
+    #[instrument(skip(self), fields(host = %self.host))]
+    pub async fn list_folders(&mut self) -> Result<Vec<RemoteFolder>, ProtocolError> {
+        let names: Vec<_> = self.session.list(Some(""), Some("*")).await?.try_collect().await?;
+        let folders: Vec<RemoteFolder> = names
+            .iter()
+            .map(|n| {
+                let attrs = n.attributes();
+                RemoteFolder {
+                    path: n.name().to_string(),
+                    delimiter: n.delimiter().map(str::to_string),
+                    role: role_from_attributes(attrs).or_else(|| role_from_name(n.name())),
+                    selectable: !attrs.iter().any(|a| matches!(a, NameAttribute::NoSelect)),
+                }
+            })
+            .collect();
+        debug!(count = folders.len(), "listed folders");
+        Ok(folders)
+    }
+
+    /// Open a folder read-only.
+    #[instrument(skip(self), fields(host = %self.host))]
+    pub async fn examine(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
+        let mb = self.session.examine(path).await?;
+        let status =
+            RemoteFolderStatus { uid_validity: mb.uid_validity.unwrap_or(0), uid_next: mb.uid_next, exists: mb.exists };
+        debug!(?status, "examined");
+        Ok(status)
+    }
+
+    /// All UIDs in the selected folder, sorted.
+    pub async fn all_uids(&mut self) -> Result<Vec<u32>, ProtocolError> {
+        let mut uids: Vec<u32> = self.session.uid_search("ALL").await?.into_iter().collect();
+        uids.sort_unstable();
+        Ok(uids)
+    }
+
+    /// Header data for the given UIDs in the selected folder.
+    #[instrument(skip(self, uids), fields(host = %self.host, count = uids.len()))]
+    pub async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<MessageHeaders>, ProtocolError> {
+        let mut out = Vec::with_capacity(uids.len());
+        for batch in uidset::chunks(uids, FETCH_BATCH) {
+            let fetches: Vec<Fetch> = self
+                .session
+                .uid_fetch(uidset::format(batch), "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])")
+                .await?
+                .try_collect()
+                .await?;
+            out.extend(fetches.iter().filter_map(fetch_to_headers));
+        }
+        debug!(fetched = out.len(), "headers fetched");
+        Ok(out)
+    }
+
+    /// Current flags for the given UIDs in the selected folder.
+    #[instrument(skip(self, uids), fields(host = %self.host, count = uids.len()))]
+    pub async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, ProtocolError> {
+        let mut out = Vec::with_capacity(uids.len());
+        for batch in uidset::chunks(uids, 1000) {
+            let fetches: Vec<Fetch> =
+                self.session.uid_fetch(uidset::format(batch), "(UID FLAGS)").await?.try_collect().await?;
+            out.extend(fetches.iter().filter_map(|f| Some((f.uid?, flags_of(f)))));
+        }
+        Ok(out)
+    }
+
+    pub async fn logout(mut self) {
+        if let Err(e) = self.session.logout().await {
+            debug!(error = %e, "logout failed (ignored)");
+        }
+    }
+}
+
+fn flags_of(f: &Fetch) -> Flags {
+    let mut out = Flags::default();
+    for flag in f.flags() {
+        match flag {
+            Flag::Seen => out.seen = true,
+            Flag::Flagged => out.flagged = true,
+            Flag::Answered => out.answered = true,
+            Flag::Deleted => out.deleted = true,
+            Flag::Draft => out.draft = true,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn fetch_to_headers(f: &Fetch) -> Option<MessageHeaders> {
+    let uid = f.uid?;
+    let parsed = f.header().map(headers::parse).unwrap_or_default();
+    let date = parsed.date.or_else(|| f.internal_date().map(|d| d.timestamp())).unwrap_or(0);
+    Some(MessageHeaders {
+        uid,
+        subject: parsed.subject,
+        from: parsed.from,
+        to: parsed.to,
+        date,
+        flags: flags_of(f),
+        size: f.size.unwrap_or(0),
+        message_id_header: parsed.message_id,
+    })
+}
+
+fn role_from_attributes(attrs: &[NameAttribute<'_>]) -> Option<FolderRole> {
+    attrs.iter().find_map(|a| match a {
+        NameAttribute::Sent => Some(FolderRole::Sent),
+        NameAttribute::Drafts => Some(FolderRole::Drafts),
+        NameAttribute::Trash => Some(FolderRole::Trash),
+        NameAttribute::Junk => Some(FolderRole::Junk),
+        NameAttribute::Archive => Some(FolderRole::Archive),
+        NameAttribute::All => Some(FolderRole::All),
+        _ => None,
+    })
+}
+
+/// Fallback for servers without SPECIAL-USE (Telenet, older servers).
+/// Covers English and Dutch names.
+pub fn role_from_name(path: &str) -> Option<FolderRole> {
+    if path.eq_ignore_ascii_case("INBOX") {
+        return Some(FolderRole::Inbox);
+    }
+    let last = path.rsplit(['/', '.']).next().unwrap_or(path).to_lowercase();
+    Some(match last.as_str() {
+        "sent" | "sent items" | "sent mail" | "sent messages" | "verzonden" | "verzonden items" => FolderRole::Sent,
+        "drafts" | "draft" | "concepten" => FolderRole::Drafts,
+        "trash" | "deleted" | "deleted items" | "deleted messages" | "prullenbak" | "verwijderde items" => {
+            FolderRole::Trash
+        }
+        "junk" | "spam" | "junk e-mail" | "junk email" | "ongewenste e-mail" => FolderRole::Junk,
+        "archive" | "archief" => FolderRole::Archive,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roles_from_names() {
+        assert_eq!(role_from_name("INBOX"), Some(FolderRole::Inbox));
+        assert_eq!(role_from_name("inbox"), Some(FolderRole::Inbox));
+        assert_eq!(role_from_name("INBOX.Sent"), Some(FolderRole::Sent));
+        assert_eq!(role_from_name("Verzonden items"), Some(FolderRole::Sent));
+        assert_eq!(role_from_name("[Gmail]/Spam"), Some(FolderRole::Junk));
+        assert_eq!(role_from_name("Projects/2026"), None);
+    }
+
+    #[test]
+    fn special_use_wins() {
+        assert_eq!(role_from_attributes(&[NameAttribute::Marked, NameAttribute::Trash]), Some(FolderRole::Trash));
+        assert_eq!(role_from_attributes(&[NameAttribute::NoSelect]), None);
+    }
+}

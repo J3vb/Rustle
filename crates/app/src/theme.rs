@@ -1,0 +1,82 @@
+//! "Night" theme: dark, compact, Zed-like. Colours from the chosen mockup (design B).
+
+use gpui::{Hsla, rgb};
+
+pub struct Theme;
+
+impl Theme {
+    pub fn bg() -> Hsla {
+        rgb(0x1b1d22).into()
+    }
+    pub fn sidebar() -> Hsla {
+        rgb(0x1f2127).into()
+    }
+    pub fn bar() -> Hsla {
+        rgb(0x23262d).into()
+    }
+    pub fn border() -> Hsla {
+        rgb(0x31353d).into()
+    }
+    pub fn row_border() -> Hsla {
+        rgb(0x25282f).into()
+    }
+    pub fn hover() -> Hsla {
+        rgb(0x2a2d35).into()
+    }
+    pub fn selected() -> Hsla {
+        rgb(0x2c3340).into()
+    }
+    pub fn text() -> Hsla {
+        rgb(0xd6d9de).into()
+    }
+    pub fn text_read() -> Hsla {
+        rgb(0xc3c7ce).into()
+    }
+    pub fn bright() -> Hsla {
+        rgb(0xffffff).into()
+    }
+    pub fn muted() -> Hsla {
+        rgb(0x8a919c).into()
+    }
+    pub fn accent() -> Hsla {
+        rgb(0xe8914f).into()
+    }
+    pub fn ok() -> Hsla {
+        rgb(0x7bc47f).into()
+    }
+    pub fn error() -> Hsla {
+        rgb(0xf28b82).into()
+    }
+    pub fn warn() -> Hsla {
+        rgb(0xf59e0b).into()
+    }
+    pub fn debug() -> Hsla {
+        rgb(0x6f737a).into()
+    }
+
+    /// One colour per account, in the order accounts were added.
+    pub fn account_color(index: usize) -> Hsla {
+        const COLORS: [u32; 5] = [0xf59e0b, 0xf28b82, 0x7aa2f7, 0x7bc47f, 0xc9b8ff];
+        rgb(COLORS[index % COLORS.len()]).into()
+    }
+
+    pub fn font_family() -> &'static str {
+        if cfg!(target_os = "windows") {
+            "Segoe UI"
+        } else if cfg!(target_os = "macos") {
+            ".SystemUIFont"
+        } else {
+            "Noto Sans"
+        }
+    }
+
+    pub fn mono_family() -> &'static str {
+        if cfg!(target_os = "windows") {
+            "Consolas"
+        } else if cfg!(target_os = "macos") {
+            "Menlo"
+        } else {
+            "DejaVu Sans Mono"
+        }
+    }
+}

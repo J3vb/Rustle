@@ -1,0 +1,34 @@
+//! Talking to mail servers: IMAP for reading, SMTP for sending.
+
+pub mod headers;
+pub mod imap;
+pub mod smtp;
+mod tls;
+pub mod uidset;
+
+pub use imap::{ImapConnection, RemoteFolder, RemoteFolderStatus};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProtocolError {
+    #[error("could not connect to {host}:{port}: {source}")]
+    Connect { host: String, port: u16, source: std::io::Error },
+    #[error("TLS: {0}")]
+    Tls(String),
+    #[error("login failed: {0}")]
+    Auth(String),
+    #[error("IMAP: {0}")]
+    Imap(#[from] async_imap::error::Error),
+    #[error("SMTP: {0}")]
+    Smtp(String),
+    #[error("not supported: {0}")]
+    Unsupported(&'static str),
+    #[error("timed out after {0}s")]
+    Timeout(u64),
+}
+
+impl ProtocolError {
+    /// Auth failures are worth surfacing differently: the user has to act.
+    pub fn is_auth(&self) -> bool {
+        matches!(self, ProtocolError::Auth(_))
+    }
+}

@@ -1,0 +1,9 @@
+# Copy to oauth_clients.toml in your Rustle config folder
+# (Windows: %APPDATA%\Rustle\oauth_clients.toml). See docs/oauth-setup.md.
+
+[google]
+client_id = "1234567890-abc.apps.googleusercontent.com"
+client_secret = "GOCSPX-..."   # Google "Desktop app" clients have one; it is not really secret
+
+[microsoft]
+client_id = "00000000-0000-0000-0000-000000000000"

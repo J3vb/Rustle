@@ -1,0 +1,330 @@
+//! OAuth2 sign-in for Gmail and Microsoft, using the "installed app" flow:
+//! open the browser, catch the redirect on a local port, swap the code for tokens.
+//!
+//! Client ids are not in the source. Put them in `oauth_clients.toml` in the
+//! config folder (see `docs/oauth-setup.md`).
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use oauth2::basic::BasicClient;
+use oauth2::{
+    AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, PkceCodeChallenge, RedirectUrl, RefreshToken, Scope,
+    TokenResponse, TokenUrl,
+};
+use rustle_domain::Provider;
+use serde::Deserialize;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tracing::{debug, info, instrument, warn};
+
+#[derive(Debug, thiserror::Error)]
+pub enum OAuthError {
+    #[error("no OAuth client configured for {0}; add it to oauth_clients.toml")]
+    NotConfigured(&'static str),
+    #[error("could not read oauth_clients.toml: {0}")]
+    Config(String),
+    #[error("provider {0:?} does not use OAuth")]
+    NotOAuth(Provider),
+    #[error("local redirect listener: {0}")]
+    Listener(#[from] std::io::Error),
+    #[error("sign-in timed out")]
+    Timeout,
+    #[error("bad redirect: {0}")]
+    BadRedirect(String),
+    #[error("sign-in was refused: {0}")]
+    Denied(String),
+    #[error("token request failed: {0}")]
+    Token(String),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClientConfig {
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+}
+
+/// Contents of `oauth_clients.toml`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OAuthClients {
+    pub google: Option<ClientConfig>,
+    pub microsoft: Option<ClientConfig>,
+}
+
+impl OAuthClients {
+    /// Missing file means "nothing configured", not an error.
+    pub fn load(path: &Path) -> Result<Self, OAuthError> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(OAuthError::Config(e.to_string())),
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self, OAuthError> {
+        toml::from_str(text).map_err(|e| OAuthError::Config(e.to_string()))
+    }
+
+    pub fn provider(&self, provider: Provider) -> Result<OAuthProvider, OAuthError> {
+        match provider {
+            Provider::Gmail => {
+                let c = self.google.clone().ok_or(OAuthError::NotConfigured("Gmail"))?;
+                Ok(OAuthProvider::google(c))
+            }
+            Provider::Microsoft => {
+                let c = self.microsoft.clone().ok_or(OAuthError::NotConfigured("Microsoft"))?;
+                Ok(OAuthProvider::microsoft(c))
+            }
+            other => Err(OAuthError::NotOAuth(other)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OAuthProvider {
+    pub name: &'static str,
+    pub auth_url: String,
+    pub token_url: String,
+    pub scopes: Vec<String>,
+    pub client: ClientConfig,
+    /// Host used in the redirect URL. Must match what is registered with the provider.
+    pub redirect_host: &'static str,
+    pub extra_auth_params: Vec<(&'static str, &'static str)>,
+}
+
+impl OAuthProvider {
+    pub fn google(client: ClientConfig) -> Self {
+        Self {
+            name: "Google",
+            auth_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
+            token_url: "https://oauth2.googleapis.com/token".into(),
+            scopes: vec!["https://mail.google.com/".into()],
+            client,
+            redirect_host: "127.0.0.1",
+            // Without these Google does not hand out a refresh token.
+            extra_auth_params: vec![("access_type", "offline"), ("prompt", "consent")],
+        }
+    }
+
+    pub fn microsoft(client: ClientConfig) -> Self {
+        Self {
+            name: "Microsoft",
+            auth_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize".into(),
+            token_url: "https://login.microsoftonline.com/common/oauth2/v2.0/token".into(),
+            scopes: vec![
+                "https://outlook.office.com/IMAP.AccessAsUser.All".into(),
+                "https://outlook.office.com/SMTP.Send".into(),
+                "offline_access".into(),
+            ],
+            client,
+            redirect_host: "localhost",
+            extra_auth_params: vec![("prompt", "select_account")],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TokenSet {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: Option<Instant>,
+}
+
+impl TokenSet {
+    /// True if the token is expired or will be within a minute.
+    pub fn is_expired(&self) -> bool {
+        self.expires_at.is_some_and(|t| Instant::now() + Duration::from_secs(60) >= t)
+    }
+}
+
+fn http_client() -> Result<oauth2::reqwest::Client, OAuthError> {
+    oauth2::reqwest::ClientBuilder::new()
+        .redirect(oauth2::reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| OAuthError::Token(e.to_string()))
+}
+
+fn to_token_set<T: TokenResponse>(t: &T) -> TokenSet {
+    TokenSet {
+        access_token: t.access_token().secret().clone(),
+        refresh_token: t.refresh_token().map(|r| r.secret().clone()),
+        expires_at: t.expires_in().map(|d| Instant::now() + d),
+    }
+}
+
+/// Run the full browser sign-in. `login_hint` pre-fills the email on the provider's page.
+#[instrument(skip_all, fields(provider = p.name))]
+pub async fn authorize_interactive(p: &OAuthProvider, login_hint: &str) -> Result<TokenSet, OAuthError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let redirect = format!("http://{}:{}", p.redirect_host, port);
+    debug!(%redirect, "listening for OAuth redirect");
+
+    let mut client = BasicClient::new(ClientId::new(p.client.client_id.clone()))
+        .set_auth_uri(AuthUrl::new(p.auth_url.clone()).map_err(|e| OAuthError::Config(e.to_string()))?)
+        .set_token_uri(TokenUrl::new(p.token_url.clone()).map_err(|e| OAuthError::Config(e.to_string()))?)
+        .set_redirect_uri(RedirectUrl::new(redirect).map_err(|e| OAuthError::Config(e.to_string()))?);
+    if let Some(secret) = &p.client.client_secret {
+        client = client.set_client_secret(ClientSecret::new(secret.clone()));
+    }
+
+    let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+    let mut req = client
+        .authorize_url(CsrfToken::new_random)
+        .add_scopes(p.scopes.iter().cloned().map(Scope::new))
+        .set_pkce_challenge(challenge)
+        .add_extra_param("login_hint", login_hint);
+    for (k, v) in &p.extra_auth_params {
+        req = req.add_extra_param(*k, *v);
+    }
+    let (url, csrf) = req.url();
+
+    info!("opening browser for sign-in");
+    if let Err(e) = open::that(url.as_str()) {
+        warn!(error = %e, "could not open browser; open this URL yourself: {url}");
+    }
+
+    let (code, state) = tokio::time::timeout(Duration::from_secs(300), wait_for_redirect(&listener))
+        .await
+        .map_err(|_| OAuthError::Timeout)??;
+    if state != *csrf.secret() {
+        return Err(OAuthError::BadRedirect("state mismatch".into()));
+    }
+
+    let token = client
+        .exchange_code(AuthorizationCode::new(code))
+        .set_pkce_verifier(verifier)
+        .request_async(&http_client()?)
+        .await
+        .map_err(|e| OAuthError::Token(describe_token_error(&e)))?;
+    info!(has_refresh = token.refresh_token().is_some(), "signed in");
+    Ok(to_token_set(&token))
+}
+
+/// Get a fresh access token from a refresh token.
+#[instrument(skip_all, fields(provider = p.name))]
+pub async fn refresh(p: &OAuthProvider, refresh_token: &str) -> Result<TokenSet, OAuthError> {
+    let mut client = BasicClient::new(ClientId::new(p.client.client_id.clone()))
+        .set_token_uri(TokenUrl::new(p.token_url.clone()).map_err(|e| OAuthError::Config(e.to_string()))?);
+    if let Some(secret) = &p.client.client_secret {
+        client = client.set_client_secret(ClientSecret::new(secret.clone()));
+    }
+    let token = client
+        .exchange_refresh_token(&RefreshToken::new(refresh_token.to_string()))
+        .request_async(&http_client()?)
+        .await
+        .map_err(|e| OAuthError::Token(describe_token_error(&e)))?;
+    debug!("access token refreshed");
+    Ok(to_token_set(&token))
+}
+
+fn describe_token_error<E: std::error::Error>(e: &E) -> String {
+    let mut s = e.to_string();
+    let mut src = e.source();
+    while let Some(inner) = src {
+        s.push_str(": ");
+        s.push_str(&inner.to_string());
+        src = inner.source();
+    }
+    s
+}
+
+async fn wait_for_redirect(listener: &TcpListener) -> Result<(String, String), OAuthError> {
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await?;
+
+        // Browsers also ask for /favicon.ico; ignore anything without a query.
+        let result = parse_redirect(&line);
+        let body = match &result {
+            Ok(_) => "Signed in. You can close this tab and go back to Rustle.",
+            Err(OAuthError::BadRedirect(_)) => "Waiting for sign-in...",
+            Err(_) => "Sign-in failed. Check Rustle's activity log.",
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        match result {
+            Err(OAuthError::BadRedirect(_)) => continue,
+            other => return other,
+        }
+    }
+}
+
+/// Pull `code` and `state` out of a request line like `GET /?code=..&state=.. HTTP/1.1`.
+pub fn parse_redirect(request_line: &str) -> Result<(String, String), OAuthError> {
+    let target =
+        request_line.split_whitespace().nth(1).ok_or_else(|| OAuthError::BadRedirect(request_line.trim().into()))?;
+    let url =
+        url::Url::parse(&format!("http://localhost{target}")).map_err(|e| OAuthError::BadRedirect(e.to_string()))?;
+    let get = |k: &str| url.query_pairs().find(|(key, _)| key == k).map(|(_, v)| v.into_owned());
+    if let Some(err) = get("error") {
+        let desc = get("error_description").unwrap_or_default();
+        return Err(OAuthError::Denied(format!("{err} {desc}").trim().to_string()));
+    }
+    match (get("code"), get("state")) {
+        (Some(code), Some(state)) => Ok((code, state)),
+        _ => Err(OAuthError::BadRedirect(format!("no code in {target}"))),
+    }
+}
+
+/// The SASL XOAUTH2 string used by both IMAP and SMTP (before base64).
+pub fn xoauth2_string(user: &str, access_token: &str) -> String {
+    format!("user={user}\x01auth=Bearer {access_token}\x01\x01")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_good_redirect() {
+        let (code, state) = parse_redirect("GET /?code=abc%2F1&state=xyz HTTP/1.1\r\n").unwrap();
+        assert_eq!(code, "abc/1");
+        assert_eq!(state, "xyz");
+    }
+
+    #[test]
+    fn favicon_request_is_bad_redirect_not_failure() {
+        assert!(matches!(parse_redirect("GET /favicon.ico HTTP/1.1"), Err(OAuthError::BadRedirect(_))));
+    }
+
+    #[test]
+    fn provider_error_is_denied() {
+        let r = parse_redirect("GET /?error=access_denied&error_description=nope HTTP/1.1");
+        assert!(matches!(r, Err(OAuthError::Denied(m)) if m == "access_denied nope"));
+    }
+
+    #[test]
+    fn xoauth2_format() {
+        assert_eq!(xoauth2_string("a@b.c", "tok"), "user=a@b.c\x01auth=Bearer tok\x01\x01");
+    }
+
+    #[test]
+    fn clients_config_parses_and_missing_file_is_empty() {
+        let c =
+            OAuthClients::parse("[google]\nclient_id = \"g\"\nclient_secret = \"s\"\n[microsoft]\nclient_id = \"m\"\n")
+                .unwrap();
+        assert_eq!(c.provider(Provider::Gmail).unwrap().client.client_secret.as_deref(), Some("s"));
+        assert!(c.provider(Provider::Microsoft).unwrap().client.client_secret.is_none());
+        assert!(matches!(c.provider(Provider::Telenet), Err(OAuthError::NotOAuth(_))));
+
+        let dir = tempfile::tempdir().unwrap();
+        let empty = OAuthClients::load(&dir.path().join("missing.toml")).unwrap();
+        assert!(matches!(empty.provider(Provider::Gmail), Err(OAuthError::NotConfigured(_))));
+    }
+
+    #[test]
+    fn token_expiry() {
+        let t = TokenSet { access_token: "a".into(), refresh_token: None, expires_at: None };
+        assert!(!t.is_expired());
+        let t = TokenSet { expires_at: Some(Instant::now() + Duration::from_secs(30)), ..t };
+        assert!(t.is_expired());
+    }
+}

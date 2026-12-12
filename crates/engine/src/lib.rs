@@ -1,0 +1,37 @@
+//! The background side of Rustle: keeps the local store in step with the servers.
+//!
+//! The UI never talks to a server directly. It sends [`Command`]s to the engine
+//! and listens for [`Event`]s, and reads mail from its own [`rustle_storage::Store`].
+
+pub mod backend;
+pub mod fake;
+mod runtime;
+pub mod sync;
+
+pub use backend::{ImapBackend, MailBackend, MailSession};
+pub use runtime::{Command, Engine, EngineConfig, EngineHandle, Event};
+pub use sync::{SyncOptions, SyncReport, sync_account};
+
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error(transparent)]
+    Store(#[from] rustle_storage::StoreError),
+    #[error(transparent)]
+    Accounts(#[from] rustle_accounts::AccountsError),
+    #[error("sign-in rejected: {0}")]
+    Auth(String),
+    #[error("server: {0}")]
+    Server(String),
+}
+
+impl From<rustle_protocol::ProtocolError> for EngineError {
+    fn from(e: rustle_protocol::ProtocolError) -> Self {
+        if e.is_auth() { EngineError::Auth(e.to_string()) } else { EngineError::Server(e.to_string()) }
+    }
+}
+
+impl EngineError {
+    pub fn is_auth(&self) -> bool {
+        matches!(self, EngineError::Auth(_))
+    }
+}
