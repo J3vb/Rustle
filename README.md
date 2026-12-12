@@ -20,7 +20,7 @@ Gmail and Outlook need OAuth client ids first: see [docs/oauth-setup.md](docs/oa
 
 ## Seeing what happens inside
 
-- The app's **Activity** panel (toggle with Ctrl+`) shows live log lines.
+- The app's **Activity** panel (toggle with Ctrl+` or the Activity button) shows live log lines. The status bar shows sync state and the last check time.
 - Full logs, one JSON object per line: `%LOCALAPPDATA%\Rustle\logs\` (`rustle-cli paths` prints the exact folder).
 - More detail: set `RUSTLE_LOG=debug`, or `RUSTLE_LOG=info,rustle_protocol=trace` for one area.
 - `RUSTLE_HOME=C:\some\folder` keeps the database, logs and config together in one folder, handy for testing.

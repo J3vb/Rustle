@@ -1,11 +1,13 @@
-//! The main window: toolbar, folder sidebar, message list, preview, activity log.
+//! The main window, "Night" design: title bar, folder sidebar, one-line message
+//! list, reading pane, optional activity log and a status bar.
 
 use std::time::Duration;
 
 use gpui::{
-    App, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, actions, div, prelude::FluentBuilder, px, uniform_list,
+    App, Context, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Window, actions, div, prelude::FluentBuilder, px, uniform_list,
 };
+use rustle_domain::{AuthKind, MessageSummary};
 use rustle_engine::{Command, EngineHandle};
 use rustle_storage::Store;
 use rustle_telemetry::{LogBuffer, LogEntry};
@@ -61,7 +63,7 @@ impl MailView {
         })
         .detach();
 
-        Self { state: MailState::new(store), engine, logs, log_seen: 0, show_activity: true, focus: cx.focus_handle() }
+        Self { state: MailState::new(store), engine, logs, log_seen: 0, show_activity: false, focus: cx.focus_handle() }
     }
 
     pub fn focus_handle_clone(&self) -> FocusHandle {
@@ -79,30 +81,43 @@ impl MailView {
         cx.notify();
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (status_text, status_color) = match &self.state.status {
-            Status::Idle => ("Ready".to_string(), Theme::muted()),
-            Status::Syncing(n) => (format!("Syncing {n} account(s)..."), Theme::accent()),
-            Status::Ok(m) => (m.clone(), Theme::muted()),
-            Status::Error(m) => (m.clone(), Theme::error()),
-        };
+    fn folder_title(&self) -> String {
+        self.state
+            .selected_folder
+            .and_then(|id| self.state.folder(id))
+            .map(|f| f.display_name().to_string())
+            .unwrap_or_else(|| "No folder".into())
+    }
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
+            .flex_none()
             .items_center()
             .gap_3()
-            .h(px(40.))
+            .h(px(36.))
             .px_3()
-            .bg(Theme::panel())
+            .bg(Theme::bar())
             .border_b_1()
             .border_color(Theme::border())
-            .child(div().text_color(Theme::text()).font_weight(gpui::FontWeight::SEMIBOLD).child("Rustle"))
-            .child(button("sync", "Sync (F5)").on_click(cx.listener(|this, _, w, cx| this.sync_all(&SyncAll, w, cx))))
+            .text_xs()
             .child(
-                button("activity", if self.show_activity { "Hide activity" } else { "Show activity" })
+                div()
+                    .font_family(Theme::mono_family())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(Theme::accent())
+                    .child("rustle"),
+            )
+            .child(div().text_color(Theme::muted()).child(self.folder_title()))
+            .child(div().flex_1())
+            .child(
+                hint_button("sync", "Sync", "F5")
+                    .on_click(cx.listener(|this, _, w, cx| this.sync_all(&SyncAll, w, cx))),
+            )
+            .child(
+                hint_button("activity", if self.show_activity { "Hide activity" } else { "Activity" }, "Ctrl `")
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_activity(&ToggleActivity, w, cx))),
             )
-            .child(div().flex_1())
-            .child(div().text_sm().text_color(status_color).child(status_text))
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -110,39 +125,43 @@ impl MailView {
             .id("sidebar")
             .flex()
             .flex_col()
-            .w(px(240.))
+            .flex_none()
+            .w(px(220.))
             .h_full()
             .overflow_y_scroll()
-            .bg(Theme::panel())
+            .bg(Theme::sidebar())
             .border_r_1()
             .border_color(Theme::border())
-            .py_2();
+            .px(px(6.))
+            .py(px(10.))
+            .text_sm();
 
         if self.state.accounts.is_empty() {
             col = col.child(
                 div()
-                    .px_3()
-                    .text_sm()
+                    .px_2()
+                    .text_xs()
                     .text_color(Theme::muted())
-                    .child("No accounts yet. Add one with rustle-cli accounts add --email you@telenet.be"),
+                    .child("No accounts yet. Add one with: rustle-cli accounts add --email you@telenet.be"),
             );
         }
 
-        for tree in &self.state.accounts {
+        for (ix, tree) in self.state.accounts.iter().enumerate() {
             let syncing = self.state.is_syncing(tree.account.id);
             col = col.child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px_3()
-                    .pt_2()
-                    .pb_1()
+                    .gap(px(6.))
+                    .h(px(26.))
+                    .px_2()
+                    .when(ix > 0, |d| d.mt_2())
                     .text_xs()
                     .text_color(Theme::muted())
-                    .child(tree.account.config.email.clone())
+                    .child(div().size(px(6.)).rounded_full().bg(Theme::account_color(ix)))
+                    .child(div().flex_1().truncate().child(tree.account.config.display_name.clone()))
                     .when(syncing, |d| d.child(div().text_color(Theme::accent()).child("syncing")))
-                    .when(tree.needs_sign_in, |d| d.child(div().text_color(Theme::error()).child("sign in needed"))),
+                    .when(tree.needs_sign_in, |d| d.child(div().text_color(Theme::error()).child("sign in"))),
             );
             for f in &tree.folders {
                 let id = f.id;
@@ -152,21 +171,35 @@ impl MailView {
                     div()
                         .id(("folder", id.0 as u64))
                         .flex()
+                        .flex_none()
+                        .items_center()
                         .justify_between()
-                        .pl(px(16. + depth as f32 * 12.))
-                        .pr_3()
-                        .py_1()
-                        .text_sm()
-                        .text_color(Theme::text())
+                        .h(px(24.))
+                        .pl(px(28. + depth as f32 * 12.))
+                        .pr(px(10.))
+                        .rounded(px(3.))
                         .cursor_pointer()
+                        .text_color(if selected { Theme::bright() } else { Theme::text() })
                         .when(selected, |d| d.bg(Theme::selected()))
                         .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.select_folder(id);
                             cx.notify();
                         }))
-                        .child(f.display_name().to_string())
-                        .when(f.unread > 0, |d| d.child(div().text_color(Theme::accent()).child(f.unread.to_string()))),
+                        .child(div().truncate().child(f.display_name().to_string()))
+                        .when(f.unread > 0, |d| {
+                            d.child(
+                                div()
+                                    .font_family(Theme::mono_family())
+                                    .text_xs()
+                                    .text_color(if f.role == Some(rustle_domain::FolderRole::Inbox) {
+                                        Theme::accent()
+                                    } else {
+                                        Theme::muted()
+                                    })
+                                    .child(f.unread.to_string()),
+                            )
+                        }),
                 );
             }
         }
@@ -175,14 +208,41 @@ impl MailView {
 
     fn render_message_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.state.messages.len();
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(14.))
+            .h(px(34.))
+            .px_3()
+            .border_b_1()
+            .border_color(Theme::border())
+            .text_xs()
+            .text_color(Theme::muted())
+            .child(div().text_color(Theme::text()).font_weight(FontWeight::SEMIBOLD).child(self.folder_title()))
+            .child(div().flex_1())
+            .child(div().font_family(Theme::mono_family()).child(format!("{count} messages")));
+
         div()
-            .flex_1()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(470.))
             .h_full()
-            .min_w(px(300.))
             .border_r_1()
             .border_color(Theme::border())
+            .child(header)
             .when(count == 0, |d| {
-                d.flex().items_center().justify_center().text_color(Theme::muted()).child("No messages")
+                d.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(Theme::muted())
+                        .child("No messages"),
+                )
             })
             .when(count > 0, |d| {
                 d.child(
@@ -192,120 +252,126 @@ impl MailView {
                         cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                             range
                                 .map(|ix| {
-                                    let m = &this.state.messages[ix];
                                     let selected = this.state.selected_message == Some(ix);
-                                    let from = m.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default();
-                                    div()
-                                        .id(ix)
-                                        .flex()
-                                        .flex_col()
-                                        .h(px(52.))
-                                        .px_3()
-                                        .py_1()
-                                        .border_b_1()
-                                        .border_color(Theme::border())
-                                        .cursor_pointer()
-                                        .when(selected, |d| d.bg(Theme::selected()))
-                                        .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                    message_row(&this.state.messages[ix], ix, selected).on_click(cx.listener(
+                                        move |this, _, _, cx| {
                                             this.state.select_message(ix);
                                             cx.notify();
-                                        }))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .justify_between()
-                                                .text_sm()
-                                                .text_color(Theme::text())
-                                                .when(!m.flags.seen, |d| d.font_weight(gpui::FontWeight::BOLD))
-                                                .child(div().truncate().child(from))
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(Theme::muted())
-                                                        .child(format_date(m.date)),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_sm()
-                                                .text_color(if m.flags.seen { Theme::muted() } else { Theme::text() })
-                                                .child(if m.subject.is_empty() {
-                                                    "(no subject)".to_string()
-                                                } else {
-                                                    m.subject.clone()
-                                                }),
-                                        )
+                                        },
+                                    ))
                                 })
                                 .collect()
                         }),
                     )
-                    .size_full(),
+                    .flex_1(),
                 )
             })
     }
 
-    fn render_preview(&self) -> impl IntoElement {
-        let mut panel = div().id("preview").flex().flex_col().w(px(380.)).h_full().p_4().gap_2().overflow_y_scroll();
-        match self.state.selected() {
-            None => panel = panel.text_color(Theme::muted()).child("Select a message"),
-            Some(m) => {
-                let row = |label: &'static str, value: String| {
+    fn render_reading_pane(&self) -> impl IntoElement {
+        let pane = div().id("reading").flex().flex_col().flex_1().min_w_0().h_full().overflow_y_scroll();
+        let Some(m) = self.state.selected() else {
+            return pane.items_center().justify_center().text_sm().text_color(Theme::muted()).child("Select a message");
+        };
+
+        let (name, email) = match &m.from {
+            Some(a) => (a.display().to_string(), a.email.clone()),
+            None => ("(unknown sender)".to_string(), String::new()),
+        };
+        let account = self
+            .state
+            .accounts
+            .iter()
+            .find(|t| t.folders.iter().any(|f| f.id == m.folder_id))
+            .map(|t| t.account.config.display_name.clone())
+            .unwrap_or_default();
+        let to = if m.to.is_empty() {
+            "to (no recipients)".to_string()
+        } else {
+            format!("to {}", m.to.iter().map(|a| a.display().to_string()).collect::<Vec<_>>().join(", "))
+        };
+
+        pane.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .px(px(28.))
+                .py(px(22.))
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Theme::bright())
+                        .child(if m.subject.is_empty() { "(no subject)".to_string() } else { m.subject.clone() }),
+                )
+                .child(
                     div()
                         .flex()
-                        .gap_2()
+                        .items_center()
+                        .gap(px(10.))
                         .text_sm()
-                        .child(div().w(px(56.)).text_color(Theme::muted()).child(label))
-                        .child(div().flex_1().text_color(Theme::text()).child(value))
-                };
-                let from = m
-                    .from
-                    .as_ref()
-                    .map(|a| match &a.name {
-                        Some(n) if !n.is_empty() => format!("{n} <{}>", a.email),
-                        _ => a.email.clone(),
-                    })
-                    .unwrap_or_default();
-                let to = m.to.iter().map(|a| a.email.clone()).collect::<Vec<_>>().join(", ");
-                let folder = self.state.folder(m.folder_id).map(|f| f.path.clone()).unwrap_or_default();
-                panel = panel
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(Theme::text())
-                            .child(m.subject.clone()),
-                    )
-                    .child(row("From", from))
-                    .child(row("To", to))
-                    .child(row("Date", format_date_long(m.date)))
-                    .child(row("Folder", folder))
-                    .child(row("Size", format!("{:.1} KB", m.size as f32 / 1024.)))
-                    .child(
-                        div()
-                            .mt_4()
-                            .text_sm()
-                            .text_color(Theme::muted())
-                            .child("Message bodies arrive in the next milestone."),
-                    );
-            }
-        }
-        panel
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .size(px(32.))
+                                .rounded(px(4.))
+                                .bg(gpui::rgb(0x3a3550))
+                                .text_color(gpui::rgb(0xc9b8ff))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(initials(&name)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Theme::bright())
+                                                .child(name),
+                                        )
+                                        .child(div().text_color(Theme::muted()).child(email)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_1()
+                                        .text_xs()
+                                        .text_color(Theme::muted())
+                                        .child(format!("{to} · {account} ·"))
+                                        .child(div().font_family(Theme::mono_family()).child(format_date_long(m.date))),
+                                ),
+                        ),
+                )
+                .child(
+                    div().text_sm().text_color(Theme::muted()).child("Message bodies arrive in the next milestone."),
+                ),
+        )
     }
 
     fn render_activity(&self) -> impl IntoElement {
         let entries = self.logs.snapshot();
         let start = entries.len().saturating_sub(ACTIVITY_ROWS);
-        let mut list = div().id("activity-list").flex().flex_col().flex_1().overflow_y_scroll().px_2().py_1();
+        let mut list = div().id("activity-list").flex().flex_col().flex_1().overflow_y_scroll().px_3().py_1();
         for e in entries[start..].iter().rev() {
             list = list.child(log_row(e));
         }
         div()
             .flex()
             .flex_col()
+            .flex_none()
             .h(px(200.))
-            .bg(Theme::panel())
+            .bg(Theme::sidebar())
             .border_t_1()
             .border_color(Theme::border())
             .child(
@@ -314,10 +380,96 @@ impl MailView {
                     .py_1()
                     .text_xs()
                     .text_color(Theme::muted())
-                    .child(format!("Activity (newest first, {} lines kept)", entries.len())),
+                    .child(format!("Activity · newest first · {} lines kept", entries.len())),
             )
             .child(list)
     }
+
+    fn render_status_bar(&self) -> impl IntoElement {
+        let (dot, text): (Hsla, String) = match &self.state.status {
+            Status::Idle => (Theme::muted(), "Starting".into()),
+            Status::Syncing(n) => (Theme::accent(), format!("Syncing {n} account(s)")),
+            Status::Ok(m) => (Theme::ok(), m.clone()),
+            Status::Error(m) => (Theme::error(), m.clone()),
+        };
+        let last = self.state.last_sync.map(|t| format!("last check {}", t.format("%H:%M"))).unwrap_or_default();
+        let kinds = self
+            .state
+            .accounts
+            .iter()
+            .map(|t| {
+                let kind = match t.account.config.auth {
+                    AuthKind::Password => "IMAP",
+                    AuthKind::OAuth2 => "OAuth",
+                };
+                format!("{} {kind}", t.account.config.display_name)
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_4()
+            .h(px(24.))
+            .px_3()
+            .bg(Theme::bar())
+            .border_t_1()
+            .border_color(Theme::border())
+            .font_family(Theme::mono_family())
+            .text_xs()
+            .text_color(Theme::muted())
+            .child(div().flex().gap_1().child(div().text_color(dot).child("●")).child(div().truncate().child(text)))
+            .child(last)
+            .child(div().flex_1())
+            .child(format!("{} unread", self.state.total_unread()))
+            .child(kinds)
+    }
+}
+
+fn message_row(m: &MessageSummary, ix: usize, selected: bool) -> gpui::Stateful<gpui::Div> {
+    let unread = !m.flags.seen;
+    let fg = if unread || selected { Theme::bright() } else { Theme::text_read() };
+    let from = m.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default();
+    let subject = if m.subject.is_empty() { "(no subject)".to_string() } else { m.subject.clone() };
+    div()
+        .id(ix)
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .h(px(32.))
+        .px_3()
+        .text_sm()
+        .border_b_1()
+        .border_color(Theme::row_border())
+        .cursor_pointer()
+        .relative()
+        .when(selected, |d| {
+            d.bg(Theme::selected()).child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(Theme::accent()))
+        })
+        .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
+        .child(div().flex_none().size(px(6.)).rounded_full().when(unread, |d| d.bg(Theme::accent())))
+        .child(
+            div()
+                .flex_none()
+                .w(px(116.))
+                .truncate()
+                .text_color(fg)
+                .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
+                .child(from),
+        )
+        .child(div().flex_1().min_w_0().truncate().text_color(fg).child(subject))
+        .child(
+            div()
+                .flex_none()
+                .w(px(64.))
+                .flex()
+                .justify_end()
+                .font_family(Theme::mono_family())
+                .text_xs()
+                .text_color(Theme::muted())
+                .child(format_date(m.date)),
+        )
 }
 
 fn log_row(e: &LogEntry) -> impl IntoElement {
@@ -337,37 +489,52 @@ fn log_row(e: &LogEntry) -> impl IntoElement {
         line.push_str(&e.spans);
         line.push(']');
     }
-    div().text_xs().text_color(color).font_family("monospace").child(SharedString::from(line))
+    div().text_xs().text_color(color).font_family(Theme::mono_family()).child(SharedString::from(line))
 }
 
-fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+/// A small text button with its keyboard shortcut shown in mono.
+fn hint_button(id: &'static str, label: &'static str, key: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .px_3()
-        .py_1()
-        .rounded_md()
-        .text_sm()
-        .bg(Theme::hover())
+        .flex()
+        .items_center()
+        .gap_2()
+        .h(px(24.))
+        .px_2()
+        .rounded(px(3.))
         .text_color(Theme::text())
         .cursor_pointer()
-        .hover(|s| s.bg(Theme::selected()))
+        .hover(|s| s.bg(Theme::hover()))
         .child(label)
+        .child(div().font_family(Theme::mono_family()).text_color(Theme::muted()).child(key))
+}
+
+fn initials(name: &str) -> String {
+    let letters: String = name
+        .split(|c: char| c.is_whitespace() || c == '.' || c == '@')
+        .filter_map(|w| w.chars().next())
+        .filter(|c| c.is_alphanumeric())
+        .take(2)
+        .collect();
+    if letters.is_empty() { "?".into() } else { letters.to_uppercase() }
 }
 
 fn format_date(ts: i64) -> String {
     let Some(d) = chrono::DateTime::from_timestamp(ts, 0) else { return String::new() };
     let local = d.with_timezone(&chrono::Local);
     let now = chrono::Local::now();
-    if local.date_naive() == now.date_naive() {
-        local.format("%H:%M").to_string()
-    } else {
-        local.format("%d/%m/%Y").to_string()
+    let days = (now.date_naive() - local.date_naive()).num_days();
+    match days {
+        0 => local.format("%H:%M").to_string(),
+        1..=6 => local.format("%a").to_string(),
+        _ if local.format("%Y").to_string() == now.format("%Y").to_string() => local.format("%b %-d").to_string(),
+        _ => local.format("%Y-%m-%d").to_string(),
     }
 }
 
 fn format_date_long(ts: i64) -> String {
     chrono::DateTime::from_timestamp(ts, 0)
-        .map(|d| d.with_timezone(&chrono::Local).format("%A %d %B %Y, %H:%M").to_string())
+        .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_default()
 }
 
@@ -390,7 +557,7 @@ impl Render for MailView {
             .bg(Theme::bg())
             .font_family(Theme::font_family())
             .text_color(Theme::text())
-            .child(self.render_toolbar(cx))
+            .child(self.render_title_bar(cx))
             .child(
                 div()
                     .flex()
@@ -398,9 +565,10 @@ impl Render for MailView {
                     .min_h_0()
                     .child(self.render_sidebar(cx))
                     .child(self.render_message_list(cx))
-                    .child(self.render_preview()),
+                    .child(self.render_reading_pane()),
             )
             .when(self.show_activity, |d| d.child(self.render_activity()))
+            .child(self.render_status_bar())
     }
 }
 
@@ -466,16 +634,23 @@ mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.state.selected().unwrap().subject, "Subject 27"));
     }
 
+    #[test]
+    fn initials_from_names_and_addresses() {
+        assert_eq!(initials("Sarah Peeters"), "SP");
+        assert_eq!(initials("anna@example.be"), "AE");
+        assert_eq!(initials(""), "?");
+    }
+
     #[gpui::test]
     fn activity_panel_toggles(cx: &mut TestAppContext) {
         let (view, cx) = open(cx);
-        view.read_with(cx, |v, _| assert!(v.show_activity));
+        view.read_with(cx, |v, _| assert!(!v.show_activity));
         cx.update(|window, cx| {
             let handle = view.read(cx).focus_handle_clone();
             window.focus(&handle, cx);
         });
         cx.dispatch_action(ToggleActivity);
         cx.run_until_parked();
-        view.read_with(cx, |v, _| assert!(!v.show_activity));
+        view.read_with(cx, |v, _| assert!(v.show_activity));
     }
 }

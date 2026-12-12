@@ -31,6 +31,7 @@ pub struct MailState {
     pub messages: Vec<MessageSummary>,
     pub selected_message: Option<usize>,
     pub status: Status,
+    pub last_sync: Option<chrono::DateTime<chrono::Local>>,
     syncing: HashSet<AccountId>,
 }
 
@@ -43,6 +44,7 @@ impl MailState {
             messages: Vec::new(),
             selected_message: None,
             status: Status::Idle,
+            last_sync: None,
             syncing: HashSet::new(),
         };
         s.reload();
@@ -120,6 +122,15 @@ impl MailState {
         self.accounts.iter().flat_map(|t| t.folders.iter()).find(|f| f.id == id)
     }
 
+    pub fn total_unread(&self) -> u32 {
+        self.accounts
+            .iter()
+            .flat_map(|t| t.folders.iter())
+            .filter(|f| f.role == Some(FolderRole::Inbox))
+            .map(|f| f.unread)
+            .sum()
+    }
+
     pub fn is_syncing(&self, account: AccountId) -> bool {
         self.syncing.contains(&account)
     }
@@ -132,6 +143,7 @@ impl MailState {
             Event::SyncFinished { account, report } => {
                 self.syncing.remove(account);
                 self.set_sign_in(*account, false);
+                self.last_sync = Some(chrono::Local::now());
                 self.status = if report.folder_errors.is_empty() {
                     Status::Ok(format!("Synced: {} new", report.new_messages))
                 } else {
@@ -199,6 +211,7 @@ mod tests {
         assert_eq!(s.selected_folder, Some(inbox));
         assert_eq!(s.messages.len(), 2);
         assert_eq!(s.messages[0].subject, "s2");
+        assert_eq!(s.total_unread(), 2);
     }
 
     #[test]
@@ -232,6 +245,7 @@ mod tests {
         assert_eq!(s.selected().unwrap().id, before);
         assert_eq!(s.selected_message, Some(1));
         assert_eq!(s.status, Status::Ok("Synced: 1 new".into()));
+        assert!(s.last_sync.is_some());
     }
 
     #[test]
