@@ -182,7 +182,9 @@ impl SessionPool {
             .await;
         match result {
             Ok(()) => {
-                debug!(message_id = message.0, ?after, "flags updated");
+                let gmail_like = self.store.list_folders(loc.account)?.iter().any(|f| f.role == Some(FolderRole::All));
+                let copies = if gmail_like { self.store.copy_flags_to_label_copies(message)? } else { 0 };
+                debug!(message_id = message.0, ?after, copies, "flags updated");
                 Ok(after)
             }
             Err(e) => {

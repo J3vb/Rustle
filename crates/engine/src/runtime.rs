@@ -8,14 +8,14 @@ use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use rustle_accounts::{Authorizer, CredentialSource, SecretStore};
-use rustle_domain::{AccountConfig, AccountId, Flags, FolderId, MessageId, OutgoingDraft, Secret};
+use rustle_domain::{AccountConfig, AccountId, Flags, FolderId, FolderRole, MessageId, OutgoingDraft, Secret};
 use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
 
 use crate::actions::{FlagChange, SessionPool};
 use crate::backend::MailBackend;
 use crate::setup::AccountSetup;
-use crate::sync::{SyncOptions, SyncReport, sync_account};
+use crate::sync::{SyncOptions, SyncReport, sync_account, sync_some_folders};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -96,6 +96,10 @@ pub enum Event {
         account: AccountId,
         error: String,
         needs_sign_in: bool,
+    },
+    /// Some folders of the account were synced after a move, delete or send.
+    FoldersRefreshed {
+        account: AccountId,
     },
     BodyReady {
         message: MessageId,
@@ -238,7 +242,8 @@ impl Engine {
             }
         });
         let mut ticker = self.cfg.sync_interval.map(|d| {
-            let mut t = tokio::time::interval(d);
+            // The app asks for a sync at startup itself, so the first tick waits a full period.
+            let mut t = tokio::time::interval_at(tokio::time::Instant::now() + d, d);
             t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             t
         });
@@ -319,7 +324,10 @@ impl Engine {
                             Ok(report) => {
                                 let _ =
                                     me.events.send(Event::MessageSent { account, saved_copy: report.saved_copy }).await;
-                                me.clone().spawn_sync(account);
+                                if report.saved_copy {
+                                    let sent = me.folder_with_role(account, FolderRole::Sent);
+                                    me.clone().spawn_refresh(account, sent.into_iter().collect());
+                                }
                             }
                             Err(e) => {
                                 warn!(%account, error = %e, "send failed");
@@ -333,16 +341,20 @@ impl Engine {
                     let me = self.clone();
                     tokio::spawn(async move {
                         let result = me.pool.move_messages(&messages, to).await;
-                        me.after_relocate(account, messages.len(), result).await;
+                        me.after_relocate(account, messages.len(), vec![to], result).await;
                     });
                 }
                 Command::Delete(messages) => {
-                    let account =
-                        messages.first().and_then(|m| self.cfg.store.message_location(*m).ok()).map(|l| l.account);
+                    let from = messages.first().and_then(|m| self.cfg.store.message_location(*m).ok());
+                    let account = from.as_ref().map(|l| l.account);
+                    // Mail lands in Trash, unless it was deleted from Trash itself.
+                    let trash = account
+                        .and_then(|a| self.folder_with_role(a, FolderRole::Trash))
+                        .filter(|t| from.as_ref().is_none_or(|l| l.folder != *t));
                     let me = self.clone();
                     tokio::spawn(async move {
                         let result = me.pool.delete_messages(&messages).await;
-                        me.after_relocate(account, messages.len(), result).await;
+                        me.after_relocate(account, messages.len(), trash.into_iter().collect(), result).await;
                     });
                 }
                 Command::FetchImages { message, urls } => {
@@ -389,19 +401,55 @@ impl Engine {
         self: Arc<Self>,
         account: Option<AccountId>,
         count: usize,
+        landed_in: Vec<FolderId>,
         result: Result<AccountId, crate::EngineError>,
     ) {
-        let event = match result {
-            Ok(account) => Event::Relocated { account, count },
+        match result {
+            Ok(account) => {
+                let _ = self.events.send(Event::Relocated { account, count }).await;
+                // The source folders are already right locally; only the folder the
+                // mail landed in needs a look.
+                self.spawn_refresh(account, landed_in);
+            }
             Err(e) => {
                 warn!(error = %e, "move/delete failed");
-                Event::RelocateFailed { error: e.to_string() }
+                let _ = self.events.send(Event::RelocateFailed { error: e.to_string() }).await;
+                // The mail left the list before the server said no: a full sync brings it back.
+                if let Some(account) = account {
+                    self.spawn_sync(account);
+                }
             }
-        };
-        let _ = self.events.send(event).await;
-        if let Some(account) = account {
-            self.spawn_sync(account);
         }
+    }
+
+    fn folder_with_role(&self, account: AccountId, role: FolderRole) -> Option<FolderId> {
+        self.cfg.store.list_folders(account).ok()?.into_iter().find(|f| f.role == Some(role)).map(|f| f.id)
+    }
+
+    /// Sync just these folders in the background, then tell the UI to reload.
+    fn spawn_refresh(self: Arc<Self>, account: AccountId, folders: Vec<FolderId>) {
+        if folders.is_empty() {
+            return;
+        }
+        tokio::spawn(async move {
+            let result = match self.cfg.store.get_account(account) {
+                Ok(acc) => sync_some_folders(
+                    &self.cfg.store,
+                    self.cfg.backend.as_ref(),
+                    self.cfg.credentials.as_ref(),
+                    &acc,
+                    &folders,
+                    &self.cfg.sync_options,
+                )
+                .await
+                .map(|_| ()),
+                Err(e) => Err(e.into()),
+            };
+            if let Err(e) = result {
+                warn!(%account, error = %e, "folder refresh failed");
+            }
+            let _ = self.events.send(Event::FoldersRefreshed { account }).await;
+        });
     }
 
     fn setup(&self) -> AccountSetup<'_> {

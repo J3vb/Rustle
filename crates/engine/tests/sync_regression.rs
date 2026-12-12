@@ -225,6 +225,30 @@ fn engine_runs_sync_on_command_and_reports_events() {
     handle.shutdown();
 }
 
+/// Test report: two full syncs right at startup (the app's own and the timer's first tick).
+#[test]
+fn sync_timer_does_not_fire_at_startup() {
+    let s = setup();
+    let handle = Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: Some(Duration::from_millis(400)),
+        sync_options: SyncOptions::default(),
+    });
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let early = rt.block_on(async { tokio::time::timeout(Duration::from_millis(150), handle.events.recv()).await });
+    assert!(early.is_err(), "no sync before the first period: {early:?}");
+    let later = rt
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await })
+        .unwrap()
+        .unwrap();
+    assert_eq!(later, Event::SyncStarted { account: s.account.id });
+    handle.shutdown();
+}
+
 #[test]
 fn engine_reports_auth_failure_as_needs_sign_in() {
     let s = setup();
@@ -303,6 +327,21 @@ async fn closed_pooled_connection_is_replaced() {
     s.server.drop_connections();
     pool.fetch_body(msgs[1].id).await.unwrap();
     assert!(s.store.get_body(msgs[1].id).unwrap().is_some());
+}
+
+/// Test report: reading a Gmail mail left its All Mail copy unread until much later.
+#[tokio::test]
+async fn mark_read_also_marks_gmail_label_copies() {
+    let s = setup();
+    s.server.add_folder("[Gmail]/All Mail", Some(FolderRole::All));
+    s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    s.server.deliver("[Gmail]/All Mail", "Hello", "a@example.com", 100);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    s.pool().set_flags(m.id, rustle_engine::FlagChange { seen: Some(true), ..Default::default() }).await.unwrap();
+    let all =
+        s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.role == Some(FolderRole::All)).unwrap();
+    assert_eq!(all.unread, 0, "All Mail copy is read too");
 }
 
 #[tokio::test]
@@ -679,7 +718,7 @@ mod sending {
     }
 
     #[test]
-    fn engine_send_reports_and_resyncs() {
+    fn engine_send_reports_and_refreshes_sent() {
         let s = setup();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(s.sync());
@@ -692,16 +731,18 @@ mod sending {
             sync_interval: None,
             sync_options: SyncOptions::default(),
         });
+        s.server.take_examined();
         handle.send(Command::Send { account: s.account.id, draft: draft("anna@example.be") });
         let mut events = Vec::new();
         rt.block_on(async {
-            while !matches!(events.last(), Some(Event::SyncFinished { .. } | Event::SendFailed { .. })) {
+            while !matches!(events.last(), Some(Event::FoldersRefreshed { .. } | Event::SendFailed { .. })) {
                 events.push(tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap());
             }
         });
         assert_eq!(events[0], Event::MessageSent { account: s.account.id, saved_copy: true });
         let sent_folder = s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == "Sent").unwrap();
-        assert_eq!(sent_folder.total, 1, "the copy shows up after the resync");
+        assert_eq!(sent_folder.total, 1, "the copy shows up after the refresh");
+        assert_eq!(s.server.take_examined(), ["Sent"], "only Sent is synced, not every folder");
         handle.shutdown();
     }
 }
@@ -817,7 +858,8 @@ mod relocate {
     }
 
     #[test]
-    fn engine_delete_reports_and_resyncs() {
+    /// Test report: every action started a full sync of all folders.
+    fn engine_delete_reports_and_refreshes_only_trash() {
         let s = with_trash();
         s.server.deliver("INBOX", "Gone", "x@y.be", 1);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -832,15 +874,21 @@ mod relocate {
             sync_interval: None,
             sync_options: SyncOptions::default(),
         });
+        s.server.take_examined();
         handle.send(Command::Delete(vec![m.id]));
         let mut events = Vec::new();
         rt.block_on(async {
-            while !matches!(events.last(), Some(Event::SyncFinished { .. })) {
+            while !matches!(events.last(), Some(Event::FoldersRefreshed { .. })) {
                 events.push(tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap());
             }
         });
-        assert_eq!(events[0], Event::Relocated { account: s.account.id, count: 1 });
-        assert_eq!(folder(&s, "Trash").total, 1);
+        assert_eq!(
+            events,
+            [Event::Relocated { account: s.account.id, count: 1 }, Event::FoldersRefreshed { account: s.account.id }]
+        );
+        assert_eq!(folder(&s, "Trash").total, 1, "Trash shows the mail right away");
+        // INBOX is opened for the move itself; Sent is never looked at.
+        assert_eq!(s.server.take_examined(), ["INBOX", "Trash"]);
         handle.shutdown();
     }
 }

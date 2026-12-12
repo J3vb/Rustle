@@ -56,6 +56,8 @@ actions!(
 const ACTIVITY_ROWS: usize = 400;
 const TITLE_BAR_H: f32 = 36.0;
 const STATUS_BAR_H: f32 = 24.0;
+/// How long an unread message must stay open before it counts as read.
+const READ_DELAY: Duration = Duration::from_millis(1500);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some("MailView");
@@ -399,6 +401,19 @@ impl MailView {
         }
         let cmds = self.state.open_selected();
         self.send_all(cmds);
+        if let Some(id) = self.state.read_later.take() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(READ_DELAY).await;
+                let _ = this.update(cx, |view, cx| {
+                    let cmds = view.state.mark_read_if_still_open(id);
+                    if !cmds.is_empty() {
+                        view.send_all(cmds);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -1739,6 +1754,8 @@ mod tests {
         let (view, rec, cx) = open_with(cx, store);
         cx.simulate_keystrokes("down");
         assert!(cx.debug_bounds("body-loading").is_some());
+        cx.executor().advance_clock(READ_DELAY);
+        cx.run_until_parked();
 
         // Play the engine's part on this thread.
         for cmd in rec.take() {
@@ -1763,6 +1780,26 @@ mod tests {
         assert_eq!(server.raw_fetch_count(), 1);
         assert!(server.flags("INBOX", 1).unwrap().seen);
         view.read_with(cx, |v, _| assert_eq!(v.state.total_unread(), 0));
+    }
+
+    /// Test report: browsing with the arrow keys marked every message read.
+    #[gpui::test]
+    fn messages_become_read_only_after_staying_open(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        let unread = |v: &MailView, ix: usize| !v.state.messages[ix].flags.seen;
+        // Rows 1 and 3 are unread (odd UIDs, newest first). Arrow past 1, stop on 3.
+        cx.simulate_keystrokes("down down down down");
+        cx.executor().advance_clock(READ_DELAY / 2);
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(unread(v, 1) && unread(v, 3)));
+        cx.executor().advance_clock(READ_DELAY);
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(unread(v, 1), "passed by quickly: still unread");
+            assert!(!unread(v, 3), "stayed open: read");
+        });
+        let reads: Vec<_> = rec.take().into_iter().filter(|c| matches!(c, Command::SetFlags { .. })).collect();
+        assert_eq!(reads.len(), 1);
     }
 
     #[gpui::test]
