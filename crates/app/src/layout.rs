@@ -42,6 +42,24 @@ impl Layout {
         self.list_w = (x - left).clamp(MIN_LIST, max.max(MIN_LIST));
     }
 
+    /// Sidebar and list widths to draw in a window `window_w` wide. When the window
+    /// is too small the list gives up room first, then the sidebar, so the reading
+    /// pane stays visible. The saved widths don't change: they come back when the
+    /// window grows again.
+    pub fn fit(&self, window_w: f32) -> (f32, f32) {
+        let (mut side, mut list) = (self.sidebar_w, self.list_w);
+        let mut over = side + list + 2.0 * HANDLE + MIN_READING - window_w;
+        if over > 0.0 {
+            let cut = over.min(list - MIN_LIST).max(0.0);
+            list -= cut;
+            over -= cut;
+        }
+        if over > 0.0 {
+            side -= over.min(side - MIN_SIDEBAR).max(0.0);
+        }
+        (side, list)
+    }
+
     /// Drag the activity panel's top edge to window y position `y`.
     /// `bottom` is where the panel ends (window height minus the status bar).
     pub fn drag_activity(&mut self, y: f32, bottom: f32, top_limit: f32) {
@@ -99,6 +117,18 @@ mod tests {
         assert_eq!(l.sidebar_w + HANDLE + l.list_w + HANDLE + MIN_READING, 1280.0);
         l.drag_list(0.0, 1280.0);
         assert_eq!(l.list_w, MIN_LIST);
+    }
+
+    /// Test report: in a small window the reading pane disappeared.
+    #[test]
+    fn small_window_shrinks_list_then_sidebar_but_keeps_reading_pane() {
+        let l = Layout { sidebar_w: 220.0, list_w: 470.0, ..Layout::default() };
+        assert_eq!(l.fit(1600.0), (220.0, 470.0), "big window: saved widths");
+        let (side, list) = l.fit(900.0);
+        assert_eq!(side, 220.0);
+        assert_eq!(side + list + 2.0 * HANDLE + MIN_READING, 900.0);
+        assert_eq!(l.fit(700.0), (700.0 - MIN_LIST - 2.0 * HANDLE - MIN_READING, MIN_LIST));
+        assert_eq!(l.fit(300.0), (MIN_SIDEBAR, MIN_LIST), "never below the minimums");
     }
 
     #[test]

@@ -139,6 +139,8 @@ pub struct MailView {
     logs: LogBuffer,
     log_seen: u64,
     layout: Layout,
+    /// Sidebar and list widths that fit the current window (see `Layout::fit`).
+    fitted: (f32, f32),
     layout_file: LayoutFile,
     layout_dirty: bool,
     list_scroll: UniformListScrollHandle,
@@ -220,6 +222,7 @@ impl MailView {
             engine,
             logs,
             log_seen: 0,
+            fitted: (layout.sidebar_w, layout.list_w),
             layout,
             layout_file,
             layout_dirty: false,
@@ -612,7 +615,7 @@ impl MailView {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(self.layout.sidebar_w))
+            .w(px(self.fitted.0))
             .h_full()
             .overflow_y_scroll()
             .bg(Theme::sidebar())
@@ -755,7 +758,7 @@ impl MailView {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(self.layout.list_w))
+            .w(px(self.fitted.1))
             .h_full()
             .child(header)
             .when(count == 0, |d| {
@@ -820,7 +823,15 @@ impl MailView {
     }
 
     fn render_message_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pane = div().id("reading").flex().flex_col().flex_1().min_w_0().h_full().overflow_y_scroll();
+        let pane = div()
+            .id("reading")
+            .debug_selector(|| "reading".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll();
         let Some(m) = self.state.selected() else {
             return pane.items_center().justify_center().text_sm().text_color(Theme::muted()).child("Select a message");
         };
@@ -912,7 +923,10 @@ impl MailView {
 
     fn render_message_actions(&self, m: &MessageSummary, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .id("message-actions")
+            .debug_selector(|| "message-actions".into())
             .flex()
+            .flex_wrap()
             .gap_2()
             .text_xs()
             .child(
@@ -1292,6 +1306,8 @@ fn message_row(m: &MessageSummary, ix: usize, selected: bool, folder: Option<Str
     div()
         .id(ix)
         .debug_selector(move || format!("message-{ix}"))
+        .w_full()
+        .overflow_hidden()
         .flex()
         .items_center()
         .gap(px(10.))
@@ -1323,6 +1339,7 @@ fn message_row(m: &MessageSummary, ix: usize, selected: bool, folder: Option<Str
         .when(m.flags.flagged, |d| d.child(div().flex_none().text_xs().text_color(Theme::accent()).child("⚑")))
         .child(
             div()
+                .debug_selector(move || format!("date-{ix}"))
                 .flex_none()
                 .w(px(64.))
                 .flex()
@@ -1435,6 +1452,7 @@ impl Render for MailView {
             window.focus(&handle, cx);
         }
         self.sync_pictures();
+        self.fitted = self.layout.fit(f32::from(window.viewport_size().width));
         let main = div()
             .key_context("MailView")
             .track_focus(&self.focus)
@@ -1982,6 +2000,32 @@ mod tests {
 
     fn moves_and_deletes(rec: &crate::link::Recorder) -> Vec<Command> {
         rec.take().into_iter().filter(|c| matches!(c, Command::Move { .. } | Command::Delete(_))).collect()
+    }
+
+    /// Test report: in a small window the reading pane vanished, buttons were cut
+    /// off, and the date column didn't line up because rows weren't full width.
+    #[gpui::test]
+    fn small_window_keeps_reading_pane_buttons_and_dates_visible(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_resize(gpui::size(px(820.), px(600.)));
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        let list_w = view.read_with(cx, |v, _| v.fitted.1);
+        let reading = cx.debug_bounds("reading").expect("reading pane drawn");
+        assert!(f32::from(reading.size.width) >= crate::layout::MIN_READING - 1.0, "{reading:?}");
+        assert!(f32::from(reading.right()) <= 821.0);
+        for ix in [0, 1] {
+            let row = cx.debug_bounds(Box::leak(format!("message-{ix}").into_boxed_str())).expect("row drawn");
+            let date = cx.debug_bounds(Box::leak(format!("date-{ix}").into_boxed_str())).expect("date drawn");
+            assert!((f32::from(row.size.width) - list_w).abs() < 1.0, "row is as wide as the list");
+            assert!(date.right() <= row.right(), "date fits in the row");
+        }
+        let d0 = cx.debug_bounds("date-0").unwrap();
+        let d1 = cx.debug_bounds("date-1").unwrap();
+        assert_eq!(d0.right(), d1.right(), "dates line up in one column");
+        let actions = cx.debug_bounds("message-actions").expect("actions drawn");
+        let delete = cx.debug_bounds("delete").expect("delete drawn");
+        assert!(delete.right() <= actions.right() && delete.right() <= reading.right(), "delete button not cut off");
     }
 
     #[gpui::test]
