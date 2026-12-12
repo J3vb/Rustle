@@ -28,6 +28,10 @@ pub trait MailSession: Send {
     /// Flag names are IMAP system flags like `\Seen`.
     async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), EngineError>;
     async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), EngineError>;
+    /// Move messages from the selected folder to `dest`.
+    async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), EngineError>;
+    /// Delete messages in the selected folder for good.
+    async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), EngineError>;
     async fn logout(self: Box<Self>);
 }
 
@@ -75,6 +79,12 @@ impl MailSession for ImapConnection {
     }
     async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), EngineError> {
         Ok(ImapConnection::append(self, path, raw, flags).await?)
+    }
+    async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), EngineError> {
+        Ok(ImapConnection::move_messages(self, uids, dest).await?)
+    }
+    async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), EngineError> {
+        Ok(ImapConnection::expunge_messages(self, uids).await?)
     }
     async fn logout(self: Box<Self>) {
         ImapConnection::logout(*self).await

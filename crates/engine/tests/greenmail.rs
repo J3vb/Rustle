@@ -278,3 +278,69 @@ async fn send_reply_over_real_smtp() {
     assert!(flags[0].1.answered, "{flags:?}");
     c.logout().await;
 }
+
+#[tokio::test]
+#[ignore = "needs GreenMail"]
+async fn delete_and_move_over_real_imap() {
+    let user = unique_user();
+    deliver(&user, "Delete me").await;
+    deliver(&user, "Archive me").await;
+    wait_for_messages(&user, 2).await;
+    let login = Credentials::Password(user.clone());
+    let mut c = ImapConnection::connect(&imap(), &user, &login).await.unwrap();
+    c.create_folder("Trash").await.unwrap();
+    c.create_folder("Archive").await.unwrap();
+    c.logout().await;
+
+    let store = Store::open_in_memory().unwrap();
+    let id = store
+        .insert_account(&AccountConfig {
+            display_name: "Test".into(),
+            email: user.clone(),
+            provider: Provider::Custom,
+            username: user.clone(),
+            auth: AuthKind::Password,
+            imap: imap(),
+            smtp: smtp_server(),
+        })
+        .unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets.set(id, SecretKind::Password, &user).unwrap();
+    let creds = Arc::new(StoredCredentials::new(secrets, OAuthClients::default()));
+    let account = store.get_account(id).unwrap();
+    let opts = SyncOptions::default();
+    let sync = || sync_account(&store, &ImapBackend, creds.as_ref(), &account, &opts);
+    sync().await.unwrap();
+    let folder = |path: &str| store.list_folders(id).unwrap().into_iter().find(|f| f.path == path).unwrap();
+    let count_on_server = |path: &'static str| {
+        let user = user.clone();
+        async move {
+            let mut c = ImapConnection::connect(&imap(), &user, &Credentials::Password(user.clone())).await.unwrap();
+            c.examine(path).await.unwrap();
+            let n = c.all_uids().await.unwrap().len();
+            c.logout().await;
+            n
+        }
+    };
+
+    let pool = rustle_engine::SessionPool::new(store.clone(), Arc::new(ImapBackend), creds.clone());
+    let inbox = store.list_messages(folder("INBOX").id, 10, 0).unwrap();
+    let victim = inbox.iter().find(|m| m.subject == "Delete me").unwrap().id;
+    let keeper = inbox.iter().find(|m| m.subject == "Archive me").unwrap().id;
+
+    pool.delete_messages(&[victim]).await.unwrap();
+    pool.move_messages(&[keeper], folder("Archive").id).await.unwrap();
+    assert_eq!(count_on_server("INBOX").await, 0);
+    assert_eq!(count_on_server("Trash").await, 1);
+    assert_eq!(count_on_server("Archive").await, 1);
+
+    sync().await.unwrap();
+    let in_trash = store.list_messages(folder("Trash").id, 10, 0).unwrap();
+    assert_eq!(in_trash.len(), 1);
+    pool.delete_messages(&[in_trash[0].id]).await.unwrap();
+    pool.close_all().await;
+    assert_eq!(count_on_server("Trash").await, 0, "delete inside Trash is for good");
+    sync().await.unwrap();
+    assert_eq!(folder("Archive").total, 1);
+    assert_eq!(folder("INBOX").total, 0);
+}

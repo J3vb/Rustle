@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use rustle_accounts::{Authorizer, CredentialSource, SecretStore};
-use rustle_domain::{AccountConfig, AccountId, Flags, MessageId, OutgoingDraft, Secret};
+use rustle_domain::{AccountConfig, AccountId, Flags, FolderId, MessageId, OutgoingDraft, Secret};
 use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
 
@@ -42,6 +42,13 @@ pub enum Command {
         account: AccountId,
         draft: OutgoingDraft,
     },
+    /// Move messages to another folder of the same account.
+    Move {
+        messages: Vec<MessageId>,
+        to: FolderId,
+    },
+    /// Move to Trash, or delete for good when already in Trash.
+    Delete(Vec<MessageId>),
     Shutdown,
 }
 
@@ -95,6 +102,15 @@ pub enum Event {
     },
     SendFailed {
         account: AccountId,
+        error: String,
+    },
+    /// Messages were moved or deleted on the server.
+    Relocated {
+        account: AccountId,
+        count: usize,
+    },
+    /// A move or delete failed; the account is resynced so the messages come back.
+    RelocateFailed {
         error: String,
     },
 }
@@ -271,6 +287,23 @@ impl Engine {
                         }
                     });
                 }
+                Command::Move { messages, to } => {
+                    let account = self.cfg.store.folder(to).map(|f| f.account_id).ok();
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let result = me.pool.move_messages(&messages, to).await;
+                        me.after_relocate(account, messages.len(), result).await;
+                    });
+                }
+                Command::Delete(messages) => {
+                    let account =
+                        messages.first().and_then(|m| self.cfg.store.message_location(*m).ok()).map(|l| l.account);
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let result = me.pool.delete_messages(&messages).await;
+                        me.after_relocate(account, messages.len(), result).await;
+                    });
+                }
                 Command::FetchBody(message) => {
                     let me = self.clone();
                     tokio::spawn(async move {
@@ -301,6 +334,25 @@ impl Engine {
                     });
                 }
             }
+        }
+    }
+
+    async fn after_relocate(
+        self: Arc<Self>,
+        account: Option<AccountId>,
+        count: usize,
+        result: Result<AccountId, crate::EngineError>,
+    ) {
+        let event = match result {
+            Ok(account) => Event::Relocated { account, count },
+            Err(e) => {
+                warn!(error = %e, "move/delete failed");
+                Event::RelocateFailed { error: e.to_string() }
+            }
+        };
+        let _ = self.events.send(event).await;
+        if let Some(account) = account {
+            self.spawn_sync(account);
         }
     }
 

@@ -693,3 +693,142 @@ mod sending {
         handle.shutdown();
     }
 }
+
+// ---- Delete and move ----
+
+mod relocate {
+    use super::*;
+
+    fn with_trash() -> Setup {
+        let s = setup();
+        s.server.add_folder("Trash", Some(FolderRole::Trash));
+        s.server.add_folder("Archive", None);
+        s
+    }
+
+    fn folder(s: &Setup, path: &str) -> rustle_domain::Folder {
+        s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == path).unwrap()
+    }
+
+    #[tokio::test]
+    async fn delete_moves_to_trash() {
+        let s = with_trash();
+        s.server.deliver("INBOX", "Spam-ish", "x@y.be", 1);
+        s.server.deliver("INBOX", "Keep", "x@y.be", 2);
+        s.sync().await;
+        let victim =
+            s.store.list_messages(s.inbox().id, 10, 0).unwrap().into_iter().find(|m| m.subject == "Spam-ish").unwrap();
+        s.pool().delete_messages(&[victim.id]).await.unwrap();
+        assert_eq!(s.store.count_messages(s.inbox().id).unwrap(), 1, "gone from the list right away");
+        assert_eq!(s.server.uids("INBOX").len(), 1);
+        assert_eq!(s.server.uids("Trash").len(), 1);
+        s.sync().await;
+        assert_eq!(folder(&s, "Trash").total, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_in_trash_is_for_good() {
+        let s = with_trash();
+        s.server.deliver("Trash", "Old", "x@y.be", 1);
+        s.sync().await;
+        let m = s.store.list_messages(folder(&s, "Trash").id, 10, 0).unwrap().remove(0);
+        s.pool().delete_messages(&[m.id]).await.unwrap();
+        assert!(s.server.uids("Trash").is_empty());
+        s.sync().await;
+        assert_eq!(folder(&s, "Trash").total, 0);
+    }
+
+    #[tokio::test]
+    async fn no_trash_folder_means_delete_for_good() {
+        let s = setup();
+        s.server.deliver("INBOX", "Bye", "x@y.be", 1);
+        s.sync().await;
+        let m = s.first_inbox_message();
+        s.pool().delete_messages(&[m.id]).await.unwrap();
+        assert!(s.server.uids("INBOX").is_empty());
+    }
+
+    #[tokio::test]
+    async fn move_to_another_folder() {
+        let s = with_trash();
+        s.server.deliver("INBOX", "Invoice", "x@y.be", 1);
+        s.server.deliver("INBOX", "Receipt", "x@y.be", 2);
+        s.sync().await;
+        let ids: Vec<_> = s.store.list_messages(s.inbox().id, 10, 0).unwrap().iter().map(|m| m.id).collect();
+        s.pool().move_messages(&ids, folder(&s, "Archive").id).await.unwrap();
+        assert_eq!(s.store.count_messages(s.inbox().id).unwrap(), 0);
+        assert_eq!(s.server.uids("Archive").len(), 2);
+        s.sync().await;
+        let archived = s.store.list_messages(folder(&s, "Archive").id, 10, 0).unwrap();
+        assert_eq!(archived.len(), 2);
+        // The cached body is not lost on the server: it can be opened again.
+        s.pool().fetch_body(archived[0].id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn moving_into_the_same_folder_does_nothing() {
+        let s = with_trash();
+        s.server.deliver("INBOX", "Stay", "x@y.be", 1);
+        s.sync().await;
+        let m = s.first_inbox_message();
+        s.pool().move_messages(&[m.id], s.inbox().id).await.unwrap();
+        assert_eq!(s.store.count_messages(s.inbox().id).unwrap(), 1);
+        assert_eq!(s.server.uids("INBOX").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_move_comes_back_after_sync() {
+        let s = with_trash();
+        s.server.deliver("INBOX", "Important", "x@y.be", 1);
+        s.sync().await;
+        let m = s.first_inbox_message();
+        s.server.fail_actions(true);
+        assert!(s.pool().move_messages(&[m.id], folder(&s, "Archive").id).await.is_err());
+        s.server.fail_actions(false);
+        s.sync().await;
+        let back = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].subject, "Important");
+    }
+
+    #[tokio::test]
+    async fn moving_between_accounts_is_refused() {
+        let s = with_trash();
+        s.server.deliver("INBOX", "Mine", "x@y.be", 1);
+        s.sync().await;
+        let other = s.store.insert_account(&preset(Provider::Telenet, "other@telenet.be", "Other")).unwrap();
+        let elsewhere = s.store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let m = s.first_inbox_message();
+        let err = s.pool().move_messages(&[m.id], elsewhere).await.unwrap_err();
+        assert!(err.to_string().contains("one account"), "{err}");
+        assert_eq!(s.store.count_messages(s.inbox().id).unwrap(), 1, "nothing removed locally");
+    }
+
+    #[test]
+    fn engine_delete_reports_and_resyncs() {
+        let s = with_trash();
+        s.server.deliver("INBOX", "Gone", "x@y.be", 1);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(s.sync());
+        let m = s.first_inbox_message();
+        let handle = Engine::start(EngineConfig {
+            store: s.store.clone(),
+            backend: Arc::new(s.server.clone()),
+            credentials: s.creds.clone(),
+            secrets: Arc::new(MemorySecrets::default()),
+            authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+            sync_interval: None,
+            sync_options: SyncOptions::default(),
+        });
+        handle.send(Command::Delete(vec![m.id]));
+        let mut events = Vec::new();
+        rt.block_on(async {
+            while !matches!(events.last(), Some(Event::SyncFinished { .. })) {
+                events.push(tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap());
+            }
+        });
+        assert_eq!(events[0], Event::Relocated { account: s.account.id, count: 1 });
+        assert_eq!(folder(&s, "Trash").total, 1);
+        handle.shutdown();
+    }
+}

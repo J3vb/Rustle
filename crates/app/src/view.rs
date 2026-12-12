@@ -40,7 +40,10 @@ actions!(
         NewMessage,
         Reply,
         ReplyAll,
-        Forward
+        Forward,
+        DeleteMessage,
+        OpenMoveMenu,
+        CloseMenu
     ]
 );
 
@@ -69,6 +72,10 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-r", Reply, ctx),
         KeyBinding::new("ctrl-shift-r", ReplyAll, ctx),
         KeyBinding::new("ctrl-f", Forward, ctx),
+        KeyBinding::new("delete", DeleteMessage, letters),
+        KeyBinding::new("ctrl-d", DeleteMessage, letters),
+        KeyBinding::new("m", OpenMoveMenu, letters),
+        KeyBinding::new("escape", CloseMenu, letters),
         KeyBinding::new("ctrl-q", Quit, None),
     ]
 }
@@ -79,6 +86,31 @@ pub enum ResizeHandle {
     Sidebar,
     List,
     Activity,
+}
+
+/// A message row being dragged onto a folder.
+#[derive(Clone)]
+pub struct DraggedMessage {
+    id: MessageId,
+    subject: SharedString,
+}
+
+impl Render for DraggedMessage {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .max_w(px(260.))
+            .truncate()
+            .rounded(px(3.))
+            .bg(Theme::selected())
+            .border_1()
+            .border_color(Theme::accent())
+            .text_xs()
+            .text_color(Theme::bright())
+            .font_family(Theme::font_family())
+            .child(self.subject.clone())
+    }
 }
 
 /// Nothing is drawn under the cursor while resizing.
@@ -104,6 +136,7 @@ pub struct MailView {
     _form_sub: Option<Subscription>,
     compose: Option<Entity<ComposeView>>,
     _compose_sub: Option<Subscription>,
+    move_menu: bool,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
     pending_focus: Option<FocusHandle>,
 }
@@ -171,6 +204,7 @@ impl MailView {
             _form_sub: None,
             compose: None,
             _compose_sub: None,
+            move_menu: false,
             pending_focus: None,
         }
     }
@@ -340,6 +374,40 @@ impl MailView {
         let cmds = self.state.toggle_flag();
         self.send_all(cmds);
         cx.notify();
+    }
+
+    fn delete_message(&mut self, _: &DeleteMessage, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_menu = false;
+        let cmds = self.state.delete_selected();
+        self.send_all(cmds);
+        self.after_selection(self.state.selected_message, cx);
+    }
+
+    fn open_move_menu(&mut self, _: &OpenMoveMenu, _: &mut Window, cx: &mut Context<Self>) {
+        if self.state.selected().is_some() {
+            self.move_menu = !self.move_menu;
+            cx.notify();
+        }
+    }
+
+    fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
+        if self.move_menu {
+            self.move_menu = false;
+            cx.notify();
+        }
+    }
+
+    fn move_selected_to(&mut self, to: rustle_domain::FolderId, cx: &mut Context<Self>) {
+        self.move_menu = false;
+        let cmds = self.state.move_selected(to);
+        self.send_all(cmds);
+        self.after_selection(self.state.selected_message, cx);
+    }
+
+    fn drop_on_folder(&mut self, dragged: &DraggedMessage, to: rustle_domain::FolderId, cx: &mut Context<Self>) {
+        let cmds = self.state.move_messages(&[dragged.id], to);
+        self.send_all(cmds);
+        self.after_selection(self.state.selected_message, cx);
     }
 
     fn retry_body(&mut self, cx: &mut Context<Self>) {
@@ -533,8 +601,11 @@ impl MailView {
                         .text_color(if selected { Theme::bright() } else { Theme::text() })
                         .when(selected, |d| d.bg(Theme::selected()))
                         .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
+                        .drag_over::<DraggedMessage>(|s, _, _, _| s.bg(Theme::accent_soft()))
+                        .on_drop(cx.listener(move |this, d: &DraggedMessage, _, cx| this.drop_on_folder(d, id, cx)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             window.focus(&this.focus, cx);
+                            this.move_menu = false;
                             this.state.select_folder(id);
                             this.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
                             cx.notify();
@@ -623,13 +694,23 @@ impl MailView {
                             range
                                 .map(|ix| {
                                     let selected = this.state.selected_message == Some(ix);
-                                    message_row(&this.state.messages[ix], ix, selected).on_click(cx.listener(
-                                        move |this, _, window, cx| {
+                                    let m = &this.state.messages[ix];
+                                    let dragged = DraggedMessage {
+                                        id: m.id,
+                                        subject: if m.subject.is_empty() {
+                                            "(no subject)".into()
+                                        } else {
+                                            m.subject.clone().into()
+                                        },
+                                    };
+                                    message_row(m, ix, selected)
+                                        .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
                                             window.focus(&this.focus, cx);
+                                            this.move_menu = false;
                                             this.state.select_message(ix);
                                             this.after_selection(None, cx);
-                                        },
-                                    ))
+                                        }))
                                 })
                                 .collect()
                         }),
@@ -733,6 +814,7 @@ impl MailView {
                         ),
                 )
                 .child(self.render_message_actions(m, cx))
+                .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
                 .child(self.render_body(m.id, cx)),
         )
     }
@@ -767,6 +849,57 @@ impl MailView {
                     .debug_selector(|| "toggle-flag".into())
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_flag(&ToggleFlag, w, cx))),
             )
+            .child(div().w(px(10.)))
+            .child(
+                hint_button("move", "Move to…", "M")
+                    .debug_selector(|| "move".into())
+                    .when(self.move_menu, |d| d.bg(Theme::selected()))
+                    .on_click(cx.listener(|this, _, w, cx| this.open_move_menu(&OpenMoveMenu, w, cx))),
+            )
+            .child(
+                hint_button("delete", "Delete", "Del")
+                    .debug_selector(|| "delete".into())
+                    .on_click(cx.listener(|this, _, w, cx| this.delete_message(&DeleteMessage, w, cx))),
+            )
+    }
+
+    /// The folder list under "Move to…".
+    fn render_move_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let targets = self.state.move_targets();
+        let mut menu = div()
+            .id("move-menu")
+            .flex()
+            .flex_col()
+            .max_h(px(260.))
+            .overflow_y_scroll()
+            .p_1()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(Theme::input_border())
+            .bg(Theme::bar())
+            .text_sm();
+        if targets.is_empty() {
+            menu = menu.child(div().px_2().py_1().text_color(Theme::muted()).child("No other folders"));
+        }
+        for f in targets {
+            let id = f.id;
+            let path = f.path.clone();
+            menu = menu.child(
+                div()
+                    .id(("move-to", id.0 as u64))
+                    .debug_selector(move || format!("move-to-{path}"))
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .rounded(px(3.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(Theme::hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.move_selected_to(id, cx)))
+                    .child(f.path.clone()),
+            );
+        }
+        menu
     }
 
     fn render_body(&self, id: MessageId, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -1072,6 +1205,9 @@ impl Render for MailView {
             .on_action(cx.listener(Self::reply))
             .on_action(cx.listener(Self::reply_all))
             .on_action(cx.listener(Self::forward))
+            .on_action(cx.listener(Self::delete_message))
+            .on_action(cx.listener(Self::open_move_menu))
+            .on_action(cx.listener(Self::close_menu))
             .on_drag_move(cx.listener(Self::on_resize))
             .flex()
             .flex_col()
@@ -1586,5 +1722,80 @@ mod tests {
         assert!(compose_of(&view, cx).is_some(), "first Esc only asks");
         cx.simulate_keystrokes("escape");
         assert!(compose_of(&view, cx).is_none());
+    }
+
+    fn moves_and_deletes(rec: &crate::link::Recorder) -> Vec<Command> {
+        rec.take().into_iter().filter(|c| matches!(c, Command::Move { .. } | Command::Delete(_))).collect()
+    }
+
+    #[gpui::test]
+    fn delete_key_and_button_remove_the_message(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_keystrokes("down");
+        let (first, second) = view.read_with(cx, |v, _| (v.state.messages[0].id, v.state.messages[1].id));
+        cx.simulate_keystrokes("delete");
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![first])]);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.messages.len(), 29);
+            assert_eq!(v.state.selected().unwrap().id, second, "next message is selected");
+        });
+        let button = center(cx, "delete");
+        cx.simulate_click(button, Modifiers::none());
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![second])]);
+        cx.simulate_keystrokes("ctrl-d");
+        assert_eq!(moves_and_deletes(&rec).len(), 1);
+        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 27));
+    }
+
+    #[gpui::test]
+    fn move_menu_moves_to_the_chosen_folder(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_keystrokes("down m");
+        view.read_with(cx, |v, _| assert!(v.move_menu));
+        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |v, _| assert!(!v.move_menu));
+        let button = center(cx, "move");
+        cx.simulate_click(button, Modifiers::none());
+        let id = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
+        let archive = view.read_with(cx, |v, _| v.state.move_targets()[0].id);
+        let target = center(cx, "move-to-Archive/2026");
+        cx.simulate_click(target, Modifiers::none());
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Move { messages: vec![id], to: archive }]);
+        view.read_with(cx, |v, _| {
+            assert!(!v.move_menu);
+            assert_eq!(v.state.messages.len(), 29);
+        });
+    }
+
+    #[gpui::test]
+    fn dragging_a_message_onto_a_folder_moves_it(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        let id = view.read_with(cx, |v, _| v.state.messages[1].id);
+        let start = center(cx, "message-1");
+        let end = center(cx, "folder-Archive/2026");
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(gpui::point(start.x + px(10.), start.y + px(4.)), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        let archive = view.read_with(cx, |v, _| v.state.move_targets()[0].id);
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Move { messages: vec![id], to: archive }]);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.messages.len(), 29);
+            assert!(v.state.messages.iter().all(|m| m.id != id));
+        });
+    }
+
+    #[gpui::test]
+    fn delete_key_while_typing_does_not_delete_mail(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_keystrokes("down ctrl-n");
+        cx.run_until_parked();
+        cx.simulate_input("abc");
+        cx.simulate_keystrokes("left delete m");
+        assert!(moves_and_deletes(&rec).is_empty());
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.messages.len(), 30);
+            assert!(!v.move_menu);
+        });
     }
 }
