@@ -21,6 +21,14 @@ impl Theme {
     pub fn input_border() -> Hsla {
         rgb(0x3a3f48).into()
     }
+    /// Links in mail text.
+    pub fn link() -> Hsla {
+        rgb(0x7fb4e8).into()
+    }
+    /// The bar beside quoted text in replies.
+    pub fn quote_bar() -> Hsla {
+        rgb(0x4a505b).into()
+    }
     /// Background of a chosen chip (accent, dimmed).
     pub fn accent_soft() -> Hsla {
         rgb(0x3a2e25).into()

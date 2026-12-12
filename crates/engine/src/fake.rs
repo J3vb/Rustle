@@ -33,6 +33,8 @@ struct State {
     generation: u32,
     sent: Vec<Vec<u8>>,
     fail_send: bool,
+    web: BTreeMap<String, (String, Vec<u8>)>,
+    web_fetches: u32,
 }
 
 /// Clone it freely; clones share the same mailbox.
@@ -54,6 +56,15 @@ impl FakeBackend {
             messages: BTreeMap::new(),
             raw: BTreeMap::new(),
         });
+    }
+
+    /// Put a picture on the fake web.
+    pub fn serve_web(&self, url: &str, mime: &str, data: &[u8]) {
+        self.state.lock().unwrap().web.insert(url.into(), (mime.into(), data.to_vec()));
+    }
+
+    pub fn web_fetch_count(&self) -> u32 {
+        self.state.lock().unwrap().web_fetches
     }
 
     pub fn remove_folder(&self, path: &str) {
@@ -239,6 +250,12 @@ impl MailBackend for FakeBackend {
         }
         st.sent.push(message.formatted());
         Ok(())
+    }
+
+    async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), EngineError> {
+        let mut st = self.state.lock().unwrap();
+        st.web_fetches += 1;
+        st.web.get(url).cloned().ok_or_else(|| EngineError::Server(format!("404 for {url}")))
     }
 }
 

@@ -1,50 +1,404 @@
-//! Turning a raw message into something readable: text, and a list of attachments.
+//! Turning a raw message into something readable: styled paragraphs, plain
+//! text for quoting and search, and a list of real attachments.
 
-use mail_parser::{MessageParser, PartKind};
-use rustle_domain::{AttachmentInfo, MessageBody, OutgoingAttachment};
+use html2text::render::RichAnnotation;
+use std::collections::HashSet;
 
-const WRAP_WIDTH: usize = 100;
+use html2text::config::ImageRenderMode;
+use mail_parser::{Message, MessageParser, MessagePart, PartKind};
+use rustle_domain::{AttachmentInfo, BodyImage, BodyLine, MessageBody, OutgoingAttachment, Span};
 
-/// Parse a full message. Never fails: unreadable input gives an empty body.
+/// Wide enough that html2text never wraps: the reading pane wraps to its own width.
+const NO_WRAP: usize = 4000;
+
+/// Parse a full message. Never fails: unreadable input gives the raw bytes as text.
 pub fn parse_body(raw: &[u8]) -> MessageBody {
     let Some(msg) = MessageParser::default().parse(raw) else {
-        return MessageBody { text: String::from_utf8_lossy(raw).into_owned(), ..Default::default() };
+        return from_lines(plain_lines(&String::from_utf8_lossy(raw)), false, Vec::new());
     };
 
-    // The first part of the text body is either real text, or HTML when the message has no text version.
-    let (text, from_html) = match msg.text_body().next() {
-        Some(part) => match part.kind() {
-            PartKind::Text => (part.text().map(|t| t.into_owned()).unwrap_or_default(), false),
-            PartKind::Html => (part.text().map(|h| html_to_text(&h)).unwrap_or_default(), true),
-            _ => (String::new(), false),
+    // Prefer the HTML part: senders often put junk in the text part (raw tags,
+    // tracking links, the message twice), and the HTML is what webmail shows.
+    let html = msg.html_body().find(|p| matches!(p.kind(), PartKind::Html));
+    let (lines, from_html) = match html {
+        Some(part) => (html_lines(&part.text().unwrap_or_default()), true),
+        None => match msg.text_body().next() {
+            Some(part) => match part.kind() {
+                PartKind::Text => (plain_lines(&part.text().unwrap_or_default()), false),
+                PartKind::Html => (html_lines(&part.text().unwrap_or_default()), true),
+                _ => (Vec::new(), false),
+            },
+            None => (Vec::new(), false),
         },
-        None => (String::new(), false),
     };
+    from_lines(lines, from_html, attachment_list(&msg))
+}
 
-    let attachments = msg
-        .attachments()
-        .enumerate()
-        .map(|(index, part)| {
-            let mime = part
-                .content_type()
-                .map(|ct| match ct.subtype() {
-                    Some(sub) => format!("{}/{}", ct.ctype(), sub),
-                    None => ct.ctype().to_string(),
-                })
-                .unwrap_or_else(|| "application/octet-stream".into());
-            AttachmentInfo {
-                index,
-                filename: part
-                    .attachment_name()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("attachment-{}", index + 1)),
-                mime,
-                size: part.decoded_len(),
-            }
+fn from_lines(lines: Vec<BodyLine>, from_html: bool, attachments: Vec<AttachmentInfo>) -> MessageBody {
+    let lines = tidy(lines);
+    let text = lines
+        .iter()
+        .map(|l| match l.quote {
+            0 => l.text(),
+            q => format!("{} {}", ">".repeat(q as usize), l.text()).trim_end().to_string(),
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .join("\n");
+    MessageBody { text, lines, from_html, attachments }
+}
 
-    MessageBody { text: tidy(&text), from_html, attachments }
+/// Parts shown as attachment chips, with their position in `msg.attachments()`.
+/// Images placed inside the HTML (logos, banners) are left out.
+fn real_attachments<'a>(msg: &'a Message<'a>) -> impl Iterator<Item = (usize, MessagePart<'a>)> + use<'a> {
+    msg.attachments().enumerate().filter(|(_, p)| !is_inline_image(p))
+}
+
+fn is_inline_image(part: &MessagePart<'_>) -> bool {
+    let is_image = part.content_type().is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("image"));
+    let disposition = part.content_disposition().map(|d| d.ctype().to_ascii_lowercase());
+    let explicit_attachment = disposition.as_deref() == Some("attachment") && part.attachment_name().is_some();
+    is_image && !explicit_attachment && (part.content_id().is_some() || disposition.as_deref() == Some("inline"))
+}
+
+fn mime_of(part: &MessagePart<'_>) -> String {
+    part.content_type()
+        .map(|ct| match ct.subtype() {
+            Some(sub) => format!("{}/{}", ct.ctype(), sub).to_ascii_lowercase(),
+            None => ct.ctype().to_ascii_lowercase(),
+        })
+        .unwrap_or_else(|| "application/octet-stream".into())
+}
+
+/// A file extension for a MIME type, for attachments that come without a name.
+fn extension_for(mime: &str) -> &'static str {
+    match mime {
+        "image/jpeg" | "image/jpg" | "image/pjpeg" => "jpg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        "image/bmp" => "bmp",
+        "application/pdf" => "pdf",
+        "text/html" => "html",
+        "text/plain" => "txt",
+        "text/calendar" | "application/ics" => "ics",
+        "text/csv" => "csv",
+        "application/zip" | "application/x-zip-compressed" => "zip",
+        "message/rfc822" => "eml",
+        "application/msword" => "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        _ => "bin",
+    }
+}
+
+fn attachment_list(msg: &Message<'_>) -> Vec<AttachmentInfo> {
+    real_attachments(msg)
+        .map(|(index, part)| {
+            let mime = mime_of(&part);
+            let filename = match part.attachment_name().map(str::trim).filter(|n| !n.is_empty()) {
+                Some(n) => n.to_string(),
+                None => format!("attachment-{}.{}", index + 1, extension_for(&mime)),
+            };
+            AttachmentInfo { index, filename, mime, size: part.decoded_len() }
+        })
+        .collect()
+}
+
+/// Characters some senders use to pad or hide text; they draw as nothing or as gaps.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{034F}' | '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{180E}'
+    )
+}
+
+fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|c| !is_invisible(*c))
+        .map(|c| if c == '\u{00A0}' || c == '\u{2007}' || c == '\t' { ' ' } else { c })
+        .collect()
+}
+
+/// Lines that are only drawing: rules, borders, rows of dashes.
+fn is_decoration(text: &str) -> bool {
+    let t = text.trim();
+    t.chars().count() >= 3 && t.chars().all(|c| matches!(c, '─'..='╿' | '-' | '_' | '=' | '*' | '~' | '|' | '+' | ' '))
+}
+
+/// Stands in for a picture without alt text, so it still reaches us.
+const NO_ALT: &str = "\u{FFFC}";
+
+fn html_lines(html: &str) -> Vec<BodyLine> {
+    let hidden = invisible_images(html);
+    let lines = html2text::config::rich()
+        .use_doc_css()
+        .empty_img_mode(ImageRenderMode::Replace(NO_ALT))
+        .raw_mode(true)
+        .no_link_wrapping()
+        .link_footnotes(false)
+        .lines_from_read(html.as_bytes(), NO_WRAP);
+    let lines = match lines {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not convert HTML, showing it as text");
+            return plain_lines(html);
+        }
+    };
+    let mut out = Vec::new();
+    for line in &lines {
+        let mut spans: Vec<Span> = Vec::new();
+        let mut quote_of_line = None;
+        for ts in line.tagged_strings() {
+            let link = ts.tag.iter().find_map(|a| match a {
+                RichAnnotation::Link(u) => Some(u.clone()).filter(|u| is_web_link(u)),
+                _ => None,
+            });
+            let image = ts.tag.iter().find_map(|a| match a {
+                RichAnnotation::Image(src) => Some(src.trim().to_string()),
+                _ => None,
+            });
+            if let Some(src) = image {
+                // A picture ends the text before it and gets a line of its own.
+                if !spans.is_empty() {
+                    let l = strip_prefixes(std::mem::take(&mut spans));
+                    quote_of_line.get_or_insert(l.quote);
+                    out.push(l);
+                }
+                if is_shown_image(&src) && !hidden.contains(&src) {
+                    let alt = clean(&ts.s).replace(NO_ALT, "").trim().to_string();
+                    out.push(BodyLine {
+                        quote: quote_of_line.unwrap_or(0),
+                        image: Some(BodyImage { src, alt, link }),
+                        ..Default::default()
+                    });
+                }
+                continue;
+            }
+            let text = clean(&ts.s).replace(NO_ALT, "");
+            if text.is_empty() {
+                continue;
+            }
+            push_span(
+                &mut spans,
+                Span {
+                    text,
+                    bold: ts.tag.iter().any(|a| matches!(a, RichAnnotation::Strong)),
+                    italic: ts.tag.iter().any(|a| matches!(a, RichAnnotation::Emphasis)),
+                    link,
+                },
+            );
+        }
+        if !spans.is_empty() || quote_of_line.is_none() {
+            out.push(strip_prefixes(spans));
+        }
+    }
+    out
+}
+
+fn is_shown_image(src: &str) -> bool {
+    let s = src.to_ascii_lowercase();
+    s.starts_with("cid:") || s.starts_with("https://") || s.starts_with("http://")
+}
+
+/// Pictures that are not meant to be seen: tracking pixels (1x1) and hidden images.
+fn invisible_images(html: &str) -> HashSet<String> {
+    let mut found = HashSet::new();
+    let lower = html.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("<img") {
+        let start = from + i;
+        let end = lower[start..].find('>').map(|e| start + e).unwrap_or(lower.len());
+        let tag = &lower[start..end];
+        let tiny = |name: &str| {
+            attr(tag, name).and_then(|v| v.trim_end_matches("px").trim().parse::<f32>().ok()).is_some_and(|n| n <= 3.0)
+        };
+        let style = attr(tag, "style").unwrap_or_default().replace(' ', "");
+        let hidden = style.contains("display:none")
+            || style.contains("visibility:hidden")
+            || style.contains("width:1px")
+            || style.contains("height:1px")
+            || style.contains("width:0")
+            || style.contains("height:0");
+        if tiny("width") || tiny("height") || hidden {
+            // Keep the original case of the address.
+            if let Some(src) = attr(&html[start..end], "src").or_else(|| attr(&html[start..end], "SRC")) {
+                found.insert(src.trim().to_string());
+            }
+        }
+        from = end.max(start + 4);
+    }
+    found
+}
+
+/// The value of `name="..."` (or '...' or bare) inside one tag.
+fn attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find(name) {
+        let at = from + i;
+        let before_ok = at == 0 || lower[..at].ends_with(|c: char| c.is_whitespace());
+        let rest = lower[at + name.len()..].trim_start();
+        if before_ok && rest.starts_with('=') {
+            let offset = tag.len() - rest.len() + 1;
+            let value = tag[offset..].trim_start();
+            return Some(match value.chars().next() {
+                Some(q @ ('"' | '\'')) => value[1..].split(q).next().unwrap_or("").to_string(),
+                _ => value.split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().unwrap_or("").to_string(),
+            });
+        }
+        from = at + name.len();
+    }
+    None
+}
+
+/// The picture sent with the message under `Content-ID: <cid>`, as (mime type, bytes).
+pub fn inline_image(raw: &[u8], cid: &str) -> Option<(String, Vec<u8>)> {
+    let msg = MessageParser::default().parse(raw)?;
+    let want = cid.trim_start_matches("cid:").trim_matches(|c| c == '<' || c == '>');
+    let parts = msg.html_body().chain(msg.attachments());
+    for part in parts {
+        let id = part.content_id().map(|c| c.trim_matches(|c| c == '<' || c == '>').to_string());
+        if id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(want)) {
+            return Some((mime_of(&part), part.decoded().into_owned()));
+        }
+    }
+    None
+}
+
+fn is_web_link(url: &str) -> bool {
+    let u = url.trim().to_ascii_lowercase();
+    u.starts_with("http://") || u.starts_with("https://") || u.starts_with("mailto:")
+}
+
+/// Join with the previous span when the style is the same.
+fn push_span(spans: &mut Vec<Span>, span: Span) {
+    if let Some(last) = spans.last_mut()
+        && last.bold == span.bold
+        && last.italic == span.italic
+        && last.link == span.link
+    {
+        last.text.push_str(&span.text);
+        return;
+    }
+    spans.push(span);
+}
+
+/// html2text marks quotes, headings and bullets with text prefixes; turn them into line properties.
+fn strip_prefixes(mut spans: Vec<Span>) -> BodyLine {
+    let mut line = BodyLine::default();
+    if let Some(first) = spans.first_mut() {
+        let mut t = first.text.as_str();
+        while let Some(rest) = t.strip_prefix("> ") {
+            line.quote += 1;
+            t = rest;
+        }
+        let hashes = t.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&hashes) && t[hashes..].starts_with(' ') {
+            line.heading = true;
+            t = &t[hashes + 1..];
+        }
+        let t = match t.strip_prefix("* ") {
+            Some(rest) => format!("• {rest}"),
+            None => t.to_string(),
+        };
+        first.text = t;
+    }
+    spans.retain(|s| !s.text.is_empty());
+    line.spans = spans;
+    line
+}
+
+/// Plain text: quote depth from leading ">", and web addresses made clickable.
+fn plain_lines(text: &str) -> Vec<BodyLine> {
+    text.replace("\r\n", "\n")
+        .lines()
+        .map(|raw| {
+            let mut rest = raw;
+            let mut quote = 0u8;
+            loop {
+                let t = rest.trim_start_matches(' ');
+                match t.strip_prefix('>') {
+                    Some(r) => {
+                        quote = quote.saturating_add(1);
+                        rest = r;
+                    }
+                    None => break,
+                }
+            }
+            let rest = if quote > 0 { rest.strip_prefix(' ').unwrap_or(rest) } else { rest };
+            BodyLine { spans: linkify(&clean(rest)), quote, ..Default::default() }
+        })
+        .collect()
+}
+
+fn linkify(text: &str) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let mut plain = String::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let found = ["https://", "http://", "www."]
+            .iter()
+            .filter_map(|p| lower.find(p))
+            .filter(|&i| i == 0 || !rest[..i].ends_with(|c: char| c.is_alphanumeric()))
+            .min();
+        let Some(start) = found else {
+            plain.push_str(rest);
+            break;
+        };
+        plain.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let mut end = tail.find(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '"').unwrap_or(tail.len());
+        while end > 0 && tail[..end].ends_with(['.', ',', ')', ';', ':', '!', '?', ']']) {
+            end -= 1;
+        }
+        let url = &tail[..end];
+        if url.len() <= 4 {
+            plain.push_str(&tail[..end.max(1)]);
+            rest = &tail[end.max(1)..];
+            continue;
+        }
+        if !plain.is_empty() {
+            spans.push(Span { text: std::mem::take(&mut plain), ..Default::default() });
+        }
+        let target =
+            if url.to_ascii_lowercase().starts_with("www.") { format!("https://{url}") } else { url.to_string() };
+        spans.push(Span { text: url.to_string(), link: Some(target), ..Default::default() });
+        rest = &tail[end..];
+    }
+    if !plain.is_empty() {
+        spans.push(Span { text: plain, ..Default::default() });
+    }
+    spans
+}
+
+/// Trim line ends, drop drawing-only lines, squeeze blank runs (also inside quotes)
+/// and remove blank lines at the start and end.
+fn tidy(lines: Vec<BodyLine>) -> Vec<BodyLine> {
+    let mut out: Vec<BodyLine> = Vec::with_capacity(lines.len());
+    for mut line in lines {
+        if let Some(last) = line.spans.last_mut() {
+            let trimmed = last.text.trim_end().len();
+            last.text.truncate(trimmed);
+        }
+        line.spans.retain(|s| !s.text.is_empty());
+        if is_decoration(&line.text()) {
+            line.spans.clear();
+        }
+        if line.is_blank() {
+            line.spans.clear();
+            if out.last().is_none_or(|l| l.is_blank()) {
+                continue;
+            }
+        }
+        out.push(line);
+    }
+    while out.last().is_some_and(|l| l.is_blank()) {
+        out.pop();
+    }
+    out
 }
 
 /// The decoded bytes of attachment number `index`.
@@ -53,13 +407,13 @@ pub fn attachment_bytes(raw: &[u8], index: usize) -> Option<Vec<u8>> {
     msg.attachments().nth(index).map(|p| p.decoded().into_owned())
 }
 
-/// All attachments with their bytes, for forwarding.
+/// The real attachments with their bytes, for forwarding. Inline images are left out.
 pub fn all_attachments(raw: &[u8]) -> Vec<OutgoingAttachment> {
     let Some(msg) = MessageParser::default().parse(raw) else { return Vec::new() };
-    let infos = parse_body(raw).attachments;
-    msg.attachments()
+    let infos = attachment_list(&msg);
+    real_attachments(&msg)
         .zip(infos)
-        .map(|(part, info)| OutgoingAttachment {
+        .map(|((_, part), info)| OutgoingAttachment {
             filename: info.filename,
             mime: info.mime,
             data: part.decoded().into_owned(),
@@ -102,30 +456,6 @@ pub fn thread_info(raw: &[u8]) -> ThreadInfo {
     }
 }
 
-pub fn html_to_text(html: &str) -> String {
-    html2text::from_read(html.as_bytes(), WRAP_WIDTH).unwrap_or_else(|_| html.to_string())
-}
-
-/// Normalise line endings and squeeze runs of blank lines.
-fn tidy(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut blank_run = 0;
-    for line in text.replace("\r\n", "\n").lines() {
-        let line = line.trim_end();
-        if line.is_empty() {
-            blank_run += 1;
-            if blank_run > 1 {
-                continue;
-            }
-        } else {
-            blank_run = 0;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out.trim().to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,9 +482,11 @@ Content-Type: multipart/mixed; boundary=\"XX\"\r\n\r\n\
     }
 
     #[test]
-    fn prefers_plain_over_html_and_lists_attachments() {
+    fn prefers_html_over_plain_and_lists_attachments() {
         let b = parse_body(MULTI);
-        assert_eq!(b.text, "Plain version");
+        assert_eq!(b.text, "HTML version");
+        assert!(b.from_html);
+        assert!(b.lines[0].spans.iter().any(|s| s.bold && s.text == "version"));
         assert_eq!(b.attachments.len(), 1);
         let a = &b.attachments[0];
         assert_eq!((a.filename.as_str(), a.mime.as_str(), a.size), ("dragon.jpg", "image/jpeg", 12));
@@ -166,10 +498,117 @@ Content-Type: multipart/mixed; boundary=\"XX\"\r\n\r\n\
     fn html_only_becomes_readable_text() {
         let b = parse_body(HTML_ONLY);
         assert!(b.from_html);
-        assert!(b.text.contains("Factuur"), "{}", b.text);
-        assert!(b.text.contains("64,50"), "{}", b.text);
-        assert!(b.text.contains("telenet.be"), "{}", b.text);
-        assert!(!b.text.contains("<p>"));
+        assert_eq!(b.text, "Factuur\n\nBedrag: 64,50\n\nBekijk");
+        assert!(b.lines[0].heading);
+        let link = b.lines[4].spans.iter().find(|s| s.link.is_some()).unwrap();
+        assert_eq!((link.text.as_str(), link.link.as_deref()), ("Bekijk", Some("https://telenet.be")));
+    }
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)).unwrap()
+    }
+
+    fn images(b: &MessageBody) -> Vec<&BodyImage> {
+        b.lines.iter().filter_map(|l| l.image.as_ref()).collect()
+    }
+
+    /// Test report: newsletters showed ASCII tables, Markdown, footnotes and hidden preheaders.
+    #[test]
+    fn newsletter_is_clean_text_with_links_and_pictures() {
+        let b = parse_body(&fixture("newsletter.eml"));
+        let junk = ['─', '│', '┼', '┌', '═'];
+        assert!(!b.text.contains(junk), "{}", b.text);
+        for marker in ["**", "##", "[1]", "Preheader", "\u{034F}"] {
+            assert!(!b.text.contains(marker), "{marker} in {}", b.text);
+        }
+        assert!(b.text.contains("Hi there, your picks are ready"));
+        assert!(b.text.contains("€ 12,99"), "{}", b.text);
+        assert!(b.text.contains("• Free returns"), "{}", b.text);
+        assert!(b.lines.iter().any(|l| l.heading && l.text() == "Hi there, your picks are ready"));
+        assert!(b.lines.iter().any(|l| l.spans.iter().any(|s| s.bold && s.text == "Wireless mouse")));
+        let mail = b.lines.iter().flat_map(|l| &l.spans).find(|s| s.text == "help@shop.example").unwrap();
+        assert_eq!(mail.link.as_deref(), Some("mailto:help@shop.example"));
+        assert!(b.lines.iter().all(|l| l.text().chars().count() < 200), "no pre-wrapping needed");
+        assert!(!b.lines.windows(2).any(|w| w[0].is_blank() && w[1].is_blank()), "blank runs squeezed");
+
+        let pics = images(&b);
+        let srcs: Vec<&str> = pics.iter().map(|i| i.src.as_str()).collect();
+        assert_eq!(
+            srcs,
+            vec![
+                "https://img.shop.example/logo.png",
+                "https://img.shop.example/p1.jpg",
+                "https://img.shop.example/p2.jpg"
+            ],
+            "tracking pixels and hidden pictures are left out"
+        );
+        assert_eq!(pics[0].alt, "Shop Example");
+        assert_eq!(pics[0].link.as_deref(), Some("https://shop.example/home"));
+        assert_eq!(pics[1].alt, "");
+    }
+
+    /// Test report: the text part had raw tags and tracking links; the HTML part is what webmail shows.
+    #[test]
+    fn junk_text_part_is_ignored_when_there_is_html() {
+        let b = parse_body(&fixture("both_parts.eml"));
+        assert_eq!(b.text, "Read the news about graphics.");
+        assert!(b.lines[0].spans.iter().any(|s| s.italic && s.text == "graphics"));
+    }
+
+    /// Test report: logos showed as attachment-1..11 chips without a file extension.
+    #[test]
+    fn inline_pictures_are_shown_not_listed() {
+        let raw = fixture("inline_images.eml");
+        let b = parse_body(&raw);
+        let srcs: Vec<&str> = images(&b).iter().map(|i| i.src.as_str()).collect();
+        assert_eq!(srcs, vec!["cid:logo@parcel", "cid:banner@parcel"]);
+        let names: Vec<&str> = b.attachments.iter().map(|a| a.filename.as_str()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!(names[0], "label.pdf");
+        assert!(names[1].starts_with("attachment-") && names[1].ends_with(".jpg"), "{names:?}");
+        for a in &b.attachments {
+            assert!(attachment_bytes(&raw, a.index).is_some());
+        }
+        assert_eq!(attachment_bytes(&raw, b.attachments[0].index).unwrap(), b"%PDF-1.4\nfake");
+        let (mime, bytes) = inline_image(&raw, "cid:logo@parcel").unwrap();
+        assert_eq!(mime, "image/gif");
+        assert!(bytes.starts_with(b"GIF89a"));
+        assert!(inline_image(&raw, "cid:<BANNER@parcel>").is_some());
+        assert!(inline_image(&raw, "cid:nope").is_none());
+        let fwd: Vec<String> = all_attachments(&raw).into_iter().map(|a| a.filename).collect();
+        assert_eq!(fwd.len(), 2);
+    }
+
+    /// Test report: quotes were plain ">" lines and replies ended in rows of empty ">".
+    #[test]
+    fn quotes_get_depth_and_links_are_clickable() {
+        let b = parse_body(&fixture("reply_chain.eml"));
+        let first = &b.lines[0];
+        let links: Vec<(&str, &str)> =
+            first.spans.iter().filter_map(|s| Some((s.text.as_str(), s.link.as_deref()?))).collect();
+        assert_eq!(
+            links,
+            vec![
+                ("www.example.com/help", "https://www.example.com/help"),
+                ("https://example.com/faq", "https://example.com/faq")
+            ]
+        );
+        assert!(first.text().ends_with("faq."), "trailing dot stays text");
+        let quoted: Vec<(u8, String)> = b.lines.iter().filter(|l| l.quote > 0).map(|l| (l.quote, l.text())).collect();
+        assert_eq!(
+            quoted,
+            vec![(1, "We sent a new pair.".into()), (1, "".into()), (2, "Mine are broken.".into())],
+            "{:#?}",
+            b.lines
+        );
+        assert!(b.text.ends_with(">> Mine are broken."), "{}", b.text);
+    }
+
+    #[test]
+    fn invisible_characters_and_rules_are_removed() {
+        let raw = "Content-Type: text/plain; charset=utf-8\r\n\r\nHi\u{034F}\u{200B} there\r\n------------\r\n\u{034F}\u{034F}\r\n\r\nBye\r\n";
+        let b = parse_body(raw.as_bytes());
+        assert_eq!(b.text, "Hi there\n\nBye");
     }
 
     #[test]
@@ -203,5 +642,28 @@ mod thread_tests {
         assert_eq!(all[0].filename, "a.pdf");
         assert_eq!(all[0].mime, "application/pdf");
         assert_eq!(all[0].data, b"%PDF-1.4\n");
+    }
+}
+
+#[cfg(test)]
+mod speed_tests {
+    use super::*;
+
+    /// Big newsletters must still open quickly (the converter is told not to wrap).
+    #[test]
+    fn big_html_mail_converts_fast() {
+        let mut html = String::from("<html><body><table>");
+        for i in 0..3000 {
+            html.push_str(&format!(
+                "<tr><td><a href=\"https://x.be/{i}\"><img src=\"https://img.x.be/{i}.png\" alt=\"item {i}\"></a></td><td><b>Product {i}</b> costs <i>{i},99</i></td></tr>"
+            ));
+        }
+        html.push_str("</table></body></html>");
+        let raw = format!("Content-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n");
+        let start = std::time::Instant::now();
+        let b = parse_body(raw.as_bytes());
+        let took = start.elapsed();
+        assert!(b.lines.iter().filter(|l| l.image.is_some()).count() == 3000);
+        assert!(took < std::time::Duration::from_secs(3), "took {took:?} for {} bytes", raw.len());
     }
 }

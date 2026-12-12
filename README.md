@@ -2,7 +2,7 @@
 
 A fast desktop email client for Windows, written in Rust with [GPUI](https://www.gpui.rs/) (the UI framework behind the Zed editor).
 
-Status: early but usable. Add Telenet, Gmail, Outlook or other IMAP accounts in the app, read your mail (text, attachments, read/flag), and write, reply, reply all and forward. Moving/deleting, search and spam filtering come next.
+Status: early but usable. Add Gmail, Outlook or any IMAP/SMTP account in the app. Read your mail with pictures and attachments, write, reply and forward, mark read or flagged, move, delete and search. Spam filtering comes later.
 
 ## Try it
 
@@ -16,7 +16,7 @@ cargo run -p rustle-app -- --demo
 cargo run -p rustle-app
 ```
 
-Adding an account: pick Gmail, Outlook or IMAP / SMTP and type your address. Telenet settings are filled in for you; other providers need their server names. Rustle checks the login before saving anything. Passwords go to Windows Credential Manager, never to disk or logs. Click an account's name in the sidebar to sign in again or remove it.
+Adding an account: pick Gmail, Outlook or IMAP / SMTP and type your address. For IMAP / SMTP accounts, known providers are filled in for you; for others, type your provider's server names. Rustle checks the login before saving anything. Passwords go to Windows Credential Manager, never to disk or logs. Click an account's name in the sidebar to sign in again or remove it.
 
 Gmail and Outlook use your browser to sign in, and need a one-time setup first (an `oauth_clients.toml` file): see [docs/oauth-setup.md](docs/oauth-setup.md).
 

@@ -25,7 +25,7 @@
 | `rustle-domain` | Account, Folder, Message types. No I/O. | no |
 | `rustle-telemetry` | `tracing` setup: console, rotating JSON log files, ring buffer for the Activity panel, panic logging. | no |
 | `rustle-storage` | SQLite store with numbered migrations. Paths for data/config/logs. | no |
-| `rustle-accounts` | Provider presets (Telenet, Gmail, Microsoft), secrets in Windows Credential Manager, OAuth2 browser sign-in and token refresh. | OAuth only |
+| `rustle-accounts` | Provider presets (Gmail, Microsoft, known IMAP providers), secrets in Windows Credential Manager, OAuth2 browser sign-in and token refresh. | OAuth only |
 | `rustle-protocol` | IMAP (`async-imap`) and SMTP (`lettre`), password and XOAUTH2 login. | yes |
 | `rustle-engine` | Sync logic and the background runtime. `MailBackend` trait so tests use an in-memory fake server. | through protocol |
 | `rustle-cli` | Command-line front end: add accounts, sync, list mail, send a test message. | yes |

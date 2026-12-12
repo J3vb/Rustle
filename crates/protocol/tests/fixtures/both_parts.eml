@@ -1,0 +1,20 @@
+From: Dev News <news@dev.example>
+To: me@example.com
+Subject: Your developer news
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="ALT"
+
+--ALT
+Content-Type: text/plain; charset=utf-8
+
+<div class="mktoImg"><a href="https://click.dev.example/?qs=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">
+<!--[if !mso]><!-->
+Read the news
+https://click.dev.example/?qs=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+--ALT
+Content-Type: text/html; charset=utf-8
+
+<html><body><p>Read the <a href="https://click.dev.example/?qs=cccc">news</a> about <i>graphics</i>.</p></body></html>
+
+--ALT--

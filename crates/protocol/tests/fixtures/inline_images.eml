@@ -1,0 +1,46 @@
+From: Parcel Service <noreply@parcel.example>
+To: me@example.com
+Subject: Your parcel arrives today
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="MIX"
+
+--MIX
+Content-Type: multipart/related; boundary="REL"
+
+--REL
+Content-Type: text/html; charset=utf-8
+
+<html><body><img src="cid:logo@parcel" alt="Parcel logo"><p>Your parcel arrives between <b>15:44</b> and <b>17:44</b>.</p><img src="cid:banner@parcel"></body></html>
+
+--REL
+Content-Type: image/gif
+Content-ID: <logo@parcel>
+Content-Transfer-Encoding: base64
+
+R0lGODlhAQABAGZha2U=
+
+--REL
+Content-Type: image/png
+Content-ID: <banner@parcel>
+Content-Disposition: inline
+Content-Transfer-Encoding: base64
+
+R0lGODlhAQABAGZha2U=
+
+--REL--
+
+--MIX
+Content-Type: application/pdf; name="label.pdf"
+Content-Disposition: attachment; filename="label.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKZmFrZQ==
+
+--MIX
+Content-Type: image/jpeg
+Content-Disposition: attachment
+Content-Transfer-Encoding: base64
+
+R0lGODlhAQABAGZha2U=
+
+--MIX--
