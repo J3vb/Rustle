@@ -172,3 +172,45 @@ async fn open_message_and_mark_read_over_real_imap() {
     let inbox = store.list_folders(id).unwrap().into_iter().find(|f| f.path == "INBOX").unwrap();
     assert_eq!(inbox.unread, 0);
 }
+
+#[tokio::test]
+#[ignore = "needs GreenMail"]
+async fn add_account_checks_login_with_real_server() {
+    use rustle_accounts::FakeAuthorizer;
+    use rustle_domain::Secret;
+    use rustle_engine::setup::AccountSetup;
+
+    let user = unique_user();
+    deliver(&user, "Hello").await;
+    wait_for_messages(&user, 1).await;
+
+    let store = Store::open_in_memory().unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    let creds = StoredCredentials::new(secrets.clone(), OAuthClients::default());
+    let auth = FakeAuthorizer { refuse: false };
+    let setup = AccountSetup {
+        store: &store,
+        backend: &ImapBackend,
+        secrets: secrets.as_ref(),
+        authorizer: &auth,
+        credentials: &creds,
+    };
+    let cfg = AccountConfig {
+        display_name: "Test".into(),
+        email: user.clone(),
+        provider: Provider::Custom,
+        username: user.clone(),
+        auth: AuthKind::Password,
+        imap: imap(),
+        smtp: smtp_server(),
+    };
+
+    let err = setup.add(cfg.clone(), Some(Secret::new("wrong"))).await.unwrap_err();
+    assert!(err.is_auth(), "{err}");
+    assert!(store.list_accounts().unwrap().is_empty());
+
+    let id = setup.add(cfg, Some(Secret::new(user.clone()))).await.unwrap();
+    let account = store.get_account(id).unwrap();
+    let r = sync_account(&store, &ImapBackend, &creds, &account, &SyncOptions::default()).await.unwrap();
+    assert_eq!(r.new_messages, 1);
+}

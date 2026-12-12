@@ -17,6 +17,14 @@ impl Theme {
     pub fn border() -> Hsla {
         rgb(0x31353d).into()
     }
+    /// Edges of inputs, chips and dialogs.
+    pub fn input_border() -> Hsla {
+        rgb(0x3a3f48).into()
+    }
+    /// Background of a chosen chip (accent, dimmed).
+    pub fn accent_soft() -> Hsla {
+        rgb(0x3a2e25).into()
+    }
     pub fn row_border() -> Hsla {
         rgb(0x25282f).into()
     }

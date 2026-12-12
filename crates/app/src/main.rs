@@ -5,7 +5,9 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod account_form;
 mod attachments;
+mod input;
 mod layout;
 mod link;
 mod state;
@@ -19,7 +21,8 @@ use anyhow::Result;
 use gpui::prelude::*;
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use rustle_accounts::{
-    KeyringSecrets, MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials, preset,
+    BrowserAuthorizer, FakeAuthorizer, KeyringSecrets, MemorySecrets, OAuthClients, SecretKind, SecretStore,
+    StoredCredentials, preset,
 };
 use rustle_domain::Provider;
 use rustle_engine::fake::FakeBackend;
@@ -50,6 +53,8 @@ fn main() -> Result<()> {
 
     gpui_platform::application().run(move |cx: &mut App| {
         cx.bind_keys(key_bindings());
+        cx.bind_keys(input::key_bindings());
+        cx.bind_keys(account_form::key_bindings());
         cx.on_action(|_: &Quit, cx| cx.quit());
 
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
@@ -75,10 +80,13 @@ fn main() -> Result<()> {
 fn real_setup(paths: &AppPaths) -> Result<(Store, EngineConfig)> {
     let store = Store::open(paths.db_path())?;
     let oauth = OAuthClients::load(&paths.oauth_clients())?;
+    let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecrets);
     let cfg = EngineConfig {
         store: store.clone(),
         backend: Arc::new(ImapBackend),
-        credentials: Arc::new(StoredCredentials::new(Arc::new(KeyringSecrets), oauth)),
+        credentials: Arc::new(StoredCredentials::new(secrets.clone(), oauth.clone())),
+        secrets,
+        authorizer: Arc::new(BrowserAuthorizer::new(oauth).with_config_path(paths.oauth_clients())),
         sync_interval: Some(Duration::from_secs(5 * 60)),
         sync_options: SyncOptions::default(),
     };
@@ -96,7 +104,9 @@ fn demo_setup() -> Result<(Store, EngineConfig)> {
     let cfg = EngineConfig {
         store: store.clone(),
         backend: Arc::new(FakeBackend::with_demo_data()),
-        credentials: Arc::new(StoredCredentials::new(secrets, OAuthClients::default())),
+        credentials: Arc::new(StoredCredentials::new(secrets.clone(), OAuthClients::default())),
+        secrets,
+        authorizer: Arc::new(FakeAuthorizer { refuse: false }),
         sync_interval: Some(Duration::from_secs(30)),
         sync_options: SyncOptions::default(),
     };

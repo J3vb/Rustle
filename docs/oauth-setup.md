@@ -2,7 +2,7 @@
 
 Gmail and Microsoft no longer accept plain passwords for IMAP/SMTP. Rustle signs in through the browser instead, and you register Rustle once with each provider to get a client id. This is free and takes about 10 minutes each.
 
-Put the ids in `oauth_clients.toml` in the config folder (`rustle-cli paths` shows where). See `oauth_clients.example.toml`.
+Put the ids in `oauth_clients.toml` in the config folder. On Windows that is `%APPDATA%\Rustle\config\oauth_clients.toml` (`rustle-cli paths` shows the exact place, and the app names it when Gmail or Outlook sign-in is not set up yet). See `oauth_clients.example.toml`.
 
 ## Google (Gmail)
 

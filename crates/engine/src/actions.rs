@@ -107,6 +107,13 @@ impl SessionPool {
         }
     }
 
+    /// Drop the pooled connection of one account (after sign-in or removal).
+    pub async fn forget(&self, account: AccountId) {
+        if let Some(s) = self.idle.lock().await.remove(&account) {
+            s.logout().await;
+        }
+    }
+
     /// Close every pooled connection.
     pub async fn close_all(&self) {
         let sessions: Vec<_> = self.idle.lock().await.drain().map(|(_, s)| s).collect();

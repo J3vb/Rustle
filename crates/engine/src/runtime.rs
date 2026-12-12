@@ -7,13 +7,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
-use rustle_accounts::CredentialSource;
-use rustle_domain::{AccountId, Flags, MessageId};
+use rustle_accounts::{Authorizer, CredentialSource, SecretStore};
+use rustle_domain::{AccountConfig, AccountId, Flags, MessageId, Secret};
 use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
 
 use crate::actions::{FlagChange, SessionPool};
 use crate::backend::MailBackend;
+use crate::setup::AccountSetup;
 use crate::sync::{SyncOptions, SyncReport, sync_account};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +27,17 @@ pub enum Command {
         message: MessageId,
         change: FlagChange,
     },
+    /// Sign in, check the login, save the account, then sync it.
+    AddAccount {
+        config: AccountConfig,
+        password: Option<Secret>,
+    },
+    /// New password or OAuth sign-in for an existing account.
+    SignIn {
+        account: AccountId,
+        password: Option<Secret>,
+    },
+    RemoveAccount(AccountId),
     Shutdown,
 }
 
@@ -59,12 +71,28 @@ pub enum Event {
         message: MessageId,
         error: String,
     },
+    AccountAdded {
+        account: AccountId,
+    },
+    SignedIn {
+        account: AccountId,
+    },
+    AccountRemoved {
+        account: AccountId,
+    },
+    /// Adding an account or signing in did not work. `error` is meant for the user.
+    AccountSetupFailed {
+        account: Option<AccountId>,
+        error: String,
+    },
 }
 
 pub struct EngineConfig {
     pub store: Store,
     pub backend: Arc<dyn MailBackend>,
     pub credentials: Arc<dyn CredentialSource>,
+    pub secrets: Arc<dyn SecretStore>,
+    pub authorizer: Arc<dyn Authorizer>,
     /// Sync every account on this interval. `None` means only on request.
     pub sync_interval: Option<Duration>,
     pub sync_options: SyncOptions,
@@ -168,6 +196,53 @@ impl Engine {
                     Err(e) => error!(error = %e, "could not list accounts"),
                 },
                 Command::SyncAccount(id) => self.clone().spawn_sync(id),
+                Command::AddAccount { config, password } => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let result = me.setup().add(config, password).await;
+                        match result {
+                            Ok(account) => {
+                                let _ = me.events.send(Event::AccountAdded { account }).await;
+                                me.clone().spawn_sync(account);
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "adding account failed");
+                                let _ = me
+                                    .events
+                                    .send(Event::AccountSetupFailed { account: None, error: e.to_string() })
+                                    .await;
+                            }
+                        }
+                    });
+                }
+                Command::SignIn { account, password } => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let result = me.setup().sign_in(account, password).await;
+                        match result {
+                            Ok(()) => {
+                                me.pool.forget(account).await;
+                                let _ = me.events.send(Event::SignedIn { account }).await;
+                                me.clone().spawn_sync(account);
+                            }
+                            Err(e) => {
+                                warn!(%account, error = %e, "sign-in failed");
+                                let _ = me
+                                    .events
+                                    .send(Event::AccountSetupFailed { account: Some(account), error: e.to_string() })
+                                    .await;
+                            }
+                        }
+                    });
+                }
+                Command::RemoveAccount(account) => {
+                    self.pool.forget(account).await;
+                    let ev = match self.setup().remove(account) {
+                        Ok(()) => Event::AccountRemoved { account },
+                        Err(e) => Event::AccountSetupFailed { account: Some(account), error: e.to_string() },
+                    };
+                    let _ = self.events.send(ev).await;
+                }
                 Command::FetchBody(message) => {
                     let me = self.clone();
                     tokio::spawn(async move {
@@ -198,6 +273,16 @@ impl Engine {
                     });
                 }
             }
+        }
+    }
+
+    fn setup(&self) -> AccountSetup<'_> {
+        AccountSetup {
+            store: &self.cfg.store,
+            backend: self.cfg.backend.as_ref(),
+            secrets: self.cfg.secrets.as_ref(),
+            authorizer: self.cfg.authorizer.as_ref(),
+            credentials: self.cfg.credentials.as_ref(),
         }
     }
 

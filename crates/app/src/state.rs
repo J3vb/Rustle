@@ -323,6 +323,21 @@ impl MailState {
             Event::ActionFailed { error, .. } => {
                 self.status = Status::Error(error.clone());
             }
+            Event::AccountAdded { .. } => {
+                self.status = Status::Ok("Account added".into());
+                self.reload();
+            }
+            Event::SignedIn { account } => {
+                self.set_sign_in(*account, false);
+                self.status = Status::Ok("Signed in".into());
+            }
+            Event::AccountRemoved { .. } => {
+                self.status = Status::Ok("Account removed".into());
+                self.reload();
+            }
+            Event::AccountSetupFailed { error, .. } => {
+                self.status = Status::Error(error.clone());
+            }
         }
         if !self.syncing.is_empty() {
             self.status = Status::Syncing(self.syncing.len());

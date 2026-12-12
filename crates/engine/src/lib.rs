@@ -7,6 +7,7 @@ pub mod actions;
 pub mod backend;
 pub mod fake;
 mod runtime;
+pub mod setup;
 pub mod sync;
 
 pub use actions::{FlagChange, SessionPool};
@@ -24,6 +25,9 @@ pub enum EngineError {
     Auth(String),
     #[error("server: {0}")]
     Server(String),
+    /// Something the user can correct in the form.
+    #[error("{0}")]
+    Invalid(String),
 }
 
 impl From<rustle_protocol::ProtocolError> for EngineError {
