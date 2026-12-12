@@ -1,5 +1,6 @@
 //! Talking to mail servers: IMAP for reading, SMTP for sending.
 
+pub mod caldav;
 pub mod headers;
 pub mod imap;
 pub mod mime;
@@ -23,6 +24,10 @@ pub enum ProtocolError {
     Smtp(String),
     #[error("not supported: {0}")]
     Unsupported(&'static str),
+    #[error("calendar server: {0}")]
+    Http(String),
+    #[error("calendar server answered HTTP {0}")]
+    HttpStatus(u16),
     #[error("timed out after {0}s")]
     Timeout(u64),
 }

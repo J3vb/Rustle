@@ -22,11 +22,12 @@
 
 | Crate | What it does | Talks to network? |
 |---|---|---|
-| `rustle-domain` | Account, Folder, Message types. No I/O. | no |
+| `rustle-domain` | Account, Folder, Message, Calendar types. No I/O. | no |
+| `rustle-calendar` | Reads iCalendar (`.ics`) events and works out when repeating events happen (`rrule`, time zones via `chrono-tz`). No I/O. | no |
 | `rustle-telemetry` | `tracing` setup: console, rotating JSON log files, ring buffer for the Activity panel, panic logging. | no |
 | `rustle-storage` | SQLite store with numbered migrations. Paths for data/config/logs. | no |
 | `rustle-accounts` | Provider presets (Gmail, Microsoft, known IMAP providers), secrets in Windows Credential Manager, OAuth2 browser sign-in and token refresh. | OAuth only |
-| `rustle-protocol` | IMAP (`async-imap`) and SMTP (`lettre`), password and XOAUTH2 login. | yes |
+| `rustle-protocol` | IMAP (`async-imap`), SMTP (`lettre`) and CalDAV (`reqwest` + `roxmltree`), password and OAuth login. | yes |
 | `rustle-engine` | Sync logic and the background runtime. `MailBackend` trait so tests use an in-memory fake server. | through protocol |
 | `rustle-cli` | Command-line front end: add accounts, sync, list mail, send a test message. | yes |
 | `rustle-app` | The GPUI desktop app. | through engine |
@@ -42,6 +43,10 @@
 ## Sync, in short
 
 Per folder: EXAMINE, reset the folder if UIDVALIDITY changed, compare server UIDs with local ones, delete what's gone, fetch headers for what's new (newest 2000 on first sync), refresh flags for the rest. One failing folder is logged and skipped. A login failure marks the account "sign in needed".
+
+## Calendars, in short
+
+After each mail sync the engine syncs the account's calendars over CalDAV. It finds the server once (`/.well-known/caldav` on the mail domain, or Google's CalDAV address for Gmail) and remembers it; when there is none it looks again after a week. Per calendar it skips everything when the server's ctag is unchanged, otherwise compares etags and downloads only new or changed event files. The raw `.ics` text is stored; the app expands repeating events for the month on screen. Outlook calendars (Microsoft Graph) come later. Tests: `crates/engine/tests/calendar_sync.rs` (fake server) and `crates/protocol/tests/radicale.rs` (real Radicale server, run in CI).
 
 ## Next milestones
 

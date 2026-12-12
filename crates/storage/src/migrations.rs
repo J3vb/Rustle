@@ -102,4 +102,35 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE folders ADD COLUMN selectable INTEGER NOT NULL DEFAULT 1;
     "#,
+    // 6: calendars (CalDAV) and the event files in them
+    r#"
+    CREATE TABLE calendars (
+        id          INTEGER PRIMARY KEY,
+        account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        url         TEXT NOT NULL,
+        name        TEXT NOT NULL,
+        color       TEXT,
+        ctag        TEXT,
+        UNIQUE (account_id, url)
+    );
+
+    CREATE TABLE calendar_objects (
+        id           INTEGER PRIMARY KEY,
+        calendar_id  INTEGER NOT NULL REFERENCES calendars(id) ON DELETE CASCADE,
+        url          TEXT NOT NULL,
+        etag         TEXT NOT NULL,
+        ics          TEXT NOT NULL,
+        UNIQUE (calendar_id, url)
+    );
+
+    -- Where an account's calendar (or later contacts) server is. url NULL means
+    -- "looked, found none"; checked_at says when, so it is retried later.
+    CREATE TABLE dav_endpoints (
+        account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        kind        TEXT NOT NULL,
+        url         TEXT,
+        checked_at  INTEGER NOT NULL,
+        PRIMARY KEY (account_id, kind)
+    );
+    "#,
 ];

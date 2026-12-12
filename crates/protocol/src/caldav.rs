@@ -1,0 +1,327 @@
+//! CalDAV (RFC 4791): find a user's calendars and download their events.
+//! Read-only for now.
+
+use std::time::Duration;
+
+use reqwest::{Method, StatusCode, header};
+use rustle_accounts::Credentials;
+use tracing::{debug, instrument};
+use url::Url;
+
+use crate::ProtocolError;
+
+const DAV: &str = "DAV:";
+const CALDAV: &str = "urn:ietf:params:xml:ns:caldav";
+const CALSERVER: &str = "http://calendarserver.org/ns/";
+const APPLE: &str = "http://apple.com/ns/ical/";
+/// Events are downloaded this many at a time.
+const MULTIGET_BATCH: usize = 50;
+const MAX_REDIRECTS: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteCalendar {
+    /// Full URL of the calendar collection.
+    pub url: String,
+    pub name: String,
+    /// Like `#3A87ADFF`.
+    pub color: Option<String>,
+    /// Changes whenever anything in the calendar changes, when the server supports it.
+    pub ctag: Option<String>,
+}
+
+/// One event file on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DavObject {
+    /// Full URL of the `.ics` resource.
+    pub url: String,
+    pub etag: String,
+    pub ics: Option<String>,
+}
+
+pub struct DavClient {
+    http: reqwest::Client,
+    username: String,
+    creds: Credentials,
+}
+
+impl DavClient {
+    pub fn new(username: &str, creds: Credentials) -> Result<Self, ProtocolError> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("Rustle")
+            .build()
+            .map_err(|e| ProtocolError::Http(e.to_string()))?;
+        Ok(Self { http, username: username.to_string(), creds })
+    }
+
+    /// Send a WebDAV request, following redirects by hand so the method and
+    /// body are kept. Returns the final URL and the response text.
+    async fn request(&self, method: &str, url: &str, depth: u8, body: String) -> Result<(Url, String), ProtocolError> {
+        let method = Method::from_bytes(method.as_bytes()).map_err(|e| ProtocolError::Http(e.to_string()))?;
+        let mut url = Url::parse(url).map_err(|e| ProtocolError::Http(format!("bad address: {e}")))?;
+        for _ in 0..=MAX_REDIRECTS {
+            let mut req = self
+                .http
+                .request(method.clone(), url.clone())
+                .header("Depth", depth.to_string())
+                .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
+                .body(body.clone());
+            req = match &self.creds {
+                Credentials::Password(pw) => req.basic_auth(&self.username, Some(pw)),
+                Credentials::OAuth2 { access_token } => req.bearer_auth(access_token),
+            };
+            let resp = req.send().await.map_err(|e| ProtocolError::Http(e.without_url().to_string()))?;
+            let status = resp.status();
+            debug!(method = %method, host = url.host_str().unwrap_or(""), status = status.as_u16(), "dav request");
+            if status.is_redirection() {
+                let next = resp
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|l| url.join(l).ok())
+                    .ok_or_else(|| ProtocolError::Http("redirect without a location".into()))?;
+                // Never send the password over plain HTTP because a server said so.
+                if next.scheme() != "https" && url.scheme() == "https" {
+                    return Err(ProtocolError::Http("server redirected to an insecure address".into()));
+                }
+                url = next;
+                continue;
+            }
+            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                return Err(ProtocolError::Auth(format!("calendar server said {}", status.as_u16())));
+            }
+            if !status.is_success() {
+                return Err(ProtocolError::HttpStatus(status.as_u16()));
+            }
+            let text = resp.text().await.map_err(|e| ProtocolError::Http(e.without_url().to_string()))?;
+            return Ok((url, text));
+        }
+        Err(ProtocolError::Http("too many redirects".into()))
+    }
+
+    /// Find the folder that holds the user's calendars, starting from a server
+    /// address, a `/.well-known/caldav` address, or a principal URL.
+    #[instrument(skip_all)]
+    pub async fn find_calendar_home(&self, start: &str) -> Result<Option<String>, ProtocolError> {
+        let body = propfind(&["d:current-user-principal", "c:calendar-home-set"]);
+        let (base, text) = self.request("PROPFIND", start, 0, body.clone()).await?;
+        let first = parse_multistatus(&text, &base)?.into_iter().next().unwrap_or_default();
+        if let Some(home) = first.calendar_home {
+            return Ok(Some(home));
+        }
+        let Some(principal) = first.principal else { return Ok(None) };
+        let (base, text) = self.request("PROPFIND", &principal, 0, body).await?;
+        Ok(parse_multistatus(&text, &base)?.into_iter().find_map(|r| r.calendar_home))
+    }
+
+    /// The calendars (that can hold events) inside the home folder.
+    #[instrument(skip_all)]
+    pub async fn list_calendars(&self, home: &str) -> Result<Vec<RemoteCalendar>, ProtocolError> {
+        let body = propfind(&[
+            "d:displayname",
+            "d:resourcetype",
+            "cs:getctag",
+            "ic:calendar-color",
+            "c:supported-calendar-component-set",
+        ]);
+        let (base, text) = self.request("PROPFIND", home, 1, body).await?;
+        Ok(parse_multistatus(&text, &base)?
+            .into_iter()
+            .filter(|r| r.is_calendar && r.components.as_ref().is_none_or(|c| c.iter().any(|c| c == "VEVENT")))
+            .map(|r| RemoteCalendar {
+                name: r.display_name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| last_segment(&r.url)),
+                url: r.url,
+                color: r.color,
+                ctag: r.ctag,
+            })
+            .collect())
+    }
+
+    /// Every event in a calendar, with its version tag but not its content.
+    #[instrument(skip_all)]
+    pub async fn list_events(&self, calendar: &str) -> Result<Vec<DavObject>, ProtocolError> {
+        let body = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<c:calendar-query xmlns:d="DAV:" xmlns:c="{CALDAV}">
+  <d:prop><d:getetag/></d:prop>
+  <c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"/></c:comp-filter></c:filter>
+</c:calendar-query>"#
+        );
+        let (base, text) = self.request("REPORT", calendar, 1, body).await?;
+        Ok(parse_multistatus(&text, &base)?
+            .into_iter()
+            .filter_map(|r| Some(DavObject { etag: r.etag?, url: r.url, ics: None }))
+            .collect())
+    }
+
+    /// Download these events (full URLs from `list_events`).
+    #[instrument(skip_all, fields(count = urls.len()))]
+    pub async fn fetch_events(&self, calendar: &str, urls: &[String]) -> Result<Vec<DavObject>, ProtocolError> {
+        let mut out = Vec::new();
+        for chunk in urls.chunks(MULTIGET_BATCH) {
+            let hrefs: String = chunk
+                .iter()
+                .map(|u| {
+                    let path = Url::parse(u).map(|u| u.path().to_string()).unwrap_or_else(|_| u.clone());
+                    format!("<d:href>{}</d:href>", xml_escape(&path))
+                })
+                .collect();
+            let body = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<c:calendar-multiget xmlns:d="DAV:" xmlns:c="{CALDAV}">
+  <d:prop><d:getetag/><c:calendar-data/></d:prop>
+  {hrefs}
+</c:calendar-multiget>"#
+            );
+            let (base, text) = self.request("REPORT", calendar, 1, body).await?;
+            out.extend(
+                parse_multistatus(&text, &base)?
+                    .into_iter()
+                    .filter_map(|r| Some(DavObject { etag: r.etag?, url: r.url, ics: r.calendar_data })),
+            );
+        }
+        Ok(out)
+    }
+}
+
+fn propfind(props: &[&str]) -> String {
+    let props: String = props.iter().map(|p| format!("<{p}/>")).collect();
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:" xmlns:c="{CALDAV}" xmlns:cs="{CALSERVER}" xmlns:ic="{APPLE}"><d:prop>{props}</d:prop></d:propfind>"#
+    )
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn last_segment(url: &str) -> String {
+    url.trim_end_matches('/').rsplit('/').next().unwrap_or(url).to_string()
+}
+
+/// What Rustle reads from one `<response>` of a multistatus reply.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct DavResponse {
+    url: String,
+    display_name: Option<String>,
+    is_calendar: bool,
+    components: Option<Vec<String>>,
+    principal: Option<String>,
+    calendar_home: Option<String>,
+    etag: Option<String>,
+    ctag: Option<String>,
+    color: Option<String>,
+    calendar_data: Option<String>,
+}
+
+fn parse_multistatus(xml: &str, base: &Url) -> Result<Vec<DavResponse>, ProtocolError> {
+    let doc = roxmltree::Document::parse(xml).map_err(|e| ProtocolError::Http(format!("bad server reply: {e}")))?;
+    let is = |n: &roxmltree::Node, ns: &str, name: &str| {
+        n.is_element() && n.tag_name().name() == name && n.tag_name().namespace() == Some(ns)
+    };
+    let resolve =
+        |href: &str| base.join(href.trim()).map(|u| u.to_string()).unwrap_or_else(|_| href.trim().to_string());
+    let child_href = |n: roxmltree::Node| n.children().find(|c| is(c, DAV, "href")).and_then(|h| h.text()).map(resolve);
+    let mut out = Vec::new();
+    for resp in doc.descendants().filter(|n| is(n, DAV, "response")) {
+        let Some(href) = resp.children().find(|c| is(c, DAV, "href")).and_then(|h| h.text()) else { continue };
+        let mut r = DavResponse { url: resolve(href), ..Default::default() };
+        for propstat in resp.children().filter(|c| is(c, DAV, "propstat")) {
+            let ok = propstat
+                .children()
+                .find(|c| is(c, DAV, "status"))
+                .and_then(|s| s.text())
+                .is_none_or(|s| s.contains(" 200"));
+            if !ok {
+                continue;
+            }
+            let Some(prop) = propstat.children().find(|c| is(c, DAV, "prop")) else { continue };
+            for p in prop.children().filter(|c| c.is_element()) {
+                let text = || p.text().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+                match (p.tag_name().namespace(), p.tag_name().name()) {
+                    (Some(DAV), "displayname") => r.display_name = text(),
+                    (Some(DAV), "resourcetype") => r.is_calendar = p.children().any(|c| is(&c, CALDAV, "calendar")),
+                    (Some(DAV), "current-user-principal") => r.principal = child_href(p),
+                    (Some(DAV), "getetag") => r.etag = text(),
+                    (Some(CALDAV), "calendar-home-set") => r.calendar_home = child_href(p),
+                    (Some(CALDAV), "calendar-data") => r.calendar_data = p.text().map(str::to_string),
+                    (Some(CALDAV), "supported-calendar-component-set") => {
+                        r.components = Some(
+                            p.children()
+                                .filter(|c| is(c, CALDAV, "comp"))
+                                .filter_map(|c| c.attribute("name").map(|n| n.to_ascii_uppercase()))
+                                .collect(),
+                        )
+                    }
+                    (Some(CALSERVER), "getctag") => r.ctag = text(),
+                    (Some(APPLE), "calendar-color") => r.color = text(),
+                    _ => {}
+                }
+            }
+        }
+        out.push(r);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> Url {
+        Url::parse("https://dav.example.org/dav/calendars/me/").unwrap()
+    }
+
+    #[test]
+    fn reads_calendar_list_and_skips_task_lists() {
+        let xml = r#"<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/" xmlns:x="http://apple.com/ns/ical/">
+ <d:response><d:href>/dav/calendars/me/</d:href>
+  <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+ <d:response><d:href>/dav/calendars/me/work/</d:href>
+  <d:propstat><d:prop><d:displayname>Work</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+   <cs:getctag>"42"</cs:getctag><x:calendar-color>#3A87ADFF</x:calendar-color>
+   <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set></d:prop>
+   <d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+  <d:propstat><d:prop><d:getetag/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>
+ <d:response><d:href>/dav/calendars/me/tasks/</d:href>
+  <d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+   <c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set></d:prop>
+   <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>"#;
+        let all = parse_multistatus(xml, &base()).unwrap();
+        assert_eq!(all.len(), 3);
+        let work = &all[1];
+        assert!(work.is_calendar);
+        assert_eq!(work.url, "https://dav.example.org/dav/calendars/me/work/");
+        assert_eq!(work.display_name.as_deref(), Some("Work"));
+        assert_eq!(work.ctag.as_deref(), Some("\"42\""));
+        assert_eq!(work.color.as_deref(), Some("#3A87ADFF"));
+        assert_eq!(all[2].components.as_deref(), Some(&["VTODO".to_string()][..]));
+    }
+
+    #[test]
+    fn reads_principal_home_and_event_data() {
+        let xml = r#"<multistatus xmlns="DAV:"><response><href>/p/</href><propstat><prop>
+<current-user-principal><href>/principals/me/</href></current-user-principal>
+<C:calendar-home-set xmlns:C="urn:ietf:params:xml:ns:caldav"><href>https://other.example.org/home/</href></C:calendar-home-set>
+</prop><status>HTTP/1.1 200 OK</status></propstat></response>
+<response><href>/dav/calendars/me/work/a%20b.ics</href><propstat><prop><getetag>"e1"</getetag>
+<calendar-data xmlns="urn:ietf:params:xml:ns:caldav">BEGIN:VCALENDAR&#13;
+END:VCALENDAR</calendar-data></prop></propstat></response></multistatus>"#;
+        let all = parse_multistatus(xml, &base()).unwrap();
+        assert_eq!(all[0].principal.as_deref(), Some("https://dav.example.org/principals/me/"));
+        assert_eq!(all[0].calendar_home.as_deref(), Some("https://other.example.org/home/"));
+        assert_eq!(all[1].url, "https://dav.example.org/dav/calendars/me/work/a%20b.ics");
+        assert_eq!(all[1].etag.as_deref(), Some("\"e1\""));
+        assert!(all[1].calendar_data.as_deref().unwrap().starts_with("BEGIN:VCALENDAR"));
+    }
+
+    #[test]
+    fn garbage_is_an_error_not_a_panic() {
+        assert!(parse_multistatus("<not closed", &base()).is_err());
+        assert_eq!(last_segment("https://x/cal/home/"), "home");
+    }
+}

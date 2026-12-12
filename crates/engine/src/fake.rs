@@ -12,6 +12,8 @@ use rustle_protocol::{RemoteFolder, RemoteFolderStatus};
 
 use crate::EngineError;
 use crate::backend::{MailBackend, MailSession};
+use crate::calendar::DavSession;
+use rustle_protocol::caldav::{DavObject, RemoteCalendar};
 
 #[derive(Debug, Clone)]
 struct FakeFolder {
@@ -37,6 +39,27 @@ struct State {
     web: BTreeMap<String, (String, Vec<u8>)>,
     web_fetches: u32,
     examined: Vec<String>,
+    dav: FakeDav,
+}
+
+#[derive(Debug, Default, Clone)]
+struct FakeCalendar {
+    name: String,
+    ctag: u32,
+    /// file URL → (etag, ics)
+    events: BTreeMap<String, (String, String)>,
+}
+
+#[derive(Debug, Default)]
+struct FakeDav {
+    /// The calendar home, found from any start URL. `None`: no calendar server.
+    home: Option<String>,
+    reject: bool,
+    calendars: BTreeMap<String, FakeCalendar>,
+    next_etag: u32,
+    lists: u32,
+    fetched: u32,
+    starts: Vec<String>,
 }
 
 /// Clone it freely; clones share the same mailbox.
@@ -64,6 +87,53 @@ impl FakeBackend {
     /// Put a picture on the fake web.
     pub fn serve_web(&self, url: &str, mime: &str, data: &[u8]) {
         self.state.lock().unwrap().web.insert(url.into(), (mime.into(), data.to_vec()));
+    }
+
+    /// Give the fake account a calendar server whose home is `home`.
+    pub fn serve_calendars(&self, home: &str) {
+        self.state.lock().unwrap().dav.home = Some(home.into());
+    }
+
+    /// The calendar server refuses the login (like Google without calendar access).
+    pub fn reject_calendar_login(&self, reject: bool) {
+        self.state.lock().unwrap().dav.reject = reject;
+    }
+
+    pub fn add_calendar(&self, url: &str, name: &str) {
+        let mut st = self.state.lock().unwrap();
+        st.dav.calendars.entry(url.into()).or_default().name = name.into();
+    }
+
+    pub fn remove_calendar(&self, url: &str) {
+        self.state.lock().unwrap().dav.calendars.remove(url);
+    }
+
+    /// Add or change an event file; its etag and the calendar's ctag change.
+    pub fn put_event(&self, calendar: &str, file: &str, ics: &str) {
+        let mut st = self.state.lock().unwrap();
+        st.dav.next_etag += 1;
+        let etag = format!("\"{}\"", st.dav.next_etag);
+        let cal = st.dav.calendars.get_mut(calendar).expect("add_calendar first");
+        cal.ctag += 1;
+        cal.events.insert(file.into(), (etag, ics.into()));
+    }
+
+    pub fn delete_event(&self, calendar: &str, file: &str) {
+        let mut st = self.state.lock().unwrap();
+        let cal = st.dav.calendars.get_mut(calendar).expect("add_calendar first");
+        cal.ctag += 1;
+        cal.events.remove(file);
+    }
+
+    /// (event lists asked for, event files downloaded)
+    pub fn calendar_traffic(&self) -> (u32, u32) {
+        let st = self.state.lock().unwrap();
+        (st.dav.lists, st.dav.fetched)
+    }
+
+    /// The addresses calendar discovery started from.
+    pub fn calendar_starts(&self) -> Vec<String> {
+        self.state.lock().unwrap().dav.starts.clone()
     }
 
     pub fn web_fetch_count(&self) -> u32 {
@@ -228,6 +298,53 @@ impl FakeBackend {
         let latest = base + 61 * 3600;
         b.deliver_with_raw("INBOX", "Your invoice for December", "billing@example.com", latest, DEMO_INVOICE.to_vec());
         b.deliver_with_raw("INBOX", "Weekend newsletter", "news@shop.example", latest + 60, DEMO_HTML.to_vec());
+
+        // Repeating events, so the demo calendar has something in any month.
+        let work = "https://demo.invalid/cal/work/";
+        let home = "https://demo.invalid/cal/home/";
+        b.serve_calendars("https://demo.invalid/cal/");
+        b.add_calendar(work, "Work");
+        b.add_calendar(home, "Home");
+        let event = |uid: &str, summary: &str, start: &str, end: &str, rule: &str, location: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:{summary}\r\nLOCATION:{location}\r\n\
+DTSTART{start}\r\nDTEND{end}\r\nRRULE:{rule}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let demo = [
+            (
+                work,
+                "standup",
+                "Standup",
+                ":20260105T093000",
+                ":20260105T094500",
+                "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
+                "Teams",
+            ),
+            (
+                work,
+                "review",
+                "Sprint review",
+                ":20260109T140000",
+                ":20260109T150000",
+                "FREQ=WEEKLY;INTERVAL=2;BYDAY=FR",
+                "Room 2",
+            ),
+            (
+                work,
+                "report",
+                "Monthly report",
+                ":20260115T100000",
+                ":20260115T110000",
+                "FREQ=MONTHLY;BYMONTHDAY=15",
+                "",
+            ),
+            (home, "gym", "Gym", ":20260106T190000", ":20260106T200000", "FREQ=WEEKLY;BYDAY=TU,TH", "Basic-Fit"),
+            (home, "rent", "Pay rent", ";VALUE=DATE:20260101", ";VALUE=DATE:20260102", "FREQ=MONTHLY", ""),
+        ];
+        for (cal, uid, summary, start, end, rule, location) in demo {
+            b.put_event(cal, &format!("{cal}{uid}.ics"), &event(uid, summary, start, end, rule, location));
+        }
         b
     }
 }
@@ -271,6 +388,10 @@ impl MailBackend for FakeBackend {
         st.web_fetches += 1;
         st.web.get(url).cloned().ok_or_else(|| EngineError::Server(format!("404 for {url}")))
     }
+
+    async fn dav(&self, _account: &Account, _creds: Credentials) -> Result<Box<dyn DavSession>, EngineError> {
+        Ok(Box::new(self.clone()))
+    }
 }
 
 impl FakeSession {
@@ -279,6 +400,70 @@ impl FakeSession {
         let path = self.selected.as_ref().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
         let folder = st.folders.get(path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
         Ok(f(folder))
+    }
+}
+
+impl FakeBackend {
+    fn dav_state<T>(&self, f: impl FnOnce(&mut FakeDav) -> Result<T, EngineError>) -> Result<T, EngineError> {
+        let mut st = self.state.lock().unwrap();
+        if st.dav.reject {
+            return Err(EngineError::Auth("fake calendar server said 403".into()));
+        }
+        f(&mut st.dav)
+    }
+}
+
+#[async_trait]
+impl DavSession for FakeBackend {
+    async fn find_calendar_home(&self, start: &str) -> Result<Option<String>, EngineError> {
+        self.dav_state(|d| {
+            d.starts.push(start.into());
+            Ok(d.home.clone())
+        })
+    }
+
+    async fn list_calendars(&self, _home: &str) -> Result<Vec<RemoteCalendar>, EngineError> {
+        self.dav_state(|d| {
+            Ok(d.calendars
+                .iter()
+                .map(|(url, c)| RemoteCalendar {
+                    url: url.clone(),
+                    name: c.name.clone(),
+                    color: None,
+                    ctag: Some(c.ctag.to_string()),
+                })
+                .collect())
+        })
+    }
+
+    async fn list_events(&self, calendar: &str) -> Result<Vec<DavObject>, EngineError> {
+        self.dav_state(|d| {
+            d.lists += 1;
+            let cal = d.calendars.get(calendar).ok_or_else(|| EngineError::Server("404".into()))?;
+            Ok(cal
+                .events
+                .iter()
+                .map(|(url, (etag, _))| DavObject { url: url.clone(), etag: etag.clone(), ics: None })
+                .collect())
+        })
+    }
+
+    async fn fetch_events(&self, calendar: &str, urls: &[String]) -> Result<Vec<DavObject>, EngineError> {
+        self.dav_state(|d| {
+            let cal = d.calendars.get(calendar).cloned().ok_or_else(|| EngineError::Server("404".into()))?;
+            let out: Vec<DavObject> = urls
+                .iter()
+                .filter_map(|u| {
+                    cal.events.get(u).map(|(etag, ics)| DavObject {
+                        url: u.clone(),
+                        etag: etag.clone(),
+                        ics: Some(ics.clone()),
+                    })
+                })
+                .collect();
+            d.fetched += out.len() as u32;
+            Ok(out)
+        })
     }
 }
 

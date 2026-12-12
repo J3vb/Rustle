@@ -12,6 +12,21 @@ pub struct FolderId(pub i64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct MessageId(pub i64);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CalendarId(pub i64);
+
+/// A calendar of an account, as kept locally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Calendar {
+    pub id: CalendarId,
+    pub account_id: AccountId,
+    /// Where it lives on the server.
+    pub url: String,
+    pub name: String,
+    /// Like `#3A87AD` or `#3A87ADFF`, if the server has one.
+    pub color: Option<String>,
+}
+
 impl fmt::Display for AccountId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "account#{}", self.0)

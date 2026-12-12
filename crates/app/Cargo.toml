@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 rustle-domain.workspace = true
+rustle-calendar.workspace = true
 rustle-telemetry.workspace = true
 rustle-storage.workspace = true
 rustle-accounts.workspace = true
@@ -19,6 +20,7 @@ rustle-protocol.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 directories.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true

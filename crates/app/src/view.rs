@@ -18,6 +18,7 @@ use rustle_telemetry::{LogBuffer, LogEntry};
 use tracing::Level;
 
 use crate::account_form::{AccountForm, FormEvent, Mode};
+use crate::calendar_view::CalendarView;
 use crate::compose::{ComposeEvent, ComposeView, Sender};
 use crate::compose_logic::{ComposeKind, seed};
 use crate::input::{Changed, TextInput};
@@ -49,7 +50,9 @@ actions!(
         CloseMenu,
         FocusSearch,
         ClearSearch,
-        SearchToList
+        SearchToList,
+        ShowMail,
+        ShowCalendar
     ]
 );
 
@@ -89,8 +92,17 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("escape", ClearSearch, Some("SearchBox")),
         KeyBinding::new("enter", SearchToList, Some("SearchBox")),
         KeyBinding::new("down", SearchToList, Some("SearchBox")),
+        KeyBinding::new("ctrl-1", ShowMail, ctx),
+        KeyBinding::new("ctrl-2", ShowCalendar, ctx),
         KeyBinding::new("ctrl-q", Quit, None),
     ]
+}
+
+/// The two big screens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Mail,
+    Calendar,
 }
 
 /// Which pane edge is being dragged.
@@ -160,6 +172,8 @@ pub struct MailView {
     _search_sub: Subscription,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
     pending_focus: Option<FocusHandle>,
+    pub screen: Screen,
+    calendar: Entity<CalendarView>,
 }
 
 impl MailView {
@@ -178,6 +192,7 @@ impl MailView {
                     let cmds = view.state.take_pending();
                     view.send_all(cmds);
                     view.form_sees(&event, cx);
+                    view.calendar_sees(&event, cx);
                     view.compose_sees(&event, cx);
                     cx.notify();
                 });
@@ -222,7 +237,7 @@ impl MailView {
             cx.notify();
         });
         Self {
-            state: MailState::new(store),
+            state: MailState::new(store.clone()),
             engine,
             logs,
             log_seen: 0,
@@ -242,6 +257,8 @@ impl MailView {
             search,
             _search_sub: search_sub,
             pending_focus: None,
+            screen: Screen::Mail,
+            calendar: cx.new(|cx| CalendarView::new(store.clone(), cx)),
         }
     }
 
@@ -280,6 +297,51 @@ impl MailView {
     }
 
     /// Close the dialog when its job is done, or show why it failed.
+    fn calendar_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
+        use rustle_engine::Event;
+        match event {
+            Event::CalendarSynced { changed, .. } => self.calendar.update(cx, |c, cx| {
+                c.problems.clear();
+                if *changed || !c.state.has_calendars() {
+                    c.reload(cx);
+                }
+            }),
+            Event::AccountRemoved { .. } => self.calendar.update(cx, |c, cx| c.reload(cx)),
+            Event::CalendarFailed { account, error, needs_sign_in } => {
+                let email = self.state.account_email(*account);
+                let text = if *needs_sign_in {
+                    format!("{email}: sign in again to allow calendar access.")
+                } else {
+                    format!("{email}: {error}")
+                };
+                self.calendar.update(cx, |c, cx| {
+                    c.problems.retain(|p| !p.starts_with(&format!("{email}:")));
+                    c.problems.push(text);
+                    cx.notify();
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub fn show_screen(&mut self, screen: Screen, cx: &mut Context<Self>) {
+        self.screen = screen;
+        self.move_menu = false;
+        self.pending_focus = Some(match screen {
+            Screen::Mail => self.focus.clone(),
+            Screen::Calendar => self.calendar.read(cx).focus_handle(cx),
+        });
+        cx.notify();
+    }
+
+    fn show_mail(&mut self, _: &ShowMail, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_screen(Screen::Mail, cx);
+    }
+
+    fn show_calendar(&mut self, _: &ShowCalendar, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_screen(Screen::Calendar, cx);
+    }
+
     fn form_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
         use rustle_engine::Event;
         let Some(form) = self.form.clone() else { return };
@@ -602,17 +664,32 @@ impl MailView {
                     .text_color(Theme::accent())
                     .child("rustle"),
             )
-            .child(div().text_color(Theme::muted()).child(self.folder_title()))
-            .child(div().flex_1())
             .child(
                 div()
-                    .id("search")
-                    .key_context("SearchBox")
-                    .on_action(cx.listener(Self::clear_search))
-                    .on_action(cx.listener(Self::search_to_list))
-                    .w(px(280.))
-                    .child(self.search.clone()),
+                    .flex()
+                    .gap(px(4.))
+                    .child(
+                        screen_tab("screen-mail", "Mail", self.screen == Screen::Mail)
+                            .on_click(cx.listener(|this, _, _, cx| this.show_screen(Screen::Mail, cx))),
+                    )
+                    .child(
+                        screen_tab("screen-calendar", "Calendar", self.screen == Screen::Calendar)
+                            .on_click(cx.listener(|this, _, _, cx| this.show_screen(Screen::Calendar, cx))),
+                    ),
             )
+            .when(self.screen == Screen::Mail, |d| d.child(div().text_color(Theme::muted()).child(self.folder_title())))
+            .child(div().flex_1())
+            .when(self.screen == Screen::Mail, |d| {
+                d.child(
+                    div()
+                        .id("search")
+                        .key_context("SearchBox")
+                        .on_action(cx.listener(Self::clear_search))
+                        .on_action(cx.listener(Self::search_to_list))
+                        .w(px(280.))
+                        .child(self.search.clone()),
+                )
+            })
             .child(
                 hint_button("new-message", "New", "Ctrl N")
                     .debug_selector(|| "new-message".into())
@@ -1585,6 +1662,22 @@ fn log_row(e: &LogEntry) -> impl IntoElement {
 }
 
 /// A small text button with its keyboard shortcut shown in mono.
+fn screen_tab(id: &'static str, label: &'static str, chosen: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .flex()
+        .items_center()
+        .h(px(24.))
+        .px(px(10.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .text_color(if chosen { Theme::bright() } else { Theme::muted() })
+        .when(chosen, |d| d.bg(Theme::selected()))
+        .when(!chosen, |d| d.hover(|s| s.bg(Theme::hover())))
+        .child(label)
+}
+
 fn hint_button(id: impl Into<gpui::ElementId>, label: &'static str, key: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -1711,6 +1804,8 @@ impl Render for MailView {
             .on_action(cx.listener(Self::open_move_menu))
             .on_action(cx.listener(Self::close_menu))
             .on_action(cx.listener(Self::focus_search))
+            .on_action(cx.listener(Self::show_mail))
+            .on_action(cx.listener(Self::show_calendar))
             .on_drag_move(cx.listener(Self::on_resize))
             .flex()
             .flex_col()
@@ -1719,17 +1814,20 @@ impl Render for MailView {
             .font_family(Theme::font_family())
             .text_color(Theme::text())
             .child(self.render_title_bar(cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.render_sidebar(cx))
-                    .child(resize_handle("sidebar-handle", ResizeHandle::Sidebar))
-                    .child(self.render_message_list(cx))
-                    .child(resize_handle("list-handle", ResizeHandle::List))
-                    .child(self.render_reading_pane(cx)),
-            )
+            .when(self.screen == Screen::Mail, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.render_sidebar(cx))
+                        .child(resize_handle("sidebar-handle", ResizeHandle::Sidebar))
+                        .child(self.render_message_list(cx))
+                        .child(resize_handle("list-handle", ResizeHandle::List))
+                        .child(self.render_reading_pane(cx)),
+                )
+            })
+            .when(self.screen == Screen::Calendar, |d| d.child(self.calendar.clone()))
             .when(self.layout.show_activity, |d| {
                 d.child(resize_handle("activity-handle", ResizeHandle::Activity)).child(self.render_activity())
             })
@@ -1822,6 +1920,106 @@ mod tests {
 
     fn center(cx: &mut VisualTestContext, selector: &'static str) -> gpui::Point<gpui::Pixels> {
         cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} not drawn")).center()
+    }
+
+    fn open_calendar(
+        cx: &mut TestAppContext,
+    ) -> (gpui::Entity<MailView>, crate::link::Recorder, &mut VisualTestContext) {
+        let (store, ..) = crate::calendar_state::tests::store_with_events();
+        let (view, rec, cx) = open_with(cx, store);
+        cx.update(|_, cx| cx.bind_keys(crate::calendar_view::key_bindings()));
+        let calendar = view.read_with(cx, |v, _| v.calendar.clone());
+        calendar.update(cx, |c, cx| {
+            c.state.today = chrono::NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+            c.state.go_today();
+            cx.notify();
+        });
+        let tab = center(cx, "screen-calendar");
+        cx.simulate_click(tab, Modifiers::none());
+        cx.run_until_parked();
+        (view, rec, cx)
+    }
+
+    fn day_titles(view: &Entity<MailView>, cx: &mut VisualTestContext, y: i32, m: u32, d: u32) -> Vec<String> {
+        let calendar = view.read_with(cx, |v, _| v.calendar.clone());
+        calendar.read_with(cx, |c, _| {
+            c.state
+                .day(chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap())
+                .iter()
+                .map(|e| e.occurrence.summary.clone())
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn calendar_tab_shows_the_month_and_the_chosen_day(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_calendar(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.screen), Screen::Calendar);
+        assert!(cx.debug_bounds("month-title").is_some());
+        assert!(cx.debug_bounds("message-0").is_none(), "mail list is hidden");
+        assert!(cx.debug_bounds("calendar-0").is_some() && cx.debug_bounds("calendar-1").is_some());
+        // Nothing on the 12th; click the 14th, which has the standup.
+        assert!(cx.debug_bounds("day-event-0").is_none());
+        let day = center(cx, "day-2026-12-14");
+        cx.simulate_click(day, Modifiers::none());
+        assert!(cx.debug_bounds("day-event-0").is_some(), "the 14th's event is listed");
+        assert!(cx.debug_bounds("day-event-1").is_none());
+        // Keyboard: ten days on lands on the 24th (holiday).
+        cx.simulate_keystrokes("right right right down");
+        let selected = view.read_with(cx, |v, cx| v.calendar.read(cx).state.selected);
+        assert_eq!(selected, chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap());
+        assert_eq!(day_titles(&view, cx, 2026, 12, 24), vec!["Holiday"]);
+        // ctrl-2 / ctrl-1 switch screens.
+        cx.simulate_keystrokes("ctrl-1");
+        assert_eq!(view.read_with(cx, |v, _| v.screen), Screen::Mail);
+        cx.simulate_keystrokes("ctrl-2");
+        assert_eq!(view.read_with(cx, |v, _| v.screen), Screen::Calendar);
+    }
+
+    #[gpui::test]
+    fn month_buttons_and_hiding_a_calendar(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_calendar(cx);
+        let next = center(cx, "next-month");
+        cx.simulate_click(next, Modifiers::none());
+        let month = view.read_with(cx, |v, cx| v.calendar.read(cx).state.month);
+        assert_eq!(month, chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
+        let today = center(cx, "today");
+        cx.simulate_click(today, Modifiers::none());
+        let month = view.read_with(cx, |v, cx| v.calendar.read(cx).state.month);
+        assert_eq!(month, chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap());
+
+        assert_eq!(day_titles(&view, cx, 2026, 12, 7), vec!["Standup"]);
+        // Calendars are listed by account then name: Home (0), Work (1).
+        let work = center(cx, "calendar-1");
+        cx.simulate_click(work, Modifiers::none());
+        assert!(day_titles(&view, cx, 2026, 12, 7).is_empty(), "Work is hidden");
+        cx.simulate_click(work, Modifiers::none());
+        assert_eq!(day_titles(&view, cx, 2026, 12, 7), vec!["Standup"]);
+    }
+
+    #[gpui::test]
+    fn calendar_reloads_after_sync_and_shows_sign_in_problems(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_calendar(cx);
+        let store = view.read_with(cx, |v, _| v.state.store().clone());
+        let account = store.list_accounts().unwrap()[0].id;
+        let work = store.all_calendars().unwrap().into_iter().find(|c| c.name == "Work").unwrap().id;
+        store
+            .upsert_calendar_object(
+                work,
+                "https://x/work/new.ics",
+                "e",
+                "BEGIN:VEVENT\nUID:n\nSUMMARY:Dentist\nDTSTART:20261215T130000Z\nDTEND:20261215T133000Z\nEND:VEVENT",
+            )
+            .unwrap();
+        assert!(day_titles(&view, cx, 2026, 12, 15).is_empty());
+        rec.events.try_send(Event::CalendarSynced { account, changed: true }).unwrap();
+        cx.run_until_parked();
+        assert_eq!(day_titles(&view, cx, 2026, 12, 15), vec!["Dentist"]);
+
+        rec.events.try_send(Event::CalendarFailed { account, error: "403".into(), needs_sign_in: true }).unwrap();
+        cx.run_until_parked();
+        let problems = view.read_with(cx, |v, cx| v.calendar.read(cx).problems.clone());
+        assert_eq!(problems, vec!["me@example.org: sign in again to allow calendar access.".to_string()]);
     }
 
     #[gpui::test]

@@ -5,6 +5,7 @@
 
 pub mod actions;
 pub mod backend;
+pub mod calendar;
 pub mod fake;
 pub mod images;
 mod runtime;

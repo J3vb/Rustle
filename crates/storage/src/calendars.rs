@@ -1,0 +1,222 @@
+//! Calendars and their event files.
+
+use std::collections::HashMap;
+
+use rusqlite::{OptionalExtension, params};
+use rustle_domain::{AccountId, Calendar, CalendarId};
+use tracing::{debug, instrument};
+
+use crate::{Result, Store};
+
+/// What we know about where an account's calendar server is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DavEndpoint {
+    /// `None`: we looked and found none.
+    pub url: Option<String>,
+    /// Unix seconds of the last look.
+    pub checked_at: i64,
+}
+
+fn read_calendar(r: &rusqlite::Row) -> rusqlite::Result<Calendar> {
+    Ok(Calendar {
+        id: CalendarId(r.get(0)?),
+        account_id: AccountId(r.get(1)?),
+        url: r.get(2)?,
+        name: r.get(3)?,
+        color: r.get(4)?,
+    })
+}
+
+impl Store {
+    /// Insert the calendar or update its name and color. Returns its id.
+    pub fn upsert_calendar(
+        &self,
+        account: AccountId,
+        url: &str,
+        name: &str,
+        color: Option<&str>,
+    ) -> Result<CalendarId> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO calendars (account_id, url, name, color) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (account_id, url) DO UPDATE SET name = excluded.name, color = excluded.color",
+            params![account.0, url, name, color],
+        )?;
+        let id = conn.query_row(
+            "SELECT id FROM calendars WHERE account_id = ?1 AND url = ?2",
+            params![account.0, url],
+            |r| r.get(0),
+        )?;
+        Ok(CalendarId(id))
+    }
+
+    /// Forget calendars that are gone from the server (their events go too).
+    #[instrument(skip(self, keep))]
+    pub fn remove_calendars_except(&self, account: AccountId, keep: &[&str]) -> Result<usize> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id, url FROM calendars WHERE account_id = ?1")?;
+        let gone: Vec<i64> = stmt
+            .query_map([account.0], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(|r| r.ok())
+            .filter(|(_, url)| !keep.contains(&url.as_str()))
+            .map(|(id, _)| id)
+            .collect();
+        for id in &gone {
+            conn.execute("DELETE FROM calendars WHERE id = ?1", [id])?;
+        }
+        if !gone.is_empty() {
+            debug!(count = gone.len(), "calendars removed");
+        }
+        Ok(gone.len())
+    }
+
+    pub fn list_calendars(&self, account: AccountId) -> Result<Vec<Calendar>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, url, name, color FROM calendars WHERE account_id = ?1 ORDER BY name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([account.0], read_calendar)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Every calendar of every account, accounts in order.
+    pub fn all_calendars(&self) -> Result<Vec<Calendar>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, url, name, color FROM calendars ORDER BY account_id, name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], read_calendar)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn calendar_ctag(&self, id: CalendarId) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT ctag FROM calendars WHERE id = ?1", [id.0], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_calendar_ctag(&self, id: CalendarId, ctag: Option<&str>) -> Result<()> {
+        self.conn().execute("UPDATE calendars SET ctag = ?2 WHERE id = ?1", params![id.0, ctag])?;
+        Ok(())
+    }
+
+    /// Event file URL → version tag, for what is stored locally.
+    pub fn calendar_etags(&self, id: CalendarId) -> Result<HashMap<String, String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT url, etag FROM calendar_objects WHERE calendar_id = ?1")?;
+        let rows = stmt.query_map([id.0], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_calendar_object(&self, id: CalendarId, url: &str, etag: &str, ics: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO calendar_objects (calendar_id, url, etag, ics) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (calendar_id, url) DO UPDATE SET etag = excluded.etag, ics = excluded.ics",
+            params![id.0, url, etag, ics],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_calendar_objects(&self, id: CalendarId, urls: &[String]) -> Result<usize> {
+        let conn = self.conn();
+        let mut n = 0;
+        for url in urls {
+            n +=
+                conn.execute("DELETE FROM calendar_objects WHERE calendar_id = ?1 AND url = ?2", params![id.0, url])?;
+        }
+        Ok(n)
+    }
+
+    /// The `.ics` text of every event file in the calendar.
+    pub fn calendar_objects(&self, id: CalendarId) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT ics FROM calendar_objects WHERE calendar_id = ?1 ORDER BY id")?;
+        let rows = stmt.query_map([id.0], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn dav_endpoint(&self, account: AccountId, kind: &str) -> Result<Option<DavEndpoint>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT url, checked_at FROM dav_endpoints WHERE account_id = ?1 AND kind = ?2",
+                params![account.0, kind],
+                |r| Ok(DavEndpoint { url: r.get(0)?, checked_at: r.get(1)? }),
+            )
+            .optional()?)
+    }
+
+    pub fn set_dav_endpoint(&self, account: AccountId, kind: &str, url: Option<&str>, checked_at: i64) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO dav_endpoints (account_id, kind, url, checked_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (account_id, kind) DO UPDATE SET url = excluded.url, checked_at = excluded.checked_at",
+            params![account.0, kind, url, checked_at],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustle_domain::{AccountConfig, AuthKind, Provider, Security, ServerConfig};
+
+    fn store_with_account() -> (Store, AccountId) {
+        let s = Store::open_in_memory().unwrap();
+        let server = ServerConfig { host: "h".into(), port: 993, security: Security::Tls };
+        let id = s
+            .insert_account(&AccountConfig {
+                display_name: "Me".into(),
+                email: "me@example.org".into(),
+                provider: Provider::Custom,
+                username: "me".into(),
+                auth: AuthKind::Password,
+                imap: server.clone(),
+                smtp: server,
+            })
+            .unwrap();
+        (s, id)
+    }
+
+    #[test]
+    fn calendars_and_events_round_trip() {
+        let (s, acc) = store_with_account();
+        let work = s.upsert_calendar(acc, "https://x/work/", "Work", Some("#ff0000")).unwrap();
+        let again = s.upsert_calendar(acc, "https://x/work/", "Work (renamed)", None).unwrap();
+        assert_eq!(work, again);
+        let home = s.upsert_calendar(acc, "https://x/home/", "home", None).unwrap();
+        let names: Vec<String> = s.list_calendars(acc).unwrap().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, vec!["home", "Work (renamed)"]);
+
+        s.upsert_calendar_object(work, "https://x/work/1.ics", "e1", "ICS1").unwrap();
+        s.upsert_calendar_object(work, "https://x/work/1.ics", "e2", "ICS1b").unwrap();
+        s.upsert_calendar_object(work, "https://x/work/2.ics", "e1", "ICS2").unwrap();
+        assert_eq!(s.calendar_etags(work).unwrap().get("https://x/work/1.ics").map(String::as_str), Some("e2"));
+        assert_eq!(s.calendar_objects(work).unwrap(), vec!["ICS1b", "ICS2"]);
+        assert_eq!(s.delete_calendar_objects(work, &["https://x/work/2.ics".into()]).unwrap(), 1);
+
+        s.set_calendar_ctag(work, Some("c1")).unwrap();
+        assert_eq!(s.calendar_ctag(work).unwrap().as_deref(), Some("c1"));
+
+        assert_eq!(s.remove_calendars_except(acc, &["https://x/home/"]).unwrap(), 1);
+        assert!(s.calendar_objects(work).unwrap().is_empty(), "events go with their calendar");
+        assert_eq!(s.all_calendars().unwrap().len(), 1);
+        let _ = home;
+    }
+
+    #[test]
+    fn endpoints_and_account_removal() {
+        let (s, acc) = store_with_account();
+        assert_eq!(s.dav_endpoint(acc, "caldav").unwrap(), None);
+        s.set_dav_endpoint(acc, "caldav", None, 100).unwrap();
+        assert_eq!(s.dav_endpoint(acc, "caldav").unwrap(), Some(DavEndpoint { url: None, checked_at: 100 }));
+        s.set_dav_endpoint(acc, "caldav", Some("https://x/"), 200).unwrap();
+        assert_eq!(s.dav_endpoint(acc, "caldav").unwrap().unwrap().url.as_deref(), Some("https://x/"));
+        s.upsert_calendar(acc, "https://x/work/", "Work", None).unwrap();
+        s.delete_account(acc).unwrap();
+        assert!(s.all_calendars().unwrap().is_empty());
+        assert_eq!(s.dav_endpoint(acc, "caldav").unwrap(), None);
+    }
+}
