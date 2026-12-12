@@ -75,6 +75,10 @@ cargo test -p rustle-engine --test greenmail -- --ignored
 
 See [docs/architecture.md](docs/architecture.md) for how the pieces fit.
 
+## Contributing
+
+Bug reports and ideas are welcome: use the [issue templates](https://github.com/J3vb/Rustle/issues/new/choose). See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, and [SECURITY.md](SECURITY.md) for security problems.
+
 ## License
 
 MIT

@@ -1,0 +1,53 @@
+name: Bug report
+description: Something does not work the way it should
+labels: ["bug", "needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please do not paste passwords, tokens, or private emails here.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Rustle
+        2. Click ...
+        3. See ...
+    validations:
+      required: true
+  - type: dropdown
+    id: account
+    attributes:
+      label: Account type
+      options:
+        - IMAP / SMTP
+        - Gmail
+        - Outlook
+        - Not account related
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Rustle version or commit
+      placeholder: e.g. main @ 128ed17
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: e.g. Windows 11 24H2
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log lines
+      description: |
+        From the Activity panel (Ctrl+`) or `%LOCALAPPDATA%\Rustle\logs\`. Remove email addresses you do not want to share.
+      render: text
