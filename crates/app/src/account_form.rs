@@ -1,0 +1,654 @@
+//! The "Add account" dialog, also used to sign in again or remove an account.
+
+use gpui::prelude::*;
+use gpui::{
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString, Subscription,
+    Window, actions, div, px,
+};
+use rustle_accounts::preset;
+use rustle_accounts::presets::guess_provider;
+use rustle_domain::{AccountConfig, AccountId, AuthKind, Provider, Secret, Security, ServerConfig};
+use rustle_engine::Command;
+
+use crate::input::{Changed, TextInput};
+use crate::theme::Theme;
+
+actions!(account_form, [FocusNext, FocusPrev, Submit, Cancel]);
+
+pub fn key_bindings() -> Vec<KeyBinding> {
+    let ctx = Some("AccountForm");
+    vec![
+        KeyBinding::new("tab", FocusNext, ctx),
+        KeyBinding::new("shift-tab", FocusPrev, ctx),
+        KeyBinding::new("enter", Submit, ctx),
+        KeyBinding::new("escape", Cancel, ctx),
+    ]
+}
+
+/// The tabs at the top of the dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Gmail,
+    Outlook,
+    Imap,
+}
+
+/// What the user typed, as plain strings.
+#[derive(Debug, Clone, Default)]
+pub struct Values {
+    pub email: String,
+    pub name: String,
+    pub password: String,
+    pub imap_host: String,
+    pub imap_port: String,
+    pub smtp_host: String,
+    pub smtp_port: String,
+}
+
+/// Settings Rustle already knows for this address, so no server fields are needed.
+pub fn known_settings(email: &str) -> Option<AccountConfig> {
+    match guess_provider(email.trim()) {
+        Provider::Telenet => Some(preset(Provider::Telenet, email.trim(), "")),
+        _ => None,
+    }
+}
+
+/// Server names to suggest for an unknown domain.
+pub fn suggested_servers(email: &str) -> (String, String) {
+    match email.trim().rsplit_once('@') {
+        Some((_, domain)) if domain.contains('.') => {
+            let d = domain.to_ascii_lowercase();
+            (format!("imap.{d}"), format!("smtp.{d}"))
+        }
+        _ => (String::new(), String::new()),
+    }
+}
+
+/// The best tab for an address the user typed.
+pub fn kind_for(email: &str) -> Kind {
+    match guess_provider(email.trim()) {
+        Provider::Gmail => Kind::Gmail,
+        Provider::Microsoft => Kind::Outlook,
+        _ => Kind::Imap,
+    }
+}
+
+fn parse_port(text: &str, what: &str) -> Result<u16, String> {
+    match text.trim().parse::<u16>() {
+        Ok(p) if p > 0 => Ok(p),
+        _ => Err(format!("{what} port must be a number like 993.")),
+    }
+}
+
+/// Turn the form into an account config, or say what to fix.
+pub fn build_config(kind: Kind, v: &Values) -> Result<AccountConfig, String> {
+    let email = v.email.trim();
+    if !email.contains('@') {
+        return Err("Enter your email address.".into());
+    }
+    let name = if v.name.trim().is_empty() { email.to_string() } else { v.name.trim().to_string() };
+    let cfg = match kind {
+        Kind::Gmail => preset(Provider::Gmail, email, &name),
+        Kind::Outlook => preset(Provider::Microsoft, email, &name),
+        Kind::Imap => match known_settings(email) {
+            Some(mut c) => {
+                c.display_name = name;
+                c
+            }
+            None => {
+                let imap_port = parse_port(&v.imap_port, "IMAP")?;
+                let smtp_port = parse_port(&v.smtp_port, "SMTP")?;
+                let imap_security = match imap_port {
+                    993 => Security::Tls,
+                    143 => return Err("Rustle needs IMAP over SSL. Use port 993.".into()),
+                    _ => Security::Tls,
+                };
+                let smtp_security = match smtp_port {
+                    465 => Security::Tls,
+                    _ => Security::StartTls,
+                };
+                let mut c = preset(Provider::Custom, email, &name);
+                c.imap =
+                    ServerConfig { host: v.imap_host.trim().to_string(), port: imap_port, security: imap_security };
+                c.smtp =
+                    ServerConfig { host: v.smtp_host.trim().to_string(), port: smtp_port, security: smtp_security };
+                c
+            }
+        },
+    };
+    let password = Secret::new(v.password.clone());
+    rustle_engine::setup::validate(&cfg, (cfg.auth == AuthKind::Password).then_some(&password))?;
+    Ok(cfg)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    Add,
+    /// Fix an existing account: sign in again or remove it.
+    Existing {
+        account: AccountId,
+        email: String,
+        auth: AuthKind,
+    },
+}
+
+pub enum FormEvent {
+    Send(Command),
+    Close,
+}
+
+pub struct AccountForm {
+    pub mode: Mode,
+    pub kind: Kind,
+    email: Entity<TextInput>,
+    name: Entity<TextInput>,
+    password: Entity<TextInput>,
+    imap_host: Entity<TextInput>,
+    imap_port: Entity<TextInput>,
+    smtp_host: Entity<TextInput>,
+    smtp_port: Entity<TextInput>,
+    pub busy: bool,
+    pub error: Option<String>,
+    confirm_remove: bool,
+    /// Server fields the user edited; those are no longer filled in automatically.
+    servers_touched: bool,
+    suggested: (String, String),
+    focus: FocusHandle,
+    _subs: Vec<Subscription>,
+}
+
+impl EventEmitter<FormEvent> for AccountForm {}
+
+impl AccountForm {
+    pub fn new(mode: Mode, cx: &mut Context<Self>) -> Self {
+        let email = cx.new(|cx| TextInput::new("you@telenet.be", 1, cx));
+        let name = cx.new(|cx| TextInput::new("Your name (optional)", 2, cx));
+        let password = cx.new(|cx| TextInput::new("Password", 3, cx).password());
+        let imap_host = cx.new(|cx| TextInput::new("imap.example.com", 4, cx));
+        let imap_port = cx.new(|cx| TextInput::new("993", 5, cx));
+        let smtp_host = cx.new(|cx| TextInput::new("smtp.example.com", 6, cx));
+        let smtp_port = cx.new(|cx| TextInput::new("587", 7, cx));
+        imap_port.update(cx, |i, cx| i.set_text("993", cx));
+        smtp_port.update(cx, |i, cx| i.set_text("587", cx));
+
+        let mut subs = vec![cx.subscribe(&email, |this: &mut Self, _, _: &Changed, cx| this.email_changed(cx))];
+        for field in [&imap_host, &smtp_host] {
+            subs.push(cx.subscribe(field, |this: &mut Self, _, _: &Changed, cx| {
+                let now = (this.imap_host.read(cx).text().to_string(), this.smtp_host.read(cx).text().to_string());
+                this.servers_touched = now != this.suggested;
+                cx.notify();
+            }));
+        }
+        for field in [&name, &password, &imap_port, &smtp_port] {
+            subs.push(cx.subscribe(field, |_: &mut Self, _, _: &Changed, cx| cx.notify()));
+        }
+        let kind = match &mode {
+            Mode::Existing { auth: AuthKind::OAuth2, email, .. } => kind_for(email),
+            _ => Kind::Imap,
+        };
+        Self {
+            mode,
+            kind,
+            email,
+            name,
+            password,
+            imap_host,
+            imap_port,
+            smtp_host,
+            smtp_port,
+            busy: false,
+            error: None,
+            confirm_remove: false,
+            servers_touched: false,
+            suggested: Default::default(),
+            focus: cx.focus_handle(),
+            _subs: subs,
+        }
+    }
+
+    /// The field that should get the cursor when the dialog opens.
+    pub fn first_field(&self, cx: &App) -> FocusHandle {
+        match self.mode {
+            Mode::Add => self.email.read(cx).focus_handle(cx),
+            Mode::Existing { .. } => self.password.read(cx).focus_handle(cx),
+        }
+    }
+
+    pub fn values(&self, cx: &App) -> Values {
+        let t = |e: &Entity<TextInput>| e.read(cx).text().to_string();
+        Values {
+            email: t(&self.email),
+            name: t(&self.name),
+            password: t(&self.password),
+            imap_host: t(&self.imap_host),
+            imap_port: t(&self.imap_port),
+            smtp_host: t(&self.smtp_host),
+            smtp_port: t(&self.smtp_port),
+        }
+    }
+
+    pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.busy = false;
+        self.error = Some(error);
+        cx.notify();
+    }
+
+    fn email_changed(&mut self, cx: &mut Context<Self>) {
+        let email = self.email.read(cx).text().to_string();
+        let guessed = kind_for(&email);
+        if guessed != Kind::Imap {
+            self.kind = guessed;
+        }
+        if !self.servers_touched {
+            self.suggested = suggested_servers(&email);
+            let (imap, smtp) = self.suggested.clone();
+            self.imap_host.update(cx, |i, cx| i.set_text(imap, cx));
+            self.smtp_host.update(cx, |i, cx| i.set_text(smtp, cx));
+        }
+        self.error = None;
+        cx.notify();
+    }
+
+    pub fn set_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        self.kind = kind;
+        self.error = None;
+        cx.notify();
+    }
+
+    fn uses_password(&self) -> bool {
+        match &self.mode {
+            Mode::Add => self.kind == Kind::Imap,
+            Mode::Existing { auth, .. } => *auth == AuthKind::Password,
+        }
+    }
+
+    pub fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let v = self.values(cx);
+        let password = self.uses_password().then(|| Secret::new(v.password.clone()));
+        let cmd = match &self.mode {
+            Mode::Add => match build_config(self.kind, &v) {
+                Ok(config) => Command::AddAccount { config, password },
+                Err(e) => return self.set_error(e, cx),
+            },
+            Mode::Existing { account, .. } => {
+                if password.as_ref().is_some_and(|p| p.expose().is_empty()) {
+                    return self.set_error("Enter your password.".into(), cx);
+                }
+                Command::SignIn { account: *account, password }
+            }
+        };
+        self.busy = true;
+        self.error = None;
+        cx.emit(FormEvent::Send(cmd));
+        cx.notify();
+    }
+
+    fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(FormEvent::Close);
+    }
+
+    fn remove(&mut self, cx: &mut Context<Self>) {
+        let Mode::Existing { account, .. } = self.mode else { return };
+        if !self.confirm_remove {
+            self.confirm_remove = true;
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        cx.emit(FormEvent::Send(Command::RemoveAccount(account)));
+    }
+
+    fn focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_next(cx);
+    }
+
+    fn focus_prev(&mut self, _: &FocusPrev, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_prev(cx);
+    }
+
+    fn busy_text(&self) -> &'static str {
+        if self.uses_password() {
+            "Checking your login with the server…"
+        } else {
+            "Finish signing in in your browser. Rustle continues when you're done."
+        }
+    }
+
+    fn title(&self) -> SharedString {
+        match &self.mode {
+            Mode::Add => "Add account".into(),
+            Mode::Existing { email, .. } => email.clone().into(),
+        }
+    }
+}
+
+fn label(text: &'static str, field: impl IntoElement) -> impl IntoElement {
+    div().flex().flex_col().gap_1().text_xs().text_color(Theme::muted()).child(text).child(field)
+}
+
+fn tab(id: &'static str, text: &'static str, chosen: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .flex()
+        .items_center()
+        .h(px(28.))
+        .px_3()
+        .rounded(px(4.))
+        .border_1()
+        .text_xs()
+        .cursor_pointer()
+        .when(chosen, |d| d.border_color(Theme::accent()).bg(Theme::accent_soft()).text_color(Theme::bright()))
+        .when(!chosen, |d| {
+            d.border_color(Theme::input_border()).text_color(Theme::muted()).hover(|s| s.bg(Theme::hover()))
+        })
+        .child(text)
+}
+
+fn button(id: &'static str, text: impl Into<SharedString>, primary: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .flex()
+        .items_center()
+        .h(px(30.))
+        .px(px(14.))
+        .rounded(px(4.))
+        .text_sm()
+        .cursor_pointer()
+        .when(primary, |d| d.bg(Theme::accent()).text_color(Theme::bg()).font_weight(FontWeight::SEMIBOLD))
+        .when(!primary, |d| {
+            d.border_1().border_color(Theme::input_border()).text_color(Theme::text()).hover(|s| s.bg(Theme::hover()))
+        })
+        .child(text.into())
+}
+
+fn server_row(name: &'static str, s: &ServerConfig) -> impl IntoElement {
+    let sec = match s.security {
+        Security::Tls => "SSL",
+        Security::StartTls => "TLS",
+        Security::Plain => "plain",
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .h(px(34.))
+        .px_3()
+        .child(div().w(px(52.)).text_color(Theme::muted()).child(name))
+        .child(div().flex_1().child(s.host.clone()))
+        .child(format!("{} · {sec}", s.port))
+}
+
+impl Render for AccountForm {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let email = self.email.read(cx).text().to_string();
+        let mut body = div().flex().flex_col().flex_1().gap_3().px(px(20.)).py(px(18.)).text_sm();
+
+        match &self.mode {
+            Mode::Add => {
+                body = body
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.))
+                            .child(
+                                tab("kind-gmail", "Gmail", self.kind == Kind::Gmail)
+                                    .on_click(cx.listener(|t, _, _, cx| t.set_kind(Kind::Gmail, cx))),
+                            )
+                            .child(
+                                tab("kind-outlook", "Outlook", self.kind == Kind::Outlook)
+                                    .on_click(cx.listener(|t, _, _, cx| t.set_kind(Kind::Outlook, cx))),
+                            )
+                            .child(
+                                tab("kind-imap", "IMAP / SMTP", self.kind == Kind::Imap)
+                                    .on_click(cx.listener(|t, _, _, cx| t.set_kind(Kind::Imap, cx))),
+                            ),
+                    )
+                    .child(label("Email", self.email.clone()))
+                    .child(label("Name shown to people you write to", self.name.clone()));
+                match self.kind {
+                    Kind::Imap => {
+                        body = body.child(label("Password", self.password.clone()));
+                        match known_settings(&email) {
+                            Some(known) => {
+                                let domain = email.rsplit('@').next().unwrap_or("").to_string();
+                                body = body
+                                    .child(
+                                        div()
+                                            .mt_1()
+                                            .text_xs()
+                                            .text_color(Theme::muted())
+                                            .child(format!("Known settings for {domain}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .border_1()
+                                            .border_color(Theme::border())
+                                            .rounded(px(4.))
+                                            .font_family(Theme::mono_family())
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .border_b_1()
+                                                    .border_color(Theme::border())
+                                                    .child(server_row("IMAP", &known.imap)),
+                                            )
+                                            .child(server_row("SMTP", &known.smtp)),
+                                    );
+                            }
+                            None => {
+                                body = body
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .child(label("Incoming server (IMAP)", self.imap_host.clone())),
+                                            )
+                                            .child(div().w(px(80.)).child(label("Port", self.imap_port.clone()))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .child(label("Outgoing server (SMTP)", self.smtp_host.clone())),
+                                            )
+                                            .child(div().w(px(80.)).child(label("Port", self.smtp_port.clone()))),
+                                    );
+                            }
+                        }
+                    }
+                    Kind::Gmail | Kind::Outlook => {
+                        let who = if self.kind == Kind::Gmail { "Google" } else { "Microsoft" };
+                        body = body.child(div().text_xs().text_color(Theme::muted()).child(format!(
+                            "Your browser opens so you can sign in with {who}. Rustle never sees your password."
+                        )));
+                    }
+                }
+            }
+            Mode::Existing { auth, .. } => {
+                body = body.child(div().text_xs().text_color(Theme::muted()).child(
+                    "Sign in again if your password changed or the server asks for it. Removing the account deletes Rustle's copy of its mail; the mail stays on the server.",
+                ));
+                if *auth == AuthKind::Password {
+                    body = body.child(label("Password", self.password.clone()));
+                }
+            }
+        }
+
+        if self.busy {
+            body = body.child(
+                div()
+                    .debug_selector(|| "form-busy".into())
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(4.))
+                    .bg(Theme::bg())
+                    .font_family(Theme::mono_family())
+                    .text_xs()
+                    .text_color(Theme::muted())
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(div().text_color(Theme::accent()).child(".."))
+                            .child(self.busy_text()),
+                    ),
+            );
+        }
+        if let Some(err) = &self.error {
+            body = body.child(
+                div().debug_selector(|| "form-error".into()).text_xs().text_color(Theme::error()).child(err.clone()),
+            );
+        }
+
+        let primary = match (&self.mode, self.kind) {
+            (Mode::Add, Kind::Imap) => "Add account",
+            (Mode::Add, _) => "Sign in and add",
+            (Mode::Existing { .. }, _) => "Sign in again",
+        };
+        let mut footer = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .h(px(56.))
+            .px_4()
+            .border_t_1()
+            .border_color(Theme::border());
+        if matches!(self.mode, Mode::Existing { .. }) {
+            footer = footer.child(
+                button(
+                    "form-remove",
+                    if self.confirm_remove { "Click again to remove" } else { "Remove account" },
+                    false,
+                )
+                .when(self.confirm_remove, |d| d.text_color(Theme::error()))
+                .on_click(cx.listener(|t, _, _, cx| t.remove(cx))),
+            );
+        }
+        footer = footer
+            .child(div().flex_1())
+            .child(button("form-cancel", "Cancel", false).on_click(cx.listener(|t, _, w, cx| t.cancel(&Cancel, w, cx))))
+            .child(
+                button("form-submit", primary, true)
+                    .when(self.busy, |d| d.opacity(0.5))
+                    .on_click(cx.listener(|t, _, w, cx| t.submit(&Submit, w, cx))),
+            );
+
+        div()
+            .id("account-form")
+            .key_context("AccountForm")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::focus_next))
+            .on_action(cx.listener(Self::focus_prev))
+            .w(px(520.))
+            .flex()
+            .flex_col()
+            .bg(Theme::bar())
+            .border_1()
+            .border_color(Theme::input_border())
+            .rounded(px(6.))
+            .shadow_lg()
+            .font_family(Theme::font_family())
+            .text_color(Theme::text())
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(40.))
+                    .px_4()
+                    .border_b_1()
+                    .border_color(Theme::border())
+                    .text_sm()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child(self.title())),
+            )
+            .child(body)
+            .child(footer)
+    }
+}
+
+impl Focusable for AccountForm {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn values(email: &str, password: &str) -> Values {
+        Values {
+            email: email.into(),
+            password: password.into(),
+            imap_port: "993".into(),
+            smtp_port: "587".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn telenet_uses_known_settings() {
+        let c = build_config(Kind::Imap, &values("jeroen@telenet.be", "pw")).unwrap();
+        assert_eq!(c.provider, Provider::Telenet);
+        assert_eq!(c.imap.host, "imap.telenet.be");
+        assert_eq!(c.display_name, "jeroen@telenet.be", "name falls back to the address");
+    }
+
+    #[test]
+    fn gmail_and_outlook_need_no_password() {
+        let g = build_config(Kind::Gmail, &values("me@gmail.com", "")).unwrap();
+        assert_eq!(g.auth, AuthKind::OAuth2);
+        let o = build_config(Kind::Outlook, &values("me@outlook.com", "")).unwrap();
+        assert_eq!(o.provider, Provider::Microsoft);
+    }
+
+    #[test]
+    fn other_domains_use_the_server_fields() {
+        let mut v = values("me@example.org", "pw");
+        let (imap, smtp) = suggested_servers(&v.email);
+        v.imap_host = imap;
+        v.smtp_host = smtp;
+        v.smtp_port = "465".into();
+        let c = build_config(Kind::Imap, &v).unwrap();
+        assert_eq!(c.imap.host, "imap.example.org");
+        assert_eq!(c.smtp.security, Security::Tls);
+        assert_eq!(c.provider, Provider::Custom);
+    }
+
+    #[test]
+    fn mistakes_are_explained() {
+        assert!(build_config(Kind::Imap, &values("me@telenet.be", "")).unwrap_err().contains("password"));
+        assert!(build_config(Kind::Imap, &values("nope", "pw")).unwrap_err().contains("email"));
+        let mut v = values("me@example.org", "pw");
+        v.imap_host = "imap.example.org".into();
+        v.smtp_host = "smtp.example.org".into();
+        v.imap_port = "abc".into();
+        assert!(build_config(Kind::Imap, &v).unwrap_err().contains("port"));
+        v.imap_port = "143".into();
+        assert!(build_config(Kind::Imap, &v).unwrap_err().contains("993"));
+    }
+
+    #[test]
+    fn tab_follows_the_address() {
+        assert_eq!(kind_for("a@gmail.com"), Kind::Gmail);
+        assert_eq!(kind_for("a@hotmail.com"), Kind::Outlook);
+        assert_eq!(kind_for("a@telenet.be"), Kind::Imap);
+        assert_eq!(suggested_servers("nope"), (String::new(), String::new()));
+    }
+}

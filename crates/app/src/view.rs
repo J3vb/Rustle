@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, DragMoveEvent, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding,
-    ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle,
-    Window, actions, div, prelude::FluentBuilder, px, uniform_list,
+    App, Context, DragMoveEvent, Entity, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
+    KeyBinding, ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder, px, uniform_list,
 };
 use rustle_domain::{AttachmentInfo, AuthKind, MessageBody, MessageId, MessageSummary};
 use rustle_engine::Command;
@@ -15,6 +15,7 @@ use rustle_storage::Store;
 use rustle_telemetry::{LogBuffer, LogEntry};
 use tracing::Level;
 
+use crate::account_form::{AccountForm, FormEvent, Mode};
 use crate::layout::{HANDLE, Layout, LayoutFile};
 use crate::link::EngineLink;
 use crate::state::{BodyView, MailState, Status};
@@ -87,6 +88,10 @@ pub struct MailView {
     layout_dirty: bool,
     list_scroll: UniformListScrollHandle,
     focus: FocusHandle,
+    form: Option<Entity<AccountForm>>,
+    _form_sub: Option<Subscription>,
+    /// Focus to move to on the next frame (render has the window, event handlers may not).
+    pending_focus: Option<FocusHandle>,
 }
 
 impl MailView {
@@ -102,6 +107,7 @@ impl MailView {
             while let Ok(event) = events.recv().await {
                 let alive = this.update(cx, |view, cx| {
                     view.state.apply_event(&event);
+                    view.form_sees(&event, cx);
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -146,6 +152,9 @@ impl MailView {
             layout_dirty: false,
             list_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
+            form: None,
+            _form_sub: None,
+            pending_focus: None,
         }
     }
 
@@ -163,6 +172,41 @@ impl MailView {
         self.layout.show_activity = !self.layout.show_activity;
         self.layout_dirty = true;
         cx.notify();
+    }
+
+    pub fn open_form(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        let form = cx.new(|cx| AccountForm::new(mode, cx));
+        self._form_sub = Some(cx.subscribe(&form, |this: &mut Self, _, ev: &FormEvent, cx| match ev {
+            FormEvent::Send(cmd) => this.engine.send(cmd.clone()),
+            FormEvent::Close => this.close_form(cx),
+        }));
+        self.pending_focus = Some(form.read(cx).first_field(cx));
+        self.form = Some(form);
+        cx.notify();
+    }
+
+    fn close_form(&mut self, cx: &mut Context<Self>) {
+        self.form = None;
+        self._form_sub = None;
+        self.pending_focus = Some(self.focus.clone());
+        cx.notify();
+    }
+
+    /// Close the dialog when its job is done, or show why it failed.
+    fn form_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
+        use rustle_engine::Event;
+        let Some(form) = self.form.clone() else { return };
+        match event {
+            Event::AccountAdded { .. } | Event::SignedIn { .. } | Event::AccountRemoved { .. } => self.close_form(cx),
+            Event::AccountSetupFailed { error, .. } => form.update(cx, |f, cx| f.set_error(error.clone(), cx)),
+            _ => {}
+        }
+    }
+
+    fn open_account(&mut self, account: rustle_domain::AccountId, cx: &mut Context<Self>) {
+        let Some(t) = self.state.accounts.iter().find(|t| t.account.id == account) else { return };
+        let mode = Mode::Existing { account, email: t.account.config.email.clone(), auth: t.account.config.auth };
+        self.open_form(mode, cx);
     }
 
     fn send_all(&self, cmds: Vec<Command>) {
@@ -331,19 +375,20 @@ impl MailView {
             .text_sm();
 
         if self.state.accounts.is_empty() {
-            col = col.child(
-                div()
-                    .px_2()
-                    .text_xs()
-                    .text_color(Theme::muted())
-                    .child("No accounts yet. Add one with: rustle-cli accounts add --email you@telenet.be"),
-            );
+            col = col.child(div().px_2().pb_2().text_xs().text_color(Theme::muted()).child("No accounts yet."));
         }
 
         for (ix, tree) in self.state.accounts.iter().enumerate() {
             let syncing = self.state.is_syncing(tree.account.id);
+            let account_id = tree.account.id;
             col = col.child(
                 div()
+                    .id(("account", account_id.0 as u64))
+                    .debug_selector(move || format!("account-{}", account_id.0))
+                    .cursor_pointer()
+                    .rounded(px(3.))
+                    .hover(|s| s.bg(Theme::hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_account(account_id, cx)))
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -400,7 +445,26 @@ impl MailView {
                 );
             }
         }
-        col
+        col.child(
+            div()
+                .id("add-account")
+                .debug_selector(|| "add-account".into())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .h(px(26.))
+                .mt_3()
+                .px_2()
+                .rounded(px(3.))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(Theme::muted())
+                .hover(|s| s.bg(Theme::hover()).text_color(Theme::text()))
+                .on_click(cx.listener(|this, _, _, cx| this.open_form(Mode::Add, cx)))
+                .child(div().text_color(Theme::accent()).child("+"))
+                .child("Add account"),
+        )
     }
 
     fn render_message_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -854,8 +918,11 @@ impl Focusable for MailView {
 }
 
 impl Render for MailView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(handle) = self.pending_focus.take() {
+            window.focus(&handle, cx);
+        }
+        let main = div()
             .key_context("MailView")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::sync_all))
@@ -890,7 +957,22 @@ impl Render for MailView {
             .when(self.layout.show_activity, |d| {
                 d.child(resize_handle("activity-handle", ResizeHandle::Activity)).child(self.render_activity())
             })
-            .child(self.render_status_bar())
+            .child(self.render_status_bar());
+
+        div().relative().size_full().child(main).when_some(self.form.clone(), |d, form| {
+            d.child(
+                div()
+                    .id("form-overlay")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(gpui::hsla(0., 0., 0., 0.55))
+                    .child(form),
+            )
+        })
     }
 }
 
@@ -937,7 +1019,11 @@ mod tests {
         store: Store,
     ) -> (gpui::Entity<MailView>, crate::link::Recorder, &mut VisualTestContext) {
         let (link, rec) = EngineLink::recording();
-        cx.update(|cx| cx.bind_keys(key_bindings()));
+        cx.update(|cx| {
+            cx.bind_keys(key_bindings());
+            cx.bind_keys(crate::input::key_bindings());
+            cx.bind_keys(crate::account_form::key_bindings());
+        });
         let (view, cx) =
             cx.add_window_view(move |_, cx| MailView::new(store, link, LogBuffer::new(50), LayoutFile::default(), cx));
         cx.update(|window, cx| {
@@ -1148,5 +1234,100 @@ mod tests {
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(2048), "2 KB");
         assert_eq!(human_size(3 * 1_048_576), "3.0 MB");
+    }
+
+    fn form_of(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Option<Entity<AccountForm>> {
+        view.read_with(cx, |v, _| v.form.clone())
+    }
+
+    #[gpui::test]
+    fn add_telenet_account_from_the_dialog(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        let button = center(cx, "add-account");
+        cx.simulate_click(button, Modifiers::none());
+        assert!(form_of(&view, cx).is_some());
+        cx.simulate_input("jeroen@telenet.be");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("Jeroen");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("s3cret");
+        cx.simulate_keystrokes("enter");
+        let sent = rec.take();
+        match &sent[..] {
+            [Command::AddAccount { config, password }] => {
+                assert_eq!(config.provider, Provider::Telenet);
+                assert_eq!(config.display_name, "Jeroen");
+                assert_eq!(password.as_ref().unwrap().expose(), "s3cret");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(cx.debug_bounds("form-busy").is_some());
+        rec.events.try_send(Event::AccountAdded { account: rustle_domain::AccountId(99) }).unwrap();
+        cx.run_until_parked();
+        assert!(form_of(&view, cx).is_none(), "dialog closes once the account is added");
+    }
+
+    #[gpui::test]
+    fn typing_in_the_dialog_does_not_trigger_mail_shortcuts(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_keystrokes("down");
+        let seen = view.read_with(cx, |v, _| v.state.selected().unwrap().flags.seen);
+        rec.take();
+        view.update(cx, |v, cx| v.open_form(Mode::Add, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("u f j k");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.selected().unwrap().flags.seen, seen);
+            assert_eq!(v.state.selected_message, Some(0));
+        });
+        assert!(rec.take().is_empty());
+        let email = form_of(&view, cx).unwrap().read_with(cx, |f, cx| f.values(cx).email);
+        assert_eq!(email, "ufjk");
+    }
+
+    #[gpui::test]
+    fn failed_sign_in_shows_the_reason_and_keeps_the_dialog(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        view.update(cx, |v, cx| v.open_form(Mode::Add, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        assert!(cx.debug_bounds("form-error").is_some(), "empty form is refused locally");
+        assert!(rec.take().is_empty());
+        cx.simulate_input("me@gmail.com");
+        let kind = form_of(&view, cx).unwrap().read_with(cx, |f, _| f.kind);
+        assert_eq!(kind, crate::account_form::Kind::Gmail);
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(&rec.take()[..], [Command::AddAccount { password: None, .. }]));
+        rec.events.try_send(Event::AccountSetupFailed { account: None, error: "no OAuth client".into() }).unwrap();
+        cx.run_until_parked();
+        let form = form_of(&view, cx).expect("dialog stays open");
+        form.read_with(cx, |f, _| {
+            assert!(!f.busy);
+            assert_eq!(f.error.as_deref(), Some("no OAuth client"));
+        });
+        cx.simulate_keystrokes("escape");
+        assert!(form_of(&view, cx).is_none());
+    }
+
+    #[gpui::test]
+    fn account_dialog_signs_in_again_or_removes(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        let id = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+        let header = cx.debug_bounds("account-1").expect("account header drawn").center();
+        cx.simulate_click(header, Modifiers::none());
+        cx.simulate_input("newpass");
+        cx.simulate_keystrokes("enter");
+        match &rec.take()[..] {
+            [Command::SignIn { account, password: Some(p) }] => assert!(*account == id && p.expose() == "newpass"),
+            other => panic!("{other:?}"),
+        }
+        view.update(cx, |v, cx| v.close_form(cx));
+        cx.run_until_parked();
+        cx.simulate_click(header, Modifiers::none());
+        let remove = center(cx, "form-remove");
+        cx.simulate_click(remove, Modifiers::none());
+        assert!(rec.take().is_empty(), "first click only asks to confirm");
+        cx.simulate_click(remove, Modifiers::none());
+        assert_eq!(rec.take(), vec![Command::RemoveAccount(id)]);
     }
 }

@@ -2,7 +2,7 @@
 
 A fast desktop email client for Windows, written in Rust with [GPUI](https://www.gpui.rs/) (the UI framework behind the Zed editor).
 
-Status: early foundation. It syncs folders and message headers from IMAP accounts and shows them in a three-pane window. Reading message bodies, composing and spam filtering come next.
+Status: early. You can add Telenet, Gmail, Outlook or other IMAP accounts in the app, and read your mail (text, attachments, read/flag). Writing mail, moving/deleting, search and spam filtering come next.
 
 ## Try it
 
@@ -12,11 +12,15 @@ Needs Rust 1.100 or newer. The repo pins it in `rust-toolchain.toml`, so with ru
 # UI with a fake mailbox, no account needed
 cargo run -p rustle-app -- --demo
 
-# Add a real account (Telenet/Gmail/Outlook settings are filled in from the address)
-cargo run -p rustle-cli -- accounts add --email you@telenet.be
-cargo run -p rustle-cli -- sync
+# Your real mail: click "+ Add account" in the sidebar
 cargo run -p rustle-app
 ```
+
+Adding an account: pick Gmail, Outlook or IMAP / SMTP and type your address. Telenet settings are filled in for you; other providers need their server names. Rustle checks the login before saving anything. Passwords go to Windows Credential Manager, never to disk or logs. Click an account's name in the sidebar to sign in again or remove it.
+
+Gmail and Outlook use your browser to sign in, and need a one-time setup first (an `oauth_clients.toml` file): see [docs/oauth-setup.md](docs/oauth-setup.md).
+
+There is also a command-line tool, `rustle-cli`, for scripting and debugging (`cargo run -p rustle-cli -- --help`).
 
 In the window: click folders and messages, drag the thin lines between panes to resize them (sizes are remembered), and use the keyboard:
 
@@ -31,7 +35,6 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+` | show or hide the activity log |
 | Ctrl+Q | quit |
 
-Gmail and Outlook need OAuth client ids first: see [docs/oauth-setup.md](docs/oauth-setup.md).
 
 ## Seeing what happens inside
 

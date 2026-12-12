@@ -1,10 +1,12 @@
 //! Account setup: provider presets, secret storage and OAuth2 sign-in.
 
+pub mod authorizer;
 pub mod credentials;
 pub mod oauth;
 pub mod presets;
 pub mod secrets;
 
+pub use authorizer::{Authorizer, BrowserAuthorizer, FakeAuthorizer};
 pub use credentials::{CredentialSource, Credentials, StoredCredentials};
 pub use oauth::{OAuthClients, OAuthError, OAuthProvider, TokenSet};
 pub use presets::preset;
@@ -18,4 +20,7 @@ pub enum AccountsError {
     MissingSecret { account: i64, kind: SecretKind },
     #[error(transparent)]
     OAuth(#[from] OAuthError),
+    /// Something the user must set up first; the text says what.
+    #[error("{0}")]
+    Setup(String),
 }
