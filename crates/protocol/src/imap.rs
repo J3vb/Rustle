@@ -22,6 +22,20 @@ pub struct RemoteFolder {
     pub delimiter: Option<String>,
     pub role: Option<FolderRole>,
     pub selectable: bool,
+    /// The role came from the server's SPECIAL-USE flag, not from the name.
+    pub special_use: bool,
+}
+
+/// When the server marks a folder as Trash (or Sent, ...) with a SPECIAL-USE flag,
+/// other folders that only got that role from their name lose it. Gmail accounts
+/// often have an old "Trash" label next to the real "[Gmail]/Bin".
+pub fn settle_roles(folders: &mut [RemoteFolder]) {
+    let flagged: Vec<FolderRole> = folders.iter().filter(|f| f.special_use).filter_map(|f| f.role).collect();
+    for f in folders.iter_mut() {
+        if !f.special_use && f.role.is_some_and(|r| r != FolderRole::Inbox && flagged.contains(&r)) {
+            f.role = None;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,14 +106,18 @@ impl ImapConnection {
             .iter()
             .map(|n| {
                 let attrs = n.attributes();
+                let flagged = role_from_attributes(attrs);
                 RemoteFolder {
                     path: n.name().to_string(),
                     delimiter: n.delimiter().map(str::to_string),
-                    role: role_from_attributes(attrs).or_else(|| role_from_name(n.name())),
+                    role: flagged.or_else(|| role_from_name(n.name())),
                     selectable: !attrs.iter().any(|a| matches!(a, NameAttribute::NoSelect)),
+                    special_use: flagged.is_some(),
                 }
             })
             .collect();
+        let mut folders = folders;
+        settle_roles(&mut folders);
         debug!(count = folders.len(), "listed folders");
         Ok(folders)
     }
@@ -335,6 +353,24 @@ mod tests {
         assert_eq!(role_from_name("Verzonden items"), Some(FolderRole::Sent));
         assert_eq!(role_from_name("[Gmail]/Spam"), Some(FolderRole::Junk));
         assert_eq!(role_from_name("Projects/2026"), None);
+    }
+
+    fn remote(path: &str, role: Option<FolderRole>, special_use: bool) -> RemoteFolder {
+        RemoteFolder { path: path.into(), delimiter: Some("/".into()), role, selectable: true, special_use }
+    }
+
+    /// Test report: an old Gmail "Trash" label competed with the real "[Gmail]/Prullenbak".
+    #[test]
+    fn flagged_folder_takes_the_role_from_name_guesses() {
+        let mut f = vec![
+            remote("INBOX", Some(FolderRole::Inbox), false),
+            remote("Trash", Some(FolderRole::Trash), false),
+            remote("[Gmail]/Prullenbak", Some(FolderRole::Trash), true),
+            remote("Sent", Some(FolderRole::Sent), false),
+        ];
+        settle_roles(&mut f);
+        let roles: Vec<_> = f.iter().map(|f| f.role).collect();
+        assert_eq!(roles, vec![Some(FolderRole::Inbox), None, Some(FolderRole::Trash), Some(FolderRole::Sent)]);
     }
 
     #[test]

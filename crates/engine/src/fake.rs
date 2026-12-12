@@ -15,6 +15,7 @@ use crate::backend::{MailBackend, MailSession};
 
 #[derive(Debug, Clone)]
 struct FakeFolder {
+    noselect: bool,
     role: Option<FolderRole>,
     uid_validity: u32,
     next_uid: u32,
@@ -50,6 +51,7 @@ impl FakeBackend {
 
     pub fn add_folder(&self, path: &str, role: Option<FolderRole>) {
         self.state.lock().unwrap().folders.entry(path.into()).or_insert(FakeFolder {
+            noselect: false,
             role,
             uid_validity: 1,
             next_uid: 1,
@@ -65,6 +67,12 @@ impl FakeBackend {
 
     pub fn web_fetch_count(&self) -> u32 {
         self.state.lock().unwrap().web_fetches
+    }
+
+    /// A folder that only holds other folders, like Gmail's "[Gmail]".
+    pub fn add_container(&self, path: &str) {
+        self.add_folder(path, None);
+        self.state.lock().unwrap().folders.get_mut(path).expect("just added").noselect = true;
     }
 
     pub fn remove_folder(&self, path: &str) {
@@ -279,7 +287,8 @@ impl MailSession for FakeSession {
                 path: path.clone(),
                 delimiter: Some("/".into()),
                 role: f.role,
-                selectable: true,
+                selectable: !f.noselect,
+                special_use: f.role.is_some(),
             })
             .collect())
     }

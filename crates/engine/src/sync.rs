@@ -93,6 +93,7 @@ async fn sync_folders(
     let mut keep = Vec::new();
     for rf in &remote {
         store.upsert_folder(account.id, &rf.path, rf.delimiter.as_deref(), rf.role)?;
+        store.set_folder_selectable(account.id, &rf.path, rf.selectable)?;
         keep.push(rf.path.as_str());
     }
     let gone = store.remove_folders_except(account.id, &keep)?;

@@ -651,7 +651,8 @@ impl MailView {
             for f in &tree.folders {
                 let id = f.id;
                 let selected = self.state.selected_folder == Some(id);
-                let depth = f.delimiter.as_deref().map(|d| f.path.matches(d).count()).unwrap_or(0);
+                let depth = f.depth();
+                let selectable = f.selectable;
                 col = col.child(
                     div()
                         .id(("folder", id.0 as u64))
@@ -664,13 +665,23 @@ impl MailView {
                         .pl(px(28. + depth as f32 * 12.))
                         .pr(px(10.))
                         .rounded(px(3.))
-                        .cursor_pointer()
-                        .text_color(if selected { Theme::bright() } else { Theme::text() })
-                        .when(selected, |d| d.bg(Theme::selected()))
-                        .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
-                        .drag_over::<DraggedMessage>(|s, _, _, _| s.bg(Theme::accent_soft()))
-                        .on_drop(cx.listener(move |this, d: &DraggedMessage, _, cx| this.drop_on_folder(d, id, cx)))
+                        .when(!selectable, |d| d.text_color(Theme::muted()))
+                        .when(selectable, |d| {
+                            d.cursor_pointer()
+                                .text_color(if selected { Theme::bright() } else { Theme::text() })
+                                .when(selected, |d| d.bg(Theme::selected()))
+                                .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
+                                .drag_over::<DraggedMessage>(|s, _, _, _| s.bg(Theme::accent_soft()))
+                        })
+                        .on_drop(cx.listener(move |this, d: &DraggedMessage, _, cx| {
+                            if selectable {
+                                this.drop_on_folder(d, id, cx)
+                            }
+                        }))
                         .on_click(cx.listener(move |this, _, window, cx| {
+                            if !selectable {
+                                return;
+                            }
                             window.focus(&this.focus, cx);
                             this.move_menu = false;
                             if this.state.search.is_some() {
@@ -950,7 +961,8 @@ impl MailView {
             .id("move-menu")
             .flex()
             .flex_col()
-            .max_h(px(260.))
+            .min_w(px(220.))
+            .max_h(px(420.))
             .overflow_y_scroll()
             .p_1()
             .rounded(px(4.))
@@ -970,13 +982,15 @@ impl MailView {
                     .debug_selector(move || format!("move-to-{path}"))
                     .h(px(26.))
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .px_2()
+                    .pl(px(8. + f.depth() as f32 * 14.))
+                    .pr_2()
                     .rounded(px(3.))
                     .cursor_pointer()
                     .hover(|s| s.bg(Theme::hover()))
                     .on_click(cx.listener(move |this, _, _, cx| this.move_selected_to(id, cx)))
-                    .child(f.path.clone()),
+                    .child(div().truncate().child(f.display_name().to_string())),
             );
         }
         menu
@@ -1495,6 +1509,14 @@ mod tests {
 
     use super::*;
 
+    /// The usual test mail, in an account that has a Trash, so Delete doesn't ask first.
+    fn store_with_mail_and_trash() -> Store {
+        let store = store_with_mail();
+        let acc = store.list_accounts().unwrap()[0].id;
+        store.upsert_folder(acc, "Trash", Some("/"), Some(FolderRole::Trash)).unwrap();
+        store
+    }
+
     fn store_with_mail() -> Store {
         let store = Store::open_in_memory().unwrap();
         let acc = store.insert_account(&preset(Provider::Telenet, "me@telenet.be", "Me")).unwrap();
@@ -1964,7 +1986,7 @@ mod tests {
 
     #[gpui::test]
     fn delete_key_and_button_remove_the_message(cx: &mut TestAppContext) {
-        let (view, rec, cx) = open_with(cx, store_with_mail());
+        let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
         cx.simulate_keystrokes("down");
         let (first, second) = view.read_with(cx, |v, _| (v.state.messages[0].id, v.state.messages[1].id));
         cx.simulate_keystrokes("delete");
@@ -2083,7 +2105,7 @@ mod tests {
 
     #[gpui::test]
     fn search_results_can_be_deleted(cx: &mut TestAppContext) {
-        let (view, rec, cx) = open_with(cx, store_with_mail());
+        let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
         cx.simulate_keystrokes("ctrl-e");
         cx.simulate_input("Subject 30");
         cx.simulate_keystrokes("enter delete");

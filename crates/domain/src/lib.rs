@@ -199,6 +199,8 @@ pub struct Folder {
     pub uid_validity: Option<u32>,
     pub unread: u32,
     pub total: u32,
+    /// False for folders that only hold other folders (IMAP \Noselect), like "[Gmail]".
+    pub selectable: bool,
 }
 
 impl Folder {
@@ -207,6 +209,14 @@ impl Folder {
         match &self.delimiter {
             Some(d) if !d.is_empty() => self.path.rsplit(d.as_str()).next().unwrap_or(&self.path),
             _ => &self.path,
+        }
+    }
+
+    /// How deep the folder sits in the tree: 0 for top-level folders.
+    pub fn depth(&self) -> usize {
+        match &self.delimiter {
+            Some(d) if !d.is_empty() => self.path.matches(d.as_str()).count(),
+            _ => 0,
         }
     }
 }
@@ -420,6 +430,7 @@ mod tests {
             uid_validity: None,
             unread: 0,
             total: 0,
+            selectable: true,
         };
         assert_eq!(f.display_name(), "Sent Mail");
     }
