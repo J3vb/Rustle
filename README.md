@@ -53,6 +53,10 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+Q | quit |
 
 
+## Updates
+
+Release builds check GitHub Releases once a day. When a newer version is out, the status bar offers it; it downloads only when you click, is checked against its SHA-256, and installs on restart. How to publish a version: [docs/releasing.md](docs/releasing.md).
+
 ## Seeing what happens inside
 
 - The app's **Activity** panel (toggle with Ctrl+` or the Activity button) shows live log lines. The status bar shows sync state and the last check time.

@@ -1398,7 +1398,58 @@ impl MailView {
             .child(list)
     }
 
-    fn render_status_bar(&self) -> impl IntoElement {
+    /// The update button in the status bar: download, progress, or restart.
+    fn render_update(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (label, clickable) = match &self.state.update {
+            crate::state::Update::None => return None,
+            crate::state::Update::Available(v) => (format!("Rustle {v} is available · Download"), true),
+            crate::state::Update::Downloading(v) => (format!("Downloading Rustle {v}…"), false),
+            crate::state::Update::Ready { version, .. } => (format!("Restart to update to {version}"), true),
+        };
+        Some(
+            div()
+                .id("update")
+                .debug_selector(|| "update".into())
+                .px_2()
+                .rounded(px(3.))
+                .text_color(Theme::accent())
+                .when(clickable, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(Theme::hover()))
+                        .on_click(cx.listener(|this, _, _, cx| this.update_clicked(cx)))
+                })
+                .child(label)
+                .into_any_element(),
+        )
+    }
+
+    fn update_clicked(&mut self, cx: &mut Context<Self>) {
+        match self.state.update.clone() {
+            crate::state::Update::Available(_) => {
+                let cmds = self.state.download_update();
+                self.send_all(cmds);
+            }
+            crate::state::Update::Ready { path, .. } => {
+                if self.compose.as_ref().is_some_and(|c| c.read(cx).is_edited(cx)) {
+                    self.state.status = Status::Error("Send or discard your message first, then restart.".into());
+                } else if cfg!(test) {
+                    tracing::info!("update install skipped in tests");
+                } else {
+                    match crate::installer::install_and_restart(&path) {
+                        Ok(()) => cx.quit(),
+                        Err(e) => {
+                            tracing::error!(error = %e, "update install failed");
+                            self.state.status = Status::Error(format!("Update: {e}"));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (dot, text): (Hsla, String) = match &self.state.status {
             Status::Idle => (Theme::muted(), "Starting".into()),
             Status::Syncing(n) => (Theme::accent(), format!("Syncing {n} account(s)")),
@@ -1435,6 +1486,7 @@ impl MailView {
             .child(div().flex().gap_1().child(div().text_color(dot).child("●")).child(div().truncate().child(text)))
             .child(last)
             .child(div().flex_1())
+            .children(self.render_update(cx))
             .child(format!("{} unread", self.state.total_unread()))
             .child(kinds)
     }
@@ -1681,7 +1733,7 @@ impl Render for MailView {
             .when(self.layout.show_activity, |d| {
                 d.child(resize_handle("activity-handle", ResizeHandle::Activity)).child(self.render_activity())
             })
-            .child(self.render_status_bar());
+            .child(self.render_status_bar(cx));
 
         div().relative().size_full().child(main).when_some(self.form.clone(), |d, form| {
             d.child(
@@ -1942,6 +1994,38 @@ mod tests {
         assert_eq!(f32::from(icon.size.width), 18.0);
         let size = imagesize::blob_size(include_bytes!("../../../assets/icons/rustle-icon-32.png")).unwrap();
         assert_eq!((size.width, size.height), (32, 32));
+    }
+
+    /// Asked for: auto-update that asks before downloading.
+    #[gpui::test]
+    fn update_downloads_only_when_clicked_then_offers_restart(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        assert!(cx.debug_bounds("update").is_none(), "nothing shown while up to date");
+        rec.events.try_send(Event::UpdateAvailable { version: "0.2.0".into() }).unwrap();
+        cx.run_until_parked();
+        assert!(rec.take().is_empty(), "nothing downloads by itself");
+        let button = center(cx, "update");
+        cx.simulate_click(button, Modifiers::none());
+        assert_eq!(rec.take(), vec![Command::DownloadUpdate]);
+        view.read_with(cx, |v, _| assert_eq!(v.state.update, crate::state::Update::Downloading("0.2.0".into())));
+        cx.simulate_click(button, Modifiers::none());
+        assert!(rec.take().is_empty(), "no second download while one runs");
+        rec.events.try_send(Event::UpdateFailed { error: "HTTP 503".into() }).unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.update, crate::state::Update::Available("0.2.0".into()), "can try again");
+            assert!(matches!(&v.state.status, Status::Error(e) if e.contains("503")));
+        });
+        let path = std::path::PathBuf::from("rustle-0.2.0.exe");
+        rec.events.try_send(Event::UpdateReady { version: "0.2.0".into(), path: path.clone() }).unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.update, crate::state::Update::Ready { version: "0.2.0".into(), path })
+        });
+        // A later check must not take the restart button away.
+        rec.events.try_send(Event::UpdateAvailable { version: "0.2.0".into() }).unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(matches!(v.state.update, crate::state::Update::Ready { .. })));
     }
 
     #[gpui::test]

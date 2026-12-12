@@ -11,6 +11,7 @@ mod runtime;
 pub mod search;
 pub mod setup;
 pub mod sync;
+pub mod update;
 
 pub use actions::{FlagChange, MAX_ATTACHMENTS, SessionPool};
 pub use backend::{ImapBackend, MailBackend, MailSession};
