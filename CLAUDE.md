@@ -1,0 +1,22 @@
+# Rustle: notes for Claude
+
+Personal Outlook-style email client for Windows. Rust + GPUI. Owner is a self-taught Python/SQL developer and dyslexic: keep explanations short and plain.
+
+## Standing rules
+
+- Testing first. Every change keeps `cargo test --workspace` green. Every bug fix adds a regression test. Sync bugs go in `crates/engine/tests/sync_regression.rs`.
+- Observability: log meaningful steps with `tracing` (spans carry account/folder). Never log secrets or tokens.
+- Ask before big rewrites or changing the approach.
+- Full working code, no TODO placeholders.
+
+## Layout
+
+See `docs/architecture.md`. UI never does network I/O; it talks to `rustle-engine` via `Command`/`Event`.
+
+## Commands
+
+- `cargo test` — all crates except the GPUI app (fast, Linux-friendly)
+- `cargo test --workspace` — includes the app (needs GPUI system libs)
+- `cargo test -p rustle-engine --test greenmail -- --ignored` — needs GreenMail on 3025/3143
+- `cargo run -p rustle-app -- --demo` — UI with fake data
+- `cargo fmt --all && cargo clippy --workspace --all-targets`

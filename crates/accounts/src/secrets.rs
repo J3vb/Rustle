@@ -1,0 +1,119 @@
+//! Passwords and refresh tokens live in the OS credential store
+//! (Windows Credential Manager), never in the database.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use rustle_domain::AccountId;
+use tracing::debug;
+
+use crate::AccountsError;
+
+const SERVICE: &str = "rustle";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SecretKind {
+    Password,
+    RefreshToken,
+}
+
+impl SecretKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            SecretKind::Password => "password",
+            SecretKind::RefreshToken => "refresh_token",
+        }
+    }
+}
+
+fn entry_name(account: AccountId, kind: SecretKind) -> String {
+    format!("account-{}-{}", account.0, kind.as_str())
+}
+
+pub trait SecretStore: Send + Sync {
+    fn get(&self, account: AccountId, kind: SecretKind) -> Result<Option<String>, AccountsError>;
+    fn set(&self, account: AccountId, kind: SecretKind, value: &str) -> Result<(), AccountsError>;
+    fn delete(&self, account: AccountId, kind: SecretKind) -> Result<(), AccountsError>;
+
+    fn delete_all(&self, account: AccountId) -> Result<(), AccountsError> {
+        self.delete(account, SecretKind::Password)?;
+        self.delete(account, SecretKind::RefreshToken)
+    }
+}
+
+/// The real OS credential store.
+#[derive(Default)]
+pub struct KeyringSecrets;
+
+impl KeyringSecrets {
+    fn entry(account: AccountId, kind: SecretKind) -> Result<keyring::Entry, AccountsError> {
+        keyring::Entry::new(SERVICE, &entry_name(account, kind)).map_err(|e| AccountsError::Secret(e.to_string()))
+    }
+}
+
+impl SecretStore for KeyringSecrets {
+    fn get(&self, account: AccountId, kind: SecretKind) -> Result<Option<String>, AccountsError> {
+        match Self::entry(account, kind)?.get_password() {
+            Ok(v) => Ok(Some(v)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(AccountsError::Secret(e.to_string())),
+        }
+    }
+
+    fn set(&self, account: AccountId, kind: SecretKind, value: &str) -> Result<(), AccountsError> {
+        Self::entry(account, kind)?.set_password(value).map_err(|e| AccountsError::Secret(e.to_string()))?;
+        debug!(%account, kind = kind.as_str(), "secret saved");
+        Ok(())
+    }
+
+    fn delete(&self, account: AccountId, kind: SecretKind) -> Result<(), AccountsError> {
+        match Self::entry(account, kind)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(AccountsError::Secret(e.to_string())),
+        }
+    }
+}
+
+/// In-memory store for tests and the demo mode.
+#[derive(Default)]
+pub struct MemorySecrets {
+    map: Mutex<HashMap<(AccountId, SecretKind), String>>,
+}
+
+impl SecretStore for MemorySecrets {
+    fn get(&self, account: AccountId, kind: SecretKind) -> Result<Option<String>, AccountsError> {
+        Ok(self.map.lock().unwrap().get(&(account, kind)).cloned())
+    }
+
+    fn set(&self, account: AccountId, kind: SecretKind, value: &str) -> Result<(), AccountsError> {
+        self.map.lock().unwrap().insert((account, kind), value.to_string());
+        Ok(())
+    }
+
+    fn delete(&self, account: AccountId, kind: SecretKind) -> Result<(), AccountsError> {
+        self.map.lock().unwrap().remove(&(account, kind));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_store_roundtrip() {
+        let s = MemorySecrets::default();
+        let a = AccountId(1);
+        assert_eq!(s.get(a, SecretKind::Password).unwrap(), None);
+        s.set(a, SecretKind::Password, "hunter2").unwrap();
+        assert_eq!(s.get(a, SecretKind::Password).unwrap().as_deref(), Some("hunter2"));
+        assert_eq!(s.get(a, SecretKind::RefreshToken).unwrap(), None);
+        s.delete_all(a).unwrap();
+        assert_eq!(s.get(a, SecretKind::Password).unwrap(), None);
+    }
+
+    #[test]
+    fn entry_names_are_distinct_per_kind() {
+        assert_ne!(entry_name(AccountId(1), SecretKind::Password), entry_name(AccountId(1), SecretKind::RefreshToken));
+    }
+}

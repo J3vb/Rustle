@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  lint:
+    name: Format and clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      # The GPUI app is linted on Windows; Linux needs extra system libraries for it.
+      - run: cargo clippy --all-targets
+
+  test-linux:
+    name: Tests (Linux, with real mail server)
+    runs-on: ubuntu-latest
+    services:
+      greenmail:
+        image: greenmail/standalone:2.1.17
+        env:
+          GREENMAIL_OPTS: >-
+            -Dgreenmail.setup.test.smtp -Dgreenmail.setup.test.imap
+            -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users=alice:secret@localhost
+        ports:
+          - 3025:3025
+          - 3143:3143
+    env:
+      RUSTLE_TEST_MAIL_HOST: 127.0.0.1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit and regression tests
+        run: cargo test
+      - name: End-to-end tests against GreenMail
+        run: cargo test -p rustle-engine --test greenmail -- --ignored
+
+  windows:
+    name: Build and test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets
+      - run: cargo test --workspace
+      - run: cargo build --release -p rustle-app -p rustle-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustle-windows
+          path: |
+            target/release/rustle.exe
+            target/release/rustle-cli.exe
