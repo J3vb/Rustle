@@ -89,4 +89,13 @@ pub const MIGRATIONS: &[&str] = &[
 
     ALTER TABLE message_bodies ADD COLUMN indexed INTEGER NOT NULL DEFAULT 0;
     "#,
+    // 4: pictures from the web shown inside mail, downloaded once
+    r#"
+    CREATE TABLE web_images (
+        url         TEXT PRIMARY KEY,
+        mime        TEXT NOT NULL,
+        data        BLOB NOT NULL,
+        fetched_at  INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+    "#,
 ];

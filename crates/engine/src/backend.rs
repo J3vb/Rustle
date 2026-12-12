@@ -13,6 +13,8 @@ pub trait MailBackend: Send + Sync {
     async fn connect(&self, account: &Account, creds: &Credentials) -> Result<Box<dyn MailSession>, EngineError>;
     /// Hand a message to the account's outgoing (SMTP) server.
     async fn send(&self, account: &Account, creds: &Credentials, message: OutgoingMessage) -> Result<(), EngineError>;
+    /// Download a picture a message shows from the web. Returns (mime type, bytes).
+    async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), EngineError>;
 }
 
 #[async_trait]
@@ -48,6 +50,10 @@ impl MailBackend for ImapBackend {
 
     async fn send(&self, account: &Account, creds: &Credentials, message: OutgoingMessage) -> Result<(), EngineError> {
         Ok(rustle_protocol::smtp::send(&account.config.smtp, &account.config.username, creds, message).await?)
+    }
+
+    async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), EngineError> {
+        crate::images::download(url).await
     }
 }
 

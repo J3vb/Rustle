@@ -1,0 +1,24 @@
+From: "Shop Example" <news@shop.example>
+To: me@example.com
+Subject: Your picks are ready
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><head><style>.hide{display:none}</style></head><body>
+<div class="hide">Preheader text you should not see</div>
+<div style="display:none;max-height:0">͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ ͏ </div>
+<table width="100%"><tr><td>
+<table><tr><td><a href="https://shop.example/home"><img src="https://img.shop.example/logo.png" alt="Shop Example"></a></td>
+<td><a href="https://shop.example/account">My account</a></td></tr></table>
+<h2>Hi there, your picks are ready</h2>
+<hr>
+<table><tr>
+<td><img src="https://img.shop.example/p1.jpg"><p><b>Wireless mouse</b></p><p>Now &euro;&nbsp;12,99</p></td>
+<td><img src="https://img.shop.example/p2.jpg" alt=""><p><b>USB-C cable</b></p><p><a href="https://shop.example/p2">View item</a></p></td>
+</tr></table>
+<p>Questions? Mail <a href="mailto:help@shop.example">help@shop.example</a>.</p>
+<ul><li>Free returns</li><li>Fast delivery</li></ul>
+<img src="https://track.shop.example/open.gif" width="1" height="1" alt="">
+<img src="https://track.shop.example/o2.gif" style="display:none">
+</td></tr></table>
+</body></html>

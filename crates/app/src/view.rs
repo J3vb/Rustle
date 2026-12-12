@@ -1,6 +1,8 @@
 //! The main window, "Night" design: title bar, folder sidebar, one-line message
 //! list, reading pane, optional activity log and a status bar.
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -9,7 +11,7 @@ use gpui::{
     KeyBinding, ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription,
     UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder, px, uniform_list,
 };
-use rustle_domain::{AttachmentInfo, AuthKind, MessageBody, MessageId, MessageSummary};
+use rustle_domain::{AttachmentInfo, AuthKind, BodyLine, MessageBody, MessageId, MessageSummary};
 use rustle_engine::Command;
 use rustle_storage::Store;
 use rustle_telemetry::{LogBuffer, LogEntry};
@@ -146,6 +148,8 @@ pub struct MailView {
     compose: Option<Entity<ComposeView>>,
     _compose_sub: Option<Subscription>,
     move_menu: bool,
+    /// Decoded pictures of the open message, with their size in pixels.
+    pictures: HashMap<String, (Arc<gpui::Image>, (f32, f32))>,
     search: Entity<TextInput>,
     _search_sub: Subscription,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
@@ -165,6 +169,8 @@ impl MailView {
             while let Ok(event) = events.recv().await {
                 let alive = this.update(cx, |view, cx| {
                     view.state.apply_event(&event);
+                    let cmds = view.state.take_pending();
+                    view.send_all(cmds);
                     view.form_sees(&event, cx);
                     view.compose_sees(&event, cx);
                     cx.notify();
@@ -224,6 +230,7 @@ impl MailView {
             compose: None,
             _compose_sub: None,
             move_menu: false,
+            pictures: HashMap::new(),
             search,
             _search_sub: search_sub,
             pending_focus: None,
@@ -277,6 +284,10 @@ impl MailView {
 
     /// Open the compose screen for a new message, or a reply/forward of the selected one.
     pub fn start_compose(&mut self, kind: ComposeKind, cx: &mut Context<Self>) {
+        self.start_compose_to(kind, None, cx);
+    }
+
+    fn start_compose_to(&mut self, kind: ComposeKind, to: Option<String>, cx: &mut Context<Self>) {
         if self.compose.is_some() {
             return;
         }
@@ -316,7 +327,10 @@ impl MailView {
             None => (String::new(), Vec::new()),
         };
         let thread = raw.as_deref().map(rustle_protocol::mime::thread_info).unwrap_or_default();
-        let seed = seed(kind, message.as_ref(), &text, &thread, names, &me);
+        let mut seed = seed(kind, message.as_ref(), &text, &thread, names, &me);
+        if let Some(to) = to {
+            seed.to = to;
+        }
         tracing::info!(?kind, %account, "compose opened");
         let view = cx.new(|cx| ComposeView::new(kind, seed, senders, account, cx));
         self._compose_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &ComposeEvent, cx| match ev {
@@ -984,7 +998,13 @@ impl MailView {
     }
 
     fn render_body_text(&self, id: MessageId, body: &MessageBody, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut col = div().flex().flex_col().text_sm().text_color(Theme::text()).debug_selector(|| "body".into());
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .max_w(px(760.))
+            .text_sm()
+            .text_color(Theme::text())
+            .debug_selector(|| "body".into());
         if !body.attachments.is_empty() {
             let mut chips = div().flex().flex_wrap().gap_2().pb_3();
             for att in &body.attachments {
@@ -1020,17 +1040,145 @@ impl MailView {
             }
             col = col.child(chips);
         }
-        if body.text.trim().is_empty() {
+        if self.state.pictures_blocked {
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .mb_3()
+                    .text_xs()
+                    .text_color(Theme::muted())
+                    .child("Pictures from the web are not loaded for mail in Junk.")
+                    .child(
+                        hint_button("show-pictures", "Show pictures", "")
+                            .debug_selector(|| "show-pictures".into())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let cmds = this.state.show_blocked_pictures();
+                                this.send_all(cmds);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if body.lines.is_empty() {
             return col.child(div().text_color(Theme::muted()).child("(this message has no text)"));
         }
-        for line in body.text.lines() {
-            col = col.child(if line.trim().is_empty() {
-                div().h(px(10.))
-            } else {
-                div().min_h(px(20.)).child(SharedString::from(line.to_string()))
-            });
+        for (ix, line) in body.lines.iter().enumerate() {
+            col = col.child(self.render_body_line(ix, line, cx));
         }
         col
+    }
+
+    /// Turn stored picture bytes into drawable images, once per picture.
+    fn sync_pictures(&mut self) {
+        self.pictures.retain(|src, _| self.state.pictures.contains_key(src));
+        for (src, pic) in &self.state.pictures {
+            if self.pictures.contains_key(src) {
+                continue;
+            }
+            let Some(format) = image_format(&pic.mime) else { continue };
+            let size = imagesize::blob_size(&pic.data).map(|s| (s.width as f32, s.height as f32)).unwrap_or((0., 0.));
+            self.pictures.insert(src.clone(), (Arc::new(gpui::Image::from_bytes(format, pic.data.to_vec())), size));
+        }
+    }
+
+    fn render_body_line(&self, ix: usize, line: &BodyLine, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let content: gpui::AnyElement = if let Some(image) = &line.image {
+            self.render_picture(ix, image, cx)
+        } else if line.is_blank() {
+            div().h(px(10.)).into_any_element()
+        } else {
+            let mut text = String::new();
+            let mut highlights = Vec::new();
+            let mut links = Vec::new();
+            let mut targets = Vec::new();
+            for span in &line.spans {
+                let start = text.len();
+                text.push_str(&span.text);
+                let range = start..text.len();
+                let mut style = gpui::HighlightStyle::default();
+                if span.bold {
+                    style.font_weight = Some(FontWeight::BOLD);
+                }
+                if span.italic {
+                    style.font_style = Some(gpui::FontStyle::Italic);
+                }
+                if let Some(url) = &span.link {
+                    style.color = Some(Theme::link());
+                    style.underline = Some(gpui::UnderlineStyle { thickness: px(1.), color: None, wavy: false });
+                    links.push(range.clone());
+                    targets.push(url.clone());
+                }
+                if style != gpui::HighlightStyle::default() {
+                    highlights.push((range, style));
+                }
+            }
+            let styled = gpui::StyledText::new(text).with_highlights(highlights);
+            let view = cx.entity().downgrade();
+            let interactive = gpui::InteractiveText::new(("body-line", ix), styled).on_click(links, move |i, _, cx| {
+                if let Some(url) = targets.get(i) {
+                    let url = url.clone();
+                    let _ = view.update(cx, |this, cx| this.open_link(&url, cx));
+                }
+            });
+            let row = div().min_h(px(20.)).line_height(px(20.)).child(interactive);
+            if line.heading {
+                row.text_base().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).mt_1().into_any_element()
+            } else {
+                row.into_any_element()
+            }
+        };
+        let mut el = content;
+        for _ in 0..line.quote.min(6) {
+            el = div()
+                .border_l_2()
+                .border_color(Theme::quote_bar())
+                .pl_3()
+                .text_color(Theme::muted())
+                .child(el)
+                .into_any_element();
+        }
+        el
+    }
+
+    fn render_picture(&self, ix: usize, image: &rustle_domain::BodyImage, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some((img, (w, h))) = self.pictures.get(&image.src) else {
+            // Not loaded (yet, or not at all): show its description if it has one.
+            return if image.alt.is_empty() {
+                div().into_any_element()
+            } else {
+                div().text_xs().text_color(Theme::muted()).child(format!("[{}]", image.alt)).into_any_element()
+            };
+        };
+        let max_w = 680.;
+        let (w, h) = if *w > max_w { (max_w, h * max_w / w) } else { (*w, *h) };
+        let el = gpui::img(img.clone())
+            .max_w_full()
+            .object_fit(gpui::ObjectFit::Contain)
+            .when(w > 0. && h > 0., |i| i.w(px(w)).h(px(h)));
+        let mut wrap = div().id(("picture-box", ix)).py_1().debug_selector(move || format!("picture-{ix}")).child(el);
+        if let Some(link) = &image.link {
+            let link = link.clone();
+            wrap = wrap.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.open_link(&link, cx)));
+        }
+        wrap.into_any_element()
+    }
+
+    /// Web links open in the browser; mail links start a new message here.
+    pub(crate) fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        let lower = url.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("mailto:").map(|_| &url[7..]) {
+            let address = rest.split('?').next().unwrap_or("").to_string();
+            tracing::info!("mail link opened in compose");
+            self.start_compose_to(ComposeKind::New, Some(address), cx);
+        } else if lower.starts_with("https://") || lower.starts_with("http://") {
+            tracing::info!("web link opened in browser");
+            if let Err(e) = open::that_detached(url) {
+                self.state.status = Status::Error(format!("Could not open the link: {e}"));
+                cx.notify();
+            }
+        }
     }
 
     fn render_activity(&self) -> impl IntoElement {
@@ -1205,6 +1353,21 @@ fn hint_button(id: &'static str, label: &'static str, key: &'static str) -> gpui
         .child(div().font_family(Theme::mono_family()).text_color(Theme::muted()).child(key))
 }
 
+fn image_format(mime: &str) -> Option<gpui::ImageFormat> {
+    use gpui::ImageFormat::*;
+    Some(match mime {
+        "image/png" => Png,
+        "image/jpeg" | "image/jpg" | "image/pjpeg" => Jpeg,
+        "image/gif" => Gif,
+        "image/webp" => Webp,
+        "image/svg+xml" => Svg,
+        "image/bmp" => Bmp,
+        "image/tiff" => Tiff,
+        "image/x-icon" | "image/vnd.microsoft.icon" => Ico,
+        _ => return None,
+    })
+}
+
 fn human_size(bytes: usize) -> String {
     match bytes {
         0..1024 => format!("{bytes} B"),
@@ -1253,6 +1416,7 @@ impl Render for MailView {
         if let Some(handle) = self.pending_focus.take() {
             window.focus(&handle, cx);
         }
+        self.sync_pictures();
         let main = div()
             .key_context("MailView")
             .track_focus(&self.focus)
@@ -1921,5 +2085,36 @@ mod tests {
         cx.simulate_keystrokes("enter delete");
         assert!(matches!(moves_and_deletes(&rec)[..], [Command::Delete(_)]));
         view.read_with(cx, |v, _| assert!(v.state.messages.is_empty()));
+    }
+
+    const HTML_WITH_PICTURE: &str = "From: Shop <news@shop.example>\r\nSubject: Subject 30\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"R\"\r\n\r\n--R\r\nContent-Type: text/html\r\n\r\n<h1>Sale</h1><p>Mail <a href=\"mailto:help@shop.example\">us</a></p><img src=\"cid:logo@shop\" alt=\"Logo\"><blockquote>Old text</blockquote>\r\n--R\r\nContent-Type: image/png\r\nContent-ID: <logo@shop>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAAMElEQVR4nO3OsQ0AAAjDsJ7O5+UKFIYM3p1O+lnogEGDdMCgQTpg0CAdMGiQDhi8toT2yioiEGpUAAAAAElFTkSuQmCC\r\n--R--\r\n";
+
+    #[gpui::test]
+    fn html_mail_shows_pictures_and_mail_links_open_compose(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+        view.read_with(cx, |v, _| v.state.store().save_body(id, HTML_WITH_PICTURE.as_bytes()).unwrap());
+        let row = center(cx, "message-0");
+        cx.simulate_click(row, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(v.state.pictures.contains_key("cid:logo@shop"));
+            assert!(v.pictures.contains_key("cid:logo@shop"), "decoded for drawing");
+            let BodyView::Ready(_, b) = &v.state.body else { panic!() };
+            assert!(b.lines.iter().any(|l| l.quote == 1 && l.text() == "Old text"), "{:#?}", b.lines);
+        });
+        let pic = cx
+            .debug_bounds("picture-4")
+            .or_else(|| cx.debug_bounds("picture-3"))
+            .or_else(|| cx.debug_bounds("picture-5"));
+        let pic = pic.expect("picture drawn");
+        assert_eq!(pic.size.height, px(28.), "20px picture plus its spacing");
+        assert!(!rec.take().iter().any(|c| matches!(c, Command::FetchImages { .. })), "nothing from the web here");
+
+        view.update(cx, |v, cx| v.open_link("mailto:help@shop.example?subject=Hi", cx));
+        cx.run_until_parked();
+        let compose = compose_of(&view, cx).expect("compose opened");
+        let to = compose.read_with(cx, |c, cx| c.to_text(cx));
+        assert_eq!(to, "help@shop.example");
     }
 }

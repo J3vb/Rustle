@@ -101,6 +101,11 @@ impl ComposeView {
         self.fields(cx) != (s.to.clone(), s.cc.clone(), s.subject.clone(), s.body.clone())
     }
 
+    #[cfg(test)]
+    pub fn to_text(&self, cx: &App) -> String {
+        self.to.read(cx).text().to_string()
+    }
+
     /// Where the cursor goes first: the body for replies, To otherwise.
     pub fn first_field(&self, cx: &App) -> FocusHandle {
         match self.kind {

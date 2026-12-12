@@ -27,6 +27,13 @@ pub enum BodyView {
     Failed(MessageId, String),
 }
 
+/// A picture the open message shows, ready to draw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picture {
+    pub mime: String,
+    pub data: std::sync::Arc<Vec<u8>>,
+}
+
 pub struct AccountTree {
     pub account: Account,
     pub folders: Vec<Folder>,
@@ -44,6 +51,13 @@ pub struct MailState {
     pub body: BodyView,
     /// While set, the list shows search results from all folders instead of one folder.
     pub search: Option<String>,
+    /// Pictures of the open message by their `src` (cid: or web address).
+    pub pictures: std::collections::HashMap<String, Picture>,
+    /// Web pictures are not loaded for mail in Junk until asked, so spammers can't see it was opened.
+    pub pictures_blocked: bool,
+    pictures_unblocked: Option<MessageId>,
+    /// Commands that came out of handling an engine event; the view sends them.
+    pending: Vec<Command>,
     syncing: HashSet<AccountId>,
 }
 
@@ -59,6 +73,10 @@ impl MailState {
             last_sync: None,
             body: BodyView::Nothing,
             search: None,
+            pictures: std::collections::HashMap::new(),
+            pictures_blocked: false,
+            pictures_unblocked: None,
+            pending: Vec::new(),
             syncing: HashSet::new(),
         };
         s.reload();
@@ -215,7 +233,10 @@ impl MailState {
         let already_shown = matches!(&self.body, BodyView::Ready(b, _) | BodyView::Loading(b) if *b == id);
         if !already_shown {
             match self.load_cached(id) {
-                Some(body) => self.body = BodyView::Ready(id, body),
+                Some(body) => {
+                    self.body = BodyView::Ready(id, body);
+                    cmds.extend(self.load_pictures(false));
+                }
                 None => {
                     self.body = BodyView::Loading(id);
                     cmds.push(Command::FetchBody(id));
@@ -337,6 +358,83 @@ impl MailState {
         }
     }
 
+    /// Commands produced while handling engine events, to be sent by the view.
+    pub fn take_pending(&mut self) -> Vec<Command> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// The user asked to see web pictures in a Junk message.
+    pub fn show_blocked_pictures(&mut self) -> Vec<Command> {
+        self.load_pictures(true)
+    }
+
+    /// Gather the pictures of the open message: those sent with it, and web ones
+    /// already downloaded. Returns a command to download the missing web ones.
+    fn load_pictures(&mut self, allow_web: bool) -> Vec<Command> {
+        let BodyView::Ready(id, body) = &self.body else {
+            self.pictures.clear();
+            return Vec::new();
+        };
+        let id = *id;
+        let srcs: Vec<String> = body.lines.iter().filter_map(|l| l.image.as_ref().map(|i| i.src.clone())).collect();
+        if srcs.is_empty() {
+            self.pictures.clear();
+            self.pictures_blocked = false;
+            return Vec::new();
+        }
+        let raw =
+            if srcs.iter().any(|s| s.starts_with("cid:")) { self.store.get_body(id).ok().flatten() } else { None };
+        let in_junk = self
+            .messages
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| self.folder(m.folder_id))
+            .is_some_and(|f| f.role == Some(FolderRole::Junk));
+        if allow_web {
+            self.pictures_unblocked = Some(id);
+        }
+        let web_allowed = !in_junk || self.pictures_unblocked == Some(id);
+        let mut pictures = std::collections::HashMap::new();
+        let mut missing = Vec::new();
+        let mut blocked = false;
+        for src in srcs {
+            if pictures.contains_key(&src) {
+                continue;
+            }
+            let found = if src.starts_with("cid:") {
+                raw.as_deref().and_then(|r| rustle_protocol::mime::inline_image(r, &src))
+            } else if !web_allowed {
+                blocked = true;
+                None
+            } else {
+                match self.store.web_image(&src) {
+                    Ok(Some((mime, data))) if !data.is_empty() => Some((mime, data)),
+                    Ok(Some(_)) => None,
+                    Ok(None) => {
+                        missing.push(src.clone());
+                        None
+                    }
+                    Err(e) => {
+                        error!(error = %e, "could not read stored picture");
+                        None
+                    }
+                }
+            };
+            if let Some((mime, data)) = found {
+                pictures.insert(src, Picture { mime, data: std::sync::Arc::new(data) });
+            }
+        }
+        self.pictures = pictures;
+        self.pictures_blocked = blocked;
+        missing.dedup();
+        if missing.is_empty() {
+            Vec::new()
+        } else {
+            debug!(count = missing.len(), "asking for web pictures");
+            vec![Command::FetchImages { message: id, urls: missing }]
+        }
+    }
+
     fn load_cached(&self, id: MessageId) -> Option<MessageBody> {
         match self.store.get_body(id) {
             Ok(Some(raw)) => Some(rustle_protocol::mime::parse_body(&raw)),
@@ -402,6 +500,8 @@ impl MailState {
                         Some(b) => BodyView::Ready(*message, b),
                         None => BodyView::Failed(*message, "downloaded message could not be read".into()),
                     };
+                    let cmds = self.load_pictures(false);
+                    self.pending.extend(cmds);
                 }
             }
             Event::BodyFailed { message, error } => {
@@ -443,6 +543,11 @@ impl MailState {
                 let noun = if *count == 1 { "message" } else { "messages" };
                 self.status = Status::Ok(format!("Moved {count} {noun}"));
                 self.refresh_counts();
+            }
+            Event::ImagesReady { message } => {
+                if matches!(&self.body, BodyView::Ready(id, _) if id == message) {
+                    self.load_pictures(false);
+                }
             }
             Event::RelocateFailed { error } => {
                 self.status = Status::Error(format!("Could not move or delete: {error}"));
@@ -813,5 +918,66 @@ mod tests {
         assert_eq!(s.move_targets().iter().map(|f| f.id).collect::<Vec<_>>(), vec![sent]);
         let id = s.messages[0].id;
         assert_eq!(s.move_selected(sent), vec![Command::Move { messages: vec![id], to: sent }]);
+    }
+
+    const WITH_PICTURES: &[u8] = b"Subject: News\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"R\"\r\n\r\n\
+--R\r\nContent-Type: text/html\r\n\r\n<p>Hello</p><img src=\"cid:logo@x\" alt=\"Logo\"><img src=\"https://img.x.be/banner.png\">\r\n\
+--R\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--R--\r\n";
+
+    fn open_with_pictures(store: &Store, folder: FolderId) -> (MailState, MessageId) {
+        let mut s = MailState::new(store.clone());
+        s.select_folder(folder);
+        s.select_message(0);
+        let id = s.selected().unwrap().id;
+        store.save_body(id, WITH_PICTURES).unwrap();
+        (s, id)
+    }
+
+    #[test]
+    fn pictures_sent_with_the_mail_show_and_web_ones_are_downloaded() {
+        let (store, _, inbox, _) = store_with_mail();
+        let (mut s, id) = open_with_pictures(&store, inbox);
+        let cmds = s.open_selected();
+        assert!(cmds.contains(&Command::FetchImages { message: id, urls: vec!["https://img.x.be/banner.png".into()] }));
+        assert_eq!(s.pictures["cid:logo@x"].data.as_slice(), b"hello");
+        assert!(!s.pictures.contains_key("https://img.x.be/banner.png"));
+        assert!(!s.pictures_blocked);
+
+        store.save_web_image("https://img.x.be/banner.png", "image/png", b"png").unwrap();
+        s.apply_event(&Event::ImagesReady { message: id });
+        assert_eq!(s.pictures["https://img.x.be/banner.png"].mime, "image/png");
+        assert!(s.take_pending().is_empty());
+    }
+
+    #[test]
+    fn downloaded_body_asks_for_pictures_through_pending() {
+        let (store, _, inbox, _) = store_with_mail();
+        let mut s = MailState::new(store.clone());
+        s.select_folder(inbox);
+        s.select_message(0);
+        let id = s.selected().unwrap().id;
+        assert!(s.open_selected().contains(&Command::FetchBody(id)));
+        store.save_body(id, WITH_PICTURES).unwrap();
+        s.apply_event(&Event::BodyReady { message: id });
+        assert_eq!(
+            s.take_pending(),
+            vec![Command::FetchImages { message: id, urls: vec!["https://img.x.be/banner.png".into()] }]
+        );
+        assert!(s.take_pending().is_empty(), "sent only once");
+    }
+
+    #[test]
+    fn junk_mail_does_not_load_web_pictures_until_asked() {
+        let (store, acc, _, _) = store_with_mail();
+        let junk = store.upsert_folder(acc, "Junk", Some("/"), Some(FolderRole::Junk)).unwrap();
+        store.upsert_messages(junk, &[headers(7, 70)]).unwrap();
+        let (mut s, id) = open_with_pictures(&store, junk);
+        let cmds = s.open_selected();
+        assert!(!cmds.iter().any(|c| matches!(c, Command::FetchImages { .. })));
+        assert!(s.pictures_blocked);
+        assert!(s.pictures.contains_key("cid:logo@x"), "pictures inside the mail are safe to show");
+        let cmds = s.show_blocked_pictures();
+        assert_eq!(cmds, vec![Command::FetchImages { message: id, urls: vec!["https://img.x.be/banner.png".into()] }]);
+        assert!(!s.pictures_blocked);
     }
 }

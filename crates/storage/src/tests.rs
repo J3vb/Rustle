@@ -345,3 +345,15 @@ fn upgrading_an_existing_database_indexes_old_mail() {
     assert_eq!(store.search("pakket", 10).unwrap().len(), 1);
     assert_eq!(store.unindexed_bodies(10).unwrap().len(), 1, "old bodies wait for the engine to index them");
 }
+
+#[test]
+fn web_images_are_stored_once() {
+    let (store, _, _) = setup();
+    assert_eq!(store.web_image("https://x.be/a.png").unwrap(), None);
+    store.save_web_image("https://x.be/a.png", "image/png", b"png").unwrap();
+    store.save_web_image("https://x.be/pixel.gif", "", b"").unwrap();
+    assert_eq!(store.web_image("https://x.be/a.png").unwrap(), Some(("image/png".into(), b"png".to_vec())));
+    assert_eq!(store.web_image("https://x.be/pixel.gif").unwrap(), Some((String::new(), Vec::new())));
+    store.save_web_image("https://x.be/a.png", "image/png", b"new").unwrap();
+    assert_eq!(store.web_image("https://x.be/a.png").unwrap().unwrap().1, b"new");
+}

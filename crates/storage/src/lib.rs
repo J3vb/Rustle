@@ -389,6 +389,25 @@ impl Store {
             .optional()?)
     }
 
+    /// Remember a downloaded picture. An empty `data` marks one that should not be
+    /// shown (failed, too big, or a tracking pixel), so it is not downloaded again.
+    pub fn save_web_image(&self, url: &str, mime: &str, data: &[u8]) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO web_images (url, mime, data) VALUES (?1, ?2, ?3)
+             ON CONFLICT (url) DO UPDATE SET mime = excluded.mime, data = excluded.data, fetched_at = unixepoch()",
+            params![url, mime, data],
+        )?;
+        Ok(())
+    }
+
+    /// A stored picture as (mime type, bytes). Bytes are empty for one that is not shown.
+    pub fn web_image(&self, url: &str) -> Result<Option<(String, Vec<u8>)>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT mime, data FROM web_images WHERE url = ?1", [url], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?)
+    }
+
     /// Make the readable text of a downloaded message searchable.
     pub fn index_body_text(&self, id: MessageId, text: &str) -> Result<()> {
         let conn = self.conn();

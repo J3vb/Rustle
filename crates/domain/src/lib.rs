@@ -306,12 +306,54 @@ pub struct AttachmentInfo {
     pub size: usize,
 }
 
+/// A run of text with one style inside a body line.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Span {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    /// Where the text links to, if it is a link.
+    pub link: Option<String>,
+}
+
+/// A picture in the body. `src` is `cid:<id>` for a picture sent with the
+/// message, or an `http(s)` address for one on the web.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BodyImage {
+    pub src: String,
+    pub alt: String,
+    pub link: Option<String>,
+}
+
+/// One paragraph of a message body, as the reading pane shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BodyLine {
+    pub spans: Vec<Span>,
+    /// How many levels of quoted reply this line is in (0 = not quoted).
+    pub quote: u8,
+    pub heading: bool,
+    /// When set, this line is a picture (and `spans` is empty).
+    pub image: Option<BodyImage>,
+}
+
+impl BodyLine {
+    pub fn text(&self) -> String {
+        self.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.image.is_none() && self.spans.iter().all(|s| s.text.trim().is_empty())
+    }
+}
+
 /// The readable content of a message.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MessageBody {
-    /// Plain text to show. Comes from the text part, or from the HTML part converted to text.
+    /// Plain text version, for quoting in replies and for search. Quoted lines start with "> ".
     pub text: String,
-    /// True if `text` was made from HTML.
+    /// What the reading pane draws: paragraphs with bold, italic, links and quote depth.
+    pub lines: Vec<BodyLine>,
+    /// True if the content was made from HTML.
     pub from_html: bool,
     pub attachments: Vec<AttachmentInfo>,
 }

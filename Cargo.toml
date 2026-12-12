@@ -35,11 +35,13 @@ directories = "6"
 futures = "0.3"
 gpui = "0.3"
 gpui_platform = "0.3"
-html2text = "0.17"
+html2text = { version = "0.17", features = ["css"] }
 keyring = "4.2"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "pool", "tokio1", "tokio1-rustls", "ring", "rustls-platform-verifier"] }
 mail-parser = "1"
 oauth2 = "5"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+imagesize = "0.15"
 open = "5"
 rpassword = "7.5"
 rusqlite = { version = "0.44", features = ["bundled"] }

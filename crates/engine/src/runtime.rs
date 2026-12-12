@@ -49,7 +49,38 @@ pub enum Command {
     },
     /// Move to Trash, or delete for good when already in Trash.
     Delete(Vec<MessageId>),
+    /// Download the web pictures an open message shows.
+    FetchImages {
+        message: MessageId,
+        urls: Vec<String>,
+    },
     Shutdown,
+}
+
+impl Command {
+    /// A short description for logs. Never holds mail content or web addresses.
+    pub fn summary(&self) -> String {
+        match self {
+            Command::SyncAll => "SyncAll".into(),
+            Command::SyncAccount(a) => format!("SyncAccount {a}"),
+            Command::FetchBody(m) => format!("FetchBody message={}", m.0),
+            Command::SetFlags { message, change } => format!("SetFlags message={} {change:?}", message.0),
+            Command::AddAccount { .. } => "AddAccount".into(),
+            Command::SignIn { account, .. } => format!("SignIn {account}"),
+            Command::RemoveAccount(a) => format!("RemoveAccount {a}"),
+            Command::Send { account, draft } => {
+                format!(
+                    "Send {account} recipients={} attachments_from={:?}",
+                    draft.to.len() + draft.cc.len(),
+                    draft.attachments_from.map(|m| m.0)
+                )
+            }
+            Command::Move { messages, to } => format!("Move count={} to={to}", messages.len()),
+            Command::Delete(messages) => format!("Delete count={}", messages.len()),
+            Command::FetchImages { message, urls } => format!("FetchImages message={} count={}", message.0, urls.len()),
+            Command::Shutdown => "Shutdown".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +143,10 @@ pub enum Event {
     /// A move or delete failed; the account is resynced so the messages come back.
     RelocateFailed {
         error: String,
+    },
+    /// The pictures asked for with `FetchImages` are stored (or known not to load).
+    ImagesReady {
+        message: MessageId,
     },
 }
 
@@ -215,7 +250,7 @@ impl Engine {
                 },
                 None => commands.recv().await.unwrap_or(Command::Shutdown),
             };
-            debug!(?cmd, "engine command");
+            debug!(cmd = %cmd.summary(), "engine command");
             match cmd {
                 Command::Shutdown => {
                     self.pool.close_all().await;
@@ -308,6 +343,13 @@ impl Engine {
                     tokio::spawn(async move {
                         let result = me.pool.delete_messages(&messages).await;
                         me.after_relocate(account, messages.len(), result).await;
+                    });
+                }
+                Command::FetchImages { message, urls } => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        crate::images::fetch_all(&me.cfg.store, me.cfg.backend.as_ref(), &urls).await;
+                        let _ = me.events.send(Event::ImagesReady { message }).await;
                     });
                 }
                 Command::FetchBody(message) => {
