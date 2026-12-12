@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icons/rustle-icon-256.png" alt="Rustle icon" width="128"></p>
+
 # Rustle
 
 [![CI](https://github.com/J3vb/Rustle/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/J3vb/Rustle/actions/workflows/ci.yml)

@@ -591,6 +591,7 @@ impl MailView {
             .border_b_1()
             .border_color(Theme::border())
             .text_xs()
+            .child(gpui::img(app_icon()).debug_selector(|| "app-icon".into()).size(px(18.)).flex_none())
             .child(
                 div()
                     .font_family(Theme::mono_family())
@@ -1403,6 +1404,16 @@ fn hint_button(id: &'static str, label: &'static str, key: &'static str) -> gpui
         .child(div().font_family(Theme::mono_family()).text_color(Theme::muted()).child(key))
 }
 
+/// The Rustle icon for the title bar, decoded once.
+fn app_icon() -> Arc<gpui::Image> {
+    static ICON: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let png = include_bytes!("../../../assets/icons/rustle-icon-32.png");
+        Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png.to_vec()))
+    })
+    .clone()
+}
+
 fn image_format(mime: &str) -> Option<gpui::ImageFormat> {
     use gpui::ImageFormat::*;
     Some(match mime {
@@ -1719,6 +1730,15 @@ mod tests {
         assert!(cx.debug_bounds("attachment-0").is_some());
         // Subject 30 was unread (even uids are read); opening marks it read.
         view.read_with(cx, |v, _| assert!(v.state.messages[0].flags.seen));
+    }
+
+    #[gpui::test]
+    fn title_bar_shows_the_app_icon(cx: &mut TestAppContext) {
+        let (_view, cx) = open(cx);
+        let icon = cx.debug_bounds("app-icon").expect("icon drawn");
+        assert_eq!(f32::from(icon.size.width), 18.0);
+        let size = imagesize::blob_size(include_bytes!("../../../assets/icons/rustle-icon-32.png")).unwrap();
+        assert_eq!((size.width, size.height), (32, 32));
     }
 
     #[gpui::test]
