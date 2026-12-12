@@ -201,7 +201,10 @@ impl MailState {
         }
         if !seen {
             self.set_local_seen(ix, true);
-            cmds.push(Command::SetFlags { message: id, change: FlagChange { seen: Some(true), flagged: None } });
+            cmds.push(Command::SetFlags {
+                message: id,
+                change: FlagChange { seen: Some(true), flagged: None, answered: None },
+            });
         }
         cmds
     }
@@ -219,14 +222,17 @@ impl MailState {
         let Some(ix) = self.selected_message else { return Vec::new() };
         let (id, seen) = (self.messages[ix].id, self.messages[ix].flags.seen);
         self.set_local_seen(ix, !seen);
-        vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(!seen), flagged: None } }]
+        vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(!seen), flagged: None, answered: None } }]
     }
 
     pub fn toggle_flag(&mut self) -> Vec<Command> {
         let Some(ix) = self.selected_message else { return Vec::new() };
         let m = &mut self.messages[ix];
         m.flags.flagged = !m.flags.flagged;
-        vec![Command::SetFlags { message: m.id, change: FlagChange { seen: None, flagged: Some(m.flags.flagged) } }]
+        vec![Command::SetFlags {
+            message: m.id,
+            change: FlagChange { seen: None, flagged: Some(m.flags.flagged), answered: None },
+        }]
     }
 
     /// Update the list and the folder's unread count right away, before the server answers.
@@ -337,6 +343,12 @@ impl MailState {
             }
             Event::AccountSetupFailed { error, .. } => {
                 self.status = Status::Error(error.clone());
+            }
+            Event::MessageSent { saved_copy, .. } => {
+                self.status = Status::Ok(if *saved_copy { "Sent, copy saved in Sent".into() } else { "Sent".into() });
+            }
+            Event::SendFailed { error, .. } => {
+                self.status = Status::Error(format!("Not sent: {error}"));
             }
         }
         if !self.syncing.is_empty() {

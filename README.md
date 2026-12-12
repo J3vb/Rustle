@@ -2,7 +2,7 @@
 
 A fast desktop email client for Windows, written in Rust with [GPUI](https://www.gpui.rs/) (the UI framework behind the Zed editor).
 
-Status: early. You can add Telenet, Gmail, Outlook or other IMAP accounts in the app, and read your mail (text, attachments, read/flag). Writing mail, moving/deleting, search and spam filtering come next.
+Status: early but usable. Add Telenet, Gmail, Outlook or other IMAP accounts in the app, read your mail (text, attachments, read/flag), and write, reply, reply all and forward. Moving/deleting, search and spam filtering come next.
 
 ## Try it
 
@@ -30,6 +30,11 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Home / End | first / last message |
 | Alt+↑ / Alt+↓ | previous / next folder |
 | F5 | sync now |
+| Ctrl+N | new message |
+| Ctrl+R / Ctrl+Shift+R | reply / reply all |
+| Ctrl+F | forward (attachments go along) |
+| Ctrl+Enter | send (while writing) |
+| Esc | discard (asks first if you typed something) |
 | U | mark read / unread |
 | F | flag / unflag |
 | Ctrl+` | show or hide the activity log |

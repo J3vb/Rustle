@@ -157,7 +157,9 @@ async fn open_message_and_mark_read_over_real_imap() {
     let body = rustle_protocol::mime::parse_body(&raw);
     assert!(body.text.contains("body text"), "{:?}", body.text);
 
-    pool.set_flags(msg.id, rustle_engine::FlagChange { seen: Some(true), flagged: Some(true) }).await.unwrap();
+    pool.set_flags(msg.id, rustle_engine::FlagChange { seen: Some(true), flagged: Some(true), answered: None })
+        .await
+        .unwrap();
     pool.close_all().await;
 
     // Fetching the body must not have marked it read on its own (PEEK), but STORE did.
@@ -213,4 +215,66 @@ async fn add_account_checks_login_with_real_server() {
     let account = store.get_account(id).unwrap();
     let r = sync_account(&store, &ImapBackend, &creds, &account, &SyncOptions::default()).await.unwrap();
     assert_eq!(r.new_messages, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs GreenMail"]
+async fn send_reply_over_real_smtp() {
+    use rustle_domain::OutgoingDraft;
+
+    let me = unique_user();
+    let friend = unique_user();
+    deliver(&me, "Question for you").await;
+    deliver(&friend, "Hello friend").await;
+    wait_for_messages(&me, 1).await;
+    wait_for_messages(&friend, 1).await;
+
+    let store = Store::open_in_memory().unwrap();
+    let id = store
+        .insert_account(&AccountConfig {
+            display_name: "Me".into(),
+            email: me.clone(),
+            provider: Provider::Custom,
+            username: me.clone(),
+            auth: AuthKind::Password,
+            imap: imap(),
+            smtp: smtp_server(),
+        })
+        .unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets.set(id, SecretKind::Password, &me).unwrap();
+    let creds = Arc::new(StoredCredentials::new(secrets, OAuthClients::default()));
+    let account = store.get_account(id).unwrap();
+    sync_account(&store, &ImapBackend, creds.as_ref(), &account, &SyncOptions::default()).await.unwrap();
+    let inbox = store.list_folders(id).unwrap().into_iter().find(|f| f.path == "INBOX").unwrap();
+    let original = store.list_messages(inbox.id, 10, 0).unwrap().remove(0);
+
+    let pool = rustle_engine::SessionPool::new(store.clone(), Arc::new(ImapBackend), creds.clone());
+    let draft = OutgoingDraft {
+        to: vec![friend.clone()],
+        subject: "Re: Question for you".into(),
+        body: "Here is my answer.".into(),
+        in_reply_to: original.message_id_header.clone(),
+        replying_to: Some(original.id),
+        ..Default::default()
+    };
+    pool.send(id, draft).await.unwrap();
+    pool.close_all().await;
+
+    wait_for_messages(&friend, 2).await;
+    let mut c = ImapConnection::connect(&imap(), &friend, &Credentials::Password(friend.clone())).await.unwrap();
+    c.examine("INBOX").await.unwrap();
+    let uids = c.all_uids().await.unwrap();
+    let headers = c.fetch_headers(&uids).await.unwrap();
+    let reply = headers.iter().find(|h| h.subject == "Re: Question for you").expect("reply arrived");
+    let raw = c.fetch_raw(reply.uid).await.unwrap().unwrap();
+    assert!(rustle_protocol::mime::parse_body(&raw).text.contains("Here is my answer."));
+    c.logout().await;
+
+    // The original is now marked answered on the server.
+    let mut c = ImapConnection::connect(&imap(), &me, &Credentials::Password(me.clone())).await.unwrap();
+    c.examine("INBOX").await.unwrap();
+    let flags = c.fetch_flags(&[original.uid]).await.unwrap();
+    assert!(flags[0].1.answered, "{flags:?}");
+    c.logout().await;
 }

@@ -1,10 +1,10 @@
 //! Sending mail over SMTP.
 
-use lettre::message::{Mailbox, header::ContentType};
+use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart, header::ContentType};
 use lettre::transport::smtp::authentication::{Credentials as SmtpCreds, Mechanism};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use rustle_accounts::Credentials;
-use rustle_domain::{Security, ServerConfig};
+use rustle_domain::{OutgoingAttachment, OutgoingDraft, Security, ServerConfig};
 use tracing::{info, instrument};
 
 use crate::ProtocolError;
@@ -26,6 +26,51 @@ pub fn build(d: &Draft<'_>) -> Result<Message, ProtocolError> {
         b = b.to(parse(to)?);
     }
     b.header(ContentType::TEXT_PLAIN).body(d.body.to_string()).map_err(|e| ProtocolError::Smtp(e.to_string()))
+}
+
+/// Build a full message from what the user wrote: recipients, threading headers, attachments.
+pub fn compose(
+    from_name: &str,
+    from_email: &str,
+    d: &OutgoingDraft,
+    attachments: &[OutgoingAttachment],
+) -> Result<Message, ProtocolError> {
+    let bad = |s: &str, e: &dyn std::fmt::Display| ProtocolError::Smtp(format!("bad address {s}: {e}"));
+    let from = from_email
+        .parse()
+        .map(|addr| Mailbox::new((!from_name.trim().is_empty()).then(|| from_name.trim().to_string()), addr))
+        .map_err(|e| bad(from_email, &e))?;
+    let mut b = Message::builder().from(from).subject(d.subject.trim()).message_id(None).date_now();
+    if d.to.is_empty() && d.cc.is_empty() {
+        return Err(ProtocolError::Smtp("no recipients".into()));
+    }
+    for to in &d.to {
+        b = b.to(to.parse::<Mailbox>().map_err(|e| bad(to, &e))?);
+    }
+    for cc in &d.cc {
+        b = b.cc(cc.parse::<Mailbox>().map_err(|e| bad(cc, &e))?);
+    }
+    if let Some(id) = &d.in_reply_to {
+        b = b.in_reply_to(id.clone());
+        let mut refs = d.references.clone();
+        if !refs.contains(id) {
+            refs.push(id.clone());
+        }
+        b = b.references(refs.join(" "));
+    }
+    let text = SinglePart::plain(d.body.replace("\r\n", "\n"));
+    let result = if attachments.is_empty() {
+        b.singlepart(text)
+    } else {
+        let mut mixed = MultiPart::mixed().singlepart(text);
+        for a in attachments {
+            let ct =
+                ContentType::parse(&a.mime).unwrap_or(ContentType::parse("application/octet-stream").expect("valid"));
+            mixed = mixed.singlepart(Attachment::new(a.filename.clone()).body(a.data.clone(), ct));
+        }
+        b.multipart(mixed)
+    };
+    result.map_err(|e| ProtocolError::Smtp(e.to_string()))
 }
 
 fn transport(
@@ -91,5 +136,56 @@ mod tests {
     #[test]
     fn rejects_bad_address() {
         assert!(build(&Draft { from: "not an address", to: &[], subject: "", body: "" }).is_err());
+    }
+
+    fn draft() -> OutgoingDraft {
+        OutgoingDraft {
+            to: vec!["Anna <anna@example.be>".into()],
+            cc: vec!["bart@example.com".into()],
+            subject: "Re: Plans".into(),
+            body: "Sounds good.\n\n> old text".into(),
+            in_reply_to: Some("<orig@example.be>".into()),
+            references: vec!["<first@example.be>".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn compose_sets_threading_and_recipients() {
+        let m = compose("Jeroen", "me@telenet.be", &draft(), &[]).unwrap();
+        let raw = String::from_utf8(m.formatted()).unwrap();
+        assert!(raw.contains("From: Jeroen <me@telenet.be>"), "{raw}");
+        assert!(raw.contains("Cc: bart@example.com"));
+        assert!(raw.contains("In-Reply-To: <orig@example.be>"));
+        assert!(raw.contains("References: <first@example.be> <orig@example.be>"));
+        assert!(raw.contains("Message-ID: <"));
+        assert!(raw.contains("Date: "));
+        let body = crate::mime::parse_body(raw.as_bytes());
+        assert!(body.text.contains("Sounds good."));
+    }
+
+    #[test]
+    fn compose_with_attachment_roundtrips() {
+        let att = OutgoingAttachment {
+            filename: "factuur.pdf".into(),
+            mime: "application/pdf".into(),
+            data: b"%PDF-1.4".to_vec(),
+        };
+        let m = compose("", "me@telenet.be", &draft(), &[att]).unwrap();
+        let raw = m.formatted();
+        let back = crate::mime::all_attachments(&raw);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].filename, "factuur.pdf");
+        assert_eq!(back[0].data, b"%PDF-1.4");
+    }
+
+    #[test]
+    fn compose_refuses_no_recipients_and_bad_addresses() {
+        let mut d = draft();
+        d.to.clear();
+        d.cc.clear();
+        assert!(compose("", "me@telenet.be", &d, &[]).is_err());
+        d.to = vec!["not an address".into()];
+        assert!(compose("", "me@telenet.be", &d, &[]).is_err());
     }
 }

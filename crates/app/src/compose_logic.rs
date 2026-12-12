@@ -1,0 +1,310 @@
+//! Filling in a new message, reply or forward. Plain Rust, no UI.
+
+use rustle_domain::{Address, MessageId, MessageSummary, OutgoingDraft};
+use rustle_protocol::mime::ThreadInfo;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposeKind {
+    New,
+    Reply,
+    ReplyAll,
+    Forward,
+}
+
+/// What the compose screen starts with.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Seed {
+    pub to: String,
+    pub cc: String,
+    pub subject: String,
+    pub body: String,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    pub replying_to: Option<MessageId>,
+    pub attachments_from: Option<MessageId>,
+    /// Names of attachments that will be sent along (forward).
+    pub attachment_names: Vec<String>,
+}
+
+/// "Re: Plans", without stacking "Re: Re:". Also recognises Dutch "Antw:" and "FW:".
+pub fn prefixed(prefix: &str, subject: &str) -> String {
+    let s = subject.trim();
+    let known = ["re:", "antw:", "aw:", "fwd:", "fw:", "doorst:"];
+    let lower = s.to_lowercase();
+    let wanted = prefix.to_lowercase();
+    if lower.starts_with(&wanted) || (wanted == "re:" && known[..3].iter().any(|k| lower.starts_with(k))) {
+        return s.to_string();
+    }
+    if s.is_empty() { prefix.to_string() } else { format!("{prefix} {s}") }
+}
+
+fn fmt(a: &Address) -> String {
+    match &a.name {
+        Some(n) if !n.trim().is_empty() => format!("{} <{}>", n.trim(), a.email),
+        _ => a.email.clone(),
+    }
+}
+
+/// The email inside "Name <email>" or a bare address, lowercased.
+pub fn email_of(entry: &str) -> String {
+    let e = entry.trim();
+    match (e.rfind('<'), e.rfind('>')) {
+        (Some(a), Some(b)) if a < b => e[a + 1..b].trim().to_lowercase(),
+        _ => e.to_lowercase(),
+    }
+}
+
+/// Split what the user typed in To/Cc into separate addresses. Commas inside quotes are kept.
+pub fn split_recipients(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for c in text.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                cur.push(c);
+            }
+            ',' | ';' | '\n' if !quoted => {
+                if !cur.trim().is_empty() {
+                    out.push(cur.trim().to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+fn join_unique(entries: Vec<String>, skip: &[String]) -> String {
+    let mut seen: Vec<String> = skip.iter().map(|s| s.to_lowercase()).collect();
+    let mut out = Vec::new();
+    for e in entries {
+        let key = email_of(&e);
+        if key.is_empty() || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        out.push(e);
+    }
+    out.join(", ")
+}
+
+fn quote(m: &MessageSummary, original_text: &str) -> String {
+    let who = m.from.as_ref().map(fmt).unwrap_or_else(|| "someone".into());
+    let when = chrono::DateTime::from_timestamp(m.date, 0)
+        .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default();
+    let mut out = format!("\n\nOn {when}, {who} wrote:\n");
+    for line in original_text.trim_end().lines() {
+        if line.is_empty() {
+            out.push_str(">\n");
+        } else {
+            out.push_str("> ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn forward_block(m: &MessageSummary, original_text: &str) -> String {
+    let from = m.from.as_ref().map(fmt).unwrap_or_default();
+    let to = m.to.iter().map(fmt).collect::<Vec<_>>().join(", ");
+    let date = chrono::DateTime::from_timestamp(m.date, 0)
+        .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default();
+    format!(
+        "\n\n---------- Forwarded message ----------\nFrom: {from}\nDate: {date}\nSubject: {}\nTo: {to}\n\n{}\n",
+        m.subject,
+        original_text.trim_end()
+    )
+}
+
+/// Fill in a reply or forward of `m`. `me` is the sending account's address, left out of reply-all.
+pub fn seed(
+    kind: ComposeKind,
+    m: Option<&MessageSummary>,
+    original_text: &str,
+    thread: &ThreadInfo,
+    attachment_names: Vec<String>,
+    me: &str,
+) -> Seed {
+    let Some(m) = m.filter(|_| kind != ComposeKind::New) else { return Seed::default() };
+    let me = [me.to_lowercase()];
+    let in_reply_to = thread.message_id.clone().or_else(|| m.message_id_header.clone());
+    match kind {
+        ComposeKind::New => Seed::default(),
+        ComposeKind::Reply | ComposeKind::ReplyAll => {
+            let reply_target: Vec<String> =
+                if thread.reply_to.is_empty() { m.from.iter().map(fmt).collect() } else { thread.reply_to.clone() };
+            let (to, cc) = if kind == ComposeKind::ReplyAll {
+                let mut to = reply_target.clone();
+                to.extend(m.to.iter().map(fmt));
+                let to_line = join_unique(to, &me);
+                let mut skip: Vec<String> = me.to_vec();
+                skip.extend(split_recipients(&to_line).iter().map(|e| email_of(e)));
+                (to_line, join_unique(thread.cc.clone(), &skip))
+            } else {
+                (join_unique(reply_target, &[]), String::new())
+            };
+            Seed {
+                to,
+                cc,
+                subject: prefixed("Re:", &m.subject),
+                body: quote(m, original_text),
+                in_reply_to,
+                references: thread.references.clone(),
+                replying_to: Some(m.id),
+                ..Default::default()
+            }
+        }
+        ComposeKind::Forward => Seed {
+            subject: prefixed("Fwd:", &m.subject),
+            body: forward_block(m, original_text),
+            attachments_from: (!attachment_names.is_empty()).then_some(m.id),
+            attachment_names,
+            ..Default::default()
+        },
+    }
+}
+
+/// Turn the compose fields into a draft, or say what's wrong.
+pub fn to_draft(seed: &Seed, to: &str, cc: &str, subject: &str, body: &str) -> Result<OutgoingDraft, String> {
+    let to = split_recipients(to);
+    let cc = split_recipients(cc);
+    if to.is_empty() && cc.is_empty() {
+        return Err("Add at least one recipient.".into());
+    }
+    if let Some(bad) = to.iter().chain(&cc).find(|e| {
+        let addr = email_of(e);
+        !matches!(addr.split_once('@'), Some((u, d)) if !u.is_empty() && !d.is_empty() && !addr.contains(' '))
+    }) {
+        return Err(format!("\"{bad}\" is not an email address."));
+    }
+    Ok(OutgoingDraft {
+        to,
+        cc,
+        subject: subject.trim().to_string(),
+        body: body.to_string(),
+        in_reply_to: seed.in_reply_to.clone(),
+        references: seed.references.clone(),
+        replying_to: seed.replying_to,
+        attachments_from: seed.attachments_from,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use rustle_domain::{FolderId, MessageId};
+
+    use super::*;
+
+    fn original() -> MessageSummary {
+        MessageSummary {
+            id: MessageId(7),
+            folder_id: FolderId(1),
+            uid: 1,
+            subject: "Plans for Saturday".into(),
+            from: Some(Address { name: Some("Anna".into()), email: "anna@example.be".into() }),
+            to: vec![
+                Address { name: None, email: "me@telenet.be".into() },
+                Address { name: Some("Bart".into()), email: "bart@example.com".into() },
+            ],
+            date: 1_797_000_000,
+            flags: Default::default(),
+            size: 1,
+            message_id_header: Some("<p1@example.be>".into()),
+        }
+    }
+
+    #[test]
+    fn subjects_dont_stack() {
+        assert_eq!(prefixed("Re:", "Plans"), "Re: Plans");
+        assert_eq!(prefixed("Re:", "RE: Plans"), "RE: Plans");
+        assert_eq!(prefixed("Re:", "Antw: Plans"), "Antw: Plans");
+        assert_eq!(prefixed("Fwd:", "Re: Plans"), "Fwd: Re: Plans");
+        assert_eq!(prefixed("Fwd:", "Fwd: Plans"), "Fwd: Plans");
+        assert_eq!(prefixed("Re:", ""), "Re:");
+    }
+
+    #[test]
+    fn reply_goes_to_sender_and_quotes() {
+        let s = seed(
+            ComposeKind::Reply,
+            Some(&original()),
+            "See you there.\n\nAnna",
+            &ThreadInfo::default(),
+            vec![],
+            "me@telenet.be",
+        );
+        assert_eq!(s.to, "Anna <anna@example.be>");
+        assert_eq!(s.cc, "");
+        assert_eq!(s.subject, "Re: Plans for Saturday");
+        assert!(s.body.contains("Anna <anna@example.be> wrote:\n> See you there.\n>\n> Anna"), "{}", s.body);
+        assert!(s.body.starts_with("\n\n"), "room to type above the quote");
+        assert_eq!(s.in_reply_to.as_deref(), Some("<p1@example.be>"));
+        assert_eq!(s.replying_to, Some(MessageId(7)));
+    }
+
+    #[test]
+    fn reply_respects_reply_to() {
+        let t = ThreadInfo { reply_to: vec!["List <list@x.be>".into()], ..Default::default() };
+        let s = seed(ComposeKind::Reply, Some(&original()), "", &t, vec![], "me@telenet.be");
+        assert_eq!(s.to, "List <list@x.be>");
+    }
+
+    #[test]
+    fn reply_all_skips_me_and_duplicates() {
+        let t = ThreadInfo {
+            message_id: Some("<p1@example.be>".into()),
+            references: vec!["<p0@example.be>".into()],
+            cc: vec!["ME@telenet.be".into(), "carla@example.org".into(), "bart@example.com".into()],
+            ..Default::default()
+        };
+        let s = seed(ComposeKind::ReplyAll, Some(&original()), "", &t, vec![], "me@telenet.be");
+        assert_eq!(s.to, "Anna <anna@example.be>, Bart <bart@example.com>");
+        assert_eq!(s.cc, "carla@example.org");
+        assert_eq!(s.references, vec!["<p0@example.be>"]);
+    }
+
+    #[test]
+    fn forward_keeps_attachments_and_original() {
+        let s = seed(
+            ComposeKind::Forward,
+            Some(&original()),
+            "Hello",
+            &ThreadInfo::default(),
+            vec!["a.pdf".into()],
+            "me@telenet.be",
+        );
+        assert_eq!(s.to, "");
+        assert_eq!(s.subject, "Fwd: Plans for Saturday");
+        assert!(
+            s.body.contains("Forwarded message")
+                && s.body.contains("From: Anna <anna@example.be>")
+                && s.body.contains("Hello")
+        );
+        assert_eq!(s.attachments_from, Some(MessageId(7)));
+        let none = seed(ComposeKind::Forward, Some(&original()), "", &ThreadInfo::default(), vec![], "me@telenet.be");
+        assert_eq!(none.attachments_from, None);
+    }
+
+    #[test]
+    fn recipients_are_split_and_checked() {
+        assert_eq!(
+            split_recipients("\"Peeters, Sarah\" <s@x.be>; b@y.be,  , c@z.be"),
+            vec!["\"Peeters, Sarah\" <s@x.be>", "b@y.be", "c@z.be"]
+        );
+        let seed = Seed::default();
+        assert!(to_draft(&seed, "", "", "s", "b").unwrap_err().contains("recipient"));
+        assert!(to_draft(&seed, "anna", "", "s", "b").unwrap_err().contains("anna"));
+        let d = to_draft(&seed, "a@x.be, B <b@y.be>", "c@z.be", " Hi ", "body").unwrap();
+        assert_eq!(d.to, vec!["a@x.be", "B <b@y.be>"]);
+        assert_eq!(d.subject, "Hi");
+    }
+}

@@ -16,6 +16,8 @@ use rustle_telemetry::{LogBuffer, LogEntry};
 use tracing::Level;
 
 use crate::account_form::{AccountForm, FormEvent, Mode};
+use crate::compose::{ComposeEvent, ComposeView, Sender};
+use crate::compose_logic::{ComposeKind, seed};
 use crate::layout::{HANDLE, Layout, LayoutFile};
 use crate::link::EngineLink;
 use crate::state::{BodyView, MailState, Status};
@@ -34,7 +36,11 @@ actions!(
         NextFolder,
         PrevFolder,
         ToggleRead,
-        ToggleFlag
+        ToggleFlag,
+        NewMessage,
+        Reply,
+        ReplyAll,
+        Forward
     ]
 );
 
@@ -44,19 +50,25 @@ const STATUS_BAR_H: f32 = 24.0;
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some("MailView");
+    // Plain letters must not fire while typing in a text field.
+    let letters = Some("MailView && !TextInput && !TextArea");
     vec![
         KeyBinding::new("f5", SyncAll, ctx),
         KeyBinding::new("ctrl-`", ToggleActivity, ctx),
         KeyBinding::new("down", SelectNext, ctx),
-        KeyBinding::new("j", SelectNext, ctx),
+        KeyBinding::new("j", SelectNext, letters),
         KeyBinding::new("up", SelectPrev, ctx),
-        KeyBinding::new("k", SelectPrev, ctx),
+        KeyBinding::new("k", SelectPrev, letters),
         KeyBinding::new("home", SelectFirst, ctx),
         KeyBinding::new("end", SelectLast, ctx),
         KeyBinding::new("alt-down", NextFolder, ctx),
         KeyBinding::new("alt-up", PrevFolder, ctx),
-        KeyBinding::new("u", ToggleRead, ctx),
-        KeyBinding::new("f", ToggleFlag, ctx),
+        KeyBinding::new("u", ToggleRead, letters),
+        KeyBinding::new("f", ToggleFlag, letters),
+        KeyBinding::new("ctrl-n", NewMessage, ctx),
+        KeyBinding::new("ctrl-r", Reply, ctx),
+        KeyBinding::new("ctrl-shift-r", ReplyAll, ctx),
+        KeyBinding::new("ctrl-f", Forward, ctx),
         KeyBinding::new("ctrl-q", Quit, None),
     ]
 }
@@ -90,6 +102,8 @@ pub struct MailView {
     focus: FocusHandle,
     form: Option<Entity<AccountForm>>,
     _form_sub: Option<Subscription>,
+    compose: Option<Entity<ComposeView>>,
+    _compose_sub: Option<Subscription>,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
     pending_focus: Option<FocusHandle>,
 }
@@ -108,6 +122,7 @@ impl MailView {
                 let alive = this.update(cx, |view, cx| {
                     view.state.apply_event(&event);
                     view.form_sees(&event, cx);
+                    view.compose_sees(&event, cx);
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -154,6 +169,8 @@ impl MailView {
             focus: cx.focus_handle(),
             form: None,
             _form_sub: None,
+            compose: None,
+            _compose_sub: None,
             pending_focus: None,
         }
     }
@@ -201,6 +218,95 @@ impl MailView {
             Event::AccountSetupFailed { error, .. } => form.update(cx, |f, cx| f.set_error(error.clone(), cx)),
             _ => {}
         }
+    }
+
+    /// Open the compose screen for a new message, or a reply/forward of the selected one.
+    pub fn start_compose(&mut self, kind: ComposeKind, cx: &mut Context<Self>) {
+        if self.compose.is_some() {
+            return;
+        }
+        let senders: Vec<Sender> = self
+            .state
+            .accounts
+            .iter()
+            .map(|t| Sender {
+                account: t.account.id,
+                name: t.account.config.display_name.clone(),
+                email: t.account.config.email.clone(),
+            })
+            .collect();
+        let message = self.state.selected().cloned();
+        if kind != ComposeKind::New && message.is_none() {
+            return;
+        }
+        let owner = |folder| self.state.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder));
+        let account = message
+            .as_ref()
+            .and_then(|m| owner(m.folder_id))
+            .or_else(|| self.state.selected_folder.and_then(owner))
+            .or(self.state.accounts.first())
+            .map(|t| t.account.id);
+        let Some(account) = account else {
+            self.state.status = Status::Error("Add an account first.".into());
+            cx.notify();
+            return;
+        };
+        let me = senders.iter().find(|s| s.account == account).map(|s| s.email.clone()).unwrap_or_default();
+        let raw = message.as_ref().and_then(|m| self.state.store().get_body(m.id).ok().flatten());
+        let (text, names) = match &raw {
+            Some(r) => {
+                let b = rustle_protocol::mime::parse_body(r);
+                (b.text, b.attachments.into_iter().map(|a| a.filename).collect())
+            }
+            None => (String::new(), Vec::new()),
+        };
+        let thread = raw.as_deref().map(rustle_protocol::mime::thread_info).unwrap_or_default();
+        let seed = seed(kind, message.as_ref(), &text, &thread, names, &me);
+        tracing::info!(?kind, %account, "compose opened");
+        let view = cx.new(|cx| ComposeView::new(kind, seed, senders, account, cx));
+        self._compose_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &ComposeEvent, cx| match ev {
+            ComposeEvent::Send(cmd) => this.engine.send(cmd.clone()),
+            ComposeEvent::Discard => this.close_compose(cx),
+        }));
+        self.pending_focus = Some(view.read(cx).first_field(cx));
+        self.compose = Some(view);
+        cx.notify();
+    }
+
+    fn close_compose(&mut self, cx: &mut Context<Self>) {
+        self.compose = None;
+        self._compose_sub = None;
+        self.pending_focus = Some(self.focus.clone());
+        cx.notify();
+    }
+
+    fn compose_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
+        use rustle_engine::Event;
+        let Some(view) = self.compose.clone() else { return };
+        if !view.read(cx).busy {
+            return;
+        }
+        match event {
+            Event::MessageSent { .. } => self.close_compose(cx),
+            Event::SendFailed { error, .. } => view.update(cx, |v, cx| v.set_error(error.clone(), cx)),
+            _ => {}
+        }
+    }
+
+    fn new_message(&mut self, _: &NewMessage, _: &mut Window, cx: &mut Context<Self>) {
+        self.start_compose(ComposeKind::New, cx);
+    }
+
+    fn reply(&mut self, _: &Reply, _: &mut Window, cx: &mut Context<Self>) {
+        self.start_compose(ComposeKind::Reply, cx);
+    }
+
+    fn reply_all(&mut self, _: &ReplyAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.start_compose(ComposeKind::ReplyAll, cx);
+    }
+
+    fn forward(&mut self, _: &Forward, _: &mut Window, cx: &mut Context<Self>) {
+        self.start_compose(ComposeKind::Forward, cx);
     }
 
     fn open_account(&mut self, account: rustle_domain::AccountId, cx: &mut Context<Self>) {
@@ -350,6 +456,11 @@ impl MailView {
             )
             .child(div().text_color(Theme::muted()).child(self.folder_title()))
             .child(div().flex_1())
+            .child(
+                hint_button("new-message", "New", "Ctrl N")
+                    .debug_selector(|| "new-message".into())
+                    .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::New, cx))),
+            )
             .child(
                 hint_button("sync", "Sync", "F5")
                     .on_click(cx.listener(|this, _, w, cx| this.sync_all(&SyncAll, w, cx))),
@@ -529,7 +640,14 @@ impl MailView {
             })
     }
 
-    fn render_reading_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_reading_pane(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        match &self.compose {
+            Some(c) => div().flex().flex_col().flex_1().min_w_0().h_full().child(c.clone()).into_any_element(),
+            None => self.render_message_pane(cx).into_any_element(),
+        }
+    }
+
+    fn render_message_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pane = div().id("reading").flex().flex_col().flex_1().min_w_0().h_full().overflow_y_scroll();
         let Some(m) = self.state.selected() else {
             return pane.items_center().justify_center().text_sm().text_color(Theme::muted()).child("Select a message");
@@ -624,6 +742,21 @@ impl MailView {
             .flex()
             .gap_2()
             .text_xs()
+            .child(
+                hint_button("reply", "Reply", "Ctrl R")
+                    .debug_selector(|| "reply".into())
+                    .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::Reply, cx))),
+            )
+            .child(
+                hint_button("reply-all", "Reply all", "")
+                    .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::ReplyAll, cx))),
+            )
+            .child(
+                hint_button("forward", "Forward", "Ctrl F")
+                    .debug_selector(|| "forward".into())
+                    .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::Forward, cx))),
+            )
+            .child(div().w(px(10.)))
             .child(
                 hint_button("toggle-read", if m.flags.seen { "Mark unread" } else { "Mark read" }, "U")
                     .debug_selector(|| "toggle-read".into())
@@ -935,6 +1068,10 @@ impl Render for MailView {
             .on_action(cx.listener(Self::prev_folder))
             .on_action(cx.listener(Self::toggle_read))
             .on_action(cx.listener(Self::toggle_flag))
+            .on_action(cx.listener(Self::new_message))
+            .on_action(cx.listener(Self::reply))
+            .on_action(cx.listener(Self::reply_all))
+            .on_action(cx.listener(Self::forward))
             .on_drag_move(cx.listener(Self::on_resize))
             .flex()
             .flex_col()
@@ -1023,6 +1160,8 @@ mod tests {
             cx.bind_keys(key_bindings());
             cx.bind_keys(crate::input::key_bindings());
             cx.bind_keys(crate::account_form::key_bindings());
+            cx.bind_keys(crate::compose::key_bindings());
+            cx.bind_keys(crate::textarea::key_bindings());
         });
         let (view, cx) =
             cx.add_window_view(move |_, cx| MailView::new(store, link, LogBuffer::new(50), LayoutFile::default(), cx));
@@ -1329,5 +1468,123 @@ mod tests {
         assert!(rec.take().is_empty(), "first click only asks to confirm");
         cx.simulate_click(remove, Modifiers::none());
         assert_eq!(rec.take(), vec![Command::RemoveAccount(id)]);
+    }
+
+    fn compose_of(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Option<Entity<ComposeView>> {
+        view.read_with(cx, |v, _| v.compose.clone())
+    }
+
+    #[gpui::test]
+    fn write_and_send_a_new_message(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        let new = center(cx, "new-message");
+        cx.simulate_click(new, Modifiers::none());
+        assert!(compose_of(&view, cx).is_some());
+        cx.simulate_input("anna@example.be");
+        cx.simulate_keystrokes("tab tab");
+        cx.simulate_input("Hi");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("Hello");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("there, see you");
+        cx.simulate_keystrokes("ctrl-enter");
+        match &rec.take()[..] {
+            [Command::Send { draft, .. }] => {
+                assert_eq!(draft.to, vec!["anna@example.be"]);
+                assert_eq!(draft.subject, "Hi");
+                assert_eq!(draft.body, "Hello\nthere, see you");
+                assert_eq!(draft.replying_to, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+        rec.events.try_send(Event::MessageSent { account, saved_copy: true }).unwrap();
+        cx.run_until_parked();
+        assert!(compose_of(&view, cx).is_none(), "compose closes once sent");
+    }
+
+    #[gpui::test]
+    fn typing_in_compose_does_not_trigger_mail_shortcuts(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_keystrokes("down");
+        rec.take();
+        let before = view.read_with(cx, |v, _| (v.state.selected_message, v.state.selected().unwrap().flags));
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_input("ufjk");
+        cx.simulate_keystrokes("tab tab tab");
+        cx.simulate_input("ufjk");
+        let after = view.read_with(cx, |v, _| (v.state.selected_message, v.state.selected().unwrap().flags));
+        assert_eq!(before, after);
+        assert!(rec.take().is_empty());
+        let (to, _, _, body) = compose_of(&view, cx).unwrap().read_with(cx, |c, cx| c.fields(cx));
+        assert_eq!((to.as_str(), body.as_str()), ("ufjk", "ufjk"));
+    }
+
+    #[gpui::test]
+    fn reply_quotes_and_threads(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+        view.read_with(cx, |v, _| v.state.store().save_body(id, RAW_WITH_ATTACHMENT).unwrap());
+        cx.simulate_keystrokes("down");
+        rec.take();
+        cx.simulate_keystrokes("ctrl-r");
+        let compose = compose_of(&view, cx).expect("reply opened");
+        let (to, _, subject, body) = compose.read_with(cx, |c, cx| c.fields(cx));
+        assert_eq!(to, "Anna <anna@example.be>");
+        assert_eq!(subject, "Re: Subject 30");
+        assert!(body.contains("> See attached."), "{body}");
+        cx.simulate_input("Thanks!");
+        let body = compose.read_with(cx, |c, cx| c.fields(cx).3);
+        assert!(body.starts_with("Thanks!\n\nOn "), "cursor starts above the quote: {body:?}");
+        cx.simulate_keystrokes("ctrl-enter");
+        match &rec.take()[..] {
+            [Command::Send { draft, .. }] => assert_eq!(draft.replying_to, Some(id)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn forward_sends_attachments_along(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+        view.read_with(cx, |v, _| v.state.store().save_body(id, RAW_WITH_ATTACHMENT).unwrap());
+        cx.simulate_keystrokes("down");
+        rec.take();
+        let fwd = center(cx, "forward");
+        cx.simulate_click(fwd, Modifiers::none());
+        cx.simulate_input("bookkeeper@example.be");
+        cx.simulate_keystrokes("ctrl-enter");
+        match &rec.take()[..] {
+            [Command::Send { draft, .. }] => {
+                assert_eq!(draft.subject, "Fwd: Subject 30");
+                assert_eq!(draft.attachments_from, Some(id));
+                assert!(draft.body.contains("Forwarded message"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn failed_send_keeps_the_message_and_discard_asks_first(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_keystrokes("ctrl-enter");
+        assert!(cx.debug_bounds("compose-error").is_some(), "no recipient is caught locally");
+        assert!(rec.take().is_empty());
+        cx.simulate_input("anna@example.be");
+        cx.simulate_keystrokes("ctrl-enter");
+        assert_eq!(rec.take().len(), 1);
+        let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+        rec.events.try_send(Event::SendFailed { account, error: "smtp said no".into() }).unwrap();
+        cx.run_until_parked();
+        let compose = compose_of(&view, cx).expect("still open");
+        compose.read_with(cx, |c, _| {
+            assert!(!c.busy);
+            assert_eq!(c.error.as_deref(), Some("smtp said no"));
+        });
+        cx.simulate_keystrokes("escape");
+        assert!(compose_of(&view, cx).is_some(), "first Esc only asks");
+        cx.simulate_keystrokes("escape");
+        assert!(compose_of(&view, cx).is_none());
     }
 }

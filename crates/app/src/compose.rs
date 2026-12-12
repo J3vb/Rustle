@@ -1,0 +1,332 @@
+//! The compose screen: new message, reply, reply all, forward. Shown in the reading pane.
+
+use gpui::prelude::*;
+use gpui::{
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString, Subscription,
+    Window, actions, div, px,
+};
+use rustle_domain::AccountId;
+use rustle_engine::Command;
+
+use crate::account_form::button;
+use crate::compose_logic::{ComposeKind, Seed, to_draft};
+use crate::input::{Changed, TextInput};
+use crate::textarea::TextArea;
+use crate::theme::Theme;
+
+actions!(compose, [SendMessage, DiscardMessage, NextField, PrevField]);
+
+pub fn key_bindings() -> Vec<KeyBinding> {
+    let ctx = Some("Compose");
+    vec![
+        KeyBinding::new("ctrl-enter", SendMessage, ctx),
+        KeyBinding::new("escape", DiscardMessage, ctx),
+        KeyBinding::new("tab", NextField, ctx),
+        KeyBinding::new("shift-tab", PrevField, ctx),
+    ]
+}
+
+/// An account that can send: id, name and address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sender {
+    pub account: AccountId,
+    pub name: String,
+    pub email: String,
+}
+
+pub enum ComposeEvent {
+    Send(Command),
+    Discard,
+}
+
+pub struct ComposeView {
+    pub kind: ComposeKind,
+    senders: Vec<Sender>,
+    sender_ix: usize,
+    seed: Seed,
+    to: Entity<TextInput>,
+    cc: Entity<TextInput>,
+    subject: Entity<TextInput>,
+    body: Entity<TextArea>,
+    pub busy: bool,
+    pub error: Option<String>,
+    confirm_discard: bool,
+    focus: FocusHandle,
+    _subs: Vec<Subscription>,
+}
+
+impl EventEmitter<ComposeEvent> for ComposeView {}
+
+impl ComposeView {
+    pub fn new(kind: ComposeKind, seed: Seed, senders: Vec<Sender>, sender: AccountId, cx: &mut Context<Self>) -> Self {
+        let to = cx.new(|cx| TextInput::new("Recipients, separated by commas", 1, cx));
+        let cc = cx.new(|cx| TextInput::new("", 2, cx));
+        let subject = cx.new(|cx| TextInput::new("Subject", 3, cx));
+        let body = cx.new(|cx| TextArea::new("Write your message", 4, cx));
+        to.update(cx, |i, cx| i.set_text(seed.to.clone(), cx));
+        cc.update(cx, |i, cx| i.set_text(seed.cc.clone(), cx));
+        subject.update(cx, |i, cx| i.set_text(seed.subject.clone(), cx));
+        body.update(cx, |a, cx| a.set_text(seed.body.clone(), 0, cx));
+        let mut subs = Vec::new();
+        for field in [&to, &cc, &subject] {
+            subs.push(cx.subscribe(field, |this: &mut Self, _, _: &Changed, cx| this.touched(cx)));
+        }
+        subs.push(cx.subscribe(&body, |this: &mut Self, _, _: &Changed, cx| this.touched(cx)));
+        let sender_ix = senders.iter().position(|s| s.account == sender).unwrap_or(0);
+        Self {
+            kind,
+            senders,
+            sender_ix,
+            seed,
+            to,
+            cc,
+            subject,
+            body,
+            busy: false,
+            error: None,
+            confirm_discard: false,
+            focus: cx.focus_handle(),
+            _subs: subs,
+        }
+    }
+
+    fn touched(&mut self, cx: &mut Context<Self>) {
+        self.confirm_discard = false;
+        cx.notify();
+    }
+
+    /// True once the user changed anything from how the screen started.
+    pub fn is_edited(&self, cx: &App) -> bool {
+        let s = &self.seed;
+        self.fields(cx) != (s.to.clone(), s.cc.clone(), s.subject.clone(), s.body.clone())
+    }
+
+    /// Where the cursor goes first: the body for replies, To otherwise.
+    pub fn first_field(&self, cx: &App) -> FocusHandle {
+        match self.kind {
+            ComposeKind::Reply | ComposeKind::ReplyAll => self.body.read(cx).focus_handle(cx),
+            _ => self.to.read(cx).focus_handle(cx),
+        }
+    }
+
+    pub fn sender(&self) -> Option<&Sender> {
+        self.senders.get(self.sender_ix)
+    }
+
+    pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.busy = false;
+        self.error = Some(error);
+        cx.notify();
+    }
+
+    pub fn fields(&self, cx: &App) -> (String, String, String, String) {
+        (
+            self.to.read(cx).text().to_string(),
+            self.cc.read(cx).text().to_string(),
+            self.subject.read(cx).text().to_string(),
+            self.body.read(cx).text().to_string(),
+        )
+    }
+
+    pub fn send(&mut self, _: &SendMessage, _: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(sender) = self.sender().cloned() else {
+            return self.set_error("Add an account first.".into(), cx);
+        };
+        let (to, cc, subject, body) = self.fields(cx);
+        match to_draft(&self.seed, &to, &cc, &subject, &body) {
+            Ok(draft) => {
+                self.busy = true;
+                self.error = None;
+                cx.emit(ComposeEvent::Send(Command::Send { account: sender.account, draft }));
+                cx.notify();
+            }
+            Err(e) => self.set_error(e, cx),
+        }
+    }
+
+    pub fn discard(&mut self, _: &DiscardMessage, _: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if self.is_edited(cx) && !self.confirm_discard {
+            self.confirm_discard = true;
+            cx.notify();
+            return;
+        }
+        cx.emit(ComposeEvent::Discard);
+    }
+
+    fn next_sender(&mut self, cx: &mut Context<Self>) {
+        if !self.senders.is_empty() {
+            self.sender_ix = (self.sender_ix + 1) % self.senders.len();
+            cx.notify();
+        }
+    }
+
+    fn next_field(&mut self, _: &NextField, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_next(cx);
+    }
+
+    fn prev_field(&mut self, _: &PrevField, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_prev(cx);
+    }
+
+    fn title(&self) -> &'static str {
+        match self.kind {
+            ComposeKind::New => "New message",
+            ComposeKind::Reply => "Reply",
+            ComposeKind::ReplyAll => "Reply all",
+            ComposeKind::Forward => "Forward",
+        }
+    }
+}
+
+fn row(label: &'static str, field: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(div().w(px(56.)).flex_none().text_xs().text_color(Theme::muted()).child(label))
+        .child(div().flex_1().min_w_0().child(field))
+}
+
+impl Render for ComposeView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let from = self
+            .sender()
+            .map(|s| {
+                if s.name.is_empty() || s.name == s.email {
+                    s.email.clone()
+                } else {
+                    format!("{} <{}>", s.name, s.email)
+                }
+            })
+            .unwrap_or_else(|| "(no account)".into());
+        let many = self.senders.len() > 1;
+
+        let mut fields = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_2()
+            .px(px(20.))
+            .py(px(14.))
+            .border_b_1()
+            .border_color(Theme::border())
+            .child(row(
+                "From",
+                div()
+                    .id("compose-from")
+                    .debug_selector(|| "compose-from".into())
+                    .text_sm()
+                    .text_color(Theme::text())
+                    .when(many, |d| d.cursor_pointer().hover(|s| s.text_color(Theme::bright())))
+                    .on_click(cx.listener(|t, _, _, cx| t.next_sender(cx)))
+                    .child(if many { format!("{from}  ▾") } else { from }),
+            ))
+            .child(row("To", self.to.clone()))
+            .child(row("Cc", self.cc.clone()))
+            .child(row("Subject", self.subject.clone()));
+        if !self.seed.attachment_names.is_empty() {
+            let mut chips = div().flex().flex_wrap().gap_2();
+            for name in &self.seed.attachment_names {
+                chips = chips.child(
+                    div()
+                        .h(px(24.))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(Theme::border())
+                        .bg(Theme::sidebar())
+                        .text_xs()
+                        .child(name.clone()),
+                );
+            }
+            fields = fields.child(row("Attached", chips));
+        }
+
+        let mut footer = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .h(px(52.))
+            .px(px(20.))
+            .border_t_1()
+            .border_color(Theme::border())
+            .child(
+                button("compose-send", if self.busy { "Sending…" } else { "Send" }, true)
+                    .when(self.busy, |d| d.opacity(0.6))
+                    .on_click(cx.listener(|t, _, w, cx| t.send(&SendMessage, w, cx))),
+            )
+            .child(div().font_family(Theme::mono_family()).text_xs().text_color(Theme::muted()).child("Ctrl+Enter"))
+            .child(div().flex_1());
+        if let Some(err) = &self.error {
+            footer = footer.child(
+                div()
+                    .debug_selector(|| "compose-error".into())
+                    .text_xs()
+                    .text_color(Theme::error())
+                    .truncate()
+                    .child(err.clone()),
+            );
+        }
+        footer = footer.child(
+            button("compose-discard", if self.confirm_discard { "Discard? Press again" } else { "Discard" }, false)
+                .when(self.confirm_discard, |d| d.text_color(Theme::error()))
+                .on_click(cx.listener(|t, _, w, cx| t.discard(&DiscardMessage, w, cx))),
+        );
+
+        div()
+            .id("compose")
+            .key_context("Compose")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::send))
+            .on_action(cx.listener(Self::discard))
+            .on_action(cx.listener(Self::next_field))
+            .on_action(cx.listener(Self::prev_field))
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(36.))
+                    .px(px(20.))
+                    .border_b_1()
+                    .border_color(Theme::border())
+                    .text_sm()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Theme::bright())
+                            .child(SharedString::from(self.title())),
+                    ),
+            )
+            .child(fields)
+            .child(
+                div()
+                    .id("compose-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(20.))
+                    .py(px(14.))
+                    .child(self.body.clone()),
+            )
+            .child(footer)
+    }
+}
+
+impl Focusable for ComposeView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}

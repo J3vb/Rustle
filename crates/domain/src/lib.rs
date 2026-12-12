@@ -422,3 +422,33 @@ mod secret_tests {
         assert_eq!(s.expose(), "hunter2");
     }
 }
+
+/// A message the user wrote, ready to send.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OutgoingDraft {
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    /// Message-ID of the message being answered, for threading.
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    /// Mark this message as answered once sent.
+    pub replying_to: Option<MessageId>,
+    /// Send along the attachments of this (forwarded) message.
+    pub attachments_from: Option<MessageId>,
+}
+
+/// A file to attach to an outgoing message.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OutgoingAttachment {
+    pub filename: String,
+    pub mime: String,
+    pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for OutgoingAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OutgoingAttachment({}, {}, {} bytes)", self.filename, self.mime, self.data.len())
+    }
+}

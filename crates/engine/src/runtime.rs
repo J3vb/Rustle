@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use rustle_accounts::{Authorizer, CredentialSource, SecretStore};
-use rustle_domain::{AccountConfig, AccountId, Flags, MessageId, Secret};
+use rustle_domain::{AccountConfig, AccountId, Flags, MessageId, OutgoingDraft, Secret};
 use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
 
@@ -38,6 +38,10 @@ pub enum Command {
         password: Option<Secret>,
     },
     RemoveAccount(AccountId),
+    Send {
+        account: AccountId,
+        draft: OutgoingDraft,
+    },
     Shutdown,
 }
 
@@ -83,6 +87,14 @@ pub enum Event {
     /// Adding an account or signing in did not work. `error` is meant for the user.
     AccountSetupFailed {
         account: Option<AccountId>,
+        error: String,
+    },
+    MessageSent {
+        account: AccountId,
+        saved_copy: bool,
+    },
+    SendFailed {
+        account: AccountId,
         error: String,
     },
 }
@@ -242,6 +254,22 @@ impl Engine {
                         Err(e) => Event::AccountSetupFailed { account: Some(account), error: e.to_string() },
                     };
                     let _ = self.events.send(ev).await;
+                }
+                Command::Send { account, draft } => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        match me.pool.send(account, draft).await {
+                            Ok(report) => {
+                                let _ =
+                                    me.events.send(Event::MessageSent { account, saved_copy: report.saved_copy }).await;
+                                me.clone().spawn_sync(account);
+                            }
+                            Err(e) => {
+                                warn!(%account, error = %e, "send failed");
+                                let _ = me.events.send(Event::SendFailed { account, error: e.to_string() }).await;
+                            }
+                        }
+                    });
                 }
                 Command::FetchBody(message) => {
                     let me = self.clone();

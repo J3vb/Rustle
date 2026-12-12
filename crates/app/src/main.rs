@@ -7,10 +7,13 @@
 
 mod account_form;
 mod attachments;
+mod compose;
+mod compose_logic;
 mod input;
 mod layout;
 mod link;
 mod state;
+mod textarea;
 mod theme;
 mod view;
 
@@ -55,6 +58,8 @@ fn main() -> Result<()> {
         cx.bind_keys(key_bindings());
         cx.bind_keys(input::key_bindings());
         cx.bind_keys(account_form::key_bindings());
+        cx.bind_keys(compose::key_bindings());
+        cx.bind_keys(textarea::key_bindings());
         cx.on_action(|_: &Quit, cx| cx.quit());
 
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);

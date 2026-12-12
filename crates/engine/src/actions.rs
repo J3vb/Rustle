@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rustle_accounts::CredentialSource;
-use rustle_domain::{AccountId, Flags, MessageId, MessageLocation};
+use rustle_domain::{AccountId, Flags, FolderRole, MessageId, MessageLocation, OutgoingDraft, Provider};
 use rustle_storage::Store;
 use tokio::sync::Mutex;
 use tracing::{Instrument, debug, info, info_span, warn};
@@ -27,6 +27,7 @@ pub struct SessionPool {
 pub struct FlagChange {
     pub seen: Option<bool>,
     pub flagged: Option<bool>,
+    pub answered: Option<bool>,
 }
 
 impl FlagChange {
@@ -37,12 +38,15 @@ impl FlagChange {
         if let Some(v) = self.flagged {
             f.flagged = v;
         }
+        if let Some(v) = self.answered {
+            f.answered = v;
+        }
         f
     }
 
     fn imap_lists(&self) -> (Vec<&'static str>, Vec<&'static str>) {
         let (mut add, mut remove) = (Vec::new(), Vec::new());
-        for (change, name) in [(self.seen, "\\Seen"), (self.flagged, "\\Flagged")] {
+        for (change, name) in [(self.seen, "\\Seen"), (self.flagged, "\\Flagged"), (self.answered, "\\Answered")] {
             match change {
                 Some(true) => add.push(name),
                 Some(false) => remove.push(name),
@@ -187,6 +191,83 @@ impl SessionPool {
     }
 }
 
+/// What happened after a message went out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendReport {
+    /// A copy was put in the Sent folder by Rustle (Gmail and Outlook do this themselves).
+    pub saved_copy: bool,
+}
+
+impl SessionPool {
+    /// Send a message, keep a copy in Sent, and mark the original as answered.
+    pub async fn send(&self, account: AccountId, draft: OutgoingDraft) -> Result<SendReport, EngineError> {
+        let span = info_span!("send", %account, to = draft.to.len(), cc = draft.cc.len());
+        async {
+            let acc = self.store.get_account(account)?;
+            let attachments = match draft.attachments_from {
+                Some(src) => {
+                    self.fetch_body(src).await?;
+                    let raw = self.store.get_body(src)?.unwrap_or_default();
+                    rustle_protocol::mime::all_attachments(&raw)
+                }
+                None => Vec::new(),
+            };
+            let message =
+                rustle_protocol::smtp::compose(&acc.config.display_name, &acc.config.email, &draft, &attachments)
+                    .map_err(|e| EngineError::Invalid(e.to_string().replace("smtp: ", "")))?;
+            let raw = message.formatted();
+            let creds = self.credentials.credentials(&acc).await?;
+            if let Err(e) = self.backend.send(&acc, &creds, message).await {
+                if e.is_auth() {
+                    self.credentials.invalidate(account);
+                }
+                return Err(e);
+            }
+            info!(bytes = raw.len(), attachments = attachments.len(), "message sent");
+
+            let provider_saves = matches!(acc.config.provider, Provider::Gmail | Provider::Microsoft);
+            let sent_folder = self
+                .store
+                .list_folders(account)?
+                .into_iter()
+                .find(|f| f.role == Some(FolderRole::Sent))
+                .map(|f| f.path);
+            let saved_copy = match (provider_saves, sent_folder) {
+                (false, Some(path)) => {
+                    let result = self
+                        .run(account, |s| {
+                            let (path, raw) = (path.clone(), raw.clone());
+                            Box::pin(async move { s.append(&path, &raw, &["\\Seen"]).await })
+                        })
+                        .await;
+                    match result {
+                        Ok(()) => true,
+                        Err(e) => {
+                            warn!(error = %e, "sent, but could not save a copy in Sent");
+                            false
+                        }
+                    }
+                }
+                (false, None) => {
+                    warn!("no Sent folder found; no copy saved");
+                    false
+                }
+                (true, _) => false,
+            };
+
+            if let Some(original) = draft.replying_to
+                && let Err(e) =
+                    self.set_flags(original, FlagChange { answered: Some(true), ..Default::default() }).await
+            {
+                warn!(error = %e, "could not mark the original as answered");
+            }
+            Ok(SendReport { saved_copy })
+        }
+        .instrument(span)
+        .await
+    }
+}
+
 fn check_validity(loc: &MessageLocation, server: u32) -> Result<(), EngineError> {
     match loc.uid_validity {
         Some(v) if v != server => Err(EngineError::Server("folder changed on the server; sync first".into())),
@@ -200,7 +281,7 @@ mod tests {
 
     #[test]
     fn flag_change_lists() {
-        let c = FlagChange { seen: Some(true), flagged: Some(false) };
+        let c = FlagChange { seen: Some(true), flagged: Some(false), answered: None };
         assert_eq!(c.imap_lists(), (vec!["\\Seen"], vec!["\\Flagged"]));
         let f = c.apply(Flags { flagged: true, ..Default::default() });
         assert!(f.seen && !f.flagged);

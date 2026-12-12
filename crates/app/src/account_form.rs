@@ -348,7 +348,7 @@ fn tab(id: &'static str, text: &'static str, chosen: bool) -> gpui::Stateful<gpu
         .child(text)
 }
 
-fn button(id: &'static str, text: impl Into<SharedString>, primary: bool) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn button(id: &'static str, text: impl Into<SharedString>, primary: bool) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .debug_selector(move || id.to_string())

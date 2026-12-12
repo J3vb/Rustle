@@ -185,6 +185,15 @@ impl ImapConnection {
         Ok(())
     }
 
+    /// Store a message in a folder, e.g. a copy of sent mail in Sent.
+    #[instrument(skip(self, raw), fields(host = %self.host, bytes = raw.len()))]
+    pub async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), ProtocolError> {
+        let flags = (!flags.is_empty()).then(|| format!("({})", flags.join(" ")));
+        self.session.append(path, flags.as_deref(), None, raw).await?;
+        debug!("message appended");
+        Ok(())
+    }
+
     pub async fn logout(mut self) {
         if let Err(e) = self.session.logout().await {
             debug!(error = %e, "logout failed (ignored)");
