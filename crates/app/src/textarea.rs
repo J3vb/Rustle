@@ -557,7 +557,7 @@ impl Element for AreaElement {
             y += h;
         }
 
-        let ranges = if empty { vec![0..0] } else { line_ranges(&content) };
+        let ranges = line_ranges(&content);
         let pos = |offset: usize| -> Point<Pixels> {
             for (range, (line, top)) in ranges.iter().zip(&lines) {
                 if offset >= range.start && offset <= range.end {

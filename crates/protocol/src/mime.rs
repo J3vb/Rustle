@@ -72,14 +72,33 @@ pub fn all_attachments(raw: &[u8]) -> Vec<OutgoingAttachment> {
 pub struct ThreadInfo {
     pub message_id: Option<String>,
     pub references: Vec<String>,
+    /// Where replies should go, if the sender asked for somewhere other than From.
+    pub reply_to: Vec<String>,
+    pub cc: Vec<String>,
 }
 
 pub fn thread_info(raw: &[u8]) -> ThreadInfo {
     let Some(msg) = MessageParser::default().parse(raw) else { return ThreadInfo::default() };
     let wrap = |id: &str| format!("<{}>", id.trim_matches(|c| c == '<' || c == '>'));
+    let list = |a: Option<mail_parser::AddressList<'_>>| -> Vec<String> {
+        a.map(|a| {
+            a.mailboxes()
+                .filter_map(|m| {
+                    let email = m.address()?;
+                    Some(match m.name() {
+                        Some(n) if !n.trim().is_empty() => format!("{} <{email}>", n.trim()),
+                        _ => email.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    };
     ThreadInfo {
         message_id: msg.message_id().map(wrap),
         references: msg.references().map(|l| l.iter().map(wrap).collect()).unwrap_or_default(),
+        reply_to: list(msg.reply_to()),
+        cc: list(msg.cc()),
     }
 }
 
@@ -171,6 +190,9 @@ mod thread_tests {
         assert_eq!(t.message_id.as_deref(), Some("<abc@x.be>"));
         assert_eq!(t.references, vec!["<one@x.be>", "<two@x.be>"]);
         assert_eq!(thread_info(b"Subject: none\r\n\r\n").message_id, None);
+        let t = thread_info(b"Reply-To: List <list@x.be>\r\nCc: a@x.be, \"Bart V\" <b@x.be>\r\n\r\n");
+        assert_eq!(t.reply_to, vec!["List <list@x.be>"]);
+        assert_eq!(t.cc, vec!["a@x.be", "Bart V <b@x.be>"]);
     }
 
     #[test]
