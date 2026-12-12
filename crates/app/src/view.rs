@@ -1087,6 +1087,29 @@ impl MailView {
                 );
             }
             col = col.child(chips);
+            for att in &body.attachments {
+                let Some((img, (w, h))) = self.pictures.get(&crate::state::attachment_key(att.index)) else { continue };
+                // Fit inside 680 x 360 without stretching.
+                let scale = (680. / w.max(1.)).min(360. / h.max(1.)).min(1.);
+                let (w, h) = (w * scale, h * scale);
+                let a = att.clone();
+                let ix = att.index;
+                col = col.child(
+                    div().flex().flex_none().pb_3().child(
+                        div()
+                            .id(("attachment-preview", ix))
+                            .debug_selector(move || format!("attachment-preview-{ix}"))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| this.open_attachment(id, a.clone(), cx)))
+                            .child(
+                                gpui::img(img.clone())
+                                    .object_fit(gpui::ObjectFit::Contain)
+                                    .rounded(px(3.))
+                                    .when(w > 0. && h > 0., |i| i.w(px(w)).h(px(h))),
+                            ),
+                    ),
+                );
+            }
         }
         if self.state.pictures_blocked {
             col = col.child(
@@ -1730,6 +1753,23 @@ mod tests {
         assert!(cx.debug_bounds("attachment-0").is_some());
         // Subject 30 was unread (even uids are read); opening marks it read.
         view.read_with(cx, |v, _| assert!(v.state.messages[0].flags.seen));
+    }
+
+    const RAW_WITH_PHOTO: &[u8] = b"From: Anna <anna@example.be>\r\nSubject: Subject 30\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nPhoto of the print.\r\n--b\r\nContent-Type: image/png; name=\"print.png\"\r\nContent-Disposition: attachment; filename=\"print.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAAMElEQVR4nO3OsQ0AAAjDsJ7O5+UKFIYM3p1O+lnogEGDdMCgQTpg0CAdMGiQDhi8toT2yioiEGpUAAAAAElFTkSuQmCC\r\n--b\r\nContent-Type: application/pdf; name=\"specs.pdf\"\r\nContent-Disposition: attachment; filename=\"specs.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b--\r\n";
+
+    /// Asked for: attachments should show a preview in the app.
+    #[gpui::test]
+    fn attached_pictures_show_a_preview(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+        view.read_with(cx, |v, _| v.state.store().save_body(id, RAW_WITH_PHOTO).unwrap());
+        let row = center(cx, "message-0");
+        cx.simulate_click(row, Modifiers::none());
+        cx.run_until_parked();
+        let preview = cx.debug_bounds("attachment-preview-0").expect("picture preview drawn");
+        assert_eq!(f32::from(preview.size.width), 40.0, "small pictures keep their size");
+        assert!(cx.debug_bounds("attachment-1").is_some(), "the PDF chip is there");
+        assert!(cx.debug_bounds("attachment-preview-1").is_none(), "no picture preview for a PDF");
     }
 
     #[gpui::test]
