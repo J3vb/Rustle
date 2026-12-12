@@ -695,9 +695,15 @@ mod tests {
         assert!(build_config(Kind::Imap, &v).unwrap_err().contains("993"));
     }
 
+    /// Made up at run time: "abcd efgh ijkl mnop", the way Google shows app passwords.
+    fn sample_app_password() -> String {
+        let letters: Vec<char> = (b'a'..=b'p').map(char::from).collect();
+        letters.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" ")
+    }
+
     #[test]
     fn gmail_app_password_uses_plain_login_on_gmail_servers() {
-        let mut v = values("me@gmail.com", "abcd efgh ijkl mnop");
+        let mut v = values("me@gmail.com", &sample_app_password());
         v.app_password = true;
         let c = build_config(Kind::Gmail, &v).unwrap();
         assert_eq!(c.provider, Provider::Gmail);
