@@ -1,5 +1,5 @@
 # Copy to oauth_clients.toml in your Rustle config folder
-# (Windows: %APPDATA%\Rustle\oauth_clients.toml). See docs/oauth-setup.md.
+# (Windows: %APPDATA%\Rustle\config\oauth_clients.toml). See docs/oauth-setup.md.
 
 [google]
 client_id = "1234567890-abc.apps.googleusercontent.com"
