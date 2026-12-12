@@ -38,9 +38,19 @@ pub fn prefixed(prefix: &str, subject: &str) -> String {
     if s.is_empty() { prefix.to_string() } else { format!("{prefix} {s}") }
 }
 
-fn fmt(a: &Address) -> String {
-    match &a.name {
-        Some(n) if !n.trim().is_empty() => format!("{} <{}>", n.trim(), a.email),
+/// "Name <email>" for the To/Cc fields. Names with commas, @ or other special
+/// characters are put in quotes so they stay one recipient. A name that is just
+/// the address again is left out.
+pub fn fmt(a: &Address) -> String {
+    match a.name.as_deref().map(str::trim) {
+        Some(n) if !n.is_empty() && !n.trim_matches('"').eq_ignore_ascii_case(&a.email) => {
+            let n = n.trim_matches('"');
+            if n.chars().any(|c| matches!(c, ',' | ';' | '@' | '<' | '>' | '"' | ':' | '(' | ')' | '[' | ']')) {
+                format!("\"{}\" <{}>", n.replace('"', "'"), a.email)
+            } else {
+                format!("{n} <{}>", a.email)
+            }
+        }
         _ => a.email.clone(),
     }
 }
@@ -140,12 +150,24 @@ pub fn seed(
     match kind {
         ComposeKind::New => Seed::default(),
         ComposeKind::Reply | ComposeKind::ReplyAll => {
-            let reply_target: Vec<String> =
+            let mut reply_target: Vec<String> =
                 if thread.reply_to.is_empty() { m.from.iter().map(fmt).collect() } else { thread.reply_to.clone() };
+            // Replying to mail I sent myself: answer the people I wrote to, like webmail does.
+            let from_me = reply_target.iter().all(|e| me.contains(&email_of(e)));
+            if from_me {
+                let others: Vec<String> = m.to.iter().map(fmt).filter(|e| !me.contains(&email_of(e))).collect();
+                if !others.is_empty() {
+                    reply_target = others;
+                }
+            }
             let (to, cc) = if kind == ComposeKind::ReplyAll {
                 let mut to = reply_target.clone();
                 to.extend(m.to.iter().map(fmt));
-                let to_line = join_unique(to, &me);
+                let mut to_line = join_unique(to, &me);
+                if to_line.is_empty() {
+                    // A note to myself: reply all goes back to me rather than to nobody.
+                    to_line = join_unique(reply_target.clone(), &[]);
+                }
                 let mut skip: Vec<String> = me.to_vec();
                 skip.extend(split_recipients(&to_line).iter().map(|e| email_of(e)));
                 (to_line, join_unique(thread.cc.clone(), &skip))
@@ -306,5 +328,45 @@ mod tests {
         let d = to_draft(&seed, "a@x.be, B <b@y.be>", "c@z.be", " Hi ", "body").unwrap();
         assert_eq!(d.to, vec!["a@x.be", "B <b@y.be>"]);
         assert_eq!(d.subject, "Hi");
+    }
+
+    fn addr(name: Option<&str>, email: &str) -> Address {
+        Address { name: name.map(str::to_string), email: email.into() }
+    }
+
+    /// Test report: replying to "Anthropic Ireland, Limited <...>" would split into two recipients,
+    /// and a name equal to the address made sending fail.
+    #[test]
+    fn names_with_commas_stay_one_recipient() {
+        let mut m = original();
+        m.from = Some(addr(Some("Anthropic Ireland, Limited"), "invoice@stripe.com"));
+        let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], "me@telenet.be");
+        assert_eq!(s.to, "\"Anthropic Ireland, Limited\" <invoice@stripe.com>");
+        assert_eq!(split_recipients(&s.to).len(), 1);
+        let d = to_draft(&s, &s.to, "", "Re: x", "ok").unwrap();
+        assert_eq!(d.to.len(), 1);
+        assert_eq!(fmt(&addr(Some("me@x.be"), "me@x.be")), "me@x.be");
+        assert_eq!(fmt(&addr(Some("\"Anna\""), "a@x.be")), "Anna <a@x.be>");
+    }
+
+    /// Test report: reply all on a mail sent to myself left To empty.
+    #[test]
+    fn reply_all_to_a_note_to_myself_goes_to_me() {
+        let mut m = original();
+        m.from = Some(addr(Some("me@telenet.be"), "me@telenet.be"));
+        m.to = vec![addr(None, "me@telenet.be")];
+        for kind in [ComposeKind::Reply, ComposeKind::ReplyAll] {
+            let s = seed(kind, Some(&m), "", &ThreadInfo::default(), vec![], "me@telenet.be");
+            assert_eq!(s.to, "me@telenet.be", "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn replying_to_my_own_sent_mail_goes_to_the_people_i_wrote_to() {
+        let mut m = original();
+        m.from = Some(addr(Some("Jeroen"), "me@telenet.be"));
+        m.to = vec![addr(Some("Anna"), "anna@example.be")];
+        let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], "ME@telenet.be");
+        assert_eq!(s.to, "Anna <anna@example.be>");
     }
 }

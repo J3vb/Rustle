@@ -284,7 +284,7 @@ impl MailState {
         let Some(ix) = self.selected_message else { return Vec::new() };
         let id = self.messages[ix].id;
         self.take_out(&[id]);
-        info!(message = id.0, "delete requested");
+        info!(message_id = id.0, "delete requested");
         vec![Command::Delete(vec![id])]
     }
 

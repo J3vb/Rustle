@@ -59,7 +59,7 @@ pub fn save(store: &Store, message: MessageId, index: usize, filename: &str, dir
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = unique_path(dir, &safe_file_name(filename));
     std::fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
-    info!(message = message.0, index, bytes = bytes.len(), "attachment saved");
+    info!(message_id = message.0, index, bytes = bytes.len(), "attachment saved");
     Ok(path)
 }
 

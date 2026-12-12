@@ -439,8 +439,16 @@ pub fn thread_info(raw: &[u8]) -> ThreadInfo {
             a.mailboxes()
                 .filter_map(|m| {
                     let email = m.address()?;
-                    Some(match m.name() {
-                        Some(n) if !n.trim().is_empty() => format!("{} <{email}>", n.trim()),
+                    Some(match m.name().map(str::trim) {
+                        Some(n) if !n.is_empty() && !n.eq_ignore_ascii_case(email) => {
+                            if n.chars()
+                                .any(|c| matches!(c, ',' | ';' | '@' | '<' | '>' | '"' | ':' | '(' | ')' | '[' | ']'))
+                            {
+                                format!("\"{}\" <{email}>", n.replace('"', "'"))
+                            } else {
+                                format!("{n} <{email}>")
+                            }
+                        }
                         _ => email.to_string(),
                     })
                 })
@@ -632,6 +640,8 @@ mod thread_tests {
         let t = thread_info(b"Reply-To: List <list@x.be>\r\nCc: a@x.be, \"Bart V\" <b@x.be>\r\n\r\n");
         assert_eq!(t.reply_to, vec!["List <list@x.be>"]);
         assert_eq!(t.cc, vec!["a@x.be", "Bart V <b@x.be>"]);
+        let t = thread_info(b"Cc: \"Stripe, Inc\" <s@x.be>, \"me@x.be\" <me@x.be>\r\n\r\n");
+        assert_eq!(t.cc, vec!["\"Stripe, Inc\" <s@x.be>", "me@x.be"], "names stay one recipient");
     }
 
     #[test]
