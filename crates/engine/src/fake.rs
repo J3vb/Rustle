@@ -36,6 +36,7 @@ struct State {
     fail_send: bool,
     web: BTreeMap<String, (String, Vec<u8>)>,
     web_fetches: u32,
+    examined: Vec<String>,
 }
 
 /// Clone it freely; clones share the same mailbox.
@@ -190,6 +191,11 @@ impl FakeBackend {
         self.state.lock().unwrap().generation += 1;
     }
 
+    /// Every folder a sync looked at, in order. Taking it clears the list.
+    pub fn take_examined(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.lock().unwrap().examined)
+    }
+
     pub fn connect_count(&self) -> u32 {
         self.state.lock().unwrap().connects
     }
@@ -294,7 +300,8 @@ impl MailSession for FakeSession {
     }
 
     async fn examine(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
-        let st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
+        st.examined.push(path.to_string());
         if st.generation != self.generation {
             return Err(EngineError::Server("connection closed by server".into()));
         }

@@ -1,6 +1,6 @@
 //! Where Rustle keeps its files.
 //!
-//! Windows: `%LOCALAPPDATA%\Rustle\` (database, logs) and `%APPDATA%\Rustle\config\` (config).
+//! Windows: `%LOCALAPPDATA%\Rustle\data\` (database, logs) and `%APPDATA%\Rustle\config\` (config).
 //! Set `RUSTLE_HOME` to put everything in one folder instead (handy for testing).
 
 use std::path::PathBuf;

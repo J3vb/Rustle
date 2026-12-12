@@ -56,6 +56,9 @@ pub struct MailState {
     /// Web pictures are not loaded for mail in Junk until asked, so spammers can't see it was opened.
     pub pictures_blocked: bool,
     pictures_unblocked: Option<MessageId>,
+    /// An unread message that was opened: it becomes read once it stayed open for
+    /// a moment (see `mark_read_if_still_open`), not while arrowing past it.
+    pub read_later: Option<MessageId>,
     /// Deleting from Trash is for good, so the first Delete press only asks.
     confirm_delete: Option<MessageId>,
     /// Commands that came out of handling an engine event; the view sends them.
@@ -79,6 +82,7 @@ impl MailState {
             pictures_blocked: false,
             pictures_unblocked: None,
             confirm_delete: None,
+            read_later: None,
             pending: Vec::new(),
             syncing: HashSet::new(),
         };
@@ -224,7 +228,7 @@ impl MailState {
     }
 
     /// Show the selected message: from the local cache if we have it, otherwise
-    /// ask the engine to download it. Unread messages are marked read.
+    /// ask the engine to download it. An unread message is put in `read_later`.
     /// Returns the commands to send to the engine.
     pub fn open_selected(&mut self) -> Vec<Command> {
         let Some(ix) = self.selected_message else {
@@ -249,14 +253,23 @@ impl MailState {
                 }
             }
         }
-        if !seen {
-            self.set_local_seen(ix, true);
-            cmds.push(Command::SetFlags {
-                message: id,
-                change: FlagChange { seen: Some(true), flagged: None, answered: None },
-            });
-        }
+        self.read_later = (!seen).then_some(id);
         cmds
+    }
+
+    /// Mark the message read if it is still the open one and still unread.
+    pub fn mark_read_if_still_open(&mut self, id: MessageId) -> Vec<Command> {
+        let Some(ix) = self.selected_message.filter(|ix| self.messages.get(*ix).is_some_and(|m| m.id == id)) else {
+            return Vec::new();
+        };
+        if self.read_later == Some(id) {
+            self.read_later = None;
+        }
+        if self.messages[ix].flags.seen {
+            return Vec::new();
+        }
+        self.set_local_seen(ix, true);
+        vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(true), flagged: None, answered: None } }]
     }
 
     /// Try again after a failed download.
@@ -504,6 +517,7 @@ impl MailState {
                 };
                 self.reload();
             }
+            Event::FoldersRefreshed { .. } => self.reload(),
             Event::SyncFailed { account, error, needs_sign_in } => {
                 self.syncing.remove(account);
                 self.set_sign_in(*account, *needs_sign_in);
@@ -740,13 +754,31 @@ mod tests {
         s.select_message(0);
         let id = s.selected().unwrap().id;
         let cmds = s.open_selected();
-        assert_eq!(cmds[0], Command::FetchBody(id));
-        assert!(matches!(cmds[1], Command::SetFlags { change: FlagChange { seen: Some(true), .. }, .. }));
+        assert_eq!(cmds, vec![Command::FetchBody(id)]);
         assert_eq!(s.body, BodyView::Loading(id));
+        assert_eq!(s.read_later, Some(id), "read after a moment, not right away");
+        assert!(!s.selected().unwrap().flags.seen);
+        let cmds = s.mark_read_if_still_open(id);
+        assert!(matches!(cmds[..], [Command::SetFlags { change: FlagChange { seen: Some(true), .. }, .. }]));
         assert!(s.selected().unwrap().flags.seen);
         assert_eq!(s.total_unread(), 1, "unread count drops right away");
         // Opening it again does not fetch or mark again.
         assert!(s.open_selected().is_empty());
+        assert!(s.mark_read_if_still_open(id).is_empty());
+    }
+
+    /// Test report: arrowing through the list marked every message read.
+    #[test]
+    fn message_left_quickly_stays_unread() {
+        let (store, ..) = store_with_mail();
+        let mut s = MailState::new(store);
+        s.select_message(0);
+        s.open_selected();
+        let first = s.read_later.unwrap();
+        s.select_message(1);
+        s.open_selected();
+        assert!(s.mark_read_if_still_open(first).is_empty(), "already moved on");
+        assert!(!s.messages[0].flags.seen);
     }
 
     #[test]

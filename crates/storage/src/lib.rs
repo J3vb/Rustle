@@ -378,6 +378,22 @@ impl Store {
         Ok(())
     }
 
+    /// Give every other copy of this message in the same account (same Message-ID)
+    /// the same flags. Gmail shares flags between its label copies, so reading a
+    /// mail in Inbox also makes it read in All Mail. Returns how many copies changed.
+    pub fn copy_flags_to_label_copies(&self, id: MessageId) -> Result<usize> {
+        Ok(self.conn().execute(
+            "UPDATE messages SET flags = (SELECT flags FROM messages WHERE id = ?1)
+             WHERE id != ?1
+               AND message_id_header IS NOT NULL
+               AND message_id_header = (SELECT message_id_header FROM messages WHERE id = ?1)
+               AND flags != (SELECT flags FROM messages WHERE id = ?1)
+               AND folder_id IN (SELECT id FROM folders WHERE account_id =
+                   (SELECT f.account_id FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1))",
+            [id.0],
+        )?)
+    }
+
     pub fn save_body(&self, id: MessageId, raw: &[u8]) -> Result<()> {
         self.conn().execute(
             "INSERT INTO message_bodies (message_id, raw) VALUES (?1, ?2)

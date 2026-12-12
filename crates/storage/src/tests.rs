@@ -346,6 +346,27 @@ fn search_shows_gmail_label_copies_once() {
     assert_eq!(store.search("factuur", 2).unwrap().len(), 2, "limit counts shown rows");
 }
 
+/// Test report: after reading a Gmail mail, its All Mail copy still counted as unread.
+#[test]
+fn label_copies_get_the_same_flags() {
+    let (store, acc, inbox) = setup();
+    let all = store.upsert_folder(acc, "[Gmail]/All Mail", Some("/"), Some(FolderRole::All)).unwrap();
+    let copy = |uid| MessageHeaders { message_id_header: Some("<same@x.be>".into()), ..msg(uid, 1, false) };
+    store.upsert_messages(inbox, &[copy(1)]).unwrap();
+    store.upsert_messages(all, &[copy(40), msg(41, 2, false)]).unwrap();
+    let other = store.insert_account(&sample_config("you@example.com")).unwrap();
+    let theirs = store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    store.upsert_messages(theirs, &[copy(1)]).unwrap();
+
+    let id = store.list_messages(inbox, 10, 0).unwrap()[0].id;
+    store.set_message_flags(id, Flags { seen: true, ..Default::default() }).unwrap();
+    assert_eq!(store.copy_flags_to_label_copies(id).unwrap(), 1);
+    let all_mail = store.list_messages(all, 10, 0).unwrap();
+    let seen: Vec<_> = all_mail.iter().map(|m| (m.uid, m.flags.seen)).collect();
+    assert_eq!(seen, [(41, false), (40, true)], "only the copy, not other mail");
+    assert!(!store.list_messages(theirs, 10, 0).unwrap()[0].flags.seen, "other accounts untouched");
+}
+
 #[test]
 fn search_ignores_accents_and_case() {
     let (store, _, inbox) = setup();

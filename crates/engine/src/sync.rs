@@ -81,6 +81,45 @@ pub async fn sync_account(
     .await
 }
 
+/// Sync only the given folders, without listing folders first. Used after a
+/// move, delete or send, where only the folder that received mail changed.
+pub async fn sync_some_folders(
+    store: &Store,
+    backend: &dyn MailBackend,
+    creds: &dyn CredentialSource,
+    account: &Account,
+    folders: &[rustle_domain::FolderId],
+    opts: &SyncOptions,
+) -> Result<SyncReport, EngineError> {
+    let span = info_span!("sync_folders", account = account.id.0, count = folders.len());
+    async move {
+        let credentials = creds.credentials(account).await?;
+        let mut session = backend.connect(account, &credentials).await?;
+        let mut report = SyncReport::default();
+        for id in folders {
+            let folder = store.folder(*id)?;
+            let span = info_span!("folder", path = %folder.path);
+            match sync_folder(store, session.as_mut(), folder.id, &folder.path, opts).instrument(span).await {
+                Ok(r) => {
+                    report.folders += 1;
+                    report.new_messages += r.new_messages;
+                    report.flag_changes += r.flag_changes;
+                    report.removed_messages += r.removed_messages;
+                }
+                Err(e) => {
+                    warn!(folder = %folder.path, error = %e, "folder sync failed");
+                    report.folder_errors.push((folder.path.clone(), e.to_string()));
+                }
+            }
+        }
+        session.logout().await;
+        debug!(folders = report.folders, new = report.new_messages, "folder sync finished");
+        Ok(report)
+    }
+    .instrument(span)
+    .await
+}
+
 async fn sync_folders(
     store: &Store,
     session: &mut dyn MailSession,
