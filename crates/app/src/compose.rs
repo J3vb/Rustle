@@ -1,12 +1,15 @@
 //! The compose screen: new message, reply, reply all, forward. Shown in the reading pane.
 
 use gpui::prelude::*;
+use std::path::PathBuf;
+
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString, Subscription,
-    Window, actions, div, px,
+    App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding,
+    PathPromptOptions, SharedString, Subscription, Window, actions, div, px,
 };
 use rustle_domain::AccountId;
 use rustle_engine::Command;
+use tracing::{debug, warn};
 
 use crate::account_form::button;
 use crate::compose_logic::{ComposeKind, Seed, to_draft};
@@ -35,7 +38,7 @@ pub struct Sender {
 }
 
 pub enum ComposeEvent {
-    Send(Command),
+    Send(Box<Command>),
     Discard,
 }
 
@@ -48,6 +51,8 @@ pub struct ComposeView {
     cc: Entity<TextInput>,
     subject: Entity<TextInput>,
     body: Entity<TextArea>,
+    /// Files from disk to attach, with their size in bytes.
+    files: Vec<(PathBuf, u64)>,
     pub busy: bool,
     pub error: Option<String>,
     confirm_discard: bool,
@@ -82,6 +87,7 @@ impl ComposeView {
             cc,
             subject,
             body,
+            files: Vec::new(),
             busy: false,
             error: None,
             confirm_discard: false,
@@ -98,7 +104,55 @@ impl ComposeView {
     /// True once the user changed anything from how the screen started.
     pub fn is_edited(&self, cx: &App) -> bool {
         let s = &self.seed;
-        self.fields(cx) != (s.to.clone(), s.cc.clone(), s.subject.clone(), s.body.clone())
+        !self.files.is_empty() || self.fields(cx) != (s.to.clone(), s.cc.clone(), s.subject.clone(), s.body.clone())
+    }
+
+    /// Attach files. Folders, missing files and files already attached are skipped.
+    pub fn add_files(&mut self, paths: impl IntoIterator<Item = PathBuf>, cx: &mut Context<Self>) {
+        for path in paths {
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    if !self.files.iter().any(|(p, _)| *p == path) {
+                        self.files.push((path, meta.len()));
+                    }
+                }
+                Ok(_) => debug!("skipped a folder dropped on compose"),
+                Err(e) => warn!(error = %e, "could not attach a file"),
+            }
+        }
+        debug!(files = self.files.len(), "attachments changed");
+        self.touched(cx);
+    }
+
+    pub fn remove_file(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.files.len() {
+            self.files.remove(ix);
+            self.touched(cx);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn files(&self) -> Vec<PathBuf> {
+        self.files.iter().map(|(p, _)| p.clone()).collect()
+    }
+
+    fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach".into()),
+        });
+        cx.spawn(async move |this, cx| match picked.await {
+            Ok(Ok(Some(paths))) => {
+                let _ = this.update(cx, |t, cx| t.add_files(paths, cx));
+            }
+            Ok(Err(e)) => {
+                let _ = this.update(cx, |t, cx| t.set_error(format!("Could not open the file picker: {e}"), cx));
+            }
+            _ => {}
+        })
+        .detach();
     }
 
     #[cfg(test)]
@@ -142,10 +196,11 @@ impl ComposeView {
         };
         let (to, cc, subject, body) = self.fields(cx);
         match to_draft(&self.seed, &to, &cc, &subject, &body) {
-            Ok(draft) => {
+            Ok(mut draft) => {
+                draft.files = self.files.iter().map(|(p, _)| p.clone()).collect();
                 self.busy = true;
                 self.error = None;
-                cx.emit(ComposeEvent::Send(Command::Send { account: sender.account, draft }));
+                cx.emit(ComposeEvent::Send(Box::new(Command::Send { account: sender.account, draft })));
                 cx.notify();
             }
             Err(e) => self.set_error(e, cx),
@@ -235,21 +290,41 @@ impl Render for ComposeView {
             .child(row("To", self.to.clone()))
             .child(row("Cc", self.cc.clone()))
             .child(row("Subject", self.subject.clone()));
-        if !self.seed.attachment_names.is_empty() {
+        if !self.seed.attachment_names.is_empty() || !self.files.is_empty() {
+            let chip = || {
+                div()
+                    .h(px(24.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(Theme::border())
+                    .bg(Theme::sidebar())
+                    .text_xs()
+            };
             let mut chips = div().flex().flex_wrap().gap_2();
             for name in &self.seed.attachment_names {
+                chips = chips.child(chip().child(name.clone()));
+            }
+            for (ix, (path, size)) in self.files.iter().enumerate() {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 chips = chips.child(
-                    div()
-                        .h(px(24.))
-                        .px_2()
-                        .flex()
-                        .items_center()
-                        .rounded(px(3.))
-                        .border_1()
-                        .border_color(Theme::border())
-                        .bg(Theme::sidebar())
-                        .text_xs()
-                        .child(name.clone()),
+                    chip()
+                        .debug_selector(move || format!("compose-file-{ix}"))
+                        .child(name)
+                        .child(div().text_color(Theme::muted()).child(crate::view::human_size(*size as usize)))
+                        .child(
+                            div()
+                                .id(("remove-file", ix))
+                                .debug_selector(move || format!("compose-remove-file-{ix}"))
+                                .cursor_pointer()
+                                .text_color(Theme::muted())
+                                .hover(|s| s.text_color(Theme::error()))
+                                .on_click(cx.listener(move |t, _, _, cx| t.remove_file(ix, cx)))
+                                .child("×"),
+                        ),
                 );
             }
             fields = fields.child(row("Attached", chips));
@@ -270,6 +345,11 @@ impl Render for ComposeView {
                     .on_click(cx.listener(|t, _, w, cx| t.send(&SendMessage, w, cx))),
             )
             .child(div().font_family(Theme::mono_family()).text_xs().text_color(Theme::muted()).child("Ctrl+Enter"))
+            .child(
+                button("compose-attach", "Attach file", false)
+                    .debug_selector(|| "compose-attach".into())
+                    .on_click(cx.listener(|t, _, _, cx| t.pick_files(cx))),
+            )
             .child(div().flex_1());
         if let Some(err) = &self.error {
             footer = footer.child(
@@ -295,6 +375,8 @@ impl Render for ComposeView {
             .on_action(cx.listener(Self::discard))
             .on_action(cx.listener(Self::next_field))
             .on_action(cx.listener(Self::prev_field))
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(Theme::accent_soft()))
+            .on_drop(cx.listener(|t, paths: &ExternalPaths, _, cx| t.add_files(paths.paths().to_vec(), cx)))
             .flex()
             .flex_col()
             .size_full()

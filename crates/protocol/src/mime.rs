@@ -70,6 +70,42 @@ fn mime_of(part: &MessagePart<'_>) -> String {
 }
 
 /// A file extension for a MIME type, for attachments that come without a name.
+/// The MIME type for a file name, from its extension. Unknown types are sent as
+/// plain bytes (`application/octet-stream`), which every mail program accepts.
+pub fn mime_for_name(name: &str) -> &'static str {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "heic" => "image/heic",
+        "pdf" => "application/pdf",
+        "html" | "htm" => "text/html",
+        "txt" | "log" | "md" => "text/plain",
+        "ics" => "text/calendar",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "zip" => "application/zip",
+        "7z" => "application/x-7z-compressed",
+        "eml" => "message/rfc822",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "stl" => "model/stl",
+        "3mf" => "model/3mf",
+        _ => "application/octet-stream",
+    }
+}
+
 fn extension_for(mime: &str) -> &'static str {
     match mime {
         "image/jpeg" | "image/jpg" | "image/pjpeg" => "jpg",
@@ -675,5 +711,14 @@ mod speed_tests {
         let took = start.elapsed();
         assert!(b.lines.iter().filter(|l| l.image.is_some()).count() == 3000);
         assert!(took < std::time::Duration::from_secs(3), "took {took:?} for {} bytes", raw.len());
+    }
+
+    #[test]
+    fn mime_type_comes_from_the_file_extension() {
+        assert_eq!(mime_for_name("Factuur.PDF"), "application/pdf");
+        assert_eq!(mime_for_name("photo.jpeg"), "image/jpeg");
+        assert_eq!(mime_for_name("part.3mf"), "model/3mf");
+        assert_eq!(mime_for_name("README"), "application/octet-stream");
+        assert_eq!(mime_for_name("archive.tar.weird"), "application/octet-stream");
     }
 }

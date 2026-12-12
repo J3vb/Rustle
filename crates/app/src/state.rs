@@ -40,6 +40,14 @@ pub struct AccountTree {
     pub needs_sign_in: bool,
 }
 
+/// Attached pictures bigger than this get no preview (they still open with a click).
+const MAX_PREVIEW_BYTES: usize = 15 * 1_048_576;
+
+/// The `pictures` key for the preview of attachment `index`.
+pub fn attachment_key(index: usize) -> String {
+    format!("attachment:{index}")
+}
+
 pub struct MailState {
     store: Store,
     pub accounts: Vec<AccountTree>,
@@ -411,13 +419,23 @@ impl MailState {
         };
         let id = *id;
         let srcs: Vec<String> = body.lines.iter().filter_map(|l| l.image.as_ref().map(|i| i.src.clone())).collect();
-        if srcs.is_empty() {
+        // Attached pictures get a preview under the attachment list.
+        let attached: Vec<(usize, String)> = body
+            .attachments
+            .iter()
+            .filter(|a| a.mime.starts_with("image/") && a.size <= MAX_PREVIEW_BYTES)
+            .map(|a| (a.index, a.mime.clone()))
+            .collect();
+        if srcs.is_empty() && attached.is_empty() {
             self.pictures.clear();
             self.pictures_blocked = false;
             return Vec::new();
         }
-        let raw =
-            if srcs.iter().any(|s| s.starts_with("cid:")) { self.store.get_body(id).ok().flatten() } else { None };
+        let raw = if !attached.is_empty() || srcs.iter().any(|s| s.starts_with("cid:")) {
+            self.store.get_body(id).ok().flatten()
+        } else {
+            None
+        };
         let in_junk = self
             .messages
             .iter()
@@ -456,6 +474,11 @@ impl MailState {
             };
             if let Some((mime, data)) = found {
                 pictures.insert(src, Picture { mime, data: std::sync::Arc::new(data) });
+            }
+        }
+        for (index, mime) in attached {
+            if let Some(data) = raw.as_deref().and_then(|r| rustle_protocol::mime::attachment_bytes(r, index)) {
+                pictures.insert(attachment_key(index), Picture { mime, data: std::sync::Arc::new(data) });
             }
         }
         self.pictures = pictures;

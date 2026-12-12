@@ -686,6 +686,43 @@ mod sending {
         assert_eq!(out[0].data, b"%PDF-1.4\n");
     }
 
+    /// Test report: there was no way to attach a file to a new message.
+    #[tokio::test]
+    async fn files_from_disk_are_attached() {
+        let s = setup();
+        s.sync().await;
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("Offerte 2027.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4\n").unwrap();
+        let part = dir.path().join("bracket.3mf");
+        std::fs::write(&part, [0u8, 1, 2, 3]).unwrap();
+        let mut d = draft("anna@example.be");
+        d.files = vec![pdf, part];
+        s.pool().send(s.account.id, d).await.unwrap();
+        let out = rustle_protocol::mime::all_attachments(&s.server.sent()[0]);
+        let got: Vec<_> = out.iter().map(|a| (a.filename.as_str(), a.mime.as_str(), a.data.len())).collect();
+        assert_eq!(got, [("Offerte 2027.pdf", "application/pdf", 9), ("bracket.3mf", "model/3mf", 4)]);
+    }
+
+    #[tokio::test]
+    async fn missing_or_huge_files_stop_the_send_with_a_clear_reason() {
+        let s = setup();
+        s.sync().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = draft("anna@example.be");
+        d.files = vec![dir.path().join("gone.pdf")];
+        let err = s.pool().send(s.account.id, d).await.unwrap_err().to_string();
+        assert!(err.contains("Could not read gone.pdf"), "{err}");
+
+        let big = dir.path().join("video.mp4");
+        std::fs::write(&big, vec![0u8; rustle_engine::MAX_ATTACHMENTS + 1]).unwrap();
+        let mut d = draft("anna@example.be");
+        d.files = vec![big];
+        let err = s.pool().send(s.account.id, d).await.unwrap_err().to_string();
+        assert!(err.contains("25 MB"), "{err}");
+        assert!(s.server.sent().is_empty(), "nothing went out");
+    }
+
     #[tokio::test]
     async fn refused_message_saves_no_copy() {
         let s = setup();
@@ -1038,9 +1075,10 @@ fn command_log_lines_hold_no_mail_text_or_web_addresses() {
     };
     let line = send.summary();
     for secret in ["Private", "anna@x.be"] {
-        assert!(!line.contains(secret), "{line}");
+        // The message names no data: a failing test must not print the line either.
+        assert!(!line.contains(secret), "the Send log line holds mail text or an address");
     }
     let fetch =
         Command::FetchImages { message: rustle_domain::MessageId(3), urls: vec!["https://track.x.be/?user=me".into()] };
-    assert!(!fetch.summary().contains("track.x.be"), "{}", fetch.summary());
+    assert!(!fetch.summary().contains("track.x.be"), "the FetchImages log line holds a web address");
 }

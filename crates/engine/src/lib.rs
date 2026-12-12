@@ -12,7 +12,7 @@ pub mod search;
 pub mod setup;
 pub mod sync;
 
-pub use actions::{FlagChange, SessionPool};
+pub use actions::{FlagChange, MAX_ATTACHMENTS, SessionPool};
 pub use backend::{ImapBackend, MailBackend, MailSession};
 pub use runtime::{Command, Engine, EngineConfig, EngineHandle, Event};
 pub use sync::{SyncOptions, SyncReport, sync_account};

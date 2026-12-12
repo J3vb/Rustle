@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rustle_accounts::CredentialSource;
-use rustle_domain::{AccountId, Flags, FolderId, FolderRole, MessageId, MessageLocation, OutgoingDraft, Provider};
+use rustle_domain::{
+    AccountId, Flags, FolderId, FolderRole, MessageId, MessageLocation, OutgoingAttachment, OutgoingDraft, Provider,
+};
 use rustle_storage::Store;
 use tokio::sync::Mutex;
 use tracing::{Instrument, debug, info, info_span, warn};
@@ -203,13 +205,31 @@ pub struct SendReport {
     pub saved_copy: bool,
 }
 
+/// Most providers (Gmail, Outlook, Telenet) refuse mail over about 25 MB, and
+/// attachments grow by a third when encoded, so stop well before that.
+pub const MAX_ATTACHMENTS: usize = 18 * 1_048_576;
+
+/// Read the files picked in the compose screen.
+async fn read_files(paths: &[std::path::PathBuf]) -> Result<Vec<OutgoingAttachment>, EngineError> {
+    let mut out = Vec::new();
+    for path in paths {
+        let filename =
+            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "attachment".into());
+        let data =
+            tokio::fs::read(path).await.map_err(|e| EngineError::Invalid(format!("Could not read {filename}: {e}")))?;
+        let mime = rustle_protocol::mime::mime_for_name(&filename).to_string();
+        out.push(OutgoingAttachment { filename, mime, data });
+    }
+    Ok(out)
+}
+
 impl SessionPool {
     /// Send a message, keep a copy in Sent, and mark the original as answered.
     pub async fn send(&self, account: AccountId, draft: OutgoingDraft) -> Result<SendReport, EngineError> {
         let span = info_span!("send", %account, to = draft.to.len(), cc = draft.cc.len());
         async {
             let acc = self.store.get_account(account)?;
-            let attachments = match draft.attachments_from {
+            let mut attachments = match draft.attachments_from {
                 Some(src) => {
                     self.fetch_body(src).await?;
                     let raw = self.store.get_body(src)?.unwrap_or_default();
@@ -217,6 +237,14 @@ impl SessionPool {
                 }
                 None => Vec::new(),
             };
+            attachments.extend(read_files(&draft.files).await?);
+            let total: usize = attachments.iter().map(|a| a.data.len()).sum();
+            if total > MAX_ATTACHMENTS {
+                return Err(EngineError::Invalid(format!(
+                    "The attachments are {} MB together. Most mail servers take at most 25 MB.",
+                    total.div_ceil(1_048_576)
+                )));
+            }
             let message =
                 rustle_protocol::smtp::compose(&acc.config.display_name, &acc.config.email, &draft, &attachments)
                     .map_err(|e| EngineError::Invalid(e.to_string().replace("smtp: ", "")))?;

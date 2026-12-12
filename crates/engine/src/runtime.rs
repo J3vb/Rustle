@@ -70,9 +70,10 @@ impl Command {
             Command::RemoveAccount(a) => format!("RemoveAccount {a}"),
             Command::Send { account, draft } => {
                 format!(
-                    "Send {account} recipients={} attachments_from={:?}",
+                    "Send {account} recipients={} attachments_from={:?} files={}",
                     draft.to.len() + draft.cc.len(),
-                    draft.attachments_from.map(|m| m.0)
+                    draft.attachments_from.map(|m| m.0),
+                    draft.files.len()
                 )
             }
             Command::Move { messages, to } => format!("Move count={} to={to}", messages.len()),
