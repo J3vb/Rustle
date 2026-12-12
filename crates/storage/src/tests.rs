@@ -171,3 +171,48 @@ fn two_stores_on_same_file_see_each_others_writes() {
     writer.insert_account(&sample_config("a@example.com")).unwrap();
     assert_eq!(reader.list_accounts().unwrap().len(), 1);
 }
+
+#[test]
+fn body_roundtrip_and_cascade() {
+    let (store, _, inbox) = setup();
+    store.upsert_messages(inbox, &[msg(7, 1, false)]).unwrap();
+    let id = store.list_messages(inbox, 10, 0).unwrap()[0].id;
+    assert_eq!(store.get_body(id).unwrap(), None);
+    store.save_body(id, b"Subject: x\r\n\r\nhello").unwrap();
+    store.save_body(id, b"Subject: x\r\n\r\nhello again").unwrap();
+    assert_eq!(store.get_body(id).unwrap().unwrap(), b"Subject: x\r\n\r\nhello again");
+
+    // A changed UIDVALIDITY drops the message, and its body goes with it.
+    store.set_uid_validity(inbox, 1).unwrap();
+    store.set_uid_validity(inbox, 2).unwrap();
+    assert_eq!(store.get_body(id).unwrap(), None);
+}
+
+#[test]
+fn body_survives_header_refresh() {
+    let (store, _, inbox) = setup();
+    store.upsert_messages(inbox, &[msg(7, 1, false)]).unwrap();
+    let id = store.list_messages(inbox, 10, 0).unwrap()[0].id;
+    store.save_body(id, b"raw").unwrap();
+    store.upsert_messages(inbox, &[msg(7, 1, true)]).unwrap();
+    assert_eq!(store.get_body(id).unwrap().unwrap(), b"raw");
+}
+
+#[test]
+fn message_location_and_flags() {
+    let (store, acc, inbox) = setup();
+    store.set_uid_validity(inbox, 42).unwrap();
+    store.upsert_messages(inbox, &[msg(7, 1, false)]).unwrap();
+    let id = store.list_messages(inbox, 10, 0).unwrap()[0].id;
+    let loc = store.message_location(id).unwrap();
+    assert_eq!(
+        (loc.account, loc.folder, loc.folder_path.as_str(), loc.uid, loc.uid_validity),
+        (acc, inbox, "INBOX", 7, Some(42))
+    );
+    let mut f = store.message_flags(id).unwrap();
+    assert!(!f.seen);
+    f.seen = true;
+    store.set_message_flags(id, f).unwrap();
+    assert!(store.message_flags(id).unwrap().seen);
+    assert!(matches!(store.message_location(MessageId(999)), Err(StoreError::NotFound(_))));
+}

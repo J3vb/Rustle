@@ -19,6 +19,11 @@ pub trait MailSession: Send {
     async fn all_uids(&mut self) -> Result<Vec<u32>, EngineError>;
     async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<MessageHeaders>, EngineError>;
     async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, EngineError>;
+    /// Open a folder read-write.
+    async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError>;
+    async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, EngineError>;
+    /// Flag names are IMAP system flags like `\Seen`.
+    async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), EngineError>;
     async fn logout(self: Box<Self>);
 }
 
@@ -50,6 +55,15 @@ impl MailSession for ImapConnection {
     }
     async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, EngineError> {
         Ok(ImapConnection::fetch_flags(self, uids).await?)
+    }
+    async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
+        Ok(ImapConnection::select(self, path).await?)
+    }
+    async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, EngineError> {
+        Ok(ImapConnection::fetch_raw(self, uid).await?)
+    }
+    async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), EngineError> {
+        Ok(ImapConnection::store_flags(self, uids, add, remove).await?)
     }
     async fn logout(self: Box<Self>) {
         ImapConnection::logout(*self).await

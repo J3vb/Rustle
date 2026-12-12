@@ -12,6 +12,7 @@ async-imap.workspace = true
 chrono.workspace = true
 futures.workspace = true
 lettre.workspace = true
+html2text.workspace = true
 mail-parser.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true

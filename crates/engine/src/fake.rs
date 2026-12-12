@@ -18,6 +18,7 @@ struct FakeFolder {
     uid_validity: u32,
     next_uid: u32,
     messages: BTreeMap<u32, MessageHeaders>,
+    raw: BTreeMap<u32, Vec<u8>>,
 }
 
 #[derive(Debug, Default)]
@@ -26,6 +27,9 @@ struct State {
     reject_login: bool,
     connects: u32,
     fail_folder: Option<String>,
+    raw_fetches: u32,
+    fail_actions: bool,
+    generation: u32,
 }
 
 /// Clone it freely; clones share the same mailbox.
@@ -45,6 +49,7 @@ impl FakeBackend {
             uid_validity: 1,
             next_uid: 1,
             messages: BTreeMap::new(),
+            raw: BTreeMap::new(),
         });
     }
 
@@ -52,12 +57,21 @@ impl FakeBackend {
         self.state.lock().unwrap().folders.remove(path);
     }
 
-    /// Deliver a message; returns its UID.
+    /// Deliver a message; returns its UID. Its body says "Body of <subject>".
     pub fn deliver(&self, path: &str, subject: &str, from: &str, date: i64) -> u32 {
+        let raw = format!(
+            "From: {from}\r\nTo: me@example.com\r\nSubject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBody of {subject}\r\n"
+        );
+        self.deliver_with_raw(path, subject, from, date, raw.into_bytes())
+    }
+
+    /// Deliver a message with a given full source.
+    pub fn deliver_with_raw(&self, path: &str, subject: &str, from: &str, date: i64, raw: Vec<u8>) -> u32 {
         let mut st = self.state.lock().unwrap();
         let f = st.folders.get_mut(path).expect("no such fake folder");
         let uid = f.next_uid;
         f.next_uid += 1;
+        f.raw.insert(uid, raw);
         f.messages.insert(
             uid,
             MessageHeaders {
@@ -84,7 +98,22 @@ impl FakeBackend {
     pub fn expunge(&self, path: &str, uid: u32) {
         if let Some(f) = self.state.lock().unwrap().folders.get_mut(path) {
             f.messages.remove(&uid);
+            f.raw.remove(&uid);
         }
+    }
+
+    pub fn flags(&self, path: &str, uid: u32) -> Option<Flags> {
+        self.state.lock().unwrap().folders.get(path).and_then(|f| f.messages.get(&uid)).map(|m| m.flags)
+    }
+
+    /// How many times a full message source was downloaded.
+    pub fn raw_fetch_count(&self) -> u32 {
+        self.state.lock().unwrap().raw_fetches
+    }
+
+    /// Make body fetches and flag changes fail, to test error handling.
+    pub fn fail_actions(&self, fail: bool) {
+        self.state.lock().unwrap().fail_actions = fail;
     }
 
     /// Simulate the server rebuilding a folder: new UIDVALIDITY, UIDs renumbered.
@@ -93,10 +122,15 @@ impl FakeBackend {
         let f = st.folders.get_mut(path).expect("no such fake folder");
         f.uid_validity += 1;
         let old: Vec<_> = std::mem::take(&mut f.messages).into_values().collect();
+        let mut old_raw = std::mem::take(&mut f.raw);
         f.next_uid = 1;
         for mut m in old {
+            let raw = old_raw.remove(&m.uid);
             m.uid = f.next_uid;
             f.next_uid += 1;
+            if let Some(raw) = raw {
+                f.raw.insert(m.uid, raw);
+            }
             f.messages.insert(m.uid, m);
         }
     }
@@ -108,6 +142,11 @@ impl FakeBackend {
     /// Make examining this folder fail, to test that one bad folder doesn't stop the rest.
     pub fn fail_folder(&self, path: Option<&str>) {
         self.state.lock().unwrap().fail_folder = path.map(str::to_string);
+    }
+
+    /// Simulate the server closing every open connection (idle timeout).
+    pub fn drop_connections(&self) {
+        self.state.lock().unwrap().generation += 1;
     }
 
     pub fn connect_count(&self) -> u32 {
@@ -146,6 +185,7 @@ impl FakeBackend {
 struct FakeSession {
     state: Arc<Mutex<State>>,
     selected: Option<String>,
+    generation: u32,
 }
 
 #[async_trait]
@@ -156,7 +196,7 @@ impl MailBackend for FakeBackend {
         if st.reject_login {
             return Err(EngineError::Auth("fake server rejected login".into()));
         }
-        Ok(Box::new(FakeSession { state: self.state.clone(), selected: None }))
+        Ok(Box::new(FakeSession { state: self.state.clone(), selected: None, generation: st.generation }))
     }
 }
 
@@ -187,6 +227,9 @@ impl MailSession for FakeSession {
 
     async fn examine(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
         let st = self.state.lock().unwrap();
+        if st.generation != self.generation {
+            return Err(EngineError::Server("connection closed by server".into()));
+        }
         if st.fail_folder.as_deref() == Some(path) {
             return Err(EngineError::Server(format!("simulated failure on {path}")));
         }
@@ -211,6 +254,50 @@ impl MailSession for FakeSession {
 
     async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, EngineError> {
         self.with_selected(|f| uids.iter().filter_map(|u| f.messages.get(u).map(|m| (*u, m.flags))).collect())
+    }
+
+    async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
+        self.examine(path).await
+    }
+
+    async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, EngineError> {
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.fail_actions {
+                return Err(EngineError::Server("simulated fetch failure".into()));
+            }
+            st.raw_fetches += 1;
+        }
+        self.with_selected(|f| f.raw.get(&uid).cloned())
+    }
+
+    async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), EngineError> {
+        let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
+        let mut st = self.state.lock().unwrap();
+        if st.fail_actions {
+            return Err(EngineError::Server("simulated store failure".into()));
+        }
+        let f = st.folders.get_mut(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
+        for uid in uids {
+            if let Some(m) = f.messages.get_mut(uid) {
+                let mut names: Vec<&str> = Vec::new();
+                let cur = m.flags;
+                for (on, name) in [
+                    (cur.seen, "\\Seen"),
+                    (cur.flagged, "\\Flagged"),
+                    (cur.answered, "\\Answered"),
+                    (cur.deleted, "\\Deleted"),
+                    (cur.draft, "\\Draft"),
+                ] {
+                    if on && !remove.contains(&name) {
+                        names.push(name);
+                    }
+                }
+                names.extend(add.iter().copied());
+                m.flags = Flags::from_imap(names);
+            }
+        }
+        Ok(())
     }
 
     async fn logout(self: Box<Self>) {}

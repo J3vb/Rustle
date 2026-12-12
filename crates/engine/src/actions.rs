@@ -1,0 +1,202 @@
+//! Things the user does to one message: open it, mark it read, flag it.
+//!
+//! Connections are kept open per account in a [`SessionPool`], so clicking
+//! through messages doesn't log in every time.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use rustle_accounts::CredentialSource;
+use rustle_domain::{AccountId, Flags, MessageId, MessageLocation};
+use rustle_storage::Store;
+use tokio::sync::Mutex;
+use tracing::{Instrument, debug, info, info_span, warn};
+
+use crate::EngineError;
+use crate::backend::{MailBackend, MailSession};
+
+pub struct SessionPool {
+    store: Store,
+    backend: Arc<dyn MailBackend>,
+    credentials: Arc<dyn CredentialSource>,
+    idle: Mutex<HashMap<AccountId, Box<dyn MailSession>>>,
+}
+
+/// Which flags to change. `None` leaves a flag as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FlagChange {
+    pub seen: Option<bool>,
+    pub flagged: Option<bool>,
+}
+
+impl FlagChange {
+    pub fn apply(&self, mut f: Flags) -> Flags {
+        if let Some(v) = self.seen {
+            f.seen = v;
+        }
+        if let Some(v) = self.flagged {
+            f.flagged = v;
+        }
+        f
+    }
+
+    fn imap_lists(&self) -> (Vec<&'static str>, Vec<&'static str>) {
+        let (mut add, mut remove) = (Vec::new(), Vec::new());
+        for (change, name) in [(self.seen, "\\Seen"), (self.flagged, "\\Flagged")] {
+            match change {
+                Some(true) => add.push(name),
+                Some(false) => remove.push(name),
+                None => {}
+            }
+        }
+        (add, remove)
+    }
+}
+
+impl SessionPool {
+    pub fn new(store: Store, backend: Arc<dyn MailBackend>, credentials: Arc<dyn CredentialSource>) -> Self {
+        Self { store, backend, credentials, idle: Mutex::new(HashMap::new()) }
+    }
+
+    async fn checkout(&self, account: AccountId) -> Result<(Box<dyn MailSession>, bool), EngineError> {
+        if let Some(s) = self.idle.lock().await.remove(&account) {
+            return Ok((s, true));
+        }
+        let acc = self.store.get_account(account)?;
+        let creds = self.credentials.credentials(&acc).await?;
+        match self.backend.connect(&acc, &creds).await {
+            Ok(s) => {
+                debug!(%account, "new pooled connection");
+                Ok((s, false))
+            }
+            Err(e) => {
+                if e.is_auth() {
+                    self.credentials.invalidate(account);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn checkin(&self, account: AccountId, session: Box<dyn MailSession>) {
+        if let Some(old) = self.idle.lock().await.insert(account, session) {
+            old.logout().await;
+        }
+    }
+
+    /// Run `op` on a pooled connection. A reused connection that fails (the
+    /// server may have closed it) is replaced once with a fresh one.
+    async fn run<T, F>(&self, account: AccountId, op: F) -> Result<T, EngineError>
+    where
+        F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
+    {
+        let (mut session, reused) = self.checkout(account).await?;
+        match op(session.as_mut()).await {
+            Ok(v) => {
+                self.checkin(account, session).await;
+                Ok(v)
+            }
+            Err(e) if reused && !e.is_auth() => {
+                debug!(error = %e, "pooled connection failed, retrying on a fresh one");
+                let (mut fresh, _) = self.checkout(account).await?;
+                let v = op(fresh.as_mut()).await?;
+                self.checkin(account, fresh).await;
+                Ok(v)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Close every pooled connection.
+    pub async fn close_all(&self) {
+        let sessions: Vec<_> = self.idle.lock().await.drain().map(|(_, s)| s).collect();
+        for s in sessions {
+            s.logout().await;
+        }
+    }
+
+    /// Download and cache the full message. Does nothing if it is cached already.
+    pub async fn fetch_body(&self, message: MessageId) -> Result<(), EngineError> {
+        if self.store.get_body(message)?.is_some() {
+            return Ok(());
+        }
+        let loc = self.store.message_location(message)?;
+        let span = info_span!("fetch_body", message = message.0, folder = %loc.folder_path, uid = loc.uid);
+        async {
+            let raw = self
+                .run(loc.account, |s| {
+                    let loc = loc.clone();
+                    Box::pin(async move {
+                        let status = s.examine(&loc.folder_path).await?;
+                        check_validity(&loc, status.uid_validity)?;
+                        s.fetch_raw(loc.uid).await
+                    })
+                })
+                .await?
+                .ok_or_else(|| EngineError::Server("message no longer on the server".into()))?;
+            self.store.save_body(message, &raw)?;
+            info!(bytes = raw.len(), "body cached");
+            Ok(())
+        }
+        .instrument(span)
+        .await
+    }
+
+    /// Change flags locally right away, then on the server. If the server
+    /// refuses, the local change is undone. Returns the flags now in effect.
+    pub async fn set_flags(&self, message: MessageId, change: FlagChange) -> Result<Flags, EngineError> {
+        let before = self.store.message_flags(message)?;
+        let after = change.apply(before);
+        if after == before {
+            return Ok(after);
+        }
+        self.store.set_message_flags(message, after)?;
+        let loc = self.store.message_location(message)?;
+        let span = info_span!("set_flags", message = message.0, folder = %loc.folder_path, uid = loc.uid);
+        let (add, remove) = change.imap_lists();
+        let result = self
+            .run(loc.account, |s| {
+                let loc = loc.clone();
+                let (add, remove) = (add.clone(), remove.clone());
+                Box::pin(async move {
+                    let status = s.select(&loc.folder_path).await?;
+                    check_validity(&loc, status.uid_validity)?;
+                    s.store_flags(&[loc.uid], &add, &remove).await
+                })
+            })
+            .instrument(span)
+            .await;
+        match result {
+            Ok(()) => {
+                debug!(message = message.0, ?after, "flags updated");
+                Ok(after)
+            }
+            Err(e) => {
+                warn!(message = message.0, error = %e, "flag change failed, undone locally");
+                self.store.set_message_flags(message, before)?;
+                Err(e)
+            }
+        }
+    }
+}
+
+fn check_validity(loc: &MessageLocation, server: u32) -> Result<(), EngineError> {
+    match loc.uid_validity {
+        Some(v) if v != server => Err(EngineError::Server("folder changed on the server; sync first".into())),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_change_lists() {
+        let c = FlagChange { seen: Some(true), flagged: Some(false) };
+        assert_eq!(c.imap_lists(), (vec!["\\Seen"], vec!["\\Flagged"]));
+        let f = c.apply(Flags { flagged: true, ..Default::default() });
+        assert!(f.seen && !f.flagged);
+        assert_eq!(FlagChange::default().imap_lists(), (vec![], vec![]));
+    }
+}

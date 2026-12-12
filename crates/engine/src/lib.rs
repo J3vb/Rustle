@@ -3,11 +3,13 @@
 //! The UI never talks to a server directly. It sends [`Command`]s to the engine
 //! and listens for [`Event`]s, and reads mail from its own [`rustle_storage::Store`].
 
+pub mod actions;
 pub mod backend;
 pub mod fake;
 mod runtime;
 pub mod sync;
 
+pub use actions::{FlagChange, SessionPool};
 pub use backend::{ImapBackend, MailBackend, MailSession};
 pub use runtime::{Command, Engine, EngineConfig, EngineHandle, Event};
 pub use sync::{SyncOptions, SyncReport, sync_account};
