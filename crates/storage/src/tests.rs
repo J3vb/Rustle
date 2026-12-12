@@ -226,3 +226,122 @@ fn folder_by_id() {
     assert_eq!((got.path.as_str(), got.account_id), ("Archive", acc));
     assert!(s.folder(FolderId(999)).is_err());
 }
+
+fn mail(uid: u32, subject: &str, from: (&str, &str), date: i64) -> MessageHeaders {
+    MessageHeaders {
+        subject: subject.into(),
+        from: Some(Address { name: Some(from.0.into()), email: from.1.into() }),
+        ..msg(uid, date, false)
+    }
+}
+
+fn subjects(found: &[MessageSummary]) -> Vec<&str> {
+    found.iter().map(|m| m.subject.as_str()).collect()
+}
+
+#[test]
+fn search_query_is_safe_and_prefix_matching() {
+    assert_eq!(search_query("  "), None);
+    assert_eq!(search_query("inv"), Some(r#""inv"*"#.into()));
+    assert_eq!(search_query("from:anna factuur"), Some(r#"sender:"anna"* AND "factuur"*"#.into()));
+    // FTS operators and quotes are just text.
+    assert_eq!(search_query(r#"a"b OR NEAR("#), Some(r#""a"* AND "b"* AND "OR"* AND "NEAR"*"#.into()));
+    assert_eq!(search_query("anna@telenet.be"), Some(r#""anna"* AND "telenet"* AND "be"*"#.into()));
+}
+
+#[test]
+fn search_finds_headers_across_folders_newest_first() {
+    let (store, acc, inbox) = setup();
+    let archive = store.upsert_folder(acc, "Archive", Some("/"), None).unwrap();
+    store
+        .upsert_messages(
+            inbox,
+            &[
+                mail(1, "Factuur november", ("Proximus", "billing@proximus.be"), 10),
+                mail(2, "Lunch vrijdag?", ("Anna Peeters", "anna@telenet.be"), 20),
+            ],
+        )
+        .unwrap();
+    store.upsert_messages(archive, &[mail(1, "Factuur oktober", ("Proximus", "billing@proximus.be"), 5)]).unwrap();
+
+    assert_eq!(subjects(&store.search("factuur", 50).unwrap()), vec!["Factuur november", "Factuur oktober"]);
+    assert_eq!(subjects(&store.search("fact", 50).unwrap()).len(), 2, "word starts match");
+    assert_eq!(subjects(&store.search("anna", 50).unwrap()), vec!["Lunch vrijdag?"]);
+    assert_eq!(subjects(&store.search("from:proximus oktober", 50).unwrap()), vec!["Factuur oktober"]);
+    assert!(store.search("subject:proximus", 50).unwrap().is_empty());
+    assert_eq!(store.search("me@example.com", 50).unwrap().len(), 3, "recipients are searchable");
+    let found = store.search("oktober", 50).unwrap();
+    assert_eq!(found[0].folder_id, archive);
+    assert_eq!(store.search("factuur", 1).unwrap().len(), 1, "limit");
+}
+
+#[test]
+fn search_ignores_accents_and_case() {
+    let (store, _, inbox) = setup();
+    store.upsert_messages(inbox, &[mail(1, "Réunion à Liège", ("Zoë", "zoe@x.be"), 1)]).unwrap();
+    assert_eq!(store.search("reunion liege", 10).unwrap().len(), 1);
+    assert_eq!(store.search("ZOE", 10).unwrap().len(), 1);
+}
+
+#[test]
+fn search_index_follows_updates_and_deletes() {
+    let (store, acc, inbox) = setup();
+    store.upsert_messages(inbox, &[mail(1, "Old subject", ("A", "a@x.be"), 1)]).unwrap();
+    store.upsert_messages(inbox, &[mail(1, "New subject", ("A", "a@x.be"), 1)]).unwrap();
+    assert!(store.search("old", 10).unwrap().is_empty());
+    assert_eq!(store.search("new", 10).unwrap().len(), 1);
+    store.delete_uids(inbox, &[1]).unwrap();
+    assert!(store.search("new", 10).unwrap().is_empty());
+
+    store.upsert_messages(inbox, &[mail(2, "Gone with the account", ("A", "a@x.be"), 1)]).unwrap();
+    store.delete_account(acc).unwrap();
+    assert!(store.search("gone", 10).unwrap().is_empty(), "cascade deletes leave no search rows");
+    let rows: i64 = store.conn().query_row("SELECT count(*) FROM message_search", [], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn body_text_becomes_searchable_once_indexed() {
+    let (store, _, inbox) = setup();
+    store.upsert_messages(inbox, &[mail(1, "Hello", ("A", "a@x.be"), 1)]).unwrap();
+    let id = store.list_messages(inbox, 10, 0).unwrap()[0].id;
+    store.save_body(id, b"Subject: Hello\r\n\r\nThe tracking code is ZX42\r\n").unwrap();
+    assert_eq!(store.unindexed_bodies(10).unwrap().len(), 1);
+    assert!(store.search("zx42", 10).unwrap().is_empty());
+
+    store.index_body_text(id, "The tracking code is ZX42").unwrap();
+    assert!(store.unindexed_bodies(10).unwrap().is_empty());
+    assert_eq!(store.search("tracking zx42", 10).unwrap().len(), 1);
+
+    // A header refresh keeps the body text; a new download asks to index again.
+    store.upsert_messages(inbox, &[mail(1, "Hello again", ("A", "a@x.be"), 1)]).unwrap();
+    assert_eq!(store.search("zx42", 10).unwrap().len(), 1);
+    store.save_body(id, b"new raw").unwrap();
+    assert_eq!(store.unindexed_bodies(10).unwrap().len(), 1);
+}
+
+#[test]
+fn upgrading_an_existing_database_indexes_old_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    {
+        let mut conn = Connection::open(&path).unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(MIGRATIONS[0]).unwrap();
+        tx.execute_batch(MIGRATIONS[1]).unwrap();
+        tx.pragma_update(None, "user_version", 2).unwrap();
+        tx.execute_batch(
+            "INSERT INTO accounts (id, display_name, email, provider, username, auth, imap_host, imap_port,
+                imap_security, smtp_host, smtp_port, smtp_security)
+             VALUES (1, 'T', 'me@x.be', 'telenet', 'me', 'password', 'h', 993, 'tls', 'h', 587, 'starttls');
+             INSERT INTO folders (id, account_id, path) VALUES (1, 1, 'INBOX');
+             INSERT INTO messages (folder_id, uid, subject, date) VALUES (1, 1, 'Pakket onderweg', 1);
+             INSERT INTO message_bodies (message_id, raw) VALUES (1, X'78');",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.search("pakket", 10).unwrap().len(), 1);
+    assert_eq!(store.unindexed_bodies(10).unwrap().len(), 1, "old bodies wait for the engine to index them");
+}

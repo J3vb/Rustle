@@ -39,6 +39,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | F | flag / unflag |
 | Delete (or Ctrl+D) | move to Trash; inside Trash it deletes for good |
 | M | move to another folder (Esc closes the list). You can also drag a message onto a folder. |
+| Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Enter or ↓ goes to the results, Esc clears. |
 | Ctrl+` | show or hide the activity log |
 | Ctrl+Q | quit |
 

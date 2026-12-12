@@ -18,6 +18,7 @@ use tracing::Level;
 use crate::account_form::{AccountForm, FormEvent, Mode};
 use crate::compose::{ComposeEvent, ComposeView, Sender};
 use crate::compose_logic::{ComposeKind, seed};
+use crate::input::{Changed, TextInput};
 use crate::layout::{HANDLE, Layout, LayoutFile};
 use crate::link::EngineLink;
 use crate::state::{BodyView, MailState, Status};
@@ -43,7 +44,10 @@ actions!(
         Forward,
         DeleteMessage,
         OpenMoveMenu,
-        CloseMenu
+        CloseMenu,
+        FocusSearch,
+        ClearSearch,
+        SearchToList
     ]
 );
 
@@ -76,6 +80,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-d", DeleteMessage, letters),
         KeyBinding::new("m", OpenMoveMenu, letters),
         KeyBinding::new("escape", CloseMenu, letters),
+        KeyBinding::new("ctrl-e", FocusSearch, ctx),
+        KeyBinding::new("/", FocusSearch, letters),
+        KeyBinding::new("escape", ClearSearch, Some("SearchBox")),
+        KeyBinding::new("enter", SearchToList, Some("SearchBox")),
+        KeyBinding::new("down", SearchToList, Some("SearchBox")),
         KeyBinding::new("ctrl-q", Quit, None),
     ]
 }
@@ -137,6 +146,8 @@ pub struct MailView {
     compose: Option<Entity<ComposeView>>,
     _compose_sub: Option<Subscription>,
     move_menu: bool,
+    search: Entity<TextInput>,
+    _search_sub: Subscription,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
     pending_focus: Option<FocusHandle>,
 }
@@ -190,6 +201,14 @@ impl MailView {
         .detach();
 
         let layout = layout_file.0.as_deref().map(Layout::load).unwrap_or_default();
+        let search = cx.new(|cx| TextInput::new("Search all mail   Ctrl E", 0, cx));
+        let search_sub = cx.subscribe(&search, |this: &mut Self, input, _: &Changed, cx| {
+            let query = input.read(cx).text().to_string();
+            this.move_menu = false;
+            this.state.set_search(&query);
+            this.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            cx.notify();
+        });
         Self {
             state: MailState::new(store),
             engine,
@@ -205,6 +224,8 @@ impl MailView {
             compose: None,
             _compose_sub: None,
             move_menu: false,
+            search,
+            _search_sub: search_sub,
             pending_focus: None,
         }
     }
@@ -397,6 +418,26 @@ impl MailView {
         }
     }
 
+    fn focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.search.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        self.search.update(cx, |input, cx| input.select_everything(cx));
+    }
+
+    fn clear_search(&mut self, _: &ClearSearch, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |input, cx| input.set_text("", cx));
+        window.focus(&self.focus, cx);
+    }
+
+    /// Leave the search box and walk the results with the arrow keys.
+    fn search_to_list(&mut self, _: &SearchToList, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if self.state.selected_message.is_none() {
+            let ix = self.state.select_first();
+            self.after_selection(ix, cx);
+        }
+    }
+
     fn move_selected_to(&mut self, to: rustle_domain::FolderId, cx: &mut Context<Self>) {
         self.move_menu = false;
         let cmds = self.state.move_selected(to);
@@ -496,6 +537,9 @@ impl MailView {
     }
 
     fn folder_title(&self) -> String {
+        if self.state.search.is_some() {
+            return "Search results".into();
+        }
         self.state
             .selected_folder
             .and_then(|id| self.state.folder(id))
@@ -524,6 +568,15 @@ impl MailView {
             )
             .child(div().text_color(Theme::muted()).child(self.folder_title()))
             .child(div().flex_1())
+            .child(
+                div()
+                    .id("search")
+                    .key_context("SearchBox")
+                    .on_action(cx.listener(Self::clear_search))
+                    .on_action(cx.listener(Self::search_to_list))
+                    .w(px(280.))
+                    .child(self.search.clone()),
+            )
             .child(
                 hint_button("new-message", "New", "Ctrl N")
                     .debug_selector(|| "new-message".into())
@@ -606,6 +659,9 @@ impl MailView {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             window.focus(&this.focus, cx);
                             this.move_menu = false;
+                            if this.state.search.is_some() {
+                                this.search.update(cx, |input, cx| input.set_text("", cx));
+                            }
                             this.state.select_folder(id);
                             this.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
                             cx.notify();
@@ -682,7 +738,7 @@ impl MailView {
                         .justify_center()
                         .text_sm()
                         .text_color(Theme::muted())
-                        .child("No messages"),
+                        .child(if self.state.search.is_some() { "Nothing found" } else { "No messages" }),
                 )
             })
             .when(count > 0, |d| {
@@ -703,7 +759,13 @@ impl MailView {
                                             m.subject.clone().into()
                                         },
                                     };
-                                    message_row(m, ix, selected)
+                                    let folder = this
+                                        .state
+                                        .search
+                                        .as_ref()
+                                        .and_then(|_| this.state.folder(m.folder_id))
+                                        .map(|f| f.display_name().to_string());
+                                    message_row(m, ix, selected, folder)
                                         .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             window.focus(&this.focus, cx);
@@ -1056,7 +1118,7 @@ fn resize_handle(id: &'static str, handle: ResizeHandle) -> impl IntoElement {
         .on_drag(handle, |_, _, _, cx| cx.new(|_| DragGhost))
 }
 
-fn message_row(m: &MessageSummary, ix: usize, selected: bool) -> gpui::Stateful<gpui::Div> {
+fn message_row(m: &MessageSummary, ix: usize, selected: bool, folder: Option<String>) -> gpui::Stateful<gpui::Div> {
     let unread = !m.flags.seen;
     let fg = if unread || selected { Theme::bright() } else { Theme::text_read() };
     let from = m.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default();
@@ -1089,6 +1151,9 @@ fn message_row(m: &MessageSummary, ix: usize, selected: bool) -> gpui::Stateful<
                 .child(from),
         )
         .child(div().flex_1().min_w_0().truncate().text_color(fg).child(subject))
+        .when_some(folder, |d, f| {
+            d.child(div().flex_none().max_w(px(90.)).truncate().text_xs().text_color(Theme::muted()).child(f))
+        })
         .when(m.flags.flagged, |d| d.child(div().flex_none().text_xs().text_color(Theme::accent()).child("⚑")))
         .child(
             div()
@@ -1208,6 +1273,7 @@ impl Render for MailView {
             .on_action(cx.listener(Self::delete_message))
             .on_action(cx.listener(Self::open_move_menu))
             .on_action(cx.listener(Self::close_menu))
+            .on_action(cx.listener(Self::focus_search))
             .on_drag_move(cx.listener(Self::on_resize))
             .flex()
             .flex_col()
@@ -1797,5 +1863,63 @@ mod tests {
             assert_eq!(v.state.messages.len(), 30);
             assert!(!v.move_menu);
         });
+    }
+
+    fn search_text(view: &Entity<MailView>, cx: &mut VisualTestContext) -> String {
+        view.read_with(cx, |v, cx| v.search.read(cx).text().to_string())
+    }
+
+    #[gpui::test]
+    fn typing_in_search_filters_all_mail(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_keystrokes("ctrl-e");
+        cx.simulate_input("Subject 2");
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.search.as_deref(), Some("Subject 2"));
+            // "2" matches word starts: 2, 20..29.
+            assert_eq!(v.state.messages.len(), 11);
+            assert!(v.state.messages.iter().all(|m| m.subject.starts_with("Subject 2")));
+        });
+        // Letter shortcuts are text while typing here.
+        cx.simulate_input("j");
+        assert_eq!(search_text(&view, cx), "Subject 2j");
+        view.read_with(cx, |v, _| assert!(v.state.messages.is_empty()));
+        cx.simulate_keystrokes("backspace enter");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selected().unwrap().subject, "Subject 29"));
+        cx.simulate_keystrokes("j");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selected().unwrap().subject, "Subject 28"));
+    }
+
+    #[gpui::test]
+    fn escape_or_picking_a_folder_ends_the_search(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_keystrokes("/");
+        cx.simulate_input("Subject 7");
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 1));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(search_text(&view, cx), "");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.search, None);
+            assert_eq!(v.state.messages.len(), 30);
+        });
+
+        cx.simulate_keystrokes("ctrl-e");
+        cx.simulate_input("Subject 7");
+        let inbox = center(cx, "folder-INBOX");
+        cx.simulate_click(inbox, Modifiers::none());
+        assert_eq!(search_text(&view, cx), "");
+        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 30));
+    }
+
+    #[gpui::test]
+    fn search_results_can_be_deleted(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_keystrokes("ctrl-e");
+        cx.simulate_input("Subject 30");
+        cx.simulate_keystrokes("enter delete");
+        assert!(matches!(moves_and_deletes(&rec)[..], [Command::Delete(_)]));
+        view.read_with(cx, |v, _| assert!(v.state.messages.is_empty()));
     }
 }
