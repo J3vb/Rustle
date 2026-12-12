@@ -111,7 +111,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let store = Store::open(paths.db_path()).context("opening database")?;
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecrets);
-    let oauth_clients = OAuthClients::load(&paths.oauth_clients())?;
+    let oauth_clients = OAuthClients::load_with_built_in(&paths.oauth_clients())?;
 
     match cli.command {
         Cmd::Paths => {

@@ -2161,6 +2161,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn add_gmail_with_an_app_password(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        view.update(cx, |v, cx| v.open_form(Mode::Add, cx));
+        cx.run_until_parked();
+        cx.simulate_input("me@gmail.com");
+        assert!(cx.debug_bounds("gmail-app-password").is_some(), "Gmail tab offers the app-password choice");
+        let choice = center(cx, "gmail-app-password");
+        cx.simulate_click(choice, Modifiers::none());
+        let field = form_of(&view, cx).unwrap().read_with(cx, |f, cx| f.first_field(cx));
+        cx.update(|window, cx| window.focus(&field, cx));
+        cx.simulate_keystrokes("tab tab");
+        cx.simulate_input("abcd efgh ijkl mnop");
+        cx.simulate_keystrokes("enter");
+        match &rec.take()[..] {
+            [Command::AddAccount { config, password }] => {
+                assert_eq!(config.provider, Provider::Gmail);
+                assert_eq!(config.auth, rustle_domain::AuthKind::Password);
+                assert_eq!(config.imap.host, "imap.gmail.com");
+                assert_eq!(password.as_ref().unwrap().expose(), "abcdefghijklmnop", "spaces are dropped");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[gpui::test]
     fn typing_in_the_dialog_does_not_trigger_mail_shortcuts(cx: &mut TestAppContext) {
         let (view, rec, cx) = open_with(cx, store_with_mail());
         cx.simulate_keystrokes("down");

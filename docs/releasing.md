@@ -10,7 +10,7 @@
    git push origin v0.2.0
    ```
 
-The **Release** workflow builds `rustle.exe` on Windows, runs the tests, and publishes a GitHub Release with two files: `rustle.exe` and `rustle.exe.sha256`. It stops if the tag doesn't match `Cargo.toml`.
+The **Release** workflow builds `rustle.exe` on Windows, runs the tests, and publishes a GitHub Release with two files: `rustle.exe` and `rustle.exe.sha256`. It stops if the tag doesn't match `Cargo.toml`. The Gmail and Outlook sign-in ids come from repository secrets; see [oauth-setup.md](oauth-setup.md#for-the-maintainer-the-built-in-ids).
 
 ## How the app updates
 
