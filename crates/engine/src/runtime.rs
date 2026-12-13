@@ -752,9 +752,12 @@ impl Engine {
         tokio::spawn(async move {
             // Frees the account's slot however this task ends, so one bad sync
             // can never block all later syncs of the account.
-            let _slot = SyncSlot { running: &self.running, account };
+            let slot = SyncSlot { running: &self.running, account };
             let _ = self.events.send(Event::SyncStarted { account }).await;
-            if std::panic::AssertUnwindSafe(self.sync_once(account)).catch_unwind().await.is_err() {
+            let crashed = std::panic::AssertUnwindSafe(self.sync_once(account)).catch_unwind().await.is_err();
+            // Free the slot before telling anyone, so "try again" right after the report is not skipped.
+            drop(slot);
+            if crashed {
                 error!(%account, "sync crashed");
                 let error = "sync stopped unexpectedly; the log has the details".to_string();
                 let _ = self.events.send(Event::SyncFailed { account, error, needs_sign_in: false }).await;

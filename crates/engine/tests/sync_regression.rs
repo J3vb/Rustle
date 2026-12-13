@@ -570,8 +570,9 @@ async fn many_messages_are_marked_read_in_one_go_across_folders() {
     assert!(r.error.is_none(), "{:?}", r.error);
     assert_eq!(r.changed, 3, "the one that was read already does not count");
     assert_eq!(r.accounts, vec![s.account.id]);
-    for (folder, uid) in [("INBOX", a), ("INBOX", b), ("Sent", c), ("INBOX", read_before)] {
-        assert!(s.server.flags(folder, uid).unwrap().seen, "{folder} {uid}");
+    for (folder, uid, subject) in [("INBOX", a, "A"), ("INBOX", b, "B"), ("Sent", c, "C"), ("INBOX", read_before, "D")]
+    {
+        assert!(s.server.flags(folder, uid).unwrap().seen, "message {subject} in {folder}");
     }
     assert_eq!(s.inbox().unread, 0);
     s.sync().await;
