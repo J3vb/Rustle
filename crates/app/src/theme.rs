@@ -42,6 +42,10 @@ impl Theme {
     pub fn selected() -> Hsla {
         rgb(0x2c3340).into()
     }
+    /// Background of text marked with the mouse in a message.
+    pub fn text_marked() -> Hsla {
+        rgb(0x34496b).into()
+    }
     pub fn text() -> Hsla {
         rgb(0xd6d9de).into()
     }

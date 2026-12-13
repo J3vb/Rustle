@@ -50,6 +50,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | U | mark read / unread (all selected messages) |
 | Shift+U | mark every message in the folder as read (also the **Mark all read** button above the list) |
 | F | flag / unflag (all selected messages) |
+| Ctrl+C | copy text from the open message: drag with the mouse to mark text first (double-click marks a word, triple-click a line, Shift+click extends). With nothing marked it copies the whole message. |
 | Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good (asks first) |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
 | Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Enter or ↓ goes to the results, Esc clears. |
