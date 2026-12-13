@@ -1,8 +1,27 @@
 //! "Night" theme: dark, compact, Zed-like. Colours from the chosen mockup (design B).
 
-use gpui::{Hsla, rgb};
+use gpui::{Hsla, Rems, rems, rgb};
 
 pub struct Theme;
+
+/// Make the fonts that come with Rustle usable by name (see `assets/fonts`).
+pub fn add_bundled_fonts(cx: &gpui::App) {
+    let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
+        include_bytes!("../../../assets/fonts/OpenDyslexic-Regular.otf").as_slice().into(),
+        include_bytes!("../../../assets/fonts/OpenDyslexic-Bold.otf").as_slice().into(),
+        include_bytes!("../../../assets/fonts/AtkinsonHyperlegible-Regular.ttf").as_slice().into(),
+        include_bytes!("../../../assets/fonts/AtkinsonHyperlegible-Bold.ttf").as_slice().into(),
+    ];
+    if let Err(e) = cx.text_system().add_fonts(fonts) {
+        tracing::warn!(error = %e, "could not load the fonts that come with Rustle");
+    }
+}
+
+/// A size given in pixels at Normal text size. It grows and shrinks with the
+/// text size chosen in Settings (GPUI's "rem"), so rows keep fitting their text.
+pub fn scaled(px_at_normal: f32) -> Rems {
+    rems(px_at_normal / 16.)
+}
 
 impl Theme {
     pub fn bg() -> Hsla {

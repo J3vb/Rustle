@@ -15,7 +15,7 @@ use crate::calendar_state::DayEvent;
 use crate::event_draft::{FormValues, now_in};
 use crate::input::{Changed, TextInput};
 use crate::textarea::TextArea;
-use crate::theme::Theme;
+use crate::theme::{Theme, scaled};
 
 actions!(event_form, [FocusNext, FocusPrev, Submit, Cancel]);
 
@@ -250,8 +250,8 @@ impl EventForm {
             div()
                 .flex()
                 .gap_2()
-                .child(div().w(px(130.)).child(date.clone()))
-                .when(!all_day, |d| d.child(div().w(px(80.)).child(time.clone())))
+                .child(div().w(scaled(130.)).child(date.clone()))
+                .when(!all_day, |d| d.child(div().w(scaled(80.)).child(time.clone())))
         };
         div()
             .flex()
@@ -275,7 +275,7 @@ impl EventForm {
                     .cursor_pointer()
                     .child(
                         div()
-                            .size(px(14.))
+                            .size(scaled(14.))
                             .rounded(px(3.))
                             .border_1()
                             .border_color(Theme::input_border())
@@ -313,7 +313,7 @@ impl Render for EventForm {
             .child(label("Title", self.title.clone()))
             .child(self.render_times(cx))
             .child(label("Location", self.location.clone()))
-            .child(label("Notes", div().h(px(90.)).child(self.notes.clone())));
+            .child(label("Notes", div().h(scaled(90.)).child(self.notes.clone())));
 
         if self.is_new() && self.calendars.len() > 1 {
             let mut chips = div().flex().flex_wrap().gap(px(6.));
@@ -324,7 +324,7 @@ impl Render for EventForm {
                     div()
                         .id(("event-calendar", ix))
                         .debug_selector(move || format!("event-calendar-{ix}"))
-                        .h(px(26.))
+                        .h(scaled(26.))
                         .px_3()
                         .flex()
                         .items_center()
@@ -386,7 +386,7 @@ impl Render for EventForm {
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::focus_next))
             .on_action(cx.listener(Self::focus_prev))
-            .w(px(460.))
+            .w(scaled(460.))
             .flex()
             .flex_col()
             .bg(Theme::bar())
@@ -394,7 +394,6 @@ impl Render for EventForm {
             .border_color(Theme::input_border())
             .rounded(px(6.))
             .shadow_lg()
-            .font_family(Theme::font_family())
             .text_color(Theme::text())
             .child(
                 div()

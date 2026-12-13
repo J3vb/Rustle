@@ -322,6 +322,38 @@ fn engine_runs_sync_on_command_and_reports_events() {
     handle.shutdown();
 }
 
+/// The settings screen changes how often mail is checked while the app runs.
+#[test]
+fn the_sync_interval_can_be_changed_and_turned_off_while_running() {
+    let s = setup();
+    let handle = Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+        watch: None,
+    });
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let wait =
+        |ms: u64| rt.block_on(async { tokio::time::timeout(Duration::from_millis(ms), handle.events.recv()).await });
+    assert!(wait(200).is_err(), "no timer: nothing syncs by itself");
+
+    handle.send(Command::SetSyncInterval(Some(Duration::from_millis(100))));
+    assert_eq!(wait(5000).unwrap().unwrap(), Event::SyncStarted { account: s.account.id });
+    assert!(matches!(wait(5000).unwrap().unwrap(), Event::SyncFinished { .. }));
+    assert_eq!(wait(5000).unwrap().unwrap(), Event::SyncStarted { account: s.account.id }, "and it keeps going");
+
+    handle.send(Command::SetSyncInterval(None));
+    // A sync that was already on its way may still finish.
+    while wait(400).is_ok() {}
+    assert!(wait(400).is_err(), "timer off: nothing syncs by itself any more");
+    handle.shutdown();
+}
+
 /// Test report: two full syncs right at startup (the app's own and the timer's first tick).
 #[test]
 fn sync_timer_does_not_fire_at_startup() {

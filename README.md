@@ -54,6 +54,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good (asks first) |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
 | Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Enter or ↓ goes to the results, Esc clears. |
+| Ctrl+, | settings |
 | Ctrl+` | show or hide the activity log |
 | Ctrl+Q | quit |
 
@@ -67,7 +68,15 @@ Signature: click an account name in the sidebar, type the text under **Signature
 
 Big folders: the first sync brings in the newest 2000 messages of each folder. The list shows 500 at a time and loads more as you scroll. At the very end, the last row says how many older messages are still on the server; click it to load the next 2000.
 
-New mail: Rustle keeps a connection open on each Inbox, so new mail shows up within seconds (on servers that support IMAP IDLE; most do). Windows shows a notification with the sender and subject; click it to open the mail. The window title shows how many unread messages your inboxes hold, like `(3) Rustle`. All folders are still checked every 5 minutes, and F5 checks right away. To turn the notifications off, use Windows Settings > System > Notifications > Rustle.
+New mail: Rustle keeps a connection open on each Inbox, so new mail shows up within seconds (on servers that support IMAP IDLE; most do). Windows shows a notification with the sender and subject; click it to open the mail. The window title shows how many unread messages your inboxes hold, like `(3) Rustle`. All folders are still checked every 5 minutes, and F5 checks right away.
+
+Settings (the **Settings** button at the top, or Ctrl+,): every choice applies right away and is remembered.
+
+- **Text size**: Small, Normal, Large or Extra large, for everything in the window. Rows and buttons grow with the text.
+- **Line spacing**: more room between the lines of a message you read or write.
+- **Font**: the standard font, or one that is made to be easy to read. OpenDyslexic and Atkinson Hyperlegible come with Rustle; Verdana, Tahoma, Calibri, Comic Sans and Lexend are offered when your computer has them.
+- **Check all folders**: every 1, 5, 15 or 30 minutes, or only when you press F5.
+- **New mail**: show a notification or not.
 
 ## Updates
 
