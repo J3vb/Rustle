@@ -4,7 +4,7 @@
 //! number of all mail in grey.
 
 use gpui::prelude::*;
-use gpui::{Context, FontWeight, MouseButton, ScrollStrategy, div, px};
+use gpui::{Context, FontWeight, MouseButton, Render, ScrollStrategy, SharedString, Window, div, px};
 use rustle_domain::{AccountId, FolderId};
 
 use super::{DraggedMessage, MailView, MenuAbout};
@@ -13,6 +13,38 @@ use crate::compose_logic::ComposeKind;
 use crate::icons::{Icon, chevron, icon};
 use crate::sidebar::{account_counts, folder_lines};
 use crate::theme::{Theme, scaled};
+
+/// A folder line being dragged to another place in the folder list.
+#[derive(Clone)]
+pub struct DraggedFolder {
+    pub id: FolderId,
+    pub account: AccountId,
+    /// The folder it sits in and its place there, to show where it would land.
+    pub home: String,
+    pub place: usize,
+    pub name: SharedString,
+}
+
+impl Render for DraggedFolder {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px_2()
+            .py_1()
+            .max_w(scaled(220.))
+            .rounded(px(3.))
+            .bg(Theme::selected())
+            .border_1()
+            .border_color(Theme::accent())
+            .text_xs()
+            .text_color(Theme::bright())
+            .font_family(Theme::font_family())
+            .child(icon(Icon::Folder, 14., Theme::muted()))
+            .child(div().truncate().child(self.name.clone()))
+    }
+}
 
 /// Each level of subfolders moves this far to the right.
 const INDENT: f32 = 16.;
@@ -43,9 +75,10 @@ fn counts(name: String, unread: u32, total: u32) -> gpui::Div {
 }
 
 impl MailView {
-    /// Write down what is closed, so it is the same after a restart.
-    fn remember_collapsed(&mut self, cx: &mut Context<Self>) {
+    /// Write down what is closed and the chosen order, so it is the same after a restart.
+    pub(super) fn remember_sidebar(&mut self, cx: &mut Context<Self>) {
         self.layout.collapsed = self.state.collapsed.clone();
+        self.layout.order = self.state.order.clone();
         if let Some(path) = &self.layout_file.0 {
             self.layout.save(path);
         }
@@ -54,12 +87,31 @@ impl MailView {
 
     fn toggle_account(&mut self, account: AccountId, cx: &mut Context<Self>) {
         self.state.toggle_account(account);
-        self.remember_collapsed(cx);
+        self.remember_sidebar(cx);
     }
 
     fn toggle_folder(&mut self, folder: FolderId, cx: &mut Context<Self>) {
         self.state.toggle_folder(folder);
-        self.remember_collapsed(cx);
+        self.remember_sidebar(cx);
+    }
+
+    /// A folder was dropped on another folder: it takes that place when the two sit next to each other.
+    fn drop_folder_on(&mut self, dragged: &DraggedFolder, target: FolderId, cx: &mut Context<Self>) {
+        if self.state.move_folder_onto(dragged.id, target) {
+            self.remember_sidebar(cx);
+        }
+    }
+
+    pub(super) fn step_folder(&mut self, folder: FolderId, by: isize, cx: &mut Context<Self>) {
+        if self.state.step_folder(folder, by) {
+            self.remember_sidebar(cx);
+        }
+    }
+
+    pub(super) fn reset_folder_order(&mut self, cx: &mut Context<Self>) {
+        if self.state.reset_folder_order() {
+            self.remember_sidebar(cx);
+        }
     }
 
     /// An account keeps its colour when accounts are added, removed or put in another order.
@@ -205,6 +257,9 @@ impl MailView {
                 let selectable = f.selectable;
                 let kind = Icon::for_folder(f.role);
                 let path = f.path.clone();
+                let (home, place) = (line.home.to_string(), line.place);
+                let dragged =
+                    DraggedFolder { id, account: account_id, home: home.clone(), place, name: f.display_name().into() };
                 col = col.child(
                     div()
                         .id(("folder", id.0 as u64))
@@ -230,6 +285,18 @@ impl MailView {
                                 this.drop_on_folder(d, id, cx)
                             }
                         }))
+                        // A folder dragged over a folder next to it: an orange line shows where it will land.
+                        .drag_over::<DraggedFolder>(move |s, d, _, _| {
+                            if d.account != account_id || d.home != home || d.id == id {
+                                s
+                            } else if d.place < place {
+                                s.border_b_2().border_color(Theme::accent())
+                            } else {
+                                s.border_t_2().border_color(Theme::accent())
+                            }
+                        })
+                        .on_drop(cx.listener(move |this, d: &DraggedFolder, _, cx| this.drop_folder_on(d, id, cx)))
+                        .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {

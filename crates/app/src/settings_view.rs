@@ -19,6 +19,8 @@ pub enum SettingsEvent {
     Changed(Settings),
     /// Empty the list of senders whose web pictures always show.
     ForgetPictureSenders,
+    /// Forget the order the user gave the folders.
+    StandardFolderOrder,
     Close,
 }
 
@@ -40,6 +42,8 @@ pub struct SettingsView {
     fonts: Vec<String>,
     /// How many senders are on the "always show pictures" list.
     picture_senders: usize,
+    /// The folders are in an order the user chose.
+    pub own_folder_order: bool,
     focus: FocusHandle,
 }
 
@@ -51,13 +55,21 @@ impl SettingsView {
         if !settings.font.is_empty() && !fonts.contains(&settings.font) {
             fonts.push(settings.font.clone());
         }
-        Self { settings, fonts, picture_senders, focus: cx.focus_handle() }
+        Self { settings, fonts, picture_senders, own_folder_order: false, focus: cx.focus_handle() }
     }
 
     fn forget_picture_senders(&mut self, cx: &mut Context<Self>) {
         self.picture_senders = 0;
         cx.emit(SettingsEvent::ForgetPictureSenders);
         cx.notify();
+    }
+
+    fn standard_folder_order(&mut self, cx: &mut Context<Self>) {
+        if self.own_folder_order {
+            self.own_folder_order = false;
+            cx.emit(SettingsEvent::StandardFolderOrder);
+            cx.notify();
+        }
     }
 
     fn change(&mut self, edit: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
@@ -162,6 +174,12 @@ impl Render for SettingsView {
             chip("week-numbers-off".into(), "No week numbers", !s.calendar_week_numbers)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.calendar_week_numbers = false, cx))),
         ];
+        let folder_order = vec![if self.own_folder_order {
+            chip("folder-order-standard".into(), "Back to the standard order", false)
+                .on_click(cx.listener(|t, _, _, cx| t.standard_folder_order(cx)))
+        } else {
+            chip("folder-order-is-standard".into(), "Standard order", true)
+        }];
         let conversations = vec![
             chip("conversations-on".into(), "One row per conversation", s.conversations)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.conversations = true, cx))),
@@ -260,6 +278,12 @@ impl Render for SettingsView {
                         "Week numbers",
                         "In the calendar: a number in front of each week of the month, and in the title of the week view.",
                         week_numbers,
+                    ))
+                    .child(row(
+                        "Folder order",
+                        "Drag a folder onto a folder next to it to give it that place, or right-click it and pick \
+                         Move up or Move down. Subfolders move along.",
+                        folder_order,
                     ))
                     .child(row(
                         "Message list",
