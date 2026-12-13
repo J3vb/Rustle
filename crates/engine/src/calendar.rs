@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use rustle_accounts::CredentialSource;
 use rustle_domain::{Account, AuthKind, Provider};
 use rustle_protocol::caldav::{DavClient, DavObject, RemoteCalendar};
+use rustle_protocol::graph::{GRAPH_BASE, GraphClient};
 use rustle_storage::Store;
 use tracing::{debug, info, instrument, warn};
 
@@ -54,8 +55,9 @@ pub fn start_url(account: &Account) -> Option<String> {
             Some(format!("https://apidata.googleusercontent.com/caldav/v2/{}/user", cfg.email.trim()))
         }
         (Provider::Gmail, AuthKind::Password) => None,
-        // Outlook calendars use Microsoft Graph, not CalDAV.
-        (Provider::Microsoft, _) => None,
+        // Outlook calendars use Microsoft Graph, not CalDAV, and need browser sign-in.
+        (Provider::Microsoft, AuthKind::OAuth2) => Some(format!("{GRAPH_BASE}/me")),
+        (Provider::Microsoft, AuthKind::Password) => None,
         _ if domain.is_empty() => None,
         _ => Some(format!("https://{domain}/.well-known/caldav")),
     }
@@ -89,6 +91,53 @@ fn base_domain(host: &str) -> String {
     let short_tld = labels[labels.len() - 1].len() == 2;
     let keep = if short_tld && matches!(second, "co" | "com" | "org" | "net" | "ac" | "gov" | "edu") { 3 } else { 2 };
     labels[labels.len() - keep..].join(".")
+}
+
+/// Outlook events are fetched this far back and ahead (repeats come expanded).
+pub const GRAPH_DAYS_BACK: i64 = 180;
+pub const GRAPH_DAYS_AHEAD: i64 = 365;
+
+/// Microsoft Graph behind the same calendar-session interface as CalDAV.
+/// Graph lists events with their content, so listing fills a cache that
+/// `fetch_events` then reads from.
+pub struct GraphSession {
+    client: GraphClient,
+    fetched: std::sync::Mutex<std::collections::HashMap<String, DavObject>>,
+}
+
+impl GraphSession {
+    pub fn new(client: GraphClient) -> Self {
+        Self { client, fetched: Default::default() }
+    }
+}
+
+#[async_trait]
+impl DavSession for GraphSession {
+    async fn find_calendar_home(&self, _start: &str) -> Result<Option<String>, EngineError> {
+        Ok(Some(self.client.home()))
+    }
+    async fn list_calendars(&self, _home: &str) -> Result<Vec<RemoteCalendar>, EngineError> {
+        Ok(self.client.list_calendars().await?)
+    }
+    async fn list_events(&self, calendar: &str) -> Result<Vec<DavObject>, EngineError> {
+        let now = chrono::Utc::now();
+        let from = now - chrono::Duration::days(GRAPH_DAYS_BACK);
+        let to = now + chrono::Duration::days(GRAPH_DAYS_AHEAD);
+        let events = self.client.list_events(calendar, from, to).await?;
+        let mut cache = self.fetched.lock().unwrap();
+        Ok(events
+            .into_iter()
+            .map(|e| {
+                let listed = DavObject { url: e.url.clone(), etag: e.etag.clone(), ics: None };
+                cache.insert(e.url.clone(), e);
+                listed
+            })
+            .collect())
+    }
+    async fn fetch_events(&self, _calendar: &str, urls: &[String]) -> Result<Vec<DavObject>, EngineError> {
+        let cache = self.fetched.lock().unwrap();
+        Ok(urls.iter().filter_map(|u| cache.get(u).cloned()).collect())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -136,7 +185,13 @@ pub async fn sync_calendars_at(
         return Ok(None);
     }
     let Some(start) = start_url(account) else { return Ok(None) };
-    let creds = credentials.credentials(account).await?;
+    let oauth = account.config.auth == AuthKind::OAuth2;
+    let creds = match credentials.calendar_credentials(account).await {
+        Ok(c) => c,
+        // A token that can't be had for the calendar means: sign in again (and agree to calendar access).
+        Err(e) if oauth => return Err(EngineError::Auth(format!("no calendar access: {e}"))),
+        Err(e) => return Err(e.into()),
+    };
     let dav = backend.dav(account, creds).await?;
 
     let home = match known.and_then(|e| e.url) {
@@ -147,8 +202,8 @@ pub async fn sync_calendars_at(
                 store.set_dav_endpoint(account.id, CALDAV, Some(&home), now)?;
                 home
             }
-            // Gmail must have a calendar: a refusal means the sign-in lacks calendar access.
-            Err(e) if e.is_auth() && account.config.provider == Provider::Gmail => return Err(e),
+            // Gmail and Outlook always have a calendar: a refusal means the sign-in lacks calendar access.
+            Err(e) if e.is_auth() && oauth => return Err(e),
             other => {
                 if let Err(e) = &other {
                     debug!(error = %e, "no calendar server");

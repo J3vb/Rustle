@@ -114,7 +114,7 @@ impl CalendarView {
         if !self.state.has_calendars() {
             col = col.child(div().debug_selector(|| "no-calendars".into()).text_xs().text_color(Theme::muted()).child(
                 "No calendars yet. Accounts on servers with CalDAV show theirs after the next sync. \
-                 Gmail accounts need to sign in again once to allow calendar access.",
+                 Gmail and Outlook accounts need to sign in again once to allow calendar access.",
             ));
         }
         for (ix, cal) in self.state.calendars.iter().enumerate() {

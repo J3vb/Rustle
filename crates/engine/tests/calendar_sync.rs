@@ -138,7 +138,26 @@ async fn gmail_without_calendar_access_is_an_auth_error_but_others_just_have_no_
     assert_eq!(start_url(&oauth).as_deref(), Some("https://apidata.googleusercontent.com/caldav/v2/me@gmail.com/user"));
     let outlook = preset(Provider::Microsoft, "me@outlook.com", "Me");
     let outlook = Account { id: s.account.id, config: outlook };
-    assert_eq!(start_url(&outlook), None, "Outlook calendars come through Microsoft Graph");
+    assert_eq!(outlook.config.auth, AuthKind::OAuth2);
+    assert_eq!(
+        start_url(&outlook).as_deref(),
+        Some("https://graph.microsoft.com/v1.0/me"),
+        "Outlook calendars come through Microsoft Graph"
+    );
+    let mut outlook_pw = outlook.clone();
+    outlook_pw.config.auth = AuthKind::Password;
+    assert_eq!(start_url(&outlook_pw), None);
+}
+
+#[tokio::test]
+async fn outlook_without_a_calendar_token_asks_to_sign_in_again() {
+    let mut s = setup();
+    let id = s.store.insert_account(&preset(Provider::Microsoft, "me@outlook.com", "Me")).unwrap();
+    s.account = s.store.get_account(id).unwrap();
+    // No refresh token stored: no calendar token can be had.
+    let err = sync_calendars_at(&s.store, &s.server, s.creds.as_ref(), &s.account, 1000).await.unwrap_err();
+    assert!(err.is_auth(), "{err}");
+    assert_eq!(s.store.dav_endpoint(id, CALDAV).unwrap(), None, "not remembered as 'no calendar'");
 }
 
 #[test]

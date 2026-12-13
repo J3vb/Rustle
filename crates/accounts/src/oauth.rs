@@ -129,7 +129,13 @@ pub struct OAuthProvider {
     pub name: &'static str,
     pub auth_url: String,
     pub token_url: String,
+    /// Asked for in the browser: everything the user agrees to at once.
     pub scopes: Vec<String>,
+    /// The mail token's scopes, when `scopes` spans more than one service
+    /// (Microsoft issues one token per service). Empty: no scope is sent.
+    pub mail_scopes: Vec<String>,
+    /// Scopes for a separate calendar token. Empty: the mail token works for calendars too.
+    pub calendar_scopes: Vec<String>,
     pub client: ClientConfig,
     /// Host used in the redirect URL. Must match what is registered with the provider.
     pub redirect_host: &'static str,
@@ -147,6 +153,8 @@ impl OAuthProvider {
                 // Calendars over CalDAV.
                 "https://www.googleapis.com/auth/calendar".into(),
             ],
+            mail_scopes: Vec::new(),
+            calendar_scopes: Vec::new(),
             client,
             redirect_host: "127.0.0.1",
             // Without these Google does not hand out a refresh token.
@@ -159,17 +167,25 @@ impl OAuthProvider {
             name: "Microsoft",
             auth_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize".into(),
             token_url: "https://login.microsoftonline.com/common/oauth2/v2.0/token".into(),
-            scopes: vec![
-                "https://outlook.office.com/IMAP.AccessAsUser.All".into(),
-                "https://outlook.office.com/SMTP.Send".into(),
-                "offline_access".into(),
-            ],
+            scopes: [MS_MAIL_SCOPES, MS_GRAPH_SCOPES].concat().into_iter().map(String::from).collect(),
+            mail_scopes: MS_MAIL_SCOPES.iter().map(|s| s.to_string()).collect(),
+            calendar_scopes: MS_GRAPH_SCOPES.iter().map(|s| s.to_string()).collect(),
             client,
             redirect_host: "localhost",
             extra_auth_params: vec![("prompt", "select_account")],
         }
     }
 }
+
+const MS_MAIL_SCOPES: &[&str] =
+    &["https://outlook.office.com/IMAP.AccessAsUser.All", "https://outlook.office.com/SMTP.Send", "offline_access"];
+/// Microsoft Graph, for calendars (and contacts later). Agreed to at sign-in,
+/// so no second browser trip is needed.
+const MS_GRAPH_SCOPES: &[&str] = &[
+    "https://graph.microsoft.com/Calendars.ReadWrite",
+    "https://graph.microsoft.com/Contacts.ReadWrite",
+    "offline_access",
+];
 
 #[derive(Debug, Clone)]
 pub struct TokenSet {
@@ -239,19 +255,25 @@ pub async fn authorize_interactive(p: &OAuthProvider, login_hint: &str) -> Resul
         return Err(OAuthError::BadRedirect("state mismatch".into()));
     }
 
-    let token = client
-        .exchange_code(AuthorizationCode::new(code))
-        .set_pkce_verifier(verifier)
-        .request_async(&http_client()?)
-        .await
-        .map_err(|e| OAuthError::Token(describe_token_error(&e)))?;
+    let mut exchange = client.exchange_code(AuthorizationCode::new(code)).set_pkce_verifier(verifier);
+    if !p.mail_scopes.is_empty() {
+        // Microsoft hands out one token per service: ask for the mail one.
+        exchange = exchange.add_extra_param("scope", p.mail_scopes.join(" "));
+    }
+    let token =
+        exchange.request_async(&http_client()?).await.map_err(|e| OAuthError::Token(describe_token_error(&e)))?;
     info!(has_refresh = token.refresh_token().is_some(), "signed in");
     Ok(to_token_set(&token))
 }
 
 /// Get a fresh access token from a refresh token.
-#[instrument(skip_all, fields(provider = p.name))]
 pub async fn refresh(p: &OAuthProvider, refresh_token: &str) -> Result<TokenSet, OAuthError> {
+    refresh_with(p, refresh_token, &p.mail_scopes).await
+}
+
+/// Get a fresh access token for these scopes (empty: the ones from sign-in).
+#[instrument(skip_all, fields(provider = p.name))]
+pub async fn refresh_with(p: &OAuthProvider, refresh_token: &str, scopes: &[String]) -> Result<TokenSet, OAuthError> {
     let mut client = BasicClient::new(ClientId::new(p.client.client_id.clone()))
         .set_token_uri(TokenUrl::new(p.token_url.clone()).map_err(|e| OAuthError::Config(e.to_string()))?);
     if let Some(secret) = &p.client.client_secret {
@@ -259,6 +281,7 @@ pub async fn refresh(p: &OAuthProvider, refresh_token: &str) -> Result<TokenSet,
     }
     let token = client
         .exchange_refresh_token(&RefreshToken::new(refresh_token.to_string()))
+        .add_scopes(scopes.iter().cloned().map(Scope::new))
         .request_async(&http_client()?)
         .await
         .map_err(|e| OAuthError::Token(describe_token_error(&e)))?;
@@ -398,6 +421,18 @@ mod tests {
         let built = OAuthClients::built_in();
         assert_eq!(c.google.map(|g| g.client_id), built.google.map(|g| g.client_id));
         assert_eq!(c.microsoft.map(|m| m.client_id), built.microsoft.map(|m| m.client_id));
+    }
+
+    #[test]
+    fn microsoft_asks_once_but_gets_one_token_per_service() {
+        let ms = OAuthProvider::microsoft(ClientConfig { client_id: "m".into(), client_secret: None });
+        assert!(ms.scopes.iter().any(|s| s.contains("IMAP")) && ms.scopes.iter().any(|s| s.contains("graph")));
+        assert!(ms.mail_scopes.iter().all(|s| !s.contains("graph.microsoft.com")));
+        assert!(ms.calendar_scopes.iter().all(|s| !s.contains("outlook.office.com")));
+        assert!(ms.calendar_scopes.iter().any(|s| s.ends_with("Calendars.ReadWrite")));
+        let g = OAuthProvider::google(ClientConfig { client_id: "g".into(), client_secret: None });
+        assert!(g.calendar_scopes.is_empty(), "Google's one token covers mail and calendar");
+        assert!(g.scopes.iter().any(|s| s.ends_with("/auth/calendar")));
     }
 
     #[test]

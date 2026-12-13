@@ -1,0 +1,240 @@
+//! Outlook calendars through Microsoft Graph. Graph speaks JSON, not
+//! iCalendar, so each event is turned into a small `.ics` text and stored
+//! like a CalDAV event. Repeating events come already expanded
+//! (`calendarView`), for a window around today.
+
+use std::time::Duration;
+
+use chrono::{DateTime, NaiveDateTime, Utc};
+use reqwest::{StatusCode, header};
+use serde_json::Value;
+use tracing::{debug, instrument};
+use url::Url;
+
+use crate::ProtocolError;
+use crate::caldav::{DavObject, RemoteCalendar};
+
+pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
+/// Graph pages are followed at most this many times per list.
+const MAX_PAGES: usize = 100;
+
+pub struct GraphClient {
+    http: reqwest::Client,
+    token: String,
+    base: Url,
+}
+
+impl GraphClient {
+    /// `base` is [`GRAPH_BASE`] except in tests. The token only goes to its host.
+    pub fn new(access_token: &str, base: &str) -> Result<Self, ProtocolError> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("Rustle")
+            .build()
+            .map_err(|e| ProtocolError::Http(e.to_string()))?;
+        let base =
+            Url::parse(base.trim_end_matches('/')).map_err(|e| ProtocolError::Http(format!("bad address: {e}")))?;
+        Ok(Self { http, token: access_token.to_string(), base })
+    }
+
+    fn same_origin(&self, url: &Url) -> bool {
+        url.scheme() == self.base.scheme() && url.host_str() == self.base.host_str() && url.port() == self.base.port()
+    }
+
+    async fn get_json(&self, url: &str) -> Result<Value, ProtocolError> {
+        let url = Url::parse(url).map_err(|e| ProtocolError::Http(format!("bad address: {e}")))?;
+        if !self.same_origin(&url) {
+            return Err(ProtocolError::Http("Graph pointed to another server; not following".into()));
+        }
+        let resp = self
+            .http
+            .get(url.clone())
+            .bearer_auth(&self.token)
+            .header("Prefer", "outlook.timezone=\"UTC\"")
+            .header(header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|e| ProtocolError::Http(e.without_url().to_string()))?;
+        let status = resp.status();
+        debug!(path = url.path(), status = status.as_u16(), "graph request");
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(ProtocolError::Auth(format!("Microsoft Graph said {}", status.as_u16())));
+        }
+        if !status.is_success() {
+            return Err(ProtocolError::HttpStatus(status.as_u16()));
+        }
+        let text = resp.text().await.map_err(|e| ProtocolError::Http(e.without_url().to_string()))?;
+        serde_json::from_str(&text).map_err(|e| ProtocolError::Http(format!("bad Graph reply: {e}")))
+    }
+
+    /// Every item of a paged list.
+    async fn all_pages(&self, first: String) -> Result<Vec<Value>, ProtocolError> {
+        let mut out = Vec::new();
+        let mut next = Some(first);
+        for _ in 0..MAX_PAGES {
+            let Some(url) = next.take() else { break };
+            let page = self.get_json(&url).await?;
+            if let Some(items) = page.get("value").and_then(Value::as_array) {
+                out.extend(items.iter().cloned());
+            }
+            next = page.get("@odata.nextLink").and_then(Value::as_str).map(str::to_string);
+        }
+        Ok(out)
+    }
+
+    fn url(&self, path: &[&str], query: &[(&str, &str)]) -> String {
+        let mut u = self.base.clone();
+        u.path_segments_mut().expect("http base").extend(path);
+        if !query.is_empty() {
+            u.query_pairs_mut().extend_pairs(query);
+        }
+        u.to_string()
+    }
+
+    /// Where the user's calendars live; stored like a CalDAV calendar home.
+    pub fn home(&self) -> String {
+        self.url(&["me"], &[])
+    }
+
+    #[instrument(skip_all)]
+    pub async fn list_calendars(&self) -> Result<Vec<RemoteCalendar>, ProtocolError> {
+        let first = self.url(&["me", "calendars"], &[("$select", "id,name,hexColor"), ("$top", "100")]);
+        Ok(self
+            .all_pages(first)
+            .await?
+            .iter()
+            .filter_map(|c| {
+                let id = c.get("id")?.as_str()?;
+                Some(RemoteCalendar {
+                    url: self.url(&["me", "calendars", id], &[]),
+                    name: c.get("name").and_then(Value::as_str).unwrap_or("Calendar").to_string(),
+                    color: c.get("hexColor").and_then(Value::as_str).filter(|h| !h.is_empty()).map(str::to_string),
+                    // Graph has no cheap "anything changed?" tag for a calendar.
+                    ctag: None,
+                })
+            })
+            .collect())
+    }
+
+    /// The calendar's events between `from` and `to`, repeats expanded, as `.ics` text.
+    #[instrument(skip_all)]
+    pub async fn list_events(
+        &self,
+        calendar: &str,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<DavObject>, ProtocolError> {
+        let mut url = Url::parse(calendar).map_err(|e| ProtocolError::Http(format!("bad address: {e}")))?;
+        url.path_segments_mut().map_err(|_| ProtocolError::Http("bad calendar address".into()))?.push("calendarView");
+        let (start, end) = (from.format("%Y-%m-%dT%H:%M:%SZ").to_string(), to.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        url.query_pairs_mut().extend_pairs([
+            ("startDateTime", start.as_str()),
+            ("endDateTime", end.as_str()),
+            ("$select", "id,changeKey,subject,isAllDay,isCancelled,start,end,location,bodyPreview"),
+            ("$top", "250"),
+        ]);
+        let items = self.all_pages(url.to_string()).await?;
+        Ok(items
+            .iter()
+            .filter_map(|e| {
+                let id = e.get("id")?.as_str()?;
+                Some(DavObject {
+                    url: self.url(&["me", "events", id], &[]),
+                    etag: e.get("changeKey").and_then(Value::as_str).unwrap_or("").to_string(),
+                    ics: Some(event_to_ics(e)?),
+                })
+            })
+            .collect())
+    }
+}
+
+/// Graph times come as `2026-12-14T09:00:00.0000000` (in UTC, as asked).
+fn graph_time(v: &Value) -> Option<NaiveDateTime> {
+    let text = v.get("dateTime")?.as_str()?;
+    NaiveDateTime::parse_from_str(text.get(0..19)?, "%Y-%m-%dT%H:%M:%S").ok()
+}
+
+fn ics_text(s: &str) -> String {
+    s.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace("\r\n", "\\n").replace('\n', "\\n")
+}
+
+/// One Graph event as a minimal iCalendar text. `None` if it has no usable times.
+pub fn event_to_ics(e: &Value) -> Option<String> {
+    let id = e.get("id")?.as_str()?;
+    let start = graph_time(e.get("start")?)?;
+    let end = e.get("end").and_then(graph_time).unwrap_or(start);
+    let all_day = e.get("isAllDay").and_then(Value::as_bool).unwrap_or(false);
+    let (dtstart, dtend) = if all_day {
+        (format!("DTSTART;VALUE=DATE:{}", start.format("%Y%m%d")), format!("DTEND;VALUE=DATE:{}", end.format("%Y%m%d")))
+    } else {
+        (format!("DTSTART:{}", start.format("%Y%m%dT%H%M%SZ")), format!("DTEND:{}", end.format("%Y%m%dT%H%M%SZ")))
+    };
+    let text = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let location = e.get("location").and_then(|l| l.get("displayName")).and_then(Value::as_str).unwrap_or("");
+    let mut ics = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Rustle//Graph//EN\r\nBEGIN:VEVENT\r\n");
+    ics.push_str(&format!("UID:{}\r\n", ics_text(id)));
+    ics.push_str(&format!("SUMMARY:{}\r\n", ics_text(&text("subject"))));
+    if !location.is_empty() {
+        ics.push_str(&format!("LOCATION:{}\r\n", ics_text(location)));
+    }
+    let body = text("bodyPreview");
+    if !body.trim().is_empty() {
+        ics.push_str(&format!("DESCRIPTION:{}\r\n", ics_text(body.trim())));
+    }
+    ics.push_str(&format!("{dtstart}\r\n{dtend}\r\n"));
+    if e.get("isCancelled").and_then(Value::as_bool).unwrap_or(false) {
+        ics.push_str("STATUS:CANCELLED\r\n");
+    }
+    ics.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
+    Some(ics)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn timed_event_becomes_ics() {
+        let e = json!({
+            "id": "AAMk1=", "changeKey": "ck", "subject": "Review; budget, Q1",
+            "isAllDay": false, "isCancelled": false,
+            "start": {"dateTime": "2026-12-14T08:30:00.0000000", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-12-14T09:00:00.0000000", "timeZone": "UTC"},
+            "location": {"displayName": "Room 4"}, "bodyPreview": "Line 1\r\nLine 2"
+        });
+        let ics = event_to_ics(&e).unwrap();
+        assert!(ics.contains("DTSTART:20261214T083000Z\r\n"), "{ics}");
+        assert!(ics.contains("DTEND:20261214T090000Z\r\n"));
+        assert!(ics.contains("SUMMARY:Review\\; budget\\, Q1\r\n"));
+        assert!(ics.contains("DESCRIPTION:Line 1\\nLine 2\r\n"));
+        assert!(!ics.contains("CANCELLED"));
+    }
+
+    #[test]
+    fn all_day_and_cancelled() {
+        let e = json!({
+            "id": "x", "subject": "Holiday", "isAllDay": true, "isCancelled": true,
+            "start": {"dateTime": "2026-12-24T00:00:00.0000000"},
+            "end": {"dateTime": "2026-12-27T00:00:00.0000000"}
+        });
+        let ics = event_to_ics(&e).unwrap();
+        assert!(ics.contains("DTSTART;VALUE=DATE:20261224\r\n"));
+        assert!(ics.contains("DTEND;VALUE=DATE:20261227\r\n"));
+        assert!(ics.contains("STATUS:CANCELLED"));
+        assert!(event_to_ics(&json!({"id": "no-times"})).is_none());
+    }
+
+    #[test]
+    fn ids_are_put_in_urls_safely() {
+        let g = GraphClient::new("t", GRAPH_BASE).unwrap();
+        assert_eq!(g.home(), "https://graph.microsoft.com/v1.0/me");
+        assert_eq!(
+            g.url(&["me", "calendars", "a/b c"], &[]),
+            "https://graph.microsoft.com/v1.0/me/calendars/a%2Fb%20c"
+        );
+        assert!(!g.same_origin(&Url::parse("https://evil.example/v1.0/me").unwrap()));
+        assert!(!g.same_origin(&Url::parse("http://graph.microsoft.com/v1.0/me").unwrap()));
+    }
+}

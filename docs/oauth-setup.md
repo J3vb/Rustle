@@ -12,7 +12,7 @@ Put your own ids in `oauth_clients.toml` in the config folder. On Windows that i
 
 1. Go to https://console.cloud.google.com/ and create a project, e.g. "Rustle".
 2. APIs & Services → Library → enable **Gmail API**.
-3. OAuth consent screen: User type **External**. Add your own Gmail address as a test user. Add the scope `https://mail.google.com/`.
+3. OAuth consent screen: User type **External**. Add your own Gmail address as a test user. Add the scopes `https://mail.google.com/` and `https://www.googleapis.com/auth/calendar`. Also enable the **CalDAV API** (APIs & Services → Library) for calendars.
 4. Credentials → Create credentials → OAuth client ID → Application type **Desktop app**.
 5. Copy the client id and client secret into `[google]`.
 
@@ -23,7 +23,7 @@ Note: while the app is in "Testing" status, Google expires refresh tokens after 
 1. Go to https://entra.microsoft.com/ → App registrations → New registration.
 2. Supported account types: **Accounts in any organizational directory and personal Microsoft accounts**.
 3. Redirect URI: platform **Public client/native (mobile & desktop)**, value `http://localhost`.
-4. API permissions → Add → **APIs my organization uses** → search "Office 365 Exchange Online" → Delegated → `IMAP.AccessAsUser.All` and `SMTP.Send`. Also add `offline_access` (Microsoft Graph, delegated).
+4. API permissions → Add → **APIs my organization uses** → search "Office 365 Exchange Online" → Delegated → `IMAP.AccessAsUser.All` and `SMTP.Send`. Under **Microsoft Graph** (delegated) add `offline_access`, `Calendars.ReadWrite` and `Contacts.ReadWrite` (for the calendar now, contacts later).
 5. Copy the Application (client) id into `[microsoft]`. No secret is needed.
 
 ## For the maintainer: the built-in ids

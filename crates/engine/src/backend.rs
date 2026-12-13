@@ -60,6 +60,13 @@ impl MailBackend for ImapBackend {
     }
 
     async fn dav(&self, account: &Account, creds: Credentials) -> Result<Box<dyn DavSession>, EngineError> {
+        if account.config.provider == rustle_domain::Provider::Microsoft {
+            let Credentials::OAuth2 { access_token } = &creds else {
+                return Err(EngineError::Auth("Outlook calendars need browser sign-in".into()));
+            };
+            let client = rustle_protocol::graph::GraphClient::new(access_token, rustle_protocol::graph::GRAPH_BASE)?;
+            return Ok(Box::new(crate::calendar::GraphSession::new(client)));
+        }
         let trusted = crate::calendar::trusted_hosts(account);
         Ok(Box::new(rustle_protocol::caldav::DavClient::new(&account.config.username, creds, trusted)?))
     }

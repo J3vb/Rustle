@@ -5630,6 +5630,7 @@ version = "0.1.0"
 dependencies = [
  "async-channel 2.5.0",
  "async-trait",
+ "chrono",
  "futures",
  "imagesize",
  "reqwest",
@@ -5665,6 +5666,7 @@ dependencies = [
  "rustle-domain",
  "rustls",
  "rustls-platform-verifier",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",

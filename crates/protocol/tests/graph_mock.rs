@@ -1,0 +1,96 @@
+//! The Graph client against a tiny local stand-in for Microsoft Graph.
+
+use std::sync::{Arc, Mutex};
+
+use chrono::{TimeZone, Utc};
+use rustle_protocol::graph::GraphClient;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+/// Serves canned JSON by path (first matching prefix) and records each
+/// request's head. `{SELF}` in a body becomes the server's own base address.
+async fn serve(routes: Vec<(&'static str, String)>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}/v1.0", listener.local_addr().unwrap().port());
+    let routes: Vec<(&'static str, String)> =
+        routes.into_iter().map(|(p, b)| (p, b.replace("{SELF}", &base))).collect();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let mut buf = vec![0u8; 16 * 1024];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+            log.lock().unwrap().push(head);
+            let body = routes
+                .iter()
+                .find(|(prefix, _)| path.starts_with(prefix))
+                .map(|(_, b)| b.clone())
+                .unwrap_or_else(|| "{\"value\":[]}".into());
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    (base, seen)
+}
+
+#[tokio::test]
+async fn lists_calendars_across_pages_and_events_as_ics() {
+    let routes = vec![
+        ("/v1.0/me/calendars?page=2", r##"{"value":[{"id":"cal2","name":"Birthdays","hexColor":""}]}"##.to_string()),
+        (
+            "/v1.0/me/calendars/cal1/calendarView",
+            r##"{"value":[{"id":"ev1","changeKey":"k1","subject":"Standup","isAllDay":false,"isCancelled":false,
+                "start":{"dateTime":"2026-12-14T08:30:00.0000000","timeZone":"UTC"},
+                "end":{"dateTime":"2026-12-14T08:45:00.0000000","timeZone":"UTC"},
+                "location":{"displayName":"Teams"},"bodyPreview":""}]}"##
+                .to_string(),
+        ),
+        (
+            "/v1.0/me/calendars",
+            r##"{"value":[{"id":"cal1","name":"Calendar","hexColor":"#3a87ad"}],"@odata.nextLink":"{SELF}/me/calendars?page=2"}"##
+                .to_string(),
+        ),
+    ];
+    let (base, seen) = serve(routes).await;
+
+    let g = GraphClient::new("token-123", &base).unwrap();
+    let cals = g.list_calendars().await.unwrap();
+    let names: Vec<&str> = cals.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["Calendar", "Birthdays"], "second page followed");
+    assert_eq!(cals[0].color.as_deref(), Some("#3a87ad"));
+    assert_eq!(cals[1].color, None);
+
+    let from = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    let to = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+    let events = g.list_events(&cals[0].url, from, to).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].etag, "k1");
+    let ics = events[0].ics.as_deref().unwrap();
+    assert!(ics.contains("DTSTART:20261214T083000Z") && ics.contains("SUMMARY:Standup"), "{ics}");
+
+    let heads = seen.lock().unwrap().clone();
+    assert!(heads.iter().all(|h| h.to_ascii_lowercase().contains("authorization: bearer token-123")));
+    let view = heads.iter().find(|h| h.contains("calendarView")).unwrap();
+    assert!(view.contains("startDateTime=2026-12-01T00%3A00%3A00Z"), "{view}");
+    assert!(view.to_ascii_lowercase().contains("prefer: outlook.timezone=\"utc\""));
+}
+
+#[tokio::test]
+async fn never_follows_a_next_link_to_another_server() {
+    let routes = vec![(
+        "/v1.0/me/calendars",
+        r##"{"value":[{"id":"a","name":"A"}],"@odata.nextLink":"https://evil.example/v1.0/me/calendars?page=2"}"##
+            .to_string(),
+    )];
+    let (base, seen) = serve(routes).await;
+    let g = GraphClient::new("secret-token", &base).unwrap();
+    let err = g.list_calendars().await.unwrap_err();
+    assert!(err.to_string().contains("another server"), "{err}");
+    assert_eq!(seen.lock().unwrap().len(), 1, "the token never left for evil.example");
+}
