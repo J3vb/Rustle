@@ -270,4 +270,11 @@ pub const MIGRATIONS: &[&str] = &[
         created_at  INTEGER NOT NULL DEFAULT (unixepoch())
     );
     "#,
+    // 17: calendar reminders the user dismissed, so they do not come back after a restart.
+    r#"
+    CREATE TABLE reminders_done (
+        key     TEXT PRIMARY KEY,
+        done_at INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    "#,
 ];

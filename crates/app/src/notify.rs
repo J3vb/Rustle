@@ -77,13 +77,21 @@ pub fn open_on_click(window: &Window, view: &Entity<MailView>, cx: &mut App) {
     let handle = window.window_handle();
     let view = view.downgrade();
     cx.on_system_notification_response(move |response, cx| {
-        tracing::info!(tag = %response.tag, "notice clicked");
-        cx.activate(true);
+        let action = response.action_id.as_ref().map(|a| a.to_string());
+        tracing::info!(tag = %response.tag, button = action.as_deref().unwrap_or("none"), "notice clicked");
+        // A button on the notice (snooze, dismiss) is handled where the user is:
+        // only a click on the notice itself brings Rustle to the front.
+        let to_front = action.is_none();
+        if to_front {
+            cx.activate(true);
+        }
         let view = view.clone();
         let result = handle.update(cx, |_, window, cx| {
-            window.activate_window();
+            if to_front {
+                window.activate_window();
+            }
             if let Some(view) = view.upgrade() {
-                view.update(cx, |v, cx| v.open_from_notice(&response.tag, window, cx));
+                view.update(cx, |v, cx| v.open_from_notice(&response.tag, action.as_deref(), window, cx));
             }
         });
         if let Err(e) = result {

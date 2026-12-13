@@ -1209,3 +1209,17 @@ fn stopped_messages_wait_for_the_user_and_sending_ones_cannot_be_taken_back() {
     store.delete_account(other).unwrap();
     assert_eq!(store.outbox_list().unwrap().iter().map(|i| i.id).collect::<Vec<_>>(), [login]);
 }
+
+#[test]
+fn dismissed_reminders_are_remembered_and_old_ones_forgotten() {
+    let s = Store::open_in_memory().unwrap();
+    assert!(s.reminders_done().unwrap().is_empty());
+    s.reminders_mark_done(&["a".into(), "b".into()], 1_000).unwrap();
+    s.reminders_mark_done(&["b".into(), "c".into()], 2_000).unwrap();
+    let done = s.reminders_done().unwrap();
+    assert_eq!(done.len(), 3, "{done:?}");
+    assert_eq!(s.reminders_forget_before(1_500).unwrap(), 1, "only a is that old; b was marked again later");
+    let mut left: Vec<String> = s.reminders_done().unwrap().into_iter().collect();
+    left.sort();
+    assert_eq!(left, vec!["b".to_string(), "c".to_string()]);
+}

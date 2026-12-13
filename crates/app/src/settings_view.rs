@@ -150,6 +150,12 @@ impl Render for SettingsView {
             chip("notify-off".into(), "No notification", !s.notify_new_mail)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.notify_new_mail = false, cx))),
         ];
+        let reminders = vec![
+            chip("reminders-on".into(), "Remind me", s.calendar_reminders)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.calendar_reminders = true, cx))),
+            chip("reminders-off".into(), "No reminders", !s.calendar_reminders)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.calendar_reminders = false, cx))),
+        ];
         let conversations = vec![
             chip("conversations-on".into(), "One row per conversation", s.conversations)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.conversations = true, cx))),
@@ -215,6 +221,7 @@ impl Render for SettingsView {
             .child(
                 div()
                     .id("settings-body")
+                    .debug_selector(|| "settings-body".into())
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -238,6 +245,11 @@ impl Render for SettingsView {
                         intervals,
                     ))
                     .child(row("New mail", "What happens when new mail arrives in an Inbox.", notices))
+                    .child(row(
+                        "Calendar reminders",
+                        "Events that have a reminder show a notification and a line at the top of the window.",
+                        reminders,
+                    ))
                     .child(row(
                         "Message list",
                         "A conversation is a mail and its replies. Its row shows the newest; the arrow opens the rest.",

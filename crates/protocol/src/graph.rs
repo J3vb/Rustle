@@ -162,7 +162,7 @@ impl GraphClient {
         url.query_pairs_mut().extend_pairs([
             ("startDateTime", start.as_str()),
             ("endDateTime", end.as_str()),
-            ("$select", "id,changeKey,subject,isAllDay,isCancelled,start,end,location,bodyPreview"),
+            ("$select", "id,changeKey,subject,isAllDay,isCancelled,start,end,location,bodyPreview,isReminderOn,reminderMinutesBeforeStart"),
             ("$top", "250"),
         ]);
         let items = self.all_pages(url.to_string()).await?;
@@ -172,7 +172,7 @@ impl GraphClient {
                 let id = e.get("id")?.as_str()?;
                 Some(DavObject {
                     url: self.url(&["me", "events", id], &[]),
-                    etag: e.get("changeKey").and_then(Value::as_str).unwrap_or("").to_string(),
+                    etag: event_etag(e),
                     ics: Some(event_to_ics(e)?),
                 })
             })
@@ -221,11 +221,7 @@ impl GraphClient {
     fn stored(&self, e: &Value) -> Result<DavObject, ProtocolError> {
         let id =
             e.get("id").and_then(Value::as_str).ok_or_else(|| ProtocolError::Http("Graph sent no event id".into()))?;
-        Ok(DavObject {
-            url: self.url(&["me", "events", id], &[]),
-            etag: e.get("changeKey").and_then(Value::as_str).unwrap_or("").to_string(),
-            ics: event_to_ics(e),
-        })
+        Ok(DavObject { url: self.url(&["me", "events", id], &[]), etag: event_etag(e), ics: event_to_ics(e) })
     }
 
     /// Add an event to a calendar (its URL from `list_calendars`).
@@ -289,6 +285,15 @@ fn graph_time(v: &Value) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(text.get(0..19)?, "%Y-%m-%dT%H:%M:%S").ok()
 }
 
+/// What Rustle reads from a Graph event. Raise it when `event_to_ics` keeps
+/// something new, so events stored before that are written again at the next sync.
+const READ_VERSION: u32 = 2;
+
+/// The event's change key plus Rustle's own reading version.
+fn event_etag(e: &Value) -> String {
+    format!("{};{READ_VERSION}", e.get("changeKey").and_then(Value::as_str).unwrap_or(""))
+}
+
 fn ics_text(s: &str) -> String {
     s.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace("\r\n", "\\n").replace('\n', "\\n")
 }
@@ -320,6 +325,15 @@ pub fn event_to_ics(e: &Value) -> Option<String> {
     if e.get("isCancelled").and_then(Value::as_bool).unwrap_or(false) {
         ics.push_str("STATUS:CANCELLED\r\n");
     }
+    // Outlook's reminder, so Rustle reminds at the same moment.
+    if e.get("isReminderOn").and_then(Value::as_bool).unwrap_or(false)
+        && let Some(minutes) = e.get("reminderMinutesBeforeStart").and_then(Value::as_i64)
+    {
+        let trigger = if minutes > 0 { format!("-PT{minutes}M") } else { "PT0S".to_string() };
+        ics.push_str(&format!(
+            "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\nTRIGGER:{trigger}\r\nEND:VALARM\r\n"
+        ));
+    }
     ics.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
     Some(ics)
 }
@@ -344,6 +358,36 @@ mod tests {
         assert!(ics.contains("SUMMARY:Review\\; budget\\, Q1\r\n"));
         assert!(ics.contains("DESCRIPTION:Line 1\\nLine 2\r\n"));
         assert!(!ics.contains("CANCELLED"));
+        assert!(!ics.contains("VALARM"), "no reminder asked, none written");
+    }
+
+    /// Events stored before Rustle read reminders must be written again once,
+    /// or their reminders would only show up after the event is changed in Outlook.
+    #[test]
+    fn the_stored_mark_of_an_event_changes_when_rustle_reads_more_from_it() {
+        let e = json!({"id": "r", "changeKey": "ck1"});
+        assert_eq!(event_etag(&e), "ck1;2");
+        assert_ne!(event_etag(&e), "ck1", "differs from what older versions stored");
+    }
+
+    #[test]
+    fn an_outlook_reminder_is_kept() {
+        let event = |on: bool, minutes: i64| {
+            json!({
+                "id": "r", "subject": "Dentist", "isReminderOn": on, "reminderMinutesBeforeStart": minutes,
+                "start": {"dateTime": "2026-12-14T08:30:00.0000000"}, "end": {"dateTime": "2026-12-14T09:00:00.0000000"}
+            })
+        };
+        let ics = event_to_ics(&event(true, 15)).unwrap();
+        assert!(
+            ics.contains(
+                "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\nEND:VEVENT"
+            ),
+            "{ics}"
+        );
+        assert!(ics.contains("SUMMARY:Dentist\r\n"));
+        assert!(event_to_ics(&event(true, 0)).unwrap().contains("TRIGGER:PT0S\r\n"), "at the start itself");
+        assert!(!event_to_ics(&event(false, 15)).unwrap().contains("VALARM"), "switched off in Outlook");
     }
 
     #[test]

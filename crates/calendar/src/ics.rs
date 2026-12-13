@@ -42,6 +42,17 @@ impl EventTime {
     }
 }
 
+/// When a reminder (VALARM) for an event goes off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Alarm {
+    /// This long after the start. Negative means before it, like 15 minutes before.
+    FromStart(Duration),
+    /// This long after the end (negative: before the end).
+    FromEnd(Duration),
+    /// At one fixed moment.
+    At(DateTime<Utc>),
+}
+
 /// One VEVENT. A repeating event is one master plus optional changed instances
 /// (same `uid`, with `recurrence_id` set).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -58,6 +69,8 @@ pub struct VEvent {
     pub exdates: Vec<EventTime>,
     pub rdates: Vec<EventTime>,
     pub cancelled: bool,
+    /// Reminders to show. Email reminders and switched-off ones are left out.
+    pub alarms: Vec<Alarm>,
 }
 
 impl VEvent {
@@ -77,8 +90,9 @@ pub fn parse(text: &str) -> Vec<VEvent> {
     let mut events = Vec::new();
     let mut current: Option<VEvent> = None;
     let mut duration: Option<Duration> = None;
-    // Nested blocks inside a VEVENT (like VALARM) are ignored.
+    // Blocks inside a VEVENT. Only a VALARM is read; anything else is skipped.
     let mut nested = 0usize;
+    let mut alarm: Option<AlarmDraft> = None;
     for line in unfold(text) {
         let Some((name, params, value)) = split_line(&line) else { continue };
         match (name.as_str(), value) {
@@ -86,6 +100,7 @@ pub fn parse(text: &str) -> Vec<VEvent> {
                 current = Some(VEvent::default());
                 duration = None;
                 nested = 0;
+                alarm = None;
             }
             ("END", "VEVENT") if nested == 0 => {
                 if let Some(mut ev) = current.take() {
@@ -99,9 +114,35 @@ pub fn parse(text: &str) -> Vec<VEvent> {
                     }
                 }
             }
-            ("BEGIN", _) if current.is_some() => nested += 1,
-            ("END", _) if current.is_some() => nested = nested.saturating_sub(1),
-            _ if nested > 0 => {}
+            ("BEGIN", kind) if current.is_some() => {
+                if nested == 0 && kind.eq_ignore_ascii_case("VALARM") {
+                    alarm = Some(AlarmDraft::default());
+                }
+                nested += 1;
+            }
+            ("END", _) if current.is_some() => {
+                nested = nested.saturating_sub(1);
+                if nested == 0
+                    && let (Some(draft), Some(ev)) = (alarm.take(), current.as_mut())
+                    && let Some(a) = draft.finish()
+                    && !ev.alarms.contains(&a)
+                {
+                    ev.alarms.push(a);
+                }
+            }
+            _ if nested > 0 => {
+                if nested == 1
+                    && let Some(draft) = alarm.as_mut()
+                {
+                    match name.as_str() {
+                        "ACTION" => {
+                            draft.shown = !matches!(value.trim().to_ascii_uppercase().as_str(), "EMAIL" | "NONE")
+                        }
+                        "TRIGGER" => draft.when = parse_trigger(value, &params),
+                        _ => {}
+                    }
+                }
+            }
             _ => {
                 let Some(ev) = current.as_mut() else { continue };
                 match name.as_str() {
@@ -123,6 +164,39 @@ pub fn parse(text: &str) -> Vec<VEvent> {
         }
     }
     events
+}
+
+/// A VALARM while it is being read.
+struct AlarmDraft {
+    when: Option<Alarm>,
+    shown: bool,
+}
+
+impl Default for AlarmDraft {
+    fn default() -> Self {
+        Self { when: None, shown: true }
+    }
+}
+
+impl AlarmDraft {
+    fn finish(self) -> Option<Alarm> {
+        self.when.filter(|_| self.shown)
+    }
+}
+
+/// `-PT15M`, `PT0S`, `;RELATED=END:-PT5M` or `;VALUE=DATE-TIME:20261214T080000Z`.
+fn parse_trigger(value: &str, params: &Params) -> Option<Alarm> {
+    let value = value.trim();
+    if let Some(d) = parse_duration(value) {
+        return Some(match param(params, "RELATED") {
+            Some(r) if r.eq_ignore_ascii_case("END") => Alarm::FromEnd(d),
+            _ => Alarm::FromStart(d),
+        });
+    }
+    match parse_time(value, params)? {
+        EventTime::Utc(t) => Some(Alarm::At(t)),
+        _ => None,
+    }
 }
 
 /// Join folded lines (a line that starts with a space or tab continues the one before).
@@ -237,7 +311,7 @@ mod tests {
 DTSTART;TZID=Europe/Brussels:20261214T093000\r\nDTEND;TZID=Europe/Brussels:20261214T103000\r\n\
 SUMMARY:Team meeting\\, weekly\r\nLOCATION:Room 2\r\nDESCRIPTION:Line one\\nLine two that is folded\r\n  onto the next line\r\n\
 RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=4\r\nEXDATE;TZID=Europe/Brussels:20261221T093000\r\n\
-BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Not the event text\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Not the event text\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 
     #[test]
     fn reads_the_fields_rustle_shows() {
@@ -250,6 +324,48 @@ BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Not the event text\r\nEND:VALARM\r
         let start = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap().and_hms_opt(9, 30, 0).unwrap();
         assert_eq!(ev.start, Some(EventTime::Zoned { local: start, tzid: "Europe/Brussels".into() }));
         assert_eq!(ev.exdates.len(), 1);
+        assert_eq!(ev.alarms, vec![Alarm::FromStart(-Duration::minutes(15))]);
+    }
+
+    fn event_with(alarms: &str) -> VEvent {
+        let text = format!("BEGIN:VEVENT\nUID:a\nDTSTART:20261214T090000Z\nSUMMARY:Standup\n{alarms}END:VEVENT\n");
+        parse(&text).remove(0)
+    }
+
+    /// Review: "Reminders: VALARM is ignored today."
+    #[test]
+    fn reminders_are_read_from_the_event() {
+        let ev = event_with(
+            "BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT10M\nEND:VALARM\n\
+             BEGIN:VALARM\nACTION:AUDIO\nTRIGGER;RELATED=END:-PT5M\nEND:VALARM\n\
+             BEGIN:VALARM\nTRIGGER;VALUE=DATE-TIME:20261214T080000Z\nACTION:DISPLAY\nEND:VALARM\n\
+             BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:PT0S\nEND:VALARM\n",
+        );
+        let at = Utc.with_ymd_and_hms(2026, 12, 14, 8, 0, 0).unwrap();
+        assert_eq!(
+            ev.alarms,
+            vec![
+                Alarm::FromStart(-Duration::minutes(10)),
+                Alarm::FromEnd(-Duration::minutes(5)),
+                Alarm::At(at),
+                Alarm::FromStart(Duration::zero()),
+            ]
+        );
+        assert_eq!(ev.summary, "Standup", "text inside the reminder does not replace the event's own");
+    }
+
+    #[test]
+    fn mail_reminders_switched_off_ones_and_doubles_are_left_out() {
+        let ev = event_with(
+            "BEGIN:VALARM\nACTION:EMAIL\nTRIGGER:-PT30M\nSUMMARY:Mail me\nEND:VALARM\n\
+             BEGIN:VALARM\nACTION:NONE\nTRIGGER;VALUE=DATE-TIME:19760401T005545Z\nEND:VALARM\n\
+             BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT15M\nEND:VALARM\n\
+             BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT15M\nEND:VALARM\n\
+             BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:soon\nEND:VALARM\n\
+             BEGIN:VALARM\nACTION:DISPLAY\nEND:VALARM\n",
+        );
+        assert_eq!(ev.alarms, vec![Alarm::FromStart(-Duration::minutes(15))]);
+        assert_eq!(ev.summary, "Standup");
     }
 
     #[test]
