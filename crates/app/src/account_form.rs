@@ -11,6 +11,7 @@ use rustle_domain::{AccountConfig, AccountId, AuthKind, Provider, Secret, Securi
 use rustle_engine::Command;
 
 use crate::input::{Changed, TextInput};
+use crate::textarea::TextArea;
 use crate::theme::Theme;
 
 actions!(account_form, [FocusNext, FocusPrev, Submit, Cancel]);
@@ -149,6 +150,11 @@ pub enum Mode {
 
 pub enum FormEvent {
     Send(Box<Command>),
+    /// Keep this text as the account's signature.
+    SaveSignature {
+        account: AccountId,
+        text: String,
+    },
     Close,
 }
 
@@ -162,6 +168,10 @@ pub struct AccountForm {
     imap_port: Entity<TextInput>,
     smtp_host: Entity<TextInput>,
     smtp_port: Entity<TextInput>,
+    /// Existing account: the text put under new messages.
+    signature: Entity<TextArea>,
+    /// The signature shown is the one that is stored.
+    pub signature_saved: bool,
     pub busy: bool,
     pub error: Option<String>,
     /// Gmail tab: use an app password instead of signing in through the browser.
@@ -185,6 +195,7 @@ impl AccountForm {
         let imap_port = cx.new(|cx| TextInput::new("993", 5, cx));
         let smtp_host = cx.new(|cx| TextInput::new("smtp.example.com", 6, cx));
         let smtp_port = cx.new(|cx| TextInput::new("587", 7, cx));
+        let signature = cx.new(|cx| TextArea::new("For example your name and phone number", 8, cx));
         imap_port.update(cx, |i, cx| i.set_text("993", cx));
         smtp_port.update(cx, |i, cx| i.set_text("587", cx));
 
@@ -199,6 +210,10 @@ impl AccountForm {
         for field in [&name, &password, &imap_port, &smtp_port] {
             subs.push(cx.subscribe(field, |_: &mut Self, _, _: &Changed, cx| cx.notify()));
         }
+        subs.push(cx.subscribe(&signature, |this: &mut Self, _, _: &Changed, cx| {
+            this.signature_saved = false;
+            cx.notify();
+        }));
         let kind = match &mode {
             Mode::Existing { auth: AuthKind::OAuth2, email, .. } => kind_for(email),
             _ => Kind::Imap,
@@ -213,6 +228,8 @@ impl AccountForm {
             imap_port,
             smtp_host,
             smtp_port,
+            signature,
+            signature_saved: false,
             busy: false,
             error: None,
             app_password: false,
@@ -249,6 +266,28 @@ impl AccountForm {
     pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.busy = false;
         self.error = Some(error);
+        cx.notify();
+    }
+
+    /// Show the signature that is stored for this account.
+    pub fn set_signature(&mut self, text: String, cx: &mut Context<Self>) {
+        self.signature.update(cx, |a, cx| a.set_text(text, 0, cx));
+        self.signature_saved = false;
+    }
+
+    pub fn signature_text(&self, cx: &App) -> String {
+        self.signature.read(cx).text().to_string()
+    }
+
+    fn save_signature(&mut self, cx: &mut Context<Self>) {
+        let Mode::Existing { account, .. } = self.mode else { return };
+        let text = self.signature_text(cx).trim().to_string();
+        cx.emit(FormEvent::SaveSignature { account, text });
+    }
+
+    /// The view stored the signature.
+    pub fn signature_was_saved(&mut self, cx: &mut Context<Self>) {
+        self.signature_saved = true;
         cx.notify();
     }
 
@@ -535,6 +574,44 @@ impl Render for AccountForm {
                 if *auth == AuthKind::Password {
                     body = body.child(label("Password", self.password.clone()));
                 }
+                body = body
+                    .child(label(
+                        "Signature: put under every new message, reply and forward from this account",
+                        div()
+                            .id("form-signature")
+                            .debug_selector(|| "form-signature".into())
+                            .h(px(96.))
+                            .overflow_y_scroll()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(Theme::input_border())
+                            .bg(Theme::bg())
+                            .text_sm()
+                            .text_color(Theme::text())
+                            .child(self.signature.clone()),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                button("form-save-signature", "Save signature", false)
+                                    .debug_selector(|| "form-save-signature".into())
+                                    .on_click(cx.listener(|t, _, _, cx| t.save_signature(cx))),
+                            )
+                            .when(self.signature_saved, |d| {
+                                d.child(
+                                    div()
+                                        .debug_selector(|| "form-signature-saved".into())
+                                        .text_xs()
+                                        .text_color(Theme::ok())
+                                        .child("Saved"),
+                                )
+                            }),
+                    );
             }
         }
 

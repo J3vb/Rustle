@@ -13,7 +13,9 @@ use rustle_storage::Store;
 use tracing::{debug, warn};
 
 use crate::account_form::button;
-use crate::compose_logic::{ComposeKind, Seed, complete, to_draft, worth_suggesting};
+use crate::compose_logic::{
+    ComposeKind, Seed, Typed, complete, swap_signature, to_draft, with_signature, worth_suggesting,
+};
 use crate::input::{Changed, TextInput};
 use crate::textarea::TextArea;
 use crate::theme::Theme;
@@ -39,6 +41,8 @@ pub struct Sender {
     pub account: AccountId,
     pub name: String,
     pub email: String,
+    /// Text put under new messages from this account; empty for none.
+    pub signature: String,
 }
 
 pub enum ComposeEvent {
@@ -53,8 +57,13 @@ pub struct ComposeView {
     seed: Seed,
     to: Entity<TextInput>,
     cc: Entity<TextInput>,
+    bcc: Entity<TextInput>,
+    /// The Bcc line is hidden until asked for, or until it holds something.
+    show_bcc: bool,
     subject: Entity<TextInput>,
     body: Entity<TextArea>,
+    /// The quoted or forwarded mail the body started with, without signature.
+    tail: String,
     /// Files from disk to attach, with their size in bytes.
     files: Vec<(PathBuf, u64)>,
     pub busy: bool,
@@ -74,18 +83,30 @@ pub struct ComposeView {
 enum Field {
     To,
     Cc,
+    Bcc,
 }
 
 impl EventEmitter<ComposeEvent> for ComposeView {}
 
 impl ComposeView {
-    pub fn new(kind: ComposeKind, seed: Seed, senders: Vec<Sender>, sender: AccountId, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        kind: ComposeKind,
+        mut seed: Seed,
+        senders: Vec<Sender>,
+        sender: AccountId,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let sender_ix = senders.iter().position(|s| s.account == sender).unwrap_or(0);
+        let tail = seed.body.clone();
+        seed.body = with_signature(&tail, senders.get(sender_ix).map_or("", |s| s.signature.as_str()));
         let to = cx.new(|cx| TextInput::new("Recipients, separated by commas", 1, cx));
         let cc = cx.new(|cx| TextInput::new("", 2, cx));
-        let subject = cx.new(|cx| TextInput::new("Subject", 3, cx));
-        let body = cx.new(|cx| TextArea::new("Write your message", 4, cx));
+        let bcc = cx.new(|cx| TextInput::new("Hidden from the other recipients", 3, cx));
+        let subject = cx.new(|cx| TextInput::new("Subject", 4, cx));
+        let body = cx.new(|cx| TextArea::new("Write your message", 5, cx));
         to.update(cx, |i, cx| i.set_text(seed.to.clone(), cx));
         cc.update(cx, |i, cx| i.set_text(seed.cc.clone(), cx));
+        bcc.update(cx, |i, cx| i.set_text(seed.bcc.clone(), cx));
         subject.update(cx, |i, cx| i.set_text(seed.subject.clone(), cx));
         body.update(cx, |a, cx| a.set_text(seed.body.clone(), 0, cx));
         let mut subs = Vec::new();
@@ -97,18 +118,24 @@ impl ComposeView {
             this.touched(cx);
             this.suggest(Field::Cc, cx);
         }));
+        subs.push(cx.subscribe(&bcc, |this: &mut Self, _, _: &Changed, cx| {
+            this.touched(cx);
+            this.suggest(Field::Bcc, cx);
+        }));
         subs.push(cx.subscribe(&subject, |this: &mut Self, _, _: &Changed, cx| this.touched(cx)));
         subs.push(cx.subscribe(&body, |this: &mut Self, _, _: &Changed, cx| this.touched(cx)));
-        let sender_ix = senders.iter().position(|s| s.account == sender).unwrap_or(0);
         Self {
             kind,
             senders,
             sender_ix,
+            show_bcc: !seed.bcc.is_empty(),
             seed,
             to,
             cc,
+            bcc,
             subject,
             body,
+            tail,
             files: Vec::new(),
             busy: false,
             error: None,
@@ -132,6 +159,7 @@ impl ComposeView {
         match f {
             Field::To => &self.to,
             Field::Cc => &self.cc,
+            Field::Bcc => &self.bcc,
         }
     }
 
@@ -235,7 +263,36 @@ impl ComposeView {
     /// True once the user changed anything from how the screen started.
     pub fn is_edited(&self, cx: &App) -> bool {
         let s = &self.seed;
-        !self.files.is_empty() || self.fields(cx) != (s.to.clone(), s.cc.clone(), s.subject.clone(), s.body.clone())
+        let start = Typed {
+            to: s.to.clone(),
+            cc: s.cc.clone(),
+            bcc: s.bcc.clone(),
+            subject: s.subject.clone(),
+            body: s.body.clone(),
+        };
+        !self.files.is_empty() || self.typed(cx) != start
+    }
+
+    /// Everything the user filled in.
+    pub fn typed(&self, cx: &App) -> Typed {
+        Typed {
+            to: self.to.read(cx).text().to_string(),
+            cc: self.cc.read(cx).text().to_string(),
+            bcc: self.bcc.read(cx).text().to_string(),
+            subject: self.subject.read(cx).text().to_string(),
+            body: self.body.read(cx).text().to_string(),
+        }
+    }
+
+    /// Show the Bcc line and put the cursor in it.
+    pub fn open_bcc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_bcc = true;
+        window.focus(&self.bcc.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn bcc_shown(&self, cx: &App) -> bool {
+        self.show_bcc || !self.bcc.read(cx).text().is_empty()
     }
 
     /// Attach files. Folders, missing files and files already attached are skipped.
@@ -309,6 +366,7 @@ impl ComposeView {
         cx.notify();
     }
 
+    #[cfg(test)]
     pub fn fields(&self, cx: &App) -> (String, String, String, String) {
         (
             self.to.read(cx).text().to_string(),
@@ -325,8 +383,7 @@ impl ComposeView {
         let Some(sender) = self.sender().cloned() else {
             return self.set_error("Add an account first.".into(), cx);
         };
-        let (to, cc, subject, body) = self.fields(cx);
-        match to_draft(&self.seed, &to, &cc, &subject, &body) {
+        match to_draft(&self.seed, &self.typed(cx)) {
             Ok(mut draft) => {
                 draft.files = self.files.iter().map(|(p, _)| p.clone()).collect();
                 self.busy = true;
@@ -354,10 +411,25 @@ impl ComposeView {
     }
 
     fn next_sender(&mut self, cx: &mut Context<Self>) {
-        if !self.senders.is_empty() {
-            self.sender_ix = (self.sender_ix + 1) % self.senders.len();
-            cx.notify();
+        if self.senders.is_empty() {
+            return;
         }
+        let old = self.sender().map(|s| s.signature.clone()).unwrap_or_default();
+        self.sender_ix = (self.sender_ix + 1) % self.senders.len();
+        let new = self.sender().map(|s| s.signature.clone()).unwrap_or_default();
+        // The other account's signature takes the place of this one's.
+        let body = self.body.read(cx).text().to_string();
+        let swapped = swap_signature(&body, &self.tail, &old, &new);
+        if swapped != body {
+            let untouched = body == self.seed.body;
+            let cursor = self.body.read(cx).cursor_offset();
+            let cursor = if swapped.is_char_boundary(cursor) { cursor } else { 0 };
+            self.body.update(cx, |a, cx| a.set_text(swapped.clone(), cursor, cx));
+            if untouched {
+                self.seed.body = swapped;
+            }
+        }
+        cx.notify();
     }
 
     fn next_field(&mut self, _: &NextField, window: &mut Window, cx: &mut Context<Self>) {
@@ -403,6 +475,7 @@ impl Render for ComposeView {
             })
             .unwrap_or_else(|| "(no account)".into());
         let many = self.senders.len() > 1;
+        let bcc_shown = self.bcc_shown(cx);
 
         let mut fields = div()
             .flex()
@@ -426,8 +499,31 @@ impl Render for ComposeView {
             ))
             .child(row("To", self.to.clone()))
             .when(self.suggest_field == Some(Field::To), |d| d.child(self.render_suggestions(cx)))
-            .child(row("Cc", self.cc.clone()))
+            .child(row(
+                "Cc",
+                div().flex().items_center().gap_2().child(div().flex_1().min_w_0().child(self.cc.clone())).when(
+                    !bcc_shown,
+                    |d| {
+                        d.child(
+                            div()
+                                .id("compose-show-bcc")
+                                .debug_selector(|| "compose-show-bcc".into())
+                                .flex_none()
+                                .text_xs()
+                                .text_color(Theme::muted())
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(Theme::bright()))
+                                .on_click(cx.listener(|t, _, window, cx| t.open_bcc(window, cx)))
+                                .child("Bcc"),
+                        )
+                    },
+                ),
+            ))
             .when(self.suggest_field == Some(Field::Cc), |d| d.child(self.render_suggestions(cx)))
+            .when(bcc_shown, |d| {
+                d.child(div().debug_selector(|| "compose-bcc".into()).child(row("Bcc", self.bcc.clone())))
+            })
+            .when(self.suggest_field == Some(Field::Bcc), |d| d.child(self.render_suggestions(cx)))
             .child(row("Subject", self.subject.clone()));
         if !self.seed.attachment_names.is_empty() || !self.files.is_empty() {
             let chip = || {

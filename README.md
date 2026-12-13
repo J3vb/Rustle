@@ -50,6 +50,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | U | mark read / unread (all selected messages) |
 | Shift+U | mark every message in the folder as read (also the **Mark all read** button above the list) |
 | F | flag / unflag (all selected messages) |
+| Ctrl+C | copy text from the open message: drag with the mouse to mark text first (double-click marks a word, triple-click a line, Shift+click extends). With nothing marked it copies the whole message. |
 | Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good (asks first) |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
 | Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Enter or ↓ goes to the results, Esc clears. |
@@ -57,6 +58,10 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+Q | quit |
 
 In Trash and Junk, the **Empty** button above the list deletes everything in the folder for good. It asks first.
+
+Writing: click **Bcc** next to the Cc line to add people the other recipients do not see. Your own copy in Sent keeps the Bcc list.
+
+Signature: click an account name in the sidebar, type the text under **Signature** and press **Save signature**. It is put under every new message, reply and forward from that account (above the quoted mail). Picking another sender while writing swaps in that account's signature.
 
 Big folders: the first sync brings in the newest 2000 messages of each folder. The list shows 500 at a time and loads more as you scroll. At the very end, the last row says how many older messages are still on the server; click it to load the next 2000.
 

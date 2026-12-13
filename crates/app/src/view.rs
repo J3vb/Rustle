@@ -1,15 +1,18 @@
 //! The main window, "Night" design: title bar, folder sidebar, one-line message
 //! list, reading pane, optional activity log and a status bar.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
     App, Context, DragMoveEvent, Entity, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
-    KeyBinding, ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder, px, uniform_list,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render, ScrollStrategy,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, actions, div,
+    prelude::FluentBuilder, px, uniform_list,
 };
 use rustle_domain::{AttachmentInfo, AuthKind, BodyLine, MessageBody, MessageId, MessageSummary};
 use rustle_engine::Command;
@@ -25,6 +28,7 @@ use crate::event_form::{EventForm, EventFormEvent};
 use crate::input::{Changed, TextInput};
 use crate::layout::{HANDLE, Layout, LayoutFile};
 use crate::link::EngineLink;
+use crate::selection::{self, TextPos, TextSelection};
 use crate::state::{BodyView, ListFooter, MailState, Status};
 use crate::theme::Theme;
 
@@ -53,6 +57,7 @@ actions!(
         DeleteMessage,
         OpenMoveMenu,
         CloseMenu,
+        CopyText,
         FocusSearch,
         ClearSearch,
         SearchToList,
@@ -96,6 +101,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-d", DeleteMessage, letters),
         KeyBinding::new("m", OpenMoveMenu, letters),
         KeyBinding::new("escape", CloseMenu, letters),
+        KeyBinding::new("ctrl-c", CopyText, letters),
         KeyBinding::new("ctrl-e", FocusSearch, ctx),
         KeyBinding::new("/", FocusSearch, letters),
         KeyBinding::new("escape", ClearSearch, Some("SearchBox")),
@@ -120,6 +126,68 @@ pub enum ResizeHandle {
     Sidebar,
     List,
     Activity,
+}
+
+/// Where the text lines of the open message are on screen: (line number, layout).
+type BodyLayouts = Rc<RefCell<Vec<(usize, gpui::TextLayout)>>>;
+
+/// A line of message text that reports where it was drawn, so the mouse can mark text in it.
+struct TrackedText {
+    inner: gpui::InteractiveText,
+    line: usize,
+    layout: gpui::TextLayout,
+    seen: BodyLayouts,
+}
+
+impl gpui::Element for TrackedText {
+    type RequestLayoutState = ();
+    type PrepaintState = gpui::Hitbox;
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        self.inner.id()
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        self.inner.request_layout(id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<Pixels>,
+        state: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> gpui::Hitbox {
+        let hitbox = self.inner.prepaint(id, inspector_id, bounds, state, window, cx);
+        // Only now does the layout know its place; before this, asking it would panic.
+        self.seen.borrow_mut().push((self.line, self.layout.clone()));
+        hitbox
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<Pixels>,
+        state: &mut (),
+        hitbox: &mut gpui::Hitbox,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner.paint(id, inspector_id, bounds, state, hitbox, window, cx)
+    }
 }
 
 /// One or more message rows being dragged onto a folder.
@@ -176,6 +244,12 @@ pub struct MailView {
     move_menu: bool,
     /// The next page of the list is asked for and not shown yet.
     more_scheduled: bool,
+    /// Text marked with the mouse in the open message.
+    text_sel: Option<(MessageId, TextSelection)>,
+    /// The mouse went down on the message text and is still held.
+    text_dragging: bool,
+    /// Where each text line of the open message was drawn in the last frame.
+    body_layouts: BodyLayouts,
     /// Decoded pictures of the open message, with their size in pixels.
     pictures: HashMap<String, (Arc<gpui::Image>, (f32, f32))>,
     /// PDF previews of the open message, by attachment index.
@@ -271,6 +345,9 @@ impl MailView {
             _compose_sub: None,
             move_menu: false,
             more_scheduled: false,
+            text_sel: None,
+            text_dragging: false,
+            body_layouts: BodyLayouts::default(),
             pictures: HashMap::new(),
             pdfs: HashMap::new(),
             search,
@@ -304,10 +381,27 @@ impl MailView {
         let form = cx.new(|cx| AccountForm::new(mode, cx));
         self._form_sub = Some(cx.subscribe(&form, |this: &mut Self, _, ev: &FormEvent, cx| match ev {
             FormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
+            FormEvent::SaveSignature { account, text } => this.save_signature(*account, text, cx),
             FormEvent::Close => this.close_form(cx),
         }));
         self.pending_focus = Some(form.read(cx).first_field(cx));
         self.form = Some(form);
+        cx.notify();
+    }
+
+    fn save_signature(&mut self, account: rustle_domain::AccountId, text: &str, cx: &mut Context<Self>) {
+        match self.state.store().set_signature(account, text) {
+            Ok(()) => {
+                self.state.status = Status::Ok("Signature saved".into());
+                if let Some(form) = &self.form {
+                    form.update(cx, |f, cx| f.signature_was_saved(cx));
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "could not save the signature");
+                self.state.status = Status::Error(format!("Could not save the signature: {e}"));
+            }
+        }
         cx.notify();
     }
 
@@ -429,6 +523,10 @@ impl MailView {
                 account: t.account.id,
                 name: t.account.config.display_name.clone(),
                 email: t.account.config.email.clone(),
+                signature: self.state.store().signature(t.account.id).unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "could not read the signature");
+                    String::new()
+                }),
             })
             .collect();
         // Reply and forward need exactly one message.
@@ -514,6 +612,10 @@ impl MailView {
         let Some(t) = self.state.accounts.iter().find(|t| t.account.id == account) else { return };
         let mode = Mode::Existing { account, email: t.account.config.email.clone(), auth: t.account.config.auth };
         self.open_form(mode, cx);
+        let signature = self.state.store().signature(account).unwrap_or_default();
+        if let Some(form) = &self.form {
+            form.update(cx, |f, cx| f.set_signature(signature, cx));
+        }
     }
 
     fn send_all(&self, cmds: Vec<Command>) {
@@ -575,8 +677,103 @@ impl MailView {
         if self.move_menu {
             self.move_menu = false;
             cx.notify();
+        } else if self.text_sel.take().is_some() {
+            cx.notify();
         } else if self.state.clear_marks() {
             self.after_selection(None, cx);
+        }
+    }
+
+    /// The marked text of the open message, if any is marked.
+    fn marked_text(&self) -> Option<String> {
+        let BodyView::Ready(id, body) = &self.state.body else { return None };
+        let (_, sel) = self.text_sel.filter(|(m, s)| m == id && !s.is_empty())?;
+        Some(sel.text(&body.lines)).filter(|t| !t.is_empty())
+    }
+
+    /// Ctrl+C: the marked text goes to the clipboard, or the whole message if nothing is marked.
+    fn copy_text(&mut self, _: &CopyText, _: &mut Window, cx: &mut Context<Self>) {
+        let BodyView::Ready(_, body) = &self.state.body else { return };
+        if self.state.selection_len() != 1 {
+            return;
+        }
+        let (text, what) = match self.marked_text() {
+            Some(text) => (text, "Copied the marked text"),
+            None => (selection::whole_text(&body.lines), "Copied the text of this message"),
+        };
+        if text.is_empty() {
+            return;
+        }
+        tracing::info!(chars = text.chars().count(), "message text copied");
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.state.status = Status::Ok(what.into());
+        cx.notify();
+    }
+
+    /// The place in the message text closest to a point in the window.
+    fn body_pos_at(&self, point: Point<Pixels>) -> Option<TextPos> {
+        let layouts = self.body_layouts.borrow();
+        let mut last = None;
+        for (line, layout) in layouts.iter() {
+            let bounds = layout.bounds();
+            if point.y < bounds.top() {
+                return Some(TextPos { line: *line, offset: 0 });
+            }
+            if point.y < bounds.bottom() {
+                let Some(row) = layout.line_layouts().into_iter().next() else { continue };
+                let inside = gpui::point(point.x - bounds.left(), point.y - bounds.top());
+                let offset = match row.closest_index_for_position(inside, layout.line_height()) {
+                    Ok(ix) | Err(ix) => ix,
+                };
+                return Some(TextPos { line: *line, offset });
+            }
+            last = Some(TextPos { line: *line, offset: layout.len() });
+        }
+        last
+    }
+
+    fn body_mouse_down(&mut self, id: MessageId, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(pos) = self.body_pos_at(event.position) else { return };
+        let line_text = match &self.state.body {
+            BodyView::Ready(b, body) if *b == id => body.lines.get(pos.line).map(|l| l.text()).unwrap_or_default(),
+            _ => return,
+        };
+        let earlier = self.text_sel.filter(|(m, _)| *m == id).map(|(_, s)| s);
+        let sel = match (event.click_count, earlier) {
+            (_, Some(s)) if event.modifiers.shift => TextSelection { anchor: s.anchor, head: pos },
+            (2, _) => {
+                let word = selection::word_at(&line_text, pos.offset);
+                TextSelection {
+                    anchor: TextPos { line: pos.line, offset: word.start },
+                    head: TextPos { line: pos.line, offset: word.end },
+                }
+            }
+            (n, _) if n >= 3 => TextSelection {
+                anchor: TextPos { line: pos.line, offset: 0 },
+                head: TextPos { line: pos.line, offset: line_text.len() },
+            },
+            _ => TextSelection::at(pos),
+        };
+        self.text_sel = Some((id, sel));
+        self.text_dragging = event.click_count == 1;
+        cx.notify();
+    }
+
+    fn body_mouse_move(&mut self, id: MessageId, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.text_dragging {
+            return;
+        }
+        if !event.dragging() {
+            self.text_dragging = false;
+            return;
+        }
+        let Some(pos) = self.body_pos_at(event.position) else { return };
+        if let Some((m, sel)) = &mut self.text_sel
+            && *m == id
+            && sel.head != pos
+        {
+            sel.head = pos;
+            cx.notify();
         }
     }
 
@@ -1230,6 +1427,11 @@ impl MailView {
                     .debug_selector(|| "forward".into())
                     .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::Forward, cx))),
             )
+            .child(
+                hint_button("copy-text", "Copy text", "Ctrl C")
+                    .debug_selector(|| "copy-text".into())
+                    .on_click(cx.listener(|this, _, w, cx| this.copy_text(&CopyText, w, cx))),
+            )
             .child(div().w(px(10.)))
             .child(
                 hint_button("toggle-read", if m.flags.seen { "Mark unread" } else { "Mark read" }, "U")
@@ -1445,10 +1647,21 @@ impl MailView {
         if body.lines.is_empty() {
             return col.child(div().text_color(Theme::muted()).child("(this message has no text)"));
         }
+        let sel = self.text_sel.filter(|(m, _)| *m == id).map(|(_, s)| s);
+        let mut text = div()
+            .id("body-text")
+            .debug_selector(|| "body-text".into())
+            .flex()
+            .flex_col()
+            .cursor(gpui::CursorStyle::IBeam)
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, e, _, cx| this.body_mouse_down(id, e, cx)))
+            .on_mouse_move(cx.listener(move |this, e, _, cx| this.body_mouse_move(id, e, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.text_dragging = false))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.text_dragging = false));
         for (ix, line) in body.lines.iter().enumerate() {
-            col = col.child(self.render_body_line(ix, line, cx));
+            text = text.child(self.render_body_line(ix, line, sel, cx));
         }
-        col
+        col.child(text)
     }
 
     /// Turn stored picture bytes into drawable images, once per picture.
@@ -1578,12 +1791,19 @@ impl MailView {
         Some(col.into_any_element())
     }
 
-    fn render_body_line(&self, ix: usize, line: &BodyLine, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_body_line(
+        &self,
+        ix: usize,
+        line: &BodyLine,
+        sel: Option<TextSelection>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let content: gpui::AnyElement = if let Some(image) = &line.image {
             self.render_picture(ix, image, cx)
         } else if line.is_blank() {
             div().h(px(10.)).into_any_element()
         } else {
+            let marked = sel.and_then(|s| s.in_line(ix, line.spans.iter().map(|s| s.text.len()).sum()));
             let mut text = String::new();
             let mut highlights = Vec::new();
             let mut links = Vec::new();
@@ -1605,11 +1825,18 @@ impl MailView {
                     links.push(range.clone());
                     targets.push(url.clone());
                 }
-                if style != gpui::HighlightStyle::default() {
-                    highlights.push((range, style));
+                for (part, is_marked) in selection::split_by(range, marked.as_ref()) {
+                    let mut style = style;
+                    if is_marked {
+                        style.background_color = Some(Theme::text_marked());
+                    }
+                    if style != gpui::HighlightStyle::default() {
+                        highlights.push((part, style));
+                    }
                 }
             }
             let styled = gpui::StyledText::new(text).with_highlights(highlights);
+            let layout = styled.layout().clone();
             let view = cx.entity().downgrade();
             let interactive = gpui::InteractiveText::new(("body-line", ix), styled).on_click(links, move |i, _, cx| {
                 if let Some(url) = targets.get(i) {
@@ -1617,7 +1844,8 @@ impl MailView {
                     let _ = view.update(cx, |this, cx| this.open_link(&url, cx));
                 }
             });
-            let row = div().min_h(px(20.)).line_height(px(20.)).child(interactive);
+            let tracked = TrackedText { inner: interactive, line: ix, layout, seen: self.body_layouts.clone() };
+            let row = div().min_h(px(20.)).line_height(px(20.)).child(tracked);
             if line.heading {
                 row.text_base().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).mt_1().into_any_element()
             } else {
@@ -2027,6 +2255,7 @@ impl Focusable for MailView {
 
 impl Render for MailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.body_layouts.borrow_mut().clear();
         if let Some(handle) = self.pending_focus.take() {
             window.focus(&handle, cx);
         }
@@ -2057,6 +2286,7 @@ impl Render for MailView {
             .on_action(cx.listener(Self::delete_message))
             .on_action(cx.listener(Self::open_move_menu))
             .on_action(cx.listener(Self::close_menu))
+            .on_action(cx.listener(Self::copy_text))
             .on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(Self::show_mail))
             .on_action(cx.listener(Self::show_calendar))
@@ -3399,5 +3629,254 @@ mod tests {
         let compose = compose_of(&view, cx).expect("compose opened");
         let to = compose.read_with(cx, |c, cx| c.to_text(cx));
         assert_eq!(to, "help@shop.example");
+    }
+
+    /// Open the first message with a stored body and return its id.
+    fn open_first_with_body(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext, raw: &[u8]) -> MessageId {
+        let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+        view.read_with(cx, |v, _| v.state.store().save_body(id, raw).unwrap());
+        let row = center(cx, "message-0");
+        cx.simulate_click(row, Modifiers::none());
+        cx.run_until_parked();
+        id
+    }
+
+    /// A point just inside the letter at `offset` of a body line.
+    fn letter(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext, line: usize, offset: usize) -> Point<Pixels> {
+        view.read_with(cx, |v, _| {
+            let layouts = v.body_layouts.borrow();
+            let (_, layout) = layouts.iter().find(|(l, _)| *l == line).expect("line drawn");
+            let p = layout.position_for_index(offset).expect("offset in line");
+            gpui::point(p.x + px(1.), p.y + px(6.))
+        })
+    }
+
+    fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+    }
+
+    #[gpui::test]
+    fn dragging_over_text_marks_it_and_ctrl_c_copies_it(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
+        // Lines: "Hello Jeroen,", an empty one, "See attached."
+        let from = letter(&view, cx, 0, 6);
+        let to = letter(&view, cx, 2, 3);
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        assert_eq!(view.read_with(cx, |v, _| v.marked_text()), Some("Jeroen,\n\nSee".to_string()));
+
+        // Moving the mouse with the button up changes nothing.
+        let elsewhere = letter(&view, cx, 2, 9);
+        cx.simulate_mouse_move(elsewhere, None, Modifiers::none());
+        cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(clipboard(cx).as_deref(), Some("Jeroen,\n\nSee"));
+        view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Copied the marked text".into())));
+
+        // Shift+click moves the end of the marking.
+        cx.simulate_click(elsewhere, Modifiers::shift());
+        assert_eq!(view.read_with(cx, |v, _| v.marked_text()), Some("Jeroen,\n\nSee attac".to_string()));
+
+        // Esc drops the marking but keeps the message open.
+        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.marked_text(), None);
+            assert!(matches!(v.state.body, BodyView::Ready(..)));
+        });
+    }
+
+    #[gpui::test]
+    fn dragging_backwards_and_past_the_text_still_marks(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
+        let from = letter(&view, cx, 2, 3);
+        let area = cx.debug_bounds("body-text").unwrap();
+        // Up and to the left of the first letter, still inside the text area.
+        let to = gpui::point(area.left(), area.top());
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        assert_eq!(view.read_with(cx, |v, _| v.marked_text()), Some("Hello Jeroen,\n\nSee".to_string()));
+
+        // Far to the right of a short line: up to the end of that line.
+        let from = letter(&view, cx, 0, 6);
+        let line_y = letter(&view, cx, 2, 0).y;
+        let to = gpui::point(area.right() - px(2.), line_y);
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        assert_eq!(view.read_with(cx, |v, _| v.marked_text()), Some("Jeroen,\n\nSee attached.".to_string()));
+    }
+
+    #[gpui::test]
+    fn double_click_marks_a_word_and_triple_click_the_line(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
+        let at = letter(&view, cx, 0, 8);
+        let click = |cx: &mut VisualTestContext, count: usize| {
+            cx.simulate_event(MouseDownEvent {
+                position: at,
+                modifiers: Modifiers::none(),
+                button: MouseButton::Left,
+                click_count: count,
+                first_mouse: false,
+            });
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        };
+        click(cx, 1);
+        assert_eq!(view.read_with(cx, |v, _| v.marked_text()), None, "a plain click marks nothing");
+        click(cx, 2);
+        assert_eq!(view.read_with(cx, |v, _| v.marked_text()), Some("Jeroen".to_string()));
+        click(cx, 3);
+        assert_eq!(view.read_with(cx, |v, _| v.marked_text()), Some("Hello Jeroen,".to_string()));
+    }
+
+    #[gpui::test]
+    fn copy_without_marking_takes_the_whole_message(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
+        let button = center(cx, "copy-text");
+        cx.simulate_click(button, Modifiers::none());
+        assert_eq!(clipboard(cx).as_deref(), Some("Hello Jeroen,\n\nSee attached."));
+        view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Copied the text of this message".into())));
+    }
+
+    #[gpui::test]
+    fn marking_does_not_carry_over_to_the_next_message(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        let second = view.read_with(cx, |v, _| v.state.messages[1].id);
+        view.read_with(cx, |v, _| v.state.store().save_body(second, b"Subject: s\r\n\r\nOther mail here\r\n").unwrap());
+        open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
+        let at = letter(&view, cx, 0, 0);
+        let to = letter(&view, cx, 0, 5);
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        assert_eq!(view.read_with(cx, |v, _| v.marked_text()), Some("Hello".to_string()));
+
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert_eq!(v.marked_text(), None));
+        cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(clipboard(cx).as_deref(), Some("Other mail here"));
+    }
+
+    /// Review finding: there was no Bcc.
+    #[gpui::test]
+    fn bcc_line_opens_on_request_and_its_addresses_are_sent(cx: &mut TestAppContext) {
+        let (_view, rec, cx) = open_with(cx, store_with_mail());
+        let new = center(cx, "new-message");
+        cx.simulate_click(new, Modifiers::none());
+        assert!(cx.debug_bounds("compose-bcc").is_none(), "hidden until asked for");
+        cx.simulate_input("anna@example.be");
+        let show = center(cx, "compose-show-bcc");
+        cx.simulate_click(show, Modifiers::none());
+        assert!(cx.debug_bounds("compose-bcc").is_some());
+        assert!(cx.debug_bounds("compose-show-bcc").is_none());
+        cx.simulate_input("boss@example.com, Carla <carla@example.org>");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("Hi");
+        cx.simulate_keystrokes("ctrl-enter");
+        match &rec.take()[..] {
+            [Command::Send { draft, .. }] => {
+                assert_eq!(draft.to, vec!["anna@example.be"]);
+                assert_eq!(draft.bcc, vec!["boss@example.com", "Carla <carla@example.org>"]);
+                assert_eq!(draft.subject, "Hi");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn a_wrong_bcc_address_stops_the_send(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        let new = center(cx, "new-message");
+        cx.simulate_click(new, Modifiers::none());
+        cx.simulate_input("anna@example.be");
+        let show = center(cx, "compose-show-bcc");
+        cx.simulate_click(show, Modifiers::none());
+        cx.simulate_input("boss");
+        cx.simulate_keystrokes("ctrl-enter");
+        assert!(rec.take().is_empty());
+        let error = compose_of(&view, cx).unwrap().read_with(cx, |c, _| c.error.clone());
+        assert_eq!(error.as_deref(), Some("\"boss\" is not an email address."));
+    }
+
+    /// Review finding: there was no signature.
+    #[gpui::test]
+    fn signature_is_saved_per_account_and_put_in_new_mail_and_replies(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+        let header = cx.debug_bounds("account-1").expect("account header drawn").center();
+        cx.simulate_click(header, Modifiers::none());
+        let field = center(cx, "form-signature");
+        cx.simulate_click(field, Modifiers::none());
+        cx.simulate_input("Kind regards,");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("Jeroen");
+        assert!(rec.take().is_empty(), "Enter in the signature is a new line, not Sign in again");
+        assert!(cx.debug_bounds("form-signature-saved").is_none());
+        let save = center(cx, "form-save-signature");
+        cx.simulate_click(save, Modifiers::none());
+        assert!(cx.debug_bounds("form-signature-saved").is_some());
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.store().signature(account).unwrap(), "Kind regards,\nJeroen");
+            assert_eq!(v.state.status, Status::Ok("Signature saved".into()));
+        });
+        view.update(cx, |v, cx| v.close_form(cx));
+        cx.run_until_parked();
+
+        // The dialog shows the stored text the next time.
+        cx.simulate_click(header, Modifiers::none());
+        let shown = form_of(&view, cx).unwrap().read_with(cx, |f, cx| f.signature_text(cx));
+        assert_eq!(shown, "Kind regards,\nJeroen");
+        view.update(cx, |v, cx| v.close_form(cx));
+        cx.run_until_parked();
+
+        // New message: the signature is there, and it does not count as something typed.
+        cx.simulate_keystrokes("ctrl-n");
+        let compose = compose_of(&view, cx).expect("compose opened");
+        let body = compose.read_with(cx, |c, cx| c.fields(cx).3);
+        assert_eq!(body, "\n\n-- \nKind regards,\nJeroen");
+        assert!(!compose.read_with(cx, |c, cx| c.is_edited(cx)));
+        cx.simulate_keystrokes("escape");
+        assert!(compose_of(&view, cx).is_none(), "nothing typed, so it closes without asking");
+
+        // Reply: typed text first, then the signature, then the quoted mail.
+        let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+        view.read_with(cx, |v, _| v.state.store().save_body(id, RAW_WITH_ATTACHMENT).unwrap());
+        cx.simulate_keystrokes("down ctrl-r");
+        cx.simulate_input("Thanks!");
+        let body = compose_of(&view, cx).unwrap().read_with(cx, |c, cx| c.fields(cx).3);
+        assert!(body.starts_with("Thanks!\n\n-- \nKind regards,\nJeroen\n\nOn "), "{body:?}");
+        assert!(body.contains("> See attached."), "{body:?}");
+    }
+
+    #[gpui::test]
+    fn another_sender_brings_its_own_signature(cx: &mut TestAppContext) {
+        let store = store_with_mail();
+        let first = store.list_accounts().unwrap()[0].id;
+        let second = store.insert_account(&preset(Provider::Telenet, "work@example.be", "Me at work")).unwrap();
+        store.set_signature(first, "Jeroen").unwrap();
+        store.set_signature(second, "Jeroen\nShop BV").unwrap();
+        let (view, rec, cx) = open_with(cx, store);
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_input("anna@example.be");
+        cx.simulate_keystrokes("tab tab tab");
+        cx.simulate_input("Hello Anna");
+        let compose = compose_of(&view, cx).unwrap();
+        assert_eq!(compose.read_with(cx, |c, cx| c.fields(cx).3), "Hello Anna\n\n-- \nJeroen");
+        let from = center(cx, "compose-from");
+        cx.simulate_click(from, Modifiers::none());
+        assert_eq!(compose.read_with(cx, |c, cx| c.fields(cx).3), "Hello Anna\n\n-- \nJeroen\nShop BV");
+        cx.simulate_keystrokes("ctrl-enter");
+        match &rec.take()[..] {
+            [Command::Send { account, draft }] => {
+                assert_eq!(*account, second);
+                assert_eq!(draft.body, "Hello Anna\n\n-- \nJeroen\nShop BV");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

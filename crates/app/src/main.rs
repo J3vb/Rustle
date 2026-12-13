@@ -18,6 +18,7 @@ mod installer;
 mod layout;
 mod link;
 mod pdf;
+mod selection;
 mod state;
 mod textarea;
 mod theme;

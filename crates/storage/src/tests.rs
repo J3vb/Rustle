@@ -575,3 +575,17 @@ fn writes_from_two_connections_do_not_trip_over_each_other() {
     let f = a.list_folders(acc).unwrap().into_iter().find(|f| f.id == inbox).unwrap();
     assert_eq!(f.unread, 0);
 }
+
+#[test]
+fn signature_is_kept_per_account_and_trimmed() {
+    let store = Store::open_in_memory().unwrap();
+    let a = store.insert_account(&sample_config("a@example.com")).unwrap();
+    let b = store.insert_account(&sample_config("b@example.com")).unwrap();
+    assert_eq!(store.signature(a).unwrap(), "", "none to start with");
+    store.set_signature(a, "\nKind regards,\nAnna\n\n").unwrap();
+    assert_eq!(store.signature(a).unwrap(), "Kind regards,\nAnna");
+    assert_eq!(store.signature(b).unwrap(), "");
+    store.set_signature(a, "").unwrap();
+    assert_eq!(store.signature(a).unwrap(), "");
+    assert!(store.set_signature(AccountId(999), "x").is_err(), "unknown account");
+}

@@ -16,6 +16,7 @@ pub enum ComposeKind {
 pub struct Seed {
     pub to: String,
     pub cc: String,
+    pub bcc: String,
     pub subject: String,
     pub body: String,
     pub in_reply_to: Option<String>,
@@ -195,14 +196,57 @@ pub fn seed(
     }
 }
 
+/// The signature as it sits in a message: two empty lines, the usual "-- " line, then the text.
+pub fn signature_block(signature: &str) -> String {
+    let s = signature.trim();
+    if s.is_empty() { String::new() } else { format!("\n\n-- \n{s}") }
+}
+
+/// The start text of a message with the signature in place: above a quoted
+/// reply or forwarded mail, so you type above both.
+pub fn with_signature(body: &str, signature: &str) -> String {
+    format!("{}{body}", signature_block(signature))
+}
+
+/// Change the signature after picking another sending account. `tail` is the
+/// quoted mail the message started with (empty for a new message). Text the
+/// user typed stays; an old signature they edited is left alone.
+pub fn swap_signature(body: &str, tail: &str, old: &str, new: &str) -> String {
+    let (old, new) = (signature_block(old), signature_block(new));
+    if old == new {
+        return body.to_string();
+    }
+    if !old.is_empty() {
+        return match body.rfind(&old) {
+            Some(at) => format!("{}{new}{}", &body[..at], &body[at + old.len()..]),
+            None => body.to_string(),
+        };
+    }
+    match body.strip_suffix(tail) {
+        Some(typed) => format!("{typed}{new}{tail}"),
+        None => format!("{body}{new}"),
+    }
+}
+
+/// The fields of the compose screen as the user filled them in.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Typed {
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    pub body: String,
+}
+
 /// Turn the compose fields into a draft, or say what's wrong.
-pub fn to_draft(seed: &Seed, to: &str, cc: &str, subject: &str, body: &str) -> Result<OutgoingDraft, String> {
-    let to = split_recipients(to);
-    let cc = split_recipients(cc);
-    if to.is_empty() && cc.is_empty() {
+pub fn to_draft(seed: &Seed, typed: &Typed) -> Result<OutgoingDraft, String> {
+    let to = split_recipients(&typed.to);
+    let cc = split_recipients(&typed.cc);
+    let bcc = split_recipients(&typed.bcc);
+    if to.is_empty() && cc.is_empty() && bcc.is_empty() {
         return Err("Add at least one recipient.".into());
     }
-    if let Some(bad) = to.iter().chain(&cc).find(|e| {
+    if let Some(bad) = to.iter().chain(&cc).chain(&bcc).find(|e| {
         let addr = email_of(e);
         !matches!(addr.split_once('@'), Some((u, d)) if !u.is_empty() && !d.is_empty() && !addr.contains(' '))
     }) {
@@ -211,8 +255,9 @@ pub fn to_draft(seed: &Seed, to: &str, cc: &str, subject: &str, body: &str) -> R
     Ok(OutgoingDraft {
         to,
         cc,
-        subject: subject.trim().to_string(),
-        body: body.to_string(),
+        bcc,
+        subject: typed.subject.trim().to_string(),
+        body: typed.body.clone(),
         in_reply_to: seed.in_reply_to.clone(),
         references: seed.references.clone(),
         replying_to: seed.replying_to,
@@ -366,11 +411,50 @@ mod tests {
             vec!["\"Peeters, Sarah\" <s@x.be>", "b@y.be", "c@z.be"]
         );
         let seed = Seed::default();
-        assert!(to_draft(&seed, "", "", "s", "b").unwrap_err().contains("recipient"));
-        assert!(to_draft(&seed, "anna", "", "s", "b").unwrap_err().contains("anna"));
-        let d = to_draft(&seed, "a@x.be, B <b@y.be>", "c@z.be", " Hi ", "body").unwrap();
+        let typed = |to: &str, cc: &str, bcc: &str| Typed {
+            to: to.into(),
+            cc: cc.into(),
+            bcc: bcc.into(),
+            subject: " Hi ".into(),
+            body: "body".into(),
+        };
+        assert!(to_draft(&seed, &typed("", "", "")).unwrap_err().contains("recipient"));
+        assert!(to_draft(&seed, &typed("anna", "", "")).unwrap_err().contains("anna"));
+        assert!(to_draft(&seed, &typed("a@x.be", "", "boss")).unwrap_err().contains("boss"), "Bcc is checked too");
+        let d = to_draft(&seed, &typed("a@x.be, B <b@y.be>", "c@z.be", "d@z.be; e@z.be")).unwrap();
         assert_eq!(d.to, vec!["a@x.be", "B <b@y.be>"]);
+        assert_eq!(d.cc, vec!["c@z.be"]);
+        assert_eq!(d.bcc, vec!["d@z.be", "e@z.be"]);
         assert_eq!(d.subject, "Hi");
+        assert!(to_draft(&seed, &typed("", "", "d@z.be")).is_ok(), "only Bcc is enough");
+    }
+
+    #[test]
+    fn signature_goes_above_the_quoted_mail() {
+        assert_eq!(with_signature("", "  "), "", "no signature, nothing added");
+        assert_eq!(with_signature("", "Kind regards,\nJan\n"), "\n\n-- \nKind regards,\nJan");
+        let quote = "\n\nOn 2026-12-01 10:00, Anna wrote:\n> Hi\n";
+        assert_eq!(with_signature(quote, "Jan"), format!("\n\n-- \nJan{quote}"));
+    }
+
+    #[test]
+    fn another_sender_swaps_the_signature_and_keeps_what_was_typed() {
+        let quote = "\n\nOn 2026-12-01 10:00, Anna wrote:\n> Hi\n";
+        let start = with_signature(quote, "Jan (work)");
+        let body = format!("Thanks!{start}");
+        assert_eq!(
+            swap_signature(&body, quote, "Jan (work)", "Jan (home)"),
+            format!("Thanks!\n\n-- \nJan (home){quote}")
+        );
+        assert_eq!(swap_signature(&body, quote, "Jan (work)", ""), format!("Thanks!{quote}"), "new account has none");
+        // From an account without a signature to one with: above the quote, or at the end.
+        let plain = format!("Thanks!{quote}");
+        assert_eq!(swap_signature(&plain, quote, "", "Jan"), format!("Thanks!\n\n-- \nJan{quote}"));
+        assert_eq!(swap_signature("Hello", "", "", "Jan"), "Hello\n\n-- \nJan");
+        // The user rewrote the old signature: leave the text alone.
+        let edited = "Thanks!\n\n-- \nJ.";
+        assert_eq!(swap_signature(edited, "", "Jan (work)", "Jan (home)"), edited);
+        assert_eq!(swap_signature(&body, quote, "Jan (work)", "Jan (work)"), body);
     }
 
     fn addr(name: Option<&str>, email: &str) -> Address {
@@ -386,7 +470,7 @@ mod tests {
         let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], "me@telenet.be");
         assert_eq!(s.to, "\"Anthropic Ireland, Limited\" <invoice@stripe.com>");
         assert_eq!(split_recipients(&s.to).len(), 1);
-        let d = to_draft(&s, &s.to, "", "Re: x", "ok").unwrap();
+        let d = to_draft(&s, &Typed { to: s.to.clone(), body: "ok".into(), ..Default::default() }).unwrap();
         assert_eq!(d.to.len(), 1);
         assert_eq!(fmt(&addr(Some("me@x.be"), "me@x.be")), "me@x.be");
         assert_eq!(fmt(&addr(Some("\"Anna\""), "a@x.be")), "Anna <a@x.be>");

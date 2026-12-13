@@ -124,6 +124,24 @@ impl Store {
         self.list_accounts()?.into_iter().find(|a| a.id == id).ok_or_else(|| StoreError::NotFound(id.to_string()))
     }
 
+    /// The text put under new messages from this account. Empty means none.
+    pub fn signature(&self, id: AccountId) -> Result<String> {
+        Ok(self
+            .conn()
+            .query_row("SELECT signature FROM accounts WHERE id = ?1", [id.0], |r| r.get(0))
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn set_signature(&self, id: AccountId, text: &str) -> Result<()> {
+        let n = self.conn().execute("UPDATE accounts SET signature = ?2 WHERE id = ?1", params![id.0, text.trim()])?;
+        if n == 0 {
+            return Err(StoreError::NotFound(id.to_string()));
+        }
+        info!(chars = text.trim().chars().count(), "signature saved");
+        Ok(())
+    }
+
     #[instrument(skip(self))]
     pub fn delete_account(&self, id: AccountId) -> Result<()> {
         let n = self.conn().execute("DELETE FROM accounts WHERE id = ?1", [id.0])?;

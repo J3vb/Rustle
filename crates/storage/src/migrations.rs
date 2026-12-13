@@ -163,4 +163,8 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE folders ADD COLUMN older_on_server INTEGER NOT NULL DEFAULT 0;
     "#,
+    // 10: the text put under new messages, per account
+    r#"
+    ALTER TABLE accounts ADD COLUMN signature TEXT NOT NULL DEFAULT '';
+    "#,
 ];
