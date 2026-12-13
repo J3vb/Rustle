@@ -375,6 +375,9 @@ pub struct Engine {
     pub(crate) stopping: std::sync::atomic::AtomicBool,
     /// One inbox watch per account, see [`crate::watch`].
     watchers: Mutex<HashMap<AccountId, tokio::task::JoinHandle<()>>>,
+    /// Counts sign-in attempts. A browser sign-in can wait five minutes; when
+    /// the user has started a newer attempt, the old one's failure is not news.
+    setup_attempt: std::sync::atomic::AtomicU64,
 }
 
 impl Engine {
@@ -406,6 +409,7 @@ impl Engine {
                     outbox_busy: tokio::sync::Mutex::new(()),
                     stopping: std::sync::atomic::AtomicBool::new(false),
                     watchers: Mutex::new(HashMap::new()),
+                    setup_attempt: std::sync::atomic::AtomicU64::new(0),
                 });
                 rt.block_on(engine.run(cmd_rx));
                 rt.shutdown_timeout(Duration::from_secs(5));
@@ -501,12 +505,16 @@ impl Engine {
                 }
                 Command::AddAccount { config, password } => {
                     let me = self.clone();
+                    let attempt = self.next_setup_attempt();
                     tokio::spawn(async move {
                         let result = me.setup().add(config, password).await;
                         match result {
                             Ok(account) => {
                                 let _ = me.events.send(Event::AccountAdded { account }).await;
                                 me.clone().spawn_sync(account);
+                            }
+                            Err(e) if !me.is_newest_setup_attempt(attempt) => {
+                                info!(error = %e, "an older sign-in attempt ended; a newer one is running");
                             }
                             Err(e) => {
                                 warn!(error = %e, "adding account failed");
@@ -520,6 +528,7 @@ impl Engine {
                 }
                 Command::SignIn { account, password } => {
                     let me = self.clone();
+                    let attempt = self.next_setup_attempt();
                     tokio::spawn(async move {
                         let result = me.setup().sign_in(account, password).await;
                         match result {
@@ -530,6 +539,9 @@ impl Engine {
                                 let _ = me.events.send(Event::SignedIn { account }).await;
                                 me.hurry_outbox(account, true);
                                 me.clone().spawn_sync(account);
+                            }
+                            Err(e) if !me.is_newest_setup_attempt(attempt) => {
+                                info!(%account, error = %e, "an older sign-in attempt ended; a newer one is running");
                             }
                             Err(e) => {
                                 warn!(%account, error = %e, "sign-in failed");
@@ -841,6 +853,14 @@ impl Engine {
             watch.abort();
             debug!(%account, "inbox watch ended");
         }
+    }
+
+    fn next_setup_attempt(&self) -> u64 {
+        self.setup_attempt.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+
+    fn is_newest_setup_attempt(&self, attempt: u64) -> bool {
+        self.setup_attempt.load(std::sync::atomic::Ordering::SeqCst) == attempt
     }
 
     fn setup(&self) -> AccountSetup<'_> {

@@ -351,7 +351,7 @@ async fn wait_for_redirect_with(
         let body = match &result {
             Ok(_) => "Signed in. You can close this tab and go back to Rustle.",
             Err(OAuthError::BadRedirect(_)) => "Waiting for sign-in...",
-            Err(_) => "Sign-in failed. Check Rustle's activity log.",
+            Err(_) => "Sign-in did not work. Go back to Rustle: it says what went wrong and what to change.",
         };
         let response = format!(
             "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",

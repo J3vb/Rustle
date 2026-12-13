@@ -29,6 +29,8 @@ Adding an account: pick Gmail, Outlook or IMAP / SMTP and type your address. For
 
 Gmail and Outlook use your browser to sign in. Released builds come with Rustle's own sign-in ids, so there is nothing to set up. Gmail can also use an app password instead (pick **Use an app password** on the Gmail tab). If you build Rustle yourself, or want to use your own ids, see [docs/oauth-setup.md](docs/oauth-setup.md).
 
+When a sign-in fails, the dialog says in plain words what is wrong and what to change where; the provider's own error text is behind **Details**. If the browser itself shows an error page, open **The browser shows an error?** in the dialog and look it up, then press **Open the browser again**.
+
 There is also a command-line tool, `rustle-cli`, for scripting and debugging (`cargo run -p rustle-cli -- --help`).
 
 In the window: click folders and messages, drag the thin lines between panes to resize them (sizes are remembered), and use the keyboard:

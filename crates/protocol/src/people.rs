@@ -47,7 +47,11 @@ impl PeopleClient {
             .map_err(|e| ProtocolError::Http(e.without_url().to_string()))?;
         let status = resp.status();
         debug!(path = url.path(), status = status.as_u16(), "people request");
-        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        if status == StatusCode::FORBIDDEN {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(crate::forbidden("Google contacts", &body));
+        }
+        if status == StatusCode::UNAUTHORIZED {
             return Err(ProtocolError::Auth(format!("Google contacts said {}", status.as_u16())));
         }
         if !status.is_success() {

@@ -119,7 +119,11 @@ impl DavClient {
                 url = next;
                 continue;
             }
-            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            if status == StatusCode::FORBIDDEN {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(crate::forbidden("calendar server", &body));
+            }
+            if status == StatusCode::UNAUTHORIZED {
                 return Err(ProtocolError::Auth(format!("calendar server said {}", status.as_u16())));
             }
             if !status.is_success() {
