@@ -1,0 +1,155 @@
+//! A stream wrapper that gives up when the other side goes quiet.
+//!
+//! Without it a server that stops answering halfway (sleeping laptop, dead Wi-Fi,
+//! stuck proxy) keeps a read waiting forever, and the sync that owns it never ends.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::{Instant, Sleep};
+
+/// One direction's timer. It only runs while a read (or write) is waiting.
+#[derive(Debug)]
+struct Waiting {
+    limit: Duration,
+    timer: Option<Pin<Box<Sleep>>>,
+}
+
+impl Waiting {
+    fn new(limit: Duration) -> Self {
+        Self { limit, timer: None }
+    }
+
+    fn done(&mut self) {
+        self.timer = None;
+    }
+
+    /// Called when the stream said "not ready yet". Errors once the limit has passed.
+    fn check(&mut self, cx: &mut Context<'_>, what: &str) -> Poll<std::io::Error> {
+        let limit = self.limit;
+        let timer = self.timer.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(Instant::now() + limit)));
+        match timer.as_mut().poll(cx) {
+            Poll::Ready(()) => {
+                self.timer = None;
+                Poll::Ready(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("server did not {what} for {}s", limit.as_secs()),
+                ))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// Wraps a stream; a read or write that makes no progress for `limit` fails with `TimedOut`.
+#[derive(Debug)]
+pub struct IdleTimeout<S> {
+    inner: S,
+    read: Waiting,
+    write: Waiting,
+}
+
+impl<S> IdleTimeout<S> {
+    pub fn new(inner: S, limit: Duration) -> Self {
+        Self { inner, read: Waiting::new(limit), write: Waiting::new(limit) }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for IdleTimeout<S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(r) => {
+                this.read.done();
+                Poll::Ready(r)
+            }
+            Poll::Pending => this.read.check(cx, "answer").map(Err),
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeout<S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(r) => {
+                this.write.done();
+                Poll::Ready(r)
+            }
+            Poll::Pending => this.write.check(cx, "accept data").map(Err),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Ready(r) => {
+                this.write.done();
+                Poll::Ready(r)
+            }
+            Poll::Pending => this.write.check(cx, "accept data").map(Err),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const LIMIT: Duration = Duration::from_secs(90);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_server_ends_the_read() {
+        let (ours, _theirs) = tokio::io::duplex(64);
+        let mut stream = IdleTimeout::new(ours, LIMIT);
+        let started = Instant::now();
+        let err = stream.read_u8().await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(started.elapsed().as_secs(), 90);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_but_alive_server_is_fine() {
+        let (ours, mut theirs) = tokio::io::duplex(64);
+        let mut stream = IdleTimeout::new(ours, LIMIT);
+        tokio::spawn(async move {
+            // Each byte arrives inside the limit; together they take far longer than it.
+            for b in 0..5u8 {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                theirs.write_u8(b).await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+        for b in 0..5u8 {
+            assert_eq!(stream.read_u8().await.unwrap(), b);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn time_between_commands_does_not_count() {
+        let (ours, mut theirs) = tokio::io::duplex(64);
+        let mut stream = IdleTimeout::new(ours, LIMIT);
+        theirs.write_u8(1).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 1);
+        // A pooled connection sits unused for minutes between syncs.
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        theirs.write_u8(2).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_stops_reading_ends_the_write() {
+        let (ours, _theirs) = tokio::io::duplex(8);
+        let mut stream = IdleTimeout::new(ours, LIMIT);
+        let err = stream.write_all(&[0u8; 64]).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+}

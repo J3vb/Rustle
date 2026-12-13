@@ -30,6 +30,7 @@ struct FakeFolder {
 struct State {
     folders: BTreeMap<String, FakeFolder>,
     reject_login: bool,
+    panic_on_connect: bool,
     connects: u32,
     fail_folder: Option<String>,
     raw_fetches: u32,
@@ -301,6 +302,11 @@ impl FakeBackend {
         self.state.lock().unwrap().reject_login = reject;
     }
 
+    /// Make connecting crash, to test that a bug in sync can't leave an account stuck.
+    pub fn panic_on_connect(&self, panic: bool) {
+        self.state.lock().unwrap().panic_on_connect = panic;
+    }
+
     /// Make examining this folder fail, to test that one bad folder doesn't stop the rest.
     pub fn fail_folder(&self, path: Option<&str>) {
         self.state.lock().unwrap().fail_folder = path.map(str::to_string);
@@ -433,6 +439,10 @@ impl MailBackend for FakeBackend {
     async fn connect(&self, _account: &Account, _creds: &Credentials) -> Result<Box<dyn MailSession>, EngineError> {
         let mut st = self.state.lock().unwrap();
         st.connects += 1;
+        if st.panic_on_connect {
+            drop(st);
+            panic!("fake server: crash on connect");
+        }
         if st.reject_login {
             return Err(EngineError::Auth("fake server rejected login".into()));
         }

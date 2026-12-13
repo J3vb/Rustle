@@ -278,6 +278,83 @@ fn engine_reports_auth_failure_as_needs_sign_in() {
     handle.shutdown();
 }
 
+/// Credentials whose OAuth sign-in the provider no longer accepts.
+struct ExpiredSignIn;
+
+#[async_trait::async_trait]
+impl rustle_accounts::CredentialSource for ExpiredSignIn {
+    async fn credentials(
+        &self,
+        _account: &Account,
+    ) -> Result<rustle_accounts::Credentials, rustle_accounts::AccountsError> {
+        Err(rustle_accounts::oauth::OAuthError::Expired("invalid_grant".into()).into())
+    }
+    fn invalidate(&self, _account: rustle_domain::AccountId) {}
+}
+
+fn next_events(handle: &rustle_engine::EngineHandle, count: usize) -> Vec<Event> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(async {
+        let mut v = Vec::new();
+        for _ in 0..count {
+            v.push(tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap());
+        }
+        v
+    })
+}
+
+/// Review finding: when Google or Microsoft stops accepting the stored sign-in
+/// (Google test apps: after 7 days), sync showed a vague error and no way to fix it.
+#[test]
+fn engine_reports_an_expired_oauth_sign_in_as_needs_sign_in() {
+    let s = setup();
+    let handle = Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: Arc::new(ExpiredSignIn),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+    });
+    handle.send(Command::SyncAccount(s.account.id));
+    let events = next_events(&handle, 2);
+    assert!(matches!(events[1], Event::SyncFailed { needs_sign_in: true, .. }), "{events:?}");
+    assert_eq!(s.server.connect_count(), 0, "no login attempt without a token");
+    handle.shutdown();
+}
+
+/// Review finding: the "sync is running" mark was only cleared at the very end of
+/// a sync. A sync that died halfway left the account unable to sync until restart.
+#[test]
+fn a_crashed_sync_reports_failure_and_does_not_block_the_next_one() {
+    let s = setup();
+    s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    s.server.panic_on_connect(true);
+    let handle = Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+    });
+    handle.send(Command::SyncAccount(s.account.id));
+    let events = next_events(&handle, 2);
+    assert_eq!(events[0], Event::SyncStarted { account: s.account.id });
+    assert!(matches!(events[1], Event::SyncFailed { needs_sign_in: false, .. }), "{events:?}");
+
+    s.server.panic_on_connect(false);
+    handle.send(Command::SyncAccount(s.account.id));
+    let events = next_events(&handle, 2);
+    assert_eq!(events[0], Event::SyncStarted { account: s.account.id });
+    assert!(matches!(&events[1], Event::SyncFinished { report, .. } if report.new_messages == 1), "{events:?}");
+    handle.shutdown();
+}
+
 // ---- Reading messages: bodies and flags ----
 
 impl Setup {

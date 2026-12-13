@@ -151,4 +151,12 @@ pub const MIGRATIONS: &[&str] = &[
 
     CREATE INDEX contact_emails_contact ON contact_emails(contact_id);
     "#,
+    // 8: indexes for two lookups that read every mail row before
+    r#"
+    -- Other copies of the same mail (Gmail labels), found by Message-ID.
+    CREATE INDEX messages_message_id ON messages(message_id_header) WHERE message_id_header IS NOT NULL;
+
+    -- Unread and total counts per folder, without reading the mail rows.
+    CREATE INDEX messages_folder_flags ON messages(folder_id, flags);
+    "#,
 ];

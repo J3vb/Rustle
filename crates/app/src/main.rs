@@ -105,12 +105,15 @@ fn update_config(paths: &AppPaths) -> Option<rustle_engine::update::UpdateConfig
     })
 }
 
+/// The window and the engine each get their own database connection, so a big
+/// sync write never makes the window wait.
 fn real_setup(paths: &AppPaths) -> Result<(Store, EngineConfig)> {
+    let engine_store = Store::open(paths.db_path())?;
     let store = Store::open(paths.db_path())?;
     let oauth = OAuthClients::load_with_built_in(&paths.oauth_clients())?;
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecrets);
     let cfg = EngineConfig {
-        store: store.clone(),
+        store: engine_store,
         backend: Arc::new(ImapBackend),
         credentials: Arc::new(StoredCredentials::new(secrets.clone(), oauth.clone())),
         secrets,
@@ -141,4 +144,21 @@ fn demo_setup() -> Result<(Store, EngineConfig)> {
         updates: None,
     };
     Ok((store, cfg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review finding: the window shared the engine's database connection and froze during big syncs.
+    #[test]
+    fn the_window_gets_its_own_database_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::in_dir(dir.path().to_path_buf());
+        let (window, cfg) = real_setup(&paths).unwrap();
+        assert!(!window.same_connection(&cfg.store));
+
+        let acc = cfg.store.insert_account(&preset(Provider::Custom, "me@example.com", "Me")).unwrap();
+        assert_eq!(window.list_accounts().unwrap()[0].id, acc, "both see the same data");
+    }
 }

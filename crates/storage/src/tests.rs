@@ -498,3 +498,80 @@ fn contacts_update_and_go_away() {
     assert!(store.suggest_addresses("ann").unwrap().is_empty());
     assert_eq!(store.contact_count(acc).unwrap(), 0);
 }
+
+fn query_plan(store: &Store, sql: &str) -> String {
+    let conn = store.conn();
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    let rows = stmt.query_map([1i64], |r| r.get::<_, String>(3)).unwrap();
+    rows.map(|r| r.unwrap()).collect::<Vec<_>>().join("\n")
+}
+
+/// Review finding: both lookups read every mail row, so they got slower as the mailbox grew.
+#[test]
+fn folder_counts_and_label_copies_use_their_indexes() {
+    let (store, _, _) = setup();
+    let plan = query_plan(&store, LIST_FOLDERS_SQL);
+    assert!(plan.contains("USING COVERING INDEX messages_folder_flags"), "{plan}");
+    let plan = query_plan(&store, COPY_FLAGS_SQL);
+    assert!(plan.contains("USING INDEX messages_message_id"), "{plan}");
+}
+
+#[test]
+fn folder_counts_are_still_right_with_the_index() {
+    let (store, acc, inbox) = setup();
+    store.upsert_messages(inbox, &[msg(1, 10, false), msg(2, 20, true), msg(3, 30, false)]).unwrap();
+    let f = store.list_folders(acc).unwrap().into_iter().find(|f| f.id == inbox).unwrap();
+    assert_eq!((f.unread, f.total), (2, 3));
+    store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })]).unwrap();
+    let f = store.list_folders(acc).unwrap().into_iter().find(|f| f.id == inbox).unwrap();
+    assert_eq!((f.unread, f.total), (1, 3));
+}
+
+/// Review finding: the window and the engine shared one connection, so the window
+/// waited for every sync write. With a connection each, reads go on during a write.
+#[test]
+fn a_second_connection_reads_while_the_first_is_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rustle.db");
+    let engine = Store::open(&path).unwrap();
+    let window = Store::open(&path).unwrap();
+    assert!(!engine.same_connection(&window));
+    assert!(engine.same_connection(&engine.clone()));
+
+    let acc = engine.insert_account(&sample_config("me@example.com")).unwrap();
+    let inbox = engine.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    engine.upsert_messages(inbox, &[msg(1, 10, false)]).unwrap();
+
+    // The engine is in the middle of a big write and holds its own lock.
+    let mut conn = engine.conn();
+    let tx = write_tx(&mut conn).unwrap();
+    tx.execute("DELETE FROM messages", []).unwrap();
+
+    let started = std::time::Instant::now();
+    assert_eq!(window.count_messages(inbox).unwrap(), 1, "the window sees the last saved state");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "the read waited for the write");
+
+    tx.commit().unwrap();
+    drop(conn);
+    assert_eq!(window.count_messages(inbox).unwrap(), 0);
+}
+
+/// Two connections: a write that starts by reading must not fail when the other
+/// connection wrote just before it.
+#[test]
+fn writes_from_two_connections_do_not_trip_over_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rustle.db");
+    let a = Store::open(&path).unwrap();
+    let b = Store::open(&path).unwrap();
+    let acc = a.insert_account(&sample_config("me@example.com")).unwrap();
+    let inbox = a.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    for round in 0..20u32 {
+        a.upsert_messages(inbox, &[msg(round + 1, 10, false)]).unwrap();
+        assert!(!b.set_uid_validity(inbox, 7).unwrap() || round == 0);
+        b.update_flags(inbox, &[(round + 1, Flags { seen: true, ..Default::default() })]).unwrap();
+    }
+    assert_eq!(a.count_messages(inbox).unwrap(), 20);
+    let f = a.list_folders(acc).unwrap().into_iter().find(|f| f.id == inbox).unwrap();
+    assert_eq!(f.unread, 0);
+}

@@ -7,6 +7,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
+use futures::FutureExt;
 use rustle_accounts::{Authorizer, CredentialSource, SecretStore};
 use rustle_domain::{
     AccountConfig, AccountId, CalendarId, Flags, FolderId, FolderRole, MessageId, OutgoingDraft, Secret,
@@ -593,7 +594,7 @@ impl Engine {
                 }
             }
             Err(e) => {
-                let needs_sign_in = e.is_auth();
+                let needs_sign_in = e.needs_sign_in();
                 warn!(error = %e, needs_sign_in, "event change failed");
                 let _ = self.events.send(Event::EventFailed { error: e.to_string(), needs_sign_in }).await;
             }
@@ -617,7 +618,7 @@ impl Engine {
             Ok(Some(report)) => Some(Event::ContactsSynced { account, changed: report.fetched + report.removed > 0 }),
             Ok(None) => None,
             Err(e) => {
-                let needs_sign_in = e.is_auth();
+                let needs_sign_in = e.needs_sign_in();
                 warn!(%account, error = %e, needs_sign_in, "contact sync failed");
                 Some(Event::ContactsFailed { account, error: e.to_string(), needs_sign_in })
             }
@@ -638,7 +639,7 @@ impl Engine {
             Ok(Some(report)) => Some(Event::CalendarSynced { account, changed: report.changed() }),
             Ok(None) => None,
             Err(e) => {
-                let needs_sign_in = e.is_auth();
+                let needs_sign_in = e.needs_sign_in();
                 warn!(%account, error = %e, needs_sign_in, "calendar sync failed");
                 Some(Event::CalendarFailed { account, error: e.to_string(), needs_sign_in })
             }
@@ -651,43 +652,62 @@ impl Engine {
             return;
         }
         tokio::spawn(async move {
+            // Frees the account's slot however this task ends, so one bad sync
+            // can never block all later syncs of the account.
+            let _slot = SyncSlot { running: &self.running, account };
             let _ = self.events.send(Event::SyncStarted { account }).await;
-            let event = match self.cfg.store.get_account(account) {
-                Ok(acc) => {
-                    match sync_account(
-                        &self.cfg.store,
-                        self.cfg.backend.as_ref(),
-                        self.cfg.credentials.as_ref(),
-                        &acc,
-                        &self.cfg.sync_options,
-                    )
-                    .await
-                    {
-                        Ok(report) => Event::SyncFinished { account, report },
-                        Err(e) => {
-                            let needs_sign_in = e.is_auth()
-                                || matches!(
-                                    e,
-                                    crate::EngineError::Accounts(rustle_accounts::AccountsError::MissingSecret { .. })
-                                );
-                            error!(%account, error = %e, needs_sign_in, "sync failed");
-                            Event::SyncFailed { account, error: e.to_string(), needs_sign_in }
-                        }
+            if std::panic::AssertUnwindSafe(self.sync_once(account)).catch_unwind().await.is_err() {
+                error!(%account, "sync crashed");
+                let error = "sync stopped unexpectedly; the log has the details".to_string();
+                let _ = self.events.send(Event::SyncFailed { account, error, needs_sign_in: false }).await;
+            }
+        });
+    }
+
+    /// One full round for an account: mail, then calendars and contacts.
+    async fn sync_once(&self, account: AccountId) {
+        let event = match self.cfg.store.get_account(account) {
+            Ok(acc) => {
+                match sync_account(
+                    &self.cfg.store,
+                    self.cfg.backend.as_ref(),
+                    self.cfg.credentials.as_ref(),
+                    &acc,
+                    &self.cfg.sync_options,
+                )
+                .await
+                {
+                    Ok(report) => Event::SyncFinished { account, report },
+                    Err(e) => {
+                        let needs_sign_in = e.needs_sign_in();
+                        error!(%account, error = %e, needs_sign_in, "sync failed");
+                        Event::SyncFailed { account, error: e.to_string(), needs_sign_in }
                     }
                 }
-                Err(e) => Event::SyncFailed { account, error: e.to_string(), needs_sign_in: false },
-            };
-            let mail_ok = matches!(event, Event::SyncFinished { .. });
-            let _ = self.events.send(event).await;
-            if mail_ok {
-                if let Some(ev) = self.sync_calendars(account).await {
-                    let _ = self.events.send(ev).await;
-                }
-                if let Some(ev) = self.sync_contacts(account).await {
-                    let _ = self.events.send(ev).await;
-                }
             }
-            self.running.lock().unwrap().remove(&account);
-        });
+            Err(e) => Event::SyncFailed { account, error: e.to_string(), needs_sign_in: false },
+        };
+        let mail_ok = matches!(event, Event::SyncFinished { .. });
+        let _ = self.events.send(event).await;
+        if mail_ok {
+            if let Some(ev) = self.sync_calendars(account).await {
+                let _ = self.events.send(ev).await;
+            }
+            if let Some(ev) = self.sync_contacts(account).await {
+                let _ = self.events.send(ev).await;
+            }
+        }
+    }
+}
+
+/// Marks an account as "sync running" until dropped.
+struct SyncSlot<'a> {
+    running: &'a Mutex<HashSet<AccountId>>,
+    account: AccountId,
+}
+
+impl Drop for SyncSlot<'_> {
+    fn drop(&mut self) {
+        self.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.account);
     }
 }

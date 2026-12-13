@@ -219,12 +219,14 @@ pub struct Folder {
 }
 
 impl Folder {
-    /// Last segment of the path, for display.
-    pub fn display_name(&self) -> &str {
-        match &self.delimiter {
+    /// Last segment of the path, for display, with accented letters decoded.
+    /// `path` itself stays as the server sent it, because that is what IMAP commands need.
+    pub fn display_name(&self) -> String {
+        let last = match &self.delimiter {
             Some(d) if !d.is_empty() => self.path.rsplit(d.as_str()).next().unwrap_or(&self.path),
             _ => &self.path,
-        }
+        };
+        decode_folder_name(last)
     }
 
     /// How deep the folder sits in the tree: 0 for top-level folders.
@@ -234,6 +236,60 @@ impl Folder {
             _ => 0,
         }
     }
+}
+
+/// IMAP sends folder names in "modified UTF-7": `Verk&APY-ft` means `Verköft` and
+/// `&-` means `&`. Anything that does not decode cleanly is kept as it came.
+pub fn decode_folder_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('-') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let chunk = &after[..end];
+        if chunk.is_empty() {
+            out.push('&');
+        } else if let Some(text) = decode_utf7_chunk(chunk) {
+            out.push_str(&text);
+        } else {
+            out.push_str(&rest[start..start + chunk.len() + 2]);
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// One `&...-` part: base64 (with `,` for `/`) of UTF-16 text.
+fn decode_utf7_chunk(chunk: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(chunk.len());
+    let (mut bits, mut count) = (0u32, 0u32);
+    for c in chunk.bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b',' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push((bits >> count) as u8);
+            bits &= (1 << count) - 1;
+        }
+    }
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|p| u16::from_be_bytes(*p)).collect();
+    String::from_utf16(&units).ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -448,6 +504,43 @@ mod tests {
             selectable: true,
         };
         assert_eq!(f.display_name(), "Sent Mail");
+    }
+
+    #[test]
+    fn folder_names_with_accents_are_decoded() {
+        assert_eq!(decode_folder_name("Verk&APY-ft"), "Verköft");
+        assert_eq!(decode_folder_name("Envoy&AOk-s"), "Envoyés");
+        assert_eq!(decode_folder_name("&AMk-l&AOk-ments envoy&AOk-s"), "Éléments envoyés");
+        assert_eq!(decode_folder_name("&ZeVnLIqe-"), "日本語");
+        assert_eq!(decode_folder_name("&2D3eAA-"), "😀");
+        assert_eq!(decode_folder_name("Tom &- Jerry"), "Tom & Jerry");
+        assert_eq!(decode_folder_name("INBOX"), "INBOX");
+    }
+
+    #[test]
+    fn folder_names_that_are_not_valid_utf7_stay_as_they_are() {
+        assert_eq!(decode_folder_name("R&D"), "R&D");
+        assert_eq!(decode_folder_name("a&b-c"), "a&b-c");
+        assert_eq!(decode_folder_name("x&!!-y"), "x&!!-y");
+        assert_eq!(decode_folder_name("x&AOk"), "x&AOk");
+        assert_eq!(decode_folder_name("x&2D0-y"), "x&2D0-y");
+    }
+
+    #[test]
+    fn display_name_decodes_only_the_last_part_and_keeps_the_path() {
+        let f = Folder {
+            id: FolderId(1),
+            account_id: AccountId(1),
+            path: "Archief/Verk&APY-ft".into(),
+            delimiter: Some("/".into()),
+            role: None,
+            uid_validity: None,
+            unread: 0,
+            total: 0,
+            selectable: true,
+        };
+        assert_eq!(f.display_name(), "Verköft");
+        assert_eq!(f.path, "Archief/Verk&APY-ft");
     }
 
     #[test]

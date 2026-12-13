@@ -10,10 +10,13 @@ use rustle_domain::{Flags, FolderRole, MessageHeaders, Security, ServerConfig};
 use tokio::net::TcpStream;
 use tracing::{debug, info, instrument, warn};
 
+use crate::timeout::IdleTimeout;
 use crate::tls::{MaybeTls, wrap_tls};
 use crate::{ProtocolError, headers, uidset};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the server may stay silent in the middle of a command before we give up.
+const IO_TIMEOUT: Duration = Duration::from_secs(90);
 const FETCH_BATCH: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,7 +49,7 @@ pub struct RemoteFolderStatus {
 }
 
 pub struct ImapConnection {
-    session: async_imap::Session<MaybeTls>,
+    session: async_imap::Session<IdleTimeout<MaybeTls>>,
     host: String,
     /// (MOVE, UIDPLUS) support, asked once per connection.
     caps: Option<(bool, bool)>,
@@ -62,15 +65,40 @@ impl async_imap::Authenticator for XOAuth2 {
     }
 }
 
+/// Only a "no" from the server means the password or token is wrong. A dropped or
+/// silent connection during login is a network problem, not a reason to sign in again.
+fn login_error(e: async_imap::error::Error) -> ProtocolError {
+    use async_imap::error::Error;
+    match e {
+        Error::No(_) | Error::Bad(_) => ProtocolError::Auth(e.to_string()),
+        other => ProtocolError::Imap(other),
+    }
+}
+
 impl ImapConnection {
-    #[instrument(skip(creds), fields(host = %server.host, port = server.port))]
     pub async fn connect(server: &ServerConfig, username: &str, creds: &Credentials) -> Result<Self, ProtocolError> {
+        Self::connect_with_timeout(server, username, creds, IO_TIMEOUT).await
+    }
+
+    /// Like [`connect`](Self::connect), with a chosen limit on how long the server may stay silent.
+    #[instrument(skip(creds, io_timeout), fields(host = %server.host, port = server.port))]
+    pub async fn connect_with_timeout(
+        server: &ServerConfig,
+        username: &str,
+        creds: &Credentials,
+        io_timeout: Duration,
+    ) -> Result<Self, ProtocolError> {
         let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((server.host.as_str(), server.port)))
             .await
             .map_err(|_| ProtocolError::Timeout(CONNECT_TIMEOUT.as_secs()))?
             .map_err(|source| ProtocolError::Connect { host: server.host.clone(), port: server.port, source })?;
         let stream = match server.security {
-            Security::Tls => MaybeTls::Tls(Box::new(wrap_tls(tcp, &server.host).await?)),
+            Security::Tls => {
+                let tls = tokio::time::timeout(CONNECT_TIMEOUT, wrap_tls(tcp, &server.host))
+                    .await
+                    .map_err(|_| ProtocolError::Timeout(CONNECT_TIMEOUT.as_secs()))??;
+                MaybeTls::Tls(Box::new(tls))
+            }
             Security::Plain => {
                 warn!("using an unencrypted IMAP connection");
                 MaybeTls::Plain(tcp)
@@ -78,7 +106,7 @@ impl ImapConnection {
             Security::StartTls => return Err(ProtocolError::Unsupported("IMAP STARTTLS; use port 993 with TLS")),
         };
 
-        let mut client = async_imap::Client::new(stream);
+        let mut client = async_imap::Client::new(IdleTimeout::new(stream, io_timeout));
         let greeting = client.read_response().await.map_err(|source| ProtocolError::Connect {
             host: server.host.clone(),
             port: server.port,
@@ -87,13 +115,11 @@ impl ImapConnection {
         debug!(greeting = ?greeting.as_ref().map(|g| format!("{:?}", g.parsed())), "server greeting");
 
         let session = match creds {
-            Credentials::Password(pw) => {
-                client.login(username, pw).await.map_err(|(e, _)| ProtocolError::Auth(e.to_string()))?
-            }
+            Credentials::Password(pw) => client.login(username, pw).await.map_err(|(e, _)| login_error(e))?,
             Credentials::OAuth2 { access_token } => client
                 .authenticate("XOAUTH2", XOAuth2(xoauth2_string(username, access_token)))
                 .await
-                .map_err(|(e, _)| ProtocolError::Auth(e.to_string()))?,
+                .map_err(|(e, _)| login_error(e))?,
         };
         info!("IMAP logged in");
         Ok(Self { session, host: server.host.clone(), caps: None })
@@ -353,6 +379,72 @@ mod tests {
         assert_eq!(role_from_name("Verzonden items"), Some(FolderRole::Sent));
         assert_eq!(role_from_name("[Gmail]/Spam"), Some(FolderRole::Junk));
         assert_eq!(role_from_name("Projects/2026"), None);
+    }
+
+    /// A fake server on a local port. It sends `greeting` (if any), answers the
+    /// first command with `reply` (if any) and then stays silent with the line open.
+    async fn quiet_server(greeting: Option<&'static str>, reply: Option<&'static str>) -> ServerConfig {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            if let Some(g) = greeting {
+                socket.get_mut().write_all(g.as_bytes()).await.unwrap();
+            }
+            let mut line = String::new();
+            let _ = socket.read_line(&mut line).await;
+            if let Some(r) = reply {
+                let tag = line.split(' ').next().unwrap_or("*").to_string();
+                socket.get_mut().write_all(format!("{tag} {r}\r\n").as_bytes()).await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+        ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain }
+    }
+
+    async fn connect_quickly(server: &ServerConfig) -> ProtocolError {
+        let creds = Credentials::Password("pw".into());
+        let limit = Duration::from_millis(300);
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            ImapConnection::connect_with_timeout(server, "me@example.com", &creds, limit),
+        )
+        .await
+        {
+            Ok(Err(e)) => e,
+            Ok(Ok(_)) => panic!("connect should not succeed"),
+            Err(_) => panic!("connect hung: the idle timeout did not fire"),
+        }
+    }
+
+    /// Review finding: a server that accepts the connection and then says nothing
+    /// kept the sync waiting forever.
+    #[tokio::test]
+    async fn a_server_that_never_greets_times_out() {
+        let server = quiet_server(None, None).await;
+        match connect_quickly(&server).await {
+            ProtocolError::Connect { source, .. } => assert_eq!(source.kind(), std::io::ErrorKind::TimedOut),
+            other => panic!("expected a connect timeout, got {other}"),
+        }
+    }
+
+    /// A server that goes silent during login is a network problem: it must end,
+    /// and it must not ask the user to sign in again.
+    #[tokio::test]
+    async fn a_server_that_stalls_during_login_times_out_and_is_not_an_auth_error() {
+        let server = quiet_server(Some("* OK ready\r\n"), None).await;
+        let err = connect_quickly(&server).await;
+        assert!(!err.is_auth(), "{err}");
+        assert!(err.to_string().contains("did not answer"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_is_an_auth_error() {
+        let server = quiet_server(Some("* OK ready\r\n"), Some("NO [AUTHENTICATIONFAILED] wrong password")).await;
+        let err = connect_quickly(&server).await;
+        assert!(err.is_auth(), "{err}");
     }
 
     fn remote(path: &str, role: Option<FolderRole>, special_use: bool) -> RemoteFolder {

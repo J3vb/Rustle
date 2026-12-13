@@ -29,7 +29,7 @@ impl Store {
         emails: &[String],
     ) -> Result<()> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = crate::write_tx(&mut conn)?;
         tx.execute(
             "INSERT INTO contacts (account_id, source, etag, name) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (account_id, source) DO UPDATE SET etag = excluded.etag, name = excluded.name",

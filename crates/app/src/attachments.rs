@@ -39,6 +39,101 @@ pub fn safe_file_name(name: &str) -> String {
     }
 }
 
+/// File types that run code (or point Windows at code) when opened. Rustle saves
+/// these but never opens them for you: one click on a mail must not start a program.
+const RUNS_CODE: &[&str] = &[
+    "exe",
+    "com",
+    "scr",
+    "pif",
+    "cpl",
+    "msi",
+    "msp",
+    "mst",
+    "msix",
+    "msixbundle",
+    "appx",
+    "appxbundle",
+    "appinstaller",
+    "application",
+    "appref-ms",
+    "gadget",
+    "bat",
+    "cmd",
+    "ps1",
+    "ps1xml",
+    "ps2",
+    "ps2xml",
+    "psc1",
+    "psc2",
+    "psd1",
+    "psm1",
+    "vb",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "ws",
+    "wsf",
+    "wsc",
+    "wsh",
+    "sct",
+    "hta",
+    "jar",
+    "jnlp",
+    "py",
+    "pyw",
+    "sh",
+    "lnk",
+    "url",
+    "scf",
+    "inf",
+    "reg",
+    "dll",
+    "sys",
+    "ocx",
+    "drv",
+    "chm",
+    "hlp",
+    "msc",
+    "iso",
+    "img",
+    "vhd",
+    "vhdx",
+    "xll",
+    "wll",
+    "library-ms",
+    "search-ms",
+    "settingcontent-ms",
+    "website",
+    "diagcab",
+    "theme",
+    "themepack",
+];
+
+/// False for files that can run code when opened, going by the last extension
+/// (so `invoice.pdf.exe` counts as a program).
+pub fn safe_to_open(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let name = name.trim_end_matches(['.', ' ']);
+    match name.rsplit_once('.') {
+        Some((_, ext)) => !RUNS_CODE.contains(&ext.trim().to_ascii_lowercase().as_str()),
+        None => true,
+    }
+}
+
+/// Tell Windows the file came from outside, like a browser download does. Windows
+/// and Office then warn or open it in protected view. Does nothing on other systems.
+fn mark_as_downloaded(path: &Path) {
+    if cfg!(windows) {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        if let Err(e) = std::fs::write(&stream, "[ZoneTransfer]\r\nZoneId=3\r\n") {
+            tracing::debug!(error = %e, "could not mark the attachment as downloaded");
+        }
+    }
+}
+
 /// `dir/name`, or `dir/name (2).ext` etc. if that file already exists.
 pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
     let first = dir.join(name);
@@ -59,6 +154,7 @@ pub fn save(store: &Store, message: MessageId, index: usize, filename: &str, dir
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = unique_path(dir, &safe_file_name(filename));
     std::fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+    mark_as_downloaded(&path);
     info!(message_id = message.0, index, bytes = bytes.len(), "attachment saved");
     Ok(path)
 }
@@ -83,6 +179,50 @@ mod tests {
         assert_eq!(safe_file_name("COM1"), "_COM1");
         assert_eq!(safe_file_name("COMPANY.txt"), "COMPANY.txt");
         assert_eq!(safe_file_name("Factuur maart.pdf"), "Factuur maart.pdf");
+    }
+
+    /// Review finding: one click on an attachment saved it and ran it, whatever it was.
+    #[test]
+    fn programs_and_scripts_are_not_safe_to_open() {
+        for name in [
+            "setup.exe",
+            "invoice.pdf.exe",
+            "Photo.JPG.Scr",
+            "run.bat",
+            "run.cmd",
+            "x.ps1",
+            "x.vbs",
+            "x.js",
+            "x.hta",
+            "x.msi",
+            "x.jar",
+            "shortcut.lnk",
+            "link.url",
+            "disk.iso",
+            "keys.reg",
+            "trailing.exe. ",
+        ] {
+            assert!(!safe_to_open(Path::new(name)), "{name} must not be opened");
+        }
+    }
+
+    #[test]
+    fn documents_and_pictures_are_safe_to_open() {
+        for name in ["Factuur maart.pdf", "photo.jpg", "notes.txt", "sheet.xlsx", "archive.zip", "exe.pdf", "README"] {
+            assert!(safe_to_open(Path::new(name)), "{name} should open");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saved_files_are_marked_as_downloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, b"x").unwrap();
+        mark_as_downloaded(&path);
+        let mut stream = path.into_os_string();
+        stream.push(":Zone.Identifier");
+        assert!(std::fs::read_to_string(stream).unwrap().contains("ZoneId=3"));
     }
 
     #[test]

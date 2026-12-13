@@ -604,6 +604,7 @@ impl MailView {
     }
 
     /// Save an attachment to Downloads and open it with its default app, off the UI thread.
+    /// Programs and scripts are saved but never opened.
     fn open_attachment(&mut self, message: MessageId, att: AttachmentInfo, cx: &mut Context<Self>) {
         let Some(dir) = crate::attachments::download_dir() else {
             self.state.status = Status::Error("no Downloads folder found".into());
@@ -613,14 +614,23 @@ impl MailView {
         let store = self.state.store().clone();
         let task = cx.background_spawn(async move {
             let path = crate::attachments::save(&store, message, att.index, &att.filename, &dir)?;
-            open::that_detached(&path)?;
-            anyhow::Ok(path)
+            let opened = crate::attachments::safe_to_open(&path);
+            if opened {
+                open::that_detached(&path)?;
+            } else {
+                tracing::warn!(index = att.index, "attachment can run code; saved but not opened");
+            }
+            anyhow::Ok((path, opened))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.state.status = match result {
-                    Ok(path) => Status::Ok(format!("Saved {}", path.display())),
+                    Ok((path, true)) => Status::Ok(format!("Saved {}", path.display())),
+                    Ok((path, false)) => Status::Ok(format!(
+                        "Saved {} but did not open it: this kind of file can run programs",
+                        path.display()
+                    )),
                     Err(e) => {
                         tracing::warn!(error = %e, "could not open attachment");
                         Status::Error(format!("Attachment: {e}"))
@@ -689,7 +699,7 @@ impl MailView {
         self.state
             .selected_folder
             .and_then(|id| self.state.folder(id))
-            .map(|f| f.display_name().to_string())
+            .map(|f| f.display_name())
             .unwrap_or_else(|| "No folder".into())
     }
 
@@ -839,7 +849,7 @@ impl MailView {
                             this.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
                             cx.notify();
                         }))
-                        .child(div().truncate().child(f.display_name().to_string()))
+                        .child(div().truncate().child(f.display_name()))
                         .when(f.unread > 0, |d| {
                             d.child(
                                 div()
@@ -941,7 +951,7 @@ impl MailView {
                                         .search
                                         .as_ref()
                                         .and_then(|_| this.state.folder(m.folder_id))
-                                        .map(|f| f.display_name().to_string());
+                                        .map(|f| f.display_name());
                                     message_row(m, ix, selected, folder)
                                         .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1149,7 +1159,7 @@ impl MailView {
                     .cursor_pointer()
                     .hover(|s| s.bg(Theme::hover()))
                     .on_click(cx.listener(move |this, _, _, cx| this.move_selected_to(id, cx)))
-                    .child(div().truncate().child(f.display_name().to_string())),
+                    .child(div().truncate().child(f.display_name())),
             );
         }
         menu
