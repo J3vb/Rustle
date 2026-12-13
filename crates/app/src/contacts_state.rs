@@ -74,8 +74,8 @@ impl ContactsState {
                 let p = &self.all[*ix];
                 let kind = match self.show {
                     Show::All => true,
-                    Show::Book => p.book.is_some(),
-                    Show::Mail => p.book.is_none(),
+                    Show::Book => p.in_book(),
+                    Show::Mail => !p.in_book(),
                 };
                 kind && matches(p, &words)
             })
@@ -132,7 +132,7 @@ impl ContactsState {
 
     /// How many people are in an address book, and how many are only known from mail.
     pub fn counts(&self) -> (usize, usize) {
-        let book = self.all.iter().filter(|p| p.book.is_some()).count();
+        let book = self.all.iter().filter(|p| p.in_book()).count();
         (book, self.all.len() - book)
     }
 

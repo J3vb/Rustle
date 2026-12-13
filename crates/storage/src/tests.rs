@@ -1283,7 +1283,7 @@ fn the_people_list_holds_address_books_and_people_from_mail_once_each() {
     let people = store.list_people().unwrap();
     let got: Vec<(&str, Vec<&str>, bool, i64)> = people
         .iter()
-        .map(|p| (p.label(), p.emails.iter().map(String::as_str).collect(), p.book.is_some(), p.score))
+        .map(|p| (p.label(), p.emails.iter().map(String::as_str).collect(), p.in_book(), p.score))
         .collect();
     assert_eq!(
         got,
@@ -1298,5 +1298,53 @@ fn the_people_list_holds_address_books_and_people_from_mail_once_each() {
         ],
         "sorted by name; your own two addresses are left out"
     );
-    assert_eq!(people[0].book, Some(acc), "the first address book that has her");
+    assert_eq!((people[0].books.clone(), people[0].entries), (vec![acc, other], 2), "both address books have her");
+    assert_eq!((people[2].books.len(), people[2].entries), (0, 0), "the shop is only known from mail");
+}
+
+/// Jeroen, Dec 2026: "for the contacts, I see that they are syncing, but I think most of them
+/// are duplicates."
+#[test]
+fn address_book_entries_of_the_same_person_are_joined_and_nothing_is_lost() {
+    let (store, acc, inbox) = setup();
+    let other = store.insert_account(&sample_config("work@example.com")).unwrap();
+    let card = |account, id: &str, name: &str, emails: &[&str]| {
+        let emails: Vec<String> = emails.iter().map(|e| e.to_string()).collect();
+        store.upsert_contact(account, id, "e1", name, &emails).unwrap();
+    };
+    // One person, five entries: short name, full name, initial, "last, first" at work, no name.
+    card(acc, "a1", "Jan", &["jan@home.example"]);
+    card(acc, "a2", "Jan Peeters", &["jan@home.example", "jp@club.example"]);
+    card(acc, "a3", "J. Peeters", &["JAN@home.example"]);
+    card(other, "b1", "Peeters, Jan", &["jan.peeters@work.example"]);
+    card(other, "b2", "", &["jan.peeters@work.example"]);
+    // Two colleagues who share one address stay two people.
+    card(acc, "a4", "An Maes", &["info@firm.example", "an@firm.example"]);
+    card(acc, "a5", "Tom Claes", &["info@firm.example"]);
+    // The shared address without a name goes with one of them and does not glue them together.
+    card(other, "b4", "", &["info@firm.example"]);
+    // One word is too thin to join on: two different Sarahs.
+    card(acc, "a6", "Sarah", &["sarah@one.example"]);
+    card(other, "b3", "Sarah", &["sarah@two.example"]);
+    // Mail from his work address counts for the joined person.
+    store
+        .upsert_messages(inbox, &[mail_to(1, ("Jan P", "jan.peeters@work.example"), &[("", "me@example.com")])])
+        .unwrap();
+
+    let people = store.list_people().unwrap();
+    let got: Vec<(&str, Vec<&str>, usize, i64)> =
+        people.iter().map(|p| (p.label(), p.emails.iter().map(String::as_str).collect(), p.entries, p.score)).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("An Maes", vec!["info@firm.example", "an@firm.example"], 2, 0),
+            ("Jan Peeters", vec!["jan@home.example", "jp@club.example", "jan.peeters@work.example"], 5, 1),
+            ("Sarah", vec!["sarah@one.example"], 1, 0),
+            ("Sarah", vec!["sarah@two.example"], 1, 0),
+            ("Tom Claes", vec!["info@firm.example"], 1, 0),
+        ]
+    );
+    assert_eq!(people[1].books, vec![acc, other]);
+    // The entries themselves are untouched: this is only how the list is shown.
+    assert_eq!(store.contact_count(acc).unwrap() + store.contact_count(other).unwrap(), 10);
 }

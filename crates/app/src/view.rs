@@ -4326,6 +4326,40 @@ mod tests {
         assert!(contact_names(&view, cx).contains(&"Dirk".to_string()));
     }
 
+    /// Jeroen, Dec 2026: "I see that they are syncing, but I think most of them are duplicates."
+    #[gpui::test]
+    fn a_second_entry_for_the_same_person_does_not_show_up_twice(cx: &mut TestAppContext) {
+        let (view, store, rec, cx) = open_contacts(cx);
+        let account = store.list_accounts().unwrap()[0].id;
+        assert!(cx.debug_bounds("contact-address-2").is_none(), "Ann starts with two addresses");
+
+        // The same Ann again, written the other way round and with one more address.
+        store
+            .upsert_contact(
+                account,
+                "c9",
+                "e",
+                "Janssens, Ann",
+                &["ANN@home.example".into(), "ann@work.example".into()],
+            )
+            .unwrap();
+        // And Bob once more with only his first name on the same address.
+        store.upsert_contact(account, "c8", "e", "Bob", &["bob@example.org".into()]).unwrap();
+        rec.events.try_send(Event::ContactsSynced { account, changed: true }).unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(contact_names(&view, cx), ["Ann Janssens", "Bob Peeters"], "still one row each");
+        assert_eq!(selected_contact(&view, cx).as_deref(), Some("Ann Janssens"));
+        assert!(cx.debug_bounds("contact-address-2").is_some(), "her card has the new address too");
+        assert!(cx.debug_bounds("contact-source").is_some());
+        let (entries, emails) = view.read_with(cx, |v, cx| {
+            let p = v.contacts.read(cx).state.selected().unwrap().clone();
+            (p.entries, p.emails)
+        });
+        assert_eq!(entries, 2);
+        assert_eq!(emails, ["ann.j@example.net", "ann@home.example", "ann@work.example"]);
+    }
+
     fn event_form_of(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Option<Entity<EventForm>> {
         view.read_with(cx, |v, _| v.event_form.clone())
     }
