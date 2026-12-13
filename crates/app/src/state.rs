@@ -1247,6 +1247,14 @@ impl MailState {
         }
     }
 
+    /// Plain words for a calendar or contacts error that is about a missing
+    /// permission or a switched-off API: what is wrong and what to change.
+    pub fn permission_advice(&self, account: AccountId, error: &str) -> Option<String> {
+        let provider = self.accounts.iter().find(|t| t.account.id == account).map(|t| t.account.config.provider);
+        let help = rustle_accounts::help::explain(error, provider)?;
+        Some(format!("{} {}", help.what, help.fix.join(" ")))
+    }
+
     pub fn account_email(&self, account: AccountId) -> String {
         self.accounts
             .iter()
@@ -1308,7 +1316,9 @@ impl MailState {
                     .find(|t| t.account.id == *account)
                     .map(|t| t.account.config.email.clone())
                     .unwrap_or_default();
-                self.status = Status::Error(if *needs_sign_in {
+                self.status = Status::Error(if let Some(advice) = self.permission_advice(*account, error) {
+                    format!("{email} contacts: {advice}")
+                } else if *needs_sign_in {
                     format!("{email}: contacts need you to sign in again (click the account)")
                 } else {
                     format!("{email} contacts: {error}")

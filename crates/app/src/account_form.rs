@@ -145,6 +145,7 @@ pub enum Mode {
         account: AccountId,
         email: String,
         auth: AuthKind,
+        provider: Provider,
     },
 }
 
@@ -173,7 +174,15 @@ pub struct AccountForm {
     /// The signature shown is the one that is stored.
     pub signature_saved: bool,
     pub busy: bool,
+    /// What went wrong, in plain words.
     pub error: Option<String>,
+    /// What to change and where, one step per line. Empty when Rustle has no advice.
+    pub error_steps: Vec<String>,
+    /// The error as the provider worded it, shown behind "Details".
+    pub error_details: Option<String>,
+    pub details_open: bool,
+    /// The list of error pages that only the browser shows.
+    pub browser_help_open: bool,
     /// Gmail tab: use an app password instead of signing in through the browser.
     pub app_password: bool,
     confirm_remove: bool,
@@ -232,6 +241,10 @@ impl AccountForm {
             signature_saved: false,
             busy: false,
             error: None,
+            error_steps: Vec::new(),
+            error_details: None,
+            details_open: false,
+            browser_help_open: false,
             app_password: false,
             confirm_remove: false,
             servers_touched: false,
@@ -266,6 +279,61 @@ impl AccountForm {
     pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.busy = false;
         self.error = Some(error);
+        self.error_steps.clear();
+        self.error_details = None;
+        self.details_open = false;
+        cx.notify();
+    }
+
+    /// Signing in or adding the account did not work. `raw` is the error as
+    /// it came back. A known one is shown in plain words with what to change;
+    /// the raw text then sits behind "Details".
+    pub fn set_failure(&mut self, raw: String, cx: &mut Context<Self>) {
+        match rustle_accounts::help::explain(&raw, self.browser_provider()) {
+            Some(help) => {
+                tracing::info!(what = help.what, "sign-in error explained");
+                self.busy = false;
+                self.error = Some(help.what.to_string());
+                self.error_steps = help.fix.iter().map(|s| s.to_string()).collect();
+                self.error_details = Some(raw);
+                self.details_open = false;
+                cx.notify();
+            }
+            None => self.set_error(raw, cx),
+        }
+    }
+
+    fn clear_error(&mut self) {
+        self.error = None;
+        self.error_steps.clear();
+        self.error_details = None;
+        self.details_open = false;
+    }
+
+    /// Google or Microsoft, when this form signs in through the browser.
+    pub fn browser_provider(&self) -> Option<Provider> {
+        if self.uses_password() {
+            return None;
+        }
+        match &self.mode {
+            Mode::Add => match self.kind {
+                Kind::Gmail => Some(Provider::Gmail),
+                Kind::Outlook => Some(Provider::Microsoft),
+                Kind::Imap => None,
+            },
+            Mode::Existing { provider, .. } => {
+                matches!(provider, Provider::Gmail | Provider::Microsoft).then_some(*provider)
+            }
+        }
+    }
+
+    pub fn toggle_details(&mut self, cx: &mut Context<Self>) {
+        self.details_open = !self.details_open;
+        cx.notify();
+    }
+
+    pub fn toggle_browser_help(&mut self, cx: &mut Context<Self>) {
+        self.browser_help_open = !self.browser_help_open;
         cx.notify();
     }
 
@@ -303,19 +371,19 @@ impl AccountForm {
             self.imap_host.update(cx, |i, cx| i.set_text(imap, cx));
             self.smtp_host.update(cx, |i, cx| i.set_text(smtp, cx));
         }
-        self.error = None;
+        self.clear_error();
         cx.notify();
     }
 
     pub fn set_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
         self.kind = kind;
-        self.error = None;
+        self.clear_error();
         cx.notify();
     }
 
     pub fn set_app_password(&mut self, on: bool, cx: &mut Context<Self>) {
         self.app_password = on;
-        self.error = None;
+        self.clear_error();
         cx.notify();
     }
 
@@ -327,7 +395,9 @@ impl AccountForm {
     }
 
     pub fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        // A browser sign-in can be started again while Rustle waits: the page
+        // may show an error that Rustle never hears about.
+        if self.busy && self.uses_password() {
             return;
         }
         let v = self.values(cx);
@@ -346,7 +416,7 @@ impl AccountForm {
             }
         };
         self.busy = true;
-        self.error = None;
+        self.clear_error();
         cx.emit(FormEvent::Send(Box::new(cmd)));
         cx.notify();
     }
@@ -387,6 +457,112 @@ impl AccountForm {
             Mode::Add => "Add account".into(),
             Mode::Existing { email, .. } => email.clone().into(),
         }
+    }
+}
+
+/// A text that works as a small button, like "Details".
+fn link(id: &'static str, text: String) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .text_xs()
+        .text_color(Theme::accent())
+        .cursor_pointer()
+        .hover(|s| s.text_color(Theme::bright()))
+        .child(text)
+}
+
+/// "1. Open ...", "2. Set ...": what to change and where.
+fn steps(lines: &[String]) -> gpui::Div {
+    let mut col = div().flex().flex_col().gap_1().text_xs().text_color(Theme::text());
+    for (ix, line) in lines.iter().enumerate() {
+        col = col.child(
+            div()
+                .flex()
+                .gap_2()
+                .child(div().flex_none().text_color(Theme::muted()).child(format!("{}.", ix + 1)))
+                .child(div().flex_1().min_w_0().child(line.clone())),
+        );
+    }
+    col
+}
+
+impl AccountForm {
+    /// The error in plain words, the steps to fix it, and the raw text behind "Details".
+    fn render_error(&self, err: &str, cx: &mut Context<Self>) -> gpui::Div {
+        let mut block = div().flex().flex_col().gap_2().child(
+            div().debug_selector(|| "form-error".into()).text_xs().text_color(Theme::error()).child(err.to_string()),
+        );
+        if !self.error_steps.is_empty() {
+            block = block.child(div().debug_selector(|| "form-error-steps".into()).child(steps(&self.error_steps)));
+        }
+        if let Some(raw) = &self.error_details {
+            let text = if self.details_open { "Hide details" } else { "Details" };
+            block = block.child(
+                div().flex().child(
+                    link("form-error-details-toggle", text.to_string())
+                        .on_click(cx.listener(|t, _, _, cx| t.toggle_details(cx))),
+                ),
+            );
+            if self.details_open {
+                block = block.child(
+                    div()
+                        .debug_selector(|| "form-error-details".into())
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(4.))
+                        .bg(Theme::bg())
+                        .font_family(Theme::mono_family())
+                        .text_xs()
+                        .text_color(Theme::muted())
+                        .child(raw.clone()),
+                );
+            }
+        }
+        block
+    }
+
+    /// Error pages that stay in the browser, where Rustle cannot see them.
+    fn render_browser_help(&self, provider: Provider, cx: &mut Context<Self>) -> gpui::Div {
+        let text = if self.browser_help_open { "Hide the browser errors" } else { "The browser shows an error?" };
+        let mut block = div().flex().flex_col().gap_2().child(
+            div().flex().child(
+                link("form-browser-help-toggle", text.to_string())
+                    .on_click(cx.listener(|t, _, _, cx| t.toggle_browser_help(cx))),
+            ),
+        );
+        if self.browser_help_open {
+            let mut list = div()
+                .id("form-browser-help")
+                .debug_selector(|| "form-browser-help".into())
+                .max_h(scaled(240.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(4.))
+                .bg(Theme::bg())
+                .child(div().text_xs().text_color(Theme::muted()).child(
+                    "Rustle cannot see an error page in the browser. Find the words of your page here, fix it, then press \"Open the browser again\".",
+                ));
+            for (ix, e) in rustle_accounts::help::browser_errors(provider).iter().enumerate() {
+                let lines: Vec<String> = e.help.fix.iter().map(|s| s.to_string()).collect();
+                list = list.child(
+                    div()
+                        .debug_selector(move || format!("form-browser-error-{ix}"))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(Theme::bright()).child(format!("If it says {}", e.says)))
+                        .child(div().text_xs().text_color(Theme::muted()).child(e.help.what))
+                        .child(steps(&lines)),
+                );
+            }
+            block = block.child(list);
+        }
+        block
     }
 }
 
@@ -636,12 +812,15 @@ impl Render for AccountForm {
             );
         }
         if let Some(err) = &self.error {
-            body = body.child(
-                div().debug_selector(|| "form-error".into()).text_xs().text_color(Theme::error()).child(err.clone()),
-            );
+            body = body.child(self.render_error(err, cx));
+        }
+        if let Some(provider) = self.browser_provider() {
+            body = body.child(self.render_browser_help(provider, cx));
         }
 
+        let waiting_for_browser = self.busy && !self.uses_password();
         let primary = match (&self.mode, self.kind) {
+            _ if waiting_for_browser => "Open the browser again",
             (Mode::Add, _) if self.uses_password() => "Add account",
             (Mode::Add, _) => "Sign in and add",
             (Mode::Existing { .. }, _) => "Sign in again",
@@ -671,7 +850,7 @@ impl Render for AccountForm {
             .child(button("form-cancel", "Cancel", false).on_click(cx.listener(|t, _, w, cx| t.cancel(&Cancel, w, cx))))
             .child(
                 button("form-submit", primary, true)
-                    .when(self.busy, |d| d.opacity(0.5))
+                    .when(self.busy && !waiting_for_browser, |d| d.opacity(0.5))
                     .on_click(cx.listener(|t, _, w, cx| t.submit(&Submit, w, cx))),
             );
 

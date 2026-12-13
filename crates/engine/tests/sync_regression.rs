@@ -413,6 +413,68 @@ fn engine_reports_auth_failure_as_needs_sign_in() {
     handle.shutdown();
 }
 
+/// A browser sign-in that the user never finishes: it waits until released, then times out.
+/// Later sign-ins are refused right away.
+struct StuckThenRefused {
+    calls: std::sync::atomic::AtomicUsize,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl rustle_accounts::Authorizer for StuckThenRefused {
+    async fn sign_in(
+        &self,
+        _provider: Provider,
+        _email: &str,
+    ) -> Result<rustle_accounts::TokenSet, rustle_accounts::AccountsError> {
+        use rustle_accounts::OAuthError;
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            self.release.notified().await;
+            return Err(OAuthError::Timeout.into());
+        }
+        Err(OAuthError::Denied("second try refused".into()).into())
+    }
+}
+
+/// The browser showed an error page, so the first sign-in kept waiting. The
+/// user tried again; minutes later the first one timed out and its "timed out"
+/// replaced what the dialog was showing for the second try.
+#[test]
+fn an_older_sign_in_that_ends_later_does_not_report_over_a_newer_one() {
+    let s = setup();
+    let authorizer = Arc::new(StuckThenRefused { calls: Default::default(), release: Default::default() });
+    let handle = Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: authorizer.clone(),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+        outbox: Default::default(),
+        watch: None,
+    });
+    let outlook =
+        || Command::AddAccount { config: preset(Provider::Microsoft, "me@outlook.com", "Me"), password: None };
+    handle.send(outlook());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let wait =
+        |ms: u64| rt.block_on(async { tokio::time::timeout(Duration::from_millis(ms), handle.events.recv()).await });
+    assert!(wait(200).is_err(), "the first sign-in is still waiting for the browser");
+
+    handle.send(outlook());
+    match wait(5000).unwrap().unwrap() {
+        Event::AccountSetupFailed { error, .. } => assert!(error.contains("second try refused"), "{error}"),
+        other => panic!("{other:?}"),
+    }
+
+    authorizer.release.notify_one();
+    assert!(wait(400).is_err(), "the first attempt's time-out is not shown over the newer result");
+    assert_eq!(authorizer.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    handle.shutdown();
+}
+
 /// Credentials whose OAuth sign-in the provider no longer accepts.
 struct ExpiredSignIn;
 

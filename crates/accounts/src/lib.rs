@@ -2,6 +2,7 @@
 
 pub mod authorizer;
 pub mod credentials;
+pub mod help;
 pub mod oauth;
 pub mod presets;
 pub mod secrets;
