@@ -1758,7 +1758,7 @@ async fn only_unread_mail_that_just_arrived_in_the_inbox_is_announced() {
     s.server.reset_uid_validity("INBOX");
     let report = s.sync().await;
     assert_eq!(report.new_messages, 3);
-    assert!(report.new_mail.is_empty(), "{:?}", report.new_mail);
+    assert!(report.new_mail.is_empty(), "mail fetched again after a renumbering is not news");
 }
 
 /// A folder that was synced and is empty (inbox zero) still announces its next mail.
