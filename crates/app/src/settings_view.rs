@@ -1,9 +1,13 @@
-//! The Settings dialog. Every click applies at once; there is nothing to save or cancel.
+//! The Settings dialog: one page, the settings in groups, a search box and a chip per group to
+//! jump to it. Every click applies at once; there is nothing to save or cancel.
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString, Window, actions, div, px,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, ScrollHandle, SharedString,
+    Subscription, Window, actions, div, px,
 };
+
+use crate::input::{Changed, TextInput};
 
 use crate::settings::{
     BUNDLED_FONTS, LineSpacing, MailLook, SYNC_CHOICES, SYSTEM_FONTS, Settings, TextSize, sync_label,
@@ -54,7 +58,24 @@ pub struct SettingsView {
     pub own_folder_order: bool,
     /// The accounts are in an order the user chose.
     pub own_account_order: bool,
+    search: Entity<TextInput>,
+    scroll: ScrollHandle,
     focus: FocusHandle,
+    _search_sub: Subscription,
+}
+
+/// The groups of settings, in the order they are shown.
+pub const GROUPS: [&str; 5] = ["Reading", "Mail", "Calendar", "Privacy and security", "Accounts and folders"];
+
+/// Does the setting `name` (with its line of `help`, in `group`) fit what was typed in the
+/// search box? Every word typed must be somewhere in the three; upper and lower case are the same.
+pub fn fits_search(typed: &str, group: &str, name: &str, help: &str) -> bool {
+    let all = format!("{group} {name} {help}").to_lowercase();
+    typed.to_lowercase().split_whitespace().all(|word| all.contains(word))
+}
+
+fn selector_of(group: &str) -> String {
+    group.to_lowercase().replace(' ', "-")
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -65,6 +86,12 @@ impl SettingsView {
         if !settings.font.is_empty() && !fonts.contains(&settings.font) {
             fonts.push(settings.font.clone());
         }
+        let search = cx.new(|cx| TextInput::new("Search settings", 0, cx));
+        let _search_sub = cx.subscribe(&search, |this: &mut Self, _, _: &Changed, cx| {
+            // A new search starts at the top of what it found.
+            this.scroll.set_offset(gpui::point(px(0.), px(0.)));
+            cx.notify();
+        });
         Self {
             settings,
             fonts,
@@ -72,8 +99,28 @@ impl SettingsView {
             lock: None,
             own_folder_order: false,
             own_account_order: false,
+            search,
+            scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
+            _search_sub,
         }
+    }
+
+    /// What is typed in the search box.
+    pub fn searched(&self, cx: &App) -> String {
+        self.search.read(cx).text().trim().to_string()
+    }
+
+    #[cfg(test)]
+    pub fn search_for(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.search.update(cx, |input, cx| input.set_text(text.to_string(), cx));
+    }
+
+    /// Bring the group with this place among the shown groups into view.
+    fn jump(&mut self, place: usize, cx: &mut Context<Self>) {
+        tracing::debug!(place, "settings: jump to a group");
+        self.scroll.scroll_to_item(place);
+        cx.notify();
     }
 
     pub fn with_lock(mut self, password_set: Option<bool>) -> Self {
@@ -138,15 +185,72 @@ fn chip(id: String, text: impl Into<SharedString>, chosen: bool) -> gpui::Statef
         .child(text.into())
 }
 
-/// One setting: its name, a line of help, and the choices.
+/// One setting: its name and a line of help on the left, the choices on the right.
+/// In a narrow card the choices drop below the text.
 fn row(name: &'static str, help: &'static str, chips: Vec<gpui::Stateful<gpui::Div>>) -> gpui::Div {
     div()
         .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_x_4()
+        .gap_y_2()
+        .py(px(11.))
+        .border_t_1()
+        .border_color(Theme::row_border())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(scaled(170.))
+                .gap(px(2.))
+                .child(div().font_weight(FontWeight::MEDIUM).text_color(Theme::bright()).child(name))
+                .child(div().text_xs().text_color(Theme::muted()).child(help)),
+        )
+        .child(div().flex().flex_wrap().flex_none().max_w_full().gap_1().children(chips))
+}
+
+/// A setting of one group, with the text the search looks in.
+struct Entry {
+    group: &'static str,
+    name: &'static str,
+    help: &'static str,
+    element: gpui::Div,
+}
+
+fn entry(group: &'static str, name: &'static str, help: &'static str, chips: Vec<gpui::Stateful<gpui::Div>>) -> Entry {
+    Entry { group, name, help, element: row(name, help, chips) }
+}
+
+/// One group of settings: its title in the accent colour, then its rows.
+fn card(group: &'static str, rows: Vec<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    let selector = format!("settings-group-{}", selector_of(group));
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .flex()
         .flex_col()
-        .gap_1()
-        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child(name))
-        .child(div().text_xs().text_color(Theme::muted()).child(help))
-        .child(div().flex().flex_wrap().gap_2().pt_1().children(chips))
+        .flex_grow(1.)
+        .flex_shrink(1.)
+        .flex_basis(scaled(400.))
+        .min_w_0()
+        .px_4()
+        .pt_3()
+        .pb_1()
+        .rounded(px(6.))
+        .bg(Theme::bar())
+        .border_1()
+        .border_color(Theme::border())
+        .child(
+            div()
+                .pb_2()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(Theme::accent())
+                .child(group.to_uppercase()),
+        )
+        .children(rows)
 }
 
 impl Render for SettingsView {
@@ -267,7 +371,7 @@ impl Render for SettingsView {
                     vec![ask("password-set", "Set an unlock password", PasswordAsk::Set)],
                 )
             };
-            row("Unlock password", help, chips)
+            entry(GROUPS[3], "Unlock password", help, chips)
         });
 
         let sample = div()
@@ -281,17 +385,134 @@ impl Render for SettingsView {
             .child("This is how a message looks with these choices.")
             .child(div().child("A second line shows the room between lines."));
 
+        let sample = div().py(px(11.)).border_t_1().border_color(Theme::row_border()).child(sample);
+
+        let [reading, mail, calendar, privacy, accounts] = GROUPS;
+        let mut entries = vec![
+            entry(reading, "Text size", "For everything in the window.", sizes),
+            entry(reading, "Line spacing", "Room between the lines of a message you read or write.", spacings),
+            entry(
+                reading,
+                "Font",
+                "OpenDyslexic and Atkinson Hyperlegible come with Rustle and are made to be easy to read.",
+                fonts,
+            ),
+            Entry { group: reading, name: "Preview", help: "text size line spacing font", element: sample },
+            entry(
+                reading,
+                "Mail look",
+                "Original look shows a mail the way its sender made it, with its layout, colours and tables. \
+                 Clean view shows only the text, in your own font and size. Every mail has a switch as well.",
+                looks,
+            ),
+            entry(
+                mail,
+                "Check all folders",
+                "New mail in the Inbox comes in by itself. This is how often every other folder is checked.",
+                intervals,
+            ),
+            entry(mail, "New mail", "What happens when new mail arrives in an Inbox.", notices),
+            entry(
+                mail,
+                "Message list",
+                "A conversation is a mail and its replies. Its row shows the newest; the arrow opens the rest.",
+                conversations,
+            ),
+            entry(
+                calendar,
+                "Calendar reminders",
+                "Events that have a reminder show a notification and a line at the top of the window.",
+                reminders,
+            ),
+            entry(
+                calendar,
+                "Week numbers",
+                "In the calendar: a number in front of each week of the month, and in the title of the week view.",
+                week_numbers,
+            ),
+            entry(
+                privacy,
+                "Pictures from the web",
+                "A sender can see that you opened a message when it loads pictures from the web. \
+                 Mail in Junk always asks first.",
+                pictures,
+            ),
+        ];
+        entries.extend(lock);
+        entries.extend([
+            entry(
+                accounts,
+                "Account order",
+                "Drag an account's name in the folder list onto another account to give it that place, or \
+                 right-click it and pick Move up or Move down. The standard order is the order you added them in.",
+                account_order,
+            ),
+            entry(
+                accounts,
+                "Folder order",
+                "Drag a folder onto a folder next to it to give it that place, or right-click it and pick \
+                 Move up or Move down. Subfolders move along.",
+                folder_order,
+            ),
+        ]);
+
+        // Only the settings that fit the search, and only the groups that still have one.
+        let typed = self.searched(cx);
+        let mut cards = Vec::new();
+        let mut shown_groups = Vec::new();
+        for group in GROUPS {
+            let mut rows = Vec::new();
+            let mut rest = Vec::new();
+            for e in entries {
+                if e.group != group {
+                    rest.push(e);
+                } else if fits_search(&typed, e.group, e.name, e.help) {
+                    rows.push(e.element);
+                }
+            }
+            entries = rest;
+            if let Some(first) = rows.first_mut() {
+                // The first row sits right under the title: no line above it.
+                *first = std::mem::replace(first, div()).border_t_0().pt_0();
+                shown_groups.push(group);
+                cards.push(card(group, rows));
+            }
+        }
+        let nothing_found = cards.is_empty();
+
+        let jumps = shown_groups.iter().enumerate().map(|(place, group)| {
+            let selector = format!("settings-jump-{}", selector_of(group));
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(scaled(26.))
+                .px_3()
+                .rounded_full()
+                .border_1()
+                .border_color(Theme::input_border())
+                .text_xs()
+                .text_color(Theme::text())
+                .cursor_pointer()
+                .hover(|s| s.bg(Theme::hover()))
+                .child(*group)
+                .on_click(cx.listener(move |t, _, _, cx| t.jump(place, cx)))
+        });
+
         div()
             .id("settings")
             .debug_selector(|| "settings".into())
             .key_context("Settings")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::close))
-            .w(scaled(600.))
+            .w(scaled(980.))
+            .max_w_full()
             .max_h_full()
             .flex()
             .flex_col()
-            .bg(Theme::bar())
+            .bg(Theme::bg())
             .border_1()
             .border_color(Theme::input_border())
             .rounded(px(6.))
@@ -302,95 +523,68 @@ impl Render for SettingsView {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .h(scaled(40.))
+                    .gap_4()
+                    .h(scaled(48.))
                     .px_4()
+                    .bg(Theme::bar())
                     .border_b_1()
                     .border_color(Theme::border())
                     .text_sm()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child("Settings")),
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child("Settings"))
+                    .child(
+                        div()
+                            .debug_selector(|| "settings-search".into())
+                            .w(scaled(280.))
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .child(self.search.clone()),
+                    )
+                    .child(div().flex_1())
+                    .child(div().text_xs().text_color(Theme::muted()).child("Changes apply right away."))
+                    .child(
+                        crate::account_form::button("settings-close", "Close", true)
+                            .on_click(cx.listener(|t, _, w, cx| t.close(&CloseSettings, w, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .pt_3()
+                    .text_xs()
+                    .child(div().text_color(Theme::muted()).child("Jump to"))
+                    .children(jumps),
             )
             .child(
                 div()
                     .id("settings-body")
                     .debug_selector(|| "settings-body".into())
                     .flex()
-                    .flex_col()
+                    .flex_wrap()
+                    .items_start()
+                    .content_start()
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .gap_4()
-                    .px(px(20.))
-                    .py(px(18.))
-                    .text_sm()
-                    .child(row("Text size", "For everything in the window.", sizes))
-                    .child(row("Line spacing", "Room between the lines of a message you read or write.", spacings))
-                    .child(row(
-                        "Font",
-                        "OpenDyslexic and Atkinson Hyperlegible come with Rustle and are made to be easy to read.",
-                        fonts,
-                    ))
-                    .child(sample)
-                    .child(row(
-                        "Check all folders",
-                        "New mail in the Inbox comes in by itself. This is how often every other folder is checked.",
-                        intervals,
-                    ))
-                    .child(row("New mail", "What happens when new mail arrives in an Inbox.", notices))
-                    .child(row(
-                        "Calendar reminders",
-                        "Events that have a reminder show a notification and a line at the top of the window.",
-                        reminders,
-                    ))
-                    .child(row(
-                        "Week numbers",
-                        "In the calendar: a number in front of each week of the month, and in the title of the week view.",
-                        week_numbers,
-                    ))
-                    .child(row(
-                        "Account order",
-                        "Drag an account's name in the folder list onto another account to give it that place, or \
-                         right-click it and pick Move up or Move down. The standard order is the order you added them in.",
-                        account_order,
-                    ))
-                    .child(row(
-                        "Folder order",
-                        "Drag a folder onto a folder next to it to give it that place, or right-click it and pick \
-                         Move up or Move down. Subfolders move along.",
-                        folder_order,
-                    ))
-                    .child(row(
-                        "Message list",
-                        "A conversation is a mail and its replies. Its row shows the newest; the arrow opens the rest.",
-                        conversations,
-                    ))
-                    .child(row(
-                        "Mail look",
-                        "Original look shows a mail the way its sender made it, with its layout, colours and tables. \
-                         Clean view shows only the text, in your own font and size. Every mail has a switch as well.",
-                        looks,
-                    ))
-                    .child(row(
-                        "Pictures from the web",
-                        "A sender can see that you opened a message when it loads pictures from the web. \
-                         Mail in Junk always asks first.",
-                        pictures,
-                    ))
-                    .children(lock),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .h(scaled(56.))
+                    .track_scroll(&self.scroll)
+                    .gap_3()
                     .px_4()
-                    .border_t_1()
-                    .border_color(Theme::border())
-                    .child(div().flex_1().text_xs().text_color(Theme::muted()).child("Changes apply right away."))
-                    .child(
-                        crate::account_form::button("settings-close", "Close", true)
-                            .on_click(cx.listener(|t, _, w, cx| t.close(&CloseSettings, w, cx))),
-                    ),
+                    .py_3()
+                    .text_sm()
+                    .children(cards)
+                    .when(nothing_found, |d| {
+                        d.child(
+                            div()
+                                .debug_selector(|| "settings-nothing-found".into())
+                                .py_4()
+                                .text_color(Theme::muted())
+                                .child("No setting fits this search."),
+                        )
+                    }),
             )
     }
 }
@@ -398,5 +592,30 @@ impl Render for SettingsView {
 impl Focusable for SettingsView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_looks_in_group_name_and_help_and_wants_every_word() {
+        let fits = |typed| fits_search(typed, "Calendar", "Week numbers", "A number in front of each week.");
+        assert!(fits(""), "nothing typed: everything fits");
+        assert!(fits("   "));
+        assert!(fits("week"));
+        assert!(fits("WEEK Numb"), "case does not matter, part of a word is enough");
+        assert!(fits("calendar"), "the group counts");
+        assert!(fits("front"), "the help line counts");
+        assert!(fits("numbers calendar"), "words in any order");
+        assert!(!fits("week font"), "every word must be there");
+        assert!(!fits("password"));
+    }
+
+    #[test]
+    fn group_names_make_plain_selectors() {
+        assert_eq!(selector_of("Privacy and security"), "privacy-and-security");
+        assert_eq!(GROUPS.len(), 5);
     }
 }
