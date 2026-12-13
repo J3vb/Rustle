@@ -98,9 +98,11 @@ A mail of 200 lines or more draws only the lines near the screen (`app/src/body_
 
 ## Next milestones
 
-1. Contacts screen. Setting a reminder from Rustle. Writing an invitation answer into the user's own calendar.
+1. Setting a reminder from Rustle. Writing an invitation answer into the user's own calendar. Changing contacts.
 2. Spam filter with tunable rules, then optional AI features.
 
 ## Contacts, in short
 
 After the calendars, the engine syncs the address book, at most every half hour (`engine/src/contacts.rs`). Gmail uses the Google People API (address book plus "other contacts", the people Gmail saved because you mailed them), Outlook uses Microsoft Graph `/me/contacts`, other servers CardDAV (found at `/.well-known/carddav`, same trusted-host rule as calendars). Read-only: Rustle keeps name and addresses per contact and only downloads contacts whose etag changed. While typing in To or Cc, `Store::suggest_addresses` offers contacts first, then people you wrote to, then people who wrote to you. People from mail live in the table `known_addresses` (one row per account and address, with a score: 3 per mail you sent them, 1 per mail they sent). `upsert_messages` adds to it when a mail is new, so a key press never reads the mail itself. Addresses stay known after their mail is deleted. Tests: `crates/engine/tests/contact_sync.rs`, `storage/src/tests.rs`, `protocol/tests/radicale.rs` (CardDAV), `protocol/tests/graph_mock.rs`.
+
+Contacts screen: `Store::list_people` gives one list of everybody: the address books of all accounts (a person in two books with the same name and addresses once), then addresses only known from mail (`known_addresses`), without the user's own addresses, with the mail score added up per person. `app/src/contacts_state.rs` filters (address book, from mail, everybody), searches (every word must be part of the name or an address) and keeps the selection across a reload; `app/src/contacts_view.rs` draws the list (only the rows on screen) and the selected person. The keyboard stays in the search box, so typing always searches. The screen asks the main window to write a mail or to search mail for an address; it changes nothing itself.

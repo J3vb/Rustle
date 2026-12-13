@@ -1,0 +1,262 @@
+//! The contacts screen without the drawing: who is listed, in which order,
+//! and who is selected.
+
+use rustle_storage::{Person, Store};
+use tracing::warn;
+
+/// Which people the list shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Show {
+    /// Address books and people from mail, by name.
+    #[default]
+    All,
+    /// Only the address books of your accounts.
+    Book,
+    /// People you only know from mail, the ones you mail with most first.
+    Mail,
+}
+
+pub struct ContactsState {
+    store: Store,
+    all: Vec<Person>,
+    /// Places in `all` of the people on screen, in screen order.
+    shown: Vec<usize>,
+    pub show: Show,
+    query: String,
+    /// The selected row of the list.
+    pub selected: Option<usize>,
+}
+
+/// Every word typed must be part of the name or of an address.
+fn matches(p: &Person, words: &[String]) -> bool {
+    let name = p.name.to_lowercase();
+    words.iter().all(|w| name.contains(w) || p.emails.iter().any(|e| e.contains(w)))
+}
+
+impl ContactsState {
+    pub fn new(store: Store) -> Self {
+        let mut s =
+            Self { store, all: Vec::new(), shown: Vec::new(), show: Show::All, query: String::new(), selected: None };
+        s.reload();
+        // With an address book that is what you come for; people from mail are one click away.
+        if s.counts().0 > 0 {
+            s.set_show(Show::Book);
+        }
+        s
+    }
+
+    /// Read everybody again (after a contact sync or new mail). The selected person stays selected.
+    pub fn reload(&mut self) {
+        let keep = self.selected().map(|p| p.emails.clone());
+        self.all = self.store.list_people().unwrap_or_else(|e| {
+            warn!(error = %e, "could not read the contacts");
+            Vec::new()
+        });
+        self.refresh();
+        if let Some(emails) = keep {
+            self.selected = self.shown.iter().position(|ix| self.all[*ix].emails == emails).or(self.selected);
+            self.clamp();
+        }
+    }
+
+    fn clamp(&mut self) {
+        self.selected = match (self.selected, self.shown.len()) {
+            (_, 0) => None,
+            (Some(ix), n) => Some(ix.min(n - 1)),
+            (None, _) => Some(0),
+        };
+    }
+
+    fn refresh(&mut self) {
+        let words: Vec<String> = self.query.split_whitespace().map(str::to_lowercase).collect();
+        self.shown = (0..self.all.len())
+            .filter(|ix| {
+                let p = &self.all[*ix];
+                let kind = match self.show {
+                    Show::All => true,
+                    Show::Book => p.book.is_some(),
+                    Show::Mail => p.book.is_none(),
+                };
+                kind && matches(p, &words)
+            })
+            .collect();
+        if self.show == Show::Mail {
+            // Stable: equal scores stay in name order.
+            self.shown.sort_by_key(|ix| std::cmp::Reverse(self.all[*ix].score));
+        }
+        self.clamp();
+    }
+
+    pub fn set_query(&mut self, query: &str) {
+        if query != self.query {
+            self.query = query.to_string();
+            self.selected = None;
+            self.refresh();
+        }
+    }
+
+    pub fn set_show(&mut self, show: Show) {
+        if show != self.show {
+            self.show = show;
+            self.selected = None;
+            self.refresh();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.shown.len()
+    }
+
+    pub fn row(&self, ix: usize) -> Option<&Person> {
+        self.shown.get(ix).map(|i| &self.all[*i])
+    }
+
+    pub fn selected(&self) -> Option<&Person> {
+        self.selected.and_then(|ix| self.row(ix))
+    }
+
+    pub fn select(&mut self, ix: usize) {
+        if ix < self.shown.len() {
+            self.selected = Some(ix);
+        }
+    }
+
+    /// Arrow keys: move by `rows`, stopping at the ends.
+    pub fn move_selection(&mut self, rows: i64) {
+        if self.shown.is_empty() {
+            return;
+        }
+        let now = self.selected.unwrap_or(0) as i64;
+        self.selected = Some((now + rows).clamp(0, self.shown.len() as i64 - 1) as usize);
+    }
+
+    /// How many people are in an address book, and how many are only known from mail.
+    pub fn counts(&self) -> (usize, usize) {
+        let book = self.all.iter().filter(|p| p.book.is_some()).count();
+        (book, self.all.len() - book)
+    }
+
+    pub fn has_query(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use rustle_domain::{Address, AuthKind, FolderRole, MessageHeaders, Provider};
+
+    use super::*;
+
+    /// Two people in the address book (Ann with two addresses, Bob), and three only known
+    /// from mail: a shop (2 mails received), Zoe (written to once) and Carl (wrote once).
+    pub(crate) fn store_with_people() -> Store {
+        let store = Store::open_in_memory().unwrap();
+        let acc = store.insert_account(&rustle_accounts::preset(Provider::Custom, "me@example.com", "Me")).unwrap();
+        assert_eq!(store.get_account(acc).unwrap().config.auth, AuthKind::Password);
+        let inbox = store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let sent = store.upsert_folder(acc, "Sent", Some("/"), Some(FolderRole::Sent)).unwrap();
+        let addr = |name: &str, email: &str| Address {
+            name: (!name.is_empty()).then(|| name.to_string()),
+            email: email.into(),
+        };
+        let mail = |uid: u32, from: Address, to: Address| MessageHeaders {
+            uid,
+            subject: format!("Subject {uid}"),
+            from: Some(from),
+            to: vec![to],
+            date: 1_797_000_000 + uid as i64,
+            flags: Default::default(),
+            size: 100,
+            message_id_header: None,
+            has_attachments: false,
+            references: Vec::new(),
+        };
+        let me = || addr("Me", "me@example.com");
+        store
+            .upsert_messages(
+                inbox,
+                &[
+                    mail(1, addr("Shop News", "news@shop.example"), me()),
+                    mail(2, addr("Shop News", "news@shop.example"), me()),
+                    mail(3, addr("Carl", "carl@example.org"), me()),
+                ],
+            )
+            .unwrap();
+        store.upsert_messages(sent, &[mail(4, me(), addr("Zoe Maes", "zoe@example.org"))]).unwrap();
+        store
+            .upsert_contact(acc, "c1", "e", "Ann Janssens", &["ann.j@example.net".into(), "ann@home.example".into()])
+            .unwrap();
+        store.upsert_contact(acc, "c2", "e", "Bob Peeters", &["bob@example.org".into()]).unwrap();
+        store
+    }
+
+    fn names(s: &ContactsState) -> Vec<&str> {
+        (0..s.len()).map(|ix| s.row(ix).unwrap().label()).collect()
+    }
+
+    /// Review: "Contacts screen: contacts are only used for suggestions."
+    #[test]
+    fn the_list_starts_on_the_address_book_and_can_show_people_from_mail() {
+        let mut s = ContactsState::new(store_with_people());
+        assert_eq!(s.show, Show::Book);
+        assert_eq!(names(&s), vec!["Ann Janssens", "Bob Peeters"]);
+        assert_eq!(s.counts(), (2, 3));
+        assert_eq!(s.selected().unwrap().label(), "Ann Janssens", "the first one is selected");
+
+        s.set_show(Show::All);
+        assert_eq!(names(&s), vec!["Ann Janssens", "Bob Peeters", "Carl", "Shop News", "Zoe Maes"]);
+        s.set_show(Show::Mail);
+        assert_eq!(names(&s), vec!["Zoe Maes", "Shop News", "Carl"], "most mail first: written to counts three times");
+
+        // Without an address book the screen starts on everybody.
+        let empty = ContactsState::new(Store::open_in_memory().unwrap());
+        assert_eq!((empty.show, empty.len(), empty.selected), (Show::All, 0, None));
+    }
+
+    #[test]
+    fn typing_narrows_the_list_by_name_or_address() {
+        let mut s = ContactsState::new(store_with_people());
+        s.set_show(Show::All);
+        s.set_query("example.org");
+        assert_eq!(names(&s), vec!["Bob Peeters", "Carl", "Zoe Maes"]);
+        s.set_query("PEET bob");
+        assert_eq!(names(&s), vec!["Bob Peeters"], "every word must fit, case does not matter");
+        s.set_query("home.example");
+        assert_eq!(names(&s), vec!["Ann Janssens"], "her second address finds her too");
+        s.set_query("nobody");
+        assert_eq!((s.len(), s.selected), (0, None));
+        assert!(s.selected().is_none());
+        s.set_query("");
+        assert_eq!(s.len(), 5);
+        assert!(!s.has_query());
+    }
+
+    #[test]
+    fn the_selection_moves_stops_at_the_ends_and_survives_a_reload() {
+        let store = store_with_people();
+        let mut s = ContactsState::new(store.clone());
+        s.set_show(Show::All);
+        s.move_selection(-1);
+        assert_eq!(s.selected, Some(0));
+        s.move_selection(2);
+        assert_eq!(s.selected().unwrap().label(), "Carl");
+        s.move_selection(99);
+        assert_eq!(s.selected().unwrap().label(), "Zoe Maes");
+        s.select(1);
+        assert_eq!(s.selected().unwrap().label(), "Bob Peeters");
+        s.select(99);
+        assert_eq!(s.selected, Some(1), "a row that is not there changes nothing");
+
+        // A contact sync adds somebody in front: Bob stays the selected one.
+        let acc = store.list_accounts().unwrap()[0].id;
+        store.upsert_contact(acc, "c0", "e", "Aaron", &["aaron@example.org".into()]).unwrap();
+        s.reload();
+        assert_eq!(names(&s)[0], "Aaron");
+        assert_eq!(s.selected().unwrap().label(), "Bob Peeters");
+        // The selected person is deleted: the selection stays in range.
+        store.delete_contacts(acc, &["c2".to_string()]).unwrap();
+        s.reload();
+        assert!(s.selected().is_some());
+        assert!(!names(&s).contains(&"Bob Peeters"));
+    }
+}

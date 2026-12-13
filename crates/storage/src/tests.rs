@@ -1254,3 +1254,49 @@ fn a_meeting_is_found_in_the_calendar_by_its_uid() {
     assert!(!s.calendar_has_uid(a, "").unwrap());
     assert!(!s.calendar_has_uid(b, "meet-1@example.org").unwrap(), "another account's calendar does not count");
 }
+
+/// Review: "Contacts screen: contacts are only used for suggestions."
+#[test]
+fn the_people_list_holds_address_books_and_people_from_mail_once_each() {
+    let (store, acc, inbox) = setup();
+    let other = store.insert_account(&sample_config("work@example.com")).unwrap();
+    let sent = store.upsert_folder(acc, "Sent", Some("/"), Some(FolderRole::Sent)).unwrap();
+    store
+        .upsert_messages(
+            inbox,
+            &[
+                mail_to(1, ("Shop News", "news@shop.example"), &[("", "me@example.com")]),
+                mail_to(2, ("Ann", "Ann.J@example.net"), &[("", "me@example.com"), ("Work me", "work@example.com")]),
+            ],
+        )
+        .unwrap();
+    store.upsert_messages(sent, &[mail_to(3, ("Me", "me@example.com"), &[("", "zoe@example.org")])]).unwrap();
+    store
+        .upsert_contact(acc, "card-1", "e1", "Ann Janssens", &["ann.j@example.net".into(), "ann@home.example".into()])
+        .unwrap();
+    store.upsert_contact(acc, "card-2", "e1", "", &["bob@example.org".into()]).unwrap();
+    // The same person in the address book of the second account.
+    store
+        .upsert_contact(other, "x-9", "e1", "ann janssens", &["ann@home.example".into(), "ANN.J@example.net".into()])
+        .unwrap();
+
+    let people = store.list_people().unwrap();
+    let got: Vec<(&str, Vec<&str>, bool, i64)> = people
+        .iter()
+        .map(|p| (p.label(), p.emails.iter().map(String::as_str).collect(), p.book.is_some(), p.score))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            // In the book, and she wrote once: the mail counts for her, she is not listed twice.
+            ("Ann Janssens", vec!["ann.j@example.net", "ann@home.example"], true, 1),
+            // No name in the book: the address is the label.
+            ("bob@example.org", vec!["bob@example.org"], true, 0),
+            ("Shop News", vec!["news@shop.example"], false, 1),
+            // Written to once (3 points), no name known.
+            ("zoe@example.org", vec!["zoe@example.org"], false, 3),
+        ],
+        "sorted by name; your own two addresses are left out"
+    );
+    assert_eq!(people[0].book, Some(acc), "the first address book that has her");
+}

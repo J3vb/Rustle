@@ -28,6 +28,7 @@ use crate::body_window::Piece;
 use crate::calendar_view::{CalendarView, ModeChanged, OpenEventForm};
 use crate::compose::{ComposeEvent, ComposeView, Sender};
 use crate::compose_logic::{ComposeKind, seed};
+use crate::contacts_view::{ContactsEvent, ContactsView};
 use crate::event_form::{EventForm, EventFormEvent};
 use crate::folder_dialog::{FolderAsk, FolderDialog, FolderDialogEvent};
 use crate::input::{Changed, TextInput};
@@ -77,7 +78,8 @@ actions!(
         ClearSearch,
         SearchToList,
         ShowMail,
-        ShowCalendar
+        ShowCalendar,
+        ShowContacts
     ]
 );
 
@@ -172,15 +174,17 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("down", SearchToList, Some("SearchBox")),
         KeyBinding::new("ctrl-1", ShowMail, ctx),
         KeyBinding::new("ctrl-2", ShowCalendar, ctx),
+        KeyBinding::new("ctrl-3", ShowContacts, ctx),
         KeyBinding::new("ctrl-q", Quit, None),
     ]
 }
 
-/// The two big screens.
+/// The big screens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Mail,
     Calendar,
+    Contacts,
 }
 
 /// Which pane edge is being dragged.
@@ -343,6 +347,8 @@ pub struct MailView {
     pending_focus: Option<FocusHandle>,
     pub screen: Screen,
     calendar: Entity<CalendarView>,
+    contacts: Entity<ContactsView>,
+    _contacts_sub: Subscription,
     _calendar_sub: Subscription,
     _calendar_mode_sub: Subscription,
     event_form: Option<Entity<EventForm>>,
@@ -391,6 +397,7 @@ impl MailView {
                     view.notice_sees(&event, cx);
                     view.reminders_see(&event, cx);
                     view.invite_sees(&event);
+                    view.contacts_see(&event, cx);
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -447,6 +454,18 @@ impl MailView {
         let calendar = cx.new(|cx| CalendarView::new(store.clone(), cx));
         let calendar_sub = cx
             .subscribe(&calendar, |this: &mut Self, _, ev: &OpenEventForm, cx| this.open_event_form(ev.0.clone(), cx));
+        let contacts = cx.new(|cx| ContactsView::new(store.clone(), cx));
+        let contacts_sub = cx.subscribe(&contacts, |this: &mut Self, _, ev: &ContactsEvent, cx| match ev {
+            ContactsEvent::Write(to) => {
+                this.show_screen(Screen::Mail, cx);
+                this.start_compose_to(ComposeKind::New, Some(to.clone()), cx);
+            }
+            ContactsEvent::ShowMail(address) => {
+                this.show_screen(Screen::Mail, cx);
+                let address = address.clone();
+                this.search.update(cx, |input, cx| input.set_text(address, cx));
+            }
+        });
         // Month or week: remembered for the next time.
         let calendar_mode_sub = cx.subscribe(&calendar, |this: &mut Self, _, ev: &ModeChanged, _| {
             this.settings.calendar_mode = ev.0;
@@ -490,6 +509,8 @@ impl MailView {
             pending_focus: None,
             screen: Screen::Mail,
             calendar,
+            contacts,
+            _contacts_sub: contacts_sub,
             _calendar_sub: calendar_sub,
             _calendar_mode_sub: calendar_mode_sub,
             event_form: None,
@@ -628,13 +649,38 @@ impl MailView {
     }
 
     pub fn show_screen(&mut self, screen: Screen, cx: &mut Context<Self>) {
+        if screen == Screen::Contacts && self.screen != Screen::Contacts {
+            // People from mail that came in since the last look.
+            let store = self.state.store().clone();
+            self.contacts.update(cx, |c, cx| c.reload(&store, cx));
+        }
         self.screen = screen;
         self.move_menu = false;
-        self.pending_focus = Some(match screen {
+        self.pending_focus = Some(self.screen_focus(cx));
+        cx.notify();
+    }
+
+    /// Where the keyboard goes on the screen that is shown.
+    fn screen_focus(&self, cx: &gpui::App) -> FocusHandle {
+        match self.screen {
             Screen::Mail => self.focus.clone(),
             Screen::Calendar => self.calendar.read(cx).focus_handle(cx),
-        });
-        cx.notify();
+            Screen::Contacts => self.contacts.read(cx).focus_handle(cx),
+        }
+    }
+
+    fn show_contacts(&mut self, _: &ShowContacts, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_screen(Screen::Contacts, cx);
+    }
+
+    /// The address books changed: show it when the contacts screen is open.
+    fn contacts_see(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
+        use rustle_engine::Event;
+        let changed = matches!(event, Event::ContactsSynced { changed: true, .. } | Event::AccountRemoved { .. });
+        if changed && self.screen == Screen::Contacts {
+            let store = self.state.store().clone();
+            self.contacts.update(cx, |c, cx| c.reload(&store, cx));
+        }
     }
 
     fn show_mail(&mut self, _: &ShowMail, _: &mut Window, cx: &mut Context<Self>) {
@@ -793,10 +839,9 @@ impl MailView {
     fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_view = None;
         self._settings_sub = None;
-        self.pending_focus = Some(match (&self.compose, self.screen) {
-            (Some(compose), _) => compose.read(cx).first_field(cx),
-            (None, Screen::Mail) => self.focus.clone(),
-            (None, Screen::Calendar) => self.calendar.read(cx).focus_handle(cx),
+        self.pending_focus = Some(match &self.compose {
+            Some(compose) => compose.read(cx).first_field(cx),
+            None => self.screen_focus(cx),
         });
         cx.notify();
     }
@@ -1678,6 +1723,10 @@ impl MailView {
                     .child(
                         screen_tab("screen-calendar", "Calendar", self.screen == Screen::Calendar)
                             .on_click(cx.listener(|this, _, _, cx| this.show_screen(Screen::Calendar, cx))),
+                    )
+                    .child(
+                        screen_tab("screen-contacts", "Contacts", self.screen == Screen::Contacts)
+                            .on_click(cx.listener(|this, _, _, cx| this.show_screen(Screen::Contacts, cx))),
                     ),
             )
             .when(self.screen == Screen::Mail, |d| d.child(div().text_color(Theme::muted()).child(self.folder_title())))
@@ -3320,6 +3369,7 @@ impl Render for MailView {
             .on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(Self::show_mail))
             .on_action(cx.listener(Self::show_calendar))
+            .on_action(cx.listener(Self::show_contacts))
             .on_drag_move(cx.listener(Self::on_resize))
             .flex()
             .flex_col()
@@ -3341,6 +3391,7 @@ impl Render for MailView {
                 )
             })
             .when(self.screen == Screen::Calendar, |d| d.child(self.calendar.clone()))
+            .when(self.screen == Screen::Contacts, |d| d.child(self.contacts.clone()))
             .when(self.layout.show_activity, |d| {
                 d.child(resize_handle("activity-handle", ResizeHandle::Activity)).child(self.render_activity())
             })
@@ -3493,6 +3544,7 @@ mod tests {
             cx.bind_keys(crate::textarea::key_bindings());
             cx.bind_keys(crate::settings_view::key_bindings());
             cx.bind_keys(crate::folder_dialog::key_bindings());
+            cx.bind_keys(crate::contacts_view::key_bindings());
         });
         let (view, cx) =
             cx.add_window_view(move |_, cx| MailView::new(store, link, LogBuffer::new(50), LayoutFile::default(), cx));
@@ -4052,6 +4104,143 @@ mod tests {
             assert_eq!(v.calendar.read(cx).state.selected, day);
             assert_eq!(v.calendar.read(cx).state.day(day).len(), 1, "the meeting is listed on that day");
         });
+    }
+
+    /// The people fixture (two in the address book, three from mail), on the contacts screen.
+    fn open_contacts(
+        cx: &mut TestAppContext,
+    ) -> (Entity<MailView>, Store, crate::link::Recorder, &mut VisualTestContext) {
+        let store = crate::contacts_state::tests::store_with_people();
+        let (view, rec, cx) = open_with(cx, store.clone());
+        let tab = center(cx, "screen-contacts");
+        cx.simulate_click(tab, Modifiers::none());
+        cx.run_until_parked();
+        (view, store, rec, cx)
+    }
+
+    fn contact_names(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Vec<String> {
+        view.read_with(cx, |v, cx| {
+            let state = &v.contacts.read(cx).state;
+            (0..state.len()).map(|ix| state.row(ix).unwrap().label().to_string()).collect()
+        })
+    }
+
+    fn selected_contact(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Option<String> {
+        view.read_with(cx, |v, cx| v.contacts.read(cx).state.selected().map(|p| p.label().to_string()))
+    }
+
+    /// Review: "Contacts screen: contacts are only used for suggestions."
+    #[gpui::test]
+    fn the_contacts_screen_lists_people_and_typing_searches(cx: &mut TestAppContext) {
+        let (view, _store, _rec, cx) = open_contacts(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.screen), Screen::Contacts);
+        assert_eq!(contact_names(&view, cx), ["Ann Janssens", "Bob Peeters"], "the address book first");
+        assert!(cx.debug_bounds("contact-0").is_some() && cx.debug_bounds("contact-1").is_some());
+        assert!(cx.debug_bounds("contact-2").is_none());
+        assert_eq!(selected_contact(&view, cx).as_deref(), Some("Ann Janssens"));
+        assert!(cx.debug_bounds("contact-address-1").is_some(), "both of Ann's addresses are shown");
+        assert!(cx.debug_bounds("sidebar").is_none(), "the mail screen is gone");
+
+        // The other lists.
+        let mail = center(cx, "contacts-show-mail");
+        cx.simulate_click(mail, Modifiers::none());
+        assert_eq!(contact_names(&view, cx), ["Zoe Maes", "Shop News", "Carl"]);
+        let all = center(cx, "contacts-show-all");
+        cx.simulate_click(all, Modifiers::none());
+        assert_eq!(contact_names(&view, cx).len(), 5);
+
+        // Typing goes straight to the search box; the arrows move through what is left.
+        cx.simulate_input("example.org");
+        assert_eq!(contact_names(&view, cx), ["Bob Peeters", "Carl", "Zoe Maes"]);
+        cx.simulate_keystrokes("down down down");
+        assert_eq!(selected_contact(&view, cx).as_deref(), Some("Zoe Maes"), "stops at the last one");
+        cx.simulate_keystrokes("up");
+        assert_eq!(selected_contact(&view, cx).as_deref(), Some("Carl"));
+        let row = center(cx, "contact-0");
+        cx.simulate_click(row, Modifiers::none());
+        assert_eq!(selected_contact(&view, cx).as_deref(), Some("Bob Peeters"));
+
+        // A click on plain text does not take the keyboard away from the search box.
+        let name = center(cx, "contact-name");
+        cx.simulate_click(name, Modifiers::none());
+        cx.simulate_input(" nobody");
+        assert!(cx.debug_bounds("contacts-empty").is_some());
+        assert!(cx.debug_bounds("contact-pane").is_none(), "nobody selected, nothing on the right");
+
+        // Ctrl+1 and Ctrl+3 switch screens from the keyboard.
+        cx.simulate_keystrokes("ctrl-1");
+        assert_eq!(view.read_with(cx, |v, _| v.screen), Screen::Mail);
+        cx.simulate_keystrokes("ctrl-3");
+        assert_eq!(view.read_with(cx, |v, _| v.screen), Screen::Contacts);
+    }
+
+    #[gpui::test]
+    fn from_a_contact_you_can_write_mail_see_your_mail_and_copy_the_address(cx: &mut TestAppContext) {
+        let (view, _store, _rec, cx) = open_contacts(cx);
+        // Copy the second address of Ann.
+        let copy = center(cx, "contact-copy-1");
+        cx.simulate_click(copy, Modifiers::none());
+        assert_eq!(clipboard(cx).as_deref(), Some("ann@home.example"));
+
+        // Write mail: the mail screen with a new message to her, name and all.
+        let write = center(cx, "contact-write-1");
+        cx.simulate_click(write, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.screen), Screen::Mail);
+        let compose = compose_of(&view, cx).expect("a new message is open");
+        assert_eq!(compose.read_with(cx, |c, cx| c.to_text(cx)), "Ann Janssens <ann@home.example>");
+        cx.simulate_keystrokes("escape");
+
+        // Enter on the selected person writes to the first address.
+        cx.simulate_keystrokes("ctrl-3");
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        let compose = compose_of(&view, cx).expect("a new message is open");
+        assert_eq!(compose.read_with(cx, |c, cx| c.to_text(cx)), "Bob Peeters <bob@example.org>");
+        cx.simulate_keystrokes("escape");
+
+        // Show mail: the mail screen, searching for the address.
+        cx.simulate_keystrokes("ctrl-3");
+        let all = center(cx, "contacts-show-mail");
+        cx.simulate_click(all, Modifiers::none());
+        cx.simulate_input("carl");
+        let show = center(cx, "contact-mail-0");
+        cx.simulate_click(show, Modifiers::none());
+        cx.executor().advance_clock(SEARCH_DELAY + Duration::from_millis(50));
+        cx.run_until_parked();
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.screen, Screen::Mail);
+            assert_eq!(v.search.read(cx).text(), "carl@example.org");
+            let subjects: Vec<&str> = v.state.messages.iter().map(|m| m.subject.as_str()).collect();
+            assert_eq!(subjects, ["Subject 3"], "the one mail Carl sent");
+        });
+    }
+
+    #[gpui::test]
+    fn the_contacts_screen_follows_the_address_book_and_new_mail(cx: &mut TestAppContext) {
+        let (view, store, rec, cx) = open_contacts(cx);
+        let account = store.list_accounts().unwrap()[0].id;
+        cx.simulate_keystrokes("down");
+        assert_eq!(selected_contact(&view, cx).as_deref(), Some("Bob Peeters"));
+
+        // A contact sync brings somebody new: the list shows it, the selection stays on Bob.
+        store.upsert_contact(account, "c0", "e", "Aaron Smet", &["aaron@example.org".into()]).unwrap();
+        rec.events.try_send(Event::ContactsSynced { account, changed: true }).unwrap();
+        cx.run_until_parked();
+        assert_eq!(contact_names(&view, cx), ["Aaron Smet", "Ann Janssens", "Bob Peeters"]);
+        assert_eq!(selected_contact(&view, cx).as_deref(), Some("Bob Peeters"));
+
+        // Mail from somebody new arrives while on the mail screen: coming back, they are there.
+        cx.simulate_keystrokes("ctrl-1");
+        let inbox = store.list_folders(account).unwrap().into_iter().find(|f| f.path == "INBOX").unwrap().id;
+        let mut headers = store_headers(1).remove(0);
+        headers.uid = 50;
+        headers.from = Some(Address { name: Some("Dirk".into()), email: "dirk@example.org".into() });
+        store.upsert_messages(inbox, &[headers]).unwrap();
+        cx.simulate_keystrokes("ctrl-3");
+        let mail = center(cx, "contacts-show-mail");
+        cx.simulate_click(mail, Modifiers::none());
+        assert!(contact_names(&view, cx).contains(&"Dirk".to_string()));
     }
 
     fn event_form_of(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Option<Entity<EventForm>> {

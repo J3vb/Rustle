@@ -12,6 +12,8 @@ mod calendar_state;
 mod calendar_view;
 mod compose;
 mod compose_logic;
+mod contacts_state;
+mod contacts_view;
 mod event_draft;
 mod event_form;
 mod folder_dialog;
@@ -81,6 +83,7 @@ fn main() -> Result<()> {
         cx.bind_keys(event_form::key_bindings());
         cx.bind_keys(compose::key_bindings());
         cx.bind_keys(calendar_view::key_bindings());
+        cx.bind_keys(contacts_view::key_bindings());
         cx.bind_keys(textarea::key_bindings());
         cx.bind_keys(settings_view::key_bindings());
         cx.bind_keys(folder_dialog::key_bindings());

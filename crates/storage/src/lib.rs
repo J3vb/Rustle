@@ -24,6 +24,7 @@ use rustle_domain::{
 use tracing::{debug, info, instrument};
 
 pub use calendars::DavEndpoint;
+pub use contacts::Person;
 pub use invites::InviteAnswer;
 pub use migrations::MIGRATIONS;
 pub use outbox::INTERRUPTED as OUTBOX_INTERRUPTED;
