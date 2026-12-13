@@ -99,6 +99,12 @@ impl Theme {
         rgb(COLORS[index % COLORS.len()]).into()
     }
 
+    /// The colour of an account in the folder list: its envelope and its name.
+    pub fn account_tint(index: usize) -> Hsla {
+        const COLORS: [u32; 6] = [0xE0B44C, 0x6CA6F0, 0x5CC6B4, 0xB48CF0, 0xF28B82, 0x6CC79A];
+        rgb(COLORS[index % COLORS.len()]).into()
+    }
+
     pub fn font_family() -> &'static str {
         if cfg!(target_os = "windows") {
             "Segoe UI"
