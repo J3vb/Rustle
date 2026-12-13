@@ -1,0 +1,312 @@
+//! The folder list, "Night refined" look: a New mail button, then every account
+//! as a header that opens and closes, with its folders under it. Folders have an
+//! icon in the colour of their kind, an orange pill with the unread mail and the
+//! number of all mail in grey.
+
+use gpui::prelude::*;
+use gpui::{Context, FontWeight, MouseButton, ScrollStrategy, div, px};
+use rustle_domain::{AccountId, FolderId};
+
+use super::{DraggedMessage, MailView, MenuAbout};
+use crate::account_form::Mode;
+use crate::compose_logic::ComposeKind;
+use crate::icons::{Icon, chevron, icon};
+use crate::sidebar::{account_counts, folder_lines};
+use crate::theme::{Theme, scaled};
+
+/// Each level of subfolders moves this far to the right.
+const INDENT: f32 = 16.;
+
+/// The unread pill and, in grey, all mail. `name` makes the pill findable in tests.
+fn counts(name: String, unread: u32, total: u32) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .font_family(Theme::mono_family())
+        .text_size(scaled(11.))
+        .when(unread > 0, |d| {
+            d.child(
+                div()
+                    .debug_selector(move || name)
+                    .px(px(6.))
+                    .rounded(px(9.))
+                    .bg(Theme::accent())
+                    .text_color(Theme::bg())
+                    .font_weight(FontWeight::BOLD)
+                    .line_height(scaled(17.))
+                    .child(unread.to_string()),
+            )
+        })
+        .child(div().text_color(Theme::muted()).child(if total == 0 { "–".to_string() } else { total.to_string() }))
+}
+
+impl MailView {
+    /// Write down what is closed, so it is the same after a restart.
+    fn remember_collapsed(&mut self, cx: &mut Context<Self>) {
+        self.layout.collapsed = self.state.collapsed.clone();
+        if let Some(path) = &self.layout_file.0 {
+            self.layout.save(path);
+        }
+        cx.notify();
+    }
+
+    fn toggle_account(&mut self, account: AccountId, cx: &mut Context<Self>) {
+        self.state.toggle_account(account);
+        self.remember_collapsed(cx);
+    }
+
+    fn toggle_folder(&mut self, folder: FolderId, cx: &mut Context<Self>) {
+        self.state.toggle_folder(folder);
+        self.remember_collapsed(cx);
+    }
+
+    /// An account keeps its colour when accounts are added, removed or put in another order.
+    fn account_tint(&self, account: AccountId) -> gpui::Hsla {
+        let older = self.state.accounts.iter().filter(|t| t.account.id.0 < account.0).count();
+        Theme::account_tint(older)
+    }
+
+    pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut col = div()
+            .id("sidebar")
+            .debug_selector(|| "sidebar".into())
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(self.fitted.0))
+            .h_full()
+            .overflow_y_scroll()
+            .bg(Theme::sidebar())
+            .px(px(6.))
+            .pb(px(10.))
+            .text_sm()
+            .child(
+                div().flex_none().px(px(2.)).pt(px(10.)).pb(px(8.)).child(
+                    div()
+                        .id("new-message")
+                        .debug_selector(|| "new-message".into())
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .h(scaled(32.))
+                        .px(px(10.))
+                        .rounded(px(4.))
+                        .bg(Theme::accent())
+                        .text_color(Theme::bg())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::New, cx)))
+                        .child(icon(Icon::Plus, 14., Theme::bg()))
+                        .child(div().flex_1().child("New mail"))
+                        .child(
+                            div()
+                                .font_family(Theme::mono_family())
+                                .font_weight(FontWeight::NORMAL)
+                                .text_size(scaled(11.))
+                                .opacity(0.7)
+                                .child("Ctrl N"),
+                        ),
+                ),
+            );
+
+        if self.state.accounts.is_empty() {
+            col = col.child(div().px_2().pb_2().text_xs().text_color(Theme::muted()).child("No accounts yet."));
+        }
+
+        for (ix, tree) in self.state.accounts.iter().enumerate() {
+            let account_id = tree.account.id;
+            let email = tree.account.config.email.as_str();
+            let closed = self.state.collapsed.account_closed(email);
+            let tint = self.account_tint(account_id);
+            let syncing = self.state.is_syncing(account_id);
+            let (unread, total) = account_counts(&tree.folders);
+            col = col.child(
+                div()
+                    .id(("account", account_id.0 as u64))
+                    .debug_selector(move || format!("account-{}", account_id.0))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(7.))
+                    .h(scaled(30.))
+                    .pl(px(6.))
+                    .pr(px(10.))
+                    .rounded(px(5.))
+                    .when(ix > 0, |d| d.mt(px(4.)))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(Theme::hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_account(account_id, cx)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            this.open_menu(ev.position, MenuAbout::Account(account_id), cx)
+                        }),
+                    )
+                    .child(chevron(!closed, Theme::muted()))
+                    .child(icon(Icon::Envelope, 16., tint))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(tint)
+                            .child(tree.account.config.display_name.clone()),
+                    )
+                    .when(syncing, |d| {
+                        d.child(div().flex_none().text_xs().text_color(Theme::accent()).child("syncing"))
+                    })
+                    .when(tree.needs_sign_in, |d| {
+                        d.child(
+                            div()
+                                .id(("account-sign-in", account_id.0 as u64))
+                                .debug_selector(move || format!("account-sign-in-{}", account_id.0))
+                                .flex_none()
+                                .text_xs()
+                                .text_color(Theme::error())
+                                .hover(|s| s.text_color(Theme::bright()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_account(account_id, cx)
+                                }))
+                                .child("sign in"),
+                        )
+                    })
+                    .when(closed, |d| d.child(counts(format!("account-unread-{}", account_id.0), unread, total)))
+                    .child(
+                        div()
+                            .id(("account-settings", account_id.0 as u64))
+                            .debug_selector(move || format!("account-settings-{}", account_id.0))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(scaled(20.))
+                            .rounded(px(4.))
+                            .opacity(0.55)
+                            .hover(|s| s.opacity(1.).bg(Theme::selected()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_account(account_id, cx)
+                            }))
+                            .child(icon(Icon::Gear, 13., Theme::muted())),
+                    ),
+            );
+            if closed {
+                continue;
+            }
+            for line in folder_lines(email, &tree.folders, &self.state.collapsed) {
+                let f = line.folder;
+                let id = f.id;
+                let selected = self.state.selected_folder == Some(id);
+                let selectable = f.selectable;
+                let kind = Icon::for_folder(f.role);
+                let path = f.path.clone();
+                col = col.child(
+                    div()
+                        .id(("folder", id.0 as u64))
+                        .debug_selector(|| format!("folder-{}", f.path))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(7.))
+                        .h(scaled(28.))
+                        .pl(px(8. + f.depth() as f32 * INDENT))
+                        .pr(px(10.))
+                        .rounded(px(5.))
+                        .when(!selectable, |d| d.text_color(Theme::muted()))
+                        .when(selectable, |d| {
+                            d.cursor_pointer()
+                                .text_color(if selected { Theme::bright() } else { Theme::text() })
+                                .when(selected, |d| d.bg(Theme::selected()))
+                                .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
+                                .drag_over::<DraggedMessage>(|s, _, _, _| s.bg(Theme::accent_soft()))
+                        })
+                        .on_drop(cx.listener(move |this, d: &DraggedMessage, _, cx| {
+                            if selectable {
+                                this.drop_on_folder(d, id, cx)
+                            }
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                this.open_menu(ev.position, MenuAbout::Folder(id), cx)
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if !selectable {
+                                // A folder that only holds other folders: a click opens or closes it.
+                                this.toggle_folder(id, cx);
+                                return;
+                            }
+                            window.focus(&this.focus, cx);
+                            this.move_menu = false;
+                            // Also when the search is still waiting for a pause in typing.
+                            if !this.search.read(cx).text().is_empty() {
+                                this.search.update(cx, |input, cx| input.set_text("", cx));
+                            }
+                            this.state.select_folder(id);
+                            this.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            cx.notify();
+                        }))
+                        .child(if line.has_children {
+                            div()
+                                .id(("folder-toggle", id.0 as u64))
+                                .debug_selector(move || format!("folder-toggle-{path}"))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .size(scaled(12.))
+                                .rounded(px(3.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(Theme::selected()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_folder(id, cx)
+                                }))
+                                .child(chevron(!line.closed, Theme::muted()))
+                        } else {
+                            div().id(("folder-gap", id.0 as u64)).flex_none().size(scaled(12.))
+                        })
+                        .child(icon(kind, 16., if selectable { kind.folder_color() } else { Theme::muted() }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .when(line.unread > 0, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                .child(f.display_name()),
+                        )
+                        .when(selectable || line.closed, |d| {
+                            d.child(counts(format!("folder-unread-{}", f.path), line.unread, line.total))
+                        }),
+                );
+            }
+        }
+        col.child(
+            div()
+                .id("add-account")
+                .debug_selector(|| "add-account".into())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(7.))
+                .h(scaled(28.))
+                .mt_3()
+                .pl(px(6.))
+                .pr(px(10.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(Theme::muted())
+                .hover(|s| s.bg(Theme::hover()).text_color(Theme::text()))
+                .on_click(cx.listener(|this, _, _, cx| this.open_form(Mode::Add, cx)))
+                .child(icon(Icon::Plus, 12., Theme::accent()))
+                .child("Add account"),
+        )
+    }
+}

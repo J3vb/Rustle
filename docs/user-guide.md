@@ -4,7 +4,7 @@ How to use Rustle, screen by screen. For the short overview, see the [README](..
 
 ## Adding an account
 
-Pick Gmail, Outlook or IMAP / SMTP and type your address. For IMAP / SMTP accounts, known providers are filled in for you; for others, type your provider's server names. Rustle checks the login before saving anything. Passwords go to Windows Credential Manager, never to disk or logs. Click an account's name in the sidebar to sign in again or remove it.
+Pick Gmail, Outlook or IMAP / SMTP and type your address. For IMAP / SMTP accounts, known providers are filled in for you; for others, type your provider's server names. Rustle checks the login before saving anything. Passwords go to Windows Credential Manager, never to disk or logs. To sign in again or remove an account, click the small wheel behind its name in the folder list (or right-click the name and pick **Account and signature…**). When an account needs a new sign-in, a red **sign in** stands behind its name: click that.
 
 Gmail and Outlook use your browser to sign in. Released builds come with Rustle's own sign-in ids, so there is nothing to set up. Gmail can also use an app password instead (pick **Use an app password** on the Gmail tab). If you build Rustle yourself, or want to use your own ids, see [oauth-setup.md](oauth-setup.md).
 
@@ -79,6 +79,10 @@ The **Contacts** tab at the top (Ctrl+3) lists the people in your Gmail, Outlook
 Right-click: a message (or a selection of several) gives a menu with reply, forward, mark read, flag, archive, spam, move and delete. A folder gives **Mark all read**, **New folder inside…**, **Rename…** and **Delete…**. An account name gives **New folder…** and **Sync now**. Esc or a click next to the menu closes it.
 ## Folders
 
+The folder list on the left starts with the orange **New mail** button. Under it every account has a line with an arrow, an envelope and its name in the account's own colour. A click on that line closes the account: its folders are hidden and the line shows the unread mail (orange) and all mail (grey) of the account, without Spam, Trash, Drafts and Sent. Click again to open it.
+
+Every folder has an icon in the colour of its kind (Inbox blue, Drafts purple, Sent green, Spam orange, Trash grey, Archive yellow, your own folders gold). Behind the name stand the unread mail in an orange pill and all mail in grey; a folder with unread mail has its name in bold. A folder with subfolders has a small arrow: click it to hide or show the subfolders. A closed folder also counts the unread mail of the folders inside it, so you do not miss anything. Alt+↑ / Alt+↓ skip what is hidden. Rustle remembers what you closed, also after a restart.
+
 New folders are made on the mail server, so your other mail programs and your phone see them too. Renaming keeps the mail and the folders inside it. Deleting a folder asks first; the mail in it goes to Trash (or is deleted for good when the account has no Trash). Inbox, Sent, Drafts, Trash, Junk and Archive belong to the mail account and cannot be renamed or deleted here. A folder that still has folders inside it cannot be deleted.
 
 ## Spam
@@ -103,7 +107,7 @@ A message you are writing is saved by itself a moment after you stop typing, and
 
 ## Signature
 
-Click an account name in the sidebar, type the text under **Signature** and press **Save signature**. It is put under every new message, reply and forward from that account (above the quoted mail). Picking another sender while writing swaps in that account's signature.
+Click the small wheel behind an account's name in the folder list, type the text under **Signature** and press **Save signature**. It is put under every new message, reply and forward from that account (above the quoted mail). Picking another sender while writing swaps in that account's signature.
 
 ## Big folders
 

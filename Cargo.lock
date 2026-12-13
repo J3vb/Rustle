@@ -5586,6 +5586,7 @@ dependencies = [
  "tokio",
  "tracing",
  "unicode-segmentation",
+ "usvg",
  "winresource",
 ]
 

@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
+use crate::sidebar::Collapsed;
+
 pub const HANDLE: f32 = 5.0;
 pub const MIN_SIDEBAR: f32 = 140.0;
 pub const MAX_SIDEBAR: f32 = 480.0;
@@ -13,18 +15,26 @@ pub const MIN_READING: f32 = 280.0;
 pub const MIN_ACTIVITY: f32 = 80.0;
 pub const MIN_MAIN: f32 = 200.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Layout {
     pub sidebar_w: f32,
     pub list_w: f32,
     pub activity_h: f32,
     pub show_activity: bool,
+    /// The accounts and folders that are closed in the folder list.
+    pub collapsed: Collapsed,
 }
 
 impl Default for Layout {
     fn default() -> Self {
-        Self { sidebar_w: 220.0, list_w: 470.0, activity_h: 200.0, show_activity: false }
+        Self {
+            sidebar_w: 236.0,
+            list_w: 470.0,
+            activity_h: 200.0,
+            show_activity: false,
+            collapsed: Collapsed::default(),
+        }
     }
 }
 
@@ -146,7 +156,7 @@ mod tests {
     fn save_and_load_roundtrip_and_bad_file_gives_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sub/layout.json");
-        let l = Layout { sidebar_w: 300.0, list_w: 400.0, activity_h: 150.0, show_activity: true };
+        let l = Layout { sidebar_w: 300.0, list_w: 400.0, activity_h: 150.0, show_activity: true, ..Layout::default() };
         l.save(&path);
         assert_eq!(Layout::load(&path), l);
         std::fs::write(&path, "not json").unwrap();
