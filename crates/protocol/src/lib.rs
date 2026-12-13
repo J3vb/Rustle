@@ -12,7 +12,7 @@ mod timeout;
 mod tls;
 pub mod uidset;
 
-pub use imap::{ImapConnection, RemoteFolder, RemoteFolderStatus};
+pub use imap::{IdleEnd, ImapConnection, RemoteFolder, RemoteFolderStatus};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {

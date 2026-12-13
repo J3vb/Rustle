@@ -177,6 +177,7 @@ fn engine_syncs_calendars_after_mail() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        watch: None,
     });
     handle.send(Command::SyncAll);
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
@@ -317,6 +318,7 @@ fn engine_saves_an_event_then_syncs_the_calendar() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        watch: None,
     });
     let next = || {
         rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await })

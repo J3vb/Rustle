@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use rustle_accounts::Credentials;
@@ -47,6 +48,11 @@ struct State {
     uid_lists: u32,
     flag_fetches: u32,
     searches: u32,
+    /// The server cannot report changes by itself (no IDLE).
+    no_idle: bool,
+    /// Waits for news started so far, and how many are going on right now.
+    idles: u32,
+    idling: u32,
     dav: FakeDav,
     contacts: FakeContacts,
 }
@@ -354,6 +360,17 @@ impl FakeBackend {
         let work = (st.uid_lists, st.flag_fetches, st.searches);
         (st.uid_lists, st.flag_fetches, st.searches) = (0, 0, 0);
         work
+    }
+
+    /// Behave like a server without IDLE: it never reports new mail by itself.
+    pub fn without_idle(&self, off: bool) {
+        self.state.lock().unwrap().no_idle = off;
+    }
+
+    /// (waits for news started so far, waits going on right now)
+    pub fn idle_counts(&self) -> (u32, u32) {
+        let st = self.state.lock().unwrap();
+        (st.idles, st.idling)
     }
 
     /// Simulate the server closing every open connection (idle timeout).
@@ -668,16 +685,7 @@ impl MailSession for FakeSession {
             return Err(EngineError::Server(format!("simulated failure on {path}")));
         }
         let f = st.folders.get(path).ok_or_else(|| EngineError::Server(format!("no folder {path}")))?;
-        // A real server counts changes. Here a fingerprint of all mail and flags does the same job:
-        // it differs whenever anything in the folder differs.
-        let fingerprint = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            for (uid, m) in &f.messages {
-                (uid, m.flags.to_bits()).hash(&mut h);
-            }
-            h.finish() >> 1
-        };
+        let fingerprint = fingerprint(f);
         let status = RemoteFolderStatus {
             uid_validity: f.uid_validity,
             uid_next: Some(f.next_uid),
@@ -827,7 +835,57 @@ impl MailSession for FakeSession {
         Ok(())
     }
 
+    async fn can_idle(&mut self) -> Result<bool, EngineError> {
+        Ok(!self.state.lock().unwrap().no_idle)
+    }
+
+    async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, bool), EngineError> {
+        let before = self.with_selected(|f| (f.uid_validity, fingerprint(f)))?;
+        self.state.lock().unwrap().idles += 1;
+        let _waiting = Idling::start(&self.state);
+        let give_up = tokio::time::Instant::now() + max;
+        loop {
+            if self.state.lock().unwrap().generation != self.generation {
+                return Err(EngineError::Server("connection closed by server".into()));
+            }
+            if self.with_selected(|f| (f.uid_validity, fingerprint(f)))? != before {
+                return Ok((self, true));
+            }
+            if tokio::time::Instant::now() >= give_up {
+                return Ok((self, false));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     async fn logout(self: Box<Self>) {}
+}
+
+/// Counts a wait for news as "going on" until it ends, also when its task is stopped halfway.
+struct Idling(Arc<Mutex<State>>);
+
+impl Idling {
+    fn start(state: &Arc<Mutex<State>>) -> Self {
+        state.lock().unwrap().idling += 1;
+        Self(state.clone())
+    }
+}
+
+impl Drop for Idling {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).idling -= 1;
+    }
+}
+
+/// A real server counts changes. Here a fingerprint of all mail and flags does the same job:
+/// it differs whenever anything in the folder differs.
+fn fingerprint(f: &FakeFolder) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for (uid, m) in &f.messages {
+        (uid, m.flags.to_bits()).hash(&mut h);
+    }
+    h.finish() >> 1
 }
 
 const DEMO_INVOICE: &[u8] = b"From: Billing <billing@example.com>\r\nTo: me@example.com\r\nSubject: Your invoice for December\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"x\"\r\n\r\n--x\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello,\r\n\r\nYour invoice for December is attached.\r\nThe amount will be collected on the 15th.\r\n\r\nKind regards,\r\nThe billing team\r\n--x\r\nContent-Type: text/plain; name=\"invoice-december.txt\"\r\nContent-Disposition: attachment; filename=\"invoice-december.txt\"\r\n\r\nInvoice 2026-12: 42.00 EUR\r\n--x--\r\n";

@@ -689,3 +689,29 @@ fn unread_and_flagged_lists_update_only_those_two_flags() {
     assert_eq!(flags(3), Flags { seen: true, flagged: true, answered: true, ..Default::default() });
     assert_eq!(store.apply_unseen_and_flagged(inbox, &[2], &[3]).unwrap(), 0, "already the same");
 }
+
+#[test]
+fn storing_mail_says_which_messages_are_new() {
+    let (store, _, inbox) = setup();
+    let first = store.upsert_messages(inbox, &[msg(1, 100, true), msg(2, 200, false)]).unwrap();
+    assert_eq!(first.iter().map(|(uid, _)| *uid).collect::<Vec<_>>(), vec![1, 2]);
+    let listed = store.list_messages(inbox, 10, 0).unwrap();
+    for (uid, id) in &first {
+        assert!(listed.iter().any(|m| m.uid == *uid && m.id == *id), "id of message {uid} is not the stored one");
+    }
+
+    // Storing the same mail again (a second sync that overlaps the first) adds nothing new.
+    let again = store.upsert_messages(inbox, &[msg(2, 200, true), msg(3, 300, false)]).unwrap();
+    assert_eq!(again.iter().map(|(uid, _)| *uid).collect::<Vec<_>>(), vec![3]);
+}
+
+#[test]
+fn a_folder_counts_as_synced_only_after_a_finished_sync() {
+    let (store, _, inbox) = setup();
+    assert!(!store.folder_was_synced(inbox).unwrap());
+    store.set_uid_validity(inbox, 1).unwrap();
+    assert!(!store.folder_was_synced(inbox).unwrap());
+    store.mark_folder_synced(inbox).unwrap();
+    assert!(store.folder_was_synced(inbox).unwrap());
+    assert!(store.folder_was_synced(FolderId(999)).is_err());
+}

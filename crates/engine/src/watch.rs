@@ -1,0 +1,150 @@
+//! Watches each account's Inbox so new mail shows up within seconds.
+//!
+//! One extra connection per account stays open on the Inbox and waits there
+//! (IMAP IDLE) until the server says something changed. Then only the Inbox is
+//! synced, on that same connection. The timed full sync stays as the safety net,
+//! and it is the only thing that runs for servers without IDLE.
+//!
+//! A watch starts after an account's full sync succeeded, so there always is a
+//! synced Inbox to watch. A lost connection is retried with growing pauses. A
+//! refused login stops the watch; the next successful sync starts it again.
+
+use std::time::Duration;
+
+use async_channel::Sender;
+use rustle_accounts::CredentialSource;
+use rustle_domain::{AccountId, FolderRole};
+use rustle_storage::Store;
+use std::sync::Arc;
+use tracing::{Instrument, debug, info, info_span, warn};
+
+use crate::EngineError;
+use crate::backend::MailBackend;
+use crate::runtime::Event;
+use crate::sync::{SyncOptions, sync_folder};
+
+#[derive(Debug, Clone)]
+pub struct WatchOptions {
+    /// Without news, end the wait after this long and start a fresh one.
+    /// Servers drop a wait after about 30 minutes, home routers often sooner.
+    pub idle_for: Duration,
+    /// Pause before connecting again after the connection was lost. Doubles up to `max_retry`.
+    pub retry: Duration,
+    pub max_retry: Duration,
+}
+
+impl Default for WatchOptions {
+    fn default() -> Self {
+        Self {
+            idle_for: Duration::from_secs(9 * 60),
+            retry: Duration::from_secs(10),
+            max_retry: Duration::from_secs(5 * 60),
+        }
+    }
+}
+
+/// How many refused logins in a row end the watch. The first one can be a stale
+/// OAuth token, which the next try replaces.
+const MAX_REFUSED_LOGINS: u32 = 2;
+
+enum Stop {
+    NoIdle,
+    NoInbox,
+}
+
+pub(crate) struct Watcher {
+    pub store: Store,
+    pub backend: Arc<dyn MailBackend>,
+    pub credentials: Arc<dyn CredentialSource>,
+    pub sync_options: SyncOptions,
+    pub options: WatchOptions,
+    pub events: Sender<Event>,
+}
+
+impl Watcher {
+    /// Runs until the account cannot be watched. For a server without IDLE the task
+    /// then stays parked, so the engine does not connect again after every sync just
+    /// to find that out. A refused login or a missing Inbox ends the task; the
+    /// account's next successful sync starts a new one.
+    pub async fn run(self, account: AccountId) {
+        let span = info_span!("watch", account = account.0);
+        async {
+            let mut pause = self.options.retry;
+            let mut refused = 0;
+            loop {
+                match self.watch(account, &mut pause, &mut refused).await {
+                    Ok(Stop::NoIdle) => {
+                        info!("inbox watch off: the server cannot report new mail by itself (no IDLE)");
+                        break;
+                    }
+                    Ok(Stop::NoInbox) => {
+                        info!("inbox watch off: the account has no Inbox yet");
+                        return;
+                    }
+                    Err(e) if e.needs_sign_in() && refused >= MAX_REFUSED_LOGINS => {
+                        info!(error = %e, "inbox watch stopped until the account is signed in again");
+                        return;
+                    }
+                    Err(e) => {
+                        warn!(error = %e, retry_in_ms = pause.as_millis() as u64, "inbox watch lost its connection")
+                    }
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(self.options.max_retry);
+            }
+            std::future::pending::<()>().await;
+        }
+        .instrument(span)
+        .await
+    }
+
+    /// One connection's life. `Ok` means watching makes no sense for this account right now.
+    async fn watch(&self, account: AccountId, pause: &mut Duration, refused: &mut u32) -> Result<Stop, EngineError> {
+        let acc = self.store.get_account(account)?;
+        let inbox = self.store.list_folders(account)?.into_iter().find(|f| f.role == Some(FolderRole::Inbox));
+        let Some(inbox) = inbox.filter(|f| f.selectable) else {
+            return Ok(Stop::NoInbox);
+        };
+
+        let credentials = self.credentials.credentials(&acc).await?;
+        let mut session = match self.backend.connect(&acc, &credentials).await {
+            Ok(s) => s,
+            Err(e) => {
+                if e.is_auth() {
+                    *refused += 1;
+                    self.credentials.invalidate(account);
+                }
+                return Err(e);
+            }
+        };
+        *refused = 0;
+        if !session.can_idle().await? {
+            session.logout().await;
+            return Ok(Stop::NoIdle);
+        }
+        info!(folder = %inbox.path, "watching the inbox");
+
+        loop {
+            // Look first, then wait: mail that came in while we were not waiting is not missed.
+            let mut report =
+                sync_folder(&self.store, session.as_mut(), inbox.id, &inbox.path, &self.sync_options).await?;
+            if report.new_messages + report.flag_changes + report.removed_messages > 0 {
+                debug!(
+                    new = report.new_messages,
+                    flags = report.flag_changes,
+                    removed = report.removed_messages,
+                    "inbox changed"
+                );
+                let _ = self.events.send(Event::FoldersRefreshed { account }).await;
+            }
+            if !report.new_mail.is_empty() {
+                let _ = self.events.send(Event::NewMail { account, mail: std::mem::take(&mut report.new_mail) }).await;
+            }
+            *pause = self.options.retry;
+
+            let (back, changed) = session.idle(self.options.idle_for).await?;
+            session = back;
+            debug!(changed, "inbox wait ended");
+        }
+    }
+}

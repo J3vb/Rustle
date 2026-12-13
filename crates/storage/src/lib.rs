@@ -310,6 +310,16 @@ impl Store {
         if changes.is_empty() { Ok(0) } else { self.update_flags(folder, &changes) }
     }
 
+    /// Has a sync of this folder ever finished? False while its first sync is still to come or running.
+    pub fn folder_was_synced(&self, folder: FolderId) -> Result<bool> {
+        let at: Option<i64> = self
+            .conn()
+            .query_row("SELECT last_synced FROM folders WHERE id = ?1", [folder.0], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(folder.to_string()))?;
+        Ok(at.is_some())
+    }
+
     pub fn mark_folder_synced(&self, folder: FolderId) -> Result<()> {
         self.conn().execute("UPDATE folders SET last_synced = unixepoch() WHERE id = ?1", [folder.0])?;
         Ok(())
@@ -318,10 +328,13 @@ impl Store {
     // ---- messages ----
 
     /// Insert or update message headers in one transaction.
-    pub fn upsert_messages(&self, folder: FolderId, msgs: &[MessageHeaders]) -> Result<()> {
+    /// Returns the messages that were not in the folder before, as (UID, id).
+    pub fn upsert_messages(&self, folder: FolderId, msgs: &[MessageHeaders]) -> Result<Vec<(u32, MessageId)>> {
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
+        let mut added = Vec::new();
         {
+            let mut known = tx.prepare("SELECT 1 FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
             let mut stmt = tx.prepare(
                 "INSERT INTO messages (folder_id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -332,6 +345,7 @@ impl Store {
                     message_id_header = excluded.message_id_header",
             )?;
             for m in msgs {
+                let is_new = !known.exists(params![folder.0, m.uid as i64])?;
                 let to_json = serde_json::to_string(&m.to).unwrap_or_else(|_| "[]".into());
                 stmt.execute(params![
                     folder.0,
@@ -345,10 +359,13 @@ impl Store {
                     m.size as i64,
                     m.message_id_header,
                 ])?;
+                if is_new {
+                    added.push((m.uid, MessageId(tx.last_insert_rowid())));
+                }
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(added)
     }
 
     /// Update flags for existing messages. Unknown UIDs are ignored.

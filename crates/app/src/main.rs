@@ -126,6 +126,8 @@ fn real_setup(paths: &AppPaths) -> Result<(Store, EngineConfig)> {
             ..Default::default()
         },
         updates: update_config(paths),
+        // RUSTLE_NO_WATCH=1: no open connection per Inbox; new mail then only comes with the timed sync.
+        watch: std::env::var_os("RUSTLE_NO_WATCH").is_none().then(rustle_engine::WatchOptions::default),
     };
     Ok((store, cfg))
 }
@@ -147,6 +149,7 @@ fn demo_setup() -> Result<(Store, EngineConfig)> {
         sync_interval: Some(Duration::from_secs(30)),
         sync_options: SyncOptions::default(),
         updates: None,
+        watch: Some(rustle_engine::WatchOptions::default()),
     };
     Ok((store, cfg))
 }

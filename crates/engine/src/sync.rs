@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use rustle_accounts::CredentialSource;
-use rustle_domain::Account;
+use rustle_domain::{Account, NewMail};
 use rustle_storage::Store;
 use tracing::{Instrument, debug, info, info_span, warn};
 
@@ -53,6 +53,22 @@ pub struct SyncReport {
     pub removed_messages: usize,
     pub folder_errors: Vec<(String, String)>,
     pub duration: Duration,
+    /// Unread mail that arrived in an Inbox since its last sync. Empty on a folder's first sync.
+    pub new_mail: Vec<NewMail>,
+}
+
+impl SyncReport {
+    /// Add one folder's numbers. Only an Inbox announces its new mail.
+    fn add_folder(&mut self, folder: &rustle_domain::Folder, r: SyncReport) {
+        self.folders += 1;
+        self.unchanged_folders += r.unchanged_folders;
+        self.new_messages += r.new_messages;
+        self.flag_changes += r.flag_changes;
+        self.removed_messages += r.removed_messages;
+        if folder.role == Some(rustle_domain::FolderRole::Inbox) {
+            self.new_mail.extend(r.new_mail);
+        }
+    }
 }
 
 pub async fn sync_account(
@@ -115,13 +131,7 @@ pub async fn sync_some_folders(
             let folder = store.folder(*id)?;
             let span = info_span!("folder", path = %folder.path);
             match sync_folder(store, session.as_mut(), folder.id, &folder.path, opts).instrument(span).await {
-                Ok(r) => {
-                    report.folders += 1;
-                    report.unchanged_folders += r.unchanged_folders;
-                    report.new_messages += r.new_messages;
-                    report.flag_changes += r.flag_changes;
-                    report.removed_messages += r.removed_messages;
-                }
+                Ok(r) => report.add_folder(&folder, r),
                 Err(e) => {
                     warn!(folder = %folder.path, error = %e, "folder sync failed");
                     report.folder_errors.push((folder.path.clone(), e.to_string()));
@@ -227,13 +237,7 @@ async fn sync_folders(
         let Some(local) = local_folders.iter().find(|f| f.path == rf.path) else { continue };
         let span = info_span!("folder", path = %rf.path);
         match sync_folder(store, session, local.id, &rf.path, opts).instrument(span).await {
-            Ok(r) => {
-                report.folders += 1;
-                report.unchanged_folders += r.unchanged_folders;
-                report.new_messages += r.new_messages;
-                report.flag_changes += r.flag_changes;
-                report.removed_messages += r.removed_messages;
-            }
+            Ok(r) => report.add_folder(local, r),
             Err(e) if e.is_auth() => return Err(e),
             Err(e) => {
                 warn!(folder = %rf.path, error = %e, "folder sync failed, skipping");
@@ -244,7 +248,7 @@ async fn sync_folders(
     Ok(report)
 }
 
-async fn sync_folder(
+pub(crate) async fn sync_folder(
     store: &Store,
     session: &mut dyn MailSession,
     folder: rustle_domain::FolderId,
@@ -252,6 +256,8 @@ async fn sync_folder(
     opts: &SyncOptions,
 ) -> Result<SyncReport, EngineError> {
     let mut report = SyncReport::default();
+    // Mail found by a folder's first sync was already there; it is not "new mail".
+    let synced_before = store.folder_was_synced(folder)?;
     let status = session.examine(path).await?;
     let renumbered = store.set_uid_validity(folder, status.uid_validity)?;
     if renumbered {
@@ -304,8 +310,25 @@ async fn sync_folder(
 
     if !missing.is_empty() {
         let headers = session.fetch_headers(&missing).await?;
-        store.upsert_messages(folder, &headers)?;
+        let added = store.upsert_messages(folder, &headers)?;
         report.new_messages = headers.len();
+        if synced_before && !renumbered {
+            // Only mail above everything we had: a gap filled in later is old mail.
+            let newest_before = local_uids.last().copied().unwrap_or(0);
+            report.new_mail = headers
+                .iter()
+                .filter(|h| h.uid > newest_before && !h.flags.seen && !h.flags.deleted)
+                .filter_map(|h| {
+                    let (_, message) = added.iter().find(|(uid, _)| *uid == h.uid)?;
+                    Some(NewMail {
+                        message: *message,
+                        folder,
+                        from: h.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default(),
+                        subject: h.subject.clone(),
+                    })
+                })
+                .collect();
+        }
     }
 
     let existing: Vec<u32> = local_uids.iter().copied().filter(|u| server_set.contains(u)).collect();
