@@ -18,6 +18,7 @@ A fast email client for Windows. Built in Rust with [GPUI](https://www.gpui.rs/)
 - 🔑 **Easy sign-in**: Gmail and Outlook sign in through your browser. Passwords stay in Windows Credential Manager.
 - ⚡ **New mail in seconds**: with a Windows notification.
 - 💬 **Conversations**: a mail and its replies share one row.
+- 🪟 **Own window**: double-click a mail to read it in its own window.
 - ✍️ **Writing**: bold, italic, lists, Bcc, a signature per account, drafts that save themselves.
 - 📤 **Outbox**: mail waits and retries by itself when you are offline.
 - 🔎 **Search**: all your mail, with `from:`, `to:` and `subject:`.

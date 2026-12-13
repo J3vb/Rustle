@@ -43,6 +43,7 @@ use crate::theme::{Theme, scaled};
 
 mod invite;
 mod outbox;
+mod reader;
 mod reminders;
 mod sidebar;
 
@@ -113,6 +114,7 @@ enum MenuItem {
     Spam,
     Move,
     Delete,
+    OpenWindow,
     MarkFolderRead(FolderId),
     NewFolder(AccountId, Option<FolderId>),
     RenameFolder(FolderId),
@@ -378,6 +380,12 @@ pub struct MailView {
     pub fixed_now: Option<chrono::NaiveDateTime>,
     /// The invitation card of the open mail, read once per mail.
     invite_shown: RefCell<Option<(MessageId, Option<invite::InviteShown>)>>,
+    /// This is a window for one mail (opened with a double-click), not the main window.
+    reader: bool,
+    /// The one-mail windows that are open. The main window passes engine events on to them.
+    readers: Vec<(MessageId, gpui::WindowHandle<MailView>)>,
+    /// In a one-mail window: the main window, to tell it when the mail was deleted or moved here.
+    main: Option<gpui::WeakEntity<MailView>>,
 }
 
 impl MailView {
@@ -388,67 +396,20 @@ impl MailView {
         layout_file: LayoutFile,
         cx: &mut Context<Self>,
     ) -> Self {
-        let events = engine.events();
-        cx.spawn(async move |this, cx| {
-            while let Ok(event) = events.recv().await {
-                let alive = this.update(cx, |view, cx| {
-                    view.state.apply_event(&event);
-                    let cmds = view.state.take_pending();
-                    view.send_all(cmds);
-                    view.form_sees(&event, cx);
-                    view.calendar_sees(&event, cx);
-                    view.compose_sees(&event, cx);
-                    view.outbox_sees(&event, cx);
-                    view.notice_sees(&event, cx);
-                    view.reminders_see(&event, cx);
-                    view.invite_sees(&event);
-                    view.contacts_see(&event, cx);
-                    cx.notify();
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
+        Self::build(store, engine, logs, layout_file, None, cx)
+    }
 
-        // Redraw the activity panel when new log lines arrive, and save the layout after a resize.
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(400)).await;
-                let alive = this.update(cx, |view, cx| {
-                    if view.layout_dirty {
-                        view.layout_dirty = false;
-                        if let Some(path) = &view.layout_file.0 {
-                            view.layout.save(path);
-                        }
-                    }
-                    let latest = view.logs.latest_seq();
-                    if view.layout.show_activity && latest != view.log_seen {
-                        view.log_seen = latest;
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        // Calendar reminders: a first look soon after start, then every 20 seconds.
-        cx.spawn(async move |this, cx| {
-            let mut wait = REMINDER_FIRST_CHECK;
-            loop {
-                cx.background_executor().timer(wait).await;
-                wait = REMINDER_CHECK;
-                if this.update(cx, |view, cx| view.reminder_beat(cx)).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-
+    fn build(
+        store: Store,
+        engine: EngineLink,
+        logs: LogBuffer,
+        layout_file: LayoutFile,
+        only: Option<MessageId>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        if only.is_none() {
+            Self::start_background_work(&engine, cx);
+        }
         let layout = layout_file.0.as_deref().map(Layout::load).unwrap_or_default();
         let search = cx.new(|cx| TextInput::new("Search all mail   Ctrl E", 0, cx));
         let search_sub = cx.subscribe(&search, |this: &mut Self, input, _: &Changed, cx| {
@@ -476,7 +437,10 @@ impl MailView {
             this.settings.calendar_mode = ev.0;
             this.settings_file.save(&this.settings);
         });
-        let state = MailState::arranged(store.clone(), layout.collapsed.clone(), layout.order.clone());
+        let state = match only {
+            Some(message) => MailState::single(store.clone(), message),
+            None => MailState::arranged(store.clone(), layout.collapsed.clone(), layout.order.clone()),
+        };
         Self {
             state,
             engine,
@@ -534,7 +498,75 @@ impl MailView {
             reminder_checks: 0,
             fixed_now: None,
             invite_shown: RefCell::new(None),
+            reader: only.is_some(),
+            readers: Vec::new(),
+            main: None,
         }
+    }
+
+    /// What only the main window does: listen to the engine, save the layout, watch the calendar's reminders.
+    fn start_background_work(engine: &EngineLink, cx: &mut Context<Self>) {
+        let events = engine.events();
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                let alive = this.update(cx, |view, cx| {
+                    view.state.apply_event(&event);
+                    let cmds = view.state.take_pending();
+                    view.send_all(cmds);
+                    view.form_sees(&event, cx);
+                    view.calendar_sees(&event, cx);
+                    view.compose_sees(&event, cx);
+                    view.outbox_sees(&event, cx);
+                    view.notice_sees(&event, cx);
+                    view.reminders_see(&event, cx);
+                    view.invite_sees(&event);
+                    view.contacts_see(&event, cx);
+                    view.readers_see(&event, cx);
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Redraw the activity panel when new log lines arrive, and save the layout after a resize.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(400)).await;
+                let alive = this.update(cx, |view, cx| {
+                    if view.layout_dirty {
+                        view.layout_dirty = false;
+                        if let Some(path) = &view.layout_file.0 {
+                            view.layout.save(path);
+                        }
+                    }
+                    let latest = view.logs.latest_seq();
+                    if view.layout.show_activity && latest != view.log_seen {
+                        view.log_seen = latest;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Calendar reminders: a first look soon after start, then every 20 seconds.
+        cx.spawn(async move |this, cx| {
+            let mut wait = REMINDER_FIRST_CHECK;
+            loop {
+                cx.background_executor().timer(wait).await;
+                wait = REMINDER_CHECK;
+                if this.update(cx, |view, cx| view.reminder_beat(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn focus_handle_clone(&self) -> FocusHandle {
@@ -893,6 +925,7 @@ impl MailView {
         }
         // Other text size, font or spacing: the measured line heights no longer fit.
         self.line_window.borrow_mut().forget();
+        self.readers_take_settings(cx);
         cx.notify();
     }
 
@@ -1071,6 +1104,7 @@ impl MailView {
             })
             .detach();
         }
+        self.tell_main_when_gone(cx);
         cx.notify();
     }
 
@@ -1166,6 +1200,9 @@ impl MailView {
                     items.push((MenuItem::Reply, "menu-reply", "Reply"));
                     items.push((MenuItem::ReplyAll, "menu-reply-all", "Reply all"));
                     items.push((MenuItem::Forward, "menu-forward", "Forward"));
+                    if !self.reader {
+                        items.push((MenuItem::OpenWindow, "menu-open-window", "Open in its own window"));
+                    }
                 }
                 let all_read = self.state.selection_all(|m| m.flags.seen);
                 let all_flagged = self.state.selection_all(|m| m.flags.flagged);
@@ -1227,6 +1264,7 @@ impl MailView {
             MenuItem::Spam => self.toggle_spam(cx),
             MenuItem::Move => self.move_menu = true,
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
+            MenuItem::OpenWindow => self.pop_out_selected(cx),
             MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
             MenuItem::StepAccount(account, by) => self.step_account(account, by, cx),
@@ -1484,6 +1522,16 @@ impl MailView {
             self.state.select_message(ix);
         }
         self.after_selection(None, cx);
+    }
+
+    /// A double-click, or the menu: the one chosen mail gets a window of its own.
+    fn pop_out_selected(&mut self, cx: &mut Context<Self>) {
+        if self.state.selection_len() != 1 {
+            return;
+        }
+        if let Some(id) = self.state.selected().map(|m| m.id) {
+            self.pop_out(id, cx);
+        }
     }
 
     fn focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
@@ -1979,6 +2027,10 @@ impl MailView {
                                         .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
                                         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                                             this.click_row(ix, ev.modifiers(), window, cx);
+                                            let plain = !ev.modifiers().shift && !ev.modifiers().secondary(cx);
+                                            if ev.click_count() == 2 && plain {
+                                                this.pop_out_selected(cx);
+                                            }
                                         }))
                                         .on_mouse_down(
                                             MouseButton::Right,
@@ -3243,6 +3295,9 @@ impl Render for MailView {
         if window.rem_size() != base {
             window.set_rem_size(base);
         }
+        if self.reader {
+            return self.render_reader(window, cx);
+        }
         let unread = self.state.total_unread();
         if self.title_unread != Some(unread) {
             self.title_unread = Some(unread);
@@ -3373,6 +3428,7 @@ impl Render for MailView {
                         .child(form),
                 )
             })
+            .into_any_element()
     }
 }
 
@@ -5670,6 +5726,253 @@ mod tests {
         cx.simulate_click(discard, Modifiers::none());
         assert!(compose_of(&view, cx).is_none());
         view.read_with(cx, |v, _| assert!(v.state.store().list_drafts().unwrap().is_empty(), "nothing stays behind"));
+    }
+
+    fn double_click(cx: &mut VisualTestContext, selector: &'static str) {
+        let at = center(cx, selector);
+        cx.simulate_click(at, Modifiers::none());
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: at,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: at,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+        });
+        cx.run_until_parked();
+    }
+
+    /// The one-mail windows of the main window: each mail's id, its view, and a context to click and type in it.
+    fn own_windows(
+        view: &Entity<MailView>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<(MessageId, Entity<MailView>, VisualTestContext)> {
+        let open = view.read_with(cx, |v, _| v.reader_windows());
+        open.into_iter()
+            .filter_map(|(id, window)| {
+                let reader = cx.update(|_, cx| window.entity(cx)).ok()?;
+                Some((id, reader, VisualTestContext::from_window(window.into(), cx)))
+            })
+            .collect()
+    }
+
+    /// Jeroen, Dec 2026: "We should also be able to pop out mails separately by double clicking on them."
+    #[gpui::test]
+    fn a_double_click_opens_the_mail_in_its_own_window(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+        let (first, second) = view.read_with(cx, |v, _| (v.state.messages[0].id, v.state.messages[1].id));
+        view.read_with(cx, |v, _| v.state.store().save_body(first, RAW_WITH_ATTACHMENT).unwrap());
+        assert_eq!(cx.windows().len(), 1);
+        // One click only shows the mail in the reading pane, as before.
+        click(cx, "message-0");
+        assert_eq!(cx.windows().len(), 1);
+        assert!(own_windows(&view, cx).is_empty());
+
+        double_click(cx, "message-0");
+        assert_eq!(cx.windows().len(), 2, "the mail has a window of its own");
+        let mut windows = own_windows(&view, cx);
+        let (id, reader, own) = &mut windows[0];
+        assert_eq!(*id, first);
+        reader.read_with(own, |r, _| {
+            assert_eq!(r.state.messages.len(), 1, "only this mail");
+            assert_eq!(r.state.selected().unwrap().id, first);
+            assert!(matches!(&r.state.body, BodyView::Ready(i, b) if *i == first && b.text.contains("See attached.")));
+        });
+        assert_eq!(drawn(own, &["reader", "reading", "reply", "delete"]), vec!["reader", "reading", "reply", "delete"]);
+        assert!(
+            drawn(own, &["sidebar", "message-0", "screen-calendar", "new-message"]).is_empty(),
+            "no lists, no tabs"
+        );
+
+        // The main window is free to go to another mail; the own window keeps its mail.
+        cx.simulate_keystrokes("down");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selected().unwrap().id, second));
+        reader.read_with(own, |r, _| assert_eq!(r.state.selected().unwrap().id, first));
+
+        // Ctrl+double-click is choosing rows, not opening: the mail that stays chosen gets no window.
+        let row = center(cx, "message-3");
+        cx.simulate_click(row, Modifiers::control());
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: row,
+            modifiers: Modifiers::control(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: row,
+            modifiers: Modifiers::control(),
+            button: MouseButton::Left,
+            click_count: 2,
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+        cx.simulate_keystrokes("escape");
+
+        // The same mail again: no second window for it.
+        double_click(cx, "message-0");
+        assert_eq!(cx.windows().len(), 2);
+        // The right-click menu has it too. This mail is not downloaded yet: the own window asks
+        // for it, and the answer reaches it through the main window.
+        rec.take();
+        right_click(cx, "message-1");
+        click(cx, "menu-open-window");
+        assert_eq!(cx.windows().len(), 3);
+        let mut windows = own_windows(&view, cx);
+        let (id, reader, own) = &mut windows[1];
+        assert_eq!(*id, second);
+        assert!(rec.take().contains(&Command::FetchBody(second)));
+        reader.read_with(own, |r, _| assert_eq!(r.state.body, BodyView::Loading(second)));
+        view.read_with(cx, |v, _| v.state.store().save_body(second, RAW_WITH_ATTACHMENT).unwrap());
+        rec.events.try_send(Event::BodyReady { message: second }).unwrap();
+        cx.run_until_parked();
+        reader.read_with(own, |r, _| assert!(matches!(&r.state.body, BodyView::Ready(i, _) if *i == second)));
+        view.read_with(cx, |v, _| assert!(matches!(&v.state.body, BodyView::Ready(i, _) if *i == second)));
+    }
+
+    #[gpui::test]
+    fn delete_in_the_own_window_closes_it_and_the_mail_leaves_the_list(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+        let (first, second) = view.read_with(cx, |v, _| (v.state.messages[0].id, v.state.messages[1].id));
+        double_click(cx, "message-0");
+        rec.take();
+        let mut windows = own_windows(&view, cx);
+        let (_, _, own) = &mut windows[0];
+        own.simulate_keystrokes("delete");
+        own.run_until_parked();
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![first])]);
+        assert_eq!(cx.windows().len(), 1, "the window of a deleted mail closes");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.messages.len(), 29, "the row is gone from the list at once");
+            assert_eq!(v.state.selected().unwrap().id, second, "the next mail is selected");
+            assert!(v.state.messages.iter().all(|m| m.id != first));
+        });
+
+        // Move does the same, from the own window's button.
+        double_click(cx, "message-0");
+        let mut windows = own_windows(&view, cx);
+        let (id, _, own) = windows.last_mut().unwrap();
+        assert_eq!(*id, second);
+        let archive = view
+            .read_with(cx, |v, _| v.state.accounts[0].folders.iter().find(|f| f.path == "Archive/2026").unwrap().id);
+        click(own, "move");
+        click(own, "move-to-Archive/2026");
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Move { messages: vec![second], to: archive }]);
+        assert_eq!(cx.windows().len(), 1);
+        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 28));
+    }
+
+    #[gpui::test]
+    fn a_mail_deleted_in_the_main_window_closes_its_own_window(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+        let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+        double_click(cx, "message-0");
+        assert_eq!(cx.windows().len(), 2);
+        cx.simulate_keystrokes("delete");
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![first])]);
+        // The engine does the work and says so; until then the window stays.
+        assert_eq!(cx.windows().len(), 2);
+        let (account, place) = view.read_with(cx, |v, _| {
+            let place = v.state.store().message_location(first).unwrap();
+            v.state.store().delete_uids(place.folder, &[place.uid]).unwrap();
+            (v.state.accounts[0].account.id, place)
+        });
+        assert_eq!(place.account, account);
+        rec.events.try_send(Event::Relocated { account, count: 1 }).unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1, "its mail is gone, so the window closes");
+        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 29));
+    }
+
+    #[gpui::test]
+    fn reply_and_flags_work_in_the_own_window_and_escape_closes_it(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+        let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+        view.read_with(cx, |v, _| v.state.store().save_body(first, RAW_WITH_ATTACHMENT).unwrap());
+        double_click(cx, "message-0");
+        let mut windows = own_windows(&view, cx);
+        let (_, reader, own) = &mut windows[0];
+        rec.take();
+
+        // A flag set in the own window shows in the list of the main window, through the engine's answer.
+        own.simulate_keystrokes("f");
+        assert!(rec.take().iter().any(|c| matches!(c, Command::SetFlags { message, change }
+            if *message == first && change.flagged == Some(true))));
+        let flags = Flags { seen: true, flagged: true, ..Default::default() };
+        rec.events.try_send(Event::FlagsUpdated { message: first, flags }).unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(v.state.messages[0].flags.flagged));
+        reader.read_with(own, |r, _| assert!(r.state.selected().unwrap().flags.flagged));
+
+        // Reply is written in the own window; the main window stays as it is.
+        own.simulate_keystrokes("ctrl-r");
+        let compose = compose_of(reader, own).expect("reply opened in the own window");
+        assert!(compose_of(&view, cx).is_none());
+        own.simulate_input("Thanks!");
+        own.simulate_keystrokes("ctrl-enter");
+        match &rec.take()[..] {
+            [Command::Send { draft, .. }] => {
+                assert_eq!(draft.replying_to, Some(first));
+                assert!(draft.body.starts_with("Thanks!"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(compose.read_with(own, |c, _| c.busy));
+        let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+        rec.events.try_send(Event::SendQueued { account, id: rustle_domain::OutboxId(1) }).unwrap();
+        cx.run_until_parked();
+        assert!(compose_of(reader, own).is_none(), "sent: the mail is shown again");
+        assert_eq!(cx.windows().len(), 2);
+
+        own.simulate_keystrokes("escape");
+        own.run_until_parked();
+        assert_eq!(cx.windows().len(), 1, "Esc closes the own window");
+        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 30, "the mail itself stays"));
+    }
+
+    #[gpui::test]
+    fn own_windows_follow_the_settings_and_close_with_the_main_window(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = dir.path().join("layout.json");
+        let (view, _rec, cx) = open_with_layout(cx, store_with_mail_and_trash(), LayoutFile(Some(layout.clone())));
+        double_click(cx, "message-0");
+        double_click(cx, "message-2");
+        assert_eq!(cx.windows().len(), 3);
+        let mut windows = own_windows(&view, cx);
+        view.update(cx, |v, cx| {
+            let mut s = v.settings.clone();
+            s.text_size = crate::settings::TextSize::Large;
+            s.ask_before_web_pictures = false;
+            v.apply_settings(s, cx);
+        });
+        cx.run_until_parked();
+        for (_, reader, own) in &mut windows {
+            reader.read_with(own, |r, _| {
+                assert_eq!(r.settings.text_size, crate::settings::TextSize::Large);
+                assert!(!r.state.ask_before_web_pictures);
+            });
+        }
+        // An own window never writes the layout file: only the main window does.
+        let (_, reader, own) = &mut windows[0];
+        own.simulate_resize(gpui::size(px(640.), px(480.)));
+        reader.read_with(own, |r, _| assert!(r.layout_file.0.is_none()));
+
+        // Closed with its X, the mail can be opened again.
+        own.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+        double_click(cx, "message-0");
+        assert_eq!(cx.windows().len(), 3);
+        assert_eq!(own_windows(&view, cx).len(), 2, "the closed window is forgotten");
+
+        view.update(cx, |v, cx| v.close_readers(cx));
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1, "they close together with the main window");
     }
 
     fn moves_and_deletes(rec: &crate::link::Recorder) -> Vec<Command> {

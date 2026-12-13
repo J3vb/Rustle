@@ -1,0 +1,247 @@
+//! A mail in its own window: double-click a row in the list, or right-click and pick
+//! "Open in its own window". The window shows that one mail with the same buttons as the
+//! reading pane. Only the main window listens to the engine; it passes every event on.
+
+use gpui::{Bounds, Context, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, px, size};
+use rustle_domain::MessageId;
+use rustle_engine::Event;
+use rustle_storage::Store;
+
+use super::*;
+
+impl MailView {
+    /// The view of a window that shows one mail. It has no folder list, saves no layout
+    /// or settings and shows no notices or reminders: the main window does all that.
+    /// `settings` are the main window's, so the text looks the same in both.
+    pub fn reader(
+        store: Store,
+        engine: EngineLink,
+        logs: LogBuffer,
+        message: MessageId,
+        settings: Settings,
+        main: WeakEntity<MailView>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::build(store, engine, logs, LayoutFile::default(), Some(message), cx);
+        let cmds = view.state.set_ask_before_web_pictures(settings.ask_before_web_pictures);
+        view.send_all(cmds);
+        view.settings = settings;
+        view.after_selection(None, cx);
+        view.main = Some(main);
+        view
+    }
+
+    /// Open a mail in its own window. A mail that already has one gets that window in front.
+    pub(super) fn pop_out(&mut self, message: MessageId, cx: &mut Context<Self>) {
+        if self.reader {
+            return;
+        }
+        self.readers.retain(|(_, w)| w.update(cx, |_, _, _| ()).is_ok());
+        if let Some((_, open)) = self.readers.iter().find(|(id, _)| *id == message)
+            && open.update(cx, |_, window, _| window.activate_window()).is_ok()
+        {
+            return;
+        }
+        let mail = match self.state.store().message_summary(message) {
+            Ok(Some(mail)) => mail,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::error!(error = %e, "could not read the mail for its own window");
+                return;
+            }
+        };
+        let subject = if mail.subject.trim().is_empty() { "(no subject)" } else { mail.subject.trim() };
+        let title: SharedString = format!("{subject} - Rustle").into();
+        let (store, engine) = (self.state.store().clone(), self.engine.commands_only());
+        let (logs, settings) = (self.logs.clone(), self.settings.clone());
+        let bounds = Bounds::centered(None, size(px(900.), px(720.)), cx);
+        // The window is made after this click is done, not in the middle of it.
+        cx.spawn(async move |this, cx| {
+            let main = this.clone();
+            let opened = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions { title: Some(title), ..Default::default() }),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let view = cx.new(|cx| MailView::reader(store, engine, logs, message, settings, main, cx));
+                    window.focus(&view.read(cx).focus_handle_clone(), cx);
+                    // Closed with the X in the middle of a reply: the reply is kept as a draft.
+                    let closing = view.downgrade();
+                    window.on_window_should_close(cx, move |_, cx| {
+                        let _ = closing.update(cx, |view, cx| view.keep_draft(cx));
+                        true
+                    });
+                    view
+                },
+            );
+            let opened = opened.await;
+            let _ = this.update(cx, |main, cx| {
+                match opened {
+                    Ok(window) => {
+                        tracing::info!(mail = message.0, "mail opened in its own window");
+                        main.readers.push((message, window));
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "could not open a window for the mail");
+                        main.state.status = Status::Error(format!("Could not open the window: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The main window passes an engine event on to every one-mail window that is still open.
+    pub(super) fn readers_see(&mut self, event: &Event, cx: &mut Context<Self>) {
+        self.readers.retain(|(_, w)| w.update(cx, |reader, window, cx| reader.reader_sees(event, window, cx)).is_ok());
+    }
+
+    /// New settings of the main window also count in the one-mail windows.
+    pub(super) fn readers_take_settings(&mut self, cx: &mut Context<Self>) {
+        let settings = self.settings.clone();
+        self.readers.retain(|(_, w)| {
+            let settings = settings.clone();
+            w.update(cx, |reader, _, cx| {
+                let cmds = reader.state.set_ask_before_web_pictures(settings.ask_before_web_pictures);
+                reader.send_all(cmds);
+                if let Some(compose) = &reader.compose {
+                    let line_px = settings.line_spacing.line_px();
+                    compose.update(cx, |v, cx| v.set_line_px(line_px, cx));
+                }
+                reader.settings = settings;
+                cx.notify();
+            })
+            .is_ok()
+        });
+    }
+
+    /// The main window closes: the one-mail windows go with it. A reply being written there is kept as a draft.
+    pub fn close_readers(&mut self, cx: &mut Context<Self>) {
+        for (_, w) in std::mem::take(&mut self.readers) {
+            let _ = w.update(cx, |reader, window, cx| {
+                reader.keep_draft(cx);
+                window.remove_window();
+            });
+        }
+    }
+
+    /// How many one-mail windows are open.
+    #[cfg(test)]
+    pub fn reader_windows(&self) -> Vec<(MessageId, gpui::WindowHandle<MailView>)> {
+        self.readers.clone()
+    }
+
+    fn keep_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(compose) = self.compose.clone() {
+            compose.update(cx, |c, cx| {
+                if !c.busy {
+                    c.save_draft(cx);
+                }
+            });
+        }
+    }
+
+    fn reader_sees(&mut self, event: &Event, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.apply_event(event);
+        // Not every event reads the list again, and this window must notice when its mail is gone.
+        self.state.look_for_single_again();
+        let cmds = self.state.take_pending();
+        self.send_all(cmds);
+        self.compose_sees(event, cx);
+        self.invite_sees(event);
+        if self.reader_is_done() {
+            window.remove_window();
+        }
+        cx.notify();
+    }
+
+    /// The mail was deleted or moved away (here or anywhere else) and no reply is being written.
+    fn reader_is_done(&self) -> bool {
+        self.reader && self.compose.is_none() && self.state.single_is_gone()
+    }
+
+    /// This window deleted or moved its mail: the main window takes the row off its list
+    /// at once, as it does after a delete of its own.
+    pub(super) fn tell_main_when_gone(&mut self, cx: &mut Context<Self>) {
+        if !self.reader || !self.state.single_is_gone() {
+            return;
+        }
+        let (Some(main), Some(id)) = (self.main.take(), self.state.single_id()) else { return };
+        cx.defer(move |cx| {
+            let _ = main.update(cx, |main, cx| {
+                if main.state.removed_elsewhere(&[id]) {
+                    main.after_selection(main.state.selected_message, cx);
+                }
+            });
+        });
+    }
+
+    /// Esc: close what is open on top; with nothing open, close the window.
+    fn reader_escape(&mut self, _: &CloseMenu, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() || std::mem::take(&mut self.move_menu) || self.text_sel.take().is_some() {
+            cx.notify();
+        } else if self.compose.is_none() {
+            window.remove_window();
+        }
+    }
+
+    pub(super) fn render_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if self.reader_is_done() {
+            window.remove_window();
+        }
+        let trouble = match &self.state.status {
+            Status::Error(text) => Some(text.clone()),
+            _ => None,
+        };
+        let main = div()
+            .key_context("MailView")
+            .track_focus(&self.focus)
+            .debug_selector(|| "reader".into())
+            .on_action(cx.listener(Self::toggle_read))
+            .on_action(cx.listener(Self::toggle_flag))
+            .on_action(cx.listener(Self::reply))
+            .on_action(cx.listener(Self::reply_all))
+            .on_action(cx.listener(Self::forward))
+            .on_action(cx.listener(Self::delete_message))
+            .on_action(cx.listener(Self::archive_message))
+            .on_action(cx.listener(Self::open_move_menu))
+            .on_action(cx.listener(Self::reader_escape))
+            .on_action(cx.listener(Self::copy_text))
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(Theme::bg())
+            .child(div().flex().flex_1().min_h_0().child(self.render_reading_pane(cx)))
+            .when_some(trouble, |d, text| {
+                d.child(
+                    div()
+                        .debug_selector(|| "reader-status".into())
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .h(scaled(STATUS_BAR_H))
+                        .px_3()
+                        .bg(Theme::bar())
+                        .border_t_1()
+                        .border_color(Theme::border())
+                        .font_family(Theme::mono_family())
+                        .text_xs()
+                        .text_color(Theme::muted())
+                        .child(div().text_color(Theme::error()).child("●"))
+                        .child(div().truncate().child(text)),
+                )
+            });
+        div()
+            .relative()
+            .size_full()
+            .font_family(self.font_family())
+            .text_color(Theme::text())
+            .child(main)
+            .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
+            .into_any_element()
+    }
+}
