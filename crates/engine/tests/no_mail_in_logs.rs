@@ -98,8 +98,15 @@ fn mail_content_never_reaches_the_logs() {
     assert!(entries.len() > 20, "logging was on: {} lines", entries.len());
     for entry in entries {
         let line = format!("{} {} {} {}", entry.target, entry.spans, entry.message, entry.fields);
-        for secret in [SUBJECT, TEXT, SENDER, REPLY_SUBJECT, REPLY_TEXT, RECIPIENT] {
-            assert!(!line.contains(secret), "a log line holds mail content ({secret}): {line}");
+        for (name, marker) in [
+            ("subject", SUBJECT),
+            ("text", TEXT),
+            ("sender", SENDER),
+            ("reply subject", REPLY_SUBJECT),
+            ("reply text", REPLY_TEXT),
+            ("recipient", RECIPIENT),
+        ] {
+            assert!(!line.contains(marker), "a {} line from {} holds the mail's {name}", entry.level, entry.target);
         }
     }
 }

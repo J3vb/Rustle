@@ -200,10 +200,8 @@ impl<'a> Vault<'a> {
         if password.chars().count() < MIN_PASSWORD_CHARS {
             return Err(VaultError::PasswordTooShort);
         }
-        let mut salt = [0u8; SALT_LEN];
-        let mut nonce = [0u8; NONCE_LEN];
-        aws_lc_rs::rand::fill(&mut salt).map_err(|_| VaultError::Crypto)?;
-        aws_lc_rs::rand::fill(&mut nonce).map_err(|_| VaultError::Crypto)?;
+        let salt: [u8; SALT_LEN] = random()?;
+        let nonce: [u8; NONCE_LEN] = random()?;
         let wrap = password_key(password, &salt, ARGON_MEMORY_KIB, ARGON_PASSES, ARGON_LANES)?;
         let mut data = Zeroizing::new(key.0.to_vec());
         sealing_key(&wrap)?
@@ -235,6 +233,12 @@ impl<'a> Vault<'a> {
         warn!("database key replaced; the old database cannot be read anymore");
         Ok(key)
     }
+}
+
+/// Fresh random bytes from the system's generator.
+fn random<const N: usize>() -> Result<[u8; N], VaultError> {
+    use aws_lc_rs::rand::{SystemRandom, generate};
+    Ok(generate::<[u8; N]>(&SystemRandom::new()).map_err(|_| VaultError::Crypto)?.expose())
 }
 
 fn password_key(
