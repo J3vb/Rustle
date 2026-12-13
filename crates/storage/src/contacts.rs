@@ -8,6 +8,26 @@ use tracing::instrument;
 
 use crate::{Result, Store};
 
+/// Someone for the contacts screen: from an address book, or only seen in mail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Person {
+    pub name: String,
+    /// Lower case, in the order the address book gives them.
+    pub emails: Vec<String>,
+    /// The account whose address book has this person. `None`: only seen in mail.
+    pub book: Option<AccountId>,
+    /// How much mail went back and forth: 3 per mail you sent them, 1 per mail they sent.
+    pub score: i64,
+}
+
+impl Person {
+    /// The name, or the first address when there is no name.
+    pub fn label(&self) -> &str {
+        let name = self.name.trim();
+        if name.is_empty() { self.emails.first().map(String::as_str).unwrap_or("") } else { name }
+    }
+}
+
 /// Most suggestions shown under a recipient field.
 pub const MAX_SUGGESTIONS: usize = 8;
 
@@ -58,6 +78,65 @@ impl Store {
             n += conn.execute("DELETE FROM contacts WHERE account_id = ?1 AND source = ?2", params![account.0, s])?;
         }
         Ok(n)
+    }
+
+    /// Everybody Rustle knows, sorted by name: the address books of all accounts,
+    /// then people only seen in mail. Someone in two address books with the same
+    /// name and addresses is listed once.
+    #[instrument(skip_all)]
+    pub fn list_people(&self) -> Result<Vec<Person>> {
+        let conn = self.conn();
+        let mut people: Vec<Person> = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT c.id, c.account_id, c.name, lower(e.email) FROM contacts c
+                 JOIN contact_emails e ON e.contact_id = c.id ORDER BY c.id, e.rowid",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut last: Option<i64> = None;
+            while let Some(r) = rows.next()? {
+                let (id, account, name, email): (i64, i64, String, String) =
+                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+                match people.last_mut() {
+                    Some(p) if last == Some(id) => {
+                        if !p.emails.contains(&email) {
+                            p.emails.push(email);
+                        }
+                    }
+                    _ => people.push(Person { name, emails: vec![email], book: Some(AccountId(account)), score: 0 }),
+                }
+                last = Some(id);
+            }
+        }
+        let mut seen: std::collections::HashSet<(String, Vec<String>)> = Default::default();
+        people.retain(|p| {
+            let mut emails = p.emails.clone();
+            emails.sort();
+            seen.insert((p.name.trim().to_lowercase(), emails))
+        });
+        // Address → place in `people`, to add the mail score and to skip them below.
+        let mut by_email: HashMap<String, usize> = HashMap::new();
+        for (ix, p) in people.iter().enumerate() {
+            for e in &p.emails {
+                by_email.entry(e.clone()).or_insert(ix);
+            }
+        }
+        let mut stmt = conn.prepare(
+            "SELECT lower(email), COALESCE(MAX(name), ''), SUM(score) FROM known_addresses
+              WHERE email LIKE '%@%' AND lower(email) NOT IN (SELECT lower(email) FROM accounts)
+              GROUP BY lower(email)",
+        )?;
+        let known = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (email, name, score) in known {
+            match by_email.get(&email) {
+                Some(ix) => people[*ix].score += score,
+                None => people.push(Person { name, emails: vec![email], book: None, score }),
+            }
+        }
+        people.sort_by_cached_key(|p| (p.label().to_lowercase(), p.emails.first().cloned().unwrap_or_default()));
+        Ok(people)
     }
 
     pub fn contact_count(&self, account: AccountId) -> Result<usize> {

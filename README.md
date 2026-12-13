@@ -11,7 +11,7 @@
 
 A fast desktop email client for Windows, written in Rust with [GPUI](https://www.gpui.rs/) (the UI framework behind the Zed editor).
 
-Status: early but usable. Add Gmail, Outlook or any IMAP/SMTP account in the app. Read your mail with pictures and attachments, write, reply and forward, mark read or flagged, move, delete and search. See your Gmail, Outlook and CalDAV calendars by month or by week, and add, change or delete events. While you type a recipient, Rustle suggests addresses from your Gmail, Outlook or CardDAV contacts and from mail you sent and received. Spam filtering comes later.
+Status: early but usable. Add Gmail, Outlook or any IMAP/SMTP account in the app. Read your mail with pictures and attachments, write, reply and forward, mark read or flagged, move, delete and search. See your Gmail, Outlook and CalDAV calendars by month or by week, and add, change or delete events. While you type a recipient, Rustle suggests addresses from your Gmail, Outlook or CardDAV contacts and from mail you sent and received. The Contacts screen lists those people. Spam filtering comes later.
 
 ## Try it
 
@@ -58,6 +58,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | A | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
 | Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Results come a moment after you stop typing. Enter or ↓ goes to the results at once, Esc clears. |
+| Ctrl+1 / Ctrl+2 / Ctrl+3 | the Mail, Calendar and Contacts screen |
 | Ctrl+, | settings |
 | Ctrl+` | show or hide the activity log |
 | Ctrl+Q | quit |
@@ -75,6 +76,8 @@ Calendar: **Month** and **Week** at the top (or the keys M and W) switch the vie
 Reminders: an event that has a reminder (set in Google Calendar, Outlook, your phone or any CalDAV program) shows a Windows notification and a line at the top of the Rustle window, at the moment the event asks for, for example 15 minutes before. **Snooze 10 min** hides it for ten minutes, **Dismiss** takes it away for good, **Show in calendar** opens that day. A click on the notification opens the day too; its buttons snooze or dismiss without opening Rustle. A reminder you did not dismiss leaves by itself when the event is over. Rustle must be running to remind you. Settings has a switch to turn reminders off. Rustle cannot set a reminder on an event yet.
 
 Invitations: a mail with a meeting invitation shows a card above the text: who invites you, to what, when (in your own time zone) and where. **Accept**, **Maybe** and **Decline** send your answer to the organizer by mail, in the form calendar programs understand, so it shows up in their Outlook, Google Calendar or other calendar. The card remembers your answer (a check mark on the button); press another button to change it. If the organizer changes the meeting, the card asks again. A cancellation and somebody's answer to your own invitation get a card too, without buttons. When the meeting is in one of your calendars, the card has a link to that day. Rustle does not put the meeting in your calendar itself and does not change your answer there: Gmail, Outlook and most other servers add an invitation to your calendar on their own.
+
+Contacts: the **Contacts** tab at the top (Ctrl+3) lists the people in your Gmail, Outlook and CardDAV address books. **From mail** lists people you only know from mail, the ones you mail with most first; **Everybody** shows both. Just type to search by name or address; ↑ ↓ move through the list and Enter writes a mail to the selected person. On the right, every address has **Write mail**, **Show mail** (the mail that went back and forth with that address) and **Copy address**. The screen only shows: names and addresses are changed in the address book itself (Google, Outlook or your CardDAV server), and Rustle picks up the change at the next sync.
 
 Right-click: a message (or a selection of several) gives a menu with reply, forward, mark read, flag, archive, spam, move and delete. A folder gives **Mark all read**, **New folder inside…**, **Rename…** and **Delete…**. An account name gives **New folder…** and **Sync now**. Esc or a click next to the menu closes it.
 
