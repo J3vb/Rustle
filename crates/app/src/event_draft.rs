@@ -2,7 +2,7 @@
 //! No GPUI types, so it is tested with plain unit tests.
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
-use rustle_calendar::{DisplayZone, EventFields, Occurrence, When};
+use rustle_calendar::{DisplayZone, EventFields, Occurrence, ReminderChoice, When};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FormValues {
@@ -14,6 +14,31 @@ pub struct FormValues {
     pub all_day: bool,
     pub location: String,
     pub notes: String,
+    /// Minutes before the start; `None` is no reminder.
+    pub reminder: Option<u32>,
+    /// What the event had when the form opened. Saving the same choice
+    /// leaves the event's reminders alone. `None` for a new event.
+    pub reminder_was: Option<Option<u32>>,
+}
+
+/// The choices the form offers, in minutes before the start.
+pub const REMINDER_CHOICES: [u32; 6] = [0, 5, 15, 30, 60, 1440];
+
+/// "At the start", "15 minutes before", "1 hour before", "2 days before".
+pub fn reminder_label(minutes: u32) -> String {
+    let count = |n: u32, unit: &str| format!("{n} {unit}{} before", if n == 1 { "" } else { "s" });
+    match minutes {
+        0 => "At the start".to_string(),
+        m if m.is_multiple_of(1440) => count(m / 1440, "day"),
+        m if m.is_multiple_of(60) => count(m / 60, "hour"),
+        m => count(m, "minute"),
+    }
+}
+
+/// The reminder closest to the start, as minutes before it.
+fn reminder_of(o: &Occurrence) -> Option<u32> {
+    let at = o.reminders.iter().filter(|r| **r <= o.start).max()?;
+    u32::try_from((o.start - *at).num_minutes()).ok()
 }
 
 pub fn show_date(d: NaiveDate) -> String {
@@ -90,6 +115,8 @@ impl FormValues {
             all_day: o.all_day,
             location: o.location.clone(),
             notes: o.description.clone(),
+            reminder: reminder_of(o),
+            reminder_was: Some(reminder_of(o)),
         }
     }
 
@@ -130,6 +157,11 @@ impl FormValues {
             location: self.location.trim().to_string(),
             description: self.notes.trim_end().to_string(),
             when,
+            reminder: match self.reminder {
+                same if self.reminder_was == Some(same) => ReminderChoice::Keep,
+                Some(minutes) => ReminderChoice::Before(minutes),
+                None => ReminderChoice::Off,
+            },
         })
     }
 }
@@ -238,6 +270,68 @@ mod tests {
         let f = v.to_fields(&BRUSSELS, d(2026, 12, 12)).unwrap();
         assert_eq!(f.when, When::AllDay { start: d(2026, 12, 24), end: d(2026, 12, 27) });
         assert_eq!(f.description, "Line one\nLine two");
+    }
+
+    #[test]
+    fn the_reminder_is_only_sent_when_it_was_changed() {
+        let today = d(2026, 12, 12);
+        let start = d(2026, 12, 15).and_hms_opt(9, 0, 0).unwrap();
+        let event = |reminders: Vec<NaiveDateTime>| Occurrence {
+            uid: "1".into(),
+            summary: "Dentist".into(),
+            location: String::new(),
+            description: String::new(),
+            start,
+            end: start + Duration::hours(1),
+            all_day: false,
+            reminders,
+        };
+        let choice = |v: &FormValues| v.to_fields(&BRUSSELS, today).unwrap().reminder;
+
+        // A new event: what the form shows is what is sent.
+        let mut new = FormValues {
+            title: "x".into(),
+            ..FormValues::for_new(d(2026, 12, 15), today.and_hms_opt(8, 0, 0).unwrap())
+        };
+        assert_eq!((new.reminder, choice(&new)), (None, ReminderChoice::Off));
+        new.reminder = Some(15);
+        assert_eq!(choice(&new), ReminderChoice::Before(15));
+
+        // An event with two reminders shows the one closest to the start.
+        let mut v = FormValues::for_event(&event(vec![start - Duration::days(1), start - Duration::minutes(10)]));
+        assert_eq!(v.reminder, Some(10));
+        assert_eq!(choice(&v), ReminderChoice::Keep, "untouched: both reminders stay");
+        v.reminder = Some(30);
+        assert_eq!(choice(&v), ReminderChoice::Before(30));
+        v.reminder = None;
+        assert_eq!(choice(&v), ReminderChoice::Off);
+        v.reminder = Some(10);
+        assert_eq!(choice(&v), ReminderChoice::Keep, "back to what it was");
+
+        let mut none = FormValues::for_event(&event(Vec::new()));
+        assert_eq!((none.reminder, choice(&none)), (None, ReminderChoice::Keep));
+        none.reminder = Some(0);
+        assert_eq!(choice(&none), ReminderChoice::Before(0));
+    }
+
+    #[test]
+    fn reminder_choices_read_plainly() {
+        let labels: Vec<String> = REMINDER_CHOICES.iter().map(|m| reminder_label(*m)).collect();
+        assert_eq!(
+            labels,
+            [
+                "At the start",
+                "5 minutes before",
+                "15 minutes before",
+                "30 minutes before",
+                "1 hour before",
+                "1 day before"
+            ]
+        );
+        assert_eq!(reminder_label(10), "10 minutes before");
+        assert_eq!(reminder_label(120), "2 hours before");
+        assert_eq!(reminder_label(90), "90 minutes before");
+        assert_eq!(reminder_label(2880), "2 days before");
     }
 
     #[test]

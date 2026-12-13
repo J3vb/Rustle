@@ -12,7 +12,7 @@ use rustle_engine::{Command, EventDraft};
 
 use crate::account_form::button;
 use crate::calendar_state::DayEvent;
-use crate::event_draft::{FormValues, now_in};
+use crate::event_draft::{FormValues, REMINDER_CHOICES, now_in, reminder_label};
 use crate::input::{Changed, TextInput};
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
@@ -63,6 +63,9 @@ pub struct EventForm {
     location: Entity<TextInput>,
     notes: Entity<TextArea>,
     pub all_day: bool,
+    /// Minutes before the start; `None` is no reminder.
+    pub reminder: Option<u32>,
+    reminder_was: Option<Option<u32>>,
     pub busy: bool,
     pub error: Option<String>,
     confirm_delete: bool,
@@ -133,6 +136,8 @@ impl EventForm {
             location,
             notes,
             all_day: values.all_day,
+            reminder: values.reminder,
+            reminder_was: values.reminder_was,
             busy: false,
             error: None,
             confirm_delete: false,
@@ -160,6 +165,8 @@ impl EventForm {
             all_day: self.all_day,
             location: t(&self.location),
             notes: self.notes.read(cx).text().to_string(),
+            reminder: self.reminder,
+            reminder_was: self.reminder_was,
         }
     }
 
@@ -175,6 +182,42 @@ impl EventForm {
             self.error = None;
             cx.notify();
         }
+    }
+
+    pub fn set_reminder(&mut self, reminder: Option<u32>, cx: &mut Context<Self>) {
+        self.reminder = reminder;
+        self.error = None;
+        self.confirm_delete = false;
+        cx.notify();
+    }
+
+    /// The usual choices, plus the event's own when it is another one.
+    fn reminder_choices(&self) -> Vec<Option<u32>> {
+        let mut minutes: Vec<u32> = REMINDER_CHOICES.to_vec();
+        for own in [self.reminder_was.flatten(), self.reminder].into_iter().flatten() {
+            if !minutes.contains(&own) {
+                minutes.push(own);
+            }
+        }
+        minutes.sort_unstable();
+        std::iter::once(None).chain(minutes.into_iter().map(Some)).collect()
+    }
+
+    fn render_reminder(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut chips = div().flex().flex_wrap().gap(px(6.));
+        for choice in self.reminder_choices() {
+            let chosen = choice == self.reminder;
+            let (key, text) = match choice {
+                None => ("none".to_string(), "None".to_string()),
+                Some(m) => (m.to_string(), reminder_label(m)),
+            };
+            chips = chips.child(
+                chip(SharedString::from(format!("event-reminder-{key}")), chosen)
+                    .child(text)
+                    .on_click(cx.listener(move |t, _, _, cx| t.set_reminder(choice, cx))),
+            );
+        }
+        chips
     }
 
     pub fn set_calendar(&mut self, calendar: CalendarId, cx: &mut Context<Self>) {
@@ -301,6 +344,26 @@ impl EventForm {
     }
 }
 
+/// A choice in a row of choices. `name` is also its test selector.
+fn chip(name: SharedString, chosen: bool) -> gpui::Stateful<gpui::Div> {
+    let selector = name.to_string();
+    div()
+        .id(name)
+        .debug_selector(move || selector)
+        .h(scaled(26.))
+        .px_3()
+        .flex()
+        .items_center()
+        .rounded(px(4.))
+        .border_1()
+        .text_xs()
+        .cursor_pointer()
+        .when(chosen, |d| d.border_color(Theme::accent()).bg(Theme::accent_soft()).text_color(Theme::bright()))
+        .when(!chosen, |d| {
+            d.border_color(Theme::input_border()).text_color(Theme::muted()).hover(|s| s.bg(Theme::hover()))
+        })
+}
+
 fn label(text: &'static str, field: impl IntoElement) -> impl IntoElement {
     div().flex().flex_col().gap_1().text_xs().text_color(Theme::muted()).child(text).child(field)
 }
@@ -323,6 +386,7 @@ impl Render for EventForm {
             .text_sm()
             .child(label("Title", self.title.clone()))
             .child(self.render_times(cx))
+            .child(label("Reminder", self.render_reminder(cx)))
             .child(label("Location", self.location.clone()))
             .child(label("Notes", div().h(scaled(90.)).child(self.notes.clone())));
 
@@ -332,25 +396,7 @@ impl Render for EventForm {
                 let chosen = cal.id == self.calendar;
                 let id = cal.id;
                 chips = chips.child(
-                    div()
-                        .id(("event-calendar", ix))
-                        .debug_selector(move || format!("event-calendar-{ix}"))
-                        .h(scaled(26.))
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .rounded(px(4.))
-                        .border_1()
-                        .text_xs()
-                        .cursor_pointer()
-                        .when(chosen, |d| {
-                            d.border_color(Theme::accent()).bg(Theme::accent_soft()).text_color(Theme::bright())
-                        })
-                        .when(!chosen, |d| {
-                            d.border_color(Theme::input_border())
-                                .text_color(Theme::muted())
-                                .hover(|s| s.bg(Theme::hover()))
-                        })
+                    chip(SharedString::from(format!("event-calendar-{ix}")), chosen)
                         .child(cal.name.clone())
                         .on_click(cx.listener(move |t, _, _, cx| t.set_calendar(id, cx))),
                 );

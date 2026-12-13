@@ -9,4 +9,4 @@ mod write;
 pub use ics::{Alarm, Attendee, EventTime, PartStat, Person, VEvent, parse};
 pub use invite::{Answer, Invite, Method, read_invite, reply_ics};
 pub use recur::{DisplayZone, Occurrence, expand};
-pub use write::{EventFields, When, new_event_ics, update_event_ics};
+pub use write::{EventFields, ReminderChoice, When, new_event_ics, update_event_ics};

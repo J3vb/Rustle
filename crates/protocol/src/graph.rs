@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::ProtocolError;
 use crate::caldav::{DavObject, RemoteCalendar};
-use rustle_calendar::{EventFields, When};
+use rustle_calendar::{EventFields, ReminderChoice, When};
 
 pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Graph pages are followed at most this many times per list.
@@ -276,6 +276,14 @@ pub fn event_json(f: &EventFields, times: bool) -> Value {
         json["end"] = serde_json::json!({"dateTime": end, "timeZone": "UTC"});
         json["isAllDay"] = Value::Bool(all_day);
     }
+    match f.reminder {
+        ReminderChoice::Keep => {}
+        ReminderChoice::Off => json["isReminderOn"] = Value::Bool(false),
+        ReminderChoice::Before(minutes) => {
+            json["isReminderOn"] = Value::Bool(true);
+            json["reminderMinutesBeforeStart"] = Value::from(minutes);
+        }
+    }
     json
 }
 
@@ -388,6 +396,28 @@ mod tests {
         assert!(ics.contains("SUMMARY:Dentist\r\n"));
         assert!(event_to_ics(&event(true, 0)).unwrap().contains("TRIGGER:PT0S\r\n"), "at the start itself");
         assert!(!event_to_ics(&event(false, 15)).unwrap().contains("VALARM"), "switched off in Outlook");
+    }
+
+    #[test]
+    fn a_reminder_chosen_in_rustle_is_sent_to_outlook() {
+        use chrono::TimeZone;
+        let fields = |reminder| EventFields {
+            summary: "Dentist".into(),
+            location: String::new(),
+            description: String::new(),
+            when: When::Timed {
+                start: chrono::Utc.with_ymd_and_hms(2026, 12, 14, 8, 30, 0).unwrap(),
+                end: chrono::Utc.with_ymd_and_hms(2026, 12, 14, 9, 0, 0).unwrap(),
+            },
+            reminder,
+        };
+        let on = event_json(&fields(ReminderChoice::Before(30)), false);
+        assert_eq!((on["isReminderOn"].as_bool(), on["reminderMinutesBeforeStart"].as_i64()), (Some(true), Some(30)));
+        let off = event_json(&fields(ReminderChoice::Off), true);
+        assert_eq!(off["isReminderOn"].as_bool(), Some(false));
+        assert!(off.get("reminderMinutesBeforeStart").is_none());
+        let keep = event_json(&fields(ReminderChoice::Keep), true);
+        assert!(keep.get("isReminderOn").is_none(), "not mentioned, so Outlook keeps what it has");
     }
 
     #[test]
