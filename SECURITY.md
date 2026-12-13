@@ -17,4 +17,14 @@ Rustle is in early alpha. Only the latest `main` gets fixes.
 
 - Passwords and OAuth tokens go to Windows Credential Manager, never to disk or log files.
 - OAuth client settings live in `%APPDATA%\Rustle\config\oauth_clients.toml`, outside the repo.
-- Mail is cached in a local SQLite database under `%LOCALAPPDATA%\Rustle\`.
+- Mail is cached in a local database under `%LOCALAPPDATA%\Rustle\`. The whole file is encrypted (SQLCipher, AES-256): headers, bodies, pictures, attachments, the search index, drafts and the outbox. Its key is in Credential Manager, optionally locked with an unlock password (Settings).
+- Log files never hold mail content (subjects, text, addresses of other people); a test checks this.
+
+## What the encryption protects, and what not
+
+- Protects: a stolen or lost PC, a copied Rustle folder, a backup of it, and (with an unlock password) someone who signs in to your Windows account while Rustle is closed.
+- Does not protect: malware running as you while Rustle is open and unlocked. It can read the screen and the app's memory, like with any mail program.
+- Without an unlock password, anyone who can sign in to your Windows account can open Rustle and read the mail.
+- Account passwords and sign-in tokens are in Credential Manager, not behind the unlock password. Someone who can run programs as you can use them to fetch mail from the server.
+- When an old unencrypted database is converted, the old file is overwritten with zeros and deleted. An SSD can still keep old copies of those blocks; full-disk encryption (BitLocker or Windows "Device encryption") covers that.
+- Attachments you open or save are written to the folder you chose, unencrypted, like any download.

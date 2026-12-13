@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 rustle-domain.workspace = true
+rustle-storage.workspace = true
 async-trait.workspace = true
 keyring.workspace = true
 oauth2.workspace = true

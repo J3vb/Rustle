@@ -1,5 +1,146 @@
 use super::*;
 
+fn test_key() -> DbKey {
+    DbKey::from_bytes([7; vault::KEY_LEN])
+}
+
+fn file_contains(path: &Path, needle: &[u8]) -> bool {
+    std::fs::read(path).map(|b| b.windows(needle.len()).any(|w| w == needle)).unwrap_or(false)
+}
+
+/// Every file next to the database (db, -wal, -shm, leftovers).
+fn files_beside(path: &Path) -> Vec<std::path::PathBuf> {
+    let dir = path.parent().unwrap();
+    std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect()
+}
+
+const MARKER: &str = "Zebra-quartz-7781 secret subject";
+
+fn store_with_marker(store: &Store) {
+    let acc = store.insert_account(&sample_config("me@example.com")).unwrap();
+    let f = store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    let mut m = msg(1, 1_700_000_000, false);
+    m.subject = MARKER.into();
+    store.upsert_messages(f, &[m]).unwrap();
+}
+
+#[test]
+fn the_database_file_holds_no_readable_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rustle.db");
+    {
+        let store = Store::open(&path, &test_key()).unwrap();
+        store_with_marker(&store);
+        assert!(store.is_encrypted().unwrap());
+        assert_eq!(store.search(MARKER, 10).unwrap().len(), 1, "search still works");
+        for f in files_beside(&path) {
+            assert!(!file_contains(&f, MARKER.as_bytes()), "{} holds the subject in plain text", f.display());
+        }
+    }
+    assert!(!encrypt::is_plain_database(&path));
+    for f in files_beside(&path) {
+        assert!(!file_contains(&f, MARKER.as_bytes()), "{} holds the subject after closing", f.display());
+    }
+    let again = Store::open(&path, &test_key()).unwrap();
+    assert_eq!(again.search(MARKER, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn another_key_cannot_open_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rustle.db");
+    store_with_marker(&Store::open(&path, &test_key()).unwrap());
+    let other = DbKey::from_bytes([8; vault::KEY_LEN]);
+    assert!(matches!(Store::open(&path, &other), Err(StoreError::WrongKey)));
+}
+
+/// An unencrypted database from an older Rustle, made with the key left out.
+fn make_plain_database(path: &Path) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+    let mut conn = conn;
+    migrate(&mut conn).unwrap();
+    let store = Store { conn: Arc::new(Mutex::new(conn)) };
+    store_with_marker(&store);
+    store.save_draft_for_test();
+}
+
+impl Store {
+    fn save_draft_for_test(&self) {
+        self.conn().execute("INSERT INTO drafts (account_id, data, updated_at) VALUES (1, ?1, 0)", [MARKER]).unwrap();
+    }
+}
+
+#[test]
+fn an_old_unencrypted_database_is_encrypted_and_the_plain_file_wiped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rustle.db");
+    make_plain_database(&path);
+    assert!(encrypt::is_plain_database(&path));
+    assert!(
+        file_contains(&path, MARKER.as_bytes()) || file_contains(&dir.path().join("rustle.db-wal"), MARKER.as_bytes())
+    );
+    let version_before = MIGRATIONS.len() as u32;
+
+    let store = Store::open(&path, &test_key()).unwrap();
+    assert!(store.is_encrypted().unwrap());
+    assert_eq!(store.schema_version().unwrap(), version_before, "schema version kept");
+    assert_eq!(store.search(MARKER, 10).unwrap().len(), 1, "mail and search index kept");
+    let drafts: i64 = store.conn().query_row("SELECT count(*) FROM drafts", [], |r| r.get(0)).unwrap();
+    assert_eq!(drafts, 1, "drafts kept");
+    drop(store);
+
+    let names: Vec<String> =
+        files_beside(&path).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert!(!names.iter().any(|n| n.contains("wiping") || n.contains("encrypting")), "leftovers: {names:?}");
+    for f in files_beside(&path) {
+        assert!(!file_contains(&f, MARKER.as_bytes()), "{} still holds plain mail", f.display());
+    }
+}
+
+#[test]
+fn an_encryption_cut_off_midway_is_finished_on_the_next_start() {
+    // Cut off after the old file was moved aside, before the copy took its place.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rustle.db");
+    make_plain_database(&path);
+    let store = Store::open(&path, &test_key()).unwrap();
+    drop(store);
+    std::fs::rename(&path, dir.path().join("rustle.db.encrypting")).unwrap();
+    make_plain_database(&dir.path().join("rustle.db.wiping"));
+
+    let store = Store::open(&path, &test_key()).unwrap();
+    assert_eq!(store.search(MARKER, 10).unwrap().len(), 1);
+    drop(store);
+    assert!(!dir.path().join("rustle.db.wiping").exists());
+    assert!(!dir.path().join("rustle.db.encrypting").exists());
+    for f in files_beside(&path) {
+        assert!(!file_contains(&f, MARKER.as_bytes()), "{} still holds plain mail", f.display());
+    }
+}
+
+#[test]
+fn a_half_made_copy_is_thrown_away_and_made_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rustle.db");
+    make_plain_database(&path);
+    std::fs::write(dir.path().join("rustle.db.encrypting"), b"half a copy").unwrap();
+    let store = Store::open(&path, &test_key()).unwrap();
+    assert_eq!(store.search(MARKER, 10).unwrap().len(), 1);
+    assert!(!dir.path().join("rustle.db.encrypting").exists());
+}
+
+#[test]
+fn wipe_overwrites_before_deleting() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("f");
+    std::fs::write(&p, MARKER).unwrap();
+    encrypt::wipe_file(&p).unwrap();
+    assert!(!p.exists());
+    encrypt::wipe_file(&p).unwrap();
+}
+
 fn sample_config(email: &str) -> AccountConfig {
     AccountConfig {
         display_name: "Test".into(),
@@ -45,10 +186,10 @@ fn reopening_a_file_db_does_not_rerun_migrations() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rustle.db");
     {
-        let s = Store::open(&path).unwrap();
+        let s = Store::open(&path, &test_key()).unwrap();
         s.insert_account(&sample_config("a@example.com")).unwrap();
     }
-    let s = Store::open(&path).unwrap();
+    let s = Store::open(&path, &test_key()).unwrap();
     assert_eq!(s.list_accounts().unwrap().len(), 1);
     assert_eq!(s.schema_version().unwrap(), MIGRATIONS.len() as u32);
 }
@@ -221,8 +362,8 @@ fn delete_uids_removes_only_those() {
 fn two_stores_on_same_file_see_each_others_writes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rustle.db");
-    let writer = Store::open(&path).unwrap();
-    let reader = Store::open(&path).unwrap();
+    let writer = Store::open(&path, &test_key()).unwrap();
+    let reader = Store::open(&path, &test_key()).unwrap();
     writer.insert_account(&sample_config("a@example.com")).unwrap();
     assert_eq!(reader.list_accounts().unwrap().len(), 1);
 }
@@ -455,7 +596,7 @@ fn upgrading_an_existing_database_indexes_old_mail() {
         .unwrap();
         tx.commit().unwrap();
     }
-    let store = Store::open(&path).unwrap();
+    let store = Store::open(&path, &test_key()).unwrap();
     assert_eq!(store.search("pakket", 10).unwrap().len(), 1);
     assert_eq!(store.unindexed_bodies(10).unwrap().len(), 1, "old bodies wait for the engine to index them");
 }
@@ -555,8 +696,8 @@ fn folder_counts_are_still_right_with_the_index() {
 fn a_second_connection_reads_while_the_first_is_writing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rustle.db");
-    let engine = Store::open(&path).unwrap();
-    let window = Store::open(&path).unwrap();
+    let engine = Store::open(&path, &test_key()).unwrap();
+    let window = Store::open(&path, &test_key()).unwrap();
     assert!(!engine.same_connection(&window));
     assert!(engine.same_connection(&engine.clone()));
 
@@ -584,8 +725,8 @@ fn a_second_connection_reads_while_the_first_is_writing() {
 fn writes_from_two_connections_do_not_trip_over_each_other() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rustle.db");
-    let a = Store::open(&path).unwrap();
-    let b = Store::open(&path).unwrap();
+    let a = Store::open(&path, &test_key()).unwrap();
+    let b = Store::open(&path, &test_key()).unwrap();
     let acc = a.insert_account(&sample_config("me@example.com")).unwrap();
     let inbox = a.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
     for round in 0..20u32 {
@@ -817,7 +958,7 @@ fn upgrading_keeps_mail_and_leaves_folders_to_be_checked_for_paperclips() {
         .unwrap();
         tx.commit().unwrap();
     }
-    let store = Store::open(&path).unwrap();
+    let store = Store::open(&path, &test_key()).unwrap();
     let listed = store.list_messages(FolderId(1), 10, 0).unwrap();
     assert_eq!(listed.len(), 1);
     assert!(!listed[0].has_attachments);
@@ -943,7 +1084,7 @@ fn upgrading_fills_the_known_addresses_from_the_mail_already_stored() {
         .unwrap();
         tx.commit().unwrap();
     }
-    let store = Store::open(&path).unwrap();
+    let store = Store::open(&path, &test_key()).unwrap();
     let found = store.suggest_addresses("a").unwrap();
     let got: Vec<(&str, Option<&str>)> = found.iter().map(|a| (a.email.as_str(), a.name.as_deref())).collect();
     assert_eq!(got, [("anna@example.org", Some("Anna Peeters")), ("news@shop.example", Some("Shop"))]);
@@ -1093,7 +1234,7 @@ fn upgrading_leaves_stored_mail_alone_until_its_folder_is_linked_once() {
         .unwrap();
         tx.commit().unwrap();
     }
-    let store = Store::open(&path).unwrap();
+    let store = Store::open(&path, &test_key()).unwrap();
     let inbox = FolderId(1);
     let before = threads(&store, inbox);
     assert_eq!(before.len(), 3);
@@ -1363,4 +1504,76 @@ fn address_book_entries_of_the_same_person_are_joined_and_nothing_is_lost() {
     assert_eq!(people[1].books, vec![acc, other]);
     // The entries themselves are untouched: this is only how the list is shown.
     assert_eq!(store.contact_count(acc).unwrap() + store.contact_count(other).unwrap(), 10);
+}
+
+#[test]
+fn sqlcipher_uses_the_aws_lc_provider() {
+    let store = Store::open_in_memory_encrypted_for_test();
+    let provider: String = store.conn().query_row("PRAGMA cipher_provider", [], |r| r.get(0)).unwrap();
+    assert_eq!(provider, "aws-lc");
+}
+
+impl Store {
+    fn open_in_memory_encrypted_for_test() -> Store {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!("PRAGMA key = {};", test_key().sql_literal().as_str())).unwrap();
+        Store::init(conn).unwrap()
+    }
+
+    fn open_plain_for_speed_check(path: &Path) -> Store {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        Store::init(conn).unwrap()
+    }
+}
+
+/// Speed check, plain against encrypted. Run with
+/// `cargo test -p rustle-storage --release speed_check -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn speed_check() {
+    use std::time::Instant;
+    const N: u32 = 20_000;
+    let body = "Hello, here is the agenda for next week. ".repeat(60);
+    let run = |store: Store, label: &str| {
+        let acc = store.insert_account(&sample_config("me@example.com")).unwrap();
+        let f = store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let t = Instant::now();
+        for chunk in (1..=N).collect::<Vec<_>>().chunks(500) {
+            let msgs: Vec<_> = chunk.iter().map(|&u| msg(u, 1_700_000_000 + u as i64, u % 3 == 0)).collect();
+            store.upsert_messages(f, &msgs).unwrap();
+        }
+        let insert = t.elapsed();
+        let ids: Vec<MessageId> = store.list_messages(f, 2000, 0).unwrap().iter().map(|m| m.id).collect();
+        let t = Instant::now();
+        for id in &ids {
+            store.index_body_text(*id, &format!("{body} invoice {}", id.0)).unwrap();
+        }
+        let index = t.elapsed();
+        let t = Instant::now();
+        for page in 0..50 {
+            store.list_messages(f, 100, page * 100).unwrap();
+        }
+        let list = t.elapsed();
+        let t = Instant::now();
+        for q in ["agenda", "invoice", "Subject 1999", "nothing-here", "week"] {
+            for _ in 0..20 {
+                store.search(q, 200).unwrap();
+            }
+        }
+        let search = t.elapsed();
+        println!(
+            "{label:>9}: insert {N} headers {:>5} ms | index 2000 bodies {:>5} ms | 50 pages of the list {:>4} ms | 100 searches {:>5} ms",
+            insert.as_millis(),
+            index.as_millis(),
+            list.as_millis(),
+            search.as_millis()
+        );
+    };
+    let dir = tempfile::tempdir().unwrap();
+    run(Store::open_plain_for_speed_check(&dir.path().join("plain.db")), "plain");
+    run(Store::open(dir.path().join("enc.db"), &test_key()).unwrap(), "encrypted");
+    let t = Instant::now();
+    drop(Store::open(dir.path().join("enc.db"), &test_key()).unwrap());
+    println!("open encrypted database: {} ms", t.elapsed().as_millis());
 }

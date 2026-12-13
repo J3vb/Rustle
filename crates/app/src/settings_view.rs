@@ -19,6 +19,8 @@ pub enum SettingsEvent {
     Changed(Settings),
     /// Empty the list of senders whose web pictures always show.
     ForgetPictureSenders,
+    /// Open the unlock password dialog.
+    Password(crate::lock::PasswordAsk),
     /// Forget the order the user gave the folders.
     StandardFolderOrder,
     /// Forget the order the user gave the accounts.
@@ -44,6 +46,8 @@ pub struct SettingsView {
     fonts: Vec<String>,
     /// How many senders are on the "always show pictures" list.
     picture_senders: usize,
+    /// `Some(password set?)` when the mail is encrypted (not in the demo).
+    lock: Option<bool>,
     /// The folders are in an order the user chose.
     pub own_folder_order: bool,
     /// The accounts are in an order the user chose.
@@ -63,10 +67,16 @@ impl SettingsView {
             settings,
             fonts,
             picture_senders,
+            lock: None,
             own_folder_order: false,
             own_account_order: false,
             focus: cx.focus_handle(),
         }
+    }
+
+    pub fn with_lock(mut self, password_set: Option<bool>) -> Self {
+        self.lock = password_set;
+        self
     }
 
     fn forget_picture_senders(&mut self, cx: &mut Context<Self>) {
@@ -228,6 +238,30 @@ impl Render for SettingsView {
             );
         }
 
+        let lock = self.lock.map(|password_set| {
+            use crate::lock::PasswordAsk;
+            let ask = |id: &str, label: &'static str, ask: PasswordAsk| {
+                chip(id.into(), label, false)
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(SettingsEvent::Password(ask))))
+            };
+            let (help, chips) = if password_set {
+                (
+                    "Your mail on this PC is encrypted and locked with your password. Rustle asks for it at every start.",
+                    vec![
+                        ask("password-change", "Change password", PasswordAsk::Change),
+                        ask("password-remove", "Remove password", PasswordAsk::Remove),
+                    ],
+                )
+            } else {
+                (
+                    "Your mail on this PC is encrypted. The key is kept in Windows, so anyone who can sign in to \
+                     your Windows account can open it. A password locks it for them too.",
+                    vec![ask("password-set", "Set an unlock password", PasswordAsk::Set)],
+                )
+            };
+            row("Unlock password", help, chips)
+        });
+
         let sample = div()
             .debug_selector(|| "settings-sample".into())
             .p_3()
@@ -326,7 +360,8 @@ impl Render for SettingsView {
                         "A sender can see that you opened a message when it loads pictures from the web. \
                          Mail in Junk always asks first.",
                         pictures,
-                    )),
+                    ))
+                    .children(lock),
             )
             .child(
                 div()
