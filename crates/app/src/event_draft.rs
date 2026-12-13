@@ -231,6 +231,7 @@ mod tests {
             start: d(2026, 12, 24).and_hms_opt(0, 0, 0).unwrap(),
             end: d(2026, 12, 27).and_hms_opt(0, 0, 0).unwrap(),
             all_day: true,
+            reminders: Vec::new(),
         };
         let v = FormValues::for_event(&o);
         assert_eq!((v.start_date.as_str(), v.end_date.as_str()), ("24/12/2026", "26/12/2026"));

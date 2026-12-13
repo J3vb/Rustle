@@ -73,7 +73,7 @@ async fn lists_calendars_across_pages_and_events_as_ics() {
     let to = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
     let events = g.list_events(&cals[0].url, from, to).await.unwrap();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].etag, "k1");
+    assert_eq!(events[0].etag, "k1;2");
     let ics = events[0].ics.as_deref().unwrap();
     assert!(ics.contains("DTSTART:20261214T083000Z") && ics.contains("SUMMARY:Standup"), "{ics}");
 
@@ -117,7 +117,7 @@ async fn creates_changes_and_deletes_events() {
     };
     let created = g.create_event(&format!("{base}/me/calendars/cal1"), &fields).await.unwrap();
     assert_eq!(created.url, format!("{base}/me/events/new1"));
-    assert_eq!(created.etag, "c2");
+    assert_eq!(created.etag, "c2;2");
     assert!(created.ics.as_deref().unwrap().contains("SUMMARY:Lunch"));
     g.update_event(&created.url, &fields, false).await.unwrap();
     g.delete_event(&created.url).await.unwrap();

@@ -9,6 +9,7 @@ mod drafts;
 mod migrations;
 mod outbox;
 pub mod paths;
+mod reminders;
 mod threads;
 
 use std::path::Path;

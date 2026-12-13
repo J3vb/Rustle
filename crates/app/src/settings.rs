@@ -105,6 +105,8 @@ pub struct Settings {
     pub conversations: bool,
     /// The calendar shows the month or the week.
     pub calendar_mode: crate::calendar_state::CalendarMode,
+    /// Show reminders of calendar events (in the window and as a system notification).
+    pub calendar_reminders: bool,
 }
 
 impl Default for Settings {
@@ -118,6 +120,7 @@ impl Default for Settings {
             ask_before_web_pictures: true,
             conversations: true,
             calendar_mode: Default::default(),
+            calendar_reminders: true,
         }
     }
 }
@@ -203,6 +206,7 @@ mod tests {
             ask_before_web_pictures: false,
             conversations: false,
             calendar_mode: crate::calendar_state::CalendarMode::Week,
+            calendar_reminders: false,
         };
         file.save(&s);
         assert_eq!(file.load(), s);

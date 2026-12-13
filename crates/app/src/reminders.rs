@@ -1,0 +1,444 @@
+//! Calendar reminders: which are due, what they say, snooze and dismiss.
+//! Nothing is drawn here; `view/reminders.rs` shows the bar and the system notice.
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::{Duration, NaiveDate, NaiveDateTime};
+use gpui::{SystemNotification, SystemNotificationAction};
+use rustle_calendar::DisplayZone;
+use rustle_domain::CalendarId;
+use rustle_storage::Store;
+use tracing::warn;
+
+/// How long "Snooze" hides a reminder.
+pub const SNOOZE_MINUTES: i64 = 10;
+/// How far ahead events are read. A reminder set longer before its event than this is not seen.
+const LOOK_AHEAD_DAYS: i64 = 31;
+/// An event counts as going on for at least this long, so a reminder "at the start" is not lost.
+const SHORTEST_EVENT: i64 = 15;
+/// Dismissed reminders are forgotten after this many days; their events are long over by then.
+pub const KEEP_DONE_DAYS: i64 = 60;
+
+pub const TAG_PREFIX: &str = "reminder-";
+pub const ACTION_SNOOZE: &str = "snooze";
+pub const ACTION_DISMISS: &str = "dismiss";
+
+/// One reminder of one time an event happens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reminder {
+    /// Calendar, event and start. The same for every reminder of that one time.
+    pub event: String,
+    pub calendar: CalendarId,
+    pub title: String,
+    pub location: String,
+    pub start: NaiveDateTime,
+    pub end: NaiveDateTime,
+    pub all_day: bool,
+    /// When it goes off.
+    pub at: NaiveDateTime,
+}
+
+fn count(n: i64, one: &str, many: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
+}
+
+fn day_name(day: NaiveDate, today: NaiveDate) -> String {
+    match (day - today).num_days() {
+        0 => "today".into(),
+        1 => "tomorrow".into(),
+        -1 => "yesterday".into(),
+        _ => day.format("%a %-d %b").to_string(),
+    }
+}
+
+impl Reminder {
+    /// What the store remembers once this one is dismissed.
+    pub fn key(&self) -> String {
+        format!("{}|{}", self.event, self.at.format("%Y%m%dT%H%M"))
+    }
+
+    /// Short and safe for the system: Windows limits how long a tag may be.
+    pub fn tag(&self) -> String {
+        // FNV-1a: the same text gives the same tag every time.
+        let hash =
+            self.event.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+        format!("{TAG_PREFIX}{hash:016x}")
+    }
+
+    pub fn shown_title(&self) -> &str {
+        if self.title.trim().is_empty() { "(no title)" } else { self.title.trim() }
+    }
+
+    fn over(&self, now: NaiveDateTime) -> bool {
+        now >= self.end.max(self.start + Duration::minutes(SHORTEST_EVENT))
+    }
+
+    /// Like "09:30 – 09:45 · in 15 minutes" or "All day tomorrow".
+    pub fn when_text(&self, now: NaiveDateTime) -> String {
+        let today = now.date();
+        if self.all_day {
+            return format!("All day {}", day_name(self.start.date(), today));
+        }
+        let times = if self.end > self.start && self.end.date() == self.start.date() {
+            format!("{} – {}", self.start.format("%H:%M"), self.end.format("%H:%M"))
+        } else {
+            self.start.format("%H:%M").to_string()
+        };
+        let seconds = (self.start - now).num_seconds();
+        let how_far = if self.start.date() != today {
+            let name = day_name(self.start.date(), today);
+            if seconds > 0 { name } else { format!("started {name}") }
+        } else if seconds > 0 {
+            // Rounded up: 14 minutes and 10 seconds to go reads "in 15 minutes".
+            let minutes = (seconds + 59) / 60;
+            match (minutes / 60, minutes % 60) {
+                (0, m) => format!("in {}", count(m, "minute", "minutes")),
+                (h, 0) => format!("in {}", count(h, "hour", "hours")),
+                (h, m) => format!("in {} {}", count(h, "hour", "hours"), count(m, "minute", "minutes")),
+            }
+        } else {
+            match -seconds / 60 {
+                0 => "now".into(),
+                m if m < 60 => format!("started {} ago", count(m, "minute", "minutes")),
+                _ => "already started".into(),
+            }
+        };
+        format!("{times} · {how_far}")
+    }
+
+    /// The system's notice (on Windows a toast) with Snooze and Dismiss buttons.
+    pub fn notice(&self, now: NaiveDateTime) -> SystemNotification {
+        let mut body = self.when_text(now);
+        if !self.location.trim().is_empty() {
+            body.push('\n');
+            body.push_str(self.location.trim());
+        }
+        SystemNotification {
+            tag: self.tag().into(),
+            title: self.shown_title().to_string().into(),
+            body: body.into(),
+            actions: vec![
+                SystemNotificationAction {
+                    id: ACTION_SNOOZE.into(),
+                    label: format!("Snooze {SNOOZE_MINUTES} min").into(),
+                },
+                SystemNotificationAction { id: ACTION_DISMISS.into(), label: "Dismiss".into() },
+            ],
+        }
+    }
+}
+
+/// Every reminder of an event that is not over yet, earliest first.
+pub fn find(store: &Store, zone: &DisplayZone, now: NaiveDateTime) -> Vec<Reminder> {
+    let calendars = store.all_calendars().unwrap_or_else(|e| {
+        warn!(error = %e, "could not read calendars for the reminders");
+        Vec::new()
+    });
+    let (from, to) = (now - Duration::days(1), now + Duration::days(LOOK_AHEAD_DAYS));
+    let mut out = Vec::new();
+    for cal in calendars {
+        let files = match store.calendar_files(cal.id) {
+            Ok(files) => files,
+            Err(e) => {
+                warn!(calendar = cal.id.0, error = %e, "could not read events for the reminders");
+                continue;
+            }
+        };
+        let events: Vec<_> =
+            files.iter().flat_map(|(_, ics)| rustle_calendar::parse(ics)).filter(|e| !e.alarms.is_empty()).collect();
+        for occ in rustle_calendar::expand(&events, from, to, zone) {
+            let event = format!("{}|{}|{}", cal.id.0, occ.uid, occ.start.format("%Y%m%dT%H%M"));
+            for at in &occ.reminders {
+                let r = Reminder {
+                    event: event.clone(),
+                    calendar: cal.id,
+                    title: occ.summary.clone(),
+                    location: occ.location.clone(),
+                    start: occ.start,
+                    end: occ.end,
+                    all_day: occ.all_day,
+                    at: *at,
+                };
+                if !r.over(now) {
+                    out.push(r);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| (a.at, &a.event).cmp(&(b.at, &b.event)));
+    out
+}
+
+/// The reminders the window knows about, and the ones on screen.
+#[derive(Default)]
+pub struct Reminders {
+    planned: Vec<Reminder>,
+    /// On screen now, oldest first. One line per event.
+    pub showing: Vec<Reminder>,
+    /// Event → when it may show again.
+    snoozed: HashMap<String, NaiveDateTime>,
+    /// Keys of dismissed reminders.
+    done: HashSet<String>,
+}
+
+impl Reminders {
+    pub fn with_done(done: HashSet<String>) -> Self {
+        Self { done, ..Default::default() }
+    }
+
+    /// Take a fresh list from the calendar. A line on screen leaves with its
+    /// event: when the event is over, was deleted or was moved.
+    pub fn plan(&mut self, found: Vec<Reminder>) {
+        let events: HashSet<&str> = found.iter().map(|r| r.event.as_str()).collect();
+        self.showing.retain(|r| events.contains(r.event.as_str()));
+        self.snoozed.retain(|event, _| events.contains(event.as_str()));
+        self.planned = found;
+    }
+
+    /// Put what became due on screen and return it, so a notice can be shown for each.
+    pub fn tick(&mut self, now: NaiveDateTime) -> Vec<Reminder> {
+        // Several reminders of one event can be due together (a day before and
+        // a quarter before, after a weekend): only the latest one is shown.
+        let mut due: Vec<&Reminder> = Vec::new();
+        for r in &self.planned {
+            if r.at > now || r.over(now) || self.done.contains(&r.key()) {
+                continue;
+            }
+            match due.iter_mut().find(|d| d.event == r.event) {
+                Some(d) if d.at < r.at => *d = r,
+                Some(_) => {}
+                None => due.push(r),
+            }
+        }
+        let mut fresh = Vec::new();
+        for r in due {
+            if self.snoozed.get(&r.event).is_some_and(|until| *until > now) {
+                continue;
+            }
+            match self.showing.iter().position(|s| s.event == r.event) {
+                Some(ix) if self.showing[ix].at >= r.at && !self.snoozed.contains_key(&r.event) => continue,
+                Some(ix) => self.showing[ix] = r.clone(),
+                None => self.showing.push(r.clone()),
+            }
+            self.snoozed.remove(&r.event);
+            fresh.push(r.clone());
+        }
+        fresh
+    }
+
+    /// Hide the line for a while. It comes back with a new notice.
+    pub fn snooze(&mut self, event: &str, now: NaiveDateTime) {
+        if let Some(ix) = self.showing.iter().position(|r| r.event == event) {
+            self.showing.remove(ix);
+            self.snoozed.insert(event.to_string(), now + Duration::minutes(SNOOZE_MINUTES));
+        }
+    }
+
+    /// Take the line away for good. Returns the keys to remember: this reminder
+    /// and earlier ones of the same event. A later one still goes off.
+    pub fn dismiss(&mut self, event: &str) -> Vec<String> {
+        let Some(ix) = self.showing.iter().position(|r| r.event == event) else { return Vec::new() };
+        let shown = self.showing.remove(ix);
+        self.snoozed.remove(event);
+        let mut keys: Vec<String> =
+            self.planned.iter().filter(|r| r.event == event && r.at <= shown.at).map(Reminder::key).collect();
+        keys.push(shown.key());
+        keys.sort();
+        keys.dedup();
+        self.done.extend(keys.iter().cloned());
+        keys
+    }
+
+    pub fn dismiss_all(&mut self) -> Vec<String> {
+        let events: Vec<String> = self.showing.iter().map(|r| r.event.clone()).collect();
+        events.iter().flat_map(|e| self.dismiss(e)).collect()
+    }
+
+    pub fn by_tag(&self, tag: &str) -> Option<&Reminder> {
+        self.showing.iter().find(|r| r.tag() == tag)
+    }
+
+    /// The next moment something goes off, for the log.
+    pub fn next(&self, now: NaiveDateTime) -> Option<NaiveDateTime> {
+        self.planned.iter().filter(|r| r.at > now && !self.done.contains(&r.key())).map(|r| r.at).min()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    const BRUSSELS: DisplayZone = DisplayZone::Zone(chrono_tz::Europe::Brussels);
+
+    pub(crate) fn at(day: u32, h: u32, m: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(2026, 12, day).unwrap().and_hms_opt(h, m, 0).unwrap()
+    }
+
+    pub(crate) const ALARM_15: &str = "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\n";
+    pub(crate) const ALARM_DAY: &str = "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-P1D\r\nEND:VALARM\r\n";
+
+    /// Add a made-up event to the first calendar. Times are plain clock times
+    /// like `20261214T100000` (no zone), so tests read the same on every computer.
+    pub(crate) fn add_event(store: &Store, id: &str, title: &str, start: &str, end: &str, extra: &str) {
+        let cal = store.all_calendars().unwrap()[0].id;
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{id}\r\nSUMMARY:{title}\r\nDTSTART:{start}\r\nDTEND:{end}\r\n\
+             {extra}END:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        store.upsert_calendar_object(cal, &format!("https://x/work/{id}.ics"), "e", &ics).unwrap();
+    }
+
+    pub(crate) const DENTIST_PLACE: &str = "LOCATION:Main street 5\r\n";
+
+    /// The calendar fixture plus a dentist visit on 14 December, 10:00 to 10:30, with a reminder 15 minutes before.
+    pub(crate) fn store_with_dentist() -> Store {
+        let (store, ..) = crate::calendar_state::tests::store_with_events();
+        add_event(
+            &store,
+            "dentist",
+            "Dentist",
+            "20261214T100000",
+            "20261214T103000",
+            &format!("{DENTIST_PLACE}{ALARM_15}"),
+        );
+        store
+    }
+
+    fn store() -> Store {
+        store_with_dentist()
+    }
+
+    fn titles(list: &[Reminder]) -> Vec<&str> {
+        list.iter().map(|r| r.title.as_str()).collect()
+    }
+
+    /// Review: "Reminders: VALARM is ignored today."
+    #[test]
+    fn a_reminder_shows_when_its_time_comes_and_only_once() {
+        let store = store();
+        let mut r = Reminders::default();
+        r.plan(find(&store, &BRUSSELS, at(14, 8, 0)));
+        assert!(r.tick(at(14, 9, 44)).is_empty(), "a minute too early");
+        let fresh = r.tick(at(14, 9, 45));
+        assert_eq!(titles(&fresh), vec!["Dentist"]);
+        assert_eq!(fresh[0].when_text(at(14, 9, 45)), "10:00 – 10:30 · in 15 minutes");
+        assert_eq!(titles(&r.showing), vec!["Dentist"]);
+        assert!(r.tick(at(14, 9, 46)).is_empty(), "not announced twice");
+        assert_eq!(r.showing.len(), 1);
+        assert_eq!(r.next(at(14, 8, 0)), Some(at(14, 9, 45)));
+    }
+
+    #[test]
+    fn events_without_a_reminder_and_events_that_are_over_stay_quiet() {
+        let store = store();
+        // The standup of the fixture has no VALARM. The dentist is over at 10:30.
+        assert_eq!(titles(&find(&store, &BRUSSELS, at(14, 8, 0))), vec!["Dentist"]);
+        assert!(find(&store, &BRUSSELS, at(14, 10, 30)).is_empty());
+        // Started but not over: still worth showing when the program starts late.
+        let mut r = Reminders::default();
+        r.plan(find(&store, &BRUSSELS, at(14, 10, 5)));
+        let fresh = r.tick(at(14, 10, 5));
+        assert_eq!(fresh[0].when_text(at(14, 10, 5)), "10:00 – 10:30 · started 5 minutes ago");
+        // When it is over the line leaves by itself.
+        r.plan(find(&store, &BRUSSELS, at(14, 10, 31)));
+        assert!(r.showing.is_empty());
+    }
+
+    #[test]
+    fn snooze_brings_it_back_and_dismiss_does_not() {
+        let store = store();
+        let mut r = Reminders::default();
+        r.plan(find(&store, &BRUSSELS, at(14, 9, 0)));
+        let event = r.tick(at(14, 9, 45))[0].event.clone();
+        r.snooze(&event, at(14, 9, 46));
+        assert!(r.showing.is_empty());
+        assert!(r.tick(at(14, 9, 55)).is_empty(), "nine minutes later: still snoozed");
+        assert_eq!(titles(&r.tick(at(14, 9, 56))), vec!["Dentist"], "back after ten minutes, with a new notice");
+        assert!(r.tick(at(14, 9, 57)).is_empty());
+
+        let keys = r.dismiss(&event);
+        assert_eq!(keys.len(), 1);
+        assert!(r.showing.is_empty());
+        assert!(r.tick(at(14, 9, 58)).is_empty());
+        // After a restart the stored keys keep it away.
+        let mut again = Reminders::with_done(keys.into_iter().collect());
+        again.plan(find(&store, &BRUSSELS, at(14, 9, 59)));
+        assert!(again.tick(at(14, 9, 59)).is_empty());
+    }
+
+    #[test]
+    fn two_reminders_of_one_event_make_one_line() {
+        let store = store();
+        add_event(&store, "trip", "Trip", "20261216T080000", "20261216T180000", &format!("{ALARM_DAY}{ALARM_15}"));
+        // The day before: the first reminder.
+        let mut r = Reminders::default();
+        r.plan(find(&store, &BRUSSELS, at(15, 8, 0)));
+        let first = r.tick(at(15, 8, 0));
+        assert_eq!(first[0].when_text(at(15, 8, 0)), "08:00 – 18:00 · tomorrow");
+        // Left on screen until the second one: it takes the place of the first, with a new notice.
+        r.plan(find(&store, &BRUSSELS, at(16, 7, 45)));
+        let second = r.tick(at(16, 7, 45));
+        assert_eq!(second.len(), 1);
+        assert_eq!(r.showing.len(), 1, "{:?}", r.showing);
+        assert_eq!(r.showing[0].at, at(16, 7, 45));
+        // Dismissing the first one early must not silence the second.
+        let mut r = Reminders::default();
+        r.plan(find(&store, &BRUSSELS, at(15, 8, 0)));
+        let event = r.tick(at(15, 8, 0))[0].event.clone();
+        assert_eq!(r.dismiss(&event).len(), 1);
+        assert_eq!(titles(&r.tick(at(16, 7, 45))), vec!["Trip"]);
+        // Program started after both: one line, and one dismiss settles both.
+        let mut late = Reminders::default();
+        late.plan(find(&store, &BRUSSELS, at(16, 7, 50)));
+        assert_eq!(late.tick(at(16, 7, 50)).len(), 1);
+        assert_eq!(late.dismiss(&event).len(), 2);
+        assert!(late.tick(at(16, 7, 51)).is_empty());
+    }
+
+    #[test]
+    fn a_deleted_or_moved_event_takes_its_line_along() {
+        let store = store();
+        let mut r = Reminders::default();
+        r.plan(find(&store, &BRUSSELS, at(14, 9, 45)));
+        assert_eq!(r.tick(at(14, 9, 45)).len(), 1);
+        // Moved to the afternoon on the phone.
+        add_event(&store, "dentist", "Dentist", "20261214T150000", "20261214T153000", ALARM_15);
+        r.plan(find(&store, &BRUSSELS, at(14, 9, 46)));
+        assert!(r.showing.is_empty());
+        assert!(r.tick(at(14, 9, 46)).is_empty());
+        assert_eq!(titles(&r.tick(at(14, 14, 45))), vec!["Dentist"], "it reminds again for the new time");
+    }
+
+    #[test]
+    fn the_text_says_how_far_away_it_is() {
+        let r = |start: NaiveDateTime, end: NaiveDateTime, all_day: bool| Reminder {
+            event: "1|a|x".into(),
+            calendar: CalendarId(1),
+            title: "  ".into(),
+            location: " Room 2 ".into(),
+            start,
+            end,
+            all_day,
+            at: start,
+        };
+        let now = at(14, 9, 0);
+        let timed = |start: NaiveDateTime| r(start, start + Duration::minutes(30), false).when_text(now);
+        assert_eq!(timed(at(14, 9, 0)), "09:00 – 09:30 · now");
+        assert_eq!(timed(at(14, 9, 1)), "09:01 – 09:31 · in 1 minute");
+        assert_eq!(timed(at(14, 10, 0)), "10:00 – 10:30 · in 1 hour");
+        assert_eq!(timed(at(14, 11, 30)), "11:30 – 12:00 · in 2 hours 30 minutes");
+        assert_eq!(timed(at(14, 7, 30)), "07:30 – 08:00 · already started");
+        assert_eq!(timed(at(15, 9, 0)), "09:00 – 09:30 · tomorrow");
+        assert_eq!(timed(at(18, 9, 0)), "09:00 – 09:30 · Fri 18 Dec");
+        assert_eq!(r(at(13, 22, 0), at(14, 10, 0), false).when_text(now), "22:00 · started yesterday");
+        assert_eq!(r(at(15, 0, 0), at(16, 0, 0), true).when_text(now), "All day tomorrow");
+        assert_eq!(r(at(14, 0, 0), at(15, 0, 0), true).when_text(now), "All day today");
+
+        let notice = r(at(14, 9, 15), at(14, 9, 45), false).notice(now);
+        assert_eq!(notice.title.as_ref(), "(no title)");
+        assert_eq!(notice.body.as_ref(), "09:15 – 09:45 · in 15 minutes\nRoom 2");
+        let buttons: Vec<&str> = notice.actions.iter().map(|a| a.label.as_ref()).collect();
+        assert_eq!(buttons, vec!["Snooze 10 min", "Dismiss"]);
+        assert!(notice.tag.starts_with(TAG_PREFIX) && notice.tag.len() <= 32, "{}", notice.tag);
+    }
+}

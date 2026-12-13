@@ -6,7 +6,7 @@ use chrono::{DateTime, Duration, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use rrule::{RRule, Tz as RTz, Unvalidated};
 use tracing::debug;
 
-use crate::ics::{EventTime, VEvent};
+use crate::ics::{Alarm, EventTime, VEvent};
 
 /// The time zone the calendar is shown in.
 #[derive(Debug, Clone, Copy)]
@@ -44,6 +44,8 @@ pub struct Occurrence {
     pub start: NaiveDateTime,
     pub end: NaiveDateTime,
     pub all_day: bool,
+    /// When to remind of this occurrence, in the display zone, earliest first.
+    pub reminders: Vec<NaiveDateTime>,
 }
 
 /// Most times one repeating event is listed in one range. Stops runaway rules.
@@ -188,6 +190,19 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
                 shown_start >= from && shown_start < to
             };
             if overlaps {
+                let mut reminders: Vec<NaiveDateTime> = ev
+                    .alarms
+                    .iter()
+                    .filter_map(|a| match a {
+                        Alarm::FromStart(d) => Some(to_display(s + *d, frame, zone)),
+                        Alarm::FromEnd(d) => Some(to_display(s + length + *d, frame, zone)),
+                        // One fixed moment cannot belong to every time a repeating event happens.
+                        Alarm::At(t) if ev.rrule.is_none() && ev.rdates.is_empty() => Some(zone.show(*t)),
+                        Alarm::At(_) => None,
+                    })
+                    .collect();
+                reminders.sort();
+                reminders.dedup();
                 out.push(Occurrence {
                     uid: ev.uid.clone(),
                     summary: ev.summary.clone(),
@@ -196,6 +211,7 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
                     start: shown_start,
                     end: shown_end,
                     all_day,
+                    reminders,
                 });
             }
         }
@@ -284,6 +300,44 @@ mod tests {
 
     fn cal(body: &str) -> Vec<VEvent> {
         parse(&format!("BEGIN:VCALENDAR\n{body}\nEND:VCALENDAR"))
+    }
+
+    #[test]
+    fn each_time_a_repeating_event_happens_has_its_own_reminder() {
+        let evs = cal("BEGIN:VEVENT\nUID:w\nSUMMARY:Standup\nDTSTART;TZID=Europe/Brussels:20261207T093000\n\
+DTEND;TZID=Europe/Brussels:20261207T100000\nRRULE:FREQ=WEEKLY;COUNT=3\n\
+BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT15M\nEND:VALARM\n\
+BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER;RELATED=END:-PT5M\nEND:VALARM\n\
+BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER;VALUE=DATE-TIME:20261207T070000Z\nEND:VALARM\nEND:VEVENT");
+        let (from, to) = month(2026, 12);
+        let found = expand(&evs, from, to, &BRUSSELS);
+        let reminders: Vec<_> = found.iter().map(|o| o.reminders.clone()).collect();
+        assert_eq!(
+            reminders,
+            vec![
+                vec![at(2026, 12, 7, 9, 15), at(2026, 12, 7, 9, 55)],
+                vec![at(2026, 12, 14, 9, 15), at(2026, 12, 14, 9, 55)],
+                vec![at(2026, 12, 21, 9, 15), at(2026, 12, 21, 9, 55)],
+            ],
+            "the fixed moment is left out: it cannot belong to all three"
+        );
+    }
+
+    #[test]
+    fn a_reminder_is_shown_in_the_zone_of_the_screen() {
+        // 09:00 in New York is 15:00 in Brussels. One day before an all-day event is the day before at midnight.
+        let evs = cal("BEGIN:VEVENT\nUID:ny\nSUMMARY:Call\nDTSTART;TZID=America/New_York:20261210T090000\n\
+DTEND;TZID=America/New_York:20261210T100000\nBEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT30M\nEND:VALARM\n\
+BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER;VALUE=DATE-TIME:20261210T120000Z\nEND:VALARM\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:day\nSUMMARY:Birthday\nDTSTART;VALUE=DATE:20261220\n\
+BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT9H\nEND:VALARM\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:none\nSUMMARY:Quiet\nDTSTART:20261222T100000Z\nEND:VEVENT");
+        let (from, to) = month(2026, 12);
+        let found = expand(&evs, from, to, &BRUSSELS);
+        let of = |name: &str| found.iter().find(|o| o.summary == name).unwrap().reminders.clone();
+        assert_eq!(of("Call"), vec![at(2026, 12, 10, 13, 0), at(2026, 12, 10, 14, 30)]);
+        assert_eq!(of("Birthday"), vec![at(2026, 12, 19, 15, 0)]);
+        assert!(of("Quiet").is_empty());
     }
 
     #[test]
