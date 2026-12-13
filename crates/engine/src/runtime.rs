@@ -10,7 +10,8 @@ use async_channel::{Receiver, Sender};
 use futures::FutureExt;
 use rustle_accounts::{Authorizer, CredentialSource, SecretStore};
 use rustle_domain::{
-    AccountConfig, AccountId, CalendarId, Flags, FolderId, FolderRole, MessageId, NewMail, OutgoingDraft, Secret,
+    AccountConfig, AccountId, CalendarId, DraftContent, Flags, FolderId, FolderRole, MessageId, NewMail, OutboxId,
+    OutgoingDraft, Secret,
 };
 use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
@@ -69,10 +70,15 @@ pub enum Command {
         password: Option<Secret>,
     },
     RemoveAccount(AccountId),
+    /// Check a written message and put it in the outbox; it is sent from there.
+    /// `source`: the compose screen as it was, to change the message again later.
     Send {
         account: AccountId,
         draft: OutgoingDraft,
+        source: Option<Box<DraftContent>>,
     },
+    /// Look at the outbox now: "Send now" was pressed on something in it.
+    SendOutbox,
     /// Move messages to another folder of the same account.
     Move {
         messages: Vec<MessageId>,
@@ -116,7 +122,8 @@ impl Command {
             Command::AddAccount { .. } => "AddAccount".into(),
             Command::SignIn { account, .. } => format!("SignIn {account}"),
             Command::RemoveAccount(a) => format!("RemoveAccount {a}"),
-            Command::Send { account, draft } => {
+            Command::SendOutbox => "SendOutbox".into(),
+            Command::Send { account, draft, .. } => {
                 format!(
                     "Send {account} recipients={} attachments_from={:?} files={}",
                     draft.to.len() + draft.cc.len() + draft.bcc.len(),
@@ -215,13 +222,24 @@ pub enum Event {
         account: Option<AccountId>,
         error: String,
     },
+    /// The message passed the checks and is in the outbox. It is sent in the background.
+    SendQueued {
+        account: AccountId,
+        id: OutboxId,
+    },
+    /// Something in the outbox changed state (a try started, or a message
+    /// turned out to be cut off by closing the program).
+    OutboxChanged,
+    /// The mail server took a message; it left the outbox.
     MessageSent {
         account: AccountId,
         saved_copy: bool,
     },
+    /// Sending did not work. `error` is for the user, `kept` says where the message is now.
     SendFailed {
         account: AccountId,
         error: String,
+        kept: Kept,
     },
     /// Messages were moved or deleted on the server.
     Relocated {
@@ -284,6 +302,17 @@ pub enum Event {
     },
 }
 
+/// Where a message is after sending failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// It did not pass the checks and never got into the outbox: the compose screen still has it.
+    No,
+    /// In the outbox. It is tried again by itself.
+    WillRetry,
+    /// In the outbox. It waits for the user: change it, delete it, or sign in again.
+    Stopped,
+}
+
 pub struct EngineConfig {
     pub store: Store,
     pub backend: Arc<dyn MailBackend>,
@@ -297,6 +326,8 @@ pub struct EngineConfig {
     pub updates: Option<crate::update::UpdateConfig>,
     /// Keep a connection open on each Inbox so new mail arrives by itself. `None`: only timed syncs.
     pub watch: Option<crate::watch::WatchOptions>,
+    /// How long the outbox waits between tries.
+    pub outbox: crate::outbox::OutboxOptions,
 }
 
 pub struct EngineHandle {
@@ -332,10 +363,16 @@ impl Drop for EngineHandle {
 }
 
 pub struct Engine {
-    cfg: EngineConfig,
+    pub(crate) cfg: EngineConfig,
     running: Mutex<HashSet<AccountId>>,
-    events: Sender<Event>,
-    pool: SessionPool,
+    pub(crate) events: Sender<Event>,
+    pub(crate) pool: SessionPool,
+    /// Wakes the outbox worker, see [`crate::outbox`].
+    pub(crate) outbox_wake: tokio::sync::Notify,
+    /// Held while a message is being sent, so closing the program can wait for it.
+    pub(crate) outbox_busy: tokio::sync::Mutex<()>,
+    /// The engine is closing: the outbox starts nothing new.
+    pub(crate) stopping: std::sync::atomic::AtomicBool,
     /// One inbox watch per account, see [`crate::watch`].
     watchers: Mutex<HashMap<AccountId, tokio::task::JoinHandle<()>>>,
 }
@@ -365,6 +402,9 @@ impl Engine {
                     running: Mutex::new(HashSet::new()),
                     events: ev_tx,
                     pool,
+                    outbox_wake: tokio::sync::Notify::new(),
+                    outbox_busy: tokio::sync::Mutex::new(()),
+                    stopping: std::sync::atomic::AtomicBool::new(false),
                     watchers: Mutex::new(HashMap::new()),
                 });
                 rt.block_on(engine.run(cmd_rx));
@@ -398,6 +438,7 @@ impl Engine {
                 }
             });
         }
+        let outbox = tokio::spawn(self.clone().run_outbox());
         // The app asks for a sync at startup itself, so the first tick waits a full period.
         let timer = |every: Duration| {
             let mut t = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
@@ -416,6 +457,13 @@ impl Engine {
             debug!(cmd = %cmd.summary(), "engine command");
             match cmd {
                 Command::Shutdown => {
+                    // A message that is going out right now gets time to finish:
+                    // cut off, it would wait for the user at the next start.
+                    self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if tokio::time::timeout(self.cfg.outbox.finish_on_close, self.outbox_busy.lock()).await.is_err() {
+                        warn!("closing while a message is still being sent");
+                    }
+                    outbox.abort();
                     for (_, watch) in self.watchers.lock().unwrap().drain() {
                         watch.abort();
                     }
@@ -480,6 +528,7 @@ impl Engine {
                                 // The watch may have given up on the old sign-in; the sync below starts a new one.
                                 me.stop_watching(account);
                                 let _ = me.events.send(Event::SignedIn { account }).await;
+                                me.hurry_outbox(account, true);
                                 me.clone().spawn_sync(account);
                             }
                             Err(e) => {
@@ -501,25 +550,28 @@ impl Engine {
                     };
                     let _ = self.events.send(ev).await;
                 }
-                Command::Send { account, draft } => {
+                Command::Send { account, draft, source } => {
                     let me = self.clone();
                     tokio::spawn(async move {
-                        match me.pool.send(account, draft).await {
-                            Ok(report) => {
-                                let _ =
-                                    me.events.send(Event::MessageSent { account, saved_copy: report.saved_copy }).await;
-                                if report.saved_copy {
-                                    let sent = me.folder_with_role(account, FolderRole::Sent);
-                                    me.clone().spawn_refresh(account, sent.into_iter().collect());
-                                }
+                        let queued = match me.pool.check_outgoing(account, &draft).await {
+                            Ok(()) => me.cfg.store.outbox_add(account, &draft, source.as_deref()).map_err(Into::into),
+                            Err(e) => Err(e),
+                        };
+                        match queued {
+                            Ok(id) => {
+                                let _ = me.events.send(Event::SendQueued { account, id }).await;
+                                me.outbox_wake.notify_one();
                             }
                             Err(e) => {
-                                warn!(%account, error = %e, "send failed");
-                                let _ = me.events.send(Event::SendFailed { account, error: e.to_string() }).await;
+                                let e: crate::EngineError = e;
+                                warn!(%account, error = %e, "message not accepted for sending");
+                                let ev = Event::SendFailed { account, error: e.to_string(), kept: Kept::No };
+                                let _ = me.events.send(ev).await;
                             }
                         }
                     });
                 }
+                Command::SendOutbox => self.outbox_wake.notify_one(),
                 Command::Move { messages, to } => {
                     let account = self.cfg.store.folder(to).map(|f| f.account_id).ok();
                     let me = self.clone();
@@ -736,12 +788,12 @@ impl Engine {
         }
     }
 
-    fn folder_with_role(&self, account: AccountId, role: FolderRole) -> Option<FolderId> {
+    pub(crate) fn folder_with_role(&self, account: AccountId, role: FolderRole) -> Option<FolderId> {
         self.cfg.store.list_folders(account).ok()?.into_iter().find(|f| f.role == Some(role)).map(|f| f.id)
     }
 
     /// Sync just these folders in the background, then tell the UI to reload.
-    fn spawn_refresh(self: Arc<Self>, account: AccountId, folders: Vec<FolderId>) {
+    pub(crate) fn spawn_refresh(self: Arc<Self>, account: AccountId, folders: Vec<FolderId>) {
         if folders.is_empty() {
             return;
         }
@@ -917,6 +969,8 @@ impl Engine {
             let _ = self.events.send(Event::NewMail { account, mail: new_mail }).await;
         }
         if mail_ok {
+            // The server can be reached: mail that waited for a connection goes out now.
+            self.hurry_outbox(account, false);
             self.ensure_watching(account);
             if let Some(ev) = self.sync_calendars(account).await {
                 let _ = self.events.send(ev).await;

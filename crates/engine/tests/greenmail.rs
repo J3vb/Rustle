@@ -421,6 +421,7 @@ fn the_engine_announces_new_mail_by_itself() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        outbox: Default::default(),
         watch: Some(WatchOptions { idle_for: Duration::from_secs(2), ..Default::default() }),
     });
     let next = |what: &str| {
@@ -589,4 +590,76 @@ async fn folders_are_made_renamed_and_deleted_on_a_real_server() {
     sync().await.unwrap();
     let in_trash = store.list_messages(folder("Trash").id, 10, 0).unwrap();
     assert_eq!(in_trash.iter().map(|m| m.subject.as_str()).collect::<Vec<_>>(), ["File me"]);
+}
+
+/// The whole way out with a real server: Send puts the mail in the outbox, the
+/// worker sends it over SMTP, and the outbox is empty afterwards.
+#[test]
+#[ignore = "needs GreenMail"]
+fn mail_sent_through_the_outbox_arrives_on_a_real_server() {
+    use rustle_engine::{Command, Engine, EngineConfig, Event};
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (me, friend) = (unique_user(), unique_user());
+    rt.block_on(async {
+        deliver(&me, "Hello").await;
+        wait_for_messages(&me, 1).await;
+    });
+    let store = Store::open_in_memory().unwrap();
+    let id = store
+        .insert_account(&AccountConfig {
+            display_name: "Test".into(),
+            email: me.clone(),
+            provider: Provider::Custom,
+            username: me.clone(),
+            auth: AuthKind::Password,
+            imap: imap(),
+            smtp: smtp_server(),
+        })
+        .unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets.set(id, SecretKind::Password, &me).unwrap();
+    let handle = Engine::start(EngineConfig {
+        store: store.clone(),
+        backend: Arc::new(ImapBackend),
+        credentials: Arc::new(StoredCredentials::new(secrets.clone(), OAuthClients::default())),
+        secrets,
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+        outbox: Default::default(),
+        watch: None,
+    });
+    let draft = rustle_domain::OutgoingDraft {
+        to: vec![friend.clone()],
+        subject: "Through the outbox".into(),
+        body: "Plain words".into(),
+        html: Some("<html><body><div>Plain <i>words</i></div></body></html>".into()),
+        ..Default::default()
+    };
+    handle.send(Command::Send { account: id, draft, source: None });
+    let mut seen = Vec::new();
+    loop {
+        let ev = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(30), handle.events.recv()).await })
+            .expect("no answer from the engine")
+            .unwrap();
+        match &ev {
+            Event::MessageSent { .. } => break,
+            Event::SendFailed { error, .. } => panic!("not sent: {error}"),
+            _ => seen.push(ev),
+        }
+    }
+    assert!(matches!(seen[0], Event::SendQueued { .. }), "{seen:?}");
+    assert!(store.outbox_list().unwrap().is_empty());
+    rt.block_on(async {
+        wait_for_messages(&friend, 1).await;
+        let mut c = ImapConnection::connect(&imap(), &friend, &Credentials::Password(friend.clone())).await.unwrap();
+        c.examine("INBOX").await.unwrap();
+        let uids = c.all_uids().await.unwrap();
+        let headers = c.fetch_headers(&uids).await.unwrap();
+        assert_eq!(headers[0].subject, "Through the outbox");
+        c.logout().await;
+    });
+    handle.shutdown();
 }

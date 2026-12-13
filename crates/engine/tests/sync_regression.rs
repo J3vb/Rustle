@@ -246,6 +246,7 @@ fn engine_loads_older_mail_on_command() {
         sync_interval: None,
         sync_options: SyncOptions { initial_window: 2, ..Default::default() },
         updates: None,
+        outbox: Default::default(),
         watch: None,
     });
     handle.send(Command::LoadOlder(inbox));
@@ -303,6 +304,7 @@ fn engine_runs_sync_on_command_and_reports_events() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        outbox: Default::default(),
         watch: None,
     });
     handle.send(Command::SyncAll);
@@ -335,6 +337,7 @@ fn the_sync_interval_can_be_changed_and_turned_off_while_running() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        outbox: Default::default(),
         watch: None,
     });
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
@@ -367,6 +370,7 @@ fn sync_timer_does_not_fire_at_startup() {
         sync_interval: Some(Duration::from_millis(400)),
         sync_options: SyncOptions::default(),
         updates: None,
+        outbox: Default::default(),
         watch: None,
     });
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
@@ -393,6 +397,7 @@ fn engine_reports_auth_failure_as_needs_sign_in() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        outbox: Default::default(),
         watch: None,
     });
     handle.send(Command::SyncAccount(s.account.id));
@@ -447,6 +452,7 @@ fn engine_reports_an_expired_oauth_sign_in_as_needs_sign_in() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        outbox: Default::default(),
         watch: None,
     });
     handle.send(Command::SyncAccount(s.account.id));
@@ -472,6 +478,7 @@ fn a_crashed_sync_reports_failure_and_does_not_block_the_next_one() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        outbox: Default::default(),
         watch: None,
     });
     handle.send(Command::SyncAccount(s.account.id));
@@ -873,6 +880,7 @@ fn engine_changes_flags_on_many_messages_and_reports_once() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        outbox: Default::default(),
         watch: None,
     });
     let change = rustle_engine::FlagChange { flagged: Some(true), ..Default::default() };
@@ -1139,6 +1147,7 @@ fn engine_makes_renames_and_deletes_folders_on_command() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        outbox: Default::default(),
         watch: None,
     });
     let account = s.account.id;
@@ -1242,6 +1251,7 @@ fn engine_fetch_body_and_set_flags_send_events() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        outbox: Default::default(),
         watch: None,
     });
     let next = || {
@@ -1437,6 +1447,7 @@ mod account_setup {
             sync_interval: None,
             sync_options: SyncOptions::default(),
             updates: None,
+            outbox: Default::default(),
             watch: None,
         });
         handle.send(Command::AddAccount { config: telenet(), password: Some(Secret::new("pw")) });
@@ -1616,20 +1627,206 @@ mod sending {
             sync_interval: None,
             sync_options: SyncOptions::default(),
             updates: None,
+            outbox: Default::default(),
             watch: None,
         });
         s.server.take_examined();
-        handle.send(Command::Send { account: s.account.id, draft: draft("anna@example.be") });
+        handle.send(Command::Send { account: s.account.id, draft: draft("anna@example.be"), source: None });
         let mut events = Vec::new();
         rt.block_on(async {
             while !matches!(events.last(), Some(Event::FoldersRefreshed { .. } | Event::SendFailed { .. })) {
                 events.push(tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap());
             }
         });
-        assert_eq!(events[0], Event::MessageSent { account: s.account.id, saved_copy: true });
+        // Into the outbox first, then out of it.
+        assert!(matches!(events[0], Event::SendQueued { .. }), "{events:?}");
+        assert!(events.contains(&Event::MessageSent { account: s.account.id, saved_copy: true }), "{events:?}");
+        assert!(s.store.outbox_list().unwrap().is_empty(), "sent mail leaves the outbox");
         let sent_folder = s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == "Sent").unwrap();
         assert_eq!(sent_folder.total, 1, "the copy shows up after the refresh");
         assert_eq!(s.server.take_examined(), ["Sent"], "only Sent is synced, not every folder");
+        handle.shutdown();
+    }
+
+    /// An engine whose outbox tries again after `retry_ms`.
+    fn outbox_engine(s: &Setup, retry_ms: u64) -> rustle_engine::EngineHandle {
+        Engine::start(EngineConfig {
+            store: s.store.clone(),
+            backend: Arc::new(s.server.clone()),
+            credentials: s.creds.clone(),
+            secrets: Arc::new(MemorySecrets::default()),
+            authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+            sync_interval: None,
+            sync_options: SyncOptions::default(),
+            updates: None,
+            outbox: rustle_engine::OutboxOptions {
+                retry: vec![Duration::from_millis(retry_ms)],
+                finish_on_close: Duration::from_secs(5),
+            },
+            watch: None,
+        })
+    }
+
+    /// Read events until one fits. Gives up after five seconds.
+    fn wait_for(handle: &rustle_engine::EngineHandle, fits: impl Fn(&Event) -> bool) -> Vec<Event> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut events = Vec::new();
+        rt.block_on(async {
+            while !events.last().is_some_and(&fits) {
+                let next = tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await;
+                events.push(next.expect("the event did not come").unwrap());
+            }
+        });
+        events
+    }
+
+    fn synced() -> Setup {
+        let s = setup();
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(s.sync());
+        s
+    }
+
+    /// Review: "Outbox. Today: when the server cannot be reached the mail stays in the compose screen."
+    #[test]
+    fn mail_that_cannot_go_out_waits_in_the_outbox_and_is_sent_later_by_itself() {
+        use rustle_domain::OutboxState;
+        use rustle_engine::Kept;
+        let s = synced();
+        s.server.fail_send(true);
+        let handle = outbox_engine(&s, 40);
+        handle.send(Command::Send { account: s.account.id, draft: draft("anna@example.be"), source: None });
+        let events = wait_for(&handle, |e| matches!(e, Event::SendFailed { .. }));
+        assert!(matches!(events[0], Event::SendQueued { .. }), "{events:?}");
+        assert!(matches!(events.last(), Some(Event::SendFailed { kept: Kept::WillRetry, .. })), "{events:?}");
+        let waiting = s.store.outbox_list().unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].draft.subject, "Hello");
+        assert!(matches!(waiting[0].state, OutboxState::Waiting | OutboxState::Sending));
+        assert!(waiting[0].last_error.as_deref().is_some_and(|e| e.contains("refused")));
+        assert!(s.server.sent().is_empty());
+
+        // The server is back: nobody has to press anything.
+        s.server.fail_send(false);
+        wait_for(&handle, |e| matches!(e, Event::MessageSent { .. }));
+        assert!(s.store.outbox_list().unwrap().is_empty());
+        assert_eq!(s.server.sent().len(), 1, "sent once, not once per try");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_message_that_fails_the_checks_never_enters_the_outbox() {
+        use rustle_engine::Kept;
+        let s = synced();
+        let handle = outbox_engine(&s, 40);
+        let mut with_file = draft("anna@example.be");
+        with_file.files = vec![std::env::temp_dir().join("rustle-test-no-such-file.pdf")];
+        handle.send(Command::Send { account: s.account.id, draft: with_file, source: None });
+        let events = wait_for(&handle, |e| matches!(e, Event::SendFailed { .. }));
+        match events.last() {
+            Some(Event::SendFailed { kept: Kept::No, error, .. }) => {
+                assert!(error.contains("Could not read rustle-test-no-such-file.pdf"), "the reason is for the user")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(s.store.outbox_list().unwrap().is_empty());
+        assert!(s.server.sent().is_empty());
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_refused_sign_in_parks_the_mail_until_send_now_is_pressed() {
+        use rustle_domain::OutboxState;
+        use rustle_engine::Kept;
+        let s = synced();
+        s.server.reject_login(true);
+        let handle = outbox_engine(&s, 20);
+        handle.send(Command::Send { account: s.account.id, draft: draft("anna@example.be"), source: None });
+        let events = wait_for(&handle, |e| matches!(e, Event::SendFailed { .. }));
+        assert!(matches!(events.last(), Some(Event::SendFailed { kept: Kept::Stopped, .. })), "{events:?}");
+        // Trying again and again with a wrong password can lock the account: it waits.
+        std::thread::sleep(Duration::from_millis(150));
+        let parked = s.store.outbox_list().unwrap();
+        assert_eq!((parked[0].state, parked[0].attempts), (OutboxState::SignIn, 1));
+
+        s.server.reject_login(false);
+        assert!(s.store.outbox_retry_now(parked[0].id).unwrap());
+        handle.send(Command::SendOutbox);
+        wait_for(&handle, |e| matches!(e, Event::MessageSent { .. }));
+        assert!(s.store.outbox_list().unwrap().is_empty());
+        assert_eq!(s.server.sent().len(), 1);
+        handle.shutdown();
+    }
+
+    #[test]
+    fn signing_in_again_sends_the_mail_that_waited_for_it() {
+        use rustle_engine::Kept;
+        let s = synced();
+        s.server.reject_login(true);
+        // A pause of a minute: only the sign-in can make it go out in time.
+        let handle = outbox_engine(&s, 60_000);
+        handle.send(Command::Send { account: s.account.id, draft: draft("anna@example.be"), source: None });
+        let events = wait_for(&handle, |e| matches!(e, Event::SendFailed { .. }));
+        assert!(matches!(events.last(), Some(Event::SendFailed { kept: Kept::Stopped, .. })), "{events:?}");
+
+        s.server.reject_login(false);
+        let again = Command::SignIn { account: s.account.id, password: Some(rustle_domain::Secret::new("pw")) };
+        handle.send(again);
+        let events = wait_for(&handle, |e| matches!(e, Event::MessageSent { .. }));
+        assert!(events.contains(&Event::SignedIn { account: s.account.id }), "{events:?}");
+        assert!(s.store.outbox_list().unwrap().is_empty());
+        assert_eq!(s.server.sent().len(), 1);
+        handle.shutdown();
+    }
+
+    #[test]
+    fn the_outbox_is_picked_up_again_when_the_program_starts() {
+        use rustle_domain::OutboxState;
+        let s = synced();
+        // Left behind by the last run: one that waited, one that was cut off in the middle.
+        s.store.outbox_add(s.account.id, &draft("anna@example.be"), None).unwrap();
+        let cut_off = s.store.outbox_add(s.account.id, &draft("bart@example.be"), None).unwrap();
+        assert!(s.store.outbox_claim(cut_off).unwrap());
+
+        let handle = outbox_engine(&s, 40);
+        let events = wait_for(&handle, |e| matches!(e, Event::MessageSent { .. }));
+        assert!(events.contains(&Event::OutboxChanged), "{events:?}");
+        assert_eq!(s.server.sent_to(), vec![vec!["anna@example.be".to_string()]]);
+        std::thread::sleep(Duration::from_millis(150));
+        let left = s.store.outbox_list().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!((left[0].id, left[0].state), (cut_off, OutboxState::Stopped));
+        assert!(left[0].last_error.as_deref().is_some_and(|e| e.contains("look in Sent")));
+        assert_eq!(s.server.sent().len(), 1, "a mail that may have gone out is not sent twice by itself");
+        handle.shutdown();
+    }
+
+    /// Send, then close the program at once: the mail still goes out.
+    #[test]
+    fn closing_right_after_send_lets_the_mail_go_out_first() {
+        let s = synced();
+        s.server.slow_send(Some(Duration::from_millis(300)));
+        let handle = outbox_engine(&s, 40);
+        handle.send(Command::Send { account: s.account.id, draft: draft("anna@example.be"), source: None });
+        // Wait until it is on its way, then close.
+        wait_for(&handle, |e| matches!(e, Event::OutboxChanged));
+        assert!(s.server.sent().is_empty(), "still going out");
+        handle.shutdown();
+        assert_eq!(s.server.sent().len(), 1);
+        assert!(s.store.outbox_list().unwrap().is_empty(), "nothing is left half-sent");
+    }
+
+    #[test]
+    fn a_working_sync_sends_waiting_mail_without_waiting_for_its_turn() {
+        let s = synced();
+        s.server.fail_send(true);
+        // A pause of a minute: only the sync can make it go out in time.
+        let handle = outbox_engine(&s, 60_000);
+        handle.send(Command::Send { account: s.account.id, draft: draft("anna@example.be"), source: None });
+        wait_for(&handle, |e| matches!(e, Event::SendFailed { .. }));
+        s.server.fail_send(false);
+        handle.send(Command::SyncAccount(s.account.id));
+        wait_for(&handle, |e| matches!(e, Event::MessageSent { .. }));
+        assert!(s.store.outbox_list().unwrap().is_empty());
         handle.shutdown();
     }
 }
@@ -1761,6 +1958,7 @@ mod relocate {
             sync_interval: None,
             sync_options: SyncOptions::default(),
             updates: None,
+            outbox: Default::default(),
             watch: None,
         });
         s.server.take_examined();
@@ -1830,6 +2028,7 @@ mod search {
             sync_interval: None,
             sync_options: SyncOptions::default(),
             updates: None,
+            outbox: Default::default(),
             watch: None,
         });
         let mut found = false;
@@ -1905,6 +2104,7 @@ mod pictures {
             sync_interval: None,
             sync_options: SyncOptions::default(),
             updates: None,
+            outbox: Default::default(),
             watch: None,
         });
         handle.send(Command::FetchImages { message: m.id, urls: vec!["https://img.x.be/a.png".into()] });
@@ -1928,6 +2128,7 @@ fn command_log_lines_hold_no_mail_text_or_web_addresses() {
             body: "Private body text".into(),
             ..Default::default()
         },
+        source: Some(Box::new(rustle_domain::DraftContent { body: "Private body text".into(), ..Default::default() })),
     };
     let line = send.summary();
     for secret in ["Private", "anna@x.be"] {
@@ -1952,6 +2153,7 @@ fn watching_engine(s: &Setup) -> rustle_engine::EngineHandle {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        outbox: Default::default(),
         watch: Some(rustle_engine::WatchOptions {
             idle_for: Duration::from_millis(200),
             retry: Duration::from_millis(20),

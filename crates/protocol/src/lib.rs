@@ -26,6 +26,10 @@ pub enum ProtocolError {
     Imap(#[from] async_imap::error::Error),
     #[error("SMTP: {0}")]
     Smtp(String),
+    /// The mail server said no to this message for good (wrong recipient, too
+    /// big, not allowed): sending it again as it is will not help.
+    #[error("the mail server refused the message: {0}")]
+    Rejected(String),
     #[error("not supported: {0}")]
     Unsupported(&'static str),
     #[error("calendar server: {0}")]

@@ -1122,3 +1122,90 @@ fn a_mail_that_comes_back_after_its_number_was_reused_still_gets_its_replies() {
     assert_eq!(inbox_now[1], ("Re: Plan".to_string(), plan), "the reply is with the mail it answers");
     assert_ne!(inbox_now[0].1, plan, "the other mail is not part of it");
 }
+
+fn outgoing(subject: &str) -> rustle_domain::OutgoingDraft {
+    rustle_domain::OutgoingDraft {
+        to: vec!["anna@example.be".into()],
+        subject: subject.into(),
+        body: "Hello".into(),
+        html: Some("<b>Hello</b>".into()),
+        files: vec!["/tmp/a file.pdf".into()],
+        ..Default::default()
+    }
+}
+
+/// Review: "Outbox. Today: a mail that cannot be sent stays in the compose screen."
+#[test]
+fn a_message_stays_in_the_outbox_until_it_is_sent() {
+    use rustle_domain::OutboxState;
+    let (store, acc, _) = setup();
+    let source = rustle_domain::DraftContent {
+        kind: "new".into(),
+        subject: "One".into(),
+        marks: vec![(0, 5, 1)],
+        ..Default::default()
+    };
+    let one = store.outbox_add(acc, &outgoing("One"), Some(&source)).unwrap();
+    let two = store.outbox_add(acc, &outgoing("Two"), None).unwrap();
+    let all = store.outbox_list().unwrap();
+    assert_eq!(all.iter().map(|i| i.draft.subject.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
+    assert_eq!(all[0].draft, outgoing("One"), "everything of the message is kept");
+    assert_eq!(all[0].source.as_ref(), Some(&source));
+    assert_eq!((all[0].state, all[0].attempts), (OutboxState::Waiting, 0));
+    assert_eq!(store.outbox_due(0).unwrap().len(), 2, "new messages are due at once");
+
+    // A try that fails: the message waits for its next turn.
+    assert!(store.outbox_claim(one).unwrap());
+    assert!(!store.outbox_claim(one).unwrap(), "a message is sent by one hand at a time");
+    assert_eq!(store.outbox_due(i64::MAX).unwrap().len(), 1, "not due while it is being sent");
+    store.outbox_failed(one, OutboxState::Waiting, "no connection", 500).unwrap();
+    assert_eq!(store.outbox_due(499).unwrap().iter().map(|i| i.id).collect::<Vec<_>>(), [two]);
+    assert_eq!(store.outbox_due(500).unwrap().len(), 2);
+    assert_eq!(store.outbox_next_due().unwrap(), Some(0));
+    let item = store.outbox_get(one).unwrap().unwrap();
+    assert_eq!((item.attempts, item.last_error.as_deref(), item.next_try_at), (1, Some("no connection"), 500));
+
+    // Sent: gone.
+    assert!(store.outbox_claim(two).unwrap());
+    store.outbox_sent(two).unwrap();
+    assert_eq!(store.outbox_count().unwrap(), 1);
+    assert_eq!(store.outbox_next_due().unwrap(), Some(500));
+}
+
+#[test]
+fn stopped_messages_wait_for_the_user_and_sending_ones_cannot_be_taken_back() {
+    use rustle_domain::OutboxState;
+    let (store, acc, _) = setup();
+    let other = store.insert_account(&sample_config("other@example.com")).unwrap();
+    let bad = store.outbox_add(acc, &outgoing("Refused"), None).unwrap();
+    let login = store.outbox_add(acc, &outgoing("Needs sign-in"), None).unwrap();
+    let theirs = store.outbox_add(other, &outgoing("Other account"), None).unwrap();
+    for (id, state) in [(bad, OutboxState::Stopped), (login, OutboxState::SignIn), (theirs, OutboxState::SignIn)] {
+        assert!(store.outbox_claim(id).unwrap());
+        store.outbox_failed(id, state, "said no", 0).unwrap();
+    }
+    assert!(store.outbox_due(i64::MAX).unwrap().is_empty(), "none of them is tried again by itself");
+    assert_eq!(store.outbox_next_due().unwrap(), None);
+
+    // Signing in again sends what waited for it, of that account only.
+    assert_eq!(store.outbox_hurry(acc, false).unwrap(), 0);
+    assert_eq!(store.outbox_hurry(acc, true).unwrap(), 1);
+    assert_eq!(store.outbox_due(0).unwrap().iter().map(|i| i.id).collect::<Vec<_>>(), [login]);
+
+    // "Send now" also works for a stopped one; not for one that is on its way.
+    assert!(store.outbox_retry_now(bad).unwrap());
+    assert!(store.outbox_claim(bad).unwrap());
+    assert!(!store.outbox_retry_now(bad).unwrap());
+    assert_eq!(store.outbox_take(bad).unwrap(), None, "too late to take it back");
+
+    // Closed in the middle of sending: it is not sent a second time by itself.
+    assert_eq!(store.outbox_interrupted().unwrap(), 1);
+    let item = store.outbox_get(bad).unwrap().unwrap();
+    assert_eq!((item.state, item.last_error.as_deref()), (OutboxState::Stopped, Some(crate::OUTBOX_INTERRUPTED)));
+    assert_eq!(store.outbox_take(bad).unwrap().map(|i| i.draft.subject), Some("Refused".to_string()));
+    assert_eq!(store.outbox_get(bad).unwrap(), None);
+
+    // Removing an account takes its waiting mail along.
+    store.delete_account(other).unwrap();
+    assert_eq!(store.outbox_list().unwrap().iter().map(|i| i.id).collect::<Vec<_>>(), [login]);
+}

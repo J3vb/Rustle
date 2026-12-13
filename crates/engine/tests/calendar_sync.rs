@@ -177,6 +177,7 @@ fn engine_syncs_calendars_after_mail() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        outbox: Default::default(),
         watch: None,
     });
     handle.send(Command::SyncAll);
@@ -318,6 +319,7 @@ fn engine_saves_an_event_then_syncs_the_calendar() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        outbox: Default::default(),
         watch: None,
     });
     let next = || {

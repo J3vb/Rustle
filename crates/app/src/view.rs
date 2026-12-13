@@ -39,6 +39,8 @@ use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::state::{BodyView, ListFooter, MailState, SpamAction, Status, ThreadRow};
 use crate::theme::{Theme, scaled};
 
+mod outbox;
+
 actions!(
     rustle,
     [
@@ -306,6 +308,11 @@ pub struct MailView {
     show_drafts: bool,
     /// The draft whose delete button was clicked once.
     confirm_draft_delete: Option<DraftId>,
+    /// Mail that was sent off and is not out yet, oldest first.
+    outbox: Vec<rustle_domain::OutboxItem>,
+    /// The reading pane shows the outbox.
+    show_outbox: bool,
+    confirm_outbox_delete: Option<rustle_domain::OutboxId>,
     /// Text marked with the mouse in the open message.
     text_sel: Option<(MessageId, TextSelection)>,
     /// The mouse went down on the message text and is still held.
@@ -366,6 +373,7 @@ impl MailView {
                     view.form_sees(&event, cx);
                     view.calendar_sees(&event, cx);
                     view.compose_sees(&event, cx);
+                    view.outbox_sees(&event, cx);
                     view.notice_sees(&event, cx);
                     cx.notify();
                 });
@@ -430,6 +438,9 @@ impl MailView {
             drafts: store.list_drafts().unwrap_or_default(),
             show_drafts: false,
             confirm_draft_delete: None,
+            outbox: store.outbox_list().unwrap_or_default(),
+            show_outbox: false,
+            confirm_outbox_delete: None,
             text_sel: None,
             text_dragging: false,
             body_layouts: BodyLayouts::default(),
@@ -644,6 +655,7 @@ impl MailView {
     fn toggle_drafts(&mut self, cx: &mut Context<Self>) {
         self.refresh_drafts(cx);
         self.show_drafts = !self.show_drafts && !self.drafts.is_empty();
+        self.show_outbox = false;
         self.show_screen(Screen::Mail, cx);
     }
 
@@ -661,6 +673,7 @@ impl MailView {
         let store = self.state.store().clone();
         let view = cx.new(|cx| ComposeView::resume(&draft, senders, cx).with_store(store));
         self.show_drafts = false;
+        self.show_outbox = false;
         self.show_compose(view, cx);
     }
 
@@ -820,6 +833,7 @@ impl MailView {
         let store = self.state.store().clone();
         let view = cx.new(|cx| ComposeView::new(kind, seed, senders, account, cx).with_store(store));
         self.show_drafts = false;
+        self.show_outbox = false;
         self.show_compose(view, cx);
     }
 
@@ -872,12 +886,15 @@ impl MailView {
             return;
         }
         match event {
-            Event::MessageSent { .. } => {
-                // It is in Sent now; the draft has done its job.
+            Event::SendQueued { .. } => {
+                // It is in the outbox now and goes out from there; the draft has done its job.
                 view.update(cx, |v, _| v.drop_draft());
                 self.close_compose(cx);
             }
-            Event::SendFailed { error, .. } => view.update(cx, |v, cx| v.set_error(error.clone(), cx)),
+            // It did not pass the checks: the screen stays open to put it right.
+            Event::SendFailed { error, kept: rustle_engine::Kept::No, .. } => {
+                view.update(cx, |v, cx| v.set_error(error.clone(), cx))
+            }
             _ => {}
         }
     }
@@ -1646,6 +1663,20 @@ impl MailView {
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_drafts(cx))),
                 )
             })
+            .when(!self.outbox.is_empty(), |d| {
+                d.child(
+                    hint_button("outbox-button", "Outbox", "")
+                        .debug_selector(|| "outbox-button".into())
+                        .when(self.show_outbox, |d| d.bg(Theme::selected()))
+                        .child(
+                            div()
+                                .font_family(Theme::mono_family())
+                                .text_color(Theme::accent())
+                                .child(self.outbox.len().to_string()),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_outbox(cx))),
+                )
+            })
             .child(
                 hint_button("sync", "Sync", "F5")
                     .on_click(cx.listener(|this, _, w, cx| this.sync_all(&SyncAll, w, cx))),
@@ -1964,6 +1995,7 @@ impl MailView {
         match &self.compose {
             Some(c) => div().flex().flex_col().flex_1().min_w_0().h_full().child(c.clone()).into_any_element(),
             None if self.show_drafts => self.render_drafts(cx).into_any_element(),
+            None if self.show_outbox => self.render_outbox(cx).into_any_element(),
             None => self.render_message_pane(cx).into_any_element(),
         }
     }
@@ -4174,9 +4206,9 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
-        rec.events.try_send(Event::MessageSent { account, saved_copy: true }).unwrap();
+        rec.events.try_send(Event::SendQueued { account, id: rustle_domain::OutboxId(1) }).unwrap();
         cx.run_until_parked();
-        assert!(compose_of(&view, cx).is_none(), "compose closes once sent");
+        assert!(compose_of(&view, cx).is_none(), "compose closes once the mail is in the outbox");
     }
 
     #[gpui::test]
@@ -4314,7 +4346,8 @@ mod tests {
         cx.simulate_keystrokes("ctrl-enter");
         assert_eq!(rec.take().len(), 1);
         let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
-        rec.events.try_send(Event::SendFailed { account, error: "smtp said no".into() }).unwrap();
+        let kept = rustle_engine::Kept::No;
+        rec.events.try_send(Event::SendFailed { account, error: "smtp said no".into(), kept }).unwrap();
         cx.run_until_parked();
         let compose = compose_of(&view, cx).expect("still open");
         compose.read_with(cx, |c, _| {
@@ -5143,7 +5176,7 @@ mod tests {
         assert_eq!(compose.read_with(cx, |c, cx| c.fields(cx).3), "Hello Anna\n\n-- \nJeroen\nShop BV");
         cx.simulate_keystrokes("ctrl-enter");
         match &rec.take()[..] {
-            [Command::Send { account, draft }] => {
+            [Command::Send { account, draft, .. }] => {
                 assert_eq!(*account, second);
                 assert_eq!(draft.body, "Hello Anna\n\n-- \nJeroen\nShop BV");
             }
@@ -5209,7 +5242,7 @@ mod tests {
         }
         assert_eq!(stored_drafts(&view, cx).len(), 1, "still there while the send is under way");
         let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
-        rec.events.try_send(Event::MessageSent { account, saved_copy: true }).unwrap();
+        rec.events.try_send(Event::SendQueued { account, id: rustle_domain::OutboxId(1) }).unwrap();
         cx.run_until_parked();
         assert!(compose_of(&view, cx).is_none());
         assert!(stored_drafts(&view, cx).is_empty());
@@ -5277,6 +5310,131 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Review: "Outbox. Today: a mail that cannot be sent keeps the compose screen busy."
+    #[gpui::test]
+    fn sent_mail_waits_in_the_outbox_and_the_window_shows_it(cx: &mut TestAppContext) {
+        use rustle_domain::OutboxState;
+        use rustle_engine::Kept;
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        let store = view.read_with(cx, |v, _| v.state.store().clone());
+        assert!(cx.debug_bounds("outbox-button").is_none(), "nothing waits, no button");
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_input("anna@example.be");
+        cx.simulate_keystrokes("tab tab");
+        cx.simulate_input("Plans");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("See you");
+        cx.simulate_keystrokes("ctrl-enter");
+        // What the engine does with it: into the outbox, and say so.
+        let (account, id) = match &rec.take()[..] {
+            [Command::Send { account, draft, source }] => {
+                let source = source.as_deref().expect("the compose screen goes along, to change it later");
+                assert_eq!((source.to.as_str(), source.subject.as_str()), ("anna@example.be", "Plans"));
+                (*account, store.outbox_add(*account, draft, Some(source)).unwrap())
+            }
+            other => panic!("{other:?}"),
+        };
+        rec.events.try_send(Event::SendQueued { account, id }).unwrap();
+        cx.run_until_parked();
+        assert!(compose_of(&view, cx).is_none(), "the screen is free again at once");
+        assert!(stored_drafts(&view, cx).is_empty(), "it is in the outbox now, not also a draft");
+        view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Sending…".into())));
+        assert!(cx.debug_bounds("outbox-button").is_some());
+
+        // The server cannot be reached: it stays, and the window says so.
+        assert!(store.outbox_claim(id).unwrap());
+        store.outbox_failed(id, OutboxState::Waiting, "server: no connection", i64::MAX / 2).unwrap();
+        let ev = Event::SendFailed { account, error: "server: no connection".into(), kept: Kept::WillRetry };
+        rec.events.try_send(ev).unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(
+                matches!(&v.state.status, Status::Error(m) if m.contains("waits in the Outbox")),
+                "{:?}",
+                v.state.status
+            )
+        });
+        let button = center(cx, "outbox-button");
+        cx.simulate_click(button, Modifiers::none());
+        assert!(cx.debug_bounds("outbox").is_some());
+        assert!(cx.debug_bounds("outbox-0").is_some());
+        view.read_with(cx, |v, _| {
+            assert!(outbox::state_line(&v.outbox[0]).starts_with("Not sent yet: server: no connection."))
+        });
+
+        // "Send now" does not wait for the next try.
+        let now = center(cx, "outbox-send-0");
+        cx.simulate_click(now, Modifiers::none());
+        assert_eq!(rec.take(), vec![Command::SendOutbox]);
+        assert_eq!(store.outbox_due(0).unwrap().len(), 1);
+
+        // While it is being sent it cannot be changed or deleted.
+        assert!(store.outbox_claim(id).unwrap());
+        rec.events.try_send(Event::OutboxChanged).unwrap();
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("outbox-send-0").is_none());
+        assert!(cx.debug_bounds("outbox-delete-0").is_none());
+
+        // Out: the list and the button go away.
+        store.outbox_sent(id).unwrap();
+        rec.events.try_send(Event::MessageSent { account, saved_copy: true }).unwrap();
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("outbox").is_none());
+        assert!(cx.debug_bounds("outbox-button").is_none());
+        view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Sent, copy saved in Sent".into())));
+    }
+
+    #[gpui::test]
+    fn a_message_in_the_outbox_can_be_changed_or_deleted(cx: &mut TestAppContext) {
+        use rustle_domain::{OutboxState, OutgoingDraft};
+        let store = store_with_mail();
+        let account = store.list_accounts().unwrap()[0].id;
+        let mail = |to: &str, subject: &str| OutgoingDraft {
+            to: vec![to.into()],
+            subject: subject.into(),
+            body: "Text".into(),
+            ..Default::default()
+        };
+        let source = rustle_domain::DraftContent {
+            kind: "new".into(),
+            to: "wrong@example".into(),
+            subject: "Typo".into(),
+            body: "Bold text".into(),
+            marks: vec![(0, 4, 1)],
+            ..Default::default()
+        };
+        let refused = store.outbox_add(account, &mail("wrong@example", "Typo"), Some(&source)).unwrap();
+        store.outbox_add(account, &mail("anna@example.be", "Never mind"), None).unwrap();
+        assert!(store.outbox_claim(refused).unwrap());
+        store.outbox_failed(refused, OutboxState::Stopped, "the mail server refused the message", 0).unwrap();
+
+        // Mail left from the last time shows up when the window opens.
+        let (view, _rec, cx) = open_with(cx, store.clone());
+        let button = center(cx, "outbox-button");
+        cx.simulate_click(button, Modifiers::none());
+        assert!(cx.debug_bounds("outbox-1").is_some());
+
+        // Change: it leaves the outbox and opens as it was written, bold and all.
+        let change = center(cx, "outbox-edit-0");
+        cx.simulate_click(change, Modifiers::none());
+        let compose = compose_of(&view, cx).expect("opened to change it");
+        assert_eq!(compose.read_with(cx, |c, cx| c.fields(cx).0), "wrong@example");
+        assert_eq!(compose.read_with(cx, |c, cx| c.typed(cx).marks.to_saved()), vec![(0, 4, 1)]);
+        assert_eq!(store.outbox_list().unwrap().len(), 1);
+        assert_eq!(stored_drafts(&view, cx).len(), 1, "it is a draft again, so closing loses nothing");
+        cx.simulate_keystrokes("escape");
+
+        // Delete asks first.
+        cx.simulate_click(button, Modifiers::none());
+        let delete = center(cx, "outbox-delete-0");
+        cx.simulate_click(delete, Modifiers::none());
+        assert_eq!(store.outbox_list().unwrap().len(), 1, "the first click only asks");
+        cx.simulate_click(delete, Modifiers::none());
+        assert!(store.outbox_list().unwrap().is_empty());
+        assert!(cx.debug_bounds("outbox-button").is_none());
+        view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Deleted. It was not sent.".into())));
     }
 
     #[gpui::test]

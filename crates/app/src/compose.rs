@@ -621,7 +621,8 @@ impl ComposeView {
                 draft.files = self.files.iter().map(|(p, _)| p.clone()).collect();
                 self.busy = true;
                 self.error = None;
-                cx.emit(ComposeEvent::Send(Box::new(Command::Send { account: sender.account, draft })));
+                let source = Some(Box::new(self.content(cx)));
+                cx.emit(ComposeEvent::Send(Box::new(Command::Send { account: sender.account, draft, source })));
                 cx.notify();
             }
             Err(e) => self.set_error(e, cx),
