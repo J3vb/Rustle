@@ -94,7 +94,14 @@ pub struct MailState {
     pub read_later: Option<MessageId>,
     pub update: Update,
     /// Deleting from Trash is for good, so the first Delete press only asks.
-    confirm_delete: Option<MessageId>,
+    confirm_delete: Option<Vec<MessageId>>,
+    /// The rows picked with Ctrl or Shift, when there is more than one.
+    /// Empty means: only the open row (`selected_message`) is selected.
+    marked: HashSet<MessageId>,
+    /// The row a Shift selection stretches from.
+    anchor: Option<MessageId>,
+    /// Emptying Trash or Junk is for good, so the first click only asks.
+    confirm_empty: Option<FolderId>,
     /// Commands that came out of handling an engine event; the view sends them.
     pending: Vec<Command>,
     syncing: HashSet<AccountId>,
@@ -124,6 +131,9 @@ impl MailState {
             pictures_blocked: false,
             pictures_unblocked: None,
             confirm_delete: None,
+            marked: HashSet::new(),
+            anchor: None,
+            confirm_empty: None,
             read_later: None,
             update: Update::None,
             pending: Vec::new(),
@@ -194,6 +204,11 @@ impl MailState {
         };
         // Keep the same message selected after a refresh, even if its position moved.
         self.selected_message = selected_uid.and_then(|id| self.messages.iter().position(|m| m.id == id));
+        if !self.marked.is_empty() {
+            let present: HashSet<MessageId> = self.messages.iter().map(|m| m.id).collect();
+            self.marked.retain(|id| present.contains(id));
+            self.settle_marks();
+        }
         if self.selected_message.is_none() {
             self.body = BodyView::Nothing;
         }
@@ -209,6 +224,7 @@ impl MailState {
         if self.search.is_none() || next.is_none() {
             self.selected_message = None;
         }
+        self.clear_marks();
         self.search = next;
         self.limit = MESSAGE_PAGE;
         self.reload_messages();
@@ -224,8 +240,10 @@ impl MailState {
             return;
         }
         debug!(%folder, "folder selected");
+        self.confirm_empty = None;
         self.selected_folder = Some(folder);
         self.selected_message = None;
+        self.clear_marks();
         self.limit = MESSAGE_PAGE;
         self.reload_messages();
     }
@@ -266,10 +284,122 @@ impl MailState {
         vec![Command::LoadOlder(folder)]
     }
 
+    /// A plain click: this row and no other.
     pub fn select_message(&mut self, index: usize) {
         if index < self.messages.len() {
             self.selected_message = Some(index);
+            self.marked.clear();
+            self.anchor = Some(self.messages[index].id);
         }
+    }
+
+    /// Ctrl+click: add the row to the selection, or take it out again.
+    pub fn toggle_marked(&mut self, index: usize) {
+        let Some(id) = self.messages.get(index).map(|m| m.id) else { return };
+        if self.marked.is_empty()
+            && let Some(open) = self.selected().map(|m| m.id)
+        {
+            self.marked.insert(open);
+        }
+        if self.marked.remove(&id) {
+            if self.selected_message == Some(index) {
+                self.selected_message = self.messages.iter().position(|m| self.marked.contains(&m.id));
+            }
+        } else {
+            self.marked.insert(id);
+            self.selected_message = Some(index);
+        }
+        self.anchor = Some(id);
+        self.settle_marks();
+    }
+
+    /// Shift+click: every row from where the selection started up to this one.
+    pub fn select_range_to(&mut self, index: usize) {
+        if index >= self.messages.len() {
+            return;
+        }
+        let anchor = self
+            .anchor
+            .and_then(|id| self.messages.iter().position(|m| m.id == id))
+            .or(self.selected_message)
+            .unwrap_or(index);
+        self.anchor = Some(self.messages[anchor].id);
+        let (from, to) = (anchor.min(index), anchor.max(index));
+        self.marked = self.messages[from..=to].iter().map(|m| m.id).collect();
+        self.selected_message = Some(index);
+        if self.marked.len() < 2 {
+            self.marked.clear();
+        }
+    }
+
+    /// Shift+arrow: grow or shrink the selection by `delta` rows. Returns the row now under the cursor.
+    pub fn extend_selection(&mut self, delta: isize) -> Option<usize> {
+        if self.messages.is_empty() {
+            return None;
+        }
+        if delta > 0 && self.selected_message.is_some_and(|i| i + 1 == self.messages.len()) {
+            self.show_more();
+        }
+        let last = self.messages.len() as isize - 1;
+        let next = match self.selected_message {
+            Some(i) => (i as isize + delta).clamp(0, last) as usize,
+            None => 0,
+        };
+        self.select_range_to(next);
+        Some(next)
+    }
+
+    /// Ctrl+A: every message in the list.
+    pub fn select_all(&mut self) {
+        if self.messages.is_empty() {
+            return;
+        }
+        if self.selected_message.is_none() {
+            self.selected_message = Some(0);
+        }
+        self.anchor = self.messages.first().map(|m| m.id);
+        self.marked = self.messages.iter().map(|m| m.id).collect();
+        self.settle_marks();
+    }
+
+    /// Back to one selected row. Returns true if several were selected.
+    pub fn clear_marks(&mut self) -> bool {
+        let had = !self.marked.is_empty();
+        self.marked.clear();
+        self.anchor = self.selected().map(|m| m.id);
+        had
+    }
+
+    /// A selection of one is just the open row.
+    fn settle_marks(&mut self) {
+        if self.marked.len() == 1 {
+            let only = self.marked.drain().next();
+            self.selected_message = self.messages.iter().position(|m| Some(m.id) == only);
+        }
+    }
+
+    pub fn is_selected(&self, index: usize) -> bool {
+        self.selected_message == Some(index) || self.messages.get(index).is_some_and(|m| self.marked.contains(&m.id))
+    }
+
+    /// The selected messages in list order: the picked rows, or just the open one.
+    pub fn selection(&self) -> Vec<MessageId> {
+        if self.marked.is_empty() {
+            self.selected().map(|m| m.id).into_iter().collect()
+        } else {
+            self.messages.iter().filter(|m| self.marked.contains(&m.id)).map(|m| m.id).collect()
+        }
+    }
+
+    /// How many messages the next action applies to.
+    pub fn selection_len(&self) -> usize {
+        if self.marked.is_empty() { usize::from(self.selected().is_some()) } else { self.marked.len() }
+    }
+
+    /// True when the selected messages are all read (or all flagged), so the buttons can say what they will do.
+    pub fn selection_all(&self, test: impl Fn(&MessageSummary) -> bool) -> bool {
+        let ids = self.selection();
+        self.messages.iter().filter(|m| ids.contains(&m.id)).all(test)
     }
 
     /// Move the message selection by `delta` rows (negative is up). Returns the new index.
@@ -287,17 +417,21 @@ impl MailState {
             None if delta >= 0 => 0,
             None => last,
         } as usize;
-        self.selected_message = Some(next);
+        self.select_message(next);
         Some(next)
     }
 
     pub fn select_first(&mut self) -> Option<usize> {
-        self.selected_message = (!self.messages.is_empty()).then_some(0);
+        self.selected_message = None;
+        self.clear_marks();
+        self.select_message(0);
         self.selected_message
     }
 
     pub fn select_last(&mut self) -> Option<usize> {
-        self.selected_message = self.messages.len().checked_sub(1);
+        self.selected_message = None;
+        self.clear_marks();
+        self.select_message(self.messages.len().saturating_sub(1));
         self.selected_message
     }
 
@@ -328,8 +462,10 @@ impl MailState {
     /// ask the engine to download it. An unread message is put in `read_later`.
     /// Returns the commands to send to the engine.
     pub fn open_selected(&mut self) -> Vec<Command> {
-        let Some(ix) = self.selected_message else {
+        let Some(ix) = self.selected_message.filter(|_| self.marked.is_empty()) else {
+            // Nothing or several rows selected: there is no single message to show.
             self.body = BodyView::Nothing;
+            self.read_later = None;
             return Vec::new();
         };
         let (id, seen) = {
@@ -386,14 +522,42 @@ impl MailState {
         Vec::new()
     }
 
+    /// Mark read or unread. With several selected: all read if any is unread, otherwise all unread.
     pub fn toggle_read(&mut self) -> Vec<Command> {
+        if !self.marked.is_empty() {
+            let seen = !self.selection_all(|m| m.flags.seen);
+            let ids = self.selection();
+            for ix in 0..self.messages.len() {
+                if ids.contains(&self.messages[ix].id) {
+                    self.set_local_seen(ix, seen);
+                }
+            }
+            info!(count = ids.len(), seen, "bulk read change requested");
+            return vec![Command::SetFlagsMany {
+                messages: ids,
+                change: FlagChange { seen: Some(seen), flagged: None, answered: None },
+            }];
+        }
         let Some(ix) = self.selected_message else { return Vec::new() };
         let (id, seen) = (self.messages[ix].id, self.messages[ix].flags.seen);
         self.set_local_seen(ix, !seen);
         vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(!seen), flagged: None, answered: None } }]
     }
 
+    /// Flag or unflag. With several selected: flag all if any is unflagged, otherwise unflag all.
     pub fn toggle_flag(&mut self) -> Vec<Command> {
+        if !self.marked.is_empty() {
+            let flagged = !self.selection_all(|m| m.flags.flagged);
+            let ids = self.selection();
+            for m in self.messages.iter_mut().filter(|m| ids.contains(&m.id)) {
+                m.flags.flagged = flagged;
+            }
+            info!(count = ids.len(), flagged, "bulk flag change requested");
+            return vec![Command::SetFlagsMany {
+                messages: ids,
+                change: FlagChange { seen: None, flagged: Some(flagged), answered: None },
+            }];
+        }
         let Some(ix) = self.selected_message else { return Vec::new() };
         let m = &mut self.messages[ix];
         m.flags.flagged = !m.flags.flagged;
@@ -405,17 +569,90 @@ impl MailState {
 
     /// Delete the selected message: it leaves the list now and the next one is selected.
     pub fn delete_selected(&mut self) -> Vec<Command> {
-        let Some(ix) = self.selected_message else { return Vec::new() };
-        let id = self.messages[ix].id;
-        if self.deletes_for_good(self.messages[ix].folder_id) && self.confirm_delete != Some(id) {
-            self.confirm_delete = Some(id);
-            self.status = Status::Error("This deletes the message for good. Press Delete again to confirm.".into());
+        let ids = self.selection();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let chosen: Vec<&MessageSummary> = self.messages.iter().filter(|m| ids.contains(&m.id)).collect();
+        let for_good = chosen.iter().filter(|m| self.deletes_for_good(m.folder_id)).count();
+        if for_good > 0 && self.confirm_delete.as_ref() != Some(&ids) {
+            self.status = Status::Error(match (ids.len(), for_good) {
+                (1, _) => "This deletes the message for good. Press Delete again to confirm.".into(),
+                (n, g) if n == g => format!("This deletes {n} messages for good. Press Delete again to confirm."),
+                (n, g) => format!("This deletes {g} of the {n} messages for good. Press Delete again to confirm."),
+            });
+            self.confirm_delete = Some(ids);
             return Vec::new();
         }
         self.confirm_delete = None;
-        self.take_out(&[id]);
-        info!(message_id = id.0, "delete requested");
-        vec![Command::Delete(vec![id])]
+        // One command per account: the engine works on one mailbox at a time.
+        let mut per_account: Vec<(Option<AccountId>, Vec<MessageId>)> = Vec::new();
+        for m in &chosen {
+            let account = self.folder(m.folder_id).map(|f| f.account_id);
+            match per_account.iter_mut().find(|(a, _)| *a == account) {
+                Some((_, list)) => list.push(m.id),
+                None => per_account.push((account, vec![m.id])),
+            }
+        }
+        self.take_out(&ids);
+        info!(count = ids.len(), "delete requested");
+        per_account.into_iter().map(|(_, list)| Command::Delete(list)).collect()
+    }
+
+    /// The open folder, when the list shows a folder and not search results.
+    fn open_folder(&self) -> Option<&Folder> {
+        self.search.as_ref().map_or(self.selected_folder, |_| None).and_then(|id| self.folder(id))
+    }
+
+    /// True when the open folder has unread mail, so "mark all read" makes sense.
+    pub fn can_mark_all_read(&self) -> bool {
+        self.open_folder().is_some_and(|f| f.unread > 0)
+    }
+
+    /// Mark every message of the open folder as read, also the ones the list has not loaded.
+    pub fn mark_all_read(&mut self) -> Vec<Command> {
+        let Some(folder) = self.open_folder().filter(|f| f.unread > 0).map(|f| f.id) else { return Vec::new() };
+        for m in &mut self.messages {
+            m.flags.seen = true;
+        }
+        if let Some(f) = self.accounts.iter_mut().flat_map(|t| t.folders.iter_mut()).find(|f| f.id == folder) {
+            f.unread = 0;
+        }
+        info!(%folder, "mark all read requested");
+        vec![Command::MarkFolderRead(folder)]
+    }
+
+    /// True when the open folder is a Trash or Junk folder with something in it.
+    pub fn can_empty_folder(&self) -> bool {
+        self.open_folder().is_some_and(|f| {
+            matches!(f.role, Some(FolderRole::Trash | FolderRole::Junk)) && (f.total > 0 || self.older_on_server > 0)
+        })
+    }
+
+    /// Delete everything in the open Trash or Junk folder for good. The first call only asks.
+    pub fn empty_folder(&mut self) -> Vec<Command> {
+        if !self.can_empty_folder() {
+            return Vec::new();
+        }
+        let Some((folder, name)) = self.open_folder().map(|f| (f.id, f.display_name())) else { return Vec::new() };
+        if self.confirm_empty != Some(folder) {
+            self.confirm_empty = Some(folder);
+            self.status =
+                Status::Error(format!("This deletes everything in {name} for good. Click Empty again to confirm."));
+            return Vec::new();
+        }
+        self.confirm_empty = None;
+        self.messages.clear();
+        self.selected_message = None;
+        self.clear_marks();
+        self.body = BodyView::Nothing;
+        self.older_on_server = 0;
+        if let Some(f) = self.accounts.iter_mut().flat_map(|t| t.folders.iter_mut()).find(|f| f.id == folder) {
+            f.unread = 0;
+            f.total = 0;
+        }
+        info!(%folder, "empty folder requested");
+        vec![Command::EmptyFolder(folder)]
     }
 
     /// True when Delete in this folder can't be undone: it is the Trash, or the
@@ -448,8 +685,18 @@ impl MailState {
     }
 
     pub fn move_selected(&mut self, to: FolderId) -> Vec<Command> {
-        let Some(id) = self.selected().map(|m| m.id) else { return Vec::new() };
-        self.move_messages(&[id], to)
+        let ids = self.selection();
+        self.move_messages(&ids, to)
+    }
+
+    /// What to drag when a drag starts on this row: the whole selection if the
+    /// row is part of it, otherwise just this row.
+    pub fn drag_ids(&self, index: usize) -> Vec<MessageId> {
+        if !self.marked.is_empty() && self.is_selected(index) {
+            self.selection()
+        } else {
+            self.messages.get(index).map(|m| m.id).into_iter().collect()
+        }
     }
 
     /// Folders the selected message can be moved to: the other folders of its account.
@@ -467,9 +714,13 @@ impl MailState {
     /// Remove messages from the visible list, keeping the selection on the row that
     /// takes the place of the first removed one.
     fn take_out(&mut self, ids: &[MessageId]) {
-        let selected = self.selected_message;
+        let open = self.selected().map(|m| m.id);
         let first_removed = self.messages.iter().position(|m| ids.contains(&m.id));
         self.messages.retain(|m| !ids.contains(&m.id));
+        self.marked.retain(|id| !ids.contains(id));
+        if self.anchor.is_some_and(|a| ids.contains(&a)) {
+            self.anchor = None;
+        }
         let showing = match &self.body {
             BodyView::Ready(id, _) | BodyView::Loading(id) | BodyView::Failed(id, _) => Some(*id),
             BodyView::Nothing => None,
@@ -477,11 +728,15 @@ impl MailState {
         if showing.is_some_and(|id| ids.contains(&id)) {
             self.body = BodyView::Nothing;
         }
-        self.selected_message = match (selected, first_removed) {
+        // The open message stays open if it is still there. If it was removed,
+        // the row that took its place is selected.
+        self.selected_message = match (open, first_removed) {
             _ if self.messages.is_empty() => None,
-            (Some(sel), Some(_)) => Some(sel.min(self.messages.len() - 1)),
-            (sel, _) => sel,
+            (Some(id), Some(gap)) if ids.contains(&id) => Some(gap.min(self.messages.len() - 1)),
+            (Some(id), _) => self.messages.iter().position(|m| m.id == id),
+            (None, _) => None,
         };
+        self.settle_marks();
     }
 
     /// Update the list and the folder's unread count right away, before the server answers.
@@ -745,6 +1000,15 @@ impl MailState {
             Event::ActionFailed { error, .. } => {
                 self.status = Status::Error(error.clone());
             }
+            Event::FlagsChanged { changed, error } => {
+                self.status = match error {
+                    Some(e) => Status::Error(format!("Some messages were not changed: {e}")),
+                    None if *changed == 1 => Status::Ok("Changed 1 message".into()),
+                    None => Status::Ok(format!("Changed {changed} messages")),
+                };
+                // The store has the truth now, also for rows the server refused.
+                self.reload();
+            }
             Event::AccountAdded { .. } => {
                 self.status = Status::Ok("Account added".into());
                 self.reload();
@@ -771,6 +1035,11 @@ impl MailState {
             }
             Event::SendFailed { error, .. } => {
                 self.status = Status::Error(format!("Not sent: {error}"));
+            }
+            Event::FolderEmptied { count, .. } => {
+                let noun = if *count == 1 { "message" } else { "messages" };
+                self.status = Status::Ok(format!("Deleted {count} {noun} for good"));
+                self.reload();
             }
             Event::Relocated { count, .. } => {
                 let noun = if *count == 1 { "message" } else { "messages" };
@@ -957,6 +1226,277 @@ mod tests {
         assert!(s.load_older().is_empty());
         s.set_search("");
         assert_eq!(s.footer(), ListFooter::OlderOnServer(3));
+    }
+
+    // ---- Selecting several messages ----
+
+    fn five() -> (MailState, Store, FolderId, FolderId) {
+        let (store, acc, inbox, sent) = store_with_mail();
+        store.upsert_folder(acc, "Trash", Some("/"), Some(FolderRole::Trash)).unwrap();
+        store.upsert_messages(inbox, &[headers(3, 30), headers(4, 40), headers(5, 50)]).unwrap();
+        (MailState::new(store.clone()), store, inbox, sent)
+    }
+
+    fn ids(s: &MailState, rows: &[usize]) -> Vec<MessageId> {
+        rows.iter().map(|i| s.messages[*i].id).collect()
+    }
+
+    /// Review finding: only one message could be selected at a time.
+    #[test]
+    fn ctrl_click_adds_and_removes_rows() {
+        let (mut s, ..) = five();
+        s.select_message(1);
+        s.toggle_marked(3);
+        s.toggle_marked(0);
+        assert_eq!(s.selection(), ids(&s, &[0, 1, 3]), "in list order");
+        assert_eq!(s.selection_len(), 3);
+        assert!(s.is_selected(0) && s.is_selected(1) && s.is_selected(3) && !s.is_selected(2));
+
+        s.toggle_marked(0);
+        assert_eq!(s.selection(), ids(&s, &[1, 3]));
+        assert!(s.selected_message.is_some_and(|i| i == 1 || i == 3), "the cursor stays on a selected row");
+        s.toggle_marked(3);
+        assert_eq!(s.selection(), ids(&s, &[1]), "one left: back to a normal selection");
+        assert_eq!(s.selected_message, Some(1));
+        s.toggle_marked(1);
+        assert!(s.selection().is_empty());
+    }
+
+    #[test]
+    fn shift_click_and_shift_arrows_select_a_range() {
+        let (mut s, ..) = five();
+        s.select_message(1);
+        s.select_range_to(3);
+        assert_eq!(s.selection(), ids(&s, &[1, 2, 3]));
+        s.select_range_to(0);
+        assert_eq!(s.selection(), ids(&s, &[0, 1]), "the range always starts at the first clicked row");
+        assert_eq!(s.extend_selection(1), Some(1));
+        assert_eq!(s.selection(), ids(&s, &[1]));
+        assert_eq!(s.extend_selection(1), Some(2));
+        assert_eq!(s.extend_selection(1), Some(3));
+        assert_eq!(s.selection(), ids(&s, &[1, 2, 3]));
+        assert_eq!(s.extend_selection(10), Some(4), "stops at the last row");
+        assert_eq!(s.selection_len(), 4);
+    }
+
+    #[test]
+    fn select_all_and_what_ends_a_multi_selection() {
+        let (mut s, _, inbox, sent) = five();
+        s.select_all();
+        assert_eq!(s.selection_len(), 5);
+        s.select_message(2);
+        assert_eq!(s.selection(), ids(&s, &[2]), "a plain click selects only that row");
+        s.select_all();
+        s.move_selection(1);
+        assert_eq!(s.selection_len(), 1, "an arrow key too");
+        s.select_all();
+        assert!(s.clear_marks());
+        assert_eq!(s.selection_len(), 1);
+        s.select_all();
+        s.select_folder(sent);
+        s.select_folder(inbox);
+        assert_eq!(s.selection_len(), 0, "another folder starts clean");
+    }
+
+    #[test]
+    fn several_selected_messages_show_no_single_message() {
+        let (mut s, ..) = five();
+        s.select_message(0);
+        assert_eq!(s.open_selected().len(), 1);
+        s.toggle_marked(1);
+        assert!(s.open_selected().is_empty());
+        assert_eq!(s.body, BodyView::Nothing);
+        assert_eq!(s.read_later, None, "nothing gets marked read by selecting it");
+    }
+
+    #[test]
+    fn delete_removes_every_selected_message_with_one_command() {
+        let (mut s, ..) = five();
+        s.select_message(1);
+        s.select_range_to(3);
+        let chosen = s.selection();
+        let after = s.messages[4].id;
+        assert_eq!(s.delete_selected(), vec![Command::Delete(chosen)]);
+        assert_eq!(s.messages.len(), 2);
+        assert_eq!(s.selected().unwrap().id, after, "the row that moved into the gap is selected");
+        assert_eq!(s.selection_len(), 1);
+    }
+
+    #[test]
+    fn deleting_several_for_good_asks_first_and_says_how_many() {
+        let (mut s, store, ..) = five();
+        let trash = s.accounts[0].folders.iter().find(|f| f.role == Some(FolderRole::Trash)).unwrap().id;
+        store.upsert_messages(trash, &[headers(1, 1), headers(2, 2), headers(3, 3)]).unwrap();
+        s.select_folder(trash);
+        s.select_all();
+        assert!(s.delete_selected().is_empty());
+        assert!(matches!(&s.status, Status::Error(m) if m.contains("3 messages for good")), "{:?}", s.status);
+        assert_eq!(s.messages.len(), 3);
+        // Changing the selection in between asks again.
+        s.select_message(0);
+        s.toggle_marked(1);
+        assert!(s.delete_selected().is_empty());
+        assert_eq!(s.delete_selected().len(), 1);
+        assert_eq!(s.messages.len(), 1);
+    }
+
+    #[test]
+    fn deleting_search_results_of_two_accounts_sends_one_command_each() {
+        let (mut s, store, ..) = five();
+        let other = store.insert_account(&preset(Provider::Custom, "two@example.com", "Two")).unwrap();
+        let inbox2 = store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        store.upsert_folder(other, "Trash", Some("/"), Some(FolderRole::Trash)).unwrap();
+        store.upsert_messages(inbox2, &[headers(7, 70)]).unwrap();
+        s.reload();
+        s.set_search("s");
+        assert_eq!(s.messages.len(), 6);
+        s.select_all();
+        let cmds = s.delete_selected();
+        assert_eq!(cmds.len(), 2);
+        let sizes: Vec<usize> = cmds.iter().map(|c| if let Command::Delete(v) = c { v.len() } else { 0 }).collect();
+        assert_eq!(sizes.iter().sum::<usize>(), 6);
+        assert!(sizes.contains(&1) && sizes.contains(&5));
+    }
+
+    #[test]
+    fn mark_read_and_flag_work_on_the_whole_selection() {
+        let (mut s, ..) = five();
+        s.select_message(0);
+        s.toggle_read();
+        assert_eq!(s.total_unread(), 4);
+        s.select_range_to(2);
+        let chosen = s.selection();
+        // One of the three is read already: the rest follows.
+        assert_eq!(
+            s.toggle_read(),
+            vec![Command::SetFlagsMany {
+                messages: chosen.clone(),
+                change: FlagChange { seen: Some(true), flagged: None, answered: None }
+            }]
+        );
+        assert_eq!(s.total_unread(), 2);
+        assert!(s.selection_all(|m| m.flags.seen));
+        // All read now: the same key marks them unread.
+        let cmds = s.toggle_read();
+        assert!(matches!(&cmds[0], Command::SetFlagsMany { change, .. } if change.seen == Some(false)));
+        assert_eq!(s.total_unread(), 5);
+
+        assert_eq!(
+            s.toggle_flag(),
+            vec![Command::SetFlagsMany {
+                messages: chosen,
+                change: FlagChange { seen: None, flagged: Some(true), answered: None }
+            }]
+        );
+        assert!(s.messages[..3].iter().all(|m| m.flags.flagged) && !s.messages[3].flags.flagged);
+        assert_eq!(s.selection_len(), 3, "the selection stays for the next action");
+    }
+
+    #[test]
+    fn move_takes_the_whole_selection_and_a_drag_takes_it_too() {
+        let (mut s, _, _, sent) = five();
+        s.select_message(0);
+        s.toggle_marked(2);
+        let chosen = s.selection();
+        assert_eq!(s.drag_ids(2), chosen, "dragging a selected row drags the selection");
+        assert_eq!(s.drag_ids(4), ids(&s, &[4]), "dragging another row drags only that row");
+        assert_eq!(s.move_selected(sent), vec![Command::Move { messages: chosen, to: sent }]);
+        assert_eq!(s.messages.len(), 3);
+        assert_eq!(s.selection_len(), 1);
+    }
+
+    #[test]
+    fn the_selection_survives_a_sync_and_forgets_messages_that_left() {
+        let (mut s, store, inbox, _) = five();
+        s.select_message(0);
+        s.select_range_to(2);
+        let chosen = s.selection();
+        store.upsert_messages(inbox, &[headers(9, 90)]).unwrap();
+        s.reload();
+        assert_eq!(s.selection(), chosen, "new mail on top does not change what is selected");
+        store.delete_uids(inbox, &[5, 4]).unwrap();
+        s.reload();
+        assert_eq!(s.selection(), vec![chosen[2]]);
+        assert_eq!(s.selection_len(), 1);
+    }
+
+    #[test]
+    fn the_open_message_stays_open_when_a_row_above_it_leaves() {
+        let (mut s, _, _, sent) = five();
+        s.select_message(2);
+        let open = s.messages[2].id;
+        let above = s.messages[0].id;
+        s.move_messages(&[above], sent);
+        assert_eq!(s.selected().unwrap().id, open);
+    }
+
+    #[test]
+    fn a_finished_bulk_change_reloads_and_reports() {
+        let (mut s, store, inbox, _) = five();
+        s.select_all();
+        s.toggle_read();
+        assert_eq!(s.total_unread(), 0);
+        // The server refused: the store still says unread.
+        s.apply_event(&Event::FlagsChanged { changed: 0, error: Some("offline".into()) });
+        assert_eq!(s.total_unread(), 5);
+        assert!(matches!(&s.status, Status::Error(m) if m.contains("offline")));
+        store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })]).unwrap();
+        s.apply_event(&Event::FlagsChanged { changed: 1, error: None });
+        assert_eq!(s.total_unread(), 4);
+        assert_eq!(s.status, Status::Ok("Changed 1 message".into()));
+    }
+
+    #[test]
+    fn mark_all_read_covers_the_whole_folder_and_not_search_results() {
+        let (mut s, _, inbox, _) = five();
+        assert!(s.can_mark_all_read());
+        s.set_search("s1");
+        assert!(!s.can_mark_all_read());
+        assert!(s.mark_all_read().is_empty(), "search results are not a folder");
+        s.set_search("");
+        assert_eq!(s.mark_all_read(), vec![Command::MarkFolderRead(inbox)]);
+        assert_eq!(s.total_unread(), 0);
+        assert!(s.messages.iter().all(|m| m.flags.seen));
+        assert!(!s.can_mark_all_read());
+        assert!(s.mark_all_read().is_empty());
+    }
+
+    #[test]
+    fn emptying_trash_asks_first_and_is_only_for_trash_and_junk() {
+        let (mut s, store, ..) = five();
+        assert!(!s.can_empty_folder(), "not for the Inbox");
+        assert!(s.empty_folder().is_empty());
+        let trash = s.accounts[0].folders.iter().find(|f| f.role == Some(FolderRole::Trash)).unwrap().id;
+        s.select_folder(trash);
+        assert!(!s.can_empty_folder(), "nothing in it");
+        store.upsert_messages(trash, &[headers(1, 1), headers(2, 2)]).unwrap();
+        s.reload();
+        assert!(s.can_empty_folder());
+
+        assert!(s.empty_folder().is_empty(), "the first click only asks");
+        assert!(matches!(&s.status, Status::Error(m) if m.contains("everything in Trash for good")));
+        assert_eq!(s.messages.len(), 2);
+        assert_eq!(s.empty_folder(), vec![Command::EmptyFolder(trash)]);
+        assert!(s.messages.is_empty());
+        assert!(!s.can_empty_folder());
+
+        store.delete_uids(trash, &[1, 2]).unwrap();
+        s.apply_event(&Event::FolderEmptied { account: s.accounts[0].account.id, count: 2 });
+        assert_eq!(s.status, Status::Ok("Deleted 2 messages for good".into()));
+    }
+
+    #[test]
+    fn leaving_the_folder_cancels_the_empty_question() {
+        let (mut s, store, inbox, _) = five();
+        let trash = s.accounts[0].folders.iter().find(|f| f.role == Some(FolderRole::Trash)).unwrap().id;
+        store.upsert_messages(trash, &[headers(1, 1)]).unwrap();
+        s.reload();
+        s.select_folder(trash);
+        s.empty_folder();
+        s.select_folder(inbox);
+        s.select_folder(trash);
+        assert!(s.empty_folder().is_empty(), "it asks again");
+        assert_eq!(s.messages.len(), 1);
     }
 
     #[test]

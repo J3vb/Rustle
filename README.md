@@ -37,6 +37,9 @@ In the window: click folders and messages, drag the thin lines between panes to 
 |---|---|
 | ↑ / ↓ (or k / j) | previous / next message |
 | Home / End | first / last message |
+| Ctrl+click, Shift+click | select several messages: Ctrl adds or removes one, Shift selects a range |
+| Shift+↑ / Shift+↓ | grow or shrink the selection |
+| Ctrl+A | select every message in the list |
 | Alt+↑ / Alt+↓ | previous / next folder |
 | F5 | sync now |
 | Ctrl+N | new message |
@@ -44,13 +47,16 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+F | forward (attachments go along) |
 | Ctrl+Enter | send (while writing) |
 | Esc | discard (asks first if you typed something) |
-| U | mark read / unread |
-| F | flag / unflag |
-| Delete (or Ctrl+D) | move to Trash; inside Trash it deletes for good |
-| M | move to another folder (Esc closes the list). You can also drag a message onto a folder. |
+| U | mark read / unread (all selected messages) |
+| Shift+U | mark every message in the folder as read (also the **Mark all read** button above the list) |
+| F | flag / unflag (all selected messages) |
+| Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good (asks first) |
+| M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
 | Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Enter or ↓ goes to the results, Esc clears. |
 | Ctrl+` | show or hide the activity log |
 | Ctrl+Q | quit |
+
+In Trash and Junk, the **Empty** button above the list deletes everything in the folder for good. It asks first.
 
 Big folders: the first sync brings in the newest 2000 messages of each folder. The list shows 500 at a time and loads more as you scroll. At the very end, the last row says how many older messages are still on the server; click it to load the next 2000.
 

@@ -198,6 +198,142 @@ impl SessionPool {
     }
 }
 
+/// What a flag change on many messages did.
+#[derive(Debug, Default)]
+pub struct BulkFlagReport {
+    /// Messages whose flags are now different.
+    pub changed: usize,
+    /// The first folder that failed, if any. Its messages keep their old flags.
+    pub error: Option<EngineError>,
+    pub accounts: Vec<AccountId>,
+}
+
+/// A message whose flags were changed locally: its id, UID and the flags it had before.
+type Changed = (MessageId, u32, Flags);
+
+/// So one command to the server never gets too long.
+const UIDS_PER_COMMAND: usize = 500;
+
+impl SessionPool {
+    /// Change the same flags on many messages: locally right away, then on the
+    /// server with one command per folder. A folder the server refuses is undone locally.
+    pub async fn set_flags_many(&self, messages: &[MessageId], change: FlagChange) -> BulkFlagReport {
+        let mut report = BulkFlagReport::default();
+        let mut groups: Vec<(MessageLocation, Vec<Changed>)> = Vec::new();
+        for id in messages {
+            let (before, loc) = match (self.store.message_flags(*id), self.store.message_location(*id)) {
+                (Ok(f), Ok(l)) => (f, l),
+                // Gone in the meantime (moved or deleted): nothing to change.
+                _ => continue,
+            };
+            let after = change.apply(before);
+            if after == before {
+                continue;
+            }
+            if let Err(e) = self.store.set_message_flags(*id, after) {
+                report.error.get_or_insert(e.into());
+                continue;
+            }
+            let entry = (*id, loc.uid, before);
+            match groups.iter_mut().find(|(l, _)| l.folder == loc.folder) {
+                Some((_, list)) => list.push(entry),
+                None => groups.push((loc, vec![entry])),
+            }
+        }
+        let (add, remove) = change.imap_lists();
+        let span = info_span!("set_flags_many", count = messages.len(), folders = groups.len());
+        async {
+            for (loc, list) in groups {
+                let uids: Vec<u32> = list.iter().map(|(_, uid, _)| *uid).collect();
+                let result = self
+                    .run(loc.account, |s| {
+                        let (loc, uids) = (loc.clone(), uids.clone());
+                        let (add, remove) = (add.clone(), remove.clone());
+                        Box::pin(async move {
+                            let status = s.select(&loc.folder_path).await?;
+                            check_validity(&loc, status.uid_validity)?;
+                            for chunk in uids.chunks(UIDS_PER_COMMAND) {
+                                s.store_flags(chunk, &add, &remove).await?;
+                            }
+                            Ok(())
+                        })
+                    })
+                    .await;
+                if !report.accounts.contains(&loc.account) {
+                    report.accounts.push(loc.account);
+                }
+                match result {
+                    Ok(()) => {
+                        report.changed += list.len();
+                        let gmail_like = self
+                            .store
+                            .list_folders(loc.account)
+                            .is_ok_and(|fs| fs.iter().any(|f| f.role == Some(FolderRole::All)));
+                        if gmail_like {
+                            for (id, _, _) in &list {
+                                let _ = self.store.copy_flags_to_label_copies(*id);
+                            }
+                        }
+                        debug!(folder = %loc.folder_path, count = list.len(), "flags updated");
+                    }
+                    Err(e) => {
+                        warn!(folder = %loc.folder_path, error = %e, "flag change failed, undone locally");
+                        for (id, _, before) in &list {
+                            let _ = self.store.set_message_flags(*id, *before);
+                        }
+                        report.error.get_or_insert(e);
+                    }
+                }
+            }
+        }
+        .instrument(span)
+        .await;
+        report
+    }
+}
+
+impl SessionPool {
+    /// Mark every unread message of a folder as read.
+    pub async fn mark_folder_read(&self, folder: FolderId) -> BulkFlagReport {
+        match self.store.unread_messages(folder) {
+            Ok(ids) => self.set_flags_many(&ids, FlagChange { seen: Some(true), ..Default::default() }).await,
+            Err(e) => BulkFlagReport { error: Some(e.into()), ..Default::default() },
+        }
+    }
+
+    /// Delete everything in Trash or Junk for good, also mail that was never
+    /// downloaded. Returns the account and how many messages the server held.
+    pub async fn empty_folder(&self, folder: FolderId) -> Result<(AccountId, usize), EngineError> {
+        let f = self.store.folder(folder)?;
+        if !matches!(f.role, Some(FolderRole::Trash | FolderRole::Junk)) {
+            return Err(EngineError::Invalid("Only Trash and Junk can be emptied.".into()));
+        }
+        let span = info_span!("empty_folder", account = %f.account_id, folder = %f.path);
+        async {
+            let local = self.store.list_uids(folder)?;
+            self.store.delete_uids(folder, &local)?;
+            let count = self
+                .run(f.account_id, |s| {
+                    let path = f.path.clone();
+                    Box::pin(async move {
+                        s.select(&path).await?;
+                        let uids = s.all_uids().await?;
+                        for chunk in uids.chunks(UIDS_PER_COMMAND) {
+                            s.expunge_messages(chunk).await?;
+                        }
+                        Ok(uids.len())
+                    })
+                })
+                .await?;
+            self.store.set_older_on_server(folder, 0)?;
+            info!(count, "folder emptied");
+            Ok((f.account_id, count))
+        }
+        .instrument(span)
+        .await
+    }
+}
+
 /// What happened after a message went out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SendReport {

@@ -552,6 +552,131 @@ async fn failed_flag_change_is_undone_locally() {
 }
 
 #[tokio::test]
+async fn many_messages_are_marked_read_in_one_go_across_folders() {
+    let s = setup();
+    let a = s.server.deliver("INBOX", "A", "a@example.com", 100);
+    let b = s.server.deliver("INBOX", "B", "a@example.com", 200);
+    let c = s.server.deliver("Sent", "C", "a@example.com", 300);
+    let read_before = s.server.deliver("INBOX", "D", "a@example.com", 400);
+    s.sync().await;
+    let sent = s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == "Sent").unwrap();
+    let mut ids: Vec<_> = s.store.list_messages(s.inbox().id, 10, 0).unwrap().iter().map(|m| m.id).collect();
+    ids.extend(s.store.list_messages(sent.id, 10, 0).unwrap().iter().map(|m| m.id));
+    let d = *ids.first().unwrap();
+    s.pool().set_flags(d, rustle_engine::FlagChange { seen: Some(true), ..Default::default() }).await.unwrap();
+
+    let change = rustle_engine::FlagChange { seen: Some(true), ..Default::default() };
+    let r = s.pool().set_flags_many(&ids, change).await;
+    assert!(r.error.is_none(), "{:?}", r.error);
+    assert_eq!(r.changed, 3, "the one that was read already does not count");
+    assert_eq!(r.accounts, vec![s.account.id]);
+    for (folder, uid, subject) in [("INBOX", a, "A"), ("INBOX", b, "B"), ("Sent", c, "C"), ("INBOX", read_before, "D")]
+    {
+        assert!(s.server.flags(folder, uid).unwrap().seen, "message {subject} in {folder}");
+    }
+    assert_eq!(s.inbox().unread, 0);
+    s.sync().await;
+    assert_eq!(s.inbox().unread, 0, "the next sync must not undo it");
+}
+
+#[test]
+fn engine_changes_flags_on_many_messages_and_reports_once() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(s.sync());
+    let ids: Vec<_> = s.store.list_messages(s.inbox().id, 10, 0).unwrap().iter().map(|m| m.id).collect();
+    let handle = Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+    });
+    let change = rustle_engine::FlagChange { flagged: Some(true), ..Default::default() };
+    handle.send(Command::SetFlagsMany { messages: ids.clone(), change });
+    assert_eq!(next_events(&handle, 1), vec![Event::FlagsChanged { changed: 2, error: None }]);
+
+    s.server.fail_actions(true);
+    let change = rustle_engine::FlagChange { seen: Some(true), ..Default::default() };
+    handle.send(Command::SetFlagsMany { messages: ids, change });
+    let events = next_events(&handle, 1);
+    assert!(matches!(&events[0], Event::FlagsChanged { changed: 0, error: Some(_) }), "{events:?}");
+    assert_eq!(s.inbox().unread, 2);
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn mark_folder_read_covers_every_unread_message() {
+    let s = setup();
+    for i in 0..5 {
+        s.server.deliver("INBOX", &format!("m{i}"), "a@example.com", i);
+    }
+    s.server.deliver("Sent", "other folder", "a@example.com", 9);
+    s.sync().await;
+    let r = s.pool().mark_folder_read(s.inbox().id).await;
+    assert!(r.error.is_none());
+    assert_eq!(r.changed, 5);
+    assert_eq!(s.inbox().unread, 0);
+    for uid in 1..=5 {
+        assert!(s.server.flags("INBOX", uid).unwrap().seen);
+    }
+    assert!(!s.server.flags("Sent", 1).unwrap().seen, "other folders are left alone");
+    assert_eq!(s.pool().mark_folder_read(s.inbox().id).await.changed, 0);
+}
+
+#[tokio::test]
+async fn emptying_trash_deletes_everything_also_mail_never_downloaded() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    for i in 0..6 {
+        s.server.deliver("Trash", &format!("t{i}"), "a@example.com", i);
+    }
+    s.server.deliver("INBOX", "keep", "a@example.com", 1);
+    s.sync_with(&SyncOptions { initial_window: 2 }).await;
+    let trash = s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == "Trash").unwrap();
+    assert_eq!((trash.total, s.store.older_on_server(trash.id).unwrap()), (2, 4));
+
+    let (account, count) = s.pool().empty_folder(trash.id).await.unwrap();
+    assert_eq!((account, count), (s.account.id, 6));
+    assert_eq!(s.store.count_messages(trash.id).unwrap(), 0);
+    assert_eq!(s.store.older_on_server(trash.id).unwrap(), 0);
+    assert!(s.server.flags("Trash", 1).is_none() && s.server.flags("Trash", 6).is_none());
+    assert!(s.server.flags("INBOX", 1).is_some(), "other folders are left alone");
+    s.sync().await;
+    assert_eq!(s.store.count_messages(trash.id).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn only_trash_and_junk_can_be_emptied() {
+    let s = setup();
+    s.server.deliver("INBOX", "keep", "a@example.com", 1);
+    s.sync().await;
+    let err = s.pool().empty_folder(s.inbox().id).await.unwrap_err();
+    assert!(err.to_string().contains("Only Trash and Junk"), "{err}");
+    assert_eq!(s.store.count_messages(s.inbox().id).unwrap(), 1);
+    assert!(s.server.flags("INBOX", 1).is_some());
+}
+
+#[tokio::test]
+async fn a_failed_bulk_flag_change_is_undone_locally() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    let ids: Vec<_> = s.store.list_messages(s.inbox().id, 10, 0).unwrap().iter().map(|m| m.id).collect();
+    s.server.fail_actions(true);
+    let r = s.pool().set_flags_many(&ids, rustle_engine::FlagChange { seen: Some(true), ..Default::default() }).await;
+    assert!(r.error.is_some());
+    assert_eq!(r.changed, 0);
+    assert_eq!(s.inbox().unread, 2);
+}
+
+#[tokio::test]
 async fn failed_body_fetch_caches_nothing() {
     let s = setup();
     s.server.deliver("INBOX", "Hello", "a@example.com", 100);

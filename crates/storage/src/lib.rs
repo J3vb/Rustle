@@ -499,6 +499,14 @@ impl Store {
         Ok(found)
     }
 
+    /// The unread messages of a folder (all of them, not just the ones a list shows).
+    pub fn unread_messages(&self, folder: FolderId) -> Result<Vec<MessageId>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id FROM messages WHERE folder_id = ?1 AND (flags & 1) = 0")?;
+        let rows = stmt.query_map([folder.0], |r| r.get(0).map(MessageId))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn count_messages(&self, folder: FolderId) -> Result<u32> {
         Ok(self.conn().query_row("SELECT COUNT(*) FROM messages WHERE folder_id = ?1", [folder.0], |r| {
             r.get::<_, i64>(0).map(|v| v as u32)
