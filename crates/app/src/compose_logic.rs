@@ -11,6 +11,27 @@ pub enum ComposeKind {
     Forward,
 }
 
+impl ComposeKind {
+    /// The name a saved draft remembers its kind by.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ComposeKind::New => "new",
+            ComposeKind::Reply => "reply",
+            ComposeKind::ReplyAll => "reply_all",
+            ComposeKind::Forward => "forward",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "reply" => ComposeKind::Reply,
+            "reply_all" => ComposeKind::ReplyAll,
+            "forward" => ComposeKind::Forward,
+            _ => ComposeKind::New,
+        }
+    }
+}
+
 /// What the compose screen starts with.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Seed {

@@ -167,4 +167,13 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE accounts ADD COLUMN signature TEXT NOT NULL DEFAULT '';
     "#,
+    // 11: messages still being written (kept on this computer only); data is JSON
+    r#"
+    CREATE TABLE drafts (
+        id          INTEGER PRIMARY KEY,
+        account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        data        TEXT NOT NULL,
+        updated_at  INTEGER NOT NULL
+    );
+    "#,
 ];

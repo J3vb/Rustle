@@ -14,7 +14,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, actions, div,
     prelude::FluentBuilder, px, uniform_list,
 };
-use rustle_domain::{AttachmentInfo, AuthKind, BodyLine, MessageBody, MessageId, MessageSummary};
+use rustle_domain::{AttachmentInfo, AuthKind, BodyLine, DraftId, MessageBody, MessageId, MessageSummary, SavedDraft};
 use rustle_engine::Command;
 use rustle_storage::Store;
 use rustle_telemetry::{LogBuffer, LogEntry};
@@ -244,6 +244,12 @@ pub struct MailView {
     move_menu: bool,
     /// The next page of the list is asked for and not shown yet.
     more_scheduled: bool,
+    /// Messages started and not sent, newest first.
+    drafts: Vec<SavedDraft>,
+    /// The reading pane shows the list of drafts.
+    show_drafts: bool,
+    /// The draft whose delete button was clicked once.
+    confirm_draft_delete: Option<DraftId>,
     /// Text marked with the mouse in the open message.
     text_sel: Option<(MessageId, TextSelection)>,
     /// The mouse went down on the message text and is still held.
@@ -345,6 +351,9 @@ impl MailView {
             _compose_sub: None,
             move_menu: false,
             more_scheduled: false,
+            drafts: store.list_drafts().unwrap_or_default(),
+            show_drafts: false,
+            confirm_draft_delete: None,
             text_sel: None,
             text_dragging: false,
             body_layouts: BodyLayouts::default(),
@@ -511,12 +520,9 @@ impl MailView {
         self.start_compose_to(kind, None, cx);
     }
 
-    fn start_compose_to(&mut self, kind: ComposeKind, to: Option<String>, cx: &mut Context<Self>) {
-        if self.compose.is_some() {
-            return;
-        }
-        let senders: Vec<Sender> = self
-            .state
+    /// The accounts a message can be sent from.
+    fn senders(&self) -> Vec<Sender> {
+        self.state
             .accounts
             .iter()
             .map(|t| Sender {
@@ -528,7 +534,83 @@ impl MailView {
                     String::new()
                 }),
             })
-            .collect();
+            .collect()
+    }
+
+    /// Read the saved drafts again after one was added, changed or removed.
+    fn refresh_drafts(&mut self, cx: &mut Context<Self>) {
+        self.drafts = self.state.store().list_drafts().unwrap_or_else(|e| {
+            tracing::error!(error = %e, "could not read the drafts");
+            Vec::new()
+        });
+        if self.drafts.is_empty() {
+            self.show_drafts = false;
+        }
+        self.confirm_draft_delete = None;
+        cx.notify();
+    }
+
+    /// The Drafts button: show or hide the list of drafts.
+    fn toggle_drafts(&mut self, cx: &mut Context<Self>) {
+        self.refresh_drafts(cx);
+        self.show_drafts = !self.show_drafts && !self.drafts.is_empty();
+        self.show_screen(Screen::Mail, cx);
+    }
+
+    /// Go on writing a saved draft.
+    fn resume_draft(&mut self, id: DraftId, cx: &mut Context<Self>) {
+        if self.compose.is_some() {
+            return;
+        }
+        let Some(draft) = self.drafts.iter().find(|d| d.id == id).cloned() else { return };
+        let senders = self.senders();
+        if senders.is_empty() {
+            return;
+        }
+        tracing::info!(draft = id.0, "draft opened again");
+        let store = self.state.store().clone();
+        let view = cx.new(|cx| ComposeView::resume(&draft, senders, cx).with_store(store));
+        self.show_drafts = false;
+        self.show_compose(view, cx);
+    }
+
+    /// The × on a draft: the first click asks, the second deletes.
+    fn delete_draft(&mut self, id: DraftId, cx: &mut Context<Self>) {
+        if self.confirm_draft_delete != Some(id) {
+            self.confirm_draft_delete = Some(id);
+            cx.notify();
+            return;
+        }
+        if let Err(e) = self.state.store().delete_draft(id) {
+            tracing::error!(error = %e, "could not delete the draft");
+            self.state.status = Status::Error(format!("Could not delete the draft: {e}"));
+        }
+        self.refresh_drafts(cx);
+    }
+
+    fn show_compose(&mut self, view: Entity<ComposeView>, cx: &mut Context<Self>) {
+        self._compose_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &ComposeEvent, cx| match ev {
+            ComposeEvent::Send(cmd) => this.engine.send((**cmd).clone()),
+            ComposeEvent::Close { kept } => {
+                if *kept {
+                    this.state.status =
+                        Status::Ok("Kept as a draft. The Drafts button at the top opens it again.".into());
+                }
+                this.close_compose(cx);
+            }
+            ComposeEvent::Discard => this.close_compose(cx),
+            ComposeEvent::DraftSaved => this.refresh_drafts(cx),
+        }));
+        self.pending_focus = Some(view.read(cx).first_field(cx));
+        self.compose = Some(view);
+        cx.notify();
+    }
+
+    fn start_compose_to(&mut self, kind: ComposeKind, to: Option<String>, cx: &mut Context<Self>) {
+        if self.compose.is_some() {
+            return;
+        }
+        let senders = self.senders();
         // Reply and forward need exactly one message.
         let message = self.state.selected().filter(|_| self.state.selection_len() == 1).cloned();
         if kind != ComposeKind::New && message.is_none() {
@@ -562,21 +644,16 @@ impl MailView {
         }
         tracing::info!(?kind, %account, "compose opened");
         let store = self.state.store().clone();
-        let view = cx.new(|cx| ComposeView::new(kind, seed, senders, account, cx).with_suggestions(store));
-        self._compose_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &ComposeEvent, cx| match ev {
-            ComposeEvent::Send(cmd) => this.engine.send((**cmd).clone()),
-            ComposeEvent::Discard => this.close_compose(cx),
-        }));
-        self.pending_focus = Some(view.read(cx).first_field(cx));
-        self.compose = Some(view);
-        cx.notify();
+        let view = cx.new(|cx| ComposeView::new(kind, seed, senders, account, cx).with_store(store));
+        self.show_drafts = false;
+        self.show_compose(view, cx);
     }
 
     fn close_compose(&mut self, cx: &mut Context<Self>) {
         self.compose = None;
         self._compose_sub = None;
         self.pending_focus = Some(self.focus.clone());
-        cx.notify();
+        self.refresh_drafts(cx);
     }
 
     fn compose_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
@@ -586,7 +663,11 @@ impl MailView {
             return;
         }
         match event {
-            Event::MessageSent { .. } => self.close_compose(cx),
+            Event::MessageSent { .. } => {
+                // It is in Sent now; the draft has done its job.
+                view.update(cx, |v, _| v.drop_draft());
+                self.close_compose(cx);
+            }
             Event::SendFailed { error, .. } => view.update(cx, |v, cx| v.set_error(error.clone(), cx)),
             _ => {}
         }
@@ -1009,6 +1090,20 @@ impl MailView {
                     .debug_selector(|| "new-message".into())
                     .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::New, cx))),
             )
+            .when(!self.drafts.is_empty(), |d| {
+                d.child(
+                    hint_button("drafts-button", "Drafts", "")
+                        .debug_selector(|| "drafts-button".into())
+                        .when(self.show_drafts, |d| d.bg(Theme::selected()))
+                        .child(
+                            div()
+                                .font_family(Theme::mono_family())
+                                .text_color(Theme::accent())
+                                .child(self.drafts.len().to_string()),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_drafts(cx))),
+                )
+            })
             .child(
                 hint_button("sync", "Sync", "F5")
                     .on_click(cx.listener(|this, _, w, cx| this.sync_all(&SyncAll, w, cx))),
@@ -1279,8 +1374,87 @@ impl MailView {
     fn render_reading_pane(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         match &self.compose {
             Some(c) => div().flex().flex_col().flex_1().min_w_0().h_full().child(c.clone()).into_any_element(),
+            None if self.show_drafts => self.render_drafts(cx).into_any_element(),
             None => self.render_message_pane(cx).into_any_element(),
         }
+    }
+
+    /// The list of messages that were started and not sent.
+    fn render_drafts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut pane = div()
+            .id("drafts")
+            .debug_selector(|| "drafts".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .px(px(20.))
+            .py(px(14.))
+            .gap_1()
+            .text_sm()
+            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child("Drafts"))
+            .child(div().pb_2().text_xs().text_color(Theme::muted()).child(
+                "Messages you started and did not send. Click one to go on writing. They are kept on this computer only.",
+            ));
+        for (ix, draft) in self.drafts.iter().enumerate() {
+            let id = draft.id;
+            let c = &draft.content;
+            let subject = if c.subject.trim().is_empty() { "(no subject)".to_string() } else { c.subject.clone() };
+            let to = if c.to.trim().is_empty() { "(no recipient yet)".to_string() } else { format!("To: {}", c.to) };
+            let asking = self.confirm_draft_delete == Some(id);
+            pane = pane.child(
+                div()
+                    .id(("draft", id.0 as u64))
+                    .debug_selector(move || format!("draft-{ix}"))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_3()
+                    .h(px(46.))
+                    .px_2()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(Theme::border())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(Theme::hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.resume_draft(id, cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().text_color(Theme::bright()).child(subject))
+                            .child(div().truncate().text_xs().text_color(Theme::muted()).child(to)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(Theme::mono_family())
+                            .text_xs()
+                            .text_color(Theme::muted())
+                            .child(format_date(draft.updated_at)),
+                    )
+                    .child(
+                        div()
+                            .id(("draft-delete", id.0 as u64))
+                            .debug_selector(move || format!("draft-delete-{ix}"))
+                            .flex_none()
+                            .px_2()
+                            .text_xs()
+                            .text_color(if asking { Theme::error() } else { Theme::muted() })
+                            .hover(|s| s.text_color(Theme::error()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.delete_draft(id, cx);
+                            }))
+                            .child(if asking { "Delete? Click again" } else { "Delete" }),
+                    ),
+            );
+        }
+        pane
     }
 
     fn render_message_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3334,10 +3508,13 @@ mod tests {
             assert!(!c.busy);
             assert_eq!(c.error.as_deref(), Some("smtp said no"));
         });
-        cx.simulate_keystrokes("escape");
-        assert!(compose_of(&view, cx).is_some(), "first Esc only asks");
-        cx.simulate_keystrokes("escape");
+        // The Discard button asks first, because there is text to lose.
+        let discard = center(cx, "compose-discard");
+        cx.simulate_click(discard, Modifiers::none());
+        assert!(compose_of(&view, cx).is_some(), "the first click only asks");
+        cx.simulate_click(discard, Modifiers::none());
         assert!(compose_of(&view, cx).is_none());
+        view.read_with(cx, |v, _| assert!(v.state.store().list_drafts().unwrap().is_empty(), "nothing stays behind"));
     }
 
     fn moves_and_deletes(rec: &crate::link::Recorder) -> Vec<Command> {
@@ -3878,5 +4055,186 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    fn stored_drafts(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Vec<rustle_domain::SavedDraft> {
+        view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap())
+    }
+
+    /// Review finding: there were no drafts. Closing the compose screen lost the message.
+    #[gpui::test]
+    fn closing_compose_keeps_a_draft_that_can_be_opened_again_and_sent(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        assert!(cx.debug_bounds("drafts-button").is_none(), "no drafts, no button");
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_input("anna@example.be");
+        cx.simulate_keystrokes("tab tab");
+        cx.simulate_input("Plans");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("Half a message");
+        cx.simulate_keystrokes("escape");
+        assert!(compose_of(&view, cx).is_none(), "Esc closes at once, nothing is lost");
+        view.read_with(cx, |v, _| {
+            assert!(matches!(&v.state.status, Status::Ok(m) if m.starts_with("Kept as a draft")))
+        });
+        let drafts = stored_drafts(&view, cx);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].content.to, "anna@example.be");
+        assert_eq!(drafts[0].content.subject, "Plans");
+        assert_eq!(drafts[0].content.body, "Half a message");
+
+        // The Drafts button shows the list; a click on the draft opens it as it was.
+        let button = center(cx, "drafts-button");
+        cx.simulate_click(button, Modifiers::none());
+        assert!(cx.debug_bounds("drafts").is_some());
+        let row = center(cx, "draft-0");
+        cx.simulate_click(row, Modifiers::none());
+        let compose = compose_of(&view, cx).expect("draft opened");
+        assert_eq!(
+            compose.read_with(cx, |c, cx| c.fields(cx)),
+            ("anna@example.be".to_string(), String::new(), "Plans".to_string(), "Half a message".to_string())
+        );
+        assert_eq!(compose.read_with(cx, |c, _| c.draft_id()), Some(drafts[0].id));
+
+        // Closing it again without a change keeps the same single draft.
+        cx.simulate_keystrokes("escape");
+        assert_eq!(stored_drafts(&view, cx).len(), 1);
+
+        // Open, finish and send: the draft is gone once the mail is sent.
+        view.update(cx, |v, cx| v.resume_draft(drafts[0].id, cx));
+        cx.run_until_parked();
+        let compose = compose_of(&view, cx).expect("draft opened");
+        compose.update(cx, |c, cx| c.set_body_for_test("The whole message", cx));
+        cx.simulate_keystrokes("ctrl-enter");
+        match &rec.take()[..] {
+            [Command::Send { draft, .. }] => {
+                assert_eq!(draft.to, vec!["anna@example.be"]);
+                assert_eq!(draft.body, "The whole message");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(stored_drafts(&view, cx).len(), 1, "still there while the send is under way");
+        let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+        rec.events.try_send(Event::MessageSent { account, saved_copy: true }).unwrap();
+        cx.run_until_parked();
+        assert!(compose_of(&view, cx).is_none());
+        assert!(stored_drafts(&view, cx).is_empty());
+        assert!(cx.debug_bounds("drafts-button").is_none());
+    }
+
+    #[gpui::test]
+    fn a_draft_is_saved_by_itself_while_typing(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_keystrokes("ctrl-n");
+        cx.executor().advance_clock(crate::compose::AUTOSAVE_DELAY * 2);
+        cx.run_until_parked();
+        assert!(stored_drafts(&view, cx).is_empty(), "an empty new message is not worth a draft");
+
+        cx.simulate_input("anna@example.be");
+        assert!(stored_drafts(&view, cx).is_empty(), "not on every key");
+        assert!(cx.debug_bounds("compose-draft-saved").is_none());
+        cx.executor().advance_clock(crate::compose::AUTOSAVE_DELAY);
+        cx.run_until_parked();
+        let first = stored_drafts(&view, cx);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].content.to, "anna@example.be");
+        assert!(cx.debug_bounds("compose-draft-saved").is_some());
+        assert!(cx.debug_bounds("drafts-button").is_some(), "the count at the top follows");
+
+        cx.simulate_keystrokes("tab tab");
+        cx.simulate_input("Plans");
+        cx.executor().advance_clock(crate::compose::AUTOSAVE_DELAY);
+        cx.run_until_parked();
+        let second = stored_drafts(&view, cx);
+        assert_eq!(second.len(), 1, "the same draft is updated");
+        assert_eq!(second[0].id, first[0].id);
+        assert_eq!(second[0].content.subject, "Plans");
+    }
+
+    #[gpui::test]
+    fn discard_deletes_the_draft_and_an_untouched_message_leaves_none(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_keystrokes("ctrl-n escape");
+        assert!(compose_of(&view, cx).is_none());
+        assert!(stored_drafts(&view, cx).is_empty());
+        view.read_with(cx, |v, _| assert!(!matches!(&v.state.status, Status::Ok(m) if m.contains("draft"))));
+
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_input("anna@example.be");
+        cx.executor().advance_clock(crate::compose::AUTOSAVE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(stored_drafts(&view, cx).len(), 1);
+        let discard = center(cx, "compose-discard");
+        cx.simulate_click(discard, Modifiers::none());
+        assert!(compose_of(&view, cx).is_some(), "the first click only asks");
+        cx.simulate_click(discard, Modifiers::none());
+        assert!(compose_of(&view, cx).is_none());
+        assert!(stored_drafts(&view, cx).is_empty());
+        // A save that was still waiting must not bring it back.
+        cx.executor().advance_clock(crate::compose::AUTOSAVE_DELAY * 2);
+        cx.run_until_parked();
+        assert!(stored_drafts(&view, cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_reply_draft_keeps_its_thread_bcc_and_signature(cx: &mut TestAppContext) {
+        let store = store_with_mail();
+        let account = store.list_accounts().unwrap()[0].id;
+        store.set_signature(account, "Jeroen").unwrap();
+        let (view, rec, cx) = open_with(cx, store);
+        let id = open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
+        cx.simulate_keystrokes("ctrl-r");
+        cx.simulate_input("Thanks!");
+        let show = center(cx, "compose-show-bcc");
+        cx.simulate_click(show, Modifiers::none());
+        cx.simulate_input("boss@example.com");
+        let before = compose_of(&view, cx).unwrap().read_with(cx, |c, cx| c.typed(cx));
+        let close = center(cx, "compose-close");
+        cx.simulate_click(close, Modifiers::none());
+        assert!(compose_of(&view, cx).is_none());
+
+        let draft = stored_drafts(&view, cx).remove(0);
+        assert_eq!(draft.content.kind, "reply");
+        view.update(cx, |v, cx| v.resume_draft(draft.id, cx));
+        cx.run_until_parked();
+        let compose = compose_of(&view, cx).expect("draft opened");
+        assert_eq!(compose.read_with(cx, |c, cx| c.typed(cx)), before, "exactly as it was left, one signature");
+        assert!(cx.debug_bounds("compose-bcc").is_some(), "the Bcc line shows because it holds an address");
+        assert_eq!(before.body.matches("-- \nJeroen").count(), 1);
+        cx.simulate_keystrokes("ctrl-enter");
+        match &rec.take()[..] {
+            [Command::Send { draft, .. }] => {
+                assert_eq!(draft.replying_to, Some(id));
+                assert_eq!(draft.bcc, vec!["boss@example.com"]);
+                assert!(draft.body.starts_with("Thanks!"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn a_draft_can_be_deleted_from_the_list_after_asking(cx: &mut TestAppContext) {
+        use rustle_domain::DraftContent;
+        let store = store_with_mail();
+        let account = store.list_accounts().unwrap()[0].id;
+        for subject in ["First", "Second"] {
+            store.save_draft(None, account, &DraftContent { subject: subject.into(), ..Default::default() }).unwrap();
+        }
+        let (view, _rec, cx) = open_with(cx, store);
+        let button = center(cx, "drafts-button");
+        cx.simulate_click(button, Modifiers::none());
+        let delete = center(cx, "draft-delete-0");
+        cx.simulate_click(delete, Modifiers::none());
+        assert_eq!(stored_drafts(&view, cx).len(), 2, "the first click only asks");
+        assert!(compose_of(&view, cx).is_none(), "and does not open the draft");
+        let delete = center(cx, "draft-delete-0");
+        cx.simulate_click(delete, Modifiers::none());
+        assert_eq!(stored_drafts(&view, cx).len(), 1);
+        assert!(cx.debug_bounds("drafts").is_some(), "the list stays open while drafts are left");
+        let delete = center(cx, "draft-delete-0");
+        cx.simulate_click(delete, Modifiers::none());
+        cx.simulate_click(delete, Modifiers::none());
+        assert!(stored_drafts(&view, cx).is_empty());
+        assert!(cx.debug_bounds("drafts").is_none(), "nothing left, so the list closes");
     }
 }
