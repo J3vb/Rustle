@@ -47,6 +47,8 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+R / Ctrl+Shift+R | reply / reply all |
 | Ctrl+F | forward (attachments go along) |
 | Ctrl+Enter | send (while writing) |
+| Ctrl+B / Ctrl+I / Ctrl+U | bold / italic / underline (while writing): for the marked text, or for what you type next |
+| Ctrl+Shift+L | bullet list on the marked lines, or off again (while writing) |
 | Esc | close the message you are writing. What you typed is kept as a draft. |
 | U | mark read / unread (all selected messages) |
 | Shift+U | mark every message in the folder as read (also the **Mark all read** button above the list) |
@@ -63,6 +65,8 @@ In the window: click folders and messages, drag the thin lines between panes to 
 In Trash and Junk, the **Empty** button above the list deletes everything in the folder for good. It asks first.
 
 Conversations: a mail and its replies are one row in the list. The row shows the newest mail and a number: how many mails it stands for. The arrow in front (or →) opens the conversation so every mail has its own row; ← closes it. Delete, Move, Archive, Flag and Mark read on a closed conversation act on all its mail in that folder; Reply answers the newest. A reply with a new subject starts a new conversation. Search results are never grouped. Prefer one row per mail? Settings, **Message list**.
+
+Writing with bold and lists: the **B**, **I**, **U** and **• List** buttons sit above the text you write. Mark text and press one, or press it first and type. In a list, Enter starts the next bullet (a line like `1. ` counts on); Enter on an empty bullet ends the list. A mail with bold, italic, underline or a list goes out with two versions inside, plain text and HTML, so every mail program can show it. In the HTML version web addresses become links and quoted lines (`>`) get a line in front. A mail without any of this is sent as plain text, as before.
 
 Right-click: a message (or a selection of several) gives a menu with reply, forward, mark read, flag, archive, spam, move and delete. A folder gives **Mark all read**, **New folder inside…**, **Rename…** and **Delete…**. An account name gives **New folder…** and **Sync now**. Esc or a click next to the menu closes it.
 

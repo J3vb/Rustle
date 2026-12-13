@@ -17,6 +17,7 @@ use crate::compose_logic::{
     ComposeKind, Seed, Typed, complete, swap_signature, to_draft, with_signature, worth_suggesting,
 };
 use crate::input::{Changed, TextInput};
+use crate::rich::{Mark, Spans};
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
@@ -136,6 +137,8 @@ impl ComposeView {
         };
         let sender_ix = senders.iter().position(|s| s.account == draft.account).unwrap_or(0);
         let mut view = Self::build(ComposeKind::from_name(&c.kind), seed, c.tail.clone(), senders, sender_ix, cx);
+        let marks = Spans::from_saved(&c.marks, &c.body);
+        view.body.update(cx, |a, cx| a.set_spans(marks, cx));
         view.draft_id = Some(draft.id);
         for path in &c.files {
             match std::fs::metadata(path) {
@@ -242,6 +245,7 @@ impl ComposeView {
             attachments_from: s.attachments_from,
             attachment_names: s.attachment_names.clone(),
             files: self.files.iter().map(|(p, _)| p.clone()).collect(),
+            marks: t.marks.to_saved(),
         }
     }
 
@@ -409,6 +413,7 @@ impl ComposeView {
             bcc: s.bcc.clone(),
             subject: s.subject.clone(),
             body: s.body.clone(),
+            marks: Spans::default(),
         };
         !self.files.is_empty() || self.typed(cx) != start
     }
@@ -421,7 +426,80 @@ impl ComposeView {
             bcc: self.bcc.read(cx).text().to_string(),
             subject: self.subject.read(cx).text().to_string(),
             body: self.body.read(cx).text().to_string(),
+            marks: self.body.read(cx).spans().clone(),
         }
+    }
+
+    /// The B, I and U buttons: mark the selected text, or what is typed next.
+    pub fn format(&mut self, mark: Mark, window: &mut Window, cx: &mut Context<Self>) {
+        self.body.update(cx, |a, cx| a.toggle_mark(mark, cx));
+        // The click took the cursor out of the text: put it back to keep typing.
+        window.focus(&self.body.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// The List button: bullets in front of the selected lines, or off again.
+    pub fn format_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.body.update(cx, |a, cx| a.toggle_list(cx));
+        window.focus(&self.body.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn render_format_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = self.body.read(cx).marks_now();
+        let key = |label: &'static str, name: &'static str, on: bool| {
+            div()
+                .id(name)
+                .debug_selector(move || name.to_string())
+                .h(scaled(24.))
+                .min_w(scaled(26.))
+                .px_2()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.))
+                .border_1()
+                .border_color(if on { Theme::accent() } else { Theme::border() })
+                .when(on, |d| d.bg(Theme::accent_soft()).text_color(Theme::bright()))
+                .text_xs()
+                .cursor_pointer()
+                .hover(|s| s.bg(Theme::hover()))
+                .child(label)
+        };
+        div()
+            .debug_selector(|| "format-bar".into())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .px(px(20.))
+            .py(px(6.))
+            .border_b_1()
+            .border_color(Theme::border())
+            .child(
+                key("B", "format-bold", now.bold)
+                    .font_weight(FontWeight::BOLD)
+                    .on_click(cx.listener(|t, _, w, cx| t.format(Mark::Bold, w, cx))),
+            )
+            .child(
+                key("I", "format-italic", now.italic)
+                    .italic()
+                    .on_click(cx.listener(|t, _, w, cx| t.format(Mark::Italic, w, cx))),
+            )
+            .child(
+                key("U", "format-underline", now.underline)
+                    .underline()
+                    .on_click(cx.listener(|t, _, w, cx| t.format(Mark::Underline, w, cx))),
+            )
+            .child(key("• List", "format-list", false).on_click(cx.listener(|t, _, w, cx| t.format_list(w, cx))))
+            .child(
+                div()
+                    .ml_2()
+                    .font_family(Theme::mono_family())
+                    .text_xs()
+                    .text_color(Theme::muted())
+                    .child("Ctrl+B  Ctrl+I  Ctrl+U"),
+            )
     }
 
     /// Show the Bcc line and put the cursor in it.
@@ -591,8 +669,9 @@ impl ComposeView {
         if swapped != body {
             let untouched = body == self.seed.body;
             let cursor = self.body.read(cx).cursor_offset();
-            let cursor = if swapped.is_char_boundary(cursor) { cursor } else { 0 };
-            self.body.update(cx, |a, cx| a.set_text(swapped.clone(), cursor, cx));
+            // Only the part that differs is replaced, so bold and italic text stays as it is.
+            let (range, put) = changed_part(&body, &swapped);
+            self.body.update(cx, |a, cx| a.replace_part(range, put, cursor, cx));
             if untouched {
                 self.seed.body = swapped;
             }
@@ -619,6 +698,20 @@ impl ComposeView {
             ComposeKind::Forward => "Forward",
         }
     }
+}
+
+/// The part of `old` that differs from `new`, and what stands there in `new`.
+fn changed_part<'a>(old: &str, new: &'a str) -> (std::ops::Range<usize>, &'a str) {
+    let mut front = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+    while !(old.is_char_boundary(front) && new.is_char_boundary(front)) {
+        front -= 1;
+    }
+    let most = old.len().min(new.len()) - front;
+    let mut back = old.bytes().rev().zip(new.bytes().rev()).take_while(|(a, b)| a == b).count().min(most);
+    while !(old.is_char_boundary(old.len() - back) && new.is_char_boundary(new.len() - back)) {
+        back -= 1;
+    }
+    (front..old.len() - back, &new[front..new.len() - back])
 }
 
 fn row(label: &'static str, field: impl IntoElement) -> impl IntoElement {
@@ -822,6 +915,7 @@ impl Render for ComposeView {
                     ),
             )
             .child(fields)
+            .child(self.render_format_bar(cx))
             .child(
                 div()
                     .id("compose-body")
@@ -839,5 +933,24 @@ impl Render for ComposeView {
 impl Focusable for ComposeView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::changed_part;
+
+    #[test]
+    fn only_the_part_that_differs_is_replaced() {
+        let old = "Hi\n\n-- \nJeroen\n\n> quote";
+        let new = "Hi\n\n-- \nWork name\n\n> quote";
+        let (range, put) = changed_part(old, new);
+        assert_eq!((&old[range.clone()], put), ("Jeroen", "Work name"));
+        // Nothing in common, one empty, and letters of more than one byte.
+        assert_eq!(changed_part("abc", "xyz"), (0..3, "xyz"));
+        assert_eq!(changed_part("", "new"), (0..0, "new"));
+        assert_eq!(changed_part("aa", "aaa"), (2..2, "a"));
+        let (range, put) = changed_part("één", "eén");
+        assert_eq!((&"één"[range], put), ("é", "e"));
     }
 }

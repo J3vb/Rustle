@@ -254,6 +254,7 @@ async fn send_reply_over_real_smtp() {
         to: vec![friend.clone()],
         subject: "Re: Question for you".into(),
         body: "Here is my answer.".into(),
+        html: Some("<html><body><div>Here is my <b>answer</b>.</div></body></html>".into()),
         in_reply_to: original.message_id_header.clone(),
         replying_to: Some(original.id),
         ..Default::default()
@@ -268,7 +269,11 @@ async fn send_reply_over_real_smtp() {
     let headers = c.fetch_headers(&uids).await.unwrap();
     let reply = headers.iter().find(|h| h.subject == "Re: Question for you").expect("reply arrived");
     let raw = c.fetch_raw(reply.uid).await.unwrap().unwrap();
-    assert!(rustle_protocol::mime::parse_body(&raw).text.contains("Here is my answer."));
+    let body = rustle_protocol::mime::parse_body(&raw);
+    assert!(body.text.contains("Here is my answer."));
+    // The formatting came through a real server: the reader shows the bold word.
+    assert!(body.from_html);
+    assert!(body.lines.iter().flat_map(|l| &l.spans).any(|s| s.bold && s.text == "answer"), "{:?}", body.lines);
     c.logout().await;
 
     // The original is now marked answered on the server.

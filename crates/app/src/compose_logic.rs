@@ -3,6 +3,8 @@
 use rustle_domain::{Address, MessageId, MessageSummary, OutgoingDraft};
 use rustle_protocol::mime::ThreadInfo;
 
+use crate::rich::{Spans, to_html, wants_html};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposeKind {
     New,
@@ -257,6 +259,8 @@ pub struct Typed {
     pub bcc: String,
     pub subject: String,
     pub body: String,
+    /// Which parts of the body are bold, italic or underlined.
+    pub marks: Spans,
 }
 
 /// Turn the compose fields into a draft, or say what's wrong.
@@ -279,6 +283,7 @@ pub fn to_draft(seed: &Seed, typed: &Typed) -> Result<OutgoingDraft, String> {
         bcc,
         subject: typed.subject.trim().to_string(),
         body: typed.body.clone(),
+        html: wants_html(&typed.body, &typed.marks).then(|| to_html(&typed.body, &typed.marks)),
         in_reply_to: seed.in_reply_to.clone(),
         references: seed.references.clone(),
         replying_to: seed.replying_to,
@@ -440,6 +445,7 @@ mod tests {
             bcc: bcc.into(),
             subject: " Hi ".into(),
             body: "body".into(),
+            marks: Spans::default(),
         };
         assert!(to_draft(&seed, &typed("", "", "")).unwrap_err().contains("recipient"));
         assert!(to_draft(&seed, &typed("anna", "", "")).unwrap_err().contains("anna"));
