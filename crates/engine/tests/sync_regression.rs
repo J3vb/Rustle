@@ -163,6 +163,100 @@ async fn first_sync_respects_initial_window() {
     assert_eq!(s.store.list_uids(s.inbox().id).unwrap(), vec![8, 9, 10, 11]);
 }
 
+// ---- Older mail: beyond the first window ----
+
+impl Setup {
+    async fn load_older(&self, window: usize) -> rustle_engine::OlderReport {
+        let opts = SyncOptions { initial_window: window };
+        rustle_engine::load_older(&self.store, &self.server, self.creds.as_ref(), &self.account, self.inbox().id, &opts)
+            .await
+            .unwrap()
+    }
+}
+
+/// Review finding: mail older than the first 2000 per folder could never be reached.
+#[tokio::test]
+async fn older_mail_is_counted_and_loads_in_batches_newest_first() {
+    let s = setup();
+    for i in 0..10 {
+        s.server.deliver("INBOX", &format!("m{i}"), "a@example.com", i);
+    }
+    s.sync_with(&SyncOptions { initial_window: 3 }).await;
+    let inbox = s.inbox().id;
+    assert_eq!(s.store.older_on_server(inbox).unwrap(), 7);
+
+    let r = s.load_older(3).await;
+    assert_eq!((r.loaded, r.remaining), (3, 4));
+    assert_eq!(s.store.list_uids(inbox).unwrap(), vec![5, 6, 7, 8, 9, 10]);
+    assert_eq!(s.store.older_on_server(inbox).unwrap(), 4);
+
+    // The next sync keeps what was loaded and still knows how much is left.
+    let r = s.sync_with(&SyncOptions { initial_window: 3 }).await;
+    assert_eq!(r.new_messages, 0);
+    assert_eq!(s.store.list_uids(inbox).unwrap(), vec![5, 6, 7, 8, 9, 10]);
+    assert_eq!(s.store.older_on_server(inbox).unwrap(), 4);
+
+    let r = s.load_older(100).await;
+    assert_eq!((r.loaded, r.remaining), (4, 0));
+    assert_eq!(s.store.list_uids(inbox).unwrap(), (1..=10).collect::<Vec<u32>>());
+
+    let r = s.load_older(100).await;
+    assert_eq!((r.loaded, r.remaining), (0, 0), "asking again when nothing is left is harmless");
+}
+
+#[tokio::test]
+async fn a_folder_that_fits_in_the_window_has_no_older_mail() {
+    let s = setup();
+    s.server.deliver("INBOX", "one", "a@example.com", 1);
+    s.server.deliver("INBOX", "two", "a@example.com", 2);
+    s.sync().await;
+    assert_eq!(s.store.older_on_server(s.inbox().id).unwrap(), 0);
+    let r = s.load_older(100).await;
+    assert_eq!((r.loaded, r.remaining), (0, 0));
+}
+
+#[tokio::test]
+async fn loading_older_mail_after_the_server_renumbered_rebuilds_the_folder() {
+    let s = setup();
+    for i in 0..6 {
+        s.server.deliver("INBOX", &format!("m{i}"), "a@example.com", i);
+    }
+    s.sync_with(&SyncOptions { initial_window: 2 }).await;
+    s.server.reset_uid_validity("INBOX");
+    let r = s.load_older(2).await;
+    assert_eq!((r.loaded, r.remaining), (2, 4));
+    assert_eq!(s.store.list_uids(s.inbox().id).unwrap(), vec![5, 6]);
+}
+
+#[test]
+fn engine_loads_older_mail_on_command() {
+    let s = setup();
+    for i in 0..5 {
+        s.server.deliver("INBOX", &format!("m{i}"), "a@example.com", i);
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(s.sync_with(&SyncOptions { initial_window: 2 }));
+    let inbox = s.inbox().id;
+    let handle = Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions { initial_window: 2 },
+        updates: None,
+    });
+    handle.send(Command::LoadOlder(inbox));
+    assert_eq!(next_events(&handle, 1), vec![Event::OlderLoaded { folder: inbox, loaded: 2, remaining: 1 }]);
+
+    s.server.reject_login(true);
+    handle.send(Command::LoadOlder(inbox));
+    let events = next_events(&handle, 1);
+    assert!(matches!(&events[0], Event::OlderFailed { folder, .. } if *folder == inbox), "{events:?}");
+    handle.shutdown();
+}
+
 #[tokio::test]
 async fn one_broken_folder_does_not_stop_the_rest() {
     let s = setup();

@@ -241,6 +241,21 @@ impl Store {
         Ok(reset)
     }
 
+    /// Remember how many messages on the server are older than the oldest one stored here.
+    pub fn set_older_on_server(&self, folder: FolderId, count: u32) -> Result<()> {
+        self.conn().execute("UPDATE folders SET older_on_server = ?2 WHERE id = ?1", params![folder.0, count])?;
+        Ok(())
+    }
+
+    /// Older messages on the server that are not downloaded yet, as of the last sync.
+    pub fn older_on_server(&self, folder: FolderId) -> Result<u32> {
+        Ok(self
+            .conn()
+            .query_row("SELECT older_on_server FROM folders WHERE id = ?1", [folder.0], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0))
+    }
+
     pub fn mark_folder_synced(&self, folder: FolderId) -> Result<()> {
         self.conn().execute("UPDATE folders SET last_synced = unixepoch() WHERE id = ?1", [folder.0])?;
         Ok(())

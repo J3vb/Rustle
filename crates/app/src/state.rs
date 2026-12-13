@@ -7,8 +7,20 @@ use rustle_engine::{Command, Event, FlagChange};
 use rustle_storage::Store;
 use tracing::{debug, error, info};
 
-/// How many messages the list loads. Paging comes later.
+/// How many messages the list loads at first, and how many more each time the
+/// end of the list comes into view.
 pub const MESSAGE_PAGE: u32 = 500;
+
+/// What the last row of the message list offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListFooter {
+    None,
+    /// More mail is stored on this computer; it loads when this row scrolls into view.
+    MoreHere,
+    /// This many older messages are only on the server; a click downloads a batch.
+    OlderOnServer(u32),
+    LoadingOlder,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -86,6 +98,14 @@ pub struct MailState {
     /// Commands that came out of handling an engine event; the view sends them.
     pending: Vec<Command>,
     syncing: HashSet<AccountId>,
+    /// How many messages the list may hold right now. Grows a page at a time.
+    limit: u32,
+    /// The store holds more messages for this list than `limit` let in.
+    has_more: bool,
+    /// Older messages of the open folder that are only on the server.
+    older_on_server: u32,
+    /// The folder a "load older mail" request is running for.
+    loading_older: Option<FolderId>,
 }
 
 impl MailState {
@@ -108,6 +128,10 @@ impl MailState {
             update: Update::None,
             pending: Vec::new(),
             syncing: HashSet::new(),
+            limit: MESSAGE_PAGE,
+            has_more: false,
+            older_on_server: 0,
+            loading_older: None,
         };
         s.reload();
         s
@@ -149,16 +173,24 @@ impl MailState {
 
     fn reload_messages(&mut self) {
         let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
+        // One row more than shown tells whether there is more to load.
+        let ask = self.limit.saturating_add(1);
         self.messages = match (&self.search, self.selected_folder) {
-            (Some(q), _) => self.store.search(q, MESSAGE_PAGE).unwrap_or_else(|e| {
+            (Some(q), _) => self.store.search(q, ask).unwrap_or_else(|e| {
                 error!(error = %e, "search failed");
                 Vec::new()
             }),
-            (None, Some(f)) => self.store.list_messages(f, MESSAGE_PAGE, 0).unwrap_or_else(|e| {
+            (None, Some(f)) => self.store.list_messages(f, ask, 0).unwrap_or_else(|e| {
                 error!(error = %e, "could not load messages");
                 Vec::new()
             }),
             (None, None) => Vec::new(),
+        };
+        self.has_more = self.messages.len() > self.limit as usize;
+        self.messages.truncate(self.limit as usize);
+        self.older_on_server = match (&self.search, self.selected_folder) {
+            (None, Some(f)) => self.store.older_on_server(f).unwrap_or(0),
+            _ => 0,
         };
         // Keep the same message selected after a refresh, even if its position moved.
         self.selected_message = selected_uid.and_then(|id| self.messages.iter().position(|m| m.id == id));
@@ -178,6 +210,7 @@ impl MailState {
             self.selected_message = None;
         }
         self.search = next;
+        self.limit = MESSAGE_PAGE;
         self.reload_messages();
         debug!(searching = self.search.is_some(), results = self.messages.len(), "search changed");
     }
@@ -193,7 +226,44 @@ impl MailState {
         debug!(%folder, "folder selected");
         self.selected_folder = Some(folder);
         self.selected_message = None;
+        self.limit = MESSAGE_PAGE;
         self.reload_messages();
+    }
+
+    /// What the row under the last message should offer.
+    pub fn footer(&self) -> ListFooter {
+        if self.has_more {
+            ListFooter::MoreHere
+        } else if self.search.is_some() {
+            ListFooter::None
+        } else if self.loading_older.is_some() && self.loading_older == self.selected_folder {
+            ListFooter::LoadingOlder
+        } else if self.older_on_server > 0 {
+            ListFooter::OlderOnServer(self.older_on_server)
+        } else {
+            ListFooter::None
+        }
+    }
+
+    /// Put the next page of stored messages in the list. Returns true if the list grew.
+    pub fn show_more(&mut self) -> bool {
+        if !self.has_more {
+            return false;
+        }
+        self.limit = self.limit.saturating_add(MESSAGE_PAGE);
+        let before = self.messages.len();
+        self.reload_messages();
+        debug!(shown = self.messages.len(), "more messages shown");
+        self.messages.len() > before
+    }
+
+    /// Ask the server for the next batch of mail older than what the open folder holds.
+    pub fn load_older(&mut self) -> Vec<Command> {
+        let ListFooter::OlderOnServer(_) = self.footer() else { return Vec::new() };
+        let Some(folder) = self.selected_folder else { return Vec::new() };
+        info!(%folder, "older mail requested");
+        self.loading_older = Some(folder);
+        vec![Command::LoadOlder(folder)]
     }
 
     pub fn select_message(&mut self, index: usize) {
@@ -206,6 +276,10 @@ impl MailState {
     pub fn move_selection(&mut self, delta: isize) -> Option<usize> {
         if self.messages.is_empty() {
             return None;
+        }
+        // Walking past the last row pulls in the next page.
+        if delta > 0 && self.selected_message.is_some_and(|i| i + 1 == self.messages.len()) {
+            self.show_more();
         }
         let last = self.messages.len() as isize - 1;
         let next = match self.selected_message {
@@ -626,6 +700,27 @@ impl MailState {
                     .unwrap_or_default();
                 self.status = Status::Error(format!("{email}: {error}"));
             }
+            Event::OlderLoaded { folder, loaded, .. } => {
+                if self.loading_older == Some(*folder) {
+                    self.loading_older = None;
+                }
+                self.status = Status::Ok(match *loaded {
+                    0 => "No older messages on the server".into(),
+                    1 => "Loaded 1 older message".into(),
+                    n => format!("Loaded {n} older messages"),
+                });
+                if self.selected_folder == Some(*folder) && self.search.is_none() {
+                    // Make room so the new rows show up right under the ones already there.
+                    self.limit = self.limit.max(self.messages.len() as u32).saturating_add(*loaded as u32);
+                }
+                self.reload();
+            }
+            Event::OlderFailed { folder, error } => {
+                if self.loading_older == Some(*folder) {
+                    self.loading_older = None;
+                }
+                self.status = Status::Error(format!("Could not load older mail: {error}"));
+            }
             Event::BodyReady { message } => {
                 if self.body == BodyView::Loading(*message) {
                     self.body = match self.load_cached(*message) {
@@ -750,6 +845,118 @@ mod tests {
         assert_eq!(s.messages.len(), 2);
         assert_eq!(s.messages[0].subject, "s2");
         assert_eq!(s.total_unread(), 2);
+    }
+
+    fn store_with_many(count: u32) -> (Store, FolderId, FolderId) {
+        let (store, _, inbox, sent) = store_with_mail();
+        let many: Vec<MessageHeaders> = (1..=count).map(|uid| headers(uid, uid as i64)).collect();
+        store.upsert_messages(inbox, &many).unwrap();
+        (store, inbox, sent)
+    }
+
+    /// Review finding: only the newest 500 messages of a folder could be seen.
+    #[test]
+    fn the_list_grows_a_page_at_a_time_until_everything_is_shown() {
+        let (store, _, _) = store_with_many(MESSAGE_PAGE * 2 + 200);
+        let mut s = MailState::new(store);
+        assert_eq!(s.messages.len(), MESSAGE_PAGE as usize);
+        assert_eq!(s.footer(), ListFooter::MoreHere);
+
+        assert!(s.show_more());
+        assert_eq!(s.messages.len(), MESSAGE_PAGE as usize * 2);
+        assert_eq!(s.footer(), ListFooter::MoreHere);
+
+        assert!(s.show_more());
+        assert_eq!(s.messages.len(), MESSAGE_PAGE as usize * 2 + 200);
+        assert_eq!(s.footer(), ListFooter::None);
+        assert!(!s.show_more());
+        assert_eq!(s.messages.last().unwrap().uid, 1, "the oldest message is reachable");
+    }
+
+    #[test]
+    fn walking_down_past_the_last_row_shows_the_next_page() {
+        let (store, _, _) = store_with_many(MESSAGE_PAGE + 10);
+        let mut s = MailState::new(store);
+        s.select_last();
+        assert_eq!(s.selected_message, Some(MESSAGE_PAGE as usize - 1));
+        assert_eq!(s.move_selection(1), Some(MESSAGE_PAGE as usize));
+        assert_eq!(s.messages.len(), MESSAGE_PAGE as usize + 10);
+    }
+
+    #[test]
+    fn a_grown_list_survives_a_sync_and_shrinks_again_in_another_folder() {
+        let (store, inbox, sent) = store_with_many(MESSAGE_PAGE + 10);
+        let mut s = MailState::new(store);
+        s.show_more();
+        s.apply_event(&Event::FoldersRefreshed { account: s.accounts[0].account.id });
+        assert_eq!(s.messages.len(), MESSAGE_PAGE as usize + 10);
+        s.select_folder(sent);
+        s.select_folder(inbox);
+        assert_eq!(s.messages.len(), MESSAGE_PAGE as usize);
+    }
+
+    #[test]
+    fn older_mail_on_the_server_is_offered_and_asked_for_once() {
+        let (store, _, inbox, sent) = store_with_mail();
+        store.set_older_on_server(inbox, 40).unwrap();
+        let mut s = MailState::new(store.clone());
+        assert_eq!(s.footer(), ListFooter::OlderOnServer(40));
+
+        assert_eq!(s.load_older(), vec![Command::LoadOlder(inbox)]);
+        assert_eq!(s.footer(), ListFooter::LoadingOlder);
+        assert!(s.load_older().is_empty(), "no second request while one runs");
+        s.select_folder(sent);
+        assert_eq!(s.footer(), ListFooter::None, "the other folder is not loading");
+        s.select_folder(inbox);
+        assert_eq!(s.footer(), ListFooter::LoadingOlder);
+
+        // The engine stored 2 older messages; 38 are left.
+        store.upsert_messages(inbox, &[headers(8, 1), headers(9, 2)]).unwrap();
+        store.set_older_on_server(inbox, 38).unwrap();
+        s.apply_event(&Event::OlderLoaded { folder: inbox, loaded: 2, remaining: 38 });
+        assert_eq!(s.messages.len(), 4);
+        assert_eq!(s.footer(), ListFooter::OlderOnServer(38));
+        assert_eq!(s.status, Status::Ok("Loaded 2 older messages".into()));
+    }
+
+    #[test]
+    fn older_mail_shows_up_even_when_the_list_was_full() {
+        let (store, inbox, _) = store_with_many(MESSAGE_PAGE);
+        store.set_older_on_server(inbox, 5).unwrap();
+        let mut s = MailState::new(store.clone());
+        assert_eq!(s.footer(), ListFooter::OlderOnServer(5));
+        s.load_older();
+        let older: Vec<MessageHeaders> = (1..=5).map(|i| headers(MESSAGE_PAGE + i, -(i as i64))).collect();
+        store.upsert_messages(inbox, &older).unwrap();
+        store.set_older_on_server(inbox, 0).unwrap();
+        s.apply_event(&Event::OlderLoaded { folder: inbox, loaded: 5, remaining: 0 });
+        assert_eq!(s.messages.len(), MESSAGE_PAGE as usize + 5);
+        assert_eq!(s.footer(), ListFooter::None);
+    }
+
+    #[test]
+    fn a_failed_older_request_can_be_tried_again() {
+        let (store, _, inbox, _) = store_with_mail();
+        store.set_older_on_server(inbox, 3).unwrap();
+        let mut s = MailState::new(store);
+        s.load_older();
+        s.apply_event(&Event::OlderFailed { folder: inbox, error: "offline".into() });
+        assert_eq!(s.status, Status::Error("Could not load older mail: offline".into()));
+        assert_eq!(s.footer(), ListFooter::OlderOnServer(3));
+        assert_eq!(s.load_older(), vec![Command::LoadOlder(inbox)]);
+    }
+
+    #[test]
+    fn search_results_do_not_offer_older_mail_of_the_folder() {
+        let (store, _, inbox, _) = store_with_mail();
+        store.set_older_on_server(inbox, 3).unwrap();
+        let mut s = MailState::new(store);
+        s.set_search("s1");
+        assert_eq!(s.messages.len(), 1);
+        assert_eq!(s.footer(), ListFooter::None);
+        assert!(s.load_older().is_empty());
+        s.set_search("");
+        assert_eq!(s.footer(), ListFooter::OlderOnServer(3));
     }
 
     #[test]

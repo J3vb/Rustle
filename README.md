@@ -52,6 +52,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+` | show or hide the activity log |
 | Ctrl+Q | quit |
 
+Big folders: the first sync brings in the newest 2000 messages of each folder. The list shows 500 at a time and loads more as you scroll. At the very end, the last row says how many older messages are still on the server; click it to load the next 2000.
 
 ## Updates
 

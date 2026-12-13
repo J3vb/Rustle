@@ -159,4 +159,8 @@ pub const MIGRATIONS: &[&str] = &[
     -- Unread and total counts per folder, without reading the mail rows.
     CREATE INDEX messages_folder_flags ON messages(folder_id, flags);
     "#,
+    // 9: how many older messages the server holds that were not downloaded yet
+    r#"
+    ALTER TABLE folders ADD COLUMN older_on_server INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
