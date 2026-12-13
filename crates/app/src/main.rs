@@ -21,6 +21,7 @@ mod layout;
 mod link;
 mod notify;
 mod pdf;
+mod rich;
 mod selection;
 mod settings;
 mod settings_view;

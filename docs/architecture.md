@@ -64,6 +64,8 @@ After each mail sync the engine syncs the account's calendars over CalDAV. It fi
 
 The compose screen (`app/src/compose.rs`, logic in `compose_logic.rs`) turns its fields into an `OutgoingDraft` and sends `Command::Send`. `protocol::smtp::compose` builds the message twice over: the one for the server has no Bcc line, the copy for the Sent folder keeps it. Each account can have a signature (`accounts.signature`); it goes above the quoted mail.
 
+Formatting: the text in the editor stays plain. `app/src/rich.rs` keeps which byte ranges are bold, italic or underlined (`Spans`), the text area (`textarea.rs`) moves them along with every edit and draws them, and `rich::to_html` makes the HTML version: one block per line, `<ul>`/`<ol>` for list lines, `<blockquote>` for `>` lines, links for web addresses. `OutgoingDraft.html` is only set when there is something to show (`rich::wants_html`); then `smtp::compose` sends `multipart/alternative` (plain + HTML). A draft stores the ranges in `DraftContent.marks`.
+
 Drafts are local: the `drafts` table holds the compose fields as JSON (`storage/src/drafts.rs`). The compose screen saves 1.5 s after the last change, on close and on quit; sending or Discard deletes the row. They are not uploaded to the server's Drafts folder.
 
 ## Settings, in short
@@ -88,7 +90,7 @@ A mail of 200 lines or more draws only the lines near the screen (`app/src/body_
 
 ## Next milestones
 
-1. Rich text compose, outbox, calendar week view, contacts screen.
+1. Outbox, calendar week view, contacts screen.
 2. Spam filter with tunable rules, then optional AI features.
 
 ## Contacts, in short

@@ -5216,6 +5216,69 @@ mod tests {
         assert!(cx.debug_bounds("drafts-button").is_none());
     }
 
+    /// Review: "Rich text compose. Today: plain text only."
+    #[gpui::test]
+    fn bold_text_is_sent_as_html_next_to_the_plain_text_and_a_draft_keeps_it(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_input("anna@example.be");
+        cx.simulate_keystrokes("tab tab");
+        cx.simulate_input("Plans");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("Hello world");
+        cx.simulate_keystrokes("shift-left shift-left shift-left shift-left shift-left");
+        assert!(cx.debug_bounds("format-bar").is_some());
+        let bold = center(cx, "format-bold");
+        cx.simulate_click(bold, Modifiers::none());
+        // The cursor is back in the text after the click: typing goes on there.
+        cx.simulate_keystrokes("end");
+        cx.simulate_input("!");
+        cx.simulate_keystrokes("enter");
+        let list = center(cx, "format-list");
+        cx.simulate_click(list, Modifiers::none());
+        cx.simulate_input("milk");
+
+        // Closed and opened again: the draft has the bold part.
+        cx.simulate_keystrokes("escape");
+        let drafts = stored_drafts(&view, cx);
+        assert_eq!(drafts[0].content.body, "Hello world!\n• milk");
+        assert_eq!(drafts[0].content.marks, vec![(6, 13, 1)], "\"world!\" and the line end behind it");
+        view.update(cx, |v, cx| v.resume_draft(drafts[0].id, cx));
+        cx.run_until_parked();
+        let compose = compose_of(&view, cx).expect("draft opened");
+        assert_eq!(compose.read_with(cx, |c, cx| c.typed(cx).marks.to_saved()), vec![(6, 13, 1)]);
+
+        cx.simulate_keystrokes("ctrl-enter");
+        match &rec.take()[..] {
+            [Command::Send { draft, .. }] => {
+                assert_eq!(draft.body, "Hello world!\n• milk", "the plain text is what was typed");
+                let html = draft.html.as_deref().expect("an HTML version goes along");
+                assert!(html.contains("<div>Hello <b>world!</b></div><ul><li>milk</li></ul>"), "{html}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn a_mail_without_formatting_is_still_sent_as_plain_text_only(cx: &mut TestAppContext) {
+        let (_view, rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_input("anna@example.be");
+        cx.simulate_keystrokes("tab tab tab");
+        cx.simulate_input("Just text");
+        // Bold switched on and off again without typing leaves no mark.
+        cx.simulate_keystrokes("ctrl-b ctrl-b");
+        cx.simulate_input(".");
+        cx.simulate_keystrokes("ctrl-enter");
+        match &rec.take()[..] {
+            [Command::Send { draft, .. }] => {
+                assert_eq!(draft.body, "Just text.");
+                assert_eq!(draft.html, None);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[gpui::test]
     fn a_draft_is_saved_by_itself_while_typing(cx: &mut TestAppContext) {
         let (view, _rec, cx) = open_with(cx, store_with_mail());

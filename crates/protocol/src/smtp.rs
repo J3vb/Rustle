@@ -109,10 +109,22 @@ pub fn compose(
         b = b.references(refs.join(" "));
     }
     let text = SinglePart::plain(d.body.replace("\r\n", "\n"));
+    // With formatting the mail holds the text twice: plain, and as HTML. The
+    // reader's mail program picks the one it can show.
+    let both = d
+        .html
+        .as_ref()
+        .map(|html| MultiPart::alternative().singlepart(text.clone()).singlepart(SinglePart::html(html.clone())));
     let result = if attachments.is_empty() {
-        b.singlepart(text)
+        match both {
+            Some(both) => b.multipart(both),
+            None => b.singlepart(text),
+        }
     } else {
-        let mut mixed = MultiPart::mixed().singlepart(text);
+        let mut mixed = match both {
+            Some(both) => MultiPart::mixed().multipart(both),
+            None => MultiPart::mixed().singlepart(text),
+        };
         for a in attachments {
             let ct =
                 ContentType::parse(&a.mime).unwrap_or(ContentType::parse("application/octet-stream").expect("valid"));
@@ -252,6 +264,33 @@ mod tests {
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].filename, "factuur.pdf");
         assert_eq!(back[0].data, b"%PDF-1.4");
+    }
+
+    /// Review: "Rich text compose". A mail with formatting holds the text twice.
+    #[test]
+    fn a_mail_with_formatting_goes_out_as_plain_text_and_html() {
+        let mut d = draft();
+        d.html = Some("<html><body><div>Sounds <b>good</b>.</div></body></html>".into());
+        let raw = compose("Jeroen", "me@example.com", &d, &[]).unwrap().message.formatted();
+        let text = String::from_utf8_lossy(&raw).to_string();
+        assert!(text.contains("multipart/alternative"), "{text}");
+        let parsed = mail_parser::MessageParser::default().parse(&raw[..]).unwrap();
+        assert_eq!(parsed.body_text(0).unwrap().replace("\r\n", "\n").trim_end(), "Sounds good.\n\n> old text");
+        assert!(parsed.body_html(0).unwrap().contains("Sounds <b>good</b>."));
+        assert_eq!(parsed.attachments().count(), 0);
+
+        // With a file: the two versions stay together, the file comes after.
+        let att = OutgoingAttachment { filename: "a.txt".into(), mime: "text/plain".into(), data: b"file".to_vec() };
+        let raw = compose("Jeroen", "me@example.com", &d, &[att]).unwrap().message.formatted();
+        let parsed = mail_parser::MessageParser::default().parse(&raw[..]).unwrap();
+        assert!(parsed.body_html(0).unwrap().contains("<b>good</b>"));
+        assert!(parsed.body_text(0).unwrap().starts_with("Sounds good."));
+        let back = crate::mime::all_attachments(&raw);
+        assert_eq!(back.iter().map(|a| a.filename.as_str()).collect::<Vec<_>>(), ["a.txt"]);
+
+        // Without formatting nothing changes: one plain text part.
+        let raw = compose("Jeroen", "me@example.com", &draft(), &[]).unwrap().message.formatted();
+        assert!(!String::from_utf8_lossy(&raw).contains("multipart"), "plain mail stays plain");
     }
 
     #[test]

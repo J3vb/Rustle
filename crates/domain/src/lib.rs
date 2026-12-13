@@ -39,6 +39,9 @@ pub struct DraftContent {
     pub attachment_names: Vec<String>,
     /// Files from disk to attach.
     pub files: Vec<std::path::PathBuf>,
+    /// Bold, italic and underlined parts of the body: (start, end, marks) in
+    /// bytes, marks 1 bold + 2 italic + 4 underline.
+    pub marks: Vec<(usize, usize, u8)>,
 }
 
 /// A draft as kept on this computer.
@@ -733,6 +736,9 @@ pub struct OutgoingDraft {
     pub bcc: Vec<String>,
     pub subject: String,
     pub body: String,
+    /// The same text as HTML, when it has bold, italic, underline or a list.
+    /// It is sent next to the plain text; without it the mail is plain text only.
+    pub html: Option<String>,
     /// Message-ID of the message being answered, for threading.
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
