@@ -35,6 +35,15 @@ pub enum Command {
         message: MessageId,
         change: FlagChange,
     },
+    /// The same flag change on many messages at once.
+    SetFlagsMany {
+        messages: Vec<MessageId>,
+        change: FlagChange,
+    },
+    /// Mark every unread message of the folder as read.
+    MarkFolderRead(FolderId),
+    /// Delete everything in a Trash or Junk folder for good.
+    EmptyFolder(FolderId),
     /// Sign in, check the login, save the account, then sync it.
     AddAccount {
         config: AccountConfig,
@@ -81,6 +90,9 @@ impl Command {
             Command::LoadOlder(f) => format!("LoadOlder folder={f}"),
             Command::FetchBody(m) => format!("FetchBody message={}", m.0),
             Command::SetFlags { message, change } => format!("SetFlags message={} {change:?}", message.0),
+            Command::SetFlagsMany { messages, change } => format!("SetFlagsMany count={} {change:?}", messages.len()),
+            Command::MarkFolderRead(f) => format!("MarkFolderRead folder={f}"),
+            Command::EmptyFolder(f) => format!("EmptyFolder folder={f}"),
             Command::AddAccount { .. } => "AddAccount".into(),
             Command::SignIn { account, .. } => format!("SignIn {account}"),
             Command::RemoveAccount(a) => format!("RemoveAccount {a}"),
@@ -158,6 +170,11 @@ pub enum Event {
         message: MessageId,
         error: String,
     },
+    /// A flag change on many messages is done. `error`: some of them kept their old flags.
+    FlagsChanged {
+        changed: usize,
+        error: Option<String>,
+    },
     AccountAdded {
         account: AccountId,
     },
@@ -182,6 +199,11 @@ pub enum Event {
     },
     /// Messages were moved or deleted on the server.
     Relocated {
+        account: AccountId,
+        count: usize,
+    },
+    /// A Trash or Junk folder was emptied on the server.
+    FolderEmptied {
         account: AccountId,
         count: usize,
     },
@@ -538,6 +560,41 @@ impl Engine {
                             }
                         };
                         let _ = me.events.send(ev).await;
+                    });
+                }
+                Command::SetFlagsMany { messages, change } => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let report = me.pool.set_flags_many(&messages, change).await;
+                        let error = report.error.map(|e| e.to_string());
+                        let _ = me.events.send(Event::FlagsChanged { changed: report.changed, error }).await;
+                    });
+                }
+                Command::MarkFolderRead(folder) => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let report = me.pool.mark_folder_read(folder).await;
+                        let error = report.error.map(|e| e.to_string());
+                        let _ = me.events.send(Event::FlagsChanged { changed: report.changed, error }).await;
+                    });
+                }
+                Command::EmptyFolder(folder) => {
+                    let account = self.cfg.store.folder(folder).map(|f| f.account_id).ok();
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        match me.pool.empty_folder(folder).await {
+                            Ok((account, count)) => {
+                                let _ = me.events.send(Event::FolderEmptied { account, count }).await;
+                            }
+                            Err(e) => {
+                                warn!(%folder, error = %e, "emptying the folder failed");
+                                let _ = me.events.send(Event::RelocateFailed { error: e.to_string() }).await;
+                                // The list was cleared before the server said no: a sync brings the mail back.
+                                if let Some(account) = account {
+                                    me.spawn_sync(account);
+                                }
+                            }
+                        }
                     });
                 }
                 Command::SetFlags { message, change } => {

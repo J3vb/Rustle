@@ -38,6 +38,10 @@ actions!(
         SelectPrev,
         SelectFirst,
         SelectLast,
+        ExtendDown,
+        ExtendUp,
+        SelectAll,
+        MarkAllRead,
         NextFolder,
         PrevFolder,
         ToggleRead,
@@ -74,11 +78,15 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("j", SelectNext, letters),
         KeyBinding::new("up", SelectPrev, ctx),
         KeyBinding::new("k", SelectPrev, letters),
+        KeyBinding::new("shift-down", ExtendDown, letters),
+        KeyBinding::new("shift-up", ExtendUp, letters),
+        KeyBinding::new("ctrl-a", SelectAll, letters),
         KeyBinding::new("home", SelectFirst, ctx),
         KeyBinding::new("end", SelectLast, ctx),
         KeyBinding::new("alt-down", NextFolder, ctx),
         KeyBinding::new("alt-up", PrevFolder, ctx),
         KeyBinding::new("u", ToggleRead, letters),
+        KeyBinding::new("shift-u", MarkAllRead, letters),
         KeyBinding::new("f", ToggleFlag, letters),
         KeyBinding::new("ctrl-n", NewMessage, ctx),
         KeyBinding::new("ctrl-r", Reply, ctx),
@@ -114,10 +122,11 @@ pub enum ResizeHandle {
     Activity,
 }
 
-/// A message row being dragged onto a folder.
+/// One or more message rows being dragged onto a folder.
 #[derive(Clone)]
 pub struct DraggedMessage {
-    id: MessageId,
+    ids: Vec<MessageId>,
+    /// The subject, or "3 messages".
     subject: SharedString,
 }
 
@@ -422,7 +431,8 @@ impl MailView {
                 email: t.account.config.email.clone(),
             })
             .collect();
-        let message = self.state.selected().cloned();
+        // Reply and forward need exactly one message.
+        let message = self.state.selected().filter(|_| self.state.selection_len() == 1).cloned();
         if kind != ComposeKind::New && message.is_none() {
             return;
         }
@@ -554,17 +564,62 @@ impl MailView {
     }
 
     fn open_move_menu(&mut self, _: &OpenMoveMenu, _: &mut Window, cx: &mut Context<Self>) {
-        if self.state.selected().is_some() {
+        if self.state.selection_len() > 0 {
             self.move_menu = !self.move_menu;
             cx.notify();
         }
     }
 
+    /// Esc: close the move list; if none is open, go back from several selected rows to one.
     fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
         if self.move_menu {
             self.move_menu = false;
             cx.notify();
+        } else if self.state.clear_marks() {
+            self.after_selection(None, cx);
         }
+    }
+
+    fn extend_down(&mut self, _: &ExtendDown, _: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.state.extend_selection(1);
+        self.after_selection(ix, cx);
+    }
+
+    fn extend_up(&mut self, _: &ExtendUp, _: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.state.extend_selection(-1);
+        self.after_selection(ix, cx);
+    }
+
+    fn mark_all_read(&mut self, _: &MarkAllRead, _: &mut Window, cx: &mut Context<Self>) {
+        let cmds = self.state.mark_all_read();
+        self.send_all(cmds);
+        cx.notify();
+    }
+
+    fn empty_folder(&mut self, cx: &mut Context<Self>) {
+        self.move_menu = false;
+        let cmds = self.state.empty_folder();
+        self.send_all(cmds);
+        self.after_selection(None, cx);
+    }
+
+    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.state.select_all();
+        self.after_selection(None, cx);
+    }
+
+    /// A click on a message row: plain selects it, Ctrl adds or removes it, Shift selects up to it.
+    fn click_row(&mut self, ix: usize, modifiers: gpui::Modifiers, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.move_menu = false;
+        if modifiers.shift {
+            self.state.select_range_to(ix);
+        } else if modifiers.secondary(cx) {
+            self.state.toggle_marked(ix);
+        } else {
+            self.state.select_message(ix);
+        }
+        self.after_selection(None, cx);
     }
 
     fn focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
@@ -595,7 +650,7 @@ impl MailView {
     }
 
     fn drop_on_folder(&mut self, dragged: &DraggedMessage, to: rustle_domain::FolderId, cx: &mut Context<Self>) {
-        let cmds = self.state.move_messages(&[dragged.id], to);
+        let cmds = self.state.move_messages(&dragged.ids, to);
         self.send_all(cmds);
         self.after_selection(self.state.selected_message, cx);
     }
@@ -920,8 +975,31 @@ impl MailView {
             .border_color(Theme::border())
             .text_xs()
             .text_color(Theme::muted())
-            .child(div().text_color(Theme::text()).font_weight(FontWeight::SEMIBOLD).child(self.folder_title()))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(Theme::text())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.folder_title()),
+            )
             .child(div().flex_1())
+            .when(self.state.can_mark_all_read(), |d| {
+                d.child(
+                    hint_button("mark-all-read", "Mark all read", "")
+                        .flex_none()
+                        .debug_selector(|| "mark-all-read".into())
+                        .on_click(cx.listener(|this, _, w, cx| this.mark_all_read(&MarkAllRead, w, cx))),
+                )
+            })
+            .when(self.state.can_empty_folder(), |d| {
+                d.child(
+                    hint_button("empty-folder", "Empty", "")
+                        .flex_none()
+                        .debug_selector(|| "empty-folder".into())
+                        .on_click(cx.listener(|this, _, _, cx| this.empty_folder(cx))),
+                )
+            })
             .child(div().debug_selector(|| "message-count".into()).font_family(Theme::mono_family()).child(
                 match (count, footer) {
                     (_, ListFooter::MoreHere) => format!("{count}+ messages"),
@@ -967,15 +1045,18 @@ impl MailView {
                                         return footer_row(ix, footer)
                                             .on_click(cx.listener(|this, _, _, cx| this.load_older(cx)));
                                     }
-                                    let selected = this.state.selected_message == Some(ix);
+                                    let selected = this.state.is_selected(ix);
                                     let m = &this.state.messages[ix];
+                                    let ids = this.state.drag_ids(ix);
                                     let dragged = DraggedMessage {
-                                        id: m.id,
-                                        subject: if m.subject.is_empty() {
+                                        subject: if ids.len() > 1 {
+                                            format!("{} messages", ids.len()).into()
+                                        } else if m.subject.is_empty() {
                                             "(no subject)".into()
                                         } else {
                                             m.subject.clone().into()
                                         },
+                                        ids,
                                     };
                                     let folder = this
                                         .state
@@ -985,11 +1066,8 @@ impl MailView {
                                         .map(|f| f.display_name());
                                     message_row(m, ix, selected, folder)
                                         .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            window.focus(&this.focus, cx);
-                                            this.move_menu = false;
-                                            this.state.select_message(ix);
-                                            this.after_selection(None, cx);
+                                        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                                            this.click_row(ix, ev.modifiers(), window, cx);
                                         }))
                                 })
                                 .collect()
@@ -1018,6 +1096,29 @@ impl MailView {
             .min_w_0()
             .h_full()
             .overflow_y_scroll();
+        let count = self.state.selection_len();
+        if count > 1 {
+            return pane
+                .items_center()
+                .justify_center()
+                .gap_4()
+                .child(
+                    div()
+                        .debug_selector(|| "selection-count".into())
+                        .text_xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Theme::bright())
+                        .child(format!("{count} messages selected")),
+                )
+                .child(self.render_selection_actions(cx))
+                .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Theme::muted())
+                        .child("Ctrl+click adds a message, Shift+click selects a range, Esc goes back to one."),
+                );
+        }
         let Some(m) = self.state.selected() else {
             return pane.items_center().justify_center().text_sm().text_color(Theme::muted()).child("Select a message");
         };
@@ -1141,6 +1242,40 @@ impl MailView {
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_flag(&ToggleFlag, w, cx))),
             )
             .child(div().w(px(10.)))
+            .child(
+                hint_button("move", "Move to…", "M")
+                    .debug_selector(|| "move".into())
+                    .when(self.move_menu, |d| d.bg(Theme::selected()))
+                    .on_click(cx.listener(|this, _, w, cx| this.open_move_menu(&OpenMoveMenu, w, cx))),
+            )
+            .child(
+                hint_button("delete", "Delete", "Del")
+                    .debug_selector(|| "delete".into())
+                    .on_click(cx.listener(|this, _, w, cx| this.delete_message(&DeleteMessage, w, cx))),
+            )
+    }
+
+    /// The buttons shown when several messages are selected.
+    fn render_selection_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let all_read = self.state.selection_all(|m| m.flags.seen);
+        let all_flagged = self.state.selection_all(|m| m.flags.flagged);
+        div()
+            .id("selection-actions")
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .gap_2()
+            .text_xs()
+            .child(
+                hint_button("toggle-read", if all_read { "Mark unread" } else { "Mark read" }, "U")
+                    .debug_selector(|| "toggle-read".into())
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_read(&ToggleRead, w, cx))),
+            )
+            .child(
+                hint_button("toggle-flag", if all_flagged { "Unflag" } else { "Flag" }, "F")
+                    .debug_selector(|| "toggle-flag".into())
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_flag(&ToggleFlag, w, cx))),
+            )
             .child(
                 hint_button("move", "Move to…", "M")
                     .debug_selector(|| "move".into())
@@ -1907,6 +2042,10 @@ impl Render for MailView {
             .on_action(cx.listener(Self::select_prev))
             .on_action(cx.listener(Self::select_first))
             .on_action(cx.listener(Self::select_last))
+            .on_action(cx.listener(Self::extend_down))
+            .on_action(cx.listener(Self::extend_up))
+            .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::mark_all_read))
             .on_action(cx.listener(Self::next_folder))
             .on_action(cx.listener(Self::prev_folder))
             .on_action(cx.listener(Self::toggle_read))
@@ -2022,6 +2161,21 @@ mod tests {
             .collect();
         store.upsert_messages(inbox, &msgs).unwrap();
         store
+    }
+
+    fn store_headers(count: u32) -> Vec<MessageHeaders> {
+        (1..=count)
+            .map(|uid| MessageHeaders {
+                uid,
+                subject: format!("Deleted {uid}"),
+                from: None,
+                to: vec![],
+                date: uid as i64,
+                flags: Flags { seen: true, ..Default::default() },
+                size: 1,
+                message_id_header: None,
+            })
+            .collect()
     }
 
     fn open(cx: &mut TestAppContext) -> (gpui::Entity<MailView>, &mut VisualTestContext) {
@@ -3023,6 +3177,107 @@ mod tests {
             assert!(!v.move_menu);
             assert_eq!(v.state.messages.len(), 29);
         });
+    }
+
+    /// Review finding: only one message could be selected at a time.
+    #[gpui::test]
+    fn several_messages_can_be_selected_and_handled_together(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+        let first = center(cx, "message-0");
+        let third = center(cx, "message-2");
+        let fifth = center(cx, "message-4");
+        cx.simulate_click(first, Modifiers::none());
+        cx.simulate_click(third, Modifiers::control());
+        view.read_with(cx, |v, _| assert_eq!(v.state.selection_len(), 2));
+        cx.simulate_click(fifth, Modifiers::shift());
+        view.read_with(cx, |v, _| assert_eq!(v.state.selection_len(), 3, "rows 3 to 5"));
+        assert!(cx.debug_bounds("selection-count").is_some(), "the reading pane says how many are selected");
+        assert!(cx.debug_bounds("reply").is_none(), "no reply for several messages");
+
+        // Mark all three read with the button, then delete them with the key.
+        rec.take();
+        let chosen = view.read_with(cx, |v, _| v.state.selection());
+        let button = center(cx, "toggle-read");
+        cx.simulate_click(button, Modifiers::none());
+        assert!(rec.take().iter().any(|c| matches!(c, Command::SetFlagsMany { messages, change }
+            if *messages == chosen && change.seen == Some(true))));
+        cx.simulate_keystrokes("delete");
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(chosen)]);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.messages.len(), 27);
+            assert_eq!(v.state.selection_len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn keyboard_selects_ranges_and_everything(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_keystrokes("down shift-down shift-down");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selection_len(), 3));
+        cx.simulate_keystrokes("shift-up");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selection_len(), 2));
+        cx.simulate_keystrokes("ctrl-a");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selection_len(), 30));
+        // Ctrl+R does nothing while several are selected.
+        cx.simulate_keystrokes("ctrl-r");
+        assert!(compose_of(&view, cx).is_none());
+        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selection_len(), 1));
+
+        // Move a range with the move list.
+        cx.simulate_keystrokes("shift-down m");
+        let chosen = view.read_with(cx, |v, _| v.state.selection());
+        assert_eq!(chosen.len(), 2);
+        let archive = view.read_with(cx, |v, _| v.state.move_targets()[0].id);
+        let target = center(cx, "move-to-Archive/2026");
+        cx.simulate_click(target, Modifiers::none());
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Move { messages: chosen, to: archive }]);
+    }
+
+    #[gpui::test]
+    fn the_list_header_marks_all_read_and_empties_trash(cx: &mut TestAppContext) {
+        let store = store_with_mail_and_trash();
+        let acc = store.list_accounts().unwrap()[0].id;
+        let folders = store.list_folders(acc).unwrap();
+        let inbox = folders.iter().find(|f| f.role == Some(FolderRole::Inbox)).unwrap().id;
+        let trash = folders.iter().find(|f| f.role == Some(FolderRole::Trash)).unwrap().id;
+        store.upsert_messages(trash, &store_headers(3)).unwrap();
+        let (view, rec, cx) = open_with(cx, store);
+        assert!(cx.debug_bounds("empty-folder").is_none(), "the Inbox can't be emptied");
+
+        let button = center(cx, "mark-all-read");
+        cx.simulate_click(button, Modifiers::none());
+        assert!(rec.take().contains(&Command::MarkFolderRead(inbox)));
+        view.read_with(cx, |v, _| assert_eq!(v.state.total_unread(), 0));
+        assert!(cx.debug_bounds("mark-all-read").is_none(), "nothing unread left");
+
+        view.update(cx, |v, cx| {
+            v.state.select_folder(trash);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let empty = center(cx, "empty-folder");
+        cx.simulate_click(empty, Modifiers::none());
+        assert!(!rec.take().contains(&Command::EmptyFolder(trash)), "the first click only asks");
+        cx.simulate_click(empty, Modifiers::none());
+        assert!(rec.take().contains(&Command::EmptyFolder(trash)));
+        view.read_with(cx, |v, _| assert!(v.state.messages.is_empty()));
+    }
+
+    #[gpui::test]
+    fn dragging_one_of_several_selected_rows_moves_them_all(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        let first = center(cx, "message-0");
+        let second = center(cx, "message-1");
+        cx.simulate_click(first, Modifiers::none());
+        cx.simulate_click(second, Modifiers::control());
+        let chosen = view.read_with(cx, |v, _| v.state.selection());
+        let archive = view.read_with(cx, |v, _| v.state.move_targets()[0].id);
+        let end = center(cx, "folder-Archive/2026");
+        cx.simulate_mouse_down(second, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Move { messages: chosen, to: archive }]);
     }
 
     #[gpui::test]
