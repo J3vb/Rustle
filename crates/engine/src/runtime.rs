@@ -16,7 +16,7 @@ use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
 
 use crate::EngineError;
-use crate::actions::{FlagChange, SessionPool};
+use crate::actions::{FlagChange, FolderEdit, SessionPool};
 use crate::backend::MailBackend;
 use crate::setup::AccountSetup;
 use crate::sync::{SyncOptions, SyncReport, sync_account, sync_some_folders};
@@ -46,6 +46,18 @@ pub enum Command {
     MarkFolderRead(FolderId),
     /// Delete everything in a Trash or Junk folder for good.
     EmptyFolder(FolderId),
+    /// Make a new folder, inside `parent` or at the top of the account.
+    CreateFolder {
+        account: AccountId,
+        parent: Option<FolderId>,
+        name: String,
+    },
+    RenameFolder {
+        folder: FolderId,
+        name: String,
+    },
+    /// Delete a folder; its mail goes to Trash first when the account has one.
+    DeleteFolder(FolderId),
     /// Sign in, check the login, save the account, then sync it.
     AddAccount {
         config: AccountConfig,
@@ -96,6 +108,11 @@ impl Command {
             Command::SetFlagsMany { messages, change } => format!("SetFlagsMany count={} {change:?}", messages.len()),
             Command::MarkFolderRead(f) => format!("MarkFolderRead folder={f}"),
             Command::EmptyFolder(f) => format!("EmptyFolder folder={f}"),
+            Command::CreateFolder { account, parent, .. } => {
+                format!("CreateFolder account={account} inside={}", parent.map_or("-".to_string(), |p| p.to_string()))
+            }
+            Command::RenameFolder { folder, .. } => format!("RenameFolder folder={folder}"),
+            Command::DeleteFolder(f) => format!("DeleteFolder folder={f}"),
             Command::AddAccount { .. } => "AddAccount".into(),
             Command::SignIn { account, .. } => format!("SignIn {account}"),
             Command::RemoveAccount(a) => format!("RemoveAccount {a}"),
@@ -218,6 +235,15 @@ pub enum Event {
     },
     /// A move or delete failed; the account is resynced so the messages come back.
     RelocateFailed {
+        error: String,
+    },
+    /// A folder was made, renamed or deleted on the server and in the store.
+    FolderEdited {
+        account: AccountId,
+        edit: FolderEdit,
+    },
+    /// The server (or a check before it) said no; nothing changed.
+    FolderEditFailed {
         error: String,
     },
     /// The pictures asked for with `FetchImages` are stored (or known not to load).
@@ -627,6 +653,27 @@ impl Engine {
                         }
                     });
                 }
+                Command::CreateFolder { account, parent, name } => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let result = me.pool.create_folder(account, parent, &name).await;
+                        me.after_folder_edit(result.map(|edit| (account, edit, None))).await;
+                    });
+                }
+                Command::RenameFolder { folder, name } => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let result = me.pool.rename_folder(folder, &name).await;
+                        me.after_folder_edit(result.map(|(account, edit)| (account, edit, None))).await;
+                    });
+                }
+                Command::DeleteFolder(folder) => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let result = me.pool.delete_folder(folder).await;
+                        me.after_folder_edit(result).await;
+                    });
+                }
                 Command::SetFlags { message, change } => {
                     let me = self.clone();
                     tokio::spawn(async move {
@@ -643,6 +690,23 @@ impl Engine {
                         }
                     });
                 }
+            }
+        }
+    }
+
+    async fn after_folder_edit(
+        self: Arc<Self>,
+        result: Result<(AccountId, FolderEdit, Option<FolderId>), crate::EngineError>,
+    ) {
+        match result {
+            Ok((account, edit, landed_in)) => {
+                let _ = self.events.send(Event::FolderEdited { account, edit }).await;
+                // Mail of a deleted folder went to Trash: show it there.
+                self.spawn_refresh(account, landed_in.into_iter().collect());
+            }
+            Err(e) => {
+                warn!(error = %e, "folder change failed");
+                let _ = self.events.send(Event::FolderEditFailed { error: e.to_string() }).await;
             }
         }
     }

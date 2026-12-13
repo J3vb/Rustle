@@ -14,7 +14,10 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, actions, div,
     prelude::FluentBuilder, px, uniform_list,
 };
-use rustle_domain::{AttachmentInfo, AuthKind, BodyLine, DraftId, MessageBody, MessageId, MessageSummary, SavedDraft};
+use rustle_domain::{
+    AccountId, AttachmentInfo, AuthKind, BodyLine, DraftId, FolderId, FolderRole, MessageBody, MessageId,
+    MessageSummary, SavedDraft,
+};
 use rustle_engine::Command;
 use rustle_storage::Store;
 use rustle_telemetry::{LogBuffer, LogEntry};
@@ -25,6 +28,7 @@ use crate::calendar_view::{CalendarView, OpenEventForm};
 use crate::compose::{ComposeEvent, ComposeView, Sender};
 use crate::compose_logic::{ComposeKind, seed};
 use crate::event_form::{EventForm, EventFormEvent};
+use crate::folder_dialog::{FolderAsk, FolderDialog, FolderDialogEvent};
 use crate::input::{Changed, TextInput};
 use crate::layout::{HANDLE, Layout, LayoutFile};
 use crate::link::EngineLink;
@@ -71,6 +75,40 @@ actions!(
 );
 
 const ACTIVITY_ROWS: usize = 400;
+
+/// A right-click menu: where it opened and what it is about.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ContextMenu {
+    at: gpui::Point<gpui::Pixels>,
+    about: MenuAbout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuAbout {
+    /// The selected messages.
+    Messages,
+    Folder(FolderId),
+    Account(AccountId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuItem {
+    Reply,
+    ReplyAll,
+    Forward,
+    ToggleRead,
+    ToggleFlag,
+    Archive,
+    Spam,
+    Move,
+    Delete,
+    MarkFolderRead(FolderId),
+    NewFolder(AccountId, Option<FolderId>),
+    RenameFolder(FolderId),
+    DeleteFolder(FolderId),
+    SyncAccount(AccountId),
+    AccountSettings(AccountId),
+}
 const TITLE_BAR_H: f32 = 36.0;
 const STATUS_BAR_H: f32 = 24.0;
 /// The window's title: the unread mail of all inboxes comes first, so it also shows on a narrow taskbar button.
@@ -284,6 +322,10 @@ pub struct MailView {
     settings_file: SettingsFile,
     settings_view: Option<Entity<SettingsView>>,
     _settings_sub: Option<Subscription>,
+    /// The right-click menu that is open.
+    menu: Option<ContextMenu>,
+    folder_dialog: Option<Entity<FolderDialog>>,
+    _folder_dialog_sub: Option<Subscription>,
     /// The newest mail of each "new mail" notice still worth a click, by the notice's tag.
     noticed: HashMap<String, rustle_domain::NewMail>,
     /// The unread count the window title shows now.
@@ -391,6 +433,9 @@ impl MailView {
             settings_file: SettingsFile::default(),
             settings_view: None,
             _settings_sub: None,
+            menu: None,
+            folder_dialog: None,
+            _folder_dialog_sub: None,
             noticed: HashMap::new(),
             title_unread: None,
         }
@@ -934,8 +979,194 @@ impl MailView {
     }
 
     /// Esc: close the move list; if none is open, go back from several selected rows to one.
+    fn open_menu(&mut self, at: gpui::Point<gpui::Pixels>, about: MenuAbout, cx: &mut Context<Self>) {
+        self.move_menu = false;
+        self.menu = Some(ContextMenu { at, about });
+        cx.notify();
+    }
+
+    /// Right-click on a message: the menu is about the selection. A row outside the
+    /// selection becomes the selection first.
+    fn row_menu(&mut self, ix: usize, at: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if !self.state.is_selected(ix) {
+            self.state.select_message(ix);
+            self.after_selection(None, cx);
+        }
+        self.open_menu(at, MenuAbout::Messages, cx);
+    }
+
+    /// The lines of a right-click menu: what each does, its test name and its text.
+    fn menu_items(&self, about: MenuAbout) -> Vec<(MenuItem, &'static str, &'static str)> {
+        let mut items = Vec::new();
+        match about {
+            MenuAbout::Messages => {
+                if self.state.selection_len() == 1 {
+                    items.push((MenuItem::Reply, "menu-reply", "Reply"));
+                    items.push((MenuItem::ReplyAll, "menu-reply-all", "Reply all"));
+                    items.push((MenuItem::Forward, "menu-forward", "Forward"));
+                }
+                let all_read = self.state.selection_all(|m| m.flags.seen);
+                let all_flagged = self.state.selection_all(|m| m.flags.flagged);
+                items.push((MenuItem::ToggleRead, "menu-read", if all_read { "Mark unread" } else { "Mark read" }));
+                items.push((MenuItem::ToggleFlag, "menu-flag", if all_flagged { "Unflag" } else { "Flag" }));
+                if self.state.archive_target().is_some() {
+                    items.push((MenuItem::Archive, "menu-archive", "Archive"));
+                }
+                match self.state.spam_action() {
+                    Some(SpamAction::Spam(_)) => items.push((MenuItem::Spam, "menu-spam", "Spam")),
+                    Some(SpamAction::NotSpam(_)) => items.push((MenuItem::Spam, "menu-spam", "Not spam")),
+                    None => {}
+                }
+                items.push((MenuItem::Move, "menu-move", "Move to…"));
+                items.push((MenuItem::Delete, "menu-delete", "Delete"));
+            }
+            MenuAbout::Folder(id) => {
+                let Some(f) = self.state.folder(id) else { return items };
+                if f.selectable && f.unread > 0 {
+                    items.push((MenuItem::MarkFolderRead(id), "menu-mark-all-read", "Mark all read"));
+                }
+                items.push((MenuItem::NewFolder(f.account_id, Some(id)), "menu-new-folder", "New folder inside…"));
+                // Inbox, Sent, Trash and the like belong to the mail account.
+                if f.role.is_none() {
+                    items.push((MenuItem::RenameFolder(id), "menu-rename-folder", "Rename…"));
+                    items.push((MenuItem::DeleteFolder(id), "menu-delete-folder", "Delete…"));
+                }
+            }
+            MenuAbout::Account(id) => {
+                items.push((MenuItem::NewFolder(id, None), "menu-new-folder", "New folder…"));
+                items.push((MenuItem::SyncAccount(id), "menu-sync", "Sync now"));
+                items.push((MenuItem::AccountSettings(id), "menu-account", "Account and signature…"));
+            }
+        }
+        items
+    }
+
+    fn run_menu_item(&mut self, item: MenuItem, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        match item {
+            MenuItem::Reply => self.start_compose(ComposeKind::Reply, cx),
+            MenuItem::ReplyAll => self.start_compose(ComposeKind::ReplyAll, cx),
+            MenuItem::Forward => self.start_compose(ComposeKind::Forward, cx),
+            MenuItem::ToggleRead => self.toggle_read(&ToggleRead, window, cx),
+            MenuItem::ToggleFlag => self.toggle_flag(&ToggleFlag, window, cx),
+            MenuItem::Archive => self.archive_message(&ArchiveMessage, window, cx),
+            MenuItem::Spam => self.toggle_spam(cx),
+            MenuItem::Move => self.move_menu = true,
+            MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
+            MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
+            MenuItem::NewFolder(account, parent) => {
+                let parent = parent.and_then(|id| self.state.folder(id)).map(|f| (f.id, f.display_name()));
+                self.ask_folder(FolderAsk::New { account, parent }, cx);
+            }
+            MenuItem::RenameFolder(folder) => {
+                if let Some(f) = self.state.folder(folder) {
+                    self.ask_folder(FolderAsk::Rename { folder, name: f.display_name() }, cx);
+                }
+            }
+            MenuItem::DeleteFolder(folder) => {
+                if let Some(f) = self.state.folder(folder) {
+                    let ask = FolderAsk::Delete { folder, name: f.display_name(), to_trash: self.goes_to_trash(f) };
+                    self.ask_folder(ask, cx);
+                }
+            }
+            MenuItem::SyncAccount(account) => self.engine.send(Command::SyncAccount(account)),
+            MenuItem::AccountSettings(account) => self.open_account(account, cx),
+        }
+        cx.notify();
+    }
+
+    /// Does mail of this folder go to Trash when the folder is deleted? Not when the
+    /// account has no Trash, or the folder already sits inside it.
+    fn goes_to_trash(&self, folder: &rustle_domain::Folder) -> bool {
+        let Some(tree) = self.state.accounts.iter().find(|t| t.account.id == folder.account_id) else { return false };
+        tree.folders.iter().find(|f| f.role == Some(FolderRole::Trash)).is_some_and(|trash| {
+            let delimiter = trash.delimiter.clone().unwrap_or_default();
+            delimiter.is_empty() || !folder.path.starts_with(&format!("{}{delimiter}", trash.path))
+        })
+    }
+
+    fn ask_folder(&mut self, ask: FolderAsk, cx: &mut Context<Self>) {
+        if self.folder_dialog.is_some() || self.form.is_some() || self.settings_view.is_some() {
+            return;
+        }
+        let dialog = cx.new(|cx| FolderDialog::new(ask, cx));
+        self._folder_dialog_sub = Some(cx.subscribe(&dialog, |this: &mut Self, _, ev: &FolderDialogEvent, cx| {
+            if let FolderDialogEvent::Do(command) = ev {
+                this.engine.send(command.as_ref().clone());
+            }
+            this.close_folder_dialog(cx);
+        }));
+        self.pending_focus = Some(dialog.read(cx).first_field(cx));
+        self.folder_dialog = Some(dialog);
+        cx.notify();
+    }
+
+    fn close_folder_dialog(&mut self, cx: &mut Context<Self>) {
+        self.folder_dialog = None;
+        self._folder_dialog_sub = None;
+        self.pending_focus = Some(self.focus.clone());
+        cx.notify();
+    }
+
+    fn render_menu(&self, menu: ContextMenu, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = div()
+            .id("context-menu")
+            .debug_selector(|| "context-menu".into())
+            .occlude()
+            .flex()
+            .flex_col()
+            .min_w(scaled(190.))
+            .p_1()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(Theme::input_border())
+            .bg(Theme::bar())
+            .shadow_lg()
+            .text_sm();
+        for (item, name, text) in self.menu_items(menu.about) {
+            list = list.child(
+                div()
+                    .id(name)
+                    .debug_selector(move || name.to_string())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(scaled(26.))
+                    .px_2()
+                    .rounded(px(3.))
+                    .cursor_pointer()
+                    .text_color(Theme::text())
+                    .hover(|s| s.bg(Theme::hover()))
+                    .child(text)
+                    .on_click(cx.listener(move |this, _, window, cx| this.run_menu_item(item, window, cx))),
+            );
+        }
+        let close = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+            this.menu = None;
+            cx.notify();
+        });
+        div()
+            .id("menu-backdrop")
+            .debug_selector(|| "menu-backdrop".into())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, close)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                    this.menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(gpui::anchored().position(menu.at).snap_to_window_with_margin(px(8.)).child(list))
+    }
+
     fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
-        if self.move_menu {
+        if self.menu.take().is_some() {
+            cx.notify();
+        } else if self.move_menu {
             self.move_menu = false;
             cx.notify();
         } else if self.text_sel.take().is_some() {
@@ -1362,6 +1593,12 @@ impl MailView {
                     .rounded(px(3.))
                     .hover(|s| s.bg(Theme::hover()))
                     .on_click(cx.listener(move |this, _, _, cx| this.open_account(account_id, cx)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            this.open_menu(ev.position, MenuAbout::Account(account_id), cx)
+                        }),
+                    )
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -1405,6 +1642,12 @@ impl MailView {
                                 this.drop_on_folder(d, id, cx)
                             }
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                this.open_menu(ev.position, MenuAbout::Folder(id), cx)
+                            }),
+                        )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if !selectable {
                                 return;
@@ -1580,6 +1823,12 @@ impl MailView {
                                         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                                             this.click_row(ix, ev.modifiers(), window, cx);
                                         }))
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                                this.row_menu(ix, ev.position, window, cx)
+                                            }),
+                                        )
                                 })
                                 .collect()
                         }),
@@ -2783,6 +3032,22 @@ impl Render for MailView {
             .font_family(self.font_family())
             .text_color(Theme::text())
             .child(main)
+            .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
+            .when_some(self.folder_dialog.clone(), |d, dialog| {
+                d.child(
+                    div()
+                        .id("folder-dialog-overlay")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_4()
+                        .bg(gpui::hsla(0., 0., 0., 0.55))
+                        .child(dialog),
+                )
+            })
             .when_some(self.settings_view.clone(), |d, view| {
                 d.child(
                     div()
@@ -2905,6 +3170,7 @@ mod tests {
             cx.bind_keys(crate::compose::key_bindings());
             cx.bind_keys(crate::textarea::key_bindings());
             cx.bind_keys(crate::settings_view::key_bindings());
+            cx.bind_keys(crate::folder_dialog::key_bindings());
         });
         let (view, cx) =
             cx.add_window_view(move |_, cx| MailView::new(store, link, LogBuffer::new(50), LayoutFile::default(), cx));
@@ -5034,5 +5300,209 @@ mod tests {
         view.read_with(cx, |v, _| {
             assert_eq!(v.state.status, Status::Ok(format!("Saved {}", target.display())));
         });
+    }
+
+    fn right_click(cx: &mut VisualTestContext, selector: &'static str) {
+        let at = center(cx, selector);
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn drawn(cx: &mut VisualTestContext, selectors: &[&'static str]) -> Vec<&'static str> {
+        selectors.iter().copied().filter(|s| cx.debug_bounds(s).is_some()).collect()
+    }
+
+    /// Review finding: there were no right-click menus.
+    #[gpui::test]
+    fn right_click_on_a_message_selects_it_and_offers_what_can_be_done(cx: &mut TestAppContext) {
+        let (store, _, archive, _) = store_with_archive_and_junk();
+        let (view, rec, cx) = open_with(cx, store);
+        assert!(cx.debug_bounds("context-menu").is_none());
+        right_click(cx, "message-2");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(2)));
+        let all = [
+            "menu-reply",
+            "menu-reply-all",
+            "menu-forward",
+            "menu-read",
+            "menu-flag",
+            "menu-archive",
+            "menu-spam",
+            "menu-move",
+            "menu-delete",
+        ];
+        assert_eq!(drawn(cx, &all), all);
+        rec.take();
+
+        let id = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
+        pick(cx, "menu-archive");
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Move { messages: vec![id], to: archive }]);
+        assert!(cx.debug_bounds("context-menu").is_none(), "the menu closes after a choice");
+
+        // "Move to…" opens the folder list.
+        right_click(cx, "message-0");
+        pick(cx, "menu-move");
+        view.read_with(cx, |v, _| assert!(v.move_menu && v.menu.is_none()));
+    }
+
+    #[gpui::test]
+    fn right_click_inside_a_selection_keeps_it_and_acts_on_all_of_it(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        let first = center(cx, "message-0");
+        cx.simulate_click(first, Modifiers::none());
+        let third = center(cx, "message-2");
+        cx.simulate_click(third, Modifiers::shift());
+        right_click(cx, "message-1");
+        let ids = view.read_with(cx, |v, _| v.state.selection());
+        assert_eq!(ids.len(), 3);
+        assert_eq!(
+            drawn(
+                cx,
+                &["menu-reply", "menu-forward", "menu-read", "menu-flag", "menu-archive", "menu-spam", "menu-delete"]
+            ),
+            ["menu-read", "menu-flag", "menu-delete"],
+            "no reply for several messages, and this account has no Archive or Junk folder"
+        );
+        rec.take();
+        pick(cx, "menu-flag");
+        let sent = rec.take();
+        assert!(
+            sent.iter().any(|c| matches!(c, Command::SetFlagsMany { messages, .. } if *messages == ids)),
+            "{sent:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_menu_closes_with_esc_or_a_click_next_to_it_and_stays_inside_the_window(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        right_click(cx, "message-0");
+        rec.take();
+        cx.simulate_keystrokes("escape");
+        assert!(cx.debug_bounds("context-menu").is_none());
+
+        right_click(cx, "message-0");
+        let menu = cx.debug_bounds("context-menu").unwrap();
+        let beside = gpui::point(menu.right() + px(40.), menu.bottom() + px(40.));
+        cx.simulate_click(beside, Modifiers::none());
+        assert!(cx.debug_bounds("context-menu").is_none());
+        assert!(rec.take().is_empty(), "closing a menu does nothing else");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0), "and the click went nowhere"));
+
+        // Opened at the very bottom, the menu moves up so every line can be reached.
+        let window = cx.update(|window, _| window.viewport_size());
+        let lowest = (0..30usize)
+            .rev()
+            .find_map(|ix| {
+                let row = cx.debug_bounds(Box::leak(format!("message-{ix}").into_boxed_str()))?;
+                (row.bottom() <= window.height).then_some(row)
+            })
+            .expect("some row is on screen");
+        let at = gpui::point(lowest.center().x, lowest.bottom() - px(2.));
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        cx.run_until_parked();
+        let menu = cx.debug_bounds("context-menu").expect("menu drawn");
+        assert!(menu.bottom() <= window.height && menu.right() <= window.width, "{menu:?} in {window:?}");
+    }
+
+    fn asked(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext) -> Option<FolderAsk> {
+        view.read_with(cx, |v, cx| v.folder_dialog.as_ref().map(|d| d.read(cx).ask().clone()))
+    }
+
+    /// Review finding: folders could not be made, renamed or deleted from Rustle.
+    #[gpui::test]
+    fn right_click_on_a_folder_makes_renames_and_deletes_folders(cx: &mut TestAppContext) {
+        let store = store_with_mail_and_trash();
+        let acc = store.list_accounts().unwrap()[0].id;
+        let folders = store.list_folders(acc).unwrap();
+        let id = |path: &str| folders.iter().find(|f| f.path == path).unwrap().id;
+        let (inbox, old) = (id("INBOX"), id("Archive/2026"));
+        let (view, rec, cx) = open_with(cx, store);
+        rec.take();
+        let folder_items = ["menu-mark-all-read", "menu-new-folder", "menu-rename-folder", "menu-delete-folder"];
+
+        // The Inbox belongs to the mail account: no rename, no delete.
+        right_click(cx, "folder-INBOX");
+        assert_eq!(drawn(cx, &folder_items), ["menu-mark-all-read", "menu-new-folder"]);
+        pick(cx, "menu-mark-all-read");
+        assert_eq!(rec.take(), vec![Command::MarkFolderRead(inbox)]);
+
+        // New folder inside the Inbox. An empty name is not sent.
+        right_click(cx, "folder-INBOX");
+        pick(cx, "menu-new-folder");
+        assert_eq!(asked(&view, cx), Some(FolderAsk::New { account: acc, parent: Some((inbox, "INBOX".into())) }));
+        cx.simulate_keystrokes("enter");
+        assert!(cx.debug_bounds("folder-dialog-problem").is_some());
+        assert!(rec.take().is_empty());
+        cx.simulate_input("Bills");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(rec.take(), vec![Command::CreateFolder { account: acc, parent: Some(inbox), name: "Bills".into() }]);
+        assert!(cx.debug_bounds("folder-dialog").is_none());
+
+        // Rename: the old name is filled in and marked, so typing replaces it.
+        right_click(cx, "folder-Archive/2026");
+        assert_eq!(drawn(cx, &folder_items), ["menu-new-folder", "menu-rename-folder", "menu-delete-folder"]);
+        pick(cx, "menu-rename-folder");
+        let typed = view.read_with(cx, |v, cx| v.folder_dialog.as_ref().unwrap().read(cx).typed(cx));
+        assert_eq!(typed, "2026");
+        cx.simulate_input("Last year");
+        pick(cx, "folder-dialog-ok");
+        assert_eq!(rec.take(), vec![Command::RenameFolder { folder: old, name: "Last year".into() }]);
+
+        // Delete asks first and says where the mail goes.
+        right_click(cx, "folder-Archive/2026");
+        pick(cx, "menu-delete-folder");
+        assert_eq!(asked(&view, cx), Some(FolderAsk::Delete { folder: old, name: "2026".into(), to_trash: true }));
+        pick(cx, "folder-dialog-cancel");
+        assert!(rec.take().is_empty() && cx.debug_bounds("folder-dialog").is_none());
+        right_click(cx, "folder-Archive/2026");
+        pick(cx, "menu-delete-folder");
+        cx.simulate_keystrokes("escape");
+        assert!(rec.take().is_empty() && cx.debug_bounds("folder-dialog").is_none(), "Esc cancels too");
+        right_click(cx, "folder-Archive/2026");
+        pick(cx, "menu-delete-folder");
+        pick(cx, "folder-dialog-ok");
+        assert_eq!(rec.take(), vec![Command::DeleteFolder(old)]);
+
+        // What the engine answers shows in the sidebar and the status line.
+        view.read_with(cx, |v, _| v.state.store().remove_folder(old).unwrap());
+        let edit = rustle_engine::FolderEdit::Deleted { name: "2026".into(), messages: 0, to_trash: true };
+        rec.events.try_send(Event::FolderEdited { account: acc, edit }).unwrap();
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("folder-Archive/2026").is_none());
+        view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Folder \"2026\" deleted".into())));
+    }
+
+    #[gpui::test]
+    fn without_a_trash_deleting_a_folder_warns_that_its_mail_is_gone_for_good(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        right_click(cx, "folder-Archive/2026");
+        pick(cx, "menu-delete-folder");
+        assert!(matches!(asked(&view, cx), Some(FolderAsk::Delete { to_trash: false, .. })));
+    }
+
+    #[gpui::test]
+    fn right_click_on_an_account_offers_a_new_folder_and_a_sync(cx: &mut TestAppContext) {
+        let store = store_with_mail();
+        let acc = store.list_accounts().unwrap()[0].id;
+        let (view, rec, cx) = open_with(cx, store);
+        rec.take();
+        let name: &'static str = Box::leak(format!("account-{}", acc.0).into_boxed_str());
+        right_click(cx, name);
+        assert_eq!(drawn(cx, &["menu-new-folder", "menu-sync", "menu-account"]).len(), 3);
+        pick(cx, "menu-sync");
+        assert_eq!(rec.take(), vec![Command::SyncAccount(acc)]);
+
+        right_click(cx, name);
+        pick(cx, "menu-new-folder");
+        assert_eq!(asked(&view, cx), Some(FolderAsk::New { account: acc, parent: None }));
+        cx.simulate_input("Projects");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(rec.take(), vec![Command::CreateFolder { account: acc, parent: None, name: "Projects".into() }]);
+
+        // After the dialog the keyboard works in the list again.
+        cx.simulate_keystrokes("down");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
     }
 }

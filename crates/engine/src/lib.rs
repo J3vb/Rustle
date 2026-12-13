@@ -16,7 +16,7 @@ pub mod sync;
 pub mod update;
 pub mod watch;
 
-pub use actions::{BulkFlagReport, FlagChange, MAX_ATTACHMENTS, SessionPool};
+pub use actions::{BulkFlagReport, FlagChange, FolderEdit, MAX_ATTACHMENTS, SessionPool};
 pub use backend::{ImapBackend, MailBackend, MailSession};
 pub use calendar::EventDraft;
 pub use runtime::{Command, Engine, EngineConfig, EngineHandle, Event};

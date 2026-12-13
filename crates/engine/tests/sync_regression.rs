@@ -854,6 +854,255 @@ async fn emptying_trash_deletes_everything_also_mail_never_downloaded() {
     assert_eq!(s.store.count_messages(trash.id).unwrap(), 0);
 }
 
+fn folder_paths(s: &Setup) -> Vec<String> {
+    let mut paths: Vec<String> = s.store.list_folders(s.account.id).unwrap().into_iter().map(|f| f.path).collect();
+    paths.sort();
+    paths
+}
+
+fn folder_id(s: &Setup, path: &str) -> rustle_domain::FolderId {
+    s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == path).unwrap().id
+}
+
+/// Review finding: folders could not be made, renamed or deleted from Rustle.
+#[tokio::test]
+async fn a_new_folder_is_made_on_the_server_at_the_top_or_inside_another() {
+    use rustle_engine::FolderEdit;
+    let s = setup();
+    s.sync().await;
+    let pool = s.pool();
+
+    let made = pool.create_folder(s.account.id, None, "  Invoices ").await.unwrap();
+    let FolderEdit::Created { folder: invoices, name } = made else { panic!("{made:?}") };
+    assert_eq!(name, "Invoices", "spaces around the name are dropped");
+    assert!(s.server.has_folder("Invoices"));
+    assert_eq!(folder_paths(&s), ["INBOX", "Invoices", "Sent"], "shown at once, before any sync");
+
+    // Inside another folder, with letters IMAP has to pack.
+    pool.create_folder(s.account.id, Some(invoices), "Privé & werk").await.unwrap();
+    assert!(s.server.has_folder("Invoices/Priv&AOk- &- werk"));
+    let inside = s.store.folder(folder_id(&s, "Invoices/Priv&AOk- &- werk")).unwrap();
+    assert_eq!((inside.display_name().as_str(), inside.depth()), ("Privé & werk", 1));
+
+    // A sync afterwards agrees with what was stored.
+    s.sync().await;
+    assert_eq!(folder_paths(&s), ["INBOX", "Invoices", "Invoices/Priv&AOk- &- werk", "Sent"]);
+    assert_eq!(folder_id(&s, "Invoices"), invoices, "still the same folder");
+}
+
+#[tokio::test]
+async fn folder_names_that_cannot_work_are_refused_before_the_server_is_asked() {
+    let s = setup();
+    s.sync().await;
+    let pool = s.pool();
+    let connects = s.server.connect_count();
+    for (name, why) in [
+        ("", "Type a name"),
+        ("   ", "Type a name"),
+        ("a/b", "cannot contain \"/\""),
+        ("50%", "cannot contain % or *"),
+        ("Sent", "already a folder"),
+        ("inbox", "already a folder"),
+    ] {
+        let error = pool.create_folder(s.account.id, None, name).await.unwrap_err().to_string();
+        assert!(error.contains(why), "{name:?} gave: {error}");
+    }
+    let long = "x".repeat(81);
+    assert!(pool.create_folder(s.account.id, None, &long).await.unwrap_err().to_string().contains("too long"));
+    assert_eq!(s.server.connect_count(), connects, "the server was never asked");
+    assert_eq!(folder_paths(&s), ["INBOX", "Sent"]);
+
+    // The server saying no changes nothing here either.
+    s.server.fail_actions(true);
+    assert!(pool.create_folder(s.account.id, None, "Work").await.is_err());
+    assert_eq!(folder_paths(&s), ["INBOX", "Sent"]);
+}
+
+/// Some servers keep all folders inside the Inbox; a new "top" folder has to go there too.
+#[tokio::test]
+async fn on_a_server_with_everything_inside_the_inbox_new_folders_go_there() {
+    let s = setup();
+    s.server.remove_folder("Sent");
+    s.server.add_folder("INBOX/Sent", Some(FolderRole::Sent));
+    s.sync().await;
+    s.pool().create_folder(s.account.id, None, "Work").await.unwrap();
+    assert!(s.server.has_folder("INBOX/Work"));
+    assert_eq!(folder_paths(&s), ["INBOX", "INBOX/Sent", "INBOX/Work"]);
+}
+
+#[tokio::test]
+async fn renaming_a_folder_keeps_its_mail_and_moves_its_subfolders_along() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    s.server.add_folder("Work/2026", None);
+    s.server.add_folder("Workshop", None);
+    s.server.deliver("Work", "Plan", "a@example.com", 100);
+    s.server.deliver("Work/2026", "Budget", "a@example.com", 200);
+    s.sync().await;
+    let (work, sub) = (folder_id(&s, "Work"), folder_id(&s, "Work/2026"));
+    let plan = s.store.list_messages(work, 10, 0).unwrap().remove(0);
+    s.store.save_body(plan.id, b"downloaded").unwrap();
+    s.server.take_headers_fetched();
+
+    let (account, edit) = s.pool().rename_folder(work, "Clients").await.unwrap();
+    assert_eq!(account, s.account.id);
+    assert_eq!(edit, rustle_engine::FolderEdit::Renamed { folder: work, name: "Clients".into() });
+    assert!(s.server.has_folder("Clients") && s.server.has_folder("Clients/2026") && !s.server.has_folder("Work"));
+    assert_eq!(folder_paths(&s), ["Clients", "Clients/2026", "INBOX", "Sent", "Workshop"], "Workshop only looks alike");
+    assert_eq!((folder_id(&s, "Clients"), folder_id(&s, "Clients/2026")), (work, sub), "the same folders, renamed");
+
+    // Nothing is downloaded again: the mail and its text are still here.
+    s.sync().await;
+    assert_eq!(s.server.take_headers_fetched(), 0);
+    assert_eq!(s.store.list_messages(work, 10, 0).unwrap()[0].id, plan.id);
+    assert!(s.store.get_body(plan.id).unwrap().is_some());
+    assert_eq!(s.store.count_messages(sub).unwrap(), 1);
+
+    // A subfolder keeps its place when renamed.
+    s.pool().rename_folder(sub, "Last year").await.unwrap();
+    assert!(s.server.has_folder("Clients/Last year"));
+    // The same name again is fine and asks nothing.
+    s.pool().rename_folder(sub, "Last year").await.unwrap();
+}
+
+#[tokio::test]
+async fn folders_of_the_mail_account_and_taken_names_cannot_be_renamed_to() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    s.server.add_folder("Home", None);
+    s.sync().await;
+    let pool = s.pool();
+    let inbox = pool.rename_folder(s.inbox().id, "Mail").await.unwrap_err().to_string();
+    assert!(inbox.contains("cannot be renamed"), "{inbox}");
+    let taken = pool.rename_folder(folder_id(&s, "Work"), "Home").await.unwrap_err().to_string();
+    assert!(taken.contains("already a folder"), "{taken}");
+    assert!(pool.rename_folder(folder_id(&s, "Work"), " ").await.is_err());
+    assert_eq!(folder_paths(&s), ["Home", "INBOX", "Sent", "Work"]);
+    assert!(s.server.has_folder("Work") && s.server.has_folder("INBOX"));
+}
+
+#[tokio::test]
+async fn deleting_a_folder_puts_its_mail_in_trash_first() {
+    use rustle_engine::FolderEdit;
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Old", None);
+    for i in 0..5 {
+        s.server.deliver("Old", &format!("o{i}"), "a@example.com", i);
+    }
+    // Only the newest two are stored here; the folder on the server holds five.
+    s.sync_with(&SyncOptions { initial_window: 2, ..Default::default() }).await;
+    let (old, trash) = (folder_id(&s, "Old"), folder_id(&s, "Trash"));
+
+    let (account, edit, landed) = s.pool().delete_folder(old).await.unwrap();
+    assert_eq!(account, s.account.id);
+    assert_eq!(edit, FolderEdit::Deleted { name: "Old".into(), messages: 5, to_trash: true });
+    assert_eq!(landed, Some(trash), "Trash needs a look");
+    assert!(!s.server.has_folder("Old"));
+    assert_eq!(s.server.uids("Trash").len(), 5, "all of it, also mail never downloaded");
+    assert_eq!(folder_paths(&s), ["INBOX", "Sent", "Trash"]);
+    s.sync().await;
+    assert_eq!(s.store.count_messages(trash).unwrap(), 5);
+}
+
+#[tokio::test]
+async fn deleting_a_folder_without_a_trash_deletes_its_mail_for_good() {
+    use rustle_engine::FolderEdit;
+    let s = setup();
+    s.server.add_folder("Old", None);
+    s.server.add_folder("Empty", None);
+    s.server.deliver("Old", "bye", "a@example.com", 1);
+    s.sync().await;
+    let (_, edit, landed) = s.pool().delete_folder(folder_id(&s, "Old")).await.unwrap();
+    assert_eq!(edit, FolderEdit::Deleted { name: "Old".into(), messages: 1, to_trash: false });
+    assert_eq!(landed, None);
+    let (_, edit, landed) = s.pool().delete_folder(folder_id(&s, "Empty")).await.unwrap();
+    assert_eq!(edit, FolderEdit::Deleted { name: "Empty".into(), messages: 0, to_trash: false });
+    assert_eq!(landed, None);
+    assert_eq!(folder_paths(&s), ["INBOX", "Sent"]);
+}
+
+#[tokio::test]
+async fn folders_that_must_stay_are_not_deleted() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Work", None);
+    s.server.add_folder("Work/2026", None);
+    s.server.add_folder("Gone", None);
+    s.server.deliver("Gone", "still here", "a@example.com", 1);
+    s.sync().await;
+    let pool = s.pool();
+    for path in ["INBOX", "Sent", "Trash"] {
+        let error = pool.delete_folder(folder_id(&s, path)).await.unwrap_err().to_string();
+        assert!(error.contains("cannot be deleted"), "{path}: {error}");
+    }
+    let parent = pool.delete_folder(folder_id(&s, "Work")).await.unwrap_err().to_string();
+    assert!(parent.contains("folders inside it first"), "{parent}");
+
+    // The server refusing leaves the folder and its mail where they were.
+    s.server.fail_actions(true);
+    assert!(pool.delete_folder(folder_id(&s, "Gone")).await.is_err());
+    s.server.fail_actions(false);
+    assert_eq!(folder_paths(&s), ["Gone", "INBOX", "Sent", "Trash", "Work", "Work/2026"]);
+    assert_eq!(s.server.uids("Gone").len(), 1);
+    assert!(s.server.uids("Trash").is_empty());
+}
+
+#[test]
+fn engine_makes_renames_and_deletes_folders_on_command() {
+    use rustle_engine::FolderEdit;
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(s.sync());
+    let handle = Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+        watch: None,
+    });
+    let account = s.account.id;
+
+    handle.send(Command::CreateFolder { account, parent: None, name: "Work".into() });
+    let work = folder_id_when_there(&s, "Work");
+    assert_eq!(
+        next_events(&handle, 1),
+        vec![Event::FolderEdited { account, edit: FolderEdit::Created { folder: work, name: "Work".into() } }]
+    );
+    handle.send(Command::RenameFolder { folder: work, name: "Clients".into() });
+    assert_eq!(
+        next_events(&handle, 1),
+        vec![Event::FolderEdited { account, edit: FolderEdit::Renamed { folder: work, name: "Clients".into() } }]
+    );
+    handle.send(Command::RenameFolder { folder: s.inbox().id, name: "Mail".into() });
+    let events = next_events(&handle, 1);
+    assert!(
+        matches!(&events[0], Event::FolderEditFailed { error } if error.contains("cannot be renamed")),
+        "{events:?}"
+    );
+
+    // Deleting a folder with mail: the mail shows up in Trash without a manual sync.
+    s.server.deliver("Clients", "Offer", "a@example.com", 100);
+    handle.send(Command::DeleteFolder(work));
+    let events = events_until(&handle, |e| matches!(e, Event::FoldersRefreshed { .. }));
+    let deleted = FolderEdit::Deleted { name: "Clients".into(), messages: 1, to_trash: true };
+    assert!(events.contains(&Event::FolderEdited { account, edit: deleted }), "{events:?}");
+    assert_eq!(s.store.count_messages(folder_id(&s, "Trash")).unwrap(), 1);
+    assert!(!s.server.has_folder("Clients"));
+    handle.shutdown();
+}
+
+/// The id of a folder the engine is about to store.
+fn folder_id_when_there(s: &Setup, path: &str) -> rustle_domain::FolderId {
+    wait_until("the folder is stored", || s.store.list_folders(s.account.id).unwrap().iter().any(|f| f.path == path));
+    folder_id(s, path)
+}
+
 #[tokio::test]
 async fn only_trash_and_junk_can_be_emptied() {
     let s = setup();
