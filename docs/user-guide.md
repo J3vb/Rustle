@@ -138,6 +138,15 @@ Open it with the **Settings** button at the top, or Ctrl+,. Every choice applies
 - **New mail**: show a notification or not.
 - **Message list**: one row per conversation (the standard) or one row per mail.
 - **Pictures from the web**: ask first (the standard) or always show. **Forget trusted senders** empties the list of senders you chose "Always show" for.
+- **Unlock password**: set, change or remove the password Rustle asks for at start (see below).
+
+## Your mail on this PC is encrypted
+
+Everything Rustle keeps on your PC (mail, pictures, attachments, the search index, drafts and the outbox) is in one encrypted file. Its key is kept in Windows Credential Manager. A stolen laptop or a copied Rustle folder shows nothing readable. An older Rustle's unencrypted file is converted on the first start, then overwritten and deleted.
+
+Without an unlock password, anyone who can sign in to your Windows account can open Rustle. With one (Settings → **Unlock password**), Rustle asks for it every time it starts. Pick at least 8 characters; a short sentence works well. There is no way to get a forgotten password back: **Start fresh** on the unlock screen keeps the old file aside and downloads your mail again, but drafts and unsent mail that were only on this PC are lost.
+
+What it does not stop: a program spying on you while Rustle is open and unlocked. More in [SECURITY.md](../SECURITY.md).
 
 ## Updates
 

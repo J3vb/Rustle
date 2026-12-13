@@ -6,12 +6,14 @@
 mod calendars;
 mod contacts;
 mod drafts;
+pub mod encrypt;
 mod invites;
 mod migrations;
 mod outbox;
 pub mod paths;
 mod reminders;
 mod threads;
+pub mod vault;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -28,6 +30,10 @@ pub use contacts::Person;
 pub use invites::InviteAnswer;
 pub use migrations::MIGRATIONS;
 pub use outbox::INTERRUPTED as OUTBOX_INTERRUPTED;
+pub use vault::{DbKey, KeySlot, Lock, MemorySlot, Vault, VaultError};
+
+// SQLCipher calls AWS-LC for its AES through this crate (see .cargo/config.toml).
+use aws_lc_sqlcipher as _;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -37,6 +43,11 @@ pub enum StoreError {
     Corrupt { column: &'static str, value: String },
     #[error("not found: {0}")]
     NotFound(String),
+    /// The file is not a database this key opens: another key, or not a database at all.
+    #[error("the database cannot be opened with this key")]
+    WrongKey,
+    #[error("file error: {0}")]
+    Io(String),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -54,15 +65,41 @@ pub struct Store {
 }
 
 impl Store {
+    /// Open (or create) the encrypted database. An old unencrypted one is
+    /// encrypted first, and its plain file overwritten and deleted.
     #[instrument(skip_all, fields(path = %path.as_ref().display()))]
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        if let Some(parent) = path.as_ref().parent() {
+    pub fn open(path: impl AsRef<Path>, key: &DbKey) -> Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let conn = Connection::open(path.as_ref())?;
+        encrypt::prepare(path, key)?;
+        let conn = Self::open_raw(path, key)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         Self::init(conn)
+    }
+
+    /// A connection with the key set and checked, nothing else.
+    pub(crate) fn open_raw(path: &Path, key: &DbKey) -> Result<Connection> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(&format!("PRAGMA key = {};", key.sql_literal().as_str()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        match conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)) {
+            Ok(_) => Ok(conn),
+            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::NotADatabase => {
+                tracing::warn!("database refused the key");
+                Err(StoreError::WrongKey)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// True when the open database is encrypted (SQLCipher reports a cipher).
+    pub fn is_encrypted(&self) -> Result<bool> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("PRAGMA cipher_status")?;
+        let status: Option<String> = stmt.query_row([], |r| r.get(0)).optional()?;
+        Ok(status.as_deref() == Some("1"))
     }
 
     pub fn open_in_memory() -> Result<Self> {

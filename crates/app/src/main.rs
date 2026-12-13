@@ -23,6 +23,7 @@ mod installer;
 mod invite;
 mod layout;
 mod link;
+mod lock;
 mod notify;
 mod pdf;
 mod reminders;
@@ -43,17 +44,18 @@ use anyhow::Result;
 use gpui::prelude::*;
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use rustle_accounts::{
-    BrowserAuthorizer, FakeAuthorizer, KeyringSecrets, MemorySecrets, OAuthClients, SecretKind, SecretStore,
-    StoredCredentials, preset,
+    BrowserAuthorizer, FakeAuthorizer, KeyringKeySlot, KeyringSecrets, MemorySecrets, OAuthClients, SecretKind,
+    SecretStore, StoredCredentials, preset,
 };
 use rustle_domain::Provider;
 use rustle_engine::fake::FakeBackend;
 use rustle_engine::{Command, Engine, EngineConfig, ImapBackend, SyncOptions};
-use rustle_storage::Store;
 use rustle_storage::paths::AppPaths;
-use rustle_telemetry::TelemetryOptions;
+use rustle_storage::{DbKey, KeySlot, Store, StoreError, Vault};
+use rustle_telemetry::{LogBuffer, TelemetryOptions};
 
 use crate::layout::LayoutFile;
+use crate::lock::{Security, UnlockEvent, UnlockMode, UnlockView};
 use crate::settings::SettingsFile;
 use crate::view::{MailView, Quit, key_bindings};
 
@@ -68,15 +70,9 @@ fn main() -> Result<()> {
     });
     tracing::info!(demo, db = %paths.db_path().display(), "starting Rustle");
 
-    let settings_file = SettingsFile(Some(paths.config_dir.join("settings.json")));
-    let (store, mut engine_cfg) = if demo { demo_setup()? } else { real_setup(&paths)? };
-    if !demo {
-        engine_cfg.sync_interval = settings_file.load().sync_interval();
-    }
-    let engine = Engine::start(engine_cfg);
-    engine.send(Command::SyncAll);
+    let slot: Arc<dyn KeySlot> = Arc::new(KeyringKeySlot);
+    let start = if demo { Start::Ready(Box::new(demo_setup()?), None) } else { first_start(&paths, &slot)? };
     let logs = telemetry.buffer.clone();
-    let layout_file = LayoutFile(Some(paths.config_dir.join("layout.json")));
 
     gpui_platform::application().run(move |cx: &mut App| {
         cx.bind_keys(key_bindings());
@@ -89,39 +85,123 @@ fn main() -> Result<()> {
         cx.bind_keys(textarea::key_bindings());
         cx.bind_keys(settings_view::key_bindings());
         cx.bind_keys(folder_dialog::key_bindings());
+        cx.bind_keys(lock::key_bindings());
         cx.on_action(|_: &Quit, cx| cx.quit());
         theme::add_bundled_fonts(cx);
-
         notify::identify(cx);
-        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions { title: Some("Rustle".into()), ..Default::default() }),
-                ..Default::default()
-            },
-            |window, cx| {
-                let view = cx.new(|cx| {
-                    let mut view = MailView::new(store, link::EngineLink::new(engine), logs, layout_file, cx);
-                    view.use_settings(settings_file, cx);
-                    view
-                });
-                window.focus(&view.read(cx).focus_handle_clone(), cx);
-                notify::open_on_click(window, &view, cx);
-                // The windows that show one mail close together with the main window.
-                let main = view.downgrade();
-                window.on_window_should_close(cx, move |_, cx| {
-                    let _ = main.update(cx, |view, cx| view.close_readers(cx));
-                    true
-                });
-                view
-            },
-        )
-        .detach_and_log_err(cx);
+
+        match start {
+            Start::Ready(ready, security) => {
+                let (store, cfg) = *ready;
+                open_main(store, cfg, security, demo, &paths, logs, cx)
+            }
+            Start::Locked(mode) => open_unlock(mode, slot, paths, logs, cx),
+        }
         cx.activate(true);
     });
     drop(telemetry);
     Ok(())
+}
+
+enum Start {
+    Ready(Box<(Store, EngineConfig)>, Option<Security>),
+    Locked(UnlockMode),
+}
+
+/// Open the encrypted database straight away when no password is set.
+fn first_start(paths: &AppPaths, slot: &Arc<dyn KeySlot>) -> Result<Start> {
+    let Some(key) = Vault::new(&**slot).open_without_password()? else {
+        tracing::info!("unlock password set; asking for it");
+        return Ok(Start::Locked(UnlockMode::Password));
+    };
+    match real_setup(paths, &key) {
+        Ok(ready) => Ok(Start::Ready(Box::new(ready), Some(Security { slot: slot.clone(), key }))),
+        Err(e) if is_wrong_key(&e) => {
+            tracing::error!("the saved key does not open the database");
+            Ok(Start::Locked(UnlockMode::KeyLost))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn is_wrong_key(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<StoreError>(), Some(StoreError::WrongKey))
+}
+
+fn window_options(title: &str, w: f32, h: f32, cx: &App) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))),
+        titlebar: Some(TitlebarOptions { title: Some(title.to_string().into()), ..Default::default() }),
+        ..Default::default()
+    }
+}
+
+/// The small window that asks for the unlock password; opens the mail window once it is right.
+fn open_unlock(mode: UnlockMode, slot: Arc<dyn KeySlot>, paths: AppPaths, logs: LogBuffer, cx: &mut App) {
+    cx.open_window(window_options("Rustle", 560., 420., cx), move |window, cx| {
+        let db = paths.db_path();
+        let view = cx.new(|cx| UnlockView::new(mode, slot.clone(), db, cx));
+        let handle = window.window_handle();
+        cx.subscribe(&view, move |view, ev: &UnlockEvent, cx| {
+            let UnlockEvent::Unlocked(key) = ev;
+            match real_setup(&paths, key) {
+                Ok(ready) => {
+                    let security = Security { slot: slot.clone(), key: key.clone() };
+                    open_main(ready.0, ready.1, Some(security), false, &paths, logs.clone(), cx);
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "could not open the mail after unlocking");
+                    let text = if is_wrong_key(&e) {
+                        "This key does not open the mail on this PC. You can start fresh.".to_string()
+                    } else {
+                        format!("Could not open the mail: {e}")
+                    };
+                    view.update(cx, |v, cx| v.fail(text, cx));
+                }
+            }
+        })
+        .detach();
+        window.focus(&view.read(cx).first_field(cx), cx);
+        view
+    })
+    .detach_and_log_err(cx);
+}
+
+fn open_main(
+    store: Store,
+    mut engine_cfg: EngineConfig,
+    security: Option<Security>,
+    demo: bool,
+    paths: &AppPaths,
+    logs: LogBuffer,
+    cx: &mut App,
+) {
+    let settings_file = SettingsFile(Some(paths.config_dir.join("settings.json")));
+    if !demo {
+        engine_cfg.sync_interval = settings_file.load().sync_interval();
+    }
+    let engine = Engine::start(engine_cfg);
+    engine.send(Command::SyncAll);
+    let layout_file = LayoutFile(Some(paths.config_dir.join("layout.json")));
+    cx.open_window(window_options("Rustle", 1280., 800., cx), |window, cx| {
+        let view = cx.new(|cx| {
+            let mut view = MailView::new(store, link::EngineLink::new(engine), logs, layout_file, cx);
+            view.use_settings(settings_file, cx);
+            view.use_security(security);
+            view
+        });
+        window.focus(&view.read(cx).focus_handle_clone(), cx);
+        notify::open_on_click(window, &view, cx);
+        // The windows that show one mail close together with the main window.
+        let main = view.downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = main.update(cx, |view, cx| view.close_readers(cx));
+            true
+        });
+        view
+    })
+    .detach_and_log_err(cx);
 }
 
 /// Auto-update only for release builds on Windows (that is what GitHub Releases
@@ -141,9 +221,9 @@ fn update_config(paths: &AppPaths) -> Option<rustle_engine::update::UpdateConfig
 
 /// The window and the engine each get their own database connection, so a big
 /// sync write never makes the window wait.
-fn real_setup(paths: &AppPaths) -> Result<(Store, EngineConfig)> {
-    let engine_store = Store::open(paths.db_path())?;
-    let store = Store::open(paths.db_path())?;
+fn real_setup(paths: &AppPaths, key: &DbKey) -> Result<(Store, EngineConfig)> {
+    let engine_store = Store::open(paths.db_path(), key)?;
+    let store = Store::open(paths.db_path(), key)?;
     let oauth = OAuthClients::load_with_built_in(&paths.oauth_clients())?;
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecrets);
     let cfg = EngineConfig {
@@ -198,7 +278,7 @@ mod tests {
     fn the_window_gets_its_own_database_connection() {
         let dir = tempfile::tempdir().unwrap();
         let paths = AppPaths::in_dir(dir.path().to_path_buf());
-        let (window, cfg) = real_setup(&paths).unwrap();
+        let (window, cfg) = real_setup(&paths, &DbKey::from_bytes([1; 32])).unwrap();
         assert!(!window.same_connection(&cfg.store));
 
         let acc = cfg.store.insert_account(&preset(Provider::Custom, "me@example.com", "Me")).unwrap();

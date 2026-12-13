@@ -25,7 +25,7 @@
 | `rustle-domain` | Account, Folder, Message, Calendar types. No I/O. | no |
 | `rustle-calendar` | Reads iCalendar (`.ics`) events and works out when repeating events happen (`rrule`, time zones via `chrono-tz`). No I/O. | no |
 | `rustle-telemetry` | `tracing` setup: console, rotating JSON log files, ring buffer for the Activity panel, panic logging. | no |
-| `rustle-storage` | SQLite store with numbered migrations. Paths for data/config/logs. | no |
+| `rustle-storage` | Encrypted SQLite store (SQLCipher) with numbered migrations, the database key (`vault.rs`), one-time encryption of old databases (`encrypt.rs`). Paths for data/config/logs. | no |
 | `rustle-accounts` | Provider presets (Gmail, Microsoft, known IMAP providers), secrets in Windows Credential Manager, OAuth2 browser sign-in and token refresh. | OAuth only |
 | `rustle-protocol` | IMAP (`async-imap`), SMTP (`lettre`) and CalDAV (`reqwest` + `roxmltree`), password and OAuth login. | yes |
 | `rustle-engine` | Sync logic and the background runtime. `MailBackend` trait so tests use an in-memory fake server. | through protocol |
@@ -79,6 +79,18 @@ Formatting: the text in the editor stays plain. `app/src/rich.rs` keeps which by
 Outbox: `Command::Send` only checks the message (addresses, files) and puts it in the `outbox` table (`storage/src/outbox.rs`); the answer is `SendQueued`, or `SendFailed { kept: No }` when a check fails and the compose screen keeps it. One worker (`engine/src/outbox.rs`) sends what is due, oldest first, and reports `MessageSent` or `SendFailed`. After a failure: trouble reaching the server waits and is tried again (`OutboxOptions::retry`, and at once after a working sync); a refusal by the server (`ProtocolError::Rejected`) or a failed check stops and waits for the user; a failed login waits for the next sign-in. A row found in state `sending` at start was cut off by closing the program: it may have gone out, so it is stopped and not sent twice. On close, a send in flight gets `finish_on_close` to end. The UI reads the table itself and changes it only through `outbox_take` and `outbox_retry_now`, which leave a row alone while it is being sent.
 
 Drafts are local: the `drafts` table holds the compose fields as JSON (`storage/src/drafts.rs`). The compose screen saves 1.5 s after the last change, on close and on quit; sending or Discard deletes the row. They are not uploaded to the server's Drafts folder.
+
+## Encryption at rest, in short
+
+Everything Rustle keeps about mail is in `rustle.db`, and that file is encrypted with SQLCipher (rusqlite's `bundled-sqlcipher`; AES-256-CBC per page with an HMAC). SQLCipher gets its AES from AWS-LC through the `aws-lc-sqlcipher` crate, switched on by `LIBSQLITE3_FLAGS` in `.cargo/config.toml`, so building needs no OpenSSL or Perl. The temp store is in memory, so no plain temp files appear.
+
+The key is 32 random bytes, given to SQLCipher as a raw key (`PRAGMA key = "x'…'"`), so opening skips SQLCipher's own slow password step. `storage/src/vault.rs` keeps it in a `KeySlot`: in the app that is Windows Credential Manager (`rustle` / `database-key`, `accounts::KeyringKeySlot`). Without an unlock password the slot holds the key itself. With one, it holds the key sealed with AES-256-GCM under a key made from the password with Argon2id (64 MiB, 3 passes); the app then shows `lock::UnlockView` before anything else and starts the engine only after the password is right. Setting, changing or removing the password reseals the same key, so the database is never rewritten for it. "Start fresh" (forgotten password, or Windows lost the key) moves the old file aside as `rustle.db.unreadable-<time>` and makes a new key; mail then downloads again.
+
+`Store::open(path, key)` first runs `encrypt::prepare`: an unencrypted database from an older Rustle is copied into `rustle.db.encrypting` with `sqlcipher_export`, checked, put in place, and the old file is overwritten with zeros and deleted. Every step can be cut off; the next start finishes it. Tests: `storage/src/tests.rs` (no readable text in any file, migration, cut-off migration) and `engine/tests/no_mail_in_logs.rs` (a message walked through sync, open, search and send with all logging on; no subject, text or address of another person in any log line).
+
+Speed (20 000 headers, release build, `speed_check` in `storage/src/tests.rs`): listing about 7% slower, search about 16% slower, indexing an opened body about 0.5 ms instead of 0.25 ms. Opening the database stays under a millisecond.
+
+What it does not cover is in `SECURITY.md`.
 
 ## Settings, in short
 
