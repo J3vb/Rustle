@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use rusqlite::params;
 use rustle_domain::{AccountId, Address};
-use tracing::instrument;
+use tracing::{debug, instrument};
 
 use crate::{Result, Store};
 
@@ -12,10 +12,12 @@ use crate::{Result, Store};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Person {
     pub name: String,
-    /// Lower case, in the order the address book gives them.
+    /// Lower case, in the order the address books give them.
     pub emails: Vec<String>,
-    /// The account whose address book has this person. `None`: only seen in mail.
-    pub book: Option<AccountId>,
+    /// The accounts whose address book has this person. Empty: only seen in mail.
+    pub books: Vec<AccountId>,
+    /// How many address book entries were joined into this person (0: only seen in mail).
+    pub entries: usize,
     /// How much mail went back and forth: 3 per mail you sent them, 1 per mail they sent.
     pub score: i64,
 }
@@ -26,6 +28,135 @@ impl Person {
         let name = self.name.trim();
         if name.is_empty() { self.emails.first().map(String::as_str).unwrap_or("") } else { name }
     }
+
+    pub fn in_book(&self) -> bool {
+        !self.books.is_empty()
+    }
+}
+
+/// One entry of an address book, as stored.
+struct Card {
+    account: AccountId,
+    name: String,
+    emails: Vec<String>,
+}
+
+/// The words of a name in lower case: "Peeters, Jan" gives `jan` and `peeters`.
+/// Empty for no name and for an address used as a name.
+fn name_words(name: &str) -> Vec<String> {
+    if name.contains('@') {
+        return Vec::new();
+    }
+    let mut words: Vec<String> = name
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'')
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    words.sort();
+    words.dedup();
+    words
+}
+
+/// Two words mean the same part of a name: equal, or one is the first letter of the other ("J." and "Jan").
+fn same_word(a: &str, b: &str) -> bool {
+    a == b || (a.chars().count() == 1 && b.starts_with(a)) || (b.chars().count() == 1 && a.starts_with(b))
+}
+
+/// Can two entries with the same address be one person? Yes when a name is missing, or when
+/// every word of the shorter name is in the longer one ("Jan" and "Jan Peeters"). Two full,
+/// different names on one address (colleagues sharing info@…) stay apart.
+fn names_fit(a: &[String], b: &[String]) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    short.iter().all(|w| long.iter().any(|l| same_word(w, l)))
+}
+
+/// Join address book entries that are the same person: the same address with names that fit,
+/// or the same full name (two words or more, in any order). Nothing is thrown away: the
+/// joined person keeps every address. The order of the first entries stays.
+fn join_duplicates(cards: Vec<Card>) -> Vec<Person> {
+    fn root(parent: &mut [usize], mut ix: usize) -> usize {
+        while parent[ix] != ix {
+            parent[ix] = parent[parent[ix]];
+            ix = parent[ix];
+        }
+        ix
+    }
+    let words: Vec<Vec<String>> = cards.iter().map(|c| name_words(&c.name)).collect();
+    let mut parent: Vec<usize> = (0..cards.len()).collect();
+    // Per head: the entries joined so far.
+    let mut members: Vec<Vec<usize>> = (0..cards.len()).map(|ix| vec![ix]).collect();
+    let mut join = |parent: &mut [usize], a: usize, b: usize, check_names: bool| {
+        let (a, b) = (root(parent, a), root(parent, b));
+        if a == b {
+            return;
+        }
+        // An entry without a name must not glue two different named people together.
+        if check_names && !members[a].iter().all(|x| members[b].iter().all(|y| names_fit(&words[*x], &words[*y]))) {
+            return;
+        }
+        // The earliest entry stays the head, so the order of the list does not jump.
+        let (head, tail) = (a.min(b), a.max(b));
+        parent[tail] = head;
+        let moved = std::mem::take(&mut members[tail]);
+        members[head].extend(moved);
+    };
+    let mut by_email: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    for (ix, card) in cards.iter().enumerate() {
+        if words[ix].len() >= 2 {
+            match by_name.entry(words[ix].join(" ")) {
+                std::collections::hash_map::Entry::Occupied(first) => join(&mut parent, ix, *first.get(), false),
+                std::collections::hash_map::Entry::Vacant(free) => {
+                    free.insert(ix);
+                }
+            }
+        }
+        for email in &card.emails {
+            let same = by_email.entry(email.as_str()).or_default();
+            for other in same.iter() {
+                join(&mut parent, ix, *other, true);
+            }
+            same.push(ix);
+        }
+    }
+    let mut place: HashMap<usize, usize> = HashMap::new();
+    let mut people: Vec<Person> = Vec::new();
+    // The fullest name wins: most words, then one without a comma, then the first.
+    let mut best: Vec<(usize, bool)> = Vec::new();
+    for (ix, card) in cards.into_iter().enumerate() {
+        let head = root(&mut parent, ix);
+        let rank = (words[ix].len(), !card.name.contains(','));
+        match place.get(&head) {
+            Some(at) => {
+                let p = &mut people[*at];
+                for email in card.emails {
+                    if !p.emails.contains(&email) {
+                        p.emails.push(email);
+                    }
+                }
+                if !p.books.contains(&card.account) {
+                    p.books.push(card.account);
+                }
+                p.entries += 1;
+                if rank > best[*at] {
+                    best[*at] = rank;
+                    p.name = card.name;
+                }
+            }
+            None => {
+                place.insert(head, people.len());
+                best.push(rank);
+                people.push(Person {
+                    name: card.name,
+                    emails: card.emails,
+                    books: vec![card.account],
+                    entries: 1,
+                    score: 0,
+                });
+            }
+        }
+    }
+    people
 }
 
 /// Most suggestions shown under a recipient field.
@@ -81,12 +212,12 @@ impl Store {
     }
 
     /// Everybody Rustle knows, sorted by name: the address books of all accounts,
-    /// then people only seen in mail. Someone in two address books with the same
-    /// name and addresses is listed once.
+    /// then people only seen in mail. Address book entries that are the same person
+    /// (see `join_duplicates`) are listed once, with all their addresses.
     #[instrument(skip_all)]
     pub fn list_people(&self) -> Result<Vec<Person>> {
         let conn = self.conn();
-        let mut people: Vec<Person> = Vec::new();
+        let mut cards: Vec<Card> = Vec::new();
         {
             let mut stmt = conn.prepare(
                 "SELECT c.id, c.account_id, c.name, lower(e.email) FROM contacts c
@@ -97,23 +228,20 @@ impl Store {
             while let Some(r) = rows.next()? {
                 let (id, account, name, email): (i64, i64, String, String) =
                     (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-                match people.last_mut() {
-                    Some(p) if last == Some(id) => {
-                        if !p.emails.contains(&email) {
-                            p.emails.push(email);
+                match cards.last_mut() {
+                    Some(card) if last == Some(id) => {
+                        if !card.emails.contains(&email) {
+                            card.emails.push(email);
                         }
                     }
-                    _ => people.push(Person { name, emails: vec![email], book: Some(AccountId(account)), score: 0 }),
+                    _ => cards.push(Card { account: AccountId(account), name, emails: vec![email] }),
                 }
                 last = Some(id);
             }
         }
-        let mut seen: std::collections::HashSet<(String, Vec<String>)> = Default::default();
-        people.retain(|p| {
-            let mut emails = p.emails.clone();
-            emails.sort();
-            seen.insert((p.name.trim().to_lowercase(), emails))
-        });
+        let entries = cards.len();
+        let mut people = join_duplicates(cards);
+        debug!(entries, people = people.len(), "address book entries joined into people");
         // Address → place in `people`, to add the mail score and to skip them below.
         let mut by_email: HashMap<String, usize> = HashMap::new();
         for (ix, p) in people.iter().enumerate() {
@@ -132,7 +260,7 @@ impl Store {
         for (email, name, score) in known {
             match by_email.get(&email) {
                 Some(ix) => people[*ix].score += score,
-                None => people.push(Person { name, emails: vec![email], book: None, score }),
+                None => people.push(Person { name, emails: vec![email], books: Vec::new(), entries: 0, score }),
             }
         }
         people.sort_by_cached_key(|p| (p.label().to_lowercase(), p.emails.first().cloned().unwrap_or_default()));

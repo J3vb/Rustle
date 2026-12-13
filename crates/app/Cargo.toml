@@ -39,6 +39,8 @@ zeroize.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
+# The same version GPUI draws icons with: the icon test reads every drawing with it.
+usvg = "0.49"
 
 # Puts assets/icons/rustle.ico into rustle.exe (Explorer, taskbar and window icon).
 [target.'cfg(windows)'.build-dependencies]

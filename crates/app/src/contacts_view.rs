@@ -36,6 +36,26 @@ pub enum ContactsEvent {
 const LIST_W: f32 = 380.;
 const ROW_H: f32 = 46.;
 
+/// The line under the name: which address books have this person, and whether
+/// several entries were joined into this one.
+pub(crate) fn source_line(p: &Person, accounts: &[(AccountId, String)]) -> String {
+    let books: Vec<&str> = p
+        .books
+        .iter()
+        .filter_map(|id| accounts.iter().find(|(a, _)| a == id).map(|(_, email)| email.as_str()))
+        .collect();
+    let mut line = match (p.in_book(), books.as_slice()) {
+        (false, _) => "Not in an address book. Rustle knows this address from your mail.".to_string(),
+        (true, []) => "In an address book.".to_string(),
+        (true, [one]) => format!("In the address book of {one}."),
+        (true, many) => format!("In the address books of {}.", many.join(" and ")),
+    };
+    if p.entries > 1 {
+        line.push_str(&format!(" Shown once: {} entries of the same person are joined here.", p.entries));
+    }
+    line
+}
+
 /// A recipient as the To field takes it.
 pub fn recipient(name: &str, email: &str) -> String {
     let name: String = name.chars().filter(|c| !matches!(c, '"' | '<' | '>' | '\r' | '\n')).collect();
@@ -310,11 +330,7 @@ impl ContactsView {
                 .hover(|s| s.bg(Theme::hover()))
                 .child(label)
         };
-        let source = match p.book.and_then(|id| self.accounts.iter().find(|(a, _)| *a == id)) {
-            Some((_, email)) => format!("In the address book of {email}."),
-            None if p.book.is_some() => "In an address book.".to_string(),
-            None => "Not in an address book. Rustle knows this address from your mail.".to_string(),
-        };
+        let source = source_line(p, &self.accounts);
         let mut pane = div()
             .debug_selector(|| "contact-pane".into())
             .flex()
@@ -333,7 +349,14 @@ impl ContactsView {
                     .text_color(Theme::bright())
                     .child(p.label().to_string()),
             )
-            .child(div().pb_2().text_xs().text_color(Theme::muted()).child(source));
+            .child(
+                div()
+                    .debug_selector(|| "contact-source".into())
+                    .pb_2()
+                    .text_xs()
+                    .text_color(Theme::muted())
+                    .child(source),
+            );
         for (n, email) in p.emails.iter().enumerate() {
             let to = recipient(&p.name, email);
             let (for_copy, for_mail) = (email.clone(), email.clone());
@@ -405,6 +428,27 @@ impl Render for ContactsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_card_says_which_address_books_and_that_entries_were_joined() {
+        let accounts =
+            vec![(AccountId(1), "me@example.com".to_string()), (AccountId(2), "work@example.com".to_string())];
+        let person = |books: &[i64], entries| Person {
+            name: "Ann".into(),
+            emails: vec!["ann@example.net".into()],
+            books: books.iter().map(|b| AccountId(*b)).collect(),
+            entries,
+            score: 0,
+        };
+        assert_eq!(source_line(&person(&[1], 1), &accounts), "In the address book of me@example.com.");
+        assert_eq!(
+            source_line(&person(&[1, 2], 3), &accounts),
+            "In the address books of me@example.com and work@example.com. \
+             Shown once: 3 entries of the same person are joined here."
+        );
+        assert_eq!(source_line(&person(&[9], 1), &accounts), "In an address book.", "an account that is gone");
+        assert!(source_line(&person(&[], 0), &accounts).starts_with("Not in an address book."));
+    }
 
     #[test]
     fn a_recipient_is_written_so_the_to_field_reads_it_back() {

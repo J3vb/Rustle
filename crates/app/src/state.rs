@@ -7,6 +7,8 @@ use rustle_engine::{Command, Event, FlagChange, FolderEdit};
 use rustle_storage::Store;
 use tracing::{debug, error, info};
 
+use crate::sidebar::Collapsed;
+
 /// How many messages the list loads at first, and how many more each time the
 /// end of the list comes into view.
 pub const MESSAGE_PAGE: u32 = 500;
@@ -95,6 +97,8 @@ pub enum ThreadRow {
 pub struct MailState {
     store: Store,
     pub accounts: Vec<AccountTree>,
+    /// The accounts and folders that are closed in the folder list.
+    pub collapsed: Collapsed,
     pub selected_folder: Option<FolderId>,
     pub messages: Vec<MessageSummary>,
     pub selected_message: Option<usize>,
@@ -155,6 +159,7 @@ impl MailState {
         let mut s = Self {
             store,
             accounts: Vec::new(),
+            collapsed: Collapsed::default(),
             selected_folder: None,
             messages: Vec::new(),
             selected_message: None,
@@ -681,9 +686,37 @@ impl MailState {
         self.selected_message
     }
 
-    /// All folders of all accounts, in sidebar order.
+    /// The folders on screen in the folder list, in order: not the ones inside a closed account or folder.
     fn folder_order(&self) -> Vec<FolderId> {
-        self.accounts.iter().flat_map(|t| t.folders.iter().filter(|f| f.selectable).map(|f| f.id)).collect()
+        self.accounts
+            .iter()
+            .filter(|t| !self.collapsed.account_closed(&t.account.config.email))
+            .flat_map(|t| {
+                crate::sidebar::folder_lines(&t.account.config.email, &t.folders, &self.collapsed)
+                    .into_iter()
+                    .filter(|l| l.folder.selectable)
+                    .map(|l| l.folder.id)
+            })
+            .collect()
+    }
+
+    /// Close an open account in the folder list, or open a closed one.
+    pub fn toggle_account(&mut self, account: AccountId) {
+        if let Some(tree) = self.accounts.iter().find(|t| t.account.id == account) {
+            let closed = self.collapsed.toggle_account(&tree.account.config.email);
+            debug!(%account, closed, "account opened or closed in the folder list");
+        }
+    }
+
+    /// Hide the subfolders of a folder, or show them again.
+    pub fn toggle_folder(&mut self, folder: FolderId) {
+        let found = self.accounts.iter().find_map(|t| {
+            t.folders.iter().find(|f| f.id == folder).map(|f| (t.account.config.email.clone(), f.path.clone()))
+        });
+        if let Some((email, path)) = found {
+            let closed = self.collapsed.toggle_folder(&email, &path);
+            debug!(%folder, closed, "folder opened or closed in the folder list");
+        }
     }
 
     /// Move to the folder above (-1) or below (+1) in the sidebar.
