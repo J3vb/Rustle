@@ -7,7 +7,7 @@ use rustle_engine::{Command, Event, FlagChange, FolderEdit};
 use rustle_storage::Store;
 use tracing::{debug, error, info};
 
-use crate::sidebar::Collapsed;
+use crate::sidebar::{Collapsed, Order, arrange};
 
 /// How many messages the list loads at first, and how many more each time the
 /// end of the list comes into view.
@@ -99,6 +99,8 @@ pub struct MailState {
     pub accounts: Vec<AccountTree>,
     /// The accounts and folders that are closed in the folder list.
     pub collapsed: Collapsed,
+    /// Your own order of the folder list.
+    pub order: Order,
     pub selected_folder: Option<FolderId>,
     pub messages: Vec<MessageSummary>,
     pub selected_message: Option<usize>,
@@ -160,6 +162,7 @@ impl MailState {
             store,
             accounts: Vec::new(),
             collapsed: Collapsed::default(),
+            order: Order::default(),
             selected_folder: None,
             messages: Vec::new(),
             selected_message: None,
@@ -207,6 +210,7 @@ impl MailState {
             .into_iter()
             .map(|account| {
                 let folders = self.store.list_folders(account.id).unwrap_or_default();
+                let folders = arrange(&account.config.email, folders, &self.order);
                 let needs_sign_in = old_flags.iter().any(|(id, f)| *id == account.id && *f);
                 AccountTree { account, folders, needs_sign_in }
             })
@@ -706,6 +710,60 @@ impl MailState {
             let closed = self.collapsed.toggle_account(&tree.account.config.email);
             debug!(%account, closed, "account opened or closed in the folder list");
         }
+    }
+
+    /// The account a folder is in (its place in `accounts`) and the folder's path.
+    fn place_of(&self, folder: FolderId) -> Option<(usize, String)> {
+        self.accounts
+            .iter()
+            .enumerate()
+            .find_map(|(ix, t)| t.folders.iter().find(|f| f.id == folder).map(|f| (ix, f.path.clone())))
+    }
+
+    /// Put the folder `moved` on the place of `target` in the folder list. Only folders that
+    /// sit next to each other (in the same folder of the same account) can change places.
+    pub fn move_folder_onto(&mut self, moved: FolderId, target: FolderId) -> bool {
+        let (Some((from, moved_path)), Some((to, target_path))) = (self.place_of(moved), self.place_of(target)) else {
+            return false;
+        };
+        if from != to {
+            return false;
+        }
+        let tree = &self.accounts[from];
+        let changed = self.order.move_folder(&tree.account.config.email, &tree.folders, &moved_path, &target_path);
+        if changed {
+            debug!(folder = %moved, onto = %target, "folder moved in the folder list");
+            self.refresh_counts();
+        }
+        changed
+    }
+
+    /// Can the folder go one place up (-1) or down (+1)?
+    pub fn can_step_folder(&self, folder: FolderId, by: isize) -> bool {
+        self.place_of(folder)
+            .is_some_and(|(ix, path)| crate::sidebar::neighbour(&self.accounts[ix].folders, &path, by).is_some())
+    }
+
+    /// Move a folder one place up (-1) or down (+1) among the folders next to it.
+    pub fn step_folder(&mut self, folder: FolderId, by: isize) -> bool {
+        let Some((ix, path)) = self.place_of(folder) else { return false };
+        let tree = &self.accounts[ix];
+        let changed = self.order.step_folder(&tree.account.config.email, &tree.folders, &path, by);
+        if changed {
+            debug!(%folder, by, "folder moved one place in the folder list");
+            self.refresh_counts();
+        }
+        changed
+    }
+
+    /// Back to the standard order of folders, for every account.
+    pub fn reset_folder_order(&mut self) -> bool {
+        let changed = self.order.reset_folders();
+        if changed {
+            info!("folder order back to standard");
+            self.refresh_counts();
+        }
+        changed
     }
 
     /// Hide the subfolders of a folder, or show them again.
@@ -1524,7 +1582,7 @@ impl MailState {
     fn refresh_counts(&mut self) {
         for t in &mut self.accounts {
             if let Ok(folders) = self.store.list_folders(t.account.id) {
-                t.folders = folders;
+                t.folders = arrange(&t.account.config.email, folders, &self.order);
             }
         }
     }
