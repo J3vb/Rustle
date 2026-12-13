@@ -19,7 +19,7 @@ pub use actions::{FlagChange, MAX_ATTACHMENTS, SessionPool};
 pub use backend::{ImapBackend, MailBackend, MailSession};
 pub use calendar::EventDraft;
 pub use runtime::{Command, Engine, EngineConfig, EngineHandle, Event};
-pub use sync::{SyncOptions, SyncReport, sync_account};
+pub use sync::{OlderReport, SyncOptions, SyncReport, load_older, sync_account};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {

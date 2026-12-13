@@ -25,7 +25,7 @@ use crate::event_form::{EventForm, EventFormEvent};
 use crate::input::{Changed, TextInput};
 use crate::layout::{HANDLE, Layout, LayoutFile};
 use crate::link::EngineLink;
-use crate::state::{BodyView, MailState, Status};
+use crate::state::{BodyView, ListFooter, MailState, Status};
 use crate::theme::Theme;
 
 actions!(
@@ -165,6 +165,8 @@ pub struct MailView {
     compose: Option<Entity<ComposeView>>,
     _compose_sub: Option<Subscription>,
     move_menu: bool,
+    /// The next page of the list is asked for and not shown yet.
+    more_scheduled: bool,
     /// Decoded pictures of the open message, with their size in pixels.
     pictures: HashMap<String, (Arc<gpui::Image>, (f32, f32))>,
     /// PDF previews of the open message, by attachment index.
@@ -259,6 +261,7 @@ impl MailView {
             compose: None,
             _compose_sub: None,
             move_menu: false,
+            more_scheduled: false,
             pictures: HashMap::new(),
             pdfs: HashMap::new(),
             search,
@@ -888,8 +891,24 @@ impl MailView {
         )
     }
 
+    /// The next page of stored mail, asked for when the end of the list came into view.
+    fn show_more_messages(&mut self, cx: &mut Context<Self>) {
+        self.more_scheduled = false;
+        if self.state.show_more() {
+            cx.notify();
+        }
+    }
+
+    fn load_older(&mut self, cx: &mut Context<Self>) {
+        let cmds = self.state.load_older();
+        self.send_all(cmds);
+        cx.notify();
+    }
+
     fn render_message_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.state.messages.len();
+        let footer = self.state.footer();
+        let rows = count + usize::from(footer != ListFooter::None);
         let header = div()
             .flex()
             .flex_none()
@@ -903,11 +922,13 @@ impl MailView {
             .text_color(Theme::muted())
             .child(div().text_color(Theme::text()).font_weight(FontWeight::SEMIBOLD).child(self.folder_title()))
             .child(div().flex_1())
-            .child(div().font_family(Theme::mono_family()).child(if count == 1 {
-                "1 message".to_string()
-            } else {
-                format!("{count} messages")
-            }));
+            .child(div().debug_selector(|| "message-count".into()).font_family(Theme::mono_family()).child(
+                match (count, footer) {
+                    (_, ListFooter::MoreHere) => format!("{count}+ messages"),
+                    (1, _) => "1 message".to_string(),
+                    _ => format!("{count} messages"),
+                },
+            ));
 
         div()
             .flex()
@@ -916,7 +937,7 @@ impl MailView {
             .w(px(self.fitted.1))
             .h_full()
             .child(header)
-            .when(count == 0, |d| {
+            .when(rows == 0, |d| {
                 d.child(
                     div()
                         .flex_1()
@@ -928,14 +949,24 @@ impl MailView {
                         .child(if self.state.search.is_some() { "Nothing found" } else { "No messages" }),
                 )
             })
-            .when(count > 0, |d| {
+            .when(rows > 0, |d| {
                 d.child(
                     uniform_list(
                         "messages",
-                        count,
-                        cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                        rows,
+                        cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
                             range
                                 .map(|ix| {
+                                    // The row after the last message offers more mail.
+                                    if ix >= this.state.messages.len() {
+                                        let footer = this.state.footer();
+                                        if footer == ListFooter::MoreHere && !this.more_scheduled {
+                                            this.more_scheduled = true;
+                                            cx.defer_in(window, |this, _, cx| this.show_more_messages(cx));
+                                        }
+                                        return footer_row(ix, footer)
+                                            .on_click(cx.listener(|this, _, _, cx| this.load_older(cx)));
+                                    }
                                     let selected = this.state.selected_message == Some(ix);
                                     let m = &this.state.messages[ix];
                                     let dragged = DraggedMessage {
@@ -1700,6 +1731,31 @@ fn message_row(m: &MessageSummary, ix: usize, selected: bool, folder: Option<Str
         )
 }
 
+/// The row under the last message: more mail here, or older mail on the server.
+fn footer_row(ix: usize, footer: ListFooter) -> gpui::Stateful<gpui::Div> {
+    let (text, clickable) = match footer {
+        ListFooter::None => (String::new(), false),
+        ListFooter::MoreHere => ("Loading more messages…".to_string(), false),
+        ListFooter::LoadingOlder => ("Getting older mail from the server…".to_string(), false),
+        ListFooter::OlderOnServer(1) => ("1 older message on the server. Click to load it.".to_string(), true),
+        ListFooter::OlderOnServer(n) => (format!("{n} older messages on the server. Click to load more."), true),
+    };
+    div()
+        .id(ix)
+        .debug_selector(|| "list-footer".into())
+        .w_full()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(32.))
+        .px_3()
+        .text_xs()
+        .text_color(if clickable { Theme::accent() } else { Theme::muted() })
+        .when(clickable, |d| d.cursor_pointer().hover(|s| s.bg(Theme::hover())))
+        .child(div().truncate().child(text))
+}
+
 fn log_row(e: &LogEntry) -> impl IntoElement {
     let color = match e.level {
         Level::ERROR => Theme::error(),
@@ -2303,6 +2359,59 @@ mod tests {
         view.read_with(cx, |v, _| {
             assert_eq!(v.state.folder(v.state.selected_folder.unwrap()).unwrap().path, "Archive/2026");
         });
+    }
+
+    /// Review finding: only the newest 500 messages of a folder could be seen, and
+    /// mail older than the first sync window could not be fetched at all.
+    #[gpui::test]
+    fn the_end_of_the_list_shows_more_and_offers_older_mail(cx: &mut TestAppContext) {
+        use crate::state::MESSAGE_PAGE;
+        let store = store_with_mail();
+        let acc = store.list_accounts().unwrap()[0].id;
+        let inbox = store.list_folders(acc).unwrap()[0].id;
+        let more: Vec<_> = (100..100 + MESSAGE_PAGE)
+            .map(|uid| MessageHeaders {
+                uid,
+                subject: format!("Old {uid}"),
+                from: None,
+                to: vec![],
+                date: uid as i64,
+                flags: Flags::default(),
+                size: 1,
+                message_id_header: None,
+            })
+            .collect();
+        store.upsert_messages(inbox, &more).unwrap();
+        store.set_older_on_server(inbox, 7).unwrap();
+        let all = MESSAGE_PAGE as usize + 30;
+
+        let (view, rec, cx) = open_with(cx, store);
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), MESSAGE_PAGE as usize));
+
+        // Scrolling the row after the last message into view loads the next page.
+        view.update(cx, |v, cx| {
+            v.list_scroll.scroll_to_item(MESSAGE_PAGE as usize, ScrollStrategy::Top);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.messages.len(), all);
+            assert_eq!(v.state.footer(), ListFooter::OlderOnServer(7));
+        });
+
+        // At the very end, the last row asks the server for older mail.
+        view.update(cx, |v, cx| {
+            v.list_scroll.scroll_to_item(all, ScrollStrategy::Top);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let footer = center(cx, "list-footer");
+        cx.simulate_click(footer, Modifiers::none());
+        assert!(rec.take().contains(&Command::LoadOlder(inbox)));
+        view.read_with(cx, |v, _| assert_eq!(v.state.footer(), ListFooter::LoadingOlder));
+        cx.simulate_click(footer, Modifiers::none());
+        assert!(!rec.take().contains(&Command::LoadOlder(inbox)), "one request at a time");
     }
 
     #[gpui::test]

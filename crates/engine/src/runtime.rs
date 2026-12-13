@@ -27,6 +27,8 @@ pub enum Command {
     /// Download the newer version that `UpdateAvailable` announced.
     DownloadUpdate,
     SyncAccount(AccountId),
+    /// Download the next batch of mail that is older than what the folder holds.
+    LoadOlder(FolderId),
     /// Download a message's full content so it can be shown.
     FetchBody(MessageId),
     SetFlags {
@@ -76,6 +78,7 @@ impl Command {
             Command::SyncAll => "SyncAll".into(),
             Command::DownloadUpdate => "DownloadUpdate".into(),
             Command::SyncAccount(a) => format!("SyncAccount {a}"),
+            Command::LoadOlder(f) => format!("LoadOlder folder={f}"),
             Command::FetchBody(m) => format!("FetchBody message={}", m.0),
             Command::SetFlags { message, change } => format!("SetFlags message={} {change:?}", message.0),
             Command::AddAccount { .. } => "AddAccount".into(),
@@ -128,6 +131,16 @@ pub enum Event {
     /// Some folders of the account were synced after a move, delete or send.
     FoldersRefreshed {
         account: AccountId,
+    },
+    /// A batch of older mail was downloaded. `remaining` is still only on the server.
+    OlderLoaded {
+        folder: FolderId,
+        loaded: usize,
+        remaining: usize,
+    },
+    OlderFailed {
+        folder: FolderId,
+        error: String,
     },
     BodyReady {
         message: MessageId,
@@ -484,6 +497,34 @@ impl Engine {
                     tokio::spawn(async move {
                         crate::images::fetch_all(&me.cfg.store, me.cfg.backend.as_ref(), &urls).await;
                         let _ = me.events.send(Event::ImagesReady { message }).await;
+                    });
+                }
+                Command::LoadOlder(folder) => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let cfg = &me.cfg;
+                        let result = match cfg.store.folder(folder).and_then(|f| cfg.store.get_account(f.account_id)) {
+                            Ok(acc) => {
+                                crate::sync::load_older(
+                                    &cfg.store,
+                                    cfg.backend.as_ref(),
+                                    cfg.credentials.as_ref(),
+                                    &acc,
+                                    folder,
+                                    &cfg.sync_options,
+                                )
+                                .await
+                            }
+                            Err(e) => Err(e.into()),
+                        };
+                        let ev = match result {
+                            Ok(r) => Event::OlderLoaded { folder, loaded: r.loaded, remaining: r.remaining },
+                            Err(e) => {
+                                warn!(%folder, error = %e, "loading older mail failed");
+                                Event::OlderFailed { folder, error: e.to_string() }
+                            }
+                        };
+                        let _ = me.events.send(ev).await;
                     });
                 }
                 Command::FetchBody(message) => {

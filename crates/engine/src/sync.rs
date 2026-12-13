@@ -7,6 +7,9 @@
 //! 4. Refresh flags for the UIDs we already had.
 //!
 //! One failing folder is logged and skipped; it does not stop the others.
+//!
+//! Mail older than the first window stays on the server until the user asks for
+//! it ([`load_older`]). Each folder remembers how many such messages there are.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -22,6 +25,7 @@ use crate::backend::{MailBackend, MailSession};
 #[derive(Debug, Clone)]
 pub struct SyncOptions {
     /// On a folder's first sync, only fetch this many of the newest messages.
+    /// "Load older mail" fetches the same number per request.
     pub initial_window: usize,
 }
 
@@ -120,6 +124,72 @@ pub async fn sync_some_folders(
     .await
 }
 
+/// What one "load older mail" request did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OlderReport {
+    pub loaded: usize,
+    /// Older messages still only on the server.
+    pub remaining: usize,
+}
+
+/// Download the next batch (`opts.initial_window`) of mail that is older than
+/// anything stored for this folder. Newest of the old mail comes first.
+pub async fn load_older(
+    store: &Store,
+    backend: &dyn MailBackend,
+    creds: &dyn CredentialSource,
+    account: &Account,
+    folder: rustle_domain::FolderId,
+    opts: &SyncOptions,
+) -> Result<OlderReport, EngineError> {
+    let folder = store.folder(folder)?;
+    let span = info_span!("load_older", account = account.id.0, path = %folder.path);
+    async move {
+        let credentials = creds.credentials(account).await?;
+        let mut session = backend.connect(account, &credentials).await?;
+        let result = older_batch(store, session.as_mut(), &folder, opts).await;
+        session.logout().await;
+        if let Ok(r) = &result {
+            info!(loaded = r.loaded, remaining = r.remaining, "older mail loaded");
+        }
+        result
+    }
+    .instrument(span)
+    .await
+}
+
+async fn older_batch(
+    store: &Store,
+    session: &mut dyn MailSession,
+    folder: &rustle_domain::Folder,
+    opts: &SyncOptions,
+) -> Result<OlderReport, EngineError> {
+    let status = session.examine(&folder.path).await?;
+    if store.set_uid_validity(folder.id, status.uid_validity)? {
+        // The server renumbered the folder, so "older than what we have" means
+        // nothing now. A normal sync rebuilds the folder.
+        info!("UIDVALIDITY changed; syncing the folder instead");
+        let r = sync_folder(store, session, folder.id, &folder.path, opts).await?;
+        return Ok(OlderReport { loaded: r.new_messages, remaining: store.older_on_server(folder.id)? as usize });
+    }
+    let server_uids = session.all_uids().await?;
+    let mut older: Vec<u32> = match store.list_uids(folder.id)?.first().copied() {
+        Some(oldest_local) => server_uids.iter().copied().filter(|u| *u < oldest_local).collect(),
+        None => server_uids,
+    };
+    let remaining = older.len().saturating_sub(opts.initial_window);
+    older.drain(..remaining);
+    let loaded = if older.is_empty() {
+        0
+    } else {
+        let headers = session.fetch_headers(&older).await?;
+        store.upsert_messages(folder.id, &headers)?;
+        headers.len()
+    };
+    store.set_older_on_server(folder.id, remaining as u32)?;
+    Ok(OlderReport { loaded, remaining })
+}
+
 async fn sync_folders(
     store: &Store,
     session: &mut dyn MailSession,
@@ -193,6 +263,12 @@ async fn sync_folder(
         // Older messages we skipped on purpose during first sync stay skipped.
         missing.retain(|&u| u >= oldest_local);
     }
+
+    // Everything on the server below the oldest message we keep is "older mail"
+    // the user can ask for.
+    let floor = local_uids.first().copied().into_iter().chain(missing.first().copied()).min();
+    let older = floor.map_or(0, |f| server_uids.iter().filter(|u| **u < f).count());
+    store.set_older_on_server(folder, older as u32)?;
 
     if !missing.is_empty() {
         let headers = session.fetch_headers(&missing).await?;
