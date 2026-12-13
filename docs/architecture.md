@@ -76,11 +76,14 @@ Web pictures (`MailState::load_pictures`): a picture from the web is only asked 
 
 Search waits 150 ms after the last key (`view::SEARCH_DELAY`) and then runs on a background thread; a result that arrives after more typing is dropped (`search_round`). Enter searches at once. Recipient suggestions read the small `known_addresses` table (see Contacts).
 
+Opening a mail reads it from SQLite once and unpacks it once (`mime::open_mail`: text, pictures inside the mail, previews of attached pictures). The state keeps those pictures while the mail is open, so a web picture arriving does not read the mail again. This stays on the UI thread on purpose. Measured in a release build: reading a 12 MB mail takes about 10 ms, unpacking the MIME parts 1 ms, turning 2000 HTML paragraphs into lines 22 ms; a normal mail is a few ms in total.
+
+A mail of 200 lines or more draws only the lines near the screen (`app/src/body_window.rs`). The first frame draws every line and notes its height; later frames replace far-away lines with empty space of the same height, so the scroll range does not change. Heights are thrown away when the message, the text width, or the text settings change. Lines with a picture are always drawn. If empty space ends up on screen anyway, the pane asks for one more frame. `RUSTLE_DRAW_ALL_LINES=1` turns this off. A newly opened mail starts at its top.
+
 ## Next milestones
 
-1. Speed pass, rest: parse a mail once, draw only visible lines.
-2. Conversation view, rich text compose, outbox, calendar week view, contacts screen.
-3. Spam filter with tunable rules, then optional AI features.
+1. Conversation view, rich text compose, outbox, calendar week view, contacts screen.
+2. Spam filter with tunable rules, then optional AI features.
 
 ## Contacts, in short
 

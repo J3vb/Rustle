@@ -7,6 +7,7 @@
 
 mod account_form;
 mod attachments;
+mod body_window;
 mod calendar_state;
 mod calendar_view;
 mod compose;
