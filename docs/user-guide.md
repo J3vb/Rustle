@@ -62,7 +62,7 @@ When you press Send the message goes into the Outbox and the screen is free agai
 
 ## Calendar
 
-**Month** and **Week** at the top (or the keys M and W) switch the view; Rustle remembers your choice. The week view shows Monday to Sunday with the hours down the side, opens on 07:00, and puts all-day events in a row above the hours. Events at the same time stand side by side. A red line marks now. Click a day's name to see its events on the right, click an event to open it, double-click an empty hour to make a new event there. ← → move a day, PageUp / PageDown go back or on (a month in the month view, a week in the week view), T goes to today, N makes a new event.
+**Month** and **Week** at the top (or the keys M and W) switch the view; Rustle remembers your choice. The week view shows Monday to Sunday with the hours down the side, opens on 07:00, and puts all-day events in a row above the hours. Events at the same time stand side by side. A red line marks now. Click a day's name to see its events on the right, click an event to open it, double-click an empty hour to make a new event there. ← → move a day, PageUp / PageDown go back or on (a month in the month view, a week in the week view), T goes to today, N makes a new event. In the month view a click on a grey day of the month before or after selects that day and shows its events; the month stays where it is until you use the arrows. Week numbers stand in front of each week in the month view and in the title of the week view (counted the European way: weeks start on Monday, week 1 holds the first Thursday of the year). Settings has a switch to hide them.
 
 ## Reminders
 

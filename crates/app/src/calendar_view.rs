@@ -48,6 +48,8 @@ const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const HOUR_H: f32 = 40.;
 /// Width of the column with the hours.
 const HOURS_W: f32 = 52.;
+/// Width of the week number in front of each week of the month.
+const WEEK_NUMBER_W: f32 = 30.;
 /// The week view opens with this hour at the top.
 const FIRST_HOUR_SHOWN: f32 = 7.;
 
@@ -55,6 +57,8 @@ pub struct CalendarView {
     pub state: CalendarState,
     /// Accounts whose calendar sync failed, with what to tell the user.
     pub problems: Vec<String>,
+    /// Show week numbers (a setting).
+    pub week_numbers: bool,
     focus: FocusHandle,
     week_scroll: ScrollHandle,
     /// The week view was just opened: scroll to the morning at the next draw.
@@ -70,6 +74,7 @@ impl CalendarView {
         Self {
             state: CalendarState::new(store, today, DisplayZone::Local),
             problems: Vec::new(),
+            week_numbers: true,
             focus: cx.focus_handle(),
             week_scroll: ScrollHandle::new(),
             scroll_to_morning: false,
@@ -82,6 +87,23 @@ impl CalendarView {
             self.state.set_mode(mode);
             self.scroll_to_morning = mode == CalendarMode::Week;
             cx.notify();
+        }
+    }
+
+    pub fn set_week_numbers(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.week_numbers != on {
+            self.week_numbers = on;
+            cx.notify();
+        }
+    }
+
+    /// What is on screen, in words. The week view adds its week number.
+    pub fn title(&self) -> String {
+        let title = self.state.title();
+        if self.week_numbers && self.state.mode == CalendarMode::Week {
+            format!("{title} · week {}", CalendarState::week_number(self.state.selected))
+        } else {
+            title
         }
     }
 
@@ -262,7 +284,7 @@ impl CalendarView {
                     .text_lg()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(Theme::bright())
-                    .child(self.state.title()),
+                    .child(self.title()),
             )
             .child(div().flex_1())
             .child(
@@ -496,16 +518,42 @@ impl CalendarView {
     fn render_month(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let header = self.render_header(cx);
 
-        let weekdays = div().flex().flex_none().h(scaled(26.)).border_b_1().border_color(Theme::border()).children(
-            WEEKDAYS
-                .iter()
-                .map(|d| div().flex_1().flex().items_center().px_2().text_xs().text_color(Theme::muted()).child(*d)),
-        );
+        let numbers = self.week_numbers;
+        let weekdays =
+            div()
+                .flex()
+                .flex_none()
+                .h(scaled(26.))
+                .border_b_1()
+                .border_color(Theme::border())
+                .when(numbers, |d| d.child(div().flex_none().w(scaled(WEEK_NUMBER_W))))
+                .children(WEEKDAYS.iter().map(|d| {
+                    div().flex_1().flex().items_center().px_2().text_xs().text_color(Theme::muted()).child(*d)
+                }));
 
         let grid = self.state.grid();
         let mut rows = div().flex().flex_col().flex_1().min_h_0();
         for week in grid.chunks(7) {
             let mut row = div().flex().flex_1().min_h_0().border_b_1().border_color(Theme::row_border());
+            if numbers {
+                let number = CalendarState::week_number(week[0]);
+                let key = week[0].format("%Y-%m-%d").to_string();
+                row = row.child(
+                    div()
+                        .debug_selector(move || format!("week-number-{key}"))
+                        .flex_none()
+                        .w(scaled(WEEK_NUMBER_W))
+                        .pt(px(6.))
+                        .flex()
+                        .justify_center()
+                        .border_r_1()
+                        .border_color(Theme::row_border())
+                        .font_family(Theme::mono_family())
+                        .text_xs()
+                        .text_color(Theme::muted())
+                        .child(number.to_string()),
+                );
+            }
             for day in week {
                 row = row.child(self.render_cell(*day, cx));
             }
@@ -536,7 +584,7 @@ impl CalendarView {
             .when(selected, |d| d.bg(Theme::selected()))
             .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.state.select(day);
+                this.state.select_shown(day);
                 cx.notify();
             }))
             .child(

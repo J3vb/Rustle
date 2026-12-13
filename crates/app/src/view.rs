@@ -805,8 +805,11 @@ impl MailView {
         let cmds = self.state.set_ask_before_web_pictures(self.settings.ask_before_web_pictures);
         self.send_all(cmds);
         self.state.set_conversations(self.settings.conversations);
-        let mode = self.settings.calendar_mode;
-        self.calendar.update(cx, |c, cx| c.use_mode(mode, cx));
+        let (mode, week_numbers) = (self.settings.calendar_mode, self.settings.calendar_week_numbers);
+        self.calendar.update(cx, |c, cx| {
+            c.use_mode(mode, cx);
+            c.set_week_numbers(week_numbers, cx);
+        });
         cx.notify();
     }
 
@@ -866,6 +869,8 @@ impl MailView {
         self.state.set_conversations(new.conversations);
         self.settings_file.save(&new);
         let reminders_on = new.calendar_reminders && !self.settings.calendar_reminders;
+        let week_numbers = new.calendar_week_numbers;
+        self.calendar.update(cx, |c, cx| c.set_week_numbers(week_numbers, cx));
         self.settings = new;
         if reminders_on {
             self.plan_reminders(cx);
@@ -3643,6 +3648,77 @@ mod tests {
     }
 
     /// Review: "Calendar week view. Today: month view only."
+    /// Jeroen: a click on 1 January, shown grey in December, jumped to January.
+    #[gpui::test]
+    fn a_click_on_a_day_of_the_next_month_shows_that_day_and_keeps_the_month(cx: &mut TestAppContext) {
+        let (store, ..) = crate::calendar_state::tests::store_with_events();
+        crate::reminders::tests::add_event(&store, "ny", "New Year lunch", "20270101T120000", "20270101T140000", "");
+        let (view, _rec, cx) = open_with(cx, store);
+        cx.update(|_, cx| cx.bind_keys(crate::calendar_view::key_bindings()));
+        let calendar = view.read_with(cx, |v, _| v.calendar.clone());
+        calendar.update(cx, |c, cx| {
+            c.state.today = chrono::NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+            c.state.go_today();
+            cx.notify();
+        });
+        let tab = center(cx, "screen-calendar");
+        cx.simulate_click(tab, Modifiers::none());
+        let shown = |cx: &mut VisualTestContext| calendar.read_with(cx, |c, _| (c.title(), c.state.selected));
+        let day = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+
+        let new_year = center(cx, "day-2027-01-01");
+        cx.simulate_click(new_year, Modifiers::none());
+        assert_eq!(shown(cx), ("December 2026".to_string(), day(2027, 1, 1)), "the day is chosen, December stays");
+        assert!(cx.debug_bounds("day-2026-12-07").is_some(), "the same six weeks are on screen");
+        assert!(cx.debug_bounds("day-event-0").is_some(), "the day's events are listed");
+        assert!(day_titles(&view, cx, 2027, 1, 1).contains(&"New Year lunch".to_string()));
+
+        let november = center(cx, "day-2026-11-30");
+        cx.simulate_click(november, Modifiers::none());
+        assert_eq!(shown(cx), ("December 2026".to_string(), day(2026, 11, 30)));
+
+        // The arrows at the top and the arrow keys still change the month.
+        let new_year = center(cx, "day-2027-01-01");
+        cx.simulate_click(new_year, Modifiers::none());
+        cx.simulate_keystrokes("right");
+        assert_eq!(shown(cx), ("January 2027".to_string(), day(2027, 1, 2)));
+    }
+
+    #[gpui::test]
+    fn week_numbers_show_in_the_month_and_the_week_view_and_can_be_switched_off(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = SettingsFile(Some(dir.path().join("settings.json")));
+        let (view, _rec, cx) = open_calendar(cx);
+        view.update(cx, |v, cx| v.use_settings(file.clone(), cx));
+        cx.run_until_parked();
+        let calendar = view.read_with(cx, |v, _| v.calendar.clone());
+        // December 2026 on screen: six weeks, from Monday 30 November (week 49).
+        for monday in ["week-number-2026-11-30", "week-number-2026-12-07", "week-number-2027-01-04"] {
+            assert!(cx.debug_bounds(monday).is_some(), "{monday}");
+        }
+        let number = cx.debug_bounds("week-number-2026-12-07").unwrap();
+        let monday = cx.debug_bounds("day-2026-12-07").unwrap();
+        assert!(number.right() <= monday.left() && number.top() == monday.top(), "in front of its week");
+        let week = center(cx, "mode-week");
+        cx.simulate_click(week, Modifiers::none());
+        assert_eq!(calendar.read_with(cx, |c, _| c.title()), "7 – 13 December 2026 · week 50");
+
+        open_settings_dialog(&view, cx);
+        pick(cx, "week-numbers-off");
+        assert!(!file.load().calendar_week_numbers, "saved");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(calendar.read_with(cx, |c, _| c.title()), "7 – 13 December 2026");
+        let month = center(cx, "mode-month");
+        cx.simulate_click(month, Modifiers::none());
+        assert!(cx.debug_bounds("week-number-2026-12-07").is_none());
+        assert!(cx.debug_bounds("day-2026-12-07").is_some());
+
+        // It is on again after a restart only if the setting says so.
+        view.update(cx, |v, cx| v.use_settings(file.clone(), cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("week-number-2026-12-07").is_none());
+    }
+
     #[gpui::test]
     fn the_week_view_shows_seven_days_with_events_at_their_hours(cx: &mut TestAppContext) {
         use crate::calendar_state::CalendarMode;
