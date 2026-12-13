@@ -236,4 +236,23 @@ pub const MIGRATIONS: &[&str] = &[
     WHERE email LIKE '%@%'
     GROUP BY account_id, lower(email);
     "#,
+    // 15: conversations. `messages.thread` is the same number for mail that answers
+    // each other; `thread_ids` says which Message-ID belongs to which conversation.
+    // Stored mail starts as its own conversation; `threads_checked` says its folder
+    // was linked up from the headers (done once, at the next sync).
+    r#"
+    ALTER TABLE messages ADD COLUMN thread INTEGER NOT NULL DEFAULT 0;
+    UPDATE messages SET thread = id;
+    CREATE INDEX messages_thread ON messages(thread);
+
+    CREATE TABLE thread_ids (
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        msg_id     TEXT NOT NULL,
+        thread     INTEGER NOT NULL,
+        PRIMARY KEY (account_id, msg_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX thread_ids_thread ON thread_ids(thread);
+
+    ALTER TABLE folders ADD COLUMN threads_checked INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];

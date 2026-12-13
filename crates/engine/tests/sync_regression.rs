@@ -525,6 +525,7 @@ async fn mail_stored_before_paperclips_existed_is_marked_once() {
         size: 1,
         message_id_header: None,
         has_attachments: false,
+        references: Vec::new(),
     };
     s.store.upsert_messages(inbox, &[old(1, "Plain", 100), old(2, "Invoice", 200)]).unwrap();
     assert_eq!(paperclips(&s), [("Invoice".to_string(), false), ("Plain".to_string(), false)]);
@@ -542,6 +543,80 @@ async fn mail_stored_before_paperclips_existed_is_marked_once() {
     s.server.deliver("INBOX", "New", "a@example.com", 300);
     s.sync().await;
     assert_eq!(s.server.take_headers_fetched(), 1);
+}
+
+fn reply_raw(subject: &str, own: &str, answers: &str) -> Vec<u8> {
+    let links = if answers.is_empty() { String::new() } else { format!("References: {answers}\r\n") };
+    format!("From: a@example.com\r\nSubject: {subject}\r\nMessage-ID: {own}\r\n{links}\r\nHello\r\n").into_bytes()
+}
+
+/// (subject, conversation number) of the Inbox mail, oldest first.
+fn conversations(s: &Setup) -> Vec<(String, i64)> {
+    let mut all = s.store.list_messages(s.inbox().id, 50, 0).unwrap();
+    all.sort_by_key(|m| m.uid);
+    all.into_iter().map(|m| (m.subject, m.thread)).collect()
+}
+
+/// Review: no conversation view. Mail that answers each other gets the same
+/// conversation number, from the headers the sync reads anyway.
+#[tokio::test]
+async fn replies_end_up_in_the_conversation_of_the_mail_they_answer() {
+    let s = setup();
+    s.server.deliver_with_raw("INBOX", "Offerte", "a@example.com", 100, reply_raw("Offerte", "<a@x>", ""));
+    s.server.deliver("INBOX", "Other", "b@example.com", 150);
+    s.server.deliver_with_raw("INBOX", "Re: Offerte", "a@example.com", 200, reply_raw("Re: Offerte", "<b@x>", "<a@x>"));
+    s.sync().await;
+    let c = conversations(&s);
+    assert_eq!(c[0].1, c[2].1, "{c:?}");
+    assert_ne!(c[1].1, c[0].1);
+
+    // A later answer joins on the next sync.
+    s.server.deliver_with_raw(
+        "INBOX",
+        "RE: Offerte",
+        "a@example.com",
+        300,
+        reply_raw("RE: Offerte", "<c@x>", "<a@x> <b@x>"),
+    );
+    s.sync().await;
+    let c = conversations(&s);
+    assert_eq!(c[3].1, c[0].1);
+}
+
+/// Mail stored by a version without conversations is linked on the next sync, with
+/// the same single look at the headers that adds the paperclip marks.
+#[tokio::test]
+async fn mail_stored_before_conversations_existed_is_linked_once() {
+    let s = setup();
+    s.server.deliver_with_raw("INBOX", "Plan", "a@example.com", 100, reply_raw("Plan", "<a@x>", ""));
+    s.server.deliver_with_raw("INBOX", "Re: Plan", "a@example.com", 200, reply_raw("Re: Plan", "<b@x>", "<a@x>"));
+    // The store as the older version left it: the mail is there, nothing known about replies.
+    let inbox = s.store.upsert_folder(s.account.id, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    let old = |uid, subject: &str, date| rustle_domain::MessageHeaders {
+        uid,
+        subject: subject.into(),
+        from: None,
+        to: vec![],
+        date,
+        flags: Flags::default(),
+        size: 1,
+        message_id_header: None,
+        has_attachments: false,
+        references: Vec::new(),
+    };
+    s.store.upsert_messages(inbox, &[old(1, "Plan", 100), old(2, "Re: Plan", 200)]).unwrap();
+    let before = conversations(&s);
+    assert_ne!(before[0].1, before[1].1);
+
+    s.sync().await;
+    let after = conversations(&s);
+    assert_eq!(after[0].1, after[1].1);
+    assert_eq!(s.server.take_headers_fetched(), 2, "the two stored messages, once, for paperclips and links together");
+
+    let again = s.sync().await;
+    assert_eq!(again.unchanged_folders, 2, "linking is no change on the server");
+    assert_eq!(s.server.take_headers_fetched(), 0);
+    assert_eq!(conversations(&s), after);
 }
 
 /// Review finding: every sync asked the server for all UIDs and all flags of

@@ -428,6 +428,7 @@ fn fetch_to_headers(f: &Fetch) -> Option<MessageHeaders> {
         size: f.size.unwrap_or(0),
         message_id_header: parsed.message_id,
         has_attachments: parsed.has_attachments,
+        references: parsed.references,
     })
 }
 

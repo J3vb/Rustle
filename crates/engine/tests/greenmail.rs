@@ -477,6 +477,48 @@ async fn headers_from_a_real_server_say_which_mail_has_a_file() {
 
 #[tokio::test]
 #[ignore = "needs GreenMail"]
+async fn headers_from_a_real_server_say_which_mail_a_reply_answers() {
+    let user = unique_user();
+    // The test server makes the mailbox when its first mail arrives.
+    deliver(&user, "Hello").await;
+    wait_for_messages(&user, 1).await;
+    let plan = b"From: anna@localhost\r\nTo: me@localhost\r\nSubject: Plan\r\nMessage-ID: <plan@x.example>\r\n\r\nShall we?\r\n";
+    // A long References header is folded over two lines, as mail programs do.
+    let reply = b"From: bert@localhost\r\nTo: me@localhost\r\nSubject: Re: Plan\r\nMessage-ID: <reply@y.example>\r\nIn-Reply-To: <between@y.example>\r\nReferences: <plan@x.example>\r\n <between@y.example>\r\n\r\nYes.\r\n";
+    let mut c = ImapConnection::connect(&imap(), &user, &Credentials::Password(user.clone())).await.unwrap();
+    c.append("INBOX", plan, &[]).await.unwrap();
+    c.append("INBOX", reply, &[]).await.unwrap();
+    c.examine("INBOX").await.unwrap();
+    let uids = c.all_uids().await.unwrap();
+    let headers = c.fetch_headers(&uids).await.unwrap();
+    c.logout().await;
+    assert_eq!(headers[1].message_id_header.as_deref(), Some("<plan@x.example>"));
+    assert!(headers[1].references.is_empty());
+    assert_eq!(headers[2].references, ["<plan@x.example>", "<between@y.example>"]);
+
+    // Stored, the two are one conversation.
+    let store = Store::open_in_memory().unwrap();
+    let account = store
+        .insert_account(&AccountConfig {
+            display_name: "Test".into(),
+            email: user.clone(),
+            provider: Provider::Custom,
+            username: user.clone(),
+            auth: AuthKind::Password,
+            imap: imap(),
+            smtp: smtp_server(),
+        })
+        .unwrap();
+    let inbox = store.upsert_folder(account, "INBOX", Some("/"), Some(rustle_domain::FolderRole::Inbox)).unwrap();
+    store.upsert_messages(inbox, &headers).unwrap();
+    let mut stored = store.list_messages(inbox, 10, 0).unwrap();
+    stored.sort_by_key(|m| m.uid);
+    assert_eq!(stored[1].thread, stored[2].thread, "Plan and its answer");
+    assert_ne!(stored[0].thread, stored[1].thread, "Hello is on its own");
+}
+
+#[tokio::test]
+#[ignore = "needs GreenMail"]
 async fn folders_are_made_renamed_and_deleted_on_a_real_server() {
     use rustle_engine::FolderEdit;
 

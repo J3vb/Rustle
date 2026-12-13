@@ -264,15 +264,22 @@ pub(crate) async fn sync_folder(
         info!("UIDVALIDITY changed; refetching folder");
     }
 
-    if !store.attachments_checked(folder)? {
-        // Once per folder: mail stored by an older version has no paperclip marks yet.
+    let (clips_done, threads_done) = (store.attachments_checked(folder)?, store.threads_checked(folder)?);
+    if !clips_done || !threads_done {
+        // Once per folder: mail stored by an older version has no paperclip marks
+        // and is not linked into conversations yet. Its headers are read once more.
         let stored = store.list_uids(folder)?;
-        let mut marks = Vec::with_capacity(stored.len());
-        if !stored.is_empty() {
-            marks.extend(session.fetch_headers(&stored).await?.iter().map(|h| (h.uid, h.has_attachments)));
+        let headers = if stored.is_empty() { Vec::new() } else { session.fetch_headers(&stored).await? };
+        if !clips_done {
+            let marks: Vec<(u32, bool)> = headers.iter().map(|h| (h.uid, h.has_attachments)).collect();
+            let marked = store.set_attachment_marks(folder, &marks)?;
+            debug!(looked_at = stored.len(), marked, "paperclip marks added to stored mail");
         }
-        let marked = store.set_attachment_marks(folder, &marks)?;
-        debug!(looked_at = stored.len(), marked, "paperclip marks added to stored mail");
+        if !threads_done {
+            let links: Vec<_> = headers.into_iter().map(|h| (h.uid, h.message_id_header, h.references)).collect();
+            let joined = store.set_thread_links(folder, &links)?;
+            debug!(looked_at = stored.len(), joined, "stored mail linked into conversations");
+        }
     }
 
     let mark = status.mark().filter(|_| opts.skip_unchanged);

@@ -72,6 +72,12 @@ Drafts are local: the `drafts` table holds the compose fields as JSON (`storage/
 
 Web pictures (`MailState::load_pictures`): a picture from the web is only asked for when the user clicked "Show pictures" for that message, the sender is in the `picture_senders` table ("Always show from …"), or the setting says "Always show". Mail in Junk needs the click whatever the setting. A picture that was downloaded before is shown from the store without asking, because that contacts nobody. Pictures inside the mail (`cid:`) always show.
 
+## Conversations, in short
+
+Every message has a conversation number, `messages.thread` (`storage/src/threads.rs`). When a mail is stored, its own Message-ID and the ids it answers (References, In-Reply-To, read with the headers the sync fetches anyway) are looked up in `thread_ids` (per account). It joins the conversation one of those ids belongs to, when the subject without "Re:"/"Fwd:" is the same (`domain::subject_key`), like Gmail; if several match they become one. Otherwise it starts its own. So the order mail arrives in does not matter, a moved mail finds its conversation again, and a sender that reuses one Message-ID for everything does not end up in one giant conversation. Mail stored before this existed is linked once per folder at the next sync (`folders.threads_checked`), with the same header fetch as the paperclip marks.
+
+The list groups per folder, in the UI state (`state.rs`): `messages` holds the rows, a closed conversation is its newest mail, the older ones wait in `folded`. `selection()` adds the folded mail of the selected rows, so every action covers the whole conversation. Opening a conversation only changes which rows there are; nothing is asked from the store. The mail being read never disappears: if a newer reply arrives, its conversation is shown opened. Search results and the setting "One row per mail" skip the grouping. Not done: showing your own replies from Sent inside the conversation in the Inbox.
+
 ## Speed, in short
 
 Search waits 150 ms after the last key (`view::SEARCH_DELAY`) and then runs on a background thread; a result that arrives after more typing is dropped (`search_round`). Enter searches at once. Recipient suggestions read the small `known_addresses` table (see Contacts).
@@ -82,7 +88,7 @@ A mail of 200 lines or more draws only the lines near the screen (`app/src/body_
 
 ## Next milestones
 
-1. Conversation view, rich text compose, outbox, calendar week view, contacts screen.
+1. Rich text compose, outbox, calendar week view, contacts screen.
 2. Spam filter with tunable rules, then optional AI features.
 
 ## Contacts, in short

@@ -23,6 +23,7 @@ fn msg(uid: u32, date: i64, seen: bool) -> MessageHeaders {
         size: 1000 + uid,
         message_id_header: Some(format!("<{uid}@example.com>")),
         has_attachments: false,
+        references: Vec::new(),
     }
 }
 
@@ -325,6 +326,7 @@ fn search_shows_gmail_label_copies_once() {
     let copy = |uid| MessageHeaders {
         message_id_header: Some("<bill@x.be>".into()),
         has_attachments: false,
+        references: Vec::new(),
         ..mail(uid, "Factuur", ("P", "p@x.be"), 9)
     };
     store.upsert_messages(all, &[copy(50)]).unwrap();
@@ -334,6 +336,7 @@ fn search_shows_gmail_label_copies_once() {
     let gone = |uid| MessageHeaders {
         message_id_header: Some("<old@x.be>".into()),
         has_attachments: false,
+        references: Vec::new(),
         ..mail(uid, "Factuur oud", ("P", "p@x.be"), 1)
     };
     store.upsert_messages(trash, &[gone(4)]).unwrap();
@@ -928,4 +931,194 @@ fn upgrading_fills_the_known_addresses_from_the_mail_already_stored() {
     let found = store.suggest_addresses("a").unwrap();
     let got: Vec<(&str, Option<&str>)> = found.iter().map(|a| (a.email.as_str(), a.name.as_deref())).collect();
     assert_eq!(got, [("anna@example.org", Some("Anna Peeters")), ("news@shop.example", Some("Shop"))]);
+}
+
+/// A mail for the conversation tests: its own Message-ID and the ids it answers.
+fn linked(uid: u32, subject: &str, own: &str, answers: &[&str]) -> MessageHeaders {
+    MessageHeaders {
+        subject: subject.into(),
+        message_id_header: (!own.is_empty()).then(|| own.to_string()),
+        references: answers.iter().map(|s| s.to_string()).collect(),
+        ..msg(uid, 100 + uid as i64, true)
+    }
+}
+
+/// (subject, conversation number) of a folder's mail, oldest first.
+fn threads(store: &Store, folder: FolderId) -> Vec<(String, i64)> {
+    let mut all = store.list_messages(folder, 100, 0).unwrap();
+    all.sort_by_key(|m| m.uid);
+    all.into_iter().map(|m| (m.subject, m.thread)).collect()
+}
+
+/// Review: every mail was its own row; replies were not kept together.
+#[test]
+fn a_reply_joins_the_conversation_of_the_mail_it_answers() {
+    let (store, acc, inbox) = setup();
+    let sent = store.upsert_folder(acc, "Sent", Some("/"), Some(FolderRole::Sent)).unwrap();
+    store
+        .upsert_messages(
+            inbox,
+            &[
+                linked(1, "Offerte", "<a@x>", &[]),
+                linked(2, "Iets anders", "<z@x>", &[]),
+                linked(3, "Re: Offerte", "<c@x>", &["<a@x>", "<b@me>"]),
+            ],
+        )
+        .unwrap();
+    // My own answer sits in Sent; it is part of the same conversation.
+    store.upsert_messages(sent, &[linked(1, "RE: Offerte", "<b@me>", &["<a@x>"])]).unwrap();
+
+    let inbox_threads = threads(&store, inbox);
+    let offerte = inbox_threads[0].1;
+    assert_ne!(offerte, 0);
+    assert_eq!(inbox_threads[2].1, offerte, "the reply");
+    assert_ne!(inbox_threads[1].1, offerte, "other mail keeps its own number");
+    assert_eq!(threads(&store, sent)[0].1, offerte, "my answer in Sent");
+    // Search results carry the number too.
+    assert!(store.search("offerte", 10).unwrap().iter().all(|m| m.thread == offerte));
+
+    // A sync that sees the same mail again changes nothing.
+    store.upsert_messages(inbox, &[linked(3, "Re: Offerte", "<c@x>", &["<a@x>", "<b@me>"])]).unwrap();
+    assert_eq!(threads(&store, inbox), inbox_threads);
+}
+
+#[test]
+fn the_order_in_which_mail_arrives_does_not_matter_for_conversations() {
+    let (store, _, inbox) = setup();
+    // Two answers arrive before the mail they answer (a folder is synced newest first).
+    store.upsert_messages(inbox, &[linked(3, "Re: Plan", "<r2@x>", &["<a@x>", "<r1@x>"])]).unwrap();
+    store.upsert_messages(inbox, &[linked(2, "Re: Plan", "<r1@x>", &["<a@x>"])]).unwrap();
+    store.upsert_messages(inbox, &[linked(1, "Plan", "<a@x>", &[])]).unwrap();
+    let t = threads(&store, inbox);
+    assert!(t.iter().all(|(_, thread)| *thread == t[0].1), "{t:?}");
+
+    // Two conversations that turn out to be one: a late mail names both.
+    store.upsert_messages(inbox, &[linked(10, "Re: Feest", "<p1@x>", &["<start@x>"])]).unwrap();
+    store.upsert_messages(inbox, &[linked(11, "Re: Feest", "<q1@x>", &["<other@x>"])]).unwrap();
+    let before = threads(&store, inbox);
+    assert_ne!(before[3].1, before[4].1);
+    store.upsert_messages(inbox, &[linked(12, "RE: Feest", "<late@x>", &["<start@x>", "<other@x>"])]).unwrap();
+    let after = threads(&store, inbox);
+    assert!(after[3..].iter().all(|(_, thread)| *thread == after[3].1), "{after:?}");
+    assert_ne!(after[3].1, after[0].1, "and still apart from the first conversation");
+}
+
+/// Like Gmail: a changed subject starts a new conversation, also when the mail
+/// program still names the old mail. And senders that reuse one Message-ID for
+/// everything (some ticket systems) do not end up in one giant conversation.
+#[test]
+fn another_subject_is_another_conversation() {
+    let (store, _, inbox) = setup();
+    store
+        .upsert_messages(
+            inbox,
+            &[
+                linked(1, "Offerte", "<a@x>", &[]),
+                linked(2, "Nieuwe vraag", "<b@x>", &["<a@x>"]),
+                linked(3, "Re: Nieuwe vraag", "<c@x>", &["<a@x>", "<b@x>"]),
+                linked(4, "Ticket 1 closed", "<same@tickets>", &[]),
+                linked(5, "Ticket 2 closed", "<same@tickets>", &[]),
+                linked(6, "No ids at all", "", &[]),
+                linked(7, "No ids at all", "", &[]),
+            ],
+        )
+        .unwrap();
+    let t: Vec<i64> = threads(&store, inbox).into_iter().map(|(_, thread)| thread).collect();
+    assert_ne!(t[1], t[0], "new subject");
+    assert_eq!(t[2], t[1], "the answer to the new subject follows it");
+    assert_ne!(t[4], t[3], "same Message-ID, other subject");
+    assert_ne!(t[6], t[5], "mail without any id is never grouped");
+    let mut unique = t.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), 6);
+}
+
+#[test]
+fn conversations_stay_inside_one_account_and_survive_a_move() {
+    let (store, _, inbox) = setup();
+    let other = store.insert_account(&sample_config("other@example.com")).unwrap();
+    let other_inbox = store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    store
+        .upsert_messages(inbox, &[linked(1, "Plan", "<a@x>", &[]), linked(2, "Re: Plan", "<b@x>", &["<a@x>"])])
+        .unwrap();
+    store.upsert_messages(other_inbox, &[linked(1, "Re: Plan", "<c@x>", &["<a@x>"])]).unwrap();
+    let mine = threads(&store, inbox)[0].1;
+    assert_ne!(threads(&store, other_inbox)[0].1, mine);
+
+    // Moved to another folder: the server gives it a new UID there, the row is new,
+    // the conversation is the same.
+    let acc = store.list_accounts().unwrap()[0].id;
+    let archive = store.upsert_folder(acc, "Archive", Some("/"), Some(FolderRole::Archive)).unwrap();
+    store.delete_uids(inbox, &[2]).unwrap();
+    store.upsert_messages(archive, &[linked(9, "Re: Plan", "<b@x>", &["<a@x>"])]).unwrap();
+    assert_eq!(threads(&store, archive)[0].1, mine);
+}
+
+#[test]
+fn upgrading_leaves_stored_mail_alone_until_its_folder_is_linked_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    {
+        let mut conn = Connection::open(&path).unwrap();
+        let tx = conn.transaction().unwrap();
+        for migration in &MIGRATIONS[..14] {
+            tx.execute_batch(migration).unwrap();
+        }
+        tx.pragma_update(None, "user_version", 14).unwrap();
+        tx.execute_batch(
+            r#"INSERT INTO accounts (id, display_name, email, provider, username, auth, imap_host, imap_port,
+                imap_security, smtp_host, smtp_port, smtp_security)
+             VALUES (1, 'T', 'me@x.be', 'other', 'me', 'password', 'h', 993, 'tls', 'h', 587, 'starttls');
+             INSERT INTO folders (id, account_id, path, role) VALUES (1, 1, 'INBOX', 'inbox');
+             INSERT INTO messages (folder_id, uid, subject, date, message_id_header) VALUES
+                (1, 1, 'Plan', 1, '<a@x>'), (1, 2, 'Re: Plan', 2, '<b@x>'), (1, 3, 'Los', 3, '<c@x>');"#,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let inbox = FolderId(1);
+    let before = threads(&store, inbox);
+    assert_eq!(before.len(), 3);
+    assert!(before.iter().all(|(_, t)| *t != 0));
+    assert_ne!(before[0].1, before[1].1, "nothing is known about replies yet");
+    assert!(!store.threads_checked(inbox).unwrap());
+
+    // The next sync reads the headers once more and hands over the links.
+    let links = [
+        (1, Some("<a@x>".to_string()), vec![]),
+        (2, Some("<b@x>".to_string()), vec!["<a@x>".to_string()]),
+        (3, Some("<c@x>".to_string()), vec![]),
+        (99, None, vec![]),
+    ];
+    assert_eq!(store.set_thread_links(inbox, &links).unwrap(), 1, "one mail joined another");
+    assert!(store.threads_checked(inbox).unwrap());
+    let after = threads(&store, inbox);
+    assert_eq!(after[0].1, after[1].1);
+    assert_ne!(after[2].1, after[0].1);
+    assert_eq!(store.thread_of(store.list_messages(inbox, 10, 0).unwrap()[0].id).unwrap(), after[2].1);
+    // Linking is no change the server knows about: the folder still counts as unchanged.
+    store.set_sync_mark(inbox, Some("mark")).unwrap();
+    store.set_thread_links(inbox, &links).unwrap();
+    assert_eq!(store.sync_mark(inbox).unwrap().as_deref(), Some("mark"));
+}
+
+/// A deleted mail's row number can be handed out again. A mail that comes back
+/// (moved to another folder) must still be found by its replies.
+#[test]
+fn a_mail_that_comes_back_after_its_number_was_reused_still_gets_its_replies() {
+    let (store, acc, inbox) = setup();
+    let archive = store.upsert_folder(acc, "Archive", Some("/"), Some(FolderRole::Archive)).unwrap();
+    store.upsert_messages(inbox, &[linked(1, "Plan", "<a@x>", &[])]).unwrap();
+    store.delete_uids(inbox, &[1]).unwrap();
+    // Other mail takes the freed number, then "Plan" shows up in Archive.
+    store.upsert_messages(inbox, &[linked(2, "Invoice", "<other@x>", &[])]).unwrap();
+    store.upsert_messages(archive, &[linked(7, "Plan", "<a@x>", &[])]).unwrap();
+    store.upsert_messages(inbox, &[linked(3, "Re: Plan", "<b@x>", &["<a@x>"])]).unwrap();
+
+    let plan = threads(&store, archive)[0].1;
+    let inbox_now = threads(&store, inbox);
+    assert_eq!(inbox_now[1], ("Re: Plan".to_string(), plan), "the reply is with the mail it answers");
+    assert_ne!(inbox_now[0].1, plan, "the other mail is not part of it");
 }
