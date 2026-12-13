@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use crate::sidebar::Collapsed;
+use crate::sidebar::{Collapsed, Order};
 
 pub const HANDLE: f32 = 5.0;
 pub const MIN_SIDEBAR: f32 = 140.0;
@@ -24,6 +24,8 @@ pub struct Layout {
     pub show_activity: bool,
     /// The accounts and folders that are closed in the folder list.
     pub collapsed: Collapsed,
+    /// Your own order of the folder list.
+    pub order: Order,
 }
 
 impl Default for Layout {
@@ -34,6 +36,7 @@ impl Default for Layout {
             activity_h: 200.0,
             show_activity: false,
             collapsed: Collapsed::default(),
+            order: Order::default(),
         }
     }
 }

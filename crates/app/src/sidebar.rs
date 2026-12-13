@@ -1,7 +1,7 @@
 //! The folder list without the drawing: which accounts and folders are closed,
 //! which folder lines are on screen, and the numbers behind them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rustle_domain::{Folder, FolderRole};
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,114 @@ fn is_under(child: &Folder, parent: &Folder) -> bool {
     }
 }
 
+/// The folder that `f` sits in, as a path: the nearest folder above it that exists.
+/// Empty for a folder at the top of the account.
+fn home_of<'a>(f: &'a Folder, paths: &HashSet<&str>) -> &'a str {
+    let Some(d) = f.delimiter.as_deref().filter(|d| !d.is_empty()) else { return "" };
+    let mut rest = f.path.as_str();
+    while let Some(cut) = rest.rfind(d) {
+        rest = &rest[..cut];
+        if paths.contains(rest) {
+            return rest;
+        }
+    }
+    ""
+}
+
+/// Your own order of the folder list. Saved with the layout.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Order {
+    /// Per place in the tree (mail address plus the path of the folder they sit in,
+    /// empty for the top of the account): the folders there, in the chosen order.
+    pub folders: BTreeMap<String, Vec<String>>,
+}
+
+impl Order {
+    /// Put the folder `moved` on the place of `target`. Both must sit in the same folder
+    /// (or both at the top of the account); `folders` is the account's list as it is on
+    /// screen. Says whether anything changed.
+    pub fn move_folder(&mut self, email: &str, folders: &[Folder], moved: &str, target: &str) -> bool {
+        let paths: HashSet<&str> = folders.iter().map(|f| f.path.as_str()).collect();
+        let home = |path: &str| folders.iter().find(|f| f.path == path).map(|f| home_of(f, &paths));
+        let (Some(from_home), Some(to_home)) = (home(moved), home(target)) else { return false };
+        if from_home != to_home || moved == target {
+            return false;
+        }
+        let mut together: Vec<String> =
+            folders.iter().filter(|f| home_of(f, &paths) == from_home).map(|f| f.path.clone()).collect();
+        let (Some(from), Some(to)) =
+            (together.iter().position(|p| p == moved), together.iter().position(|p| p == target))
+        else {
+            return false;
+        };
+        let folder = together.remove(from);
+        together.insert(to, folder);
+        self.folders.insert(folder_key(email, from_home), together);
+        true
+    }
+
+    /// Move a folder one place up (-1) or down (+1) among the folders next to it.
+    pub fn step_folder(&mut self, email: &str, folders: &[Folder], moved: &str, by: isize) -> bool {
+        match neighbour(folders, moved, by) {
+            Some(target) => self.move_folder(email, folders, moved, &target),
+            None => false,
+        }
+    }
+
+    /// Forget the chosen folder order of every account.
+    pub fn reset_folders(&mut self) -> bool {
+        let had = !self.folders.is_empty();
+        self.folders.clear();
+        had
+    }
+}
+
+/// The folder one place above (-1) or below (+1) `path` among the folders that sit in the same folder.
+pub fn neighbour(folders: &[Folder], path: &str, by: isize) -> Option<String> {
+    let paths: HashSet<&str> = folders.iter().map(|f| f.path.as_str()).collect();
+    let home = folders.iter().find(|f| f.path == path).map(|f| home_of(f, &paths))?;
+    let together: Vec<&str> = folders.iter().filter(|f| home_of(f, &paths) == home).map(|f| f.path.as_str()).collect();
+    let at = together.iter().position(|p| *p == path)? as isize + by;
+    usize::try_from(at).ok().and_then(|at| together.get(at)).map(|p| p.to_string())
+}
+
+/// Put an account's folders in your own order. `folders` comes in the standard tree order;
+/// the result is still a tree (every folder right after the one it sits in). Folders that
+/// are not in the saved order (new ones) come after the ones that are.
+pub fn arrange(email: &str, folders: Vec<Folder>, order: &Order) -> Vec<Folder> {
+    let prefix = folder_key(email, "");
+    if !order.folders.keys().any(|k| k.starts_with(&prefix)) {
+        return folders;
+    }
+    let mut walk: Vec<usize> = Vec::with_capacity(folders.len());
+    {
+        let paths: HashSet<&str> = folders.iter().map(|f| f.path.as_str()).collect();
+        let mut inside: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (ix, f) in folders.iter().enumerate() {
+            inside.entry(home_of(f, &paths)).or_default().push(ix);
+        }
+        for (home, list) in inside.iter_mut() {
+            if let Some(wanted) = order.folders.get(&folder_key(email, home)) {
+                // Stable: folders the saved order does not know keep their standard order, at the end.
+                list.sort_by_key(|ix| wanted.iter().position(|p| *p == folders[*ix].path).unwrap_or(usize::MAX));
+            }
+        }
+        let mut todo: Vec<usize> = inside.get("").map(|top| top.iter().rev().copied().collect()).unwrap_or_default();
+        while let Some(ix) = todo.pop() {
+            walk.push(ix);
+            if let Some(list) = inside.get(folders[ix].path.as_str()) {
+                todo.extend(list.iter().rev());
+            }
+        }
+    }
+    let mut slots: Vec<Option<Folder>> = folders.into_iter().map(Some).collect();
+    let mut arranged: Vec<Folder> = walk.into_iter().filter_map(|ix| slots[ix].take()).collect();
+    // Nothing may get lost, whatever the saved order says.
+    arranged.extend(slots.into_iter().flatten());
+    arranged
+}
+
 /// One folder line on screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderLine<'a> {
@@ -71,15 +179,27 @@ pub struct FolderLine<'a> {
     /// so new mail in there is not missed.
     pub unread: u32,
     pub total: u32,
+    /// The folder it sits in (a path, empty at the top) and its place among the folders there.
+    /// Folders can only change places with the ones next to them.
+    pub home: &'a str,
+    pub place: usize,
 }
 
 /// The folder lines of one account that are on screen, in order. `folders` is in tree
 /// order (every folder right after its parent), as the store gives it.
 pub fn folder_lines<'a>(email: &str, folders: &'a [Folder], collapsed: &Collapsed) -> Vec<FolderLine<'a>> {
     let mut lines: Vec<FolderLine<'a>> = Vec::new();
+    let paths: HashSet<&str> = folders.iter().map(|f| f.path.as_str()).collect();
+    let mut places: HashMap<&str, usize> = HashMap::new();
     // The closed folder whose subfolders are being skipped right now.
     let mut hiding: Option<usize> = None;
     for (ix, folder) in folders.iter().enumerate() {
+        let home = home_of(folder, &paths);
+        let place = {
+            let next = places.entry(home).or_insert(0);
+            *next += 1;
+            *next - 1
+        };
         if let Some(line) = hiding {
             if is_under(folder, lines[line].folder) {
                 lines[line].unread += folder.unread;
@@ -93,7 +213,15 @@ pub fn folder_lines<'a>(email: &str, folders: &'a [Folder], collapsed: &Collapse
         if closed {
             hiding = Some(lines.len());
         }
-        lines.push(FolderLine { folder, has_children, closed, unread: folder.unread, total: folder.total });
+        lines.push(FolderLine {
+            folder,
+            has_children,
+            closed,
+            unread: folder.unread,
+            total: folder.total,
+            home,
+            place,
+        });
     }
     lines
 }
@@ -188,6 +316,107 @@ mod tests {
         assert_eq!(folder_lines("me@example.com", &folders, &collapsed).len(), 6);
     }
 
+    fn paths(folders: &[Folder]) -> Vec<&str> {
+        folders.iter().map(|f| f.path.as_str()).collect()
+    }
+
+    /// Jeroen, Dec 2026: "we also need to be able to move around the order of which folders they are."
+    #[test]
+    fn folders_take_the_place_you_give_them_and_stay_a_tree() {
+        let mut order = Order::default();
+        let standard = tree();
+        assert_eq!(paths(&arrange("me@example.com", tree(), &order)), paths(&standard), "nothing chosen yet");
+
+        // Spam onto the Inbox: Spam is first now, the Inbox and everything in it follows.
+        assert!(order.move_folder("me@example.com", &standard, "Spam", "INBOX"));
+        let now = arrange("me@example.com", tree(), &order);
+        assert_eq!(
+            paths(&now),
+            vec!["Spam", "INBOX", "INBOX/Jobs", "INBOX/Jobs/Old", "INBOX/Receipts", "INBOX-old", "Sent"]
+        );
+        // The Inbox down onto Sent: it lands behind Sent, with its subfolders.
+        assert!(order.move_folder("me@example.com", &now, "INBOX", "Sent"));
+        let now = arrange("me@example.com", tree(), &order);
+        assert_eq!(
+            paths(&now),
+            vec!["Spam", "INBOX-old", "Sent", "INBOX", "INBOX/Jobs", "INBOX/Jobs/Old", "INBOX/Receipts"]
+        );
+        // Inside the Inbox: Receipts above Jobs.
+        assert!(order.move_folder("me@example.com", &now, "INBOX/Receipts", "INBOX/Jobs"));
+        let now = arrange("me@example.com", tree(), &order);
+        assert_eq!(&paths(&now)[3..], ["INBOX", "INBOX/Receipts", "INBOX/Jobs", "INBOX/Jobs/Old"]);
+
+        // Not onto a folder that sits somewhere else, not onto itself, not a folder that is not there.
+        assert!(!order.move_folder("me@example.com", &now, "INBOX/Jobs", "Sent"));
+        assert!(!order.move_folder("me@example.com", &now, "Sent", "Sent"));
+        assert!(!order.move_folder("me@example.com", &now, "Sent", "Nowhere"));
+        // Another account with the same folders keeps the standard order.
+        assert_eq!(paths(&arrange("other@example.com", tree(), &order)), paths(&standard));
+
+        // A folder made later is not in the saved order: it comes after the others and is not lost.
+        let mut more = tree();
+        more.push(folder(8, "Archive", Some(FolderRole::Archive), 0, 1));
+        more.push(folder(9, "INBOX/Aaa", None, 0, 0));
+        let now = arrange("me@example.com", more, &order);
+        assert_eq!(
+            paths(&now),
+            vec![
+                "Spam",
+                "INBOX-old",
+                "Sent",
+                "INBOX",
+                "INBOX/Receipts",
+                "INBOX/Jobs",
+                "INBOX/Jobs/Old",
+                "INBOX/Aaa",
+                "Archive"
+            ]
+        );
+
+        assert!(order.reset_folders());
+        assert!(!order.reset_folders(), "nothing left to forget");
+        assert_eq!(paths(&arrange("me@example.com", tree(), &order)), paths(&standard));
+    }
+
+    #[test]
+    fn a_folder_moves_one_place_up_or_down_and_stops_at_the_ends() {
+        let mut order = Order::default();
+        let standard = tree();
+        assert_eq!(neighbour(&standard, "Sent", -1).as_deref(), Some("INBOX-old"));
+        assert_eq!(neighbour(&standard, "Sent", 1).as_deref(), Some("Spam"));
+        assert_eq!(neighbour(&standard, "INBOX", -1), None);
+        assert_eq!(neighbour(&standard, "Spam", 1), None);
+        assert_eq!(neighbour(&standard, "INBOX/Jobs", -1), None, "the Inbox itself is not next to it");
+        assert_eq!(neighbour(&standard, "INBOX/Jobs", 1).as_deref(), Some("INBOX/Receipts"));
+
+        assert!(order.step_folder("me@example.com", &standard, "Sent", -1));
+        let now = arrange("me@example.com", tree(), &order);
+        assert_eq!(&paths(&now)[4..], ["Sent", "INBOX-old", "Spam"]);
+        assert!(!order.step_folder("me@example.com", &now, "Spam", 1), "already the last one");
+        let lines = folder_lines("me@example.com", &now, &Collapsed::default());
+        let places: Vec<(&str, &str, usize)> =
+            lines.iter().map(|l| (l.folder.path.as_str(), l.home, l.place)).collect();
+        assert_eq!(places[0], ("INBOX", "", 0));
+        assert_eq!(places[1], ("INBOX/Jobs", "INBOX", 0));
+        assert_eq!(places[2], ("INBOX/Jobs/Old", "INBOX/Jobs", 0));
+        assert_eq!(places[3], ("INBOX/Receipts", "INBOX", 1));
+        assert_eq!(places[4], ("Sent", "", 1));
+    }
+
+    /// A folder whose parent is not a folder itself (some servers do this) still has a place.
+    #[test]
+    fn a_folder_without_its_parent_counts_as_one_level_up() {
+        let folders = vec![
+            folder(1, "INBOX", Some(FolderRole::Inbox), 0, 0),
+            folder(2, "Lists/Rust", None, 0, 0),
+            folder(3, "Sent", Some(FolderRole::Sent), 0, 0),
+        ];
+        let mut order = Order::default();
+        assert!(order.move_folder("me@example.com", &folders, "Lists/Rust", "INBOX"));
+        let now = arrange("me@example.com", folders, &order);
+        assert_eq!(paths(&now), vec!["Lists/Rust", "INBOX", "Sent"]);
+    }
+
     #[test]
     fn a_folder_without_subfolders_cannot_be_closed() {
         let folders = tree();
@@ -216,5 +445,11 @@ mod tests {
         let text = serde_json::to_string(&collapsed).unwrap();
         assert_eq!(serde_json::from_str::<Collapsed>(&text).unwrap(), collapsed);
         assert_eq!(serde_json::from_str::<Collapsed>("{}").unwrap(), Collapsed::default());
+
+        let mut order = Order::default();
+        order.move_folder("me@example.com", &tree(), "Spam", "INBOX");
+        let text = serde_json::to_string(&order).unwrap();
+        assert_eq!(serde_json::from_str::<Order>(&text).unwrap(), order);
+        assert_eq!(serde_json::from_str::<Order>("{}").unwrap(), Order::default());
     }
 }
