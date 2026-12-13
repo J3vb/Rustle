@@ -40,9 +40,62 @@ pub enum ProtocolError {
     Timeout(u64),
 }
 
+/// A server said "403 Forbidden". The answer says why; this turns it into an
+/// error in Rustle's own fixed words (the server's text is never passed on).
+/// A switched-off API is not a login problem: signing in again does not help.
+pub(crate) fn forbidden(who: &str, body: &str) -> ProtocolError {
+    let b = body.to_ascii_lowercase();
+    let has = |marks: &[&str]| marks.iter().any(|m| b.contains(m));
+    if has(&["service_disabled", "accessnotconfigured", "has not been used in project", "or it is disabled"]) {
+        ProtocolError::Http(format!("{who} said 403: the API is switched off"))
+    } else if has(&[
+        "scope_insufficient",
+        "insufficientpermissions",
+        "insufficient authentication scopes",
+        "insufficient permission",
+        "erroraccessdenied",
+        "access is denied",
+    ]) {
+        ProtocolError::Auth(format!("{who} said 403: a permission is missing"))
+    } else {
+        ProtocolError::Auth(format!("{who} said 403"))
+    }
+}
+
 impl ProtocolError {
     /// Auth failures are worth surfacing differently: the user has to act.
     pub fn is_auth(&self) -> bool {
         matches!(self, ProtocolError::Auth(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A switched-off API was reported as "sign in again", which cannot fix it.
+    #[test]
+    fn a_403_says_why_in_rustles_own_words() {
+        let off = forbidden(
+            "Google contacts",
+            r#"{"error":{"code":403,"message":"People API has not been used in project 123 before or it is disabled.","status":"PERMISSION_DENIED","details":[{"reason":"SERVICE_DISABLED"}]}}"#,
+        );
+        assert!(!off.is_auth(), "signing in again does not switch an API on");
+        assert_eq!(off.to_string(), "calendar server: Google contacts said 403: the API is switched off");
+
+        let scope = forbidden(
+            "calendar server",
+            r#"{"error":{"status":"PERMISSION_DENIED","message":"Request had insufficient authentication scopes.","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}"#,
+        );
+        assert!(scope.is_auth());
+        assert_eq!(scope.to_string(), "login failed: calendar server said 403: a permission is missing");
+
+        let graph =
+            forbidden("Microsoft Graph", r#"{"error":{"code":"ErrorAccessDenied","message":"Access is denied."}}"#);
+        assert_eq!(graph.to_string(), "login failed: Microsoft Graph said 403: a permission is missing");
+
+        let other = forbidden("Microsoft Graph", "<html>private text from the server</html>");
+        assert!(other.is_auth());
+        assert_eq!(other.to_string(), "login failed: Microsoft Graph said 403", "the server's text is not passed on");
     }
 }
