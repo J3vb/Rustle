@@ -4279,6 +4279,7 @@ mod tests {
                 assert_eq!(d.calendar, home, "first calendar on screen");
                 assert_eq!(d.url, None);
                 assert!(d.change_times);
+                assert_eq!(d.fields.reminder, rustle_calendar::ReminderChoice::Off, "none chosen, none asked");
                 let nine = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap().and_hms_opt(9, 0, 0).unwrap();
                 let start = rustle_calendar::DisplayZone::Local.to_utc(nine).unwrap();
                 assert_eq!(
@@ -4300,6 +4301,121 @@ mod tests {
         cx.simulate_keystrokes("escape");
         assert!(event_form_of(&view, cx).is_none());
         assert!(rec.take().is_empty());
+    }
+
+    /// Click a choice in the event form's reminder row.
+    fn pick_reminder(cx: &mut VisualTestContext, key: &'static str) {
+        let at = center(cx, key);
+        cx.simulate_click(at, Modifiers::none());
+    }
+
+    fn save_event_form(rec: &crate::link::Recorder, cx: &mut VisualTestContext) -> rustle_engine::EventDraft {
+        let at = center(cx, "event-save");
+        cx.simulate_click(at, Modifiers::none());
+        match rec.take().as_slice() {
+            [Command::SaveEvent(d)] => d.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn a_new_event_can_get_a_reminder(cx: &mut TestAppContext) {
+        use rustle_calendar::ReminderChoice;
+        let (view, rec, cx) = open_calendar(cx);
+        select_day(&view, cx, 15);
+        cx.simulate_keystrokes("n");
+        let form = event_form_of(&view, cx).expect("N opens the form");
+        assert_eq!(form.read_with(cx, |f, _| f.reminder), None, "a new event starts without one");
+        for key in [
+            "event-reminder-none",
+            "event-reminder-0",
+            "event-reminder-5",
+            "event-reminder-15",
+            "event-reminder-30",
+            "event-reminder-60",
+            "event-reminder-1440",
+        ] {
+            assert!(cx.debug_bounds(key).is_some(), "{key}");
+        }
+        cx.simulate_input("Dentist");
+        pick_reminder(cx, "event-reminder-30");
+        assert_eq!(form.read_with(cx, |f, _| f.reminder), Some(30));
+        // The keyboard still works after the click: Enter saves.
+        cx.simulate_keystrokes("enter");
+        match rec.take().as_slice() {
+            [Command::SaveEvent(d)] => {
+                assert_eq!(d.fields.summary, "Dentist");
+                assert_eq!(d.fields.reminder, ReminderChoice::Before(30));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn an_event_shows_its_reminder_and_only_a_changed_one_is_sent(cx: &mut TestAppContext) {
+        use rustle_calendar::ReminderChoice;
+        let store = crate::reminders::tests::store_with_dentist();
+        // One with a reminder time that is not in the usual row.
+        crate::reminders::tests::add_event(
+            &store,
+            "walk",
+            "Walk",
+            "20261216T100000",
+            "20261216T103000",
+            "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\n",
+        );
+        let (view, rec, cx) = open_with(cx, store);
+        let account = view.read_with(cx, |v, _| v.state.store().list_accounts().unwrap()[0].id);
+        let open = |cx: &mut VisualTestContext, day: u32, title: &str| {
+            let calendar = view.read_with(cx, |v, _| v.calendar.clone());
+            let event = calendar.update(cx, |c, cx| {
+                c.state.today = chrono::NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+                c.state.go_today();
+                cx.notify();
+                let day = chrono::NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+                c.state.day(day).iter().find(|e| e.occurrence.summary == title).cloned().expect("event on that day")
+            });
+            view.update(cx, |v, cx| v.open_event_form(crate::event_form::Target::Existing(event), cx));
+            cx.run_until_parked();
+            view.read_with(cx, |v, _| v.event_form.clone()).expect("form open")
+        };
+        let saved = |cx: &mut VisualTestContext| {
+            rec.events.try_send(Event::EventSaved { account, deleted: false }).unwrap();
+            cx.run_until_parked();
+        };
+
+        let form = open(cx, 14, "Dentist");
+        assert_eq!(form.read_with(cx, |f, _| f.reminder), Some(15), "the form shows what the event has");
+        assert_eq!(save_event_form(&rec, cx).fields.reminder, ReminderChoice::Keep, "untouched: left as it is");
+        saved(cx);
+
+        let form = open(cx, 14, "Dentist");
+        pick_reminder(cx, "event-reminder-60");
+        assert_eq!(form.read_with(cx, |f, _| f.reminder), Some(60));
+        let draft = save_event_form(&rec, cx);
+        assert_eq!(draft.fields.reminder, ReminderChoice::Before(60));
+        assert_eq!(draft.fields.summary, "Dentist", "the rest of the event is sent as it was");
+        saved(cx);
+
+        open(cx, 14, "Dentist");
+        pick_reminder(cx, "event-reminder-none");
+        assert_eq!(save_event_form(&rec, cx).fields.reminder, ReminderChoice::Off);
+        saved(cx);
+
+        // Ten minutes is not a usual choice: the event's own time gets a place in the row.
+        let form = open(cx, 16, "Walk");
+        assert_eq!(form.read_with(cx, |f, _| f.reminder), Some(10));
+        assert!(cx.debug_bounds("event-reminder-10").is_some());
+        pick_reminder(cx, "event-reminder-5");
+        assert!(cx.debug_bounds("event-reminder-10").is_some(), "still there to go back to");
+        pick_reminder(cx, "event-reminder-10");
+        assert_eq!(save_event_form(&rec, cx).fields.reminder, ReminderChoice::Keep);
+        saved(cx);
+
+        // An event without one does not offer the odd choice.
+        let form = open(cx, 24, "Holiday");
+        assert_eq!(form.read_with(cx, |f, _| f.reminder), None);
+        assert!(cx.debug_bounds("event-reminder-10").is_none());
     }
 
     #[gpui::test]

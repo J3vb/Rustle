@@ -114,6 +114,7 @@ async fn creates_changes_and_deletes_events() {
             start: Utc.with_ymd_and_hms(2026, 12, 15, 11, 0, 0).unwrap(),
             end: Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap(),
         },
+        reminder: rustle_calendar::ReminderChoice::Keep,
     };
     let created = g.create_event(&format!("{base}/me/calendars/cal1"), &fields).await.unwrap();
     assert_eq!(created.url, format!("{base}/me/events/new1"));

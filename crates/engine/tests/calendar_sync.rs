@@ -205,6 +205,7 @@ fn lunch(hour: u32) -> rustle_calendar::EventFields {
             start: chrono::Utc.with_ymd_and_hms(2026, 12, 15, hour, 0, 0).unwrap(),
             end: chrono::Utc.with_ymd_and_hms(2026, 12, 15, hour + 1, 0, 0).unwrap(),
         },
+        reminder: rustle_calendar::ReminderChoice::Keep,
     }
 }
 
@@ -260,6 +261,37 @@ async fn changing_an_event_keeps_what_the_form_does_not_show() {
     assert!(on_server.contains("RRULE:FREQ=DAILY") && on_server.contains("TRIGGER:-PT5M"), "{on_server}");
     assert!(on_server.contains("DTSTART:20261214T090000Z"), "times kept for a repeating event: {on_server}");
     assert_eq!(s.work_events(), vec![on_server]);
+}
+
+#[tokio::test]
+async fn a_reminder_chosen_in_rustle_reaches_the_server_and_can_be_changed() {
+    use rustle_calendar::{Alarm, ReminderChoice, parse};
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.sync_at(1000).await;
+    let with = |reminder| rustle_calendar::EventFields { reminder, ..lunch(11) };
+    let new =
+        EventDraft { calendar: s.work_id(), url: None, fields: with(ReminderChoice::Before(30)), change_times: true };
+    s.save(&new).await.unwrap();
+    let url = s.server.event_files(WORK)[0].clone();
+    let alarms = |s: &Setup| parse(&s.server.event_file(WORK, &url).unwrap())[0].alarms.clone();
+    assert_eq!(alarms(&s), vec![Alarm::FromStart(-chrono::Duration::minutes(30))]);
+    assert_eq!(s.work_events(), vec![s.server.event_file(WORK, &url).unwrap()]);
+
+    let change = |reminder| EventDraft {
+        calendar: s.work_id(),
+        url: Some(url.clone()),
+        fields: with(reminder),
+        change_times: true,
+    };
+    s.save(&change(ReminderChoice::Keep)).await.unwrap();
+    assert_eq!(alarms(&s).len(), 1, "saving other changes leaves the reminder");
+    s.save(&change(ReminderChoice::Before(1440))).await.unwrap();
+    assert_eq!(alarms(&s), vec![Alarm::FromStart(-chrono::Duration::days(1))]);
+    s.save(&change(ReminderChoice::Off)).await.unwrap();
+    assert!(alarms(&s).is_empty());
+    assert_eq!(s.work_events(), vec![s.server.event_file(WORK, &url).unwrap()]);
 }
 
 #[tokio::test]

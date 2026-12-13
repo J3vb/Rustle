@@ -10,6 +10,19 @@ pub struct EventFields {
     pub location: String,
     pub description: String,
     pub when: When,
+    pub reminder: ReminderChoice,
+}
+
+/// What to do with the event's reminder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReminderChoice {
+    /// Leave it as it is. A new event gets what its calendar gives it.
+    #[default]
+    Keep,
+    /// No reminder.
+    Off,
+    /// This many minutes before the start.
+    Before(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +82,28 @@ fn text_lines(f: &EventFields) -> Vec<String> {
     v
 }
 
+/// `-PT15M`, `-P1D`, or `PT0S` for "at the start".
+fn trigger(minutes: u32) -> String {
+    match minutes {
+        0 => "PT0S".to_string(),
+        m if m.is_multiple_of(1440) => format!("-P{}D", m / 1440),
+        m => format!("-PT{m}M"),
+    }
+}
+
+fn alarm_lines(f: &EventFields) -> Vec<String> {
+    match f.reminder {
+        ReminderChoice::Before(minutes) => vec![
+            "BEGIN:VALARM".to_string(),
+            "ACTION:DISPLAY".to_string(),
+            format!("DESCRIPTION:{}", escape(&f.summary)),
+            format!("TRIGGER:{}", trigger(minutes)),
+            "END:VALARM".to_string(),
+        ],
+        ReminderChoice::Keep | ReminderChoice::Off => Vec::new(),
+    }
+}
+
 /// A complete new calendar file with one event.
 pub fn new_event_ics(uid: &str, fields: &EventFields, now: DateTime<Utc>) -> String {
     let mut out = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Rustle//Rustle//EN\r\nBEGIN:VEVENT\r\n");
@@ -77,7 +112,7 @@ pub fn new_event_ics(uid: &str, fields: &EventFields, now: DateTime<Utc>) -> Str
     for l in time_lines(&fields.when) {
         out.push_str(&fold(&l));
     }
-    for l in text_lines(fields) {
+    for l in text_lines(fields).into_iter().chain(alarm_lines(fields)) {
         out.push_str(&fold(&l));
     }
     out.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
@@ -86,7 +121,9 @@ pub fn new_event_ics(uid: &str, fields: &EventFields, now: DateTime<Utc>) -> Str
 
 /// Change the main event (the one without RECURRENCE-ID) of an existing file.
 /// With `change_times` false the start and end stay as they are (repeating
-/// events, whose times Rustle doesn't edit). Everything else is kept.
+/// events, whose times Rustle doesn't edit). A reminder choice other than
+/// `Keep` replaces the reminders Rustle shows; ones it doesn't show (a mail
+/// from the server) stay. Everything else is kept.
 pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool, now: DateTime<Utc>) -> String {
     // Work on unfolded lines, write folded ones.
     let mut lines: Vec<String> = Vec::new();
@@ -130,19 +167,44 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
         .and_then(|n| n.trim().parse::<u32>().ok())
         .unwrap_or(0);
     // Only lines at the top level of the event, not inside an alarm.
+    let new_reminder = fields.reminder != ReminderChoice::Keep;
     let mut depth = 0;
     let mut kept: Vec<String> = Vec::new();
+    // The lines of the alarm being read, until its end says if it stays.
+    let mut alarm: Option<Vec<String>> = None;
     for l in &lines[b + 1..e] {
         let name = name_of(l);
         if name == "BEGIN" {
             depth += 1;
+            if depth == 1 && new_reminder && l.eq_ignore_ascii_case("BEGIN:VALARM") {
+                alarm = Some(Vec::new());
+            }
         } else if name == "END" {
             depth -= 1;
         } else if depth == 0 && replace.contains(&name.as_str()) {
             continue;
         }
-        kept.push(l.clone());
+        match &mut alarm {
+            Some(block) => {
+                block.push(l.clone());
+                if depth == 0 {
+                    let block = alarm.take().unwrap_or_default();
+                    let silent = block.iter().any(|l| {
+                        name_of(l) == "ACTION"
+                            && l.split(':').nth(1).is_some_and(|a| {
+                                let a = a.trim();
+                                a.eq_ignore_ascii_case("EMAIL") || a.eq_ignore_ascii_case("NONE")
+                            })
+                    });
+                    if silent {
+                        kept.extend(block);
+                    }
+                }
+            }
+            None => kept.push(l.clone()),
+        }
     }
+    kept.extend(alarm.take().unwrap_or_default());
     let mut fresh: Vec<String> = Vec::new();
     fresh.push(format!("DTSTAMP:{}", now.format("%Y%m%dT%H%M%SZ")));
     fresh.push(format!("LAST-MODIFIED:{}", now.format("%Y%m%dT%H%M%SZ")));
@@ -153,8 +215,13 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
     fresh.extend(text_lines(fields));
     // New properties go before any nested block (like VALARM).
     let nested_at = kept.iter().position(|l| name_of(l) == "BEGIN").unwrap_or(kept.len());
-    let body: Vec<String> =
-        kept[..nested_at].iter().cloned().chain(fresh).chain(kept[nested_at..].iter().cloned()).collect();
+    let body: Vec<String> = kept[..nested_at]
+        .iter()
+        .cloned()
+        .chain(fresh)
+        .chain(kept[nested_at..].iter().cloned())
+        .chain(alarm_lines(fields))
+        .collect();
 
     let mut out = String::new();
     for l in lines[..=b].iter().chain(body.iter()).chain(lines[e..].iter()) {
@@ -178,6 +245,7 @@ mod tests {
                 start: Utc.with_ymd_and_hms(2026, 12, 15, 9, 0, 0).unwrap(),
                 end: Utc.with_ymd_and_hms(2026, 12, 15, 10, 0, 0).unwrap(),
             },
+            reminder: ReminderChoice::Keep,
         }
     }
 
@@ -236,5 +304,65 @@ DTSTART;TZID=Europe/Brussels:20261214T110000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         let moved = update_event_ics(old, &fields("New title"), true, now());
         assert!(matches!(parse(&moved)[0].start, Some(EventTime::Utc(_))), "times replaced");
         assert!(!moved.contains("DTSTART;TZID=Europe/Brussels:20261207"));
+    }
+
+    #[test]
+    fn a_new_event_gets_the_chosen_reminder() {
+        use crate::Alarm;
+        use chrono::Duration;
+        let with = |reminder| EventFields { reminder, ..fields("Dentist, 2nd floor") };
+        for (choice, want) in [
+            (ReminderChoice::Before(15), Some(Alarm::FromStart(-Duration::minutes(15)))),
+            (ReminderChoice::Before(0), Some(Alarm::FromStart(Duration::zero()))),
+            (ReminderChoice::Before(1440), Some(Alarm::FromStart(-Duration::days(1)))),
+            (ReminderChoice::Before(90), Some(Alarm::FromStart(-Duration::minutes(90)))),
+            (ReminderChoice::Off, None),
+            (ReminderChoice::Keep, None),
+        ] {
+            let ics = new_event_ics("abc", &with(choice), now());
+            let ev = &parse(&ics)[0];
+            assert_eq!(ev.alarms, want.into_iter().collect::<Vec<_>>(), "{choice:?}");
+            assert_eq!(ev.summary, "Dentist, 2nd floor");
+        }
+        let ics = new_event_ics("abc", &with(ReminderChoice::Before(1440)), now());
+        assert!(ics.contains("TRIGGER:-P1D\r\n"), "whole days are written as days");
+    }
+
+    #[test]
+    fn changing_the_reminder_replaces_the_ones_rustle_shows_and_keeps_the_rest() {
+        use crate::Alarm;
+        use chrono::Duration;
+        let old = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Old\r\nDTSTART:20261215T090000Z\r\n\
+BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:First\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\n\
+BEGIN:VALARM\r\nACTION:EMAIL\r\nSUMMARY:Mail me\r\nTRIGGER:-PT30M\r\nEND:VALARM\r\n\
+BEGIN:VALARM\r\nACTION:AUDIO\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n\
+ATTENDEE:mailto:anna@example.org\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:20261222T090000Z\r\nSUMMARY:Moved one\r\nDTSTART:20261222T100000Z\r\n\
+BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Its own\r\nTRIGGER:-PT45M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let with = |reminder| EventFields { reminder, ..fields("New") };
+
+        let kept = update_event_ics(old, &with(ReminderChoice::Keep), true, now());
+        assert_eq!(kept.matches("BEGIN:VALARM").count(), 4, "nothing touched");
+        assert_eq!(parse(&kept)[0].alarms.len(), 2);
+
+        let hour = update_event_ics(old, &with(ReminderChoice::Before(60)), true, now());
+        let evs = parse(&hour);
+        assert_eq!(evs[0].alarms, vec![Alarm::FromStart(-Duration::minutes(60))]);
+        assert!(hour.contains("SUMMARY:Mail me"), "the mail alarm is not Rustle's to remove");
+        assert!(!hour.contains("DESCRIPTION:First") && !hour.contains("ACTION:AUDIO"));
+        assert!(hour.contains("ATTENDEE:mailto:anna@example.org"), "a line after the alarms is kept");
+        assert_eq!(evs[1].alarms, vec![Alarm::FromStart(-Duration::minutes(45))], "the changed instance keeps its own");
+        assert_eq!(hour.matches("BEGIN:VALARM").count(), hour.matches("END:VALARM").count());
+        assert_eq!(hour.matches("BEGIN:VEVENT").count(), 2);
+
+        let off = update_event_ics(old, &with(ReminderChoice::Off), true, now());
+        assert!(parse(&off)[0].alarms.is_empty());
+        assert!(off.contains("SUMMARY:Mail me"));
+        assert_eq!(parse(&off)[1].alarms.len(), 1);
+
+        // Saving the same choice twice does not pile up alarms.
+        let again = update_event_ics(&hour, &with(ReminderChoice::Before(60)), true, now());
+        assert_eq!(parse(&again)[0].alarms, vec![Alarm::FromStart(-Duration::minutes(60))]);
+        assert_eq!(again.matches("BEGIN:VALARM").count(), 3);
     }
 }
