@@ -156,6 +156,12 @@ impl Render for SettingsView {
             chip("reminders-off".into(), "No reminders", !s.calendar_reminders)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.calendar_reminders = false, cx))),
         ];
+        let week_numbers = vec![
+            chip("week-numbers-on".into(), "Show week numbers", s.calendar_week_numbers)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.calendar_week_numbers = true, cx))),
+            chip("week-numbers-off".into(), "No week numbers", !s.calendar_week_numbers)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.calendar_week_numbers = false, cx))),
+        ];
         let conversations = vec![
             chip("conversations-on".into(), "One row per conversation", s.conversations)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.conversations = true, cx))),
@@ -249,6 +255,11 @@ impl Render for SettingsView {
                         "Calendar reminders",
                         "Events that have a reminder show a notification and a line at the top of the window.",
                         reminders,
+                    ))
+                    .child(row(
+                        "Week numbers",
+                        "In the calendar: a number in front of each week of the month, and in the title of the week view.",
+                        week_numbers,
                     ))
                     .child(row(
                         "Message list",

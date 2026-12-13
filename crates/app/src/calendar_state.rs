@@ -275,12 +275,29 @@ impl CalendarState {
         self.refresh();
     }
 
+    /// Go to a day: the month follows (arrow keys, "show in calendar").
     pub fn select(&mut self, day: NaiveDate) {
         self.selected = day;
         if first_of_month(day) != self.month {
             self.month = first_of_month(day);
             self.refresh();
         }
+    }
+
+    /// A click on a day in the month view. The grey days of the month before
+    /// or after are only selected, so their events show: the month stays.
+    pub fn select_shown(&mut self, day: NaiveDate) {
+        if self.grid().contains(&day) {
+            self.selected = day;
+        } else {
+            self.select(day);
+        }
+    }
+
+    /// The week number of a day as Belgium and most of Europe count it (ISO
+    /// 8601: weeks start on Monday, week 1 holds the first Thursday of the year).
+    pub fn week_number(day: NaiveDate) -> u32 {
+        day.iso_week().week()
     }
 
     /// Move the selection by days (arrow keys).
@@ -409,6 +426,40 @@ pub(crate) mod tests {
         let holiday = &s.day(d(2026, 12, 24))[0];
         assert_eq!(holiday.url.as_deref(), Some("https://x/home/2.ics"));
         assert!(!holiday.repeats);
+    }
+
+    /// Jeroen: a click on 1 January, shown grey in December, jumped to January.
+    #[test]
+    fn a_click_on_a_grey_day_selects_it_and_the_month_stays() {
+        let (store, ..) = store_with_events();
+        let mut s = CalendarState::new(store, d(2026, 12, 12), BRUSSELS);
+        assert!(s.grid().contains(&d(2027, 1, 1)) && s.grid().contains(&d(2026, 11, 30)));
+        s.select_shown(d(2027, 1, 1));
+        assert_eq!((s.month, s.selected), (d(2026, 12, 1), d(2027, 1, 1)), "selected, December stays");
+        s.select_shown(d(2026, 11, 30));
+        assert_eq!((s.month, s.selected), (d(2026, 12, 1), d(2026, 11, 30)));
+        // The arrow keys still turn the page, and so does a day that is not on screen.
+        s.select_shown(d(2027, 1, 1));
+        s.move_selection(1);
+        assert_eq!((s.month, s.selected), (d(2027, 1, 1), d(2027, 1, 2)));
+        s.select_shown(d(2027, 6, 15));
+        assert_eq!(s.month, d(2027, 6, 1));
+    }
+
+    #[test]
+    fn week_numbers_are_counted_the_european_way() {
+        for (day, week) in [
+            (d(2026, 12, 7), 50),
+            (d(2026, 12, 13), 50),
+            (d(2026, 12, 14), 51),
+            (d(2026, 12, 28), 53),
+            (d(2027, 1, 1), 53),
+            (d(2027, 1, 3), 53),
+            (d(2027, 1, 4), 1),
+            (d(2025, 12, 29), 1),
+        ] {
+            assert_eq!(CalendarState::week_number(day), week, "{day}");
+        }
     }
 
     #[test]
