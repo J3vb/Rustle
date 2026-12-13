@@ -2,9 +2,11 @@
 //! happens inside a date range, repeats included. No I/O lives here.
 
 mod ics;
+mod invite;
 mod recur;
 mod write;
 
-pub use ics::{Alarm, EventTime, VEvent, parse};
+pub use ics::{Alarm, Attendee, EventTime, PartStat, Person, VEvent, parse};
+pub use invite::{Answer, Invite, Method, read_invite, reply_ics};
 pub use recur::{DisplayZone, Occurrence, expand};
 pub use write::{EventFields, When, new_event_ics, update_event_ics};

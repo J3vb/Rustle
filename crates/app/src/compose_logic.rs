@@ -289,6 +289,7 @@ pub fn to_draft(seed: &Seed, typed: &Typed) -> Result<OutgoingDraft, String> {
         replying_to: seed.replying_to,
         attachments_from: seed.attachments_from,
         files: Vec::new(),
+        calendar: None,
     })
 }
 

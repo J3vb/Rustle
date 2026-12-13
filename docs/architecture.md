@@ -62,6 +62,8 @@ After each mail sync the engine syncs the account's calendars over CalDAV. It fi
 
 Reminders: `calendar/src/ics.rs` reads each event's `VALARM` blocks (before the start, before the end, or a fixed moment; mail reminders and switched-off ones are skipped), and `expand` gives every occurrence its reminder times in the display zone. Outlook's own reminder (`isReminderOn`, `reminderMinutesBeforeStart`) is written into the stored `.ics` as a `VALARM`; the stored mark of a Graph event carries a reading version, so events stored by an older Rustle are written again once. The app owns the clock (`app/src/reminders.rs`, no drawing; `app/src/view/reminders.rs`, bar and notice): every 20 seconds it compares the time with the planned reminders, and it reads the calendar again every ten minutes and after each change. A due reminder is shown when its event is not over yet, one line per event. Snooze lives in memory only. Dismissed reminders are kept in the table `reminders_done` (key: calendar, event, start and reminder time), so they stay away after a restart; rows older than 60 days are removed at startup.
 
+Invitations: `protocol/src/mime.rs` hands the first calendar part of a mail that has a `METHOD` line to the app as `MessageBody.invite`. `calendar/src/invite.rs` reads it (`REQUEST`, `CANCEL`, `REPLY`; organizer, guests and `SEQUENCE` come from `ics.rs`) and writes the answer: a `METHOD:REPLY` calendar text with only the answering guest, times in UTC so no time zone table is needed. `app/src/invite.rs` makes the card and the answer mail (to the organizer only), `app/src/view/invite.rs` draws it. The answer is an ordinary `Command::Send` with `OutgoingDraft.calendar` set; SMTP adds it as a `text/calendar; method=REPLY` part next to the plain text, and it goes through the outbox like any mail. The table `invite_answers` remembers the answer per account and meeting UID with the `SEQUENCE` it was for; a higher `SEQUENCE` in a later mail means the organizer changed the meeting and the answer no longer counts. Rustle does not write the meeting or the answer into the user's own calendar.
+
 Week view: `CalendarState` has a mode (month or week, saved in the settings). `week()` gives the seven days, `page(n)` goes a month or a week back or on, and `blocks(day)` turns the timed events of a day into blocks with start and end minute plus a column, so events at the same time each get an equal share of the day's width. An event that runs past midnight is cut at the day; all-day events are not blocks, they sit in a row above the hours. `calendar_view.rs` draws the blocks at `minute / 60 × hour height`, so the picture follows the text size setting.
 
 ## Writing mail, in short
@@ -96,7 +98,7 @@ A mail of 200 lines or more draws only the lines near the screen (`app/src/body_
 
 ## Next milestones
 
-1. Meeting invites in mail, setting a reminder from Rustle, contacts screen.
+1. Contacts screen. Setting a reminder from Rustle. Writing an invitation answer into the user's own calendar.
 2. Spam filter with tunable rules, then optional AI features.
 
 ## Contacts, in short

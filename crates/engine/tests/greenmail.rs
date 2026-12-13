@@ -217,6 +217,73 @@ async fn add_account_checks_login_with_real_server() {
     assert_eq!(r.new_messages, 1);
 }
 
+/// Review: "Meeting invites". The answer to an invitation reaches the organizer
+/// through a real server with its calendar part intact.
+#[tokio::test]
+#[ignore = "needs GreenMail"]
+async fn an_invitation_answer_arrives_with_its_calendar_part() {
+    use rustle_domain::{CalendarPart, OutgoingDraft};
+
+    let me = unique_user();
+    let organizer = unique_user();
+    // The test server makes a mailbox (and its login) when the first mail arrives.
+    deliver(&me, "Invitation: Budget").await;
+    deliver(&organizer, "Hello organizer").await;
+    wait_for_messages(&me, 1).await;
+    wait_for_messages(&organizer, 1).await;
+
+    let store = Store::open_in_memory().unwrap();
+    let id = store
+        .insert_account(&AccountConfig {
+            display_name: "Me".into(),
+            email: me.clone(),
+            provider: Provider::Custom,
+            username: me.clone(),
+            auth: AuthKind::Password,
+            imap: imap(),
+            smtp: smtp_server(),
+        })
+        .unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets.set(id, SecretKind::Password, &me).unwrap();
+    let creds = Arc::new(StoredCredentials::new(secrets, OAuthClients::default()));
+
+    let ics = format!(
+        "BEGIN:VCALENDAR\r\nPRODID:-//Rustle//Rustle//EN\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\n\
+         UID:meet-1@example.org\r\nDTSTAMP:20261213T080000Z\r\nSEQUENCE:1\r\nDTSTART:20261214T090000Z\r\n\
+         DTEND:20261214T100000Z\r\nSUMMARY:Budget café\r\nORGANIZER:mailto:{organizer}\r\n\
+         ATTENDEE;PARTSTAT=ACCEPTED;CN=\"Me\":mailto:{me}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    let pool = rustle_engine::SessionPool::new(store.clone(), Arc::new(ImapBackend), creds.clone());
+    let draft = OutgoingDraft {
+        to: vec![organizer.clone()],
+        subject: "Accepted: Budget café".into(),
+        body: "Me accepted this invitation.".into(),
+        calendar: Some(CalendarPart { method: "REPLY".into(), ics }),
+        ..Default::default()
+    };
+    pool.send(id, draft).await.unwrap();
+    pool.close_all().await;
+
+    wait_for_messages(&organizer, 2).await;
+    let mut c = ImapConnection::connect(&imap(), &organizer, &Credentials::Password(organizer.clone())).await.unwrap();
+    c.examine("INBOX").await.unwrap();
+    let all = c.all_uids().await.unwrap();
+    let headers = c.fetch_headers(&all).await.unwrap();
+    let answer = headers.iter().find(|h| h.subject == "Accepted: Budget café").expect("the answer arrived");
+    let raw = c.fetch_raw(answer.uid).await.unwrap().unwrap();
+    c.logout().await;
+    let body = rustle_protocol::mime::parse_body(&raw);
+    assert!(body.text.contains("Me accepted this invitation."));
+    let invite = rustle_calendar::read_invite(body.invite.as_deref().expect("calendar part found")).unwrap();
+    assert_eq!(invite.method, rustle_calendar::Method::Reply);
+    assert_eq!(invite.event.uid, "meet-1@example.org");
+    assert_eq!(invite.event.summary, "Budget café");
+    assert_eq!(invite.event.attendees.len(), 1);
+    assert_eq!(invite.event.attendees[0].status, rustle_calendar::PartStat::Accepted);
+    assert!(invite.event.attendees[0].who.email == me.to_ascii_lowercase(), "the guest who answered is named");
+}
+
 #[tokio::test]
 #[ignore = "needs GreenMail"]
 async fn send_reply_over_real_smtp() {

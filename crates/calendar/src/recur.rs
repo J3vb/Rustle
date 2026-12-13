@@ -59,7 +59,7 @@ enum Frame {
     Clock,
 }
 
-fn known_zone(tzid: &str) -> Option<chrono_tz::Tz> {
+pub(crate) fn known_zone(tzid: &str) -> Option<chrono_tz::Tz> {
     if let Ok(z) = tzid.parse::<chrono_tz::Tz>() {
         return Some(z);
     }

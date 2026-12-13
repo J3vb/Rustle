@@ -550,6 +550,8 @@ pub struct MessageBody {
     /// True if the content was made from HTML.
     pub from_html: bool,
     pub attachments: Vec<AttachmentInfo>,
+    /// The calendar text (`.ics`) of a meeting invitation in this mail, if it has one.
+    pub invite: Option<String>,
 }
 
 /// Where a message lives on the server.
@@ -749,6 +751,17 @@ pub struct OutgoingDraft {
     pub attachments_from: Option<MessageId>,
     /// Files from disk to attach. The engine reads them when sending.
     pub files: Vec<std::path::PathBuf>,
+    /// The answer to a meeting invitation, sent next to the text so the
+    /// organizer's calendar program can read it.
+    pub calendar: Option<CalendarPart>,
+}
+
+/// Calendar text inside a mail, with what the receiver should do with it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CalendarPart {
+    /// `REPLY` for an answer to an invitation.
+    pub method: String,
+    pub ics: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
