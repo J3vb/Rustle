@@ -344,3 +344,115 @@ async fn delete_and_move_over_real_imap() {
     assert_eq!(folder("Archive").total, 1);
     assert_eq!(folder("INBOX").total, 0);
 }
+
+/// The inbox watch rests on IMAP IDLE. This checks it against a real server:
+/// the wait ends when mail arrives, a quiet wait ends by itself, and the
+/// connection works afterwards both times.
+#[tokio::test]
+#[ignore = "needs GreenMail"]
+async fn waiting_for_news_ends_when_mail_arrives() {
+    use rustle_protocol::IdleEnd;
+    let user = unique_user();
+    deliver(&user, "First").await;
+    wait_for_messages(&user, 1).await;
+
+    let mut c = ImapConnection::connect(&imap(), &user, &Credentials::Password(user.clone())).await.unwrap();
+    assert!(c.can_idle().await.unwrap(), "the test server is expected to have IDLE");
+    c.examine("INBOX").await.unwrap();
+
+    let to = user.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        deliver(&to, "Second").await;
+    });
+    let (mut c, end) = tokio::time::timeout(Duration::from_secs(30), c.idle(Duration::from_secs(20)))
+        .await
+        .expect("the wait did not end when mail arrived")
+        .unwrap();
+    assert_eq!(end, IdleEnd::Changed);
+    c.examine("INBOX").await.unwrap();
+    assert_eq!(c.all_uids().await.unwrap().len(), 2);
+
+    let (mut c, end) = c.idle(Duration::from_secs(1)).await.unwrap();
+    assert_eq!(end, IdleEnd::Quiet);
+    c.examine("INBOX").await.unwrap();
+    assert_eq!(c.all_uids().await.unwrap().len(), 2);
+    c.logout().await;
+}
+
+/// The whole chain on a real server: the engine syncs, then watches the inbox,
+/// and mail that arrives later is stored and announced without another sync.
+#[test]
+#[ignore = "needs GreenMail"]
+fn the_engine_announces_new_mail_by_itself() {
+    use rustle_engine::{Command, Engine, EngineConfig, Event, WatchOptions};
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let user = unique_user();
+    rt.block_on(async {
+        deliver(&user, "Already there").await;
+        wait_for_messages(&user, 1).await;
+    });
+
+    let store = Store::open_in_memory().unwrap();
+    let id = store
+        .insert_account(&AccountConfig {
+            display_name: "Test".into(),
+            email: user.clone(),
+            provider: Provider::Custom,
+            username: user.clone(),
+            auth: AuthKind::Password,
+            imap: imap(),
+            smtp: smtp_server(),
+        })
+        .unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets.set(id, SecretKind::Password, &user).unwrap();
+    let handle = Engine::start(EngineConfig {
+        store: store.clone(),
+        backend: Arc::new(ImapBackend),
+        credentials: Arc::new(StoredCredentials::new(secrets.clone(), OAuthClients::default())),
+        secrets,
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+        watch: Some(WatchOptions { idle_for: Duration::from_secs(2), ..Default::default() }),
+    });
+    let next = |what: &str| {
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(30), handle.events.recv()).await })
+            .unwrap_or_else(|_| panic!("no event while waiting for {what}"))
+            .unwrap()
+    };
+
+    handle.send(Command::SyncAccount(id));
+    loop {
+        match next("the first sync") {
+            Event::SyncFinished { report, .. } => {
+                assert_eq!(report.new_messages, 1);
+                break;
+            }
+            Event::SyncFailed { error, .. } => panic!("sync failed: {error}"),
+            _ => {}
+        }
+    }
+
+    // Long enough for the watch to connect and for a quiet wait to end and start again.
+    std::thread::sleep(Duration::from_secs(3));
+    rt.block_on(deliver(&user, "Just in"));
+    loop {
+        match next("the new mail") {
+            Event::NewMail { account, mail } => {
+                assert_eq!(account, id);
+                assert_eq!(mail.len(), 1);
+                assert_eq!(mail[0].subject, "Just in");
+                assert_eq!(mail[0].from, "sender@localhost");
+                break;
+            }
+            Event::SyncFinished { .. } | Event::SyncFailed { .. } => panic!("no sync was asked for"),
+            _ => {}
+        }
+    }
+    let inbox = store.list_folders(id).unwrap().into_iter().find(|f| f.path == "INBOX").unwrap();
+    assert_eq!(inbox.total, 2);
+    handle.shutdown();
+}

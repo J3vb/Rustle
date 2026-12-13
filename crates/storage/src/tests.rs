@@ -697,7 +697,7 @@ fn storing_mail_says_which_messages_are_new() {
     assert_eq!(first.iter().map(|(uid, _)| *uid).collect::<Vec<_>>(), vec![1, 2]);
     let listed = store.list_messages(inbox, 10, 0).unwrap();
     for (uid, id) in &first {
-        assert!(listed.iter().any(|m| m.uid == *uid && m.id == *id), "id of message {uid} is not the stored one");
+        assert!(listed.iter().any(|m| m.uid == *uid && m.id == *id), "a new message's id is not the stored one");
     }
 
     // Storing the same mail again (a second sync that overlaps the first) adds nothing new.

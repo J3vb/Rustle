@@ -81,7 +81,8 @@ impl Watcher {
                         info!("inbox watch off: the account has no Inbox yet");
                         return;
                     }
-                    Err(e) if e.needs_sign_in() && refused >= MAX_REFUSED_LOGINS => {
+                    // A missing password or an expired sign-in cannot fix itself; a refused login gets one more try.
+                    Err(e) if e.needs_sign_in() && (!e.is_auth() || refused >= MAX_REFUSED_LOGINS) => {
                         info!(error = %e, "inbox watch stopped until the account is signed in again");
                         return;
                     }

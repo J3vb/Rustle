@@ -872,6 +872,21 @@ impl MailState {
             .sum()
     }
 
+    /// Show one message: open its folder and select it. False when it is not there (any more).
+    pub fn show_message(&mut self, folder: FolderId, message: MessageId) -> bool {
+        self.select_folder(folder);
+        if self.selected_folder != Some(folder) {
+            return false;
+        }
+        match self.messages.iter().position(|m| m.id == message) {
+            Some(ix) => {
+                self.select_message(ix);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn account_email(&self, account: AccountId) -> String {
         self.accounts
             .iter()
@@ -901,6 +916,14 @@ impl MailState {
                 self.reload();
             }
             Event::FoldersRefreshed { .. } => self.reload(),
+            Event::NewMail { mail, .. } => {
+                self.status = Status::Ok(match mail.as_slice() {
+                    [one] if !one.from.is_empty() => format!("New mail from {}", one.from),
+                    [_] => "1 new message".into(),
+                    many => format!("{} new messages", many.len()),
+                });
+                self.reload();
+            }
             Event::UpdateAvailable { version } => {
                 // A newer check never undoes a download in progress or done.
                 if matches!(self.update, Update::None | Update::Available(_)) {
@@ -1531,6 +1554,25 @@ mod tests {
         assert_eq!(s.selected_message, Some(1));
         assert_eq!(s.status, Status::Ok("Synced: 1 new".into()));
         assert!(s.last_sync.is_some());
+    }
+
+    #[test]
+    fn new_mail_shows_in_the_list_and_the_status_line_and_can_be_opened_by_id() {
+        let (store, acc, inbox, sent) = store_with_mail();
+        let mut s = MailState::new(store.clone());
+        s.select_folder(sent);
+        let added = store.upsert_messages(inbox, &[headers(3, 30)]).unwrap();
+        let mail =
+            rustle_domain::NewMail { message: added[0].1, folder: inbox, from: "Anna".into(), subject: "Hi".into() };
+        s.apply_event(&Event::NewMail { account: acc, mail: vec![mail.clone()] });
+        assert_eq!(s.status, Status::Ok("New mail from Anna".into()));
+        s.apply_event(&Event::NewMail { account: acc, mail: vec![mail.clone(), mail.clone()] });
+        assert_eq!(s.status, Status::Ok("2 new messages".into()));
+
+        assert!(s.show_message(inbox, mail.message));
+        assert_eq!(s.selected_folder, Some(inbox));
+        assert_eq!(s.selected().map(|m| m.id), Some(mail.message));
+        assert!(!s.show_message(inbox, MessageId(9999)), "a message that is gone is not found");
     }
 
     #[test]

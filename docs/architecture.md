@@ -46,6 +46,10 @@ Per folder: EXAMINE, reset the folder if UIDVALIDITY changed, compare server UID
 
 Unchanged folders stop after EXAMINE. The server's answer (UIDVALIDITY, UIDNEXT, message count, and HIGHESTMODSEQ where the server has CONDSTORE) is stored as `folders.sync_mark` after a full pass; when the next EXAMINE gives the same text, the folder is skipped. Triggers on `messages` clear the mark whenever a row of that folder changes here, so a local change (a delete the server refused, an optimistic flag) is always checked again. Servers without HIGHESTMODSEQ cannot say whether flags changed: there the sync asks `UID SEARCH UNSEEN` and `UID SEARCH FLAGGED` and applies those two short lists (the "answered" mark from another device then waits until the folder changes). `RUSTLE_FULL_SYNC=1` turns the skipping off.
 
+New mail without waiting (`engine/src/watch.rs`): after an account's full sync worked, the engine keeps one more connection per account open on the Inbox and waits there with IMAP IDLE. When the server reports a change, only the Inbox is synced, on that same connection, and the UI gets `FoldersRefreshed`. A quiet wait is ended and started again every 9 minutes, because routers drop silent connections. A lost connection is retried with growing pauses (10 s up to 5 min). A refused login stops the watch until the next sync that works; a server without IDLE is asked once and then left to the timed sync. Removing an account or signing in again ends its watch. `RUSTLE_NO_WATCH=1` turns it off.
+
+`Event::NewMail` lists unread mail that just arrived in an Inbox. A sync fills it (`SyncReport::new_mail`) from the rows `Store::upsert_messages` reports as newly inserted, so two syncs that overlap announce a message once. A folder's first sync and a refetch after UIDVALIDITY changed announce nothing. The app turns the event into a system notification (`app/src/notify.rs`, GPUI's `show_system_notification`; on Windows a toast under the app id `Rustle.Mail`) and shows the unread count of all inboxes in the window title. A click on the notification opens the newest mail it named.
+
 Mail older than the first window stays on the server. Each sync stores how many such messages a folder has (`folders.older_on_server`); the `LoadOlder` command fetches the next batch, newest first, and later syncs keep everything that was loaded.
 
 ## Calendars, in short
@@ -60,11 +64,10 @@ Drafts are local: the `drafts` table holds the compose fields as JSON (`storage/
 
 ## Next milestones
 
-1. IMAP IDLE for instant new mail, skipping unchanged folders in a sync, Windows notifications.
-2. Settings screen (font size, line spacing, sync interval), blocking web pictures until asked, archive and spam buttons, folder create/rename/delete, right-click menus.
-3. Speed pass: search in the background, parse a mail once, draw only visible lines.
-4. Conversation view, rich text compose, outbox, calendar week view, contacts screen.
-5. Spam filter with tunable rules, then optional AI features.
+1. Settings screen (font size, line spacing, sync interval, notifications on or off), blocking web pictures until asked, archive and spam buttons, folder create/rename/delete, right-click menus.
+2. Speed pass: search in the background, parse a mail once, draw only visible lines.
+3. Conversation view, rich text compose, outbox, calendar week view, contacts screen.
+4. Spam filter with tunable rules, then optional AI features.
 
 ## Contacts, in short
 

@@ -854,7 +854,7 @@ impl MailSession for FakeSession {
             if tokio::time::Instant::now() >= give_up {
                 return Ok((self, false));
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 

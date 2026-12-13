@@ -17,6 +17,7 @@ mod input;
 mod installer;
 mod layout;
 mod link;
+mod notify;
 mod pdf;
 mod selection;
 mod state;
@@ -71,6 +72,7 @@ fn main() -> Result<()> {
         cx.bind_keys(textarea::key_bindings());
         cx.on_action(|_: &Quit, cx| cx.quit());
 
+        notify::identify(cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         cx.open_window(
             WindowOptions {
@@ -81,6 +83,7 @@ fn main() -> Result<()> {
             |window, cx| {
                 let view = cx.new(|cx| MailView::new(store, link::EngineLink::new(engine), logs, layout_file, cx));
                 window.focus(&view.read(cx).focus_handle_clone(), cx);
+                notify::open_on_click(window, &view, cx);
                 view
             },
         )
