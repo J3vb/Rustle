@@ -118,6 +118,8 @@ pub fn window_title(unread: u32) -> String {
 
 /// How long an unread message must stay open before it counts as read.
 const READ_DELAY: Duration = Duration::from_millis(1500);
+/// A search starts this long after the last key, so typing a word is one search and not one per letter.
+pub const SEARCH_DELAY: Duration = Duration::from_millis(150);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some("MailView");
@@ -311,6 +313,8 @@ pub struct MailView {
     pdfs: HashMap<(MessageId, usize), PdfView>,
     search: Entity<TextInput>,
     _search_sub: Subscription,
+    /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
+    search_round: u64,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
     pending_focus: Option<FocusHandle>,
     pub screen: Screen,
@@ -389,9 +393,7 @@ impl MailView {
         let search_sub = cx.subscribe(&search, |this: &mut Self, input, _: &Changed, cx| {
             let query = input.read(cx).text().to_string();
             this.move_menu = false;
-            this.state.set_search(&query);
-            this.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
-            cx.notify();
+            this.search_typed(query, cx);
         });
         let calendar = cx.new(|cx| CalendarView::new(store.clone(), cx));
         let calendar_sub = cx
@@ -423,6 +425,7 @@ impl MailView {
             pdfs: HashMap::new(),
             search,
             _search_sub: search_sub,
+            search_round: 0,
             pending_focus: None,
             screen: Screen::Mail,
             calendar,
@@ -1323,7 +1326,57 @@ impl MailView {
     }
 
     /// Leave the search box and walk the results with the arrow keys.
+    /// The search text changed. Wait for a pause in typing, then search off the UI
+    /// thread, so the window never stalls on a big mailbox.
+    fn search_typed(&mut self, query: String, cx: &mut Context<Self>) {
+        self.search_round += 1;
+        let round = self.search_round;
+        let wanted = query.trim().to_string();
+        if wanted.is_empty() {
+            // Back to the folder: nothing to wait for.
+            self.state.set_search("");
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            cx.notify();
+            return;
+        }
+        let store = self.state.store().clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_DELAY).await;
+            if !this.read_with(cx, |view, _| view.search_round == round).unwrap_or(false) {
+                return;
+            }
+            let found = cx
+                .background_spawn({
+                    let query = wanted.clone();
+                    async move { store.search(&query, crate::state::MESSAGE_PAGE + 1) }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                // Typed on meanwhile: a newer search is on its way.
+                if view.search_round != round {
+                    return;
+                }
+                let found = found.unwrap_or_else(|e| {
+                    tracing::error!(error = %e, "search failed");
+                    Vec::new()
+                });
+                view.state.show_search(&wanted, found);
+                view.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Search for what is in the box right now, without waiting for a pause in typing.
+    fn search_now(&mut self, cx: &mut Context<Self>) {
+        self.search_round += 1;
+        let query = self.search.read(cx).text().to_string();
+        self.state.set_search(&query);
+    }
+
     fn search_to_list(&mut self, _: &SearchToList, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_now(cx);
         window.focus(&self.focus, cx);
         if self.state.selected_message.is_none() {
             let ix = self.state.select_first();
@@ -1654,7 +1707,8 @@ impl MailView {
                             }
                             window.focus(&this.focus, cx);
                             this.move_menu = false;
-                            if this.state.search.is_some() {
+                            // Also when the search is still waiting for a pause in typing.
+                            if !this.search.read(cx).text().is_empty() {
                                 this.search.update(cx, |input, cx| input.set_text("", cx));
                             }
                             this.state.select_folder(id);
@@ -4296,12 +4350,50 @@ mod tests {
         view.read_with(cx, |v, cx| v.search.read(cx).text().to_string())
     }
 
+    /// Let the pause after typing pass, and the background search finish.
+    fn search_settles(cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(SEARCH_DELAY);
+        cx.run_until_parked();
+    }
+
+    /// Review finding: every key press ran a search over all mail on the UI thread.
+    #[gpui::test]
+    fn search_waits_for_a_pause_in_typing(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        let shown = |view: &Entity<MailView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, _| (v.state.search.clone(), v.state.messages.len()))
+        };
+        cx.simulate_keystrokes("ctrl-e");
+        cx.simulate_input("Subject 2");
+        cx.run_until_parked();
+        assert_eq!(shown(&view, cx), (None, 30), "nothing searched while typing");
+        cx.executor().advance_clock(SEARCH_DELAY * 2 / 3);
+        cx.run_until_parked();
+        assert_eq!(shown(&view, cx), (None, 30));
+
+        // Another key starts the wait again; the half-typed word is never searched.
+        cx.simulate_input("9");
+        cx.executor().advance_clock(SEARCH_DELAY * 2 / 3);
+        cx.run_until_parked();
+        assert_eq!(shown(&view, cx), (None, 30));
+        cx.executor().advance_clock(SEARCH_DELAY / 2);
+        cx.run_until_parked();
+        assert_eq!(shown(&view, cx), (Some("Subject 29".into()), 1));
+
+        // Enter does not wait: it searches what is in the box right now.
+        cx.simulate_keystrokes("backspace enter");
+        assert_eq!(shown(&view, cx), (Some("Subject 2".into()), 11));
+        search_settles(cx);
+        assert_eq!(shown(&view, cx), (Some("Subject 2".into()), 11), "the late search does not undo it");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selected().unwrap().subject, "Subject 29"));
+    }
+
     #[gpui::test]
     fn typing_in_search_filters_all_mail(cx: &mut TestAppContext) {
         let (view, _rec, cx) = open_with(cx, store_with_mail());
         cx.simulate_keystrokes("ctrl-e");
         cx.simulate_input("Subject 2");
-        cx.run_until_parked();
+        search_settles(cx);
         view.read_with(cx, |v, _| {
             assert_eq!(v.state.search.as_deref(), Some("Subject 2"));
             // "2" matches word starts: 2, 20..29.
@@ -4311,6 +4403,7 @@ mod tests {
         // Letter shortcuts are text while typing here.
         cx.simulate_input("j");
         assert_eq!(search_text(&view, cx), "Subject 2j");
+        search_settles(cx);
         view.read_with(cx, |v, _| assert!(v.state.messages.is_empty()));
         cx.simulate_keystrokes("backspace enter");
         view.read_with(cx, |v, _| assert_eq!(v.state.selected().unwrap().subject, "Subject 29"));
@@ -4323,7 +4416,7 @@ mod tests {
         let (view, _rec, cx) = open_with(cx, store_with_mail());
         cx.simulate_keystrokes("/");
         cx.simulate_input("Subject 7");
-        cx.run_until_parked();
+        search_settles(cx);
         view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 1));
         cx.simulate_keystrokes("escape");
         assert_eq!(search_text(&view, cx), "");
@@ -4332,12 +4425,17 @@ mod tests {
             assert_eq!(v.state.messages.len(), 30);
         });
 
+        // Picking a folder while a search is still waiting drops that search.
         cx.simulate_keystrokes("ctrl-e");
         cx.simulate_input("Subject 7");
         let inbox = center(cx, "folder-INBOX");
         cx.simulate_click(inbox, Modifiers::none());
         assert_eq!(search_text(&view, cx), "");
-        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 30));
+        search_settles(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.search, None);
+            assert_eq!(v.state.messages.len(), 30);
+        });
     }
 
     #[gpui::test]

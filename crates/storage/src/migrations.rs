@@ -211,4 +211,29 @@ pub const MIGRATIONS: &[&str] = &[
         email TEXT PRIMARY KEY COLLATE NOCASE
     ) WITHOUT ROWID;
     "#,
+    // 14: the people you had mail with, one row per address, for suggestions while
+    // typing a recipient. Before this every key press read the To line of every mail.
+    // score: 3 for each mail you sent them, 1 for each mail they sent.
+    r#"
+    CREATE TABLE known_addresses (
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        email      TEXT NOT NULL,
+        name       TEXT,
+        score      INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (account_id, email)
+    ) WITHOUT ROWID;
+
+    INSERT INTO known_addresses (account_id, email, name, score)
+    SELECT account_id, lower(email), MAX(name), SUM(weight) FROM (
+        SELECT f.account_id AS account_id, j.value ->> 'name' AS name, j.value ->> 'email' AS email, 3 AS weight
+          FROM messages m JOIN folders f ON f.id = m.folder_id, json_each(m.to_json) j
+         WHERE f.role = 'sent'
+        UNION ALL
+        SELECT f.account_id, m.from_name, m.from_email, 1
+          FROM messages m JOIN folders f ON f.id = m.folder_id
+         WHERE m.from_email IS NOT NULL
+    )
+    WHERE email LIKE '%@%'
+    GROUP BY account_id, lower(email);
+    "#,
 ];

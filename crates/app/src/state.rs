@@ -192,10 +192,9 @@ impl MailState {
     }
 
     fn reload_messages(&mut self) {
-        let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
         // One row more than shown tells whether there is more to load.
         let ask = self.limit.saturating_add(1);
-        self.messages = match (&self.search, self.selected_folder) {
+        let found = match (&self.search, self.selected_folder) {
             (Some(q), _) => self.store.search(q, ask).unwrap_or_else(|e| {
                 error!(error = %e, "search failed");
                 Vec::new()
@@ -206,6 +205,13 @@ impl MailState {
             }),
             (None, None) => Vec::new(),
         };
+        self.show_messages(found);
+    }
+
+    /// Put a freshly read list on screen: at most `limit` rows, one more tells there are more.
+    fn show_messages(&mut self, found: Vec<MessageSummary>) {
+        let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
+        self.messages = found;
         self.has_more = self.messages.len() > self.limit as usize;
         self.messages.truncate(self.limit as usize);
         self.older_on_server = match (&self.search, self.selected_folder) {
@@ -239,6 +245,25 @@ impl MailState {
         self.limit = MESSAGE_PAGE;
         self.reload_messages();
         debug!(searching = self.search.is_some(), results = self.messages.len(), "search changed");
+    }
+
+    /// Show the results of a search that was run somewhere else (off the UI thread):
+    /// up to `MESSAGE_PAGE + 1` matches for `query`, newest first.
+    pub fn show_search(&mut self, query: &str, found: Vec<MessageSummary>) {
+        let query = query.trim();
+        if query.is_empty() {
+            return self.set_search("");
+        }
+        if self.search.is_none() {
+            self.selected_message = None;
+        }
+        if self.search.as_deref() != Some(query) {
+            self.clear_marks();
+        }
+        self.search = Some(query.to_string());
+        self.limit = MESSAGE_PAGE;
+        debug!(results = found.len(), "search results shown");
+        self.show_messages(found);
     }
 
     pub fn select_folder(&mut self, folder: FolderId) {
@@ -2358,5 +2383,33 @@ mod tests {
         assert!(
             matches!(&s.status, Status::Error(e) if e == "Folder not changed: There is already a folder with that name.")
         );
+    }
+
+    #[test]
+    fn search_results_found_elsewhere_are_shown_like_a_search_done_here() {
+        let (store, _, inbox, _) = store_with_mail();
+        let mut s = MailState::new(store.clone());
+        s.select_message(0);
+        s.toggle_marked(1);
+        let found = store.search("s1", MESSAGE_PAGE + 1).unwrap();
+        s.show_search(" s1 ", found.clone());
+        assert_eq!(s.search.as_deref(), Some("s1"));
+        assert_eq!(s.messages.len(), 1);
+        assert_eq!((s.selected_message, s.selection_len()), (None, 0), "a new list: nothing selected");
+        assert_eq!(s.footer(), ListFooter::None, "search results never offer older mail of a folder");
+
+        // The same results again (a refresh) keep the selection.
+        s.select_message(0);
+        s.show_search("s1", found);
+        assert_eq!(s.selected_message, Some(0));
+
+        // A sync while searching reads the same query again.
+        store.upsert_messages(inbox, &[MessageHeaders { subject: "s1 again".into(), ..headers(7, 70) }]).unwrap();
+        s.reload();
+        assert_eq!(s.messages.len(), 2);
+
+        // An empty query goes back to the folder.
+        s.show_search("  ", Vec::new());
+        assert_eq!((s.search.clone(), s.messages.len()), (None, 3));
     }
 }

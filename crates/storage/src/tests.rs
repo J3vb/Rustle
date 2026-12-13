@@ -860,3 +860,72 @@ fn removing_a_folder_forgets_its_mail() {
     assert_eq!(store.count_messages(inbox).unwrap(), 1);
     assert!(store.search("subject", 10).unwrap().iter().all(|m| m.folder_id == inbox), "gone from search too");
 }
+
+/// Review finding: every key press in To or Cc read the To line of every stored mail.
+/// Suggestions now come from a small table that grows as mail arrives.
+#[test]
+fn people_from_mail_are_remembered_once_per_address() {
+    let (store, acc, inbox) = setup();
+    let sent = store.upsert_folder(acc, "Sent", Some("/"), Some(FolderRole::Sent)).unwrap();
+    let known = || -> Vec<(String, Option<String>, i64)> {
+        let conn = store.conn();
+        let mut stmt = conn.prepare("SELECT email, name, score FROM known_addresses ORDER BY email").unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    };
+    let from_bart = mail_to(1, ("Bart", "Bart@Example.org"), &[("", "me@example.com")]);
+    store.upsert_messages(inbox, &[from_bart.clone(), mail_to(2, ("", "bart@example.org"), &[])]).unwrap();
+    store
+        .upsert_messages(sent, &[mail_to(1, ("Me", "me@example.com"), &[("Carla", "carla@example.org"), ("", "junk")])])
+        .unwrap();
+    assert_eq!(
+        known(),
+        [
+            ("bart@example.org".to_string(), Some("Bart".to_string()), 2),
+            ("carla@example.org".to_string(), Some("Carla".to_string()), 3),
+            ("me@example.com".to_string(), Some("Me".to_string()), 1),
+        ],
+        "one row per address; a mail you sent counts for three; text without @ is no address"
+    );
+
+    // A sync that sees the same mail again does not count it twice.
+    store.upsert_messages(inbox, &[from_bart]).unwrap();
+    assert_eq!(known()[0].2, 2);
+
+    // People stay known after their mail is deleted: you may still want to write to them.
+    store.delete_uids(inbox, &[1, 2]).unwrap();
+    assert_eq!(store.suggest_addresses("bart").unwrap().len(), 1);
+
+    // Removing the account forgets them.
+    store.delete_account(acc).unwrap();
+    assert!(known().is_empty());
+}
+
+#[test]
+fn upgrading_fills_the_known_addresses_from_the_mail_already_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    {
+        let mut conn = Connection::open(&path).unwrap();
+        let tx = conn.transaction().unwrap();
+        for migration in &MIGRATIONS[..13] {
+            tx.execute_batch(migration).unwrap();
+        }
+        tx.pragma_update(None, "user_version", 13).unwrap();
+        tx.execute_batch(
+            r#"INSERT INTO accounts (id, display_name, email, provider, username, auth, imap_host, imap_port,
+                imap_security, smtp_host, smtp_port, smtp_security)
+             VALUES (1, 'T', 'me@x.be', 'other', 'me', 'password', 'h', 993, 'tls', 'h', 587, 'starttls');
+             INSERT INTO folders (id, account_id, path, role) VALUES (1, 1, 'INBOX', 'inbox'), (2, 1, 'Sent', 'sent');
+             INSERT INTO messages (folder_id, uid, subject, date, from_name, from_email, to_json) VALUES
+                (1, 1, 'a', 1, 'Shop', 'News@Shop.example', '[{"name":null,"email":"me@x.be"}]'),
+                (1, 2, 'b', 2, 'Shop', 'news@shop.example', '[]'),
+                (2, 1, 'c', 3, 'Me', 'me@x.be', '[{"name":"Anna Peeters","email":"anna@example.org"},{"name":null,"email":"not an address"}]');"#,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let found = store.suggest_addresses("a").unwrap();
+    let got: Vec<(&str, Option<&str>)> = found.iter().map(|a| (a.email.as_str(), a.name.as_deref())).collect();
+    assert_eq!(got, [("anna@example.org", Some("Anna Peeters")), ("news@shop.example", Some("Shop"))]);
+}

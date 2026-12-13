@@ -72,12 +72,16 @@ Drafts are local: the `drafts` table holds the compose fields as JSON (`storage/
 
 Web pictures (`MailState::load_pictures`): a picture from the web is only asked for when the user clicked "Show pictures" for that message, the sender is in the `picture_senders` table ("Always show from …"), or the setting says "Always show". Mail in Junk needs the click whatever the setting. A picture that was downloaded before is shown from the store without asking, because that contacts nobody. Pictures inside the mail (`cid:`) always show.
 
+## Speed, in short
+
+Search waits 150 ms after the last key (`view::SEARCH_DELAY`) and then runs on a background thread; a result that arrives after more typing is dropped (`search_round`). Enter searches at once. Recipient suggestions read the small `known_addresses` table (see Contacts).
+
 ## Next milestones
 
-1. Speed pass: search in the background, parse a mail once, draw only visible lines.
+1. Speed pass, rest: parse a mail once, draw only visible lines.
 2. Conversation view, rich text compose, outbox, calendar week view, contacts screen.
 3. Spam filter with tunable rules, then optional AI features.
 
 ## Contacts, in short
 
-After the calendars, the engine syncs the address book, at most every half hour (`engine/src/contacts.rs`). Gmail uses the Google People API (address book plus "other contacts", the people Gmail saved because you mailed them), Outlook uses Microsoft Graph `/me/contacts`, other servers CardDAV (found at `/.well-known/carddav`, same trusted-host rule as calendars). Read-only: Rustle keeps name and addresses per contact and only downloads contacts whose etag changed. While typing in To or Cc, `Store::suggest_addresses` offers contacts first, then people you wrote to, then people who wrote to you. Tests: `crates/engine/tests/contact_sync.rs`, `storage/src/tests.rs`, `protocol/tests/radicale.rs` (CardDAV), `protocol/tests/graph_mock.rs`.
+After the calendars, the engine syncs the address book, at most every half hour (`engine/src/contacts.rs`). Gmail uses the Google People API (address book plus "other contacts", the people Gmail saved because you mailed them), Outlook uses Microsoft Graph `/me/contacts`, other servers CardDAV (found at `/.well-known/carddav`, same trusted-host rule as calendars). Read-only: Rustle keeps name and addresses per contact and only downloads contacts whose etag changed. While typing in To or Cc, `Store::suggest_addresses` offers contacts first, then people you wrote to, then people who wrote to you. People from mail live in the table `known_addresses` (one row per account and address, with a score: 3 per mail you sent them, 1 per mail they sent). `upsert_messages` adds to it when a mail is new, so a key press never reads the mail itself. Addresses stay known after their mail is deleted. Tests: `crates/engine/tests/contact_sync.rs`, `storage/src/tests.rs`, `protocol/tests/radicale.rs` (CardDAV), `protocol/tests/graph_mock.rs`.
