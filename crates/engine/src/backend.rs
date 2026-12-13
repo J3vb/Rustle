@@ -31,6 +31,8 @@ pub trait MailSession: Send {
     async fn list_folders(&mut self) -> Result<Vec<RemoteFolder>, EngineError>;
     async fn examine(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError>;
     async fn all_uids(&mut self) -> Result<Vec<u32>, EngineError>;
+    /// UIDs in the open folder that match a simple search key: `UNSEEN` or `FLAGGED`.
+    async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, EngineError>;
     async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<MessageHeaders>, EngineError>;
     async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, EngineError>;
     /// Open a folder read-write.
@@ -113,6 +115,9 @@ impl MailSession for ImapConnection {
     }
     async fn all_uids(&mut self) -> Result<Vec<u32>, EngineError> {
         Ok(ImapConnection::all_uids(self).await?)
+    }
+    async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, EngineError> {
+        Ok(ImapConnection::search_uids(self, key).await?)
     }
     async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<MessageHeaders>, EngineError> {
         Ok(ImapConnection::fetch_headers(self, uids).await?)

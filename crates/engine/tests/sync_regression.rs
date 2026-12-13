@@ -152,13 +152,13 @@ async fn first_sync_respects_initial_window() {
     for i in 0..10 {
         s.server.deliver("INBOX", &format!("m{i}"), "a@example.com", i);
     }
-    let r = s.sync_with(&SyncOptions { initial_window: 3 }).await;
+    let r = s.sync_with(&SyncOptions { initial_window: 3, ..Default::default() }).await;
     assert_eq!(r.new_messages, 3);
     assert_eq!(s.store.list_uids(s.inbox().id).unwrap(), vec![8, 9, 10]);
 
     // Old messages skipped on purpose must not come back on the next sync.
     s.server.deliver("INBOX", "new", "a@example.com", 100);
-    let r = s.sync_with(&SyncOptions { initial_window: 3 }).await;
+    let r = s.sync_with(&SyncOptions { initial_window: 3, ..Default::default() }).await;
     assert_eq!(r.new_messages, 1);
     assert_eq!(s.store.list_uids(s.inbox().id).unwrap(), vec![8, 9, 10, 11]);
 }
@@ -167,7 +167,7 @@ async fn first_sync_respects_initial_window() {
 
 impl Setup {
     async fn load_older(&self, window: usize) -> rustle_engine::OlderReport {
-        let opts = SyncOptions { initial_window: window };
+        let opts = SyncOptions { initial_window: window, ..Default::default() };
         rustle_engine::load_older(&self.store, &self.server, self.creds.as_ref(), &self.account, self.inbox().id, &opts)
             .await
             .unwrap()
@@ -181,7 +181,7 @@ async fn older_mail_is_counted_and_loads_in_batches_newest_first() {
     for i in 0..10 {
         s.server.deliver("INBOX", &format!("m{i}"), "a@example.com", i);
     }
-    s.sync_with(&SyncOptions { initial_window: 3 }).await;
+    s.sync_with(&SyncOptions { initial_window: 3, ..Default::default() }).await;
     let inbox = s.inbox().id;
     assert_eq!(s.store.older_on_server(inbox).unwrap(), 7);
 
@@ -191,7 +191,7 @@ async fn older_mail_is_counted_and_loads_in_batches_newest_first() {
     assert_eq!(s.store.older_on_server(inbox).unwrap(), 4);
 
     // The next sync keeps what was loaded and still knows how much is left.
-    let r = s.sync_with(&SyncOptions { initial_window: 3 }).await;
+    let r = s.sync_with(&SyncOptions { initial_window: 3, ..Default::default() }).await;
     assert_eq!(r.new_messages, 0);
     assert_eq!(s.store.list_uids(inbox).unwrap(), vec![5, 6, 7, 8, 9, 10]);
     assert_eq!(s.store.older_on_server(inbox).unwrap(), 4);
@@ -221,7 +221,7 @@ async fn loading_older_mail_after_the_server_renumbered_rebuilds_the_folder() {
     for i in 0..6 {
         s.server.deliver("INBOX", &format!("m{i}"), "a@example.com", i);
     }
-    s.sync_with(&SyncOptions { initial_window: 2 }).await;
+    s.sync_with(&SyncOptions { initial_window: 2, ..Default::default() }).await;
     s.server.reset_uid_validity("INBOX");
     let r = s.load_older(2).await;
     assert_eq!((r.loaded, r.remaining), (2, 4));
@@ -235,7 +235,7 @@ fn engine_loads_older_mail_on_command() {
         s.server.deliver("INBOX", &format!("m{i}"), "a@example.com", i);
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-    rt.block_on(s.sync_with(&SyncOptions { initial_window: 2 }));
+    rt.block_on(s.sync_with(&SyncOptions { initial_window: 2, ..Default::default() }));
     let inbox = s.inbox().id;
     let handle = Engine::start(EngineConfig {
         store: s.store.clone(),
@@ -244,7 +244,7 @@ fn engine_loads_older_mail_on_command() {
         secrets: Arc::new(MemorySecrets::default()),
         authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
         sync_interval: None,
-        sync_options: SyncOptions { initial_window: 2 },
+        sync_options: SyncOptions { initial_window: 2, ..Default::default() },
         updates: None,
     });
     handle.send(Command::LoadOlder(inbox));
@@ -449,6 +449,115 @@ fn a_crashed_sync_reports_failure_and_does_not_block_the_next_one() {
     handle.shutdown();
 }
 
+// ---- Skipping folders where nothing changed ----
+
+/// Review finding: every sync asked the server for all UIDs and all flags of
+/// every folder, also when nothing had changed.
+#[tokio::test]
+async fn a_folder_where_nothing_changed_is_not_read_again() {
+    let s = setup();
+    for i in 0..3 {
+        s.server.deliver("INBOX", "Hello", "a@example.com", 100 + i);
+    }
+    let first = s.sync().await;
+    assert_eq!((first.folders, first.unchanged_folders, first.new_messages), (2, 0, 3));
+    s.server.take_sync_work();
+
+    let second = s.sync().await;
+    assert_eq!((second.folders, second.unchanged_folders), (2, 2));
+    assert_eq!(s.server.take_sync_work(), (0, 0, 0), "no UID list, no flags, no searches");
+
+    // New mail in one folder: only that folder is read.
+    s.server.deliver("INBOX", "New", "a@example.com", 500);
+    let third = s.sync().await;
+    assert_eq!((third.unchanged_folders, third.new_messages), (1, 1));
+    assert_eq!(s.server.take_sync_work(), (1, 1, 0));
+    assert_eq!(s.store.count_messages(s.inbox().id).unwrap(), 4);
+
+    // Mail deleted on the server is noticed too.
+    let gone = s.server.uids("INBOX")[0];
+    s.server.expunge("INBOX", gone);
+    assert_eq!(s.sync().await.removed_messages, 1);
+}
+
+#[tokio::test]
+async fn a_flag_changed_on_another_device_is_still_picked_up() {
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    s.sync().await;
+    s.sync().await;
+    s.server.set_flags("INBOX", uid, Flags { seen: true, ..Default::default() });
+    let r = s.sync().await;
+    assert_eq!((r.flag_changes, r.unchanged_folders), (1, 1), "INBOX is read again, Sent is skipped");
+    assert_eq!(s.inbox().unread, 0);
+}
+
+/// Servers without CONDSTORE (Outlook) cannot say whether flags changed. The
+/// sync then asks which mail is unread and which is flagged instead of
+/// fetching the flags of every message.
+#[tokio::test]
+async fn without_modseq_read_and_flagged_follow_the_server_cheaply() {
+    let s = setup();
+    s.server.without_modseq(true);
+    let a = s.server.deliver("INBOX", "A", "a@example.com", 100);
+    let b = s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    s.server.take_sync_work();
+
+    s.server.set_flags("INBOX", a, Flags { seen: true, ..Default::default() });
+    s.server.set_flags("INBOX", b, Flags { flagged: true, ..Default::default() });
+    let r = s.sync().await;
+    assert_eq!((r.unchanged_folders, r.flag_changes), (2, 2));
+    assert_eq!(s.server.take_sync_work(), (0, 0, 4), "two short searches per folder, nothing else");
+    let msgs = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+    let flags = |subject: &str| msgs.iter().find(|m| m.subject == subject).unwrap().flags;
+    assert!(flags("A").seen && !flags("A").flagged);
+    assert!(!flags("B").seen && flags("B").flagged);
+
+    // And back again.
+    s.server.set_flags("INBOX", a, Flags::default());
+    assert_eq!(s.sync().await.flag_changes, 1);
+    assert_eq!(s.inbox().unread, 2);
+    // Nothing changed: nothing is written.
+    assert_eq!(s.sync().await.flag_changes, 0);
+}
+
+/// The mark only holds while this computer's copy is untouched. A change made
+/// here (for example a delete that the server then refused) must be checked
+/// against the server on the next sync, even if the server itself did not change.
+#[tokio::test]
+async fn a_change_made_here_makes_the_next_sync_look_again() {
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    s.sync().await;
+    assert_eq!(s.sync().await.unchanged_folders, 2);
+
+    s.store.delete_uids(s.inbox().id, &[uid]).unwrap();
+    let r = s.sync().await;
+    assert_eq!((r.unchanged_folders, r.new_messages), (1, 1), "the message comes back");
+
+    let id = s.first_inbox_message().id;
+    s.store.set_message_flags(id, Flags { seen: true, ..Default::default() }).unwrap();
+    let r = s.sync().await;
+    assert_eq!(r.flag_changes, 1, "the server still says unread");
+    assert_eq!(s.inbox().unread, 1);
+}
+
+#[tokio::test]
+async fn skipping_unchanged_folders_can_be_turned_off() {
+    let s = setup();
+    s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    let opts = SyncOptions { skip_unchanged: false, ..Default::default() };
+    s.sync_with(&opts).await;
+    s.server.take_sync_work();
+    let r = s.sync_with(&opts).await;
+    assert_eq!(r.unchanged_folders, 0);
+    assert_eq!(s.server.take_sync_work(), (2, 1, 0), "both folders listed, INBOX flags fetched");
+    // Turning it on later starts with one full look, then skips.
+    assert_eq!(s.sync().await.unchanged_folders, 0);
+    assert_eq!(s.sync().await.unchanged_folders, 2);
+}
+
 // ---- Reading messages: bodies and flags ----
 
 impl Setup {
@@ -637,7 +746,7 @@ async fn emptying_trash_deletes_everything_also_mail_never_downloaded() {
         s.server.deliver("Trash", &format!("t{i}"), "a@example.com", i);
     }
     s.server.deliver("INBOX", "keep", "a@example.com", 1);
-    s.sync_with(&SyncOptions { initial_window: 2 }).await;
+    s.sync_with(&SyncOptions { initial_window: 2, ..Default::default() }).await;
     let trash = s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == "Trash").unwrap();
     assert_eq!((trash.total, s.store.older_on_server(trash.id).unwrap()), (2, 4));
 

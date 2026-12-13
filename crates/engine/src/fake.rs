@@ -42,6 +42,11 @@ struct State {
     web: BTreeMap<String, (String, Vec<u8>)>,
     web_fetches: u32,
     examined: Vec<String>,
+    /// The server does not tell whether flags changed (no CONDSTORE).
+    no_modseq: bool,
+    uid_lists: u32,
+    flag_fetches: u32,
+    searches: u32,
     dav: FakeDav,
     contacts: FakeContacts,
 }
@@ -335,6 +340,20 @@ impl FakeBackend {
 
     pub fn uids(&self, path: &str) -> Vec<u32> {
         self.state.lock().unwrap().folders.get(path).map(|f| f.messages.keys().copied().collect()).unwrap_or_default()
+    }
+
+    /// Behave like a server without CONDSTORE: it does not say whether flags changed.
+    pub fn without_modseq(&self, off: bool) {
+        self.state.lock().unwrap().no_modseq = off;
+    }
+
+    /// How often a sync asked for (all UIDs of a folder, the flags of its mail, unread or flagged mail).
+    /// Taking the numbers sets them back to zero.
+    pub fn take_sync_work(&self) -> (u32, u32, u32) {
+        let mut st = self.state.lock().unwrap();
+        let work = (st.uid_lists, st.flag_fetches, st.searches);
+        (st.uid_lists, st.flag_fetches, st.searches) = (0, 0, 0);
+        work
     }
 
     /// Simulate the server closing every open connection (idle timeout).
@@ -649,10 +668,21 @@ impl MailSession for FakeSession {
             return Err(EngineError::Server(format!("simulated failure on {path}")));
         }
         let f = st.folders.get(path).ok_or_else(|| EngineError::Server(format!("no folder {path}")))?;
+        // A real server counts changes. Here a fingerprint of all mail and flags does the same job:
+        // it differs whenever anything in the folder differs.
+        let fingerprint = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for (uid, m) in &f.messages {
+                (uid, m.flags.to_bits()).hash(&mut h);
+            }
+            h.finish() >> 1
+        };
         let status = RemoteFolderStatus {
             uid_validity: f.uid_validity,
             uid_next: Some(f.next_uid),
             exists: f.messages.len() as u32,
+            highest_modseq: (!st.no_modseq).then_some(fingerprint),
         };
         drop(st);
         self.selected = Some(path.to_string());
@@ -660,7 +690,18 @@ impl MailSession for FakeSession {
     }
 
     async fn all_uids(&mut self) -> Result<Vec<u32>, EngineError> {
+        self.state.lock().unwrap().uid_lists += 1;
         self.with_selected(|f| f.messages.keys().copied().collect())
+    }
+
+    async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, EngineError> {
+        self.state.lock().unwrap().searches += 1;
+        let wanted: fn(&Flags) -> bool = match key {
+            "UNSEEN" => |f| !f.seen,
+            "FLAGGED" => |f| f.flagged,
+            other => return Err(EngineError::Server(format!("fake server: unknown search {other}"))),
+        };
+        self.with_selected(|f| f.messages.iter().filter(|(_, m)| wanted(&m.flags)).map(|(u, _)| *u).collect())
     }
 
     async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<MessageHeaders>, EngineError> {
@@ -668,6 +709,7 @@ impl MailSession for FakeSession {
     }
 
     async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, EngineError> {
+        self.state.lock().unwrap().flag_fetches += 1;
         self.with_selected(|f| uids.iter().filter_map(|u| f.messages.get(u).map(|m| (*u, m.flags))).collect())
     }
 

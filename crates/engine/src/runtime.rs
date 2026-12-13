@@ -99,7 +99,7 @@ impl Command {
             Command::Send { account, draft } => {
                 format!(
                     "Send {account} recipients={} attachments_from={:?} files={}",
-                    draft.to.len() + draft.cc.len(),
+                    draft.to.len() + draft.cc.len() + draft.bcc.len(),
                     draft.attachments_from.map(|m| m.0),
                     draft.files.len()
                 )

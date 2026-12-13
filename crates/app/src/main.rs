@@ -120,7 +120,11 @@ fn real_setup(paths: &AppPaths) -> Result<(Store, EngineConfig)> {
         secrets,
         authorizer: Arc::new(BrowserAuthorizer::new(oauth).with_config_path(paths.oauth_clients())),
         sync_interval: Some(Duration::from_secs(5 * 60)),
-        sync_options: SyncOptions::default(),
+        sync_options: SyncOptions {
+            // RUSTLE_FULL_SYNC=1: compare every folder on every sync, as a way out if a folder ever looks stale.
+            skip_unchanged: std::env::var_os("RUSTLE_FULL_SYNC").is_none(),
+            ..Default::default()
+        },
         updates: update_config(paths),
     };
     Ok((store, cfg))

@@ -8,6 +8,12 @@
 //!
 //! One failing folder is logged and skipped; it does not stop the others.
 //!
+//! A folder where nothing changed since its last full sync stops after step 1:
+//! the server's answer to EXAMINE (UIDVALIDITY, UIDNEXT, message count and, if
+//! the server has it, HIGHESTMODSEQ) is kept as the folder's "sync mark". A
+//! server without HIGHESTMODSEQ cannot say whether flags changed, so there the
+//! sync asks which mail is unread and which is flagged, two short answers.
+//!
 //! Mail older than the first window stays on the server until the user asks for
 //! it ([`load_older`]). Each folder remembers how many such messages there are.
 
@@ -27,17 +33,21 @@ pub struct SyncOptions {
     /// On a folder's first sync, only fetch this many of the newest messages.
     /// "Load older mail" fetches the same number per request.
     pub initial_window: usize,
+    /// Skip folders the server reports as unchanged. Off: every sync looks at every message.
+    pub skip_unchanged: bool,
 }
 
 impl Default for SyncOptions {
     fn default() -> Self {
-        Self { initial_window: 2000 }
+        Self { initial_window: 2000, skip_unchanged: true }
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncReport {
     pub folders: usize,
+    /// Folders where the server said nothing changed, so their mail was not compared.
+    pub unchanged_folders: usize,
     pub new_messages: usize,
     pub flag_changes: usize,
     pub removed_messages: usize,
@@ -72,6 +82,7 @@ pub async fn sync_account(
         report.duration = started.elapsed();
         info!(
             folders = report.folders,
+            unchanged = report.unchanged_folders,
             new = report.new_messages,
             flags = report.flag_changes,
             removed = report.removed_messages,
@@ -106,6 +117,7 @@ pub async fn sync_some_folders(
             match sync_folder(store, session.as_mut(), folder.id, &folder.path, opts).instrument(span).await {
                 Ok(r) => {
                     report.folders += 1;
+                    report.unchanged_folders += r.unchanged_folders;
                     report.new_messages += r.new_messages;
                     report.flag_changes += r.flag_changes;
                     report.removed_messages += r.removed_messages;
@@ -217,6 +229,7 @@ async fn sync_folders(
         match sync_folder(store, session, local.id, &rf.path, opts).instrument(span).await {
             Ok(r) => {
                 report.folders += 1;
+                report.unchanged_folders += r.unchanged_folders;
                 report.new_messages += r.new_messages;
                 report.flag_changes += r.flag_changes;
                 report.removed_messages += r.removed_messages;
@@ -240,8 +253,27 @@ async fn sync_folder(
 ) -> Result<SyncReport, EngineError> {
     let mut report = SyncReport::default();
     let status = session.examine(path).await?;
-    if store.set_uid_validity(folder, status.uid_validity)? {
+    let renumbered = store.set_uid_validity(folder, status.uid_validity)?;
+    if renumbered {
         info!("UIDVALIDITY changed; refetching folder");
+    }
+
+    let mark = status.mark().filter(|_| opts.skip_unchanged);
+    if !renumbered && mark.is_some() && store.sync_mark(folder)? == mark {
+        if status.highest_modseq.is_none() {
+            // No mail came or went, but this server cannot say whether flags
+            // changed. Ask which mail is unread and which is flagged.
+            let unseen = session.search_uids("UNSEEN").await?;
+            let flagged = session.search_uids("FLAGGED").await?;
+            report.flag_changes = store.apply_unseen_and_flagged(folder, &unseen, &flagged)?;
+            if report.flag_changes > 0 {
+                store.set_sync_mark(folder, mark.as_deref())?;
+            }
+        }
+        store.mark_folder_synced(folder)?;
+        report.unchanged_folders = 1;
+        debug!(flags = report.flag_changes, "folder unchanged on the server, skipped");
+        return Ok(report);
     }
 
     let server_uids = session.all_uids().await?;
@@ -282,6 +314,8 @@ async fn sync_folder(
         report.flag_changes = store.update_flags(folder, &flags)?;
     }
 
+    // Written last: the mail rows changed above cleared the old mark.
+    store.set_sync_mark(folder, mark.as_deref())?;
     store.mark_folder_synced(folder)?;
     debug!(
         server = server_uids.len(),

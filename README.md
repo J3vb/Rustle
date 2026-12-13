@@ -76,6 +76,7 @@ Release builds check GitHub Releases once a day. When a newer version is out, th
 - The app's **Activity** panel (toggle with Ctrl+` or the Activity button) shows live log lines. The status bar shows sync state and the last check time.
 - Full logs, one JSON object per line: `%LOCALAPPDATA%\Rustle\data\logs\` (`rustle-cli paths` prints the exact folder).
 - More detail: set `RUSTLE_LOG=debug`, or `RUSTLE_LOG=info,rustle_protocol=trace` for one area.
+- `RUSTLE_FULL_SYNC=1` makes every sync compare every folder with the server again. Normally a folder the server reports as unchanged is skipped.
 - `RUSTLE_HOME=C:\some\folder` keeps the database, logs and config together in one folder, handy for testing.
 
 ## Tests

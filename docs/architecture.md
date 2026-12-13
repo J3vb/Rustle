@@ -44,6 +44,8 @@
 
 Per folder: EXAMINE, reset the folder if UIDVALIDITY changed, compare server UIDs with local ones, delete what's gone, fetch headers for what's new (newest 2000 on first sync), refresh flags for the rest. One failing folder is logged and skipped. A login failure marks the account "sign in needed".
 
+Unchanged folders stop after EXAMINE. The server's answer (UIDVALIDITY, UIDNEXT, message count, and HIGHESTMODSEQ where the server has CONDSTORE) is stored as `folders.sync_mark` after a full pass; when the next EXAMINE gives the same text, the folder is skipped. Triggers on `messages` clear the mark whenever a row of that folder changes here, so a local change (a delete the server refused, an optimistic flag) is always checked again. Servers without HIGHESTMODSEQ cannot say whether flags changed: there the sync asks `UID SEARCH UNSEEN` and `UID SEARCH FLAGGED` and applies those two short lists (the "answered" mark from another device then waits until the folder changes). `RUSTLE_FULL_SYNC=1` turns the skipping off.
+
 Mail older than the first window stays on the server. Each sync stores how many such messages a folder has (`folders.older_on_server`); the `LoadOlder` command fetches the next batch, newest first, and later syncs keep everything that was loaded.
 
 ## Calendars, in short

@@ -46,6 +46,28 @@ pub struct RemoteFolderStatus {
     pub uid_validity: u32,
     pub uid_next: Option<u32>,
     pub exists: u32,
+    /// A number the server raises on every change in the folder, flags included.
+    /// Only servers with CONDSTORE send it.
+    pub highest_modseq: Option<u64>,
+}
+
+impl RemoteFolderStatus {
+    fn of(mb: &async_imap::types::Mailbox) -> Self {
+        Self {
+            uid_validity: mb.uid_validity.unwrap_or(0),
+            uid_next: mb.uid_next,
+            exists: mb.exists,
+            highest_modseq: mb.highest_modseq,
+        }
+    }
+
+    /// A short text that stays the same as long as no mail came or went. With
+    /// `highest_modseq` it also covers flags. `None`: this server gives too little to tell.
+    pub fn mark(&self) -> Option<String> {
+        let next = self.uid_next?;
+        let modseq = self.highest_modseq.map_or("-".to_string(), |m| m.to_string());
+        Some(format!("{}:{next}:{}:{modseq}", self.uid_validity, self.exists))
+    }
 }
 
 pub struct ImapConnection {
@@ -152,8 +174,7 @@ impl ImapConnection {
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn examine(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
         let mb = self.session.examine(path).await?;
-        let status =
-            RemoteFolderStatus { uid_validity: mb.uid_validity.unwrap_or(0), uid_next: mb.uid_next, exists: mb.exists };
+        let status = RemoteFolderStatus::of(&mb);
         debug!(?status, "examined");
         Ok(status)
     }
@@ -161,6 +182,13 @@ impl ImapConnection {
     /// All UIDs in the selected folder, sorted.
     pub async fn all_uids(&mut self) -> Result<Vec<u32>, ProtocolError> {
         let mut uids: Vec<u32> = self.session.uid_search("ALL").await?.into_iter().collect();
+        uids.sort_unstable();
+        Ok(uids)
+    }
+
+    /// UIDs in the selected folder that match a simple search key such as `UNSEEN` or `FLAGGED`, sorted.
+    pub async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, ProtocolError> {
+        let mut uids: Vec<u32> = self.session.uid_search(key).await?.into_iter().collect();
         uids.sort_unstable();
         Ok(uids)
     }
@@ -198,7 +226,7 @@ impl ImapConnection {
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
         let mb = self.session.select(path).await?;
-        Ok(RemoteFolderStatus { uid_validity: mb.uid_validity.unwrap_or(0), uid_next: mb.uid_next, exists: mb.exists })
+        Ok(RemoteFolderStatus::of(&mb))
     }
 
     /// The full source of one message in the selected folder, without marking it read.
