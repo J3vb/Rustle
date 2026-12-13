@@ -133,4 +133,22 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (account_id, kind)
     );
     "#,
+    // 7: contacts from the account's address book, for address suggestions
+    r#"
+    CREATE TABLE contacts (
+        id          INTEGER PRIMARY KEY,
+        account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        source      TEXT NOT NULL,
+        etag        TEXT NOT NULL,
+        name        TEXT NOT NULL,
+        UNIQUE (account_id, source)
+    );
+
+    CREATE TABLE contact_emails (
+        contact_id  INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+        email       TEXT NOT NULL
+    );
+
+    CREATE INDEX contact_emails_contact ON contact_emails(contact_id);
+    "#,
 ];

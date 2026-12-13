@@ -139,3 +139,17 @@ async fn a_refused_change_says_read_only_and_a_refused_token_asks_to_sign_in() {
     let err = g.delete_event(&format!("{base}/me/events/expired")).await.unwrap_err();
     assert!(err.is_auth(), "{err}");
 }
+
+#[tokio::test]
+async fn reads_outlook_contacts_with_an_address() {
+    let page = r#"{"value":[
+        {"id":"c1","changeKey":"k1","displayName":"Ann Janssens","emailAddresses":[{"name":"Ann","address":"ann@example.net"}]},
+        {"id":"c2","changeKey":"k2","displayName":"No mail","emailAddresses":[]}]}"#;
+    let (base, seen) = serve(vec![("/v1.0/me/contacts", page.to_string())]).await;
+    let g = GraphClient::new("tok", &base).unwrap();
+    let contacts = g.list_contacts().await.unwrap();
+    assert_eq!(contacts.len(), 1);
+    assert_eq!((contacts[0].source.as_str(), contacts[0].name.as_str()), ("c1", "Ann Janssens"));
+    assert_eq!(contacts[0].emails, vec!["ann@example.net"]);
+    assert!(seen.lock().unwrap()[0].to_lowercase().contains("authorization: bearer tok"));
+}

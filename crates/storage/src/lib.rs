@@ -4,6 +4,7 @@
 //! WAL mode lets readers and one writer work at the same time.
 
 mod calendars;
+mod contacts;
 mod migrations;
 pub mod paths;
 

@@ -14,6 +14,7 @@ const DAV: &str = "DAV:";
 const CALDAV: &str = "urn:ietf:params:xml:ns:caldav";
 const CALSERVER: &str = "http://calendarserver.org/ns/";
 const APPLE: &str = "http://apple.com/ns/ical/";
+const CARDDAV: &str = "urn:ietf:params:xml:ns:carddav";
 /// Events are downloaded this many at a time.
 const MULTIGET_BATCH: usize = 50;
 const MAX_REDIRECTS: usize = 5;
@@ -284,11 +285,75 @@ impl DavClient {
     }
 }
 
+impl DavClient {
+    /// Find the folder that holds the user's address books (CardDAV), like
+    /// [`DavClient::find_calendar_home`].
+    #[instrument(skip_all)]
+    pub async fn find_addressbook_home(&self, start: &str) -> Result<Option<String>, ProtocolError> {
+        let body = propfind(&["d:current-user-principal", "card:addressbook-home-set"]);
+        let (base, text) = self.request("PROPFIND", start, 0, body.clone()).await?;
+        let first = parse_multistatus(&text, &base)?.into_iter().next().unwrap_or_default();
+        if let Some(home) = first.addressbook_home {
+            return Ok(Some(home));
+        }
+        let Some(principal) = first.principal else { return Ok(None) };
+        let (base, text) = self.request("PROPFIND", &principal, 0, body).await?;
+        Ok(parse_multistatus(&text, &base)?.into_iter().find_map(|r| r.addressbook_home))
+    }
+
+    /// The address books inside the home folder (URLs).
+    #[instrument(skip_all)]
+    pub async fn list_addressbooks(&self, home: &str) -> Result<Vec<String>, ProtocolError> {
+        let (base, text) = self.request("PROPFIND", home, 1, propfind(&["d:resourcetype"])).await?;
+        Ok(parse_multistatus(&text, &base)?.into_iter().filter(|r| r.is_addressbook).map(|r| r.url).collect())
+    }
+
+    /// Every card in an address book, with its version tag but not its content.
+    #[instrument(skip_all)]
+    pub async fn list_cards(&self, book: &str) -> Result<Vec<DavObject>, ProtocolError> {
+        let (base, text) = self.request("PROPFIND", book, 1, propfind(&["d:getetag", "d:resourcetype"])).await?;
+        Ok(parse_multistatus(&text, &base)?
+            .into_iter()
+            .filter(|r| !r.is_addressbook && r.url.trim_end_matches('/') != book.trim_end_matches('/'))
+            .filter_map(|r| Some(DavObject { etag: r.etag?, url: r.url, ics: None }))
+            .collect())
+    }
+
+    /// Download these cards; the vCard text comes in `DavObject::ics`.
+    #[instrument(skip_all, fields(count = urls.len()))]
+    pub async fn fetch_cards(&self, book: &str, urls: &[String]) -> Result<Vec<DavObject>, ProtocolError> {
+        let mut out = Vec::new();
+        for chunk in urls.chunks(MULTIGET_BATCH) {
+            let hrefs: String = chunk
+                .iter()
+                .map(|u| {
+                    let path = Url::parse(u).map(|u| u.path().to_string()).unwrap_or_else(|_| u.clone());
+                    format!("<d:href>{}</d:href>", xml_escape(&path))
+                })
+                .collect();
+            let body = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<card:addressbook-multiget xmlns:d="DAV:" xmlns:card="{CARDDAV}">
+  <d:prop><d:getetag/><card:address-data/></d:prop>
+  {hrefs}
+</card:addressbook-multiget>"#
+            );
+            let (base, text) = self.request("REPORT", book, 1, body).await?;
+            out.extend(
+                parse_multistatus(&text, &base)?
+                    .into_iter()
+                    .filter_map(|r| Some(DavObject { etag: r.etag?, url: r.url, ics: r.address_data })),
+            );
+        }
+        Ok(out)
+    }
+}
+
 fn propfind(props: &[&str]) -> String {
     let props: String = props.iter().map(|p| format!("<{p}/>")).collect();
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
-<d:propfind xmlns:d="DAV:" xmlns:c="{CALDAV}" xmlns:cs="{CALSERVER}" xmlns:ic="{APPLE}"><d:prop>{props}</d:prop></d:propfind>"#
+<d:propfind xmlns:d="DAV:" xmlns:c="{CALDAV}" xmlns:cs="{CALSERVER}" xmlns:ic="{APPLE}" xmlns:card="{CARDDAV}"><d:prop>{props}</d:prop></d:propfind>"#
     )
 }
 
@@ -313,6 +378,9 @@ struct DavResponse {
     ctag: Option<String>,
     color: Option<String>,
     calendar_data: Option<String>,
+    is_addressbook: bool,
+    addressbook_home: Option<String>,
+    address_data: Option<String>,
 }
 
 fn parse_multistatus(xml: &str, base: &Url) -> Result<Vec<DavResponse>, ProtocolError> {
@@ -341,7 +409,12 @@ fn parse_multistatus(xml: &str, base: &Url) -> Result<Vec<DavResponse>, Protocol
                 let text = || p.text().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
                 match (p.tag_name().namespace(), p.tag_name().name()) {
                     (Some(DAV), "displayname") => r.display_name = text(),
-                    (Some(DAV), "resourcetype") => r.is_calendar = p.children().any(|c| is(&c, CALDAV, "calendar")),
+                    (Some(DAV), "resourcetype") => {
+                        r.is_calendar = p.children().any(|c| is(&c, CALDAV, "calendar"));
+                        r.is_addressbook = p.children().any(|c| is(&c, CARDDAV, "addressbook"));
+                    }
+                    (Some(CARDDAV), "addressbook-home-set") => r.addressbook_home = child_href(p),
+                    (Some(CARDDAV), "address-data") => r.address_data = p.text().map(str::to_string),
                     (Some(DAV), "current-user-principal") => r.principal = child_href(p),
                     (Some(DAV), "getetag") => r.etag = text(),
                     (Some(CALDAV), "calendar-home-set") => r.calendar_home = child_href(p),
@@ -416,6 +489,24 @@ END:VCALENDAR</calendar-data></prop></propstat></response></multistatus>"#;
         assert_eq!(all[1].url, "https://dav.example.org/dav/calendars/me/work/a%20b.ics");
         assert_eq!(all[1].etag.as_deref(), Some("\"e1\""));
         assert!(all[1].calendar_data.as_deref().unwrap().starts_with("BEGIN:VCALENDAR"));
+    }
+
+    #[test]
+    fn reads_address_books_and_cards() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">
+<d:response><d:href>/p/</d:href><d:propstat><d:prop>
+<card:addressbook-home-set><d:href>/addressbooks/me/</d:href></card:addressbook-home-set>
+</d:prop></d:propstat></d:response>
+<d:response><d:href>/addressbooks/me/contacts/</d:href><d:propstat><d:prop>
+<d:resourcetype><d:collection/><card:addressbook/></d:resourcetype></d:prop></d:propstat></d:response>
+<d:response><d:href>/addressbooks/me/contacts/1.vcf</d:href><d:propstat><d:prop><d:getetag>"c1"</d:getetag>
+<card:address-data>BEGIN:VCARD&#13;
+FN:Ann&#13;
+END:VCARD</card:address-data></d:prop></d:propstat></d:response></d:multistatus>"#;
+        let all = parse_multistatus(xml, &base()).unwrap();
+        assert_eq!(all[0].addressbook_home.as_deref(), Some("https://dav.example.org/addressbooks/me/"));
+        assert!(all[1].is_addressbook && !all[1].is_calendar);
+        assert!(all[2].address_data.as_deref().unwrap().contains("FN:Ann"));
     }
 
     #[test]

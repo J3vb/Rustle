@@ -1,0 +1,248 @@
+//! Keep a copy of each account's address book, for address suggestions.
+//! Read-only: CardDAV for most servers, the People API for Gmail and
+//! Microsoft Graph for Outlook. Synced at most every half hour.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use rustle_accounts::CredentialSource;
+use rustle_domain::{Account, AuthKind, Provider};
+use rustle_protocol::caldav::DavClient;
+use rustle_protocol::contacts::{RemoteContact, parse_vcard};
+use rustle_protocol::graph::{GRAPH_BASE, GraphClient};
+use rustle_protocol::people::{PEOPLE_BASE, PeopleClient};
+use rustle_storage::Store;
+use tracing::{debug, info, instrument};
+
+use crate::EngineError;
+use crate::backend::MailBackend;
+
+/// Key for the address book server in the store's endpoint table.
+pub const CARDDAV: &str = "carddav";
+/// Key for when contacts were last synced.
+const SYNCED: &str = "contacts-synced";
+/// Contacts sync at most this often.
+pub const CONTACTS_EVERY_SECS: i64 = 30 * 60;
+/// After finding no address book server, look again after this long.
+pub const RETRY_MISSING_SECS: i64 = 7 * 24 * 60 * 60;
+
+#[async_trait]
+pub trait ContactSession: Send + Sync {
+    /// The address book home, from the start address. `None`: there is none.
+    async fn find_home(&self, start: &str) -> Result<Option<String>, EngineError>;
+    /// Every contact as (source, etag).
+    async fn contact_versions(&self, home: &str) -> Result<Vec<(String, String)>, EngineError>;
+    /// The contacts with these sources (from `contact_versions`).
+    async fn fetch_contacts(&self, sources: &[String]) -> Result<Vec<RemoteContact>, EngineError>;
+}
+
+/// Where to start looking for the account's address book.
+pub fn start_url(account: &Account) -> Option<String> {
+    let cfg = &account.config;
+    let domain = cfg.email.rsplit_once('@').map(|(_, d)| d.trim().to_ascii_lowercase())?;
+    match (cfg.provider, cfg.auth) {
+        (Provider::Gmail, AuthKind::OAuth2) => Some(PEOPLE_BASE.into()),
+        (Provider::Microsoft, AuthKind::OAuth2) => Some(format!("{GRAPH_BASE}/me")),
+        (Provider::Gmail | Provider::Microsoft, AuthKind::Password) => None,
+        _ if domain.is_empty() => None,
+        _ => Some(format!("https://{domain}/.well-known/carddav")),
+    }
+}
+
+/// CardDAV: remembers which address book each card is in.
+pub struct CardDavSession {
+    client: DavClient,
+    books: Mutex<HashMap<String, String>>,
+}
+
+impl CardDavSession {
+    pub fn new(client: DavClient) -> Self {
+        Self { client, books: Default::default() }
+    }
+}
+
+#[async_trait]
+impl ContactSession for CardDavSession {
+    async fn find_home(&self, start: &str) -> Result<Option<String>, EngineError> {
+        Ok(self.client.find_addressbook_home(start).await?)
+    }
+
+    async fn contact_versions(&self, home: &str) -> Result<Vec<(String, String)>, EngineError> {
+        let mut out = Vec::new();
+        let mut books = HashMap::new();
+        for book in self.client.list_addressbooks(home).await? {
+            for card in self.client.list_cards(&book).await? {
+                books.insert(card.url.clone(), book.clone());
+                out.push((card.url, card.etag));
+            }
+        }
+        *self.books.lock().unwrap() = books;
+        Ok(out)
+    }
+
+    async fn fetch_contacts(&self, sources: &[String]) -> Result<Vec<RemoteContact>, EngineError> {
+        let mut by_book: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let books = self.books.lock().unwrap();
+            for s in sources {
+                if let Some(book) = books.get(s) {
+                    by_book.entry(book.clone()).or_default().push(s.clone());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (book, urls) in by_book {
+            for card in self.client.fetch_cards(&book, &urls).await? {
+                let Some((name, emails)) = card.ics.as_deref().and_then(parse_vcard) else { continue };
+                out.push(RemoteContact { source: card.url, etag: card.etag, name, emails });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Services that list whole contacts at once (Google, Graph): listing fills
+/// a cache that `fetch_contacts` reads from.
+pub struct ListedContacts {
+    list: Box<dyn Fn() -> futures::future::BoxFuture<'static, Result<Vec<RemoteContact>, EngineError>> + Send + Sync>,
+    cache: Mutex<HashMap<String, RemoteContact>>,
+}
+
+impl ListedContacts {
+    pub fn google(token: String) -> Self {
+        Self::new(move || {
+            let token = token.clone();
+            Box::pin(async move { Ok(PeopleClient::new(&token, PEOPLE_BASE)?.list_contacts().await?) })
+        })
+    }
+
+    pub fn outlook(token: String) -> Self {
+        Self::new(move || {
+            let token = token.clone();
+            Box::pin(async move { Ok(GraphClient::new(&token, GRAPH_BASE)?.list_contacts().await?) })
+        })
+    }
+
+    fn new(
+        list: impl Fn() -> futures::future::BoxFuture<'static, Result<Vec<RemoteContact>, EngineError>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self { list: Box::new(list), cache: Default::default() }
+    }
+}
+
+#[async_trait]
+impl ContactSession for ListedContacts {
+    async fn find_home(&self, start: &str) -> Result<Option<String>, EngineError> {
+        Ok(Some(start.to_string()))
+    }
+
+    async fn contact_versions(&self, _home: &str) -> Result<Vec<(String, String)>, EngineError> {
+        let all = (self.list)().await?;
+        let versions = all.iter().map(|c| (c.source.clone(), c.etag.clone())).collect();
+        *self.cache.lock().unwrap() = all.into_iter().map(|c| (c.source.clone(), c)).collect();
+        Ok(versions)
+    }
+
+    async fn fetch_contacts(&self, sources: &[String]) -> Result<Vec<RemoteContact>, EngineError> {
+        let cache = self.cache.lock().unwrap();
+        Ok(sources.iter().filter_map(|s| cache.get(s).cloned()).collect())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContactReport {
+    pub fetched: usize,
+    pub removed: usize,
+}
+
+/// Sync the account's contacts if it is time. `Ok(None)`: not now, or the
+/// account has no address book Rustle can reach.
+#[instrument(skip_all, fields(account = %account.id))]
+pub async fn sync_contacts_at(
+    store: &Store,
+    backend: &dyn MailBackend,
+    credentials: &dyn CredentialSource,
+    account: &Account,
+    now: i64,
+) -> Result<Option<ContactReport>, EngineError> {
+    if let Some(last) = store.dav_endpoint(account.id, SYNCED)?
+        && now - last.checked_at < CONTACTS_EVERY_SECS
+    {
+        return Ok(None);
+    }
+    let known = store.dav_endpoint(account.id, CARDDAV)?;
+    if let Some(e) = &known
+        && e.url.is_none()
+        && now - e.checked_at < RETRY_MISSING_SECS
+    {
+        return Ok(None);
+    }
+    let Some(start) = start_url(account) else { return Ok(None) };
+    let oauth = account.config.auth == AuthKind::OAuth2;
+    let creds = match credentials.calendar_credentials(account).await {
+        Ok(c) => c,
+        Err(e) if oauth => return Err(EngineError::Auth(format!("no contacts access: {e}"))),
+        Err(e) => return Err(e.into()),
+    };
+    let session = backend.contacts(account, creds).await?;
+    let home = match known.and_then(|e| e.url) {
+        Some(url) => url,
+        None => match session.find_home(&start).await {
+            Ok(Some(home)) => {
+                info!("address book server found");
+                store.set_dav_endpoint(account.id, CARDDAV, Some(&home), now)?;
+                home
+            }
+            Err(e) if e.is_auth() && oauth => return Err(e),
+            other => {
+                if let Err(e) = &other {
+                    debug!(error = %e, "no address book server");
+                }
+                store.set_dav_endpoint(account.id, CARDDAV, None, now)?;
+                return Ok(None);
+            }
+        },
+    };
+
+    let listed = session.contact_versions(&home).await?;
+    let local = store.contact_etags(account.id)?;
+    let changed: Vec<String> =
+        listed.iter().filter(|(s, etag)| local.get(s) != Some(etag)).map(|(s, _)| s.clone()).collect();
+    let gone: Vec<String> = local.keys().filter(|s| !listed.iter().any(|(l, _)| l == *s)).cloned().collect();
+    let mut report = ContactReport::default();
+    if !changed.is_empty() {
+        for c in session.fetch_contacts(&changed).await? {
+            store.upsert_contact(account.id, &c.source, &c.etag, &c.name, &c.emails)?;
+            report.fetched += 1;
+        }
+    }
+    report.removed = store.delete_contacts(account.id, &gone)?;
+    store.set_dav_endpoint(account.id, SYNCED, None, now)?;
+    info!(contacts = listed.len(), fetched = report.fetched, removed = report.removed, "contacts synced");
+    Ok(Some(report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustle_accounts::preset;
+
+    #[test]
+    fn where_contacts_come_from() {
+        let acc = |p, email: &str, auth| {
+            let mut config = preset(p, email, "Me");
+            config.auth = auth;
+            Account { id: rustle_domain::AccountId(1), config }
+        };
+        assert_eq!(start_url(&acc(Provider::Gmail, "me@gmail.com", AuthKind::OAuth2)).as_deref(), Some(PEOPLE_BASE));
+        assert_eq!(start_url(&acc(Provider::Gmail, "me@gmail.com", AuthKind::Password)), None);
+        assert_eq!(
+            start_url(&acc(Provider::Custom, "me@example.org", AuthKind::Password)).as_deref(),
+            Some("https://example.org/.well-known/carddav")
+        );
+    }
+}

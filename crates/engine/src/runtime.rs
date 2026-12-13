@@ -190,6 +190,17 @@ pub enum Event {
         error: String,
         needs_sign_in: bool,
     },
+    /// The account's address book was synced.
+    ContactsSynced {
+        account: AccountId,
+        changed: bool,
+    },
+    /// Contact sync failed. Mail and calendars are not affected.
+    ContactsFailed {
+        account: AccountId,
+        error: String,
+        needs_sign_in: bool,
+    },
     /// An event was saved or deleted (on the server and in the store).
     EventSaved {
         account: AccountId,
@@ -589,6 +600,30 @@ impl Engine {
         }
     }
 
+    /// Contacts sync after calendars, at most every half hour.
+    async fn sync_contacts(&self, account: AccountId) -> Option<Event> {
+        let acc = self.cfg.store.get_account(account).ok()?;
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        match crate::contacts::sync_contacts_at(
+            &self.cfg.store,
+            self.cfg.backend.as_ref(),
+            self.cfg.credentials.as_ref(),
+            &acc,
+            now,
+        )
+        .await
+        {
+            Ok(Some(report)) => Some(Event::ContactsSynced { account, changed: report.fetched + report.removed > 0 }),
+            Ok(None) => None,
+            Err(e) => {
+                let needs_sign_in = e.is_auth();
+                warn!(%account, error = %e, needs_sign_in, "contact sync failed");
+                Some(Event::ContactsFailed { account, error: e.to_string(), needs_sign_in })
+            }
+        }
+    }
+
     /// Calendars sync right after mail, on the same schedule.
     async fn sync_calendars(&self, account: AccountId) -> Option<Event> {
         let acc = self.cfg.store.get_account(account).ok()?;
@@ -644,8 +679,13 @@ impl Engine {
             };
             let mail_ok = matches!(event, Event::SyncFinished { .. });
             let _ = self.events.send(event).await;
-            if mail_ok && let Some(ev) = self.sync_calendars(account).await {
-                let _ = self.events.send(ev).await;
+            if mail_ok {
+                if let Some(ev) = self.sync_calendars(account).await {
+                    let _ = self.events.send(ev).await;
+                }
+                if let Some(ev) = self.sync_contacts(account).await {
+                    let _ = self.events.send(ev).await;
+                }
             }
             self.running.lock().unwrap().remove(&account);
         });

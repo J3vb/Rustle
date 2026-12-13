@@ -1,0 +1,95 @@
+//! Contact sync against the in-memory fake server.
+
+use std::sync::Arc;
+
+use rustle_accounts::{MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials, preset};
+use rustle_domain::{Account, Provider};
+use rustle_engine::contacts::{CARDDAV, CONTACTS_EVERY_SECS, RETRY_MISSING_SECS, sync_contacts_at};
+use rustle_engine::fake::FakeBackend;
+use rustle_storage::Store;
+
+struct Setup {
+    store: Store,
+    server: FakeBackend,
+    creds: Arc<StoredCredentials>,
+    account: Account,
+}
+
+fn setup() -> Setup {
+    let _ = tracing_subscriber::fmt().with_test_writer().with_env_filter("debug").try_init();
+    let store = Store::open_in_memory().unwrap();
+    let id = store.insert_account(&preset(Provider::Custom, "me@example.org", "Me")).unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets.set(id, SecretKind::Password, &std::process::id().to_string()).unwrap();
+    Setup {
+        account: store.get_account(id).unwrap(),
+        store,
+        server: FakeBackend::new(),
+        creds: Arc::new(StoredCredentials::new(secrets, OAuthClients::default())),
+    }
+}
+
+impl Setup {
+    async fn sync_at(
+        &self,
+        now: i64,
+    ) -> Result<Option<rustle_engine::contacts::ContactReport>, rustle_engine::EngineError> {
+        sync_contacts_at(&self.store, &self.server, self.creds.as_ref(), &self.account, now).await
+    }
+
+    fn suggested(&self, q: &str) -> Vec<String> {
+        self.store.suggest_addresses(q).unwrap().into_iter().map(|a| a.email).collect()
+    }
+}
+
+#[tokio::test]
+async fn contacts_are_downloaded_then_only_changes() {
+    let s = setup();
+    s.server.serve_contacts("https://dav.example.org/contacts/");
+    s.server.put_contact("1", "Ann Janssens", &["ann@example.net"]);
+    s.server.put_contact("2", "Bart Peeters", &["bart@example.net"]);
+    let r = s.sync_at(1000).await.unwrap().expect("has an address book");
+    assert_eq!((r.fetched, r.removed), (2, 0));
+    assert_eq!(s.suggested("ann"), vec!["ann@example.net"]);
+    assert_eq!(
+        s.store.dav_endpoint(s.account.id, CARDDAV).unwrap().unwrap().url.as_deref(),
+        Some("https://dav.example.org/contacts/")
+    );
+
+    assert!(s.sync_at(1000 + 60).await.unwrap().is_none(), "not again within half an hour");
+
+    s.server.put_contact("1", "Ann Janssens", &["ann.j@example.net"]);
+    s.server.delete_contact("2");
+    let fetched_before = s.server.contacts_fetched();
+    let r = s.sync_at(1000 + CONTACTS_EVERY_SECS).await.unwrap().unwrap();
+    assert_eq!((r.fetched, r.removed), (1, 1));
+    assert_eq!(s.server.contacts_fetched() - fetched_before, 1, "only the changed contact is downloaded");
+    assert_eq!(s.suggested("ann"), vec!["ann.j@example.net"]);
+    assert!(s.suggested("bart").is_empty());
+}
+
+#[tokio::test]
+async fn no_address_book_is_remembered_for_a_week() {
+    let s = setup();
+    assert!(s.sync_at(1000).await.unwrap().is_none());
+    s.server.serve_contacts("https://dav.example.org/contacts/");
+    assert!(s.sync_at(1000 + CONTACTS_EVERY_SECS).await.unwrap().is_none(), "not looked again yet");
+    assert!(s.sync_at(1000 + RETRY_MISSING_SECS).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_refusing_server_is_no_address_book_but_gmail_without_a_token_must_sign_in() {
+    let s = setup();
+    s.server.serve_contacts("https://dav.example.org/contacts/");
+    s.server.reject_contacts_login(true);
+    assert!(s.sync_at(1000).await.unwrap().is_none(), "some web server on the domain said no");
+    assert_eq!(s.store.dav_endpoint(s.account.id, CARDDAV).unwrap().unwrap().url, None);
+
+    let mut gmail = preset(Provider::Gmail, "me@gmail.com", "Me");
+    gmail.auth = rustle_domain::AuthKind::OAuth2;
+    let id = s.store.insert_account(&gmail).unwrap();
+    let account = s.store.get_account(id).unwrap();
+    let err = sync_contacts_at(&s.store, &s.server, s.creds.as_ref(), &account, 1000).await.unwrap_err();
+    assert!(err.is_auth(), "{err}");
+    assert_eq!(s.store.dav_endpoint(id, CARDDAV).unwrap(), None, "not remembered as 'no address book'");
+}

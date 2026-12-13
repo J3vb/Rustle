@@ -1,10 +1,12 @@
 //! Talking to mail servers: IMAP for reading, SMTP for sending.
 
 pub mod caldav;
+pub mod contacts;
 pub mod graph;
 pub mod headers;
 pub mod imap;
 pub mod mime;
+pub mod people;
 pub mod smtp;
 mod tls;
 pub mod uidset;

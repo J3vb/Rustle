@@ -588,7 +588,20 @@ impl MailState {
                 }
                 self.status = Status::Error(format!("Update: {error}"));
             }
-            Event::CalendarSynced { .. } => {}
+            Event::CalendarSynced { .. } | Event::ContactsSynced { .. } => {}
+            Event::ContactsFailed { account, error, needs_sign_in } => {
+                let email = self
+                    .accounts
+                    .iter()
+                    .find(|t| t.account.id == *account)
+                    .map(|t| t.account.config.email.clone())
+                    .unwrap_or_default();
+                self.status = Status::Error(if *needs_sign_in {
+                    format!("{email}: contacts need you to sign in again (click the account)")
+                } else {
+                    format!("{email} contacts: {error}")
+                });
+            }
             Event::CalendarFailed { account, error, needs_sign_in } => {
                 let email = self
                     .accounts

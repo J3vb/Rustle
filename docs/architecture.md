@@ -55,3 +55,7 @@ After each mail sync the engine syncs the account's calendars over CalDAV. It fi
 3. Compose, reply, forward; flag/move/delete back to the server.
 4. IMAP IDLE for instant new mail.
 5. Spam filter with tunable rules, then optional AI features.
+
+## Contacts, in short
+
+After the calendars, the engine syncs the address book, at most every half hour (`engine/src/contacts.rs`). Gmail uses the Google People API (address book plus "other contacts", the people Gmail saved because you mailed them), Outlook uses Microsoft Graph `/me/contacts`, other servers CardDAV (found at `/.well-known/carddav`, same trusted-host rule as calendars). Read-only: Rustle keeps name and addresses per contact and only downloads contacts whose etag changed. While typing in To or Cc, `Store::suggest_addresses` offers contacts first, then people you wrote to, then people who wrote to you. Tests: `crates/engine/tests/contact_sync.rs`, `storage/src/tests.rs`, `protocol/tests/radicale.rs` (CardDAV), `protocol/tests/graph_mock.rs`.

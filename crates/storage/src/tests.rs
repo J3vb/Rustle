@@ -449,3 +449,52 @@ fn web_images_are_stored_once() {
     store.save_web_image("https://x.be/a.png", "image/png", b"new").unwrap();
     assert_eq!(store.web_image("https://x.be/a.png").unwrap().unwrap().1, b"new");
 }
+
+fn mail_to(uid: u32, from: (&str, &str), to: &[(&str, &str)]) -> MessageHeaders {
+    let addr = |(n, e): (&str, &str)| Address { name: (!n.is_empty()).then(|| n.to_string()), email: e.into() };
+    MessageHeaders { from: Some(addr(from)), to: to.iter().map(|a| addr(*a)).collect(), ..msg(uid, 100, true) }
+}
+
+#[test]
+fn address_suggestions_rank_contacts_then_people_you_write_to() {
+    let (store, acc, inbox) = setup();
+    let sent = store.upsert_folder(acc, "Sent", Some("/"), Some(FolderRole::Sent)).unwrap();
+    store
+        .upsert_messages(
+            inbox,
+            &[
+                mail_to(1, ("Annie Newsletter", "news@annie-shop.example"), &[("", "me@example.com")]),
+                mail_to(2, ("Annie Newsletter", "news@annie-shop.example"), &[("", "me@example.com")]),
+            ],
+        )
+        .unwrap();
+    store
+        .upsert_messages(sent, &[mail_to(3, ("Me", "me@example.com"), &[("Anna Peeters", "anna@example.org")])])
+        .unwrap();
+    store.upsert_contact(acc, "card-1", "e1", "Ann Janssens", &["ann.j@example.net".into(), "junk".into()]).unwrap();
+
+    let found = store.suggest_addresses("ann").unwrap();
+    let emails: Vec<&str> = found.iter().map(|a| a.email.as_str()).collect();
+    assert_eq!(emails, vec!["ann.j@example.net", "anna@example.org", "news@annie-shop.example"]);
+    assert_eq!(found[0].name.as_deref(), Some("Ann Janssens"));
+    assert_eq!(found[1].name.as_deref(), Some("Anna Peeters"));
+
+    assert!(store.suggest_addresses("me@").unwrap().is_empty(), "your own address is not suggested");
+    assert!(store.suggest_addresses("  ").unwrap().is_empty());
+    assert!(store.suggest_addresses("%").unwrap().is_empty(), "wildcards are plain text");
+    assert_eq!(store.suggest_addresses("PEETERS").unwrap().len(), 1, "case does not matter");
+}
+
+#[test]
+fn contacts_update_and_go_away() {
+    let (store, acc, _) = setup();
+    store.upsert_contact(acc, "card-1", "e1", "Ann", &["ann@example.net".into()]).unwrap();
+    store.upsert_contact(acc, "card-1", "e2", "Ann J", &["ann.j@example.net".into()]).unwrap();
+    assert_eq!(store.contact_etags(acc).unwrap().get("card-1").map(String::as_str), Some("e2"));
+    let found = store.suggest_addresses("ann").unwrap();
+    assert_eq!(found.len(), 1, "old address replaced");
+    assert_eq!(found[0].email, "ann.j@example.net");
+    assert_eq!(store.delete_contacts(acc, &["card-1".into()]).unwrap(), 1);
+    assert!(store.suggest_addresses("ann").unwrap().is_empty());
+    assert_eq!(store.contact_count(acc).unwrap(), 0);
+}

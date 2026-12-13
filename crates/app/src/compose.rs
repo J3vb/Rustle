@@ -7,17 +7,18 @@ use gpui::{
     App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding,
     PathPromptOptions, SharedString, Subscription, Window, actions, div, px,
 };
-use rustle_domain::AccountId;
+use rustle_domain::{AccountId, Address};
 use rustle_engine::Command;
+use rustle_storage::Store;
 use tracing::{debug, warn};
 
 use crate::account_form::button;
-use crate::compose_logic::{ComposeKind, Seed, to_draft};
+use crate::compose_logic::{ComposeKind, Seed, complete, to_draft, worth_suggesting};
 use crate::input::{Changed, TextInput};
 use crate::textarea::TextArea;
 use crate::theme::Theme;
 
-actions!(compose, [SendMessage, DiscardMessage, NextField, PrevField]);
+actions!(compose, [SendMessage, DiscardMessage, NextField, PrevField, SuggestDown, SuggestUp, AcceptSuggestion]);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some("Compose");
@@ -26,6 +27,9 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("escape", DiscardMessage, ctx),
         KeyBinding::new("tab", NextField, ctx),
         KeyBinding::new("shift-tab", PrevField, ctx),
+        KeyBinding::new("down", SuggestDown, ctx),
+        KeyBinding::new("up", SuggestUp, ctx),
+        KeyBinding::new("enter", AcceptSuggestion, ctx),
     ]
 }
 
@@ -56,8 +60,20 @@ pub struct ComposeView {
     pub busy: bool,
     pub error: Option<String>,
     confirm_discard: bool,
+    /// Where address suggestions come from; none in some tests.
+    store: Option<Store>,
+    /// Addresses offered under To or Cc while typing.
+    pub suggestions: Vec<Address>,
+    suggest_field: Option<Field>,
+    pub suggest_ix: usize,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    To,
+    Cc,
 }
 
 impl EventEmitter<ComposeEvent> for ComposeView {}
@@ -73,9 +89,15 @@ impl ComposeView {
         subject.update(cx, |i, cx| i.set_text(seed.subject.clone(), cx));
         body.update(cx, |a, cx| a.set_text(seed.body.clone(), 0, cx));
         let mut subs = Vec::new();
-        for field in [&to, &cc, &subject] {
-            subs.push(cx.subscribe(field, |this: &mut Self, _, _: &Changed, cx| this.touched(cx)));
-        }
+        subs.push(cx.subscribe(&to, |this: &mut Self, _, _: &Changed, cx| {
+            this.touched(cx);
+            this.suggest(Field::To, cx);
+        }));
+        subs.push(cx.subscribe(&cc, |this: &mut Self, _, _: &Changed, cx| {
+            this.touched(cx);
+            this.suggest(Field::Cc, cx);
+        }));
+        subs.push(cx.subscribe(&subject, |this: &mut Self, _, _: &Changed, cx| this.touched(cx)));
         subs.push(cx.subscribe(&body, |this: &mut Self, _, _: &Changed, cx| this.touched(cx)));
         let sender_ix = senders.iter().position(|s| s.account == sender).unwrap_or(0);
         Self {
@@ -91,9 +113,118 @@ impl ComposeView {
             busy: false,
             error: None,
             confirm_discard: false,
+            store: None,
+            suggestions: Vec::new(),
+            suggest_field: None,
+            suggest_ix: 0,
             focus: cx.focus_handle(),
             _subs: subs,
         }
+    }
+
+    /// Offer addresses from contacts and past mail while typing To and Cc.
+    pub fn with_suggestions(mut self, store: Store) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    fn field(&self, f: Field) -> &Entity<TextInput> {
+        match f {
+            Field::To => &self.to,
+            Field::Cc => &self.cc,
+        }
+    }
+
+    fn suggest(&mut self, f: Field, cx: &mut Context<Self>) {
+        let Some(store) = &self.store else { return };
+        let text = self.field(f).read(cx).text().to_string();
+        let term = crate::compose_logic::typed_term(&text).to_string();
+        let found = if term.chars().count() >= 2 {
+            store.suggest_addresses(&term).unwrap_or_else(|e| {
+                warn!(error = %e, "address suggestions failed");
+                Vec::new()
+            })
+        } else {
+            Vec::new()
+        };
+        self.suggestions = worth_suggesting(&text, found);
+        self.suggest_field = (!self.suggestions.is_empty()).then_some(f);
+        self.suggest_ix = 0;
+        cx.notify();
+    }
+
+    fn hide_suggestions(&mut self, cx: &mut Context<Self>) {
+        self.suggestions.clear();
+        self.suggest_field = None;
+        cx.notify();
+    }
+
+    /// Put the chosen address in the field.
+    pub fn accept_suggestion(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(f), Some(a)) = (self.suggest_field, self.suggestions.get(ix).cloned()) else { return };
+        debug!("address suggestion taken");
+        let field = self.field(f).clone();
+        let text = field.read(cx).text().to_string();
+        field.update(cx, |i, cx| i.set_text(complete(&text, &a), cx));
+        // A click on the list moves focus away: back to the field to keep typing.
+        window.focus(&field.read(cx).focus_handle(cx), cx);
+        self.hide_suggestions(cx);
+    }
+
+    fn suggest_down(&mut self, _: &SuggestDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.suggestions.is_empty() {
+            return cx.propagate();
+        }
+        self.suggest_ix = (self.suggest_ix + 1) % self.suggestions.len();
+        cx.notify();
+    }
+
+    fn suggest_up(&mut self, _: &SuggestUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.suggestions.is_empty() {
+            return cx.propagate();
+        }
+        self.suggest_ix = (self.suggest_ix + self.suggestions.len() - 1) % self.suggestions.len();
+        cx.notify();
+    }
+
+    fn accept(&mut self, _: &AcceptSuggestion, window: &mut Window, cx: &mut Context<Self>) {
+        if self.suggestions.is_empty() {
+            return cx.propagate();
+        }
+        self.accept_suggestion(self.suggest_ix, window, cx);
+    }
+
+    fn render_suggestions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = div()
+            .debug_selector(|| "suggestions".into())
+            .ml(px(68.))
+            .flex()
+            .flex_col()
+            .py_1()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(Theme::input_border())
+            .bg(Theme::sidebar())
+            .text_sm();
+        for (ix, a) in self.suggestions.iter().enumerate() {
+            let chosen = ix == self.suggest_ix;
+            list = list.child(
+                div()
+                    .id(("suggestion", ix))
+                    .debug_selector(move || format!("suggestion-{ix}"))
+                    .flex()
+                    .gap_2()
+                    .px_2()
+                    .py(px(3.))
+                    .cursor_pointer()
+                    .when(chosen, |d| d.bg(Theme::selected()))
+                    .hover(|s| s.bg(Theme::hover()))
+                    .child(div().text_color(Theme::bright()).child(a.name.clone().unwrap_or_default()))
+                    .child(div().text_color(Theme::muted()).child(a.email.clone()))
+                    .on_click(cx.listener(move |t, _, window, cx| t.accept_suggestion(ix, window, cx))),
+            );
+        }
+        list
     }
 
     fn touched(&mut self, cx: &mut Context<Self>) {
@@ -211,6 +342,9 @@ impl ComposeView {
         if self.busy {
             return;
         }
+        if !self.suggestions.is_empty() {
+            return self.hide_suggestions(cx);
+        }
         if self.is_edited(cx) && !self.confirm_discard {
             self.confirm_discard = true;
             cx.notify();
@@ -227,6 +361,9 @@ impl ComposeView {
     }
 
     fn next_field(&mut self, _: &NextField, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.suggestions.is_empty() {
+            return self.accept_suggestion(self.suggest_ix, window, cx);
+        }
         window.focus_next(cx);
     }
 
@@ -288,7 +425,9 @@ impl Render for ComposeView {
                     .child(if many { format!("{from}  ▾") } else { from }),
             ))
             .child(row("To", self.to.clone()))
+            .when(self.suggest_field == Some(Field::To), |d| d.child(self.render_suggestions(cx)))
             .child(row("Cc", self.cc.clone()))
+            .when(self.suggest_field == Some(Field::Cc), |d| d.child(self.render_suggestions(cx)))
             .child(row("Subject", self.subject.clone()));
         if !self.seed.attachment_names.is_empty() || !self.files.is_empty() {
             let chip = || {
@@ -375,6 +514,9 @@ impl Render for ComposeView {
             .on_action(cx.listener(Self::discard))
             .on_action(cx.listener(Self::next_field))
             .on_action(cx.listener(Self::prev_field))
+            .on_action(cx.listener(Self::suggest_down))
+            .on_action(cx.listener(Self::suggest_up))
+            .on_action(cx.listener(Self::accept))
             .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(Theme::accent_soft()))
             .on_drop(cx.listener(|t, paths: &ExternalPaths, _, cx| t.add_files(paths.paths().to_vec(), cx)))
             .flex()
