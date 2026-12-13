@@ -5,7 +5,7 @@ use async_channel::Receiver;
 use rustle_engine::{Command, EngineHandle, Event};
 
 pub struct EngineLink {
-    handle: Option<EngineHandle>,
+    handle: Option<std::sync::Arc<EngineHandle>>,
     events: Receiver<Event>,
     #[cfg(test)]
     sent: Option<std::sync::Arc<std::sync::Mutex<Vec<Command>>>>,
@@ -15,7 +15,7 @@ impl EngineLink {
     pub fn new(handle: EngineHandle) -> Self {
         let events = handle.events.clone();
         Self {
-            handle: Some(handle),
+            handle: Some(std::sync::Arc::new(handle)),
             events,
             #[cfg(test)]
             sent: None,
@@ -34,6 +34,19 @@ impl EngineLink {
 
     pub fn events(&self) -> Receiver<Event> {
         self.events.clone()
+    }
+
+    /// A second link to the same engine for a window that only sends commands. It gets
+    /// no events of its own: an event goes to one listener only, and that is the main
+    /// window, which passes it on.
+    pub fn commands_only(&self) -> Self {
+        let (_, never) = async_channel::bounded(1);
+        Self {
+            handle: self.handle.clone(),
+            events: never,
+            #[cfg(test)]
+            sent: self.sent.clone(),
+        }
     }
 }
 

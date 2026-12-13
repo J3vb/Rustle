@@ -101,6 +101,8 @@ pub struct MailState {
     pub collapsed: Collapsed,
     /// Your own order of the folder list.
     pub order: Order,
+    /// A window for one mail: the list holds only this message, whatever folder or search is open elsewhere.
+    single: Option<MessageId>,
     pub selected_folder: Option<FolderId>,
     pub messages: Vec<MessageSummary>,
     pub selected_message: Option<usize>,
@@ -162,6 +164,49 @@ impl MailState {
         Self::arranged(store, Collapsed::default(), Order::default())
     }
 
+    /// The state behind a window that shows one mail. The message is selected; `open_selected`
+    /// shows it. When it is deleted or moved away the list is empty and nothing is selected.
+    pub fn single(store: Store, message: MessageId) -> Self {
+        let mut s = Self::arranged(store, Collapsed::default(), Order::default());
+        s.single = Some(message);
+        s.conversations = false;
+        s.selected_folder = s.store.message_summary(message).ok().flatten().map(|m| m.folder_id);
+        s.selected_message = None;
+        s.reload_messages();
+        s.select_message(0);
+        s
+    }
+
+    /// The mail of a one-mail window.
+    pub fn single_id(&self) -> Option<MessageId> {
+        self.single
+    }
+
+    /// In a one-mail window: see whether the mail is still there. Not every event reads
+    /// the list again, and a mail that was deleted in another window must not stay on screen.
+    /// A mail that is still there is left as shown, so a flag just set here is not undone.
+    pub fn look_for_single_again(&mut self) {
+        let Some(only) = self.single else { return };
+        if matches!(self.store.message_summary(only), Ok(None)) {
+            self.reload_messages();
+        }
+    }
+
+    /// Another window deleted or moved these: they leave the list as after a delete here.
+    /// False when none of them is on the list.
+    pub fn removed_elsewhere(&mut self, ids: &[MessageId]) -> bool {
+        if !self.loaded().any(|m| ids.contains(&m.id)) {
+            return false;
+        }
+        self.take_out(ids);
+        true
+    }
+
+    /// Is this the state of a window for one mail, and is that mail still there?
+    pub fn single_is_gone(&self) -> bool {
+        self.single.is_some() && self.messages.is_empty()
+    }
+
     /// Start with what the user closed and the order they chose, so the first folder
     /// that opens is the Inbox of the account they put on top.
     pub fn arranged(store: Store, collapsed: Collapsed, order: Order) -> Self {
@@ -170,6 +215,7 @@ impl MailState {
             accounts: Vec::new(),
             collapsed,
             order,
+            single: None,
             selected_folder: None,
             messages: Vec::new(),
             selected_message: None,
@@ -242,6 +288,18 @@ impl MailState {
     fn reload_messages(&mut self) {
         // One row more than shown tells whether there is more to load.
         let ask = self.limit.saturating_add(1);
+        if let Some(only) = self.single {
+            let found = self.store.message_summary(only).unwrap_or_else(|e| {
+                error!(error = %e, "could not load the message");
+                None
+            });
+            // It may have been moved by a sync: the folder follows, so Reply and Move know where it is.
+            if let Some(m) = &found {
+                self.selected_folder = Some(m.folder_id);
+            }
+            self.show_messages(found.into_iter().collect());
+            return;
+        }
         let found = match (&self.search, self.selected_folder) {
             (Some(q), _) => self.store.search(q, ask).unwrap_or_else(|e| {
                 error!(error = %e, "search failed");
@@ -2168,6 +2226,53 @@ mod tests {
         let (store, ..) = store_with_mail();
         let mut s = MailState::new(store);
         assert_eq!(s.move_selection(-1), Some(1));
+    }
+
+    /// Jeroen, Dec 2026: "We should also be able to pop out mails separately by double clicking on them."
+    #[test]
+    fn the_state_of_a_one_mail_window_holds_only_that_mail_until_it_is_gone() {
+        let (store, acc, inbox, _sent) = store_with_mail();
+        let wanted = store.list_messages(inbox, 10, 0).unwrap().last().unwrap().clone();
+        let mut s = MailState::single(store.clone(), wanted.id);
+        assert_eq!(s.messages.len(), 1);
+        assert_eq!(s.selected().map(|m| m.id), Some(wanted.id));
+        assert_eq!(s.selected_folder, Some(inbox));
+        assert!(!s.single_is_gone());
+        assert!(!MailState::new(store.clone()).single_is_gone(), "the main window is never 'gone'");
+
+        // A sync, new mail and a click on another folder elsewhere change nothing here.
+        store.upsert_messages(inbox, &[headers(50, 5_000)]).unwrap();
+        s.apply_event(&Event::SyncFinished {
+            account: acc,
+            report: SyncReport { new_messages: 1, ..Default::default() },
+        });
+        assert_eq!(s.messages.iter().map(|m| m.id).collect::<Vec<_>>(), vec![wanted.id]);
+        assert_eq!(s.selected().map(|m| m.id), Some(wanted.id));
+
+        // A flag set here is on screen before the engine has saved it. Looking whether the
+        // mail is still there must not put the old flag back.
+        s.toggle_flag();
+        s.look_for_single_again();
+        assert!(s.selected().unwrap().flags.flagged);
+
+        // The main window has the same mail on its list. Deleted in the one-mail window:
+        // the main window drops the row and goes to the next mail, as after its own delete.
+        let mut main = MailState::new(store.clone());
+        main.select_folder(inbox);
+        let at = main.messages.iter().position(|m| m.id == wanted.id).unwrap();
+        main.select_message(at);
+        let rows = main.messages.len();
+        assert!(!main.removed_elsewhere(&[MessageId(9_999)]), "not on the list: nothing to do");
+        assert_eq!(main.messages.len(), rows);
+        assert!(main.removed_elsewhere(&[wanted.id]));
+        assert_eq!(main.messages.len(), rows - 1);
+        assert!(main.selected().is_some_and(|m| m.id != wanted.id));
+
+        // Deleted (here, in the main window or on the phone): nothing is left to show.
+        store.delete_uids(inbox, &[wanted.uid]).unwrap();
+        s.look_for_single_again();
+        assert!(s.messages.is_empty() && s.selected().is_none());
+        assert!(s.single_is_gone());
     }
 
     #[test]
