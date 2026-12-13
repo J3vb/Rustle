@@ -75,6 +75,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets
       - run: cargo test --workspace
+      - name: The real web view (WebView2) shows a mail and runs nothing in it
+        run: cargo test -p rustle-webpane -- --ignored --nocapture
       - run: cargo build --release -p rustle-app -p rustle-cli
       - uses: actions/upload-artifact@v4
         with:

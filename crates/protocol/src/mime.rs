@@ -28,6 +28,17 @@ pub struct OpenedMail {
     pub inline: Vec<(String, String, Vec<u8>)>,
     /// Attached pictures up to the preview limit: (attachment index, mime type, bytes).
     pub attached: Vec<(usize, String, Vec<u8>)>,
+    /// The mail's own HTML as a page that is safe to show in a web view ("original look").
+    /// `None` for a mail without an HTML part.
+    pub original: Option<OriginalPage>,
+}
+
+/// A mail's own HTML, made safe (see [`crate::original::safe_page`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OriginalPage {
+    pub html: String,
+    /// The pictures the page asks for, as the mail names them (`cid:…`, `https://…`).
+    pub pictures: Vec<String>,
 }
 
 /// Everything the reading pane needs from a message, with one pass over it.
@@ -52,7 +63,29 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
         .filter(|a| a.mime.starts_with("image/") && a.size <= preview_limit)
         .filter_map(|a| Some((a.index, a.mime.clone(), msg.attachments().nth(a.index)?.decoded().into_owned())))
         .collect();
-    OpenedMail { body, inline, attached }
+    let original = html_part(&msg).map(|html| {
+        let (html, pictures) = crate::original::safe_page(&html);
+        OriginalPage { html, pictures }
+    });
+    // The page can show pictures of the mail that the text view leaves out.
+    for src in original.iter().flat_map(|page| &page.pictures) {
+        if src.starts_with("cid:")
+            && !inline.iter().any(|(s, ..)| s == src)
+            && let Some((mime, data)) = inline_image_in(&msg, src)
+        {
+            inline.push((src.clone(), mime, data));
+        }
+    }
+    OpenedMail { body, inline, attached, original }
+}
+
+/// The text of the mail's HTML part, if it has one.
+fn html_part(msg: &Message<'_>) -> Option<String> {
+    let part = msg.html_body().find(|p| matches!(p.kind(), PartKind::Html)).or_else(|| {
+        // A mail that is HTML only, sent as its one text part.
+        msg.text_body().next().filter(|p| matches!(p.kind(), PartKind::Html))
+    })?;
+    Some(part.text().unwrap_or_default().into_owned())
 }
 
 fn unreadable(raw: &[u8]) -> MessageBody {
@@ -62,16 +95,13 @@ fn unreadable(raw: &[u8]) -> MessageBody {
 fn body_of(msg: &Message<'_>) -> MessageBody {
     // Prefer the HTML part: senders often put junk in the text part (raw tags,
     // tracking links, the message twice), and the HTML is what webmail shows.
-    let html = msg.html_body().find(|p| matches!(p.kind(), PartKind::Html));
-    let (lines, from_html) = match html {
-        Some(part) => (html_lines(&part.text().unwrap_or_default()), true),
+    let (lines, from_html) = match html_part(msg) {
+        Some(html) => (html_lines(&html), true),
         None => match msg.text_body().next() {
-            Some(part) => match part.kind() {
-                PartKind::Text => (plain_lines(&part.text().unwrap_or_default()), false),
-                PartKind::Html => (html_lines(&part.text().unwrap_or_default()), true),
-                _ => (Vec::new(), false),
-            },
-            None => (Vec::new(), false),
+            Some(part) if matches!(part.kind(), PartKind::Text) => {
+                (plain_lines(&part.text().unwrap_or_default()), false)
+            }
+            _ => (Vec::new(), false),
         },
     };
     let mut body = from_lines(lines, from_html, attachment_list(msg));
@@ -648,6 +678,48 @@ Content-Type: multipart/mixed; boundary=\"XX\"\r\n\r\n\
   </table>
 </td></tr></table>
 </body></html>"#;
+
+    /// Jeroen, Dec 2026: next to Thunderbird, Rustle lost the logo, the layout and the tables.
+    /// Opening a mail also gives its own HTML as a safe page; a text mail has none.
+    #[test]
+    fn opening_a_mail_gives_its_own_html_as_a_safe_page() {
+        let raw = format!("Content-Type: text/html; charset=utf-8\r\n\r\n{ORDER_MAIL}\r\n");
+        let opened = open_mail(raw.as_bytes(), 1_000_000);
+        let page = opened.original.expect("an HTML mail has a page").html;
+        assert!(page.contains("<h1>Your order's been received</h1>") && page.contains("<td align=\"right\">"));
+        assert!(page.contains(".small { font-size: 12px }"), "the mail's own styles are kept");
+        assert!(opened.body.from_html);
+
+        let plain = b"Content-Type: text/plain; charset=utf-8\r\n\r\nJust <b>text</b>, no page.\r\n";
+        assert_eq!(open_mail(plain, 1_000_000).original, None, "plain text: nothing to show as a page");
+        let both = open_mail(&fixture("both_parts.eml"), 1_000_000);
+        assert!(both.original.is_some_and(|p| p.html.contains("</html>")), "text and HTML: the HTML part");
+        let inline = open_mail(&fixture("inline_images.eml"), 1_000_000);
+        let page = inline.original.unwrap();
+        for (src, ..) in &inline.inline {
+            assert!(page.html.contains(&crate::original::picture_address(src)), "{src} is asked from the app");
+            assert!(page.pictures.contains(src));
+        }
+        assert!(!inline.inline.is_empty() && !page.html.contains("src=\"cid:"));
+
+        // A picture of the mail that only the page shows (here one that the mail's styles
+        // show on a narrow screen only) is unpacked too. A tracking pixel is not asked for.
+        let raw = b"MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"R\"\r\n\r\n\
+--R\r\nContent-Type: text/html\r\n\r\n<style>.phone{display:none}</style><p>Hi</p>\
+<img src=\"cid:dot@x\" width=\"2\" height=\"2\"><div class=\"phone\"><img src=\"cid:small@x\" width=\"80\"></div>\
+<img src=\"cid:logo@x\" width=\"80\"><img src=\"https://t.example/o.gif\" width=\"1\" height=\"1\">\r\n\
+--R\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n\
+--R\r\nContent-Type: image/png\r\nContent-ID: <small@x>\r\nContent-Transfer-Encoding: base64\r\n\r\nc21hbGw=\r\n\
+--R\r\nContent-Type: image/gif\r\nContent-ID: <dot@x>\r\nContent-Transfer-Encoding: base64\r\n\r\nZG90\r\n--R--\r\n";
+        let opened = open_mail(raw, 1_000_000);
+        let shown: Vec<&str> =
+            opened.body.lines.iter().filter_map(|l| l.image.as_ref()).map(|i| i.src.as_str()).collect();
+        assert_eq!(shown, vec!["cid:logo@x"], "the text view shows the logo only");
+        assert_eq!(opened.original.unwrap().pictures, vec!["cid:small@x", "cid:logo@x"]);
+        let unpacked: Vec<(&str, &[u8])> =
+            opened.inline.iter().map(|(s, _, data)| (s.as_str(), data.as_slice())).collect();
+        assert_eq!(unpacked, vec![("cid:logo@x", &b"hello"[..]), ("cid:small@x", &b"small"[..])]);
+    }
 
     /// Jeroen, Dec 2026: an order mail showed "1", "Tacos (L)" and "€9.99" on three lines.
     #[test]

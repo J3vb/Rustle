@@ -71,6 +71,17 @@ impl LineSpacing {
     }
 }
 
+/// How a mail that was made as a web page (HTML) is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailLook {
+    /// As its sender made it: layout, colours, tables and pictures.
+    #[default]
+    Original,
+    /// The text only, in your own font and size.
+    Clean,
+}
+
 /// Fonts that come with Rustle. Both are made to be easy to read.
 pub const BUNDLED_FONTS: [&str; 2] = ["OpenDyslexic", "Atkinson Hyperlegible"];
 /// Fonts offered when the computer has them.
@@ -109,6 +120,8 @@ pub struct Settings {
     pub calendar_reminders: bool,
     /// Show week numbers in the month and week view.
     pub calendar_week_numbers: bool,
+    /// How HTML mail is shown. Each mail also has a switch.
+    pub mail_look: MailLook,
 }
 
 impl Default for Settings {
@@ -124,6 +137,7 @@ impl Default for Settings {
             calendar_mode: Default::default(),
             calendar_reminders: true,
             calendar_week_numbers: true,
+            mail_look: MailLook::default(),
         }
     }
 }
@@ -195,6 +209,16 @@ mod tests {
         assert!(!s.ask_before_web_pictures);
     }
 
+    /// A settings file from before the original look existed has no line for it.
+    #[test]
+    fn mail_look_is_original_unless_the_user_chose_clean() {
+        let old: Settings = serde_json::from_str(r#"{"sync_minutes":15}"#).unwrap();
+        assert_eq!(old.mail_look, MailLook::Original);
+        let s: Settings = serde_json::from_str(r#"{"mail_look":"clean"}"#).unwrap();
+        assert_eq!(s.mail_look, MailLook::Clean);
+        assert!(serde_json::to_string(&s).unwrap().contains(r#""mail_look":"clean""#));
+    }
+
     #[test]
     fn save_and_load_roundtrip_and_a_bad_file_gives_defaults() {
         let dir = tempfile::tempdir().unwrap();
@@ -211,6 +235,7 @@ mod tests {
             calendar_mode: crate::calendar_state::CalendarMode::Week,
             calendar_reminders: false,
             calendar_week_numbers: false,
+            mail_look: MailLook::Clean,
         };
         file.save(&s);
         assert_eq!(file.load(), s);

@@ -975,7 +975,20 @@ fn fingerprint(f: &FakeFolder) -> u64 {
 
 const DEMO_INVOICE: &[u8] = b"From: Billing <billing@example.com>\r\nTo: me@example.com\r\nSubject: Your invoice for December\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"x\"\r\n\r\n--x\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello,\r\n\r\nYour invoice for December is attached.\r\nThe amount will be collected on the 15th.\r\n\r\nKind regards,\r\nThe billing team\r\n--x\r\nContent-Type: text/plain; name=\"invoice-december.txt\"\r\nContent-Disposition: attachment; filename=\"invoice-december.txt\"\r\n\r\nInvoice 2026-12: 42.00 EUR\r\n--x--\r\n";
 
-const DEMO_HTML: &[u8] = b"From: Shop <news@shop.example>\r\nTo: me@example.com\r\nSubject: Weekend newsletter\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><h1>Weekend deals</h1><p>This message was <b>HTML</b>. Rustle shows it as plain text.</p><ul><li>First item</li><li>Second item</li></ul><p><a href=\"https://example.com\">Visit the shop</a></p></body></html>\r\n";
+const DEMO_HTML: &[u8] = b"From: Shop <news@shop.example>\r\nTo: me@example.com\r\nSubject: Weekend newsletter\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+<html><head><style>body{margin:0;background:#f3efe8;font-family:Georgia,serif} .card{background:#fff;border-radius:8px;padding:24px} \
+h1{margin:0;color:#b4552d} th{text-align:left;border-bottom:2px solid #b4552d;padding:6px 0} td{padding:6px 0;border-bottom:1px solid #eee} \
+.price{text-align:right} .button{display:inline-block;background:#b4552d;color:#fff;padding:10px 18px;border-radius:4px;text-decoration:none}</style></head>\
+<body><table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\"><tr><td align=\"center\" style=\"padding:24px;border:0\">\
+<table width=\"560\" class=\"card\" cellpadding=\"0\" cellspacing=\"0\"><tr><td style=\"border:0\">\
+<h1>Weekend deals</h1><p>This message is <b>HTML</b>. In its original look you see it the way the shop made it; \
+<i>Clean</i> above the mail shows only the text.</p>\
+<table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\"><tr><th>Dish</th><th class=\"price\">Price</th></tr>\
+<tr><td>Soup of the day</td><td class=\"price\">&euro;4.50</td></tr>\
+<tr><td>Cheese sandwich</td><td class=\"price\">&euro;5.00</td></tr>\
+<tr><td><b>Both together</b></td><td class=\"price\"><b>&euro;8.00</b></td></tr></table>\
+<p style=\"margin-top:20px\"><a class=\"button\" href=\"https://example.com\">Visit the shop</a></p>\
+</td></tr></table></td></tr></table></body></html>\r\n";
 
 #[async_trait]
 impl crate::contacts::ContactSession for FakeBackend {

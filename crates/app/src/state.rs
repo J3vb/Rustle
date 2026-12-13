@@ -115,6 +115,11 @@ pub struct MailState {
     pub pictures: std::collections::HashMap<String, Picture>,
     /// The pictures that came inside the open message, unpacked once when it was opened.
     sent_pictures: std::collections::HashMap<String, Picture>,
+    /// The own HTML of the mail in `body` as a safe page (for the original look), with
+    /// the pictures that page shows. `None` for a mail without an HTML part.
+    original: Option<(std::sync::Arc<str>, Vec<String>)>,
+    /// The original look is in use: the pictures of the page are loaded as well.
+    page_pictures: bool,
     /// Web pictures are not loaded for mail in Junk until asked, so spammers can't see it was opened.
     pub pictures_blocked: bool,
     pictures_unblocked: Option<MessageId>,
@@ -225,6 +230,8 @@ impl MailState {
             search: None,
             pictures: std::collections::HashMap::new(),
             sent_pictures: std::collections::HashMap::new(),
+            original: None,
+            page_pictures: false,
             pictures_blocked: false,
             pictures_unblocked: None,
             ask_before_web_pictures: true,
@@ -1306,6 +1313,29 @@ impl MailState {
         self.load_pictures(false)
     }
 
+    /// The open mail's own HTML as a safe page, once the mail is on screen.
+    pub fn original_page(&self) -> Option<(MessageId, &std::sync::Arc<str>)> {
+        let BodyView::Ready(id, _) = &self.body else { return None };
+        self.original.as_ref().map(|(html, _)| (*id, html))
+    }
+
+    /// The pictures the open mail's page shows, as the mail names them.
+    pub fn page_picture_names(&self) -> &[String] {
+        match (&self.body, &self.original) {
+            (BodyView::Ready(..), Some((_, names))) => names,
+            _ => &[],
+        }
+    }
+
+    /// The original look goes on or off: its page can show pictures the text view leaves out.
+    pub fn set_page_pictures(&mut self, on: bool) -> Vec<Command> {
+        if self.page_pictures == on {
+            return Vec::new();
+        }
+        self.page_pictures = on;
+        self.load_pictures(false)
+    }
+
     fn in_junk(&self, m: &MessageSummary) -> bool {
         self.folder(m.folder_id).is_some_and(|f| f.role == Some(FolderRole::Junk))
     }
@@ -1331,7 +1361,12 @@ impl MailState {
             return Vec::new();
         };
         let id = *id;
-        let srcs: Vec<String> = body.lines.iter().filter_map(|l| l.image.as_ref().map(|i| i.src.clone())).collect();
+        let mut srcs: Vec<String> = body.lines.iter().filter_map(|l| l.image.as_ref().map(|i| i.src.clone())).collect();
+        if self.page_pictures
+            && let Some((_, names)) = &self.original
+        {
+            srcs.extend(names.iter().filter(|n| !srcs.contains(n)).cloned().collect::<Vec<_>>());
+        }
         if srcs.is_empty() && self.sent_pictures.is_empty() {
             self.pictures.clear();
             self.pictures_blocked = false;
@@ -1419,6 +1454,7 @@ impl MailState {
             .map(|(src, mime, data)| (src, picture(mime, data)))
             .chain(opened.attached.into_iter().map(|(index, mime, data)| (attachment_key(index), picture(mime, data))))
             .collect();
+        self.original = opened.original.map(|page| (page.html.into(), page.pictures));
         self.correct_paperclip(id, &opened.body);
         self.body = BodyView::Ready(id, opened.body);
         true
@@ -2713,6 +2749,68 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         store.save_body(other, WITH_PICTURES).unwrap();
         assert!(!s.open_selected().iter().any(|c| matches!(c, Command::FetchImages { .. })));
         assert!(s.pictures_blocked);
+    }
+
+    /// The original look: the page of a mail can show pictures the text view leaves
+    /// out (here one that the mail's own styles show on a narrow screen only). They are
+    /// loaded only while the page is on screen, and with the same "ask first" rule.
+    #[test]
+    fn the_pictures_of_the_page_load_only_for_the_original_look() {
+        const RESPONSIVE: &[u8] = b"Subject: Offer\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n\
+<html><head><style>.phone{display:none}</style></head><body><p>Hello</p>\
+<img src=\"https://img.x.be/banner.png\" width=\"600\">\
+<div class=\"phone\"><img src=\"https://img.x.be/small.png\" width=\"300\"></div>\
+<img src=\"https://track.x.be/open.gif\" width=\"1\" height=\"1\"></body></html>\r\n";
+        let small = |id| Command::FetchImages { message: id, urls: vec!["https://img.x.be/small.png".into()] };
+        let (store, _, inbox, _) = store_with_mail();
+        store.upsert_messages(inbox, &[headers(3, 30)]).unwrap();
+        let mut s = MailState::new(store.clone());
+        s.select_folder(inbox);
+        s.select_message(0);
+        let id = s.selected().unwrap().id;
+        assert_eq!(s.original_page(), None);
+        store.save_body(id, RESPONSIVE).unwrap();
+        assert!(s.open_selected().is_empty(), "nothing asked from the web before a click");
+        let (of, page) = s.original_page().expect("an HTML mail has a page");
+        assert!(of == id && page.contains("<p>Hello</p>"));
+        assert_eq!(s.page_picture_names(), ["https://img.x.be/banner.png", "https://img.x.be/small.png"]);
+        assert_eq!(s.show_blocked_pictures(), banner(id), "the text view asks for the picture it shows");
+        store.save_web_image("https://img.x.be/banner.png", "image/png", b"png").unwrap();
+        s.apply_event(&Event::ImagesReady { message: id });
+        assert!(!s.pictures_blocked && s.pictures.len() == 1);
+
+        // The page comes on screen: its other picture is asked for, the tracking pixel never.
+        assert_eq!(s.set_page_pictures(true), vec![small(id)]);
+        assert!(s.set_page_pictures(true).is_empty(), "asked once");
+        store.save_web_image("https://img.x.be/small.png", "image/png", b"small").unwrap();
+        s.apply_event(&Event::ImagesReady { message: id });
+        assert_eq!(s.pictures["https://img.x.be/small.png"].data.as_slice(), b"small");
+        assert!(s.set_page_pictures(false).is_empty());
+        assert_eq!(s.pictures.len(), 1, "back in the clean view: only its own picture");
+
+        // The next mail of this sender with the page on screen: all of it waits for a click.
+        s.set_page_pictures(true);
+        s.select_message(1);
+        let other = s.selected().unwrap().id;
+        store.save_body(other, String::from_utf8_lossy(RESPONSIVE).replace("x.be", "y.be").as_bytes()).unwrap();
+        assert!(s.open_selected().is_empty());
+        assert!(s.pictures_blocked && s.pictures.is_empty());
+        assert_eq!(s.original_page().map(|(of, _)| of), Some(other));
+        let asked = s.show_blocked_pictures();
+        assert_eq!(
+            asked,
+            vec![Command::FetchImages {
+                message: other,
+                urls: vec!["https://img.y.be/banner.png".into(), "https://img.y.be/small.png".into()]
+            }]
+        );
+
+        // A text mail has no page.
+        s.select_message(2);
+        let plain = s.selected().unwrap().id;
+        store.save_body(plain, b"Subject: Plain\r\n\r\nJust text").unwrap();
+        s.open_selected();
+        assert!(s.original_page().is_none() && s.page_picture_names().is_empty());
     }
 
     #[test]

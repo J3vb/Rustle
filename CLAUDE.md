@@ -19,5 +19,6 @@ See `docs/architecture.md`. UI never does network I/O; it talks to `rustle-engin
 - `cargo test --workspace` — includes the app (needs GPUI system libs)
 - `cargo test -p rustle-engine --test greenmail -- --ignored` — needs GreenMail on 3025/3143
 - `cargo test -p rustle-protocol --test radicale -- --ignored` — needs Radicale (CalDAV) on 127.0.0.1:5232
+- `cargo test -p rustle-webpane -- --ignored` — needs Windows with WebView2 and a desktop (CI runs it)
 - `cargo run -p rustle-app -- --demo` — UI with fake data
 - `cargo fmt --all && cargo clippy --workspace --all-targets`
