@@ -69,6 +69,8 @@ impl Store {
     /// Addresses whose name or address contains `query`: address-book
     /// contacts first, then people you wrote to or got mail from, most
     /// frequent first. One entry per address. The user's own accounts are left out.
+    /// People from mail come from `known_addresses`, which `upsert_messages` keeps up
+    /// to date, so this never reads the mail itself.
     #[instrument(skip(self, query), fields(len = query.len()))]
     pub fn suggest_addresses(&self, query: &str) -> Result<Vec<Address>> {
         let q = query.trim().to_lowercase();
@@ -78,22 +80,19 @@ impl Store {
         let like = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "WITH seen(name, email, weight) AS (
-                 SELECT c.name, e.email, 1000000 FROM contacts c JOIN contact_emails e ON e.contact_id = c.id
+            "WITH seen(name, email, weight, book) AS (
+                 SELECT c.name, lower(e.email), 1000000, 1
+                   FROM contacts c JOIN contact_emails e ON e.contact_id = c.id
                  UNION ALL
-                 SELECT j.value ->> 'name', j.value ->> 'email', 3
-                   FROM messages m JOIN folders f ON f.id = m.folder_id, json_each(m.to_json) j
-                  WHERE f.role = 'sent'
-                 UNION ALL
-                 SELECT from_name, from_email, 1 FROM messages WHERE from_email IS NOT NULL
+                 SELECT name, email, score, 0 FROM known_addresses
              )
-             SELECT MAX(CASE WHEN weight = 1000000 THEN name END), MAX(name), lower(email), SUM(weight) AS score
+             SELECT MAX(CASE WHEN book = 1 THEN name END), MAX(name), email, SUM(weight) AS score
                FROM seen
               WHERE email LIKE '%@%'
-                AND (lower(email) LIKE ?1 ESCAPE '\\' OR lower(name) LIKE ?1 ESCAPE '\\')
-                AND lower(email) NOT IN (SELECT lower(email) FROM accounts)
-              GROUP BY lower(email)
-              ORDER BY score DESC, lower(email)
+                AND (email LIKE ?1 ESCAPE '\\' OR lower(name) LIKE ?1 ESCAPE '\\')
+                AND email NOT IN (SELECT lower(email) FROM accounts)
+              GROUP BY email
+              ORDER BY score DESC, email
               LIMIT ?2",
         )?;
         let rows = stmt

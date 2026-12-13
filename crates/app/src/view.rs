@@ -24,6 +24,7 @@ use rustle_telemetry::{LogBuffer, LogEntry};
 use tracing::Level;
 
 use crate::account_form::{AccountForm, FormEvent, Mode};
+use crate::body_window::Piece;
 use crate::calendar_view::{CalendarView, OpenEventForm};
 use crate::compose::{ComposeEvent, ComposeView, Sender};
 use crate::compose_logic::{ComposeKind, seed};
@@ -118,6 +119,8 @@ pub fn window_title(unread: u32) -> String {
 
 /// How long an unread message must stay open before it counts as read.
 const READ_DELAY: Duration = Duration::from_millis(1500);
+/// A search starts this long after the last key, so typing a word is one search and not one per letter.
+pub const SEARCH_DELAY: Duration = Duration::from_millis(150);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some("MailView");
@@ -305,12 +308,21 @@ pub struct MailView {
     text_dragging: bool,
     /// Where each text line of the open message was drawn in the last frame.
     body_layouts: BodyLayouts,
+    /// Line heights of the open message, for drawing only the lines near the screen.
+    line_window: Rc<RefCell<crate::body_window::Measured>>,
+    /// `RUSTLE_DRAW_ALL_LINES=1`: always draw every line of a message.
+    pub draw_all_lines: bool,
+    reading_scroll: gpui::ScrollHandle,
+    /// The message the reading pane showed last, to start a new one at its top.
+    reading_shown: Option<MessageId>,
     /// Decoded pictures of the open message, with their size in pixels.
     pictures: HashMap<String, (Arc<gpui::Image>, (f32, f32))>,
     /// PDF previews of the open message, by attachment index.
     pdfs: HashMap<(MessageId, usize), PdfView>,
     search: Entity<TextInput>,
     _search_sub: Subscription,
+    /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
+    search_round: u64,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
     pending_focus: Option<FocusHandle>,
     pub screen: Screen,
@@ -389,9 +401,7 @@ impl MailView {
         let search_sub = cx.subscribe(&search, |this: &mut Self, input, _: &Changed, cx| {
             let query = input.read(cx).text().to_string();
             this.move_menu = false;
-            this.state.set_search(&query);
-            this.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
-            cx.notify();
+            this.search_typed(query, cx);
         });
         let calendar = cx.new(|cx| CalendarView::new(store.clone(), cx));
         let calendar_sub = cx
@@ -419,10 +429,15 @@ impl MailView {
             text_sel: None,
             text_dragging: false,
             body_layouts: BodyLayouts::default(),
+            line_window: Rc::default(),
+            draw_all_lines: std::env::var_os("RUSTLE_DRAW_ALL_LINES").is_some(),
+            reading_scroll: gpui::ScrollHandle::new(),
+            reading_shown: None,
             pictures: HashMap::new(),
             pdfs: HashMap::new(),
             search,
             _search_sub: search_sub,
+            search_round: 0,
             pending_focus: None,
             screen: Screen::Mail,
             calendar,
@@ -744,6 +759,8 @@ impl MailView {
         self.send_all(cmds);
         self.settings_file.save(&new);
         self.settings = new;
+        // Other text size, font or spacing: the measured line heights no longer fit.
+        self.line_window.borrow_mut().forget();
         cx.notify();
     }
 
@@ -1323,7 +1340,57 @@ impl MailView {
     }
 
     /// Leave the search box and walk the results with the arrow keys.
+    /// The search text changed. Wait for a pause in typing, then search off the UI
+    /// thread, so the window never stalls on a big mailbox.
+    fn search_typed(&mut self, query: String, cx: &mut Context<Self>) {
+        self.search_round += 1;
+        let round = self.search_round;
+        let wanted = query.trim().to_string();
+        if wanted.is_empty() {
+            // Back to the folder: nothing to wait for.
+            self.state.set_search("");
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            cx.notify();
+            return;
+        }
+        let store = self.state.store().clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_DELAY).await;
+            if !this.read_with(cx, |view, _| view.search_round == round).unwrap_or(false) {
+                return;
+            }
+            let found = cx
+                .background_spawn({
+                    let query = wanted.clone();
+                    async move { store.search(&query, crate::state::MESSAGE_PAGE + 1) }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                // Typed on meanwhile: a newer search is on its way.
+                if view.search_round != round {
+                    return;
+                }
+                let found = found.unwrap_or_else(|e| {
+                    tracing::error!(error = %e, "search failed");
+                    Vec::new()
+                });
+                view.state.show_search(&wanted, found);
+                view.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Search for what is in the box right now, without waiting for a pause in typing.
+    fn search_now(&mut self, cx: &mut Context<Self>) {
+        self.search_round += 1;
+        let query = self.search.read(cx).text().to_string();
+        self.state.set_search(&query);
+    }
+
     fn search_to_list(&mut self, _: &SearchToList, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_now(cx);
         window.focus(&self.focus, cx);
         if self.state.selected_message.is_none() {
             let ix = self.state.select_first();
@@ -1654,7 +1721,8 @@ impl MailView {
                             }
                             window.focus(&this.focus, cx);
                             this.move_menu = false;
-                            if this.state.search.is_some() {
+                            // Also when the search is still waiting for a pause in typing.
+                            if !this.search.read(cx).text().is_empty() {
                                 this.search.update(cx, |input, cx| input.set_text("", cx));
                             }
                             this.state.select_folder(id);
@@ -1934,7 +2002,8 @@ impl MailView {
             .flex_1()
             .min_w_0()
             .h_full()
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&self.reading_scroll);
         let count = self.state.selection_len();
         if count > 1 {
             return pane
@@ -2337,7 +2406,7 @@ impl MailView {
             return col.child(div().text_color(Theme::muted()).child("(this message has no text)"));
         }
         let sel = self.text_sel.filter(|(m, _)| *m == id).map(|(_, s)| s);
-        let mut text = div()
+        let text = div()
             .id("body-text")
             .debug_selector(|| "body-text".into())
             .flex()
@@ -2347,10 +2416,44 @@ impl MailView {
             .on_mouse_move(cx.listener(move |this, e, _, cx| this.body_mouse_move(id, e, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.text_dragging = false))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.text_dragging = false));
-        for (ix, line) in body.lines.iter().enumerate() {
-            text = text.child(self.render_body_line(ix, line, sel, cx));
+        // A long message draws only the lines near the screen; the rest is empty
+        // space of the height those lines had when they were last drawn.
+        let count = body.lines.len();
+        let pieces: Vec<Piece> = if self.draw_all_lines {
+            (0..count).map(Piece::Line).collect()
+        } else {
+            let viewport = self.reading_scroll.bounds();
+            // A scroll past the end is cut back to the end before this frame is painted.
+            let furthest = f32::from(self.reading_scroll.max_offset().y).max(0.);
+            let scrolled = (-f32::from(self.reading_scroll.offset().y)).clamp(0., furthest);
+            let screen = f32::from(viewport.size.height);
+            let margin = screen.max(600.);
+            let visible = scrolled - margin..scrolled + screen + margin;
+            self.line_window.borrow().plan(id, count, visible, |ix| body.lines[ix].image.is_some())
+        };
+        let mut lines = div().flex().flex_col();
+        for piece in &pieces {
+            lines = match piece {
+                Piece::Line(ix) => lines.child(self.render_body_line(*ix, &body.lines[*ix], sel, cx)),
+                Piece::Gap { height, .. } => lines.child(div().flex_none().h(px(*height))),
+            };
         }
-        col.child(text)
+        let measured = self.line_window.clone();
+        let scroll = self.reading_scroll.clone();
+        let lines = lines.on_children_prepainted(move |children, window, _| {
+            let viewport = scroll.bounds();
+            // From window coordinates to "pixels below the top of everything that scrolls".
+            let shift = f32::from(viewport.top()) + f32::from(scroll.offset().y);
+            let drawn: Vec<(f32, f32)> =
+                children.iter().map(|b| (f32::from(b.top()) - shift, f32::from(b.size.height))).collect();
+            let width = children.first().map(|b| f32::from(b.size.width)).unwrap_or(0.);
+            let top = -f32::from(scroll.offset().y);
+            let on_screen = top..top + f32::from(viewport.size.height);
+            if measured.borrow_mut().record(id, count, &pieces, &drawn, width, on_screen) {
+                window.request_animation_frame();
+            }
+        });
+        col.child(text.child(lines))
     }
 
     /// Turn stored picture bytes into drawable images, once per picture.
@@ -2537,7 +2640,8 @@ impl MailView {
             let line_px = self.settings.line_spacing.line_px();
             let row = div().min_h(scaled(line_px)).line_height(scaled(line_px)).child(tracked);
             if line.heading {
-                row.text_base().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).mt_1().into_any_element()
+                // Padding, not a margin: line heights must add up (see `body_window`).
+                row.text_base().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).pt_1().into_any_element()
             } else {
                 row.into_any_element()
             }
@@ -2956,6 +3060,15 @@ impl Focusable for MailView {
 impl Render for MailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.body_layouts.borrow_mut().clear();
+        // Another message starts at its top, not where the last one was scrolled to.
+        let shown = match &self.state.body {
+            BodyView::Ready(id, _) | BodyView::Loading(id) | BodyView::Failed(id, _) => Some(*id),
+            BodyView::Nothing => None,
+        };
+        if shown != self.reading_shown {
+            self.reading_shown = shown;
+            self.reading_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        }
         if let Some(handle) = self.pending_focus.take() {
             window.focus(&handle, cx);
         }
@@ -4296,12 +4409,50 @@ mod tests {
         view.read_with(cx, |v, cx| v.search.read(cx).text().to_string())
     }
 
+    /// Let the pause after typing pass, and the background search finish.
+    fn search_settles(cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(SEARCH_DELAY);
+        cx.run_until_parked();
+    }
+
+    /// Review finding: every key press ran a search over all mail on the UI thread.
+    #[gpui::test]
+    fn search_waits_for_a_pause_in_typing(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        let shown = |view: &Entity<MailView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, _| (v.state.search.clone(), v.state.messages.len()))
+        };
+        cx.simulate_keystrokes("ctrl-e");
+        cx.simulate_input("Subject 2");
+        cx.run_until_parked();
+        assert_eq!(shown(&view, cx), (None, 30), "nothing searched while typing");
+        cx.executor().advance_clock(SEARCH_DELAY * 2 / 3);
+        cx.run_until_parked();
+        assert_eq!(shown(&view, cx), (None, 30));
+
+        // Another key starts the wait again; the half-typed word is never searched.
+        cx.simulate_input("9");
+        cx.executor().advance_clock(SEARCH_DELAY * 2 / 3);
+        cx.run_until_parked();
+        assert_eq!(shown(&view, cx), (None, 30));
+        cx.executor().advance_clock(SEARCH_DELAY / 2);
+        cx.run_until_parked();
+        assert_eq!(shown(&view, cx), (Some("Subject 29".into()), 1));
+
+        // Enter does not wait: it searches what is in the box right now.
+        cx.simulate_keystrokes("backspace enter");
+        assert_eq!(shown(&view, cx), (Some("Subject 2".into()), 11));
+        search_settles(cx);
+        assert_eq!(shown(&view, cx), (Some("Subject 2".into()), 11), "the late search does not undo it");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selected().unwrap().subject, "Subject 29"));
+    }
+
     #[gpui::test]
     fn typing_in_search_filters_all_mail(cx: &mut TestAppContext) {
         let (view, _rec, cx) = open_with(cx, store_with_mail());
         cx.simulate_keystrokes("ctrl-e");
         cx.simulate_input("Subject 2");
-        cx.run_until_parked();
+        search_settles(cx);
         view.read_with(cx, |v, _| {
             assert_eq!(v.state.search.as_deref(), Some("Subject 2"));
             // "2" matches word starts: 2, 20..29.
@@ -4311,6 +4462,7 @@ mod tests {
         // Letter shortcuts are text while typing here.
         cx.simulate_input("j");
         assert_eq!(search_text(&view, cx), "Subject 2j");
+        search_settles(cx);
         view.read_with(cx, |v, _| assert!(v.state.messages.is_empty()));
         cx.simulate_keystrokes("backspace enter");
         view.read_with(cx, |v, _| assert_eq!(v.state.selected().unwrap().subject, "Subject 29"));
@@ -4323,7 +4475,7 @@ mod tests {
         let (view, _rec, cx) = open_with(cx, store_with_mail());
         cx.simulate_keystrokes("/");
         cx.simulate_input("Subject 7");
-        cx.run_until_parked();
+        search_settles(cx);
         view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 1));
         cx.simulate_keystrokes("escape");
         assert_eq!(search_text(&view, cx), "");
@@ -4332,12 +4484,17 @@ mod tests {
             assert_eq!(v.state.messages.len(), 30);
         });
 
+        // Picking a folder while a search is still waiting drops that search.
         cx.simulate_keystrokes("ctrl-e");
         cx.simulate_input("Subject 7");
         let inbox = center(cx, "folder-INBOX");
         cx.simulate_click(inbox, Modifiers::none());
         assert_eq!(search_text(&view, cx), "");
-        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 30));
+        search_settles(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.search, None);
+            assert_eq!(v.state.messages.len(), 30);
+        });
     }
 
     #[gpui::test]
@@ -4434,6 +4591,243 @@ mod tests {
             assert_eq!(v.marked_text(), None);
             assert!(matches!(v.state.body, BodyView::Ready(..)));
         });
+    }
+
+    /// A long HTML mail: paragraphs with empty lines between, some headings and quotes.
+    fn long_mail(paragraphs: usize) -> Vec<u8> {
+        let mut html = String::new();
+        for n in 0..paragraphs {
+            if n % 50 == 10 {
+                html.push_str(&format!("<h2>Part {n}</h2>"));
+            }
+            if n % 70 == 20 {
+                html.push_str("<blockquote>Quoted words that someone wrote before.</blockquote>");
+            }
+            html.push_str(&format!(
+                "<p>Paragraph {n} has some words in it, enough of them that a narrow window has to wrap this line more than once.</p>"
+            ));
+        }
+        format!(
+            "From: Anna <anna@example.be>\r\nSubject: Subject 30\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body>{html}</body></html>\r\n"
+        )
+        .into_bytes()
+    }
+
+    /// The numbers of the text lines the last frame drew.
+    fn drawn_lines(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext) -> Vec<usize> {
+        view.read_with(cx, |v, _| v.body_layouts.borrow().iter().map(|(line, _)| *line).collect())
+    }
+
+    /// Draw the window once more, like any mouse move or key press would.
+    fn redraw(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext) {
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+    }
+
+    /// Let a frame that the view asked for itself happen.
+    fn next_frame(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn scroll_reading(cx: &mut VisualTestContext, down: f32) {
+        let position = center(cx, "reading");
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-down))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+
+    fn text_line_count(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext) -> (usize, usize) {
+        view.read_with(cx, |v, _| {
+            let BodyView::Ready(_, body) = &v.state.body else { panic!("no message open") };
+            let last_text = body.lines.iter().rposition(|l| !l.is_blank() && l.image.is_none()).unwrap();
+            (body.lines.iter().filter(|l| !l.is_blank() && l.image.is_none()).count(), last_text)
+        })
+    }
+
+    /// Review finding: a long mail laid out every line for every frame.
+    #[gpui::test]
+    fn a_long_mail_draws_only_the_lines_near_the_screen(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_resize(gpui::size(px(1200.), px(700.)));
+        open_first_with_body(&view, cx, &long_mail(600));
+        let (text_lines, last) = text_line_count(&view, cx);
+        assert!(text_lines > 600);
+        // The first frame draws everything, to learn how tall each line is.
+        assert_eq!(drawn_lines(&view, cx).len(), text_lines);
+        let whole = height(cx, "body-text");
+
+        // From then on only the lines near the screen; the text stays as tall as it was.
+        redraw(&view, cx);
+        let near_top = drawn_lines(&view, cx);
+        assert!(near_top.len() < text_lines / 5, "{} of {text_lines} lines drawn", near_top.len());
+        assert_eq!(near_top[0], 0);
+        assert!(near_top.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(height(cx, "body-text"), whole);
+
+        // Scrolling a screen further: the lines there are drawn in the same frame.
+        scroll_reading(cx, 5000.);
+        let middle = drawn_lines(&view, cx);
+        assert!(middle.len() < text_lines / 5 && middle[0] > 0 && *middle.last().unwrap() < last);
+        let screen = cx.debug_bounds("reading").unwrap();
+        let on_screen = view.read_with(cx, |v, _| {
+            let layouts = v.body_layouts.borrow();
+            let tops: Vec<f32> = layouts.iter().map(|(_, l)| f32::from(l.bounds().top())).collect();
+            // There is drawn text above the screen, below it, and no hole between.
+            (tops[0] < f32::from(screen.top()), *tops.last().unwrap() > f32::from(screen.bottom()))
+        });
+        assert_eq!(on_screen, (true, true), "the screen is covered with a margin on both sides");
+        assert_eq!(height(cx, "body-text"), whole);
+
+        // All the way down: the last line is drawn and sits inside the pane.
+        scroll_reading(cx, 1_000_000.);
+        let end = drawn_lines(&view, cx);
+        assert_eq!(*end.last().unwrap(), last);
+        assert!(end[0] > middle[0]);
+        let last_bottom =
+            view.read_with(cx, |v, _| f32::from(v.body_layouts.borrow().last().unwrap().1.bounds().bottom()));
+        assert!(last_bottom <= f32::from(screen.bottom()) && last_bottom > f32::from(screen.top()), "{last_bottom}");
+        assert_eq!(height(cx, "body-text"), whole);
+
+        // The switch for trouble draws everything again, at the same height.
+        view.update(cx, |v, cx| {
+            v.draw_all_lines = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(drawn_lines(&view, cx).len(), text_lines);
+        assert_eq!(height(cx, "body-text"), whole);
+    }
+
+    #[gpui::test]
+    fn a_short_mail_always_draws_every_line(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        open_first_with_body(&view, cx, &long_mail(40));
+        let (text_lines, _) = text_line_count(&view, cx);
+        for _ in 0..3 {
+            redraw(&view, cx);
+            assert_eq!(drawn_lines(&view, cx).len(), text_lines);
+        }
+    }
+
+    /// The heights of hidden lines come from an earlier frame. When the lines wrap
+    /// differently (narrower window, larger text) they must be measured again.
+    #[gpui::test]
+    fn a_long_mail_is_measured_again_when_the_width_or_text_size_changes(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_resize(gpui::size(px(1500.), px(700.)));
+        open_first_with_body(&view, cx, &long_mail(600));
+        let (text_lines, _) = text_line_count(&view, cx);
+        redraw(&view, cx);
+        scroll_reading(cx, 4000.);
+        let wide = height(cx, "body-text");
+        assert!(drawn_lines(&view, cx).len() < text_lines / 5);
+
+        // What the whole text measures when every line is drawn, to compare with.
+        let whole_height = |view: &gpui::Entity<MailView>, cx: &mut VisualTestContext| {
+            view.update(cx, |v, cx| {
+                v.draw_all_lines = true;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let whole = height(cx, "body-text");
+            view.update(cx, |v, cx| {
+                v.draw_all_lines = false;
+                v.line_window.borrow_mut().forget();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            redraw(view, cx);
+            whole
+        };
+
+        cx.simulate_resize(gpui::size(px(830.), px(700.)));
+        cx.run_until_parked();
+        next_frame(cx);
+        let narrow = height(cx, "body-text");
+        assert!(narrow > wide * 1.2, "lines wrap in the narrow window: {wide} -> {narrow}");
+        redraw(&view, cx);
+        assert!(drawn_lines(&view, cx).len() < text_lines / 5, "and after measuring, only nearby lines again");
+        assert_eq!(height(cx, "body-text"), narrow);
+        assert_eq!(whole_height(&view, cx), narrow);
+
+        // Larger text: every line is taller.
+        view.update(cx, |v, cx| {
+            let mut s = v.settings.clone();
+            s.text_size = crate::settings::TextSize::ExtraLarge;
+            v.apply_settings(s, cx);
+        });
+        cx.run_until_parked();
+        next_frame(cx);
+        let large = height(cx, "body-text");
+        assert!(large > narrow * 1.1, "{narrow} -> {large}");
+        redraw(&view, cx);
+        assert_eq!(height(cx, "body-text"), large);
+        assert_eq!(whole_height(&view, cx), large);
+    }
+
+    /// Found while building the above: the reading pane kept its scroll position, so
+    /// the next message opened somewhere in the middle.
+    #[gpui::test]
+    fn another_message_starts_at_its_top(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_resize(gpui::size(px(1200.), px(700.)));
+        let second = view.read_with(cx, |v, _| v.state.messages[1].id);
+        view.read_with(cx, |v, _| v.state.store().save_body(second, &long_mail(300)).unwrap());
+        open_first_with_body(&view, cx, &long_mail(300));
+        scroll_reading(cx, 3000.);
+        let scrolled = |view: &gpui::Entity<MailView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, _| f32::from(v.reading_scroll.offset().y))
+        };
+        assert_eq!(scrolled(&view, cx), -3000.);
+        // The same message stays where it is when the window is drawn again.
+        redraw(&view, cx);
+        assert_eq!(scrolled(&view, cx), -3000.);
+
+        cx.simulate_keystrokes("j");
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(matches!(&v.state.body, BodyView::Ready(id, _) if *id == second)));
+        assert_eq!(scrolled(&view, cx), 0.);
+        assert_eq!(drawn_lines(&view, cx)[0], 0);
+        let (reading, text) = (cx.debug_bounds("reading").unwrap(), cx.debug_bounds("body-text").unwrap());
+        assert!(text.top() > reading.top(), "the text starts below the header, inside the pane");
+    }
+
+    /// Marking text uses the lines that are drawn: it must find the right line when
+    /// most of the message is left out.
+    #[gpui::test]
+    fn text_can_be_marked_far_down_a_long_mail(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        cx.simulate_resize(gpui::size(px(1200.), px(700.)));
+        open_first_with_body(&view, cx, &long_mail(600));
+        redraw(&view, cx);
+        scroll_reading(cx, 9000.);
+        let screen = cx.debug_bounds("reading").unwrap();
+        // A line in the middle of the screen.
+        let line = view.read_with(cx, |v, _| {
+            let layouts = v.body_layouts.borrow();
+            layouts.iter().find(|(_, l)| l.bounds().top() > screen.center().y).map(|(line, _)| *line).unwrap()
+        });
+        let expected = view.read_with(cx, |v, _| {
+            let BodyView::Ready(_, body) = &v.state.body else { panic!() };
+            body.lines[line].text()
+        });
+        assert!(expected.starts_with("Paragraph "), "{expected}");
+        let at = letter(&view, cx, line, 2);
+        cx.simulate_event(MouseDownEvent {
+            position: at,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count: 3,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        assert_eq!(view.read_with(cx, |v, _| v.marked_text()), Some(expected));
     }
 
     #[gpui::test]

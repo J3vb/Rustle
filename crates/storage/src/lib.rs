@@ -353,6 +353,19 @@ impl Store {
         let tx = write_tx(&mut conn)?;
         let mut added = Vec::new();
         {
+            let (account, sent): (i64, bool) = tx
+                .query_row("SELECT account_id, role IS 'sent' FROM folders WHERE id = ?1", [folder.0], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(folder.to_string()))?;
+            // People seen in new mail, for suggestions: who wrote it, and who you wrote to.
+            let mut person = tx.prepare(
+                "INSERT INTO known_addresses (account_id, email, name, score)
+                 SELECT ?1, lower(?2), NULLIF(trim(?3), ''), ?4 WHERE ?2 LIKE '%@%'
+                 ON CONFLICT (account_id, email) DO UPDATE SET
+                    score = score + excluded.score, name = COALESCE(excluded.name, name)",
+            )?;
             let mut known = tx.prepare("SELECT 1 FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
             let mut stmt = tx.prepare(
                 "INSERT INTO messages (folder_id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header, has_attachments)
@@ -385,6 +398,12 @@ impl Store {
                 ])?;
                 if is_new {
                     added.push((m.uid, MessageId(tx.last_insert_rowid())));
+                    if let Some(from) = &m.from {
+                        person.execute(params![account, from.email, from.name, 1])?;
+                    }
+                    for to in m.to.iter().filter(|_| sent) {
+                        person.execute(params![account, to.email, to.name, 3])?;
+                    }
                 }
             }
         }

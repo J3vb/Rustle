@@ -72,12 +72,19 @@ Drafts are local: the `drafts` table holds the compose fields as JSON (`storage/
 
 Web pictures (`MailState::load_pictures`): a picture from the web is only asked for when the user clicked "Show pictures" for that message, the sender is in the `picture_senders` table ("Always show from …"), or the setting says "Always show". Mail in Junk needs the click whatever the setting. A picture that was downloaded before is shown from the store without asking, because that contacts nobody. Pictures inside the mail (`cid:`) always show.
 
+## Speed, in short
+
+Search waits 150 ms after the last key (`view::SEARCH_DELAY`) and then runs on a background thread; a result that arrives after more typing is dropped (`search_round`). Enter searches at once. Recipient suggestions read the small `known_addresses` table (see Contacts).
+
+Opening a mail reads it from SQLite once and unpacks it once (`mime::open_mail`: text, pictures inside the mail, previews of attached pictures). The state keeps those pictures while the mail is open, so a web picture arriving does not read the mail again. This stays on the UI thread on purpose. Measured in a release build: reading a 12 MB mail takes about 10 ms, unpacking the MIME parts 1 ms, turning 2000 HTML paragraphs into lines 22 ms; a normal mail is a few ms in total.
+
+A mail of 200 lines or more draws only the lines near the screen (`app/src/body_window.rs`). The first frame draws every line and notes its height; later frames replace far-away lines with empty space of the same height, so the scroll range does not change. Heights are thrown away when the message, the text width, or the text settings change. Lines with a picture are always drawn. If empty space ends up on screen anyway, the pane asks for one more frame. `RUSTLE_DRAW_ALL_LINES=1` turns this off. A newly opened mail starts at its top.
+
 ## Next milestones
 
-1. Speed pass: search in the background, parse a mail once, draw only visible lines.
-2. Conversation view, rich text compose, outbox, calendar week view, contacts screen.
-3. Spam filter with tunable rules, then optional AI features.
+1. Conversation view, rich text compose, outbox, calendar week view, contacts screen.
+2. Spam filter with tunable rules, then optional AI features.
 
 ## Contacts, in short
 
-After the calendars, the engine syncs the address book, at most every half hour (`engine/src/contacts.rs`). Gmail uses the Google People API (address book plus "other contacts", the people Gmail saved because you mailed them), Outlook uses Microsoft Graph `/me/contacts`, other servers CardDAV (found at `/.well-known/carddav`, same trusted-host rule as calendars). Read-only: Rustle keeps name and addresses per contact and only downloads contacts whose etag changed. While typing in To or Cc, `Store::suggest_addresses` offers contacts first, then people you wrote to, then people who wrote to you. Tests: `crates/engine/tests/contact_sync.rs`, `storage/src/tests.rs`, `protocol/tests/radicale.rs` (CardDAV), `protocol/tests/graph_mock.rs`.
+After the calendars, the engine syncs the address book, at most every half hour (`engine/src/contacts.rs`). Gmail uses the Google People API (address book plus "other contacts", the people Gmail saved because you mailed them), Outlook uses Microsoft Graph `/me/contacts`, other servers CardDAV (found at `/.well-known/carddav`, same trusted-host rule as calendars). Read-only: Rustle keeps name and addresses per contact and only downloads contacts whose etag changed. While typing in To or Cc, `Store::suggest_addresses` offers contacts first, then people you wrote to, then people who wrote to you. People from mail live in the table `known_addresses` (one row per account and address, with a score: 3 per mail you sent them, 1 per mail they sent). `upsert_messages` adds to it when a mail is new, so a key press never reads the mail itself. Addresses stay known after their mail is deleted. Tests: `crates/engine/tests/contact_sync.rs`, `storage/src/tests.rs`, `protocol/tests/radicale.rs` (CardDAV), `protocol/tests/graph_mock.rs`.
