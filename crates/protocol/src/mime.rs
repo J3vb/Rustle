@@ -13,10 +13,53 @@ const NO_WRAP: usize = 4000;
 
 /// Parse a full message. Never fails: unreadable input gives the raw bytes as text.
 pub fn parse_body(raw: &[u8]) -> MessageBody {
-    let Some(msg) = MessageParser::default().parse(raw) else {
-        return from_lines(plain_lines(&String::from_utf8_lossy(raw)), false, Vec::new());
-    };
+    match MessageParser::default().parse(raw) {
+        Some(msg) => body_of(&msg),
+        None => unreadable(raw),
+    }
+}
 
+/// A message unpacked for reading: its text, and the pictures that came inside it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OpenedMail {
+    pub body: MessageBody,
+    /// Pictures the text shows from the mail itself: (the `cid:` address as the text
+    /// has it, mime type, bytes).
+    pub inline: Vec<(String, String, Vec<u8>)>,
+    /// Attached pictures up to the preview limit: (attachment index, mime type, bytes).
+    pub attached: Vec<(usize, String, Vec<u8>)>,
+}
+
+/// Everything the reading pane needs from a message, with one pass over it.
+/// Attached pictures over `preview_limit` bytes are left out.
+pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
+    let Some(msg) = MessageParser::default().parse(raw) else {
+        return OpenedMail { body: unreadable(raw), ..OpenedMail::default() };
+    };
+    let body = body_of(&msg);
+    let mut inline: Vec<(String, String, Vec<u8>)> = Vec::new();
+    for src in body.lines.iter().filter_map(|l| l.image.as_ref()).map(|i| &i.src) {
+        if !src.starts_with("cid:") || inline.iter().any(|(s, ..)| s == src) {
+            continue;
+        }
+        if let Some((mime, data)) = inline_image_in(&msg, src) {
+            inline.push((src.clone(), mime, data));
+        }
+    }
+    let attached = body
+        .attachments
+        .iter()
+        .filter(|a| a.mime.starts_with("image/") && a.size <= preview_limit)
+        .filter_map(|a| Some((a.index, a.mime.clone(), msg.attachments().nth(a.index)?.decoded().into_owned())))
+        .collect();
+    OpenedMail { body, inline, attached }
+}
+
+fn unreadable(raw: &[u8]) -> MessageBody {
+    from_lines(plain_lines(&String::from_utf8_lossy(raw)), false, Vec::new())
+}
+
+fn body_of(msg: &Message<'_>) -> MessageBody {
     // Prefer the HTML part: senders often put junk in the text part (raw tags,
     // tracking links, the message twice), and the HTML is what webmail shows.
     let html = msg.html_body().find(|p| matches!(p.kind(), PartKind::Html));
@@ -31,7 +74,7 @@ pub fn parse_body(raw: &[u8]) -> MessageBody {
             None => (Vec::new(), false),
         },
     };
-    from_lines(lines, from_html, attachment_list(&msg))
+    from_lines(lines, from_html, attachment_list(msg))
 }
 
 fn from_lines(lines: Vec<BodyLine>, from_html: bool, attachments: Vec<AttachmentInfo>) -> MessageBody {
@@ -291,7 +334,10 @@ fn attr(tag: &str, name: &str) -> Option<String> {
 
 /// The picture sent with the message under `Content-ID: <cid>`, as (mime type, bytes).
 pub fn inline_image(raw: &[u8], cid: &str) -> Option<(String, Vec<u8>)> {
-    let msg = MessageParser::default().parse(raw)?;
+    inline_image_in(&MessageParser::default().parse(raw)?, cid)
+}
+
+fn inline_image_in(msg: &Message<'_>, cid: &str) -> Option<(String, Vec<u8>)> {
     let want = cid.trim_start_matches("cid:").trim_matches(|c| c == '<' || c == '>');
     let parts = msg.html_body().chain(msg.attachments());
     for part in parts {
@@ -621,6 +667,30 @@ Content-Type: multipart/mixed; boundary=\"XX\"\r\n\r\n\
         assert!(inline_image(&raw, "cid:nope").is_none());
         let fwd: Vec<String> = all_attachments(&raw).into_iter().map(|a| a.filename).collect();
         assert_eq!(fwd.len(), 2);
+    }
+
+    /// Review finding: opening a mail unpacked it again for every picture.
+    #[test]
+    fn open_mail_gives_the_text_and_its_pictures_in_one_pass() {
+        let raw = fixture("inline_images.eml");
+        let opened = open_mail(&raw, 1_000_000);
+        assert_eq!(opened.body, parse_body(&raw));
+        let inline: Vec<(&str, &str)> =
+            opened.inline.iter().map(|(src, mime, _)| (src.as_str(), mime.as_str())).collect();
+        assert_eq!(inline, vec![("cid:logo@parcel", "image/gif"), ("cid:banner@parcel", "image/png")]);
+        assert_eq!(opened.inline[0].2, inline_image(&raw, "cid:logo@parcel").unwrap().1);
+        // Of the two attachments only the picture gets a preview, not the PDF.
+        let jpg = &opened.body.attachments[1];
+        assert_eq!(opened.attached.len(), 1);
+        assert_eq!((opened.attached[0].0, opened.attached[0].1.as_str()), (jpg.index, "image/jpeg"));
+        assert_eq!(opened.attached[0].2, attachment_bytes(&raw, jpg.index).unwrap());
+
+        // Over the limit: no preview bytes are copied.
+        assert!(open_mail(&raw, 3).attached.is_empty());
+        // Unreadable input still gives text, and no pictures.
+        let junk = open_mail(&[0xff, 0x00, 0x13], 1_000_000);
+        assert!(junk.inline.is_empty() && junk.attached.is_empty());
+        assert_eq!(junk.body, parse_body(&[0xff, 0x00, 0x13]));
     }
 
     /// Test report: quotes were plain ">" lines and replies ended in rows of empty ">".

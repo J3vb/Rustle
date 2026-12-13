@@ -93,6 +93,8 @@ pub struct MailState {
     pub search: Option<String>,
     /// Pictures of the open message by their `src` (cid: or web address).
     pub pictures: std::collections::HashMap<String, Picture>,
+    /// The pictures that came inside the open message, unpacked once when it was opened.
+    sent_pictures: std::collections::HashMap<String, Picture>,
     /// Web pictures are not loaded for mail in Junk until asked, so spammers can't see it was opened.
     pub pictures_blocked: bool,
     pictures_unblocked: Option<MessageId>,
@@ -137,6 +139,7 @@ impl MailState {
             body: BodyView::Nothing,
             search: None,
             pictures: std::collections::HashMap::new(),
+            sent_pictures: std::collections::HashMap::new(),
             pictures_blocked: false,
             pictures_unblocked: None,
             ask_before_web_pictures: true,
@@ -510,16 +513,12 @@ impl MailState {
         let mut cmds = Vec::new();
         let already_shown = matches!(&self.body, BodyView::Ready(b, _) | BodyView::Loading(b) if *b == id);
         if !already_shown {
-            match self.load_cached(id) {
-                Some(body) => {
-                    self.correct_paperclip(id, &body);
-                    self.body = BodyView::Ready(id, body);
-                    cmds.extend(self.load_pictures(false));
-                }
-                None => {
-                    self.body = BodyView::Loading(id);
-                    cmds.push(Command::FetchBody(id));
-                }
+            if self.show_cached(id) {
+                cmds.extend(self.load_pictures(false));
+            } else {
+                self.sent_pictures.clear();
+                self.body = BodyView::Loading(id);
+                cmds.push(Command::FetchBody(id));
             }
         }
         self.read_later = (!seen).then_some(id);
@@ -903,23 +902,11 @@ impl MailState {
         };
         let id = *id;
         let srcs: Vec<String> = body.lines.iter().filter_map(|l| l.image.as_ref().map(|i| i.src.clone())).collect();
-        // Attached pictures get a preview under the attachment list.
-        let attached: Vec<(usize, String)> = body
-            .attachments
-            .iter()
-            .filter(|a| a.mime.starts_with("image/") && a.size <= MAX_PREVIEW_BYTES)
-            .map(|a| (a.index, a.mime.clone()))
-            .collect();
-        if srcs.is_empty() && attached.is_empty() {
+        if srcs.is_empty() && self.sent_pictures.is_empty() {
             self.pictures.clear();
             self.pictures_blocked = false;
             return Vec::new();
         }
-        let raw = if !attached.is_empty() || srcs.iter().any(|s| s.starts_with("cid:")) {
-            self.store.get_body(id).ok().flatten()
-        } else {
-            None
-        };
         if allow_web {
             self.pictures_unblocked = Some(id);
         }
@@ -932,7 +919,8 @@ impl MailState {
             };
             !in_junk && (!self.ask_before_web_pictures || trusted())
         };
-        let mut pictures = std::collections::HashMap::new();
+        // Pictures from the mail itself (and previews of attached ones) were unpacked on opening.
+        let mut pictures = self.sent_pictures.clone();
         let mut missing = Vec::new();
         let mut blocked = false;
         for src in srcs {
@@ -940,7 +928,7 @@ impl MailState {
                 continue;
             }
             let found = if src.starts_with("cid:") {
-                raw.as_deref().and_then(|r| rustle_protocol::mime::inline_image(r, &src))
+                None
             } else {
                 match self.store.web_image(&src) {
                     // Already downloaded once: showing it again contacts nobody.
@@ -964,11 +952,6 @@ impl MailState {
                 pictures.insert(src, Picture { mime, data: std::sync::Arc::new(data) });
             }
         }
-        for (index, mime) in attached {
-            if let Some(data) = raw.as_deref().and_then(|r| rustle_protocol::mime::attachment_bytes(r, index)) {
-                pictures.insert(attachment_key(index), Picture { mime, data: std::sync::Arc::new(data) });
-            }
-        }
         self.pictures = pictures;
         self.pictures_blocked = blocked;
         missing.dedup();
@@ -980,15 +963,35 @@ impl MailState {
         }
     }
 
-    fn load_cached(&self, id: MessageId) -> Option<MessageBody> {
-        match self.store.get_body(id) {
-            Ok(Some(raw)) => Some(rustle_protocol::mime::parse_body(&raw)),
-            Ok(None) => None,
+    /// Show message `id` from the local cache. The stored mail is read and unpacked
+    /// once: its text, and the pictures inside it. False when it is not downloaded.
+    fn show_cached(&mut self, id: MessageId) -> bool {
+        let raw = match self.store.get_body(id) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return false,
             Err(e) => {
                 error!(error = %e, "could not read cached body");
-                None
+                return false;
             }
-        }
+        };
+        let started = std::time::Instant::now();
+        let opened = rustle_protocol::mime::open_mail(&raw, MAX_PREVIEW_BYTES);
+        debug!(
+            bytes = raw.len(),
+            lines = opened.body.lines.len(),
+            ms = started.elapsed().as_millis() as u64,
+            "message unpacked"
+        );
+        let picture = |mime: String, data: Vec<u8>| Picture { mime, data: std::sync::Arc::new(data) };
+        self.sent_pictures = opened
+            .inline
+            .into_iter()
+            .map(|(src, mime, data)| (src, picture(mime, data)))
+            .chain(opened.attached.into_iter().map(|(index, mime, data)| (attachment_key(index), picture(mime, data))))
+            .collect();
+        self.correct_paperclip(id, &opened.body);
+        self.body = BodyView::Ready(id, opened.body);
+        true
     }
 
     pub fn selected(&self) -> Option<&MessageSummary> {
@@ -1137,13 +1140,9 @@ impl MailState {
             }
             Event::BodyReady { message } => {
                 if self.body == BodyView::Loading(*message) {
-                    self.body = match self.load_cached(*message) {
-                        Some(b) => {
-                            self.correct_paperclip(*message, &b);
-                            BodyView::Ready(*message, b)
-                        }
-                        None => BodyView::Failed(*message, "downloaded message could not be read".into()),
-                    };
+                    if !self.show_cached(*message) {
+                        self.body = BodyView::Failed(*message, "downloaded message could not be read".into());
+                    }
                     let cmds = self.load_pictures(false);
                     self.pending.extend(cmds);
                 }
@@ -2098,6 +2097,58 @@ mod tests {
         s.apply_event(&Event::ImagesReady { message: id });
         assert_eq!(s.pictures["https://img.x.be/banner.png"].mime, "image/png");
         assert!(s.take_pending().is_empty());
+    }
+
+    /// Review finding: showing a mail read it from disk twice and unpacked it again
+    /// for every picture, and again whenever a web picture arrived.
+    #[test]
+    fn a_mail_is_read_and_unpacked_once_when_it_is_opened() {
+        const WITH_PHOTO: &[u8] =
+            b"Subject: Photo\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"M\"\r\n\r\n\
+--M\r\nContent-Type: text/html\r\n\r\n<p>Look</p><img src=\"cid:logo@x\"><img src=\"https://img.x.be/banner.png\">\r\n\
+--M\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n\
+--M\r\nContent-Type: image/jpeg; name=\"photo.jpg\"\r\nContent-Disposition: attachment; filename=\"photo.jpg\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
+        let (store, _, inbox, _) = store_with_mail();
+        store.upsert_messages(inbox, &[headers(3, 30)]).unwrap();
+        let mut s = MailState::new(store.clone());
+        s.ask_before_web_pictures = false;
+        s.select_folder(inbox);
+        s.select_message(0);
+        let id = s.selected().unwrap().id;
+        store.save_body(id, WITH_PHOTO).unwrap();
+        s.open_selected();
+        let preview = attachment_key(0);
+        assert_eq!(s.pictures["cid:logo@x"].data.as_slice(), b"hello");
+        assert_eq!(
+            (s.pictures[&preview].mime.as_str(), s.pictures[&preview].data.as_slice()),
+            ("image/jpeg", &b"jpeg"[..])
+        );
+
+        // The stored mail is not needed again: a web picture arriving, or the user
+        // asking for pictures, works from what was unpacked on opening.
+        store.save_body(id, b"Subject: Photo\r\n\r\nsomething else").unwrap();
+        store.save_web_image("https://img.x.be/banner.png", "image/png", b"png").unwrap();
+        s.apply_event(&Event::ImagesReady { message: id });
+        s.show_blocked_pictures();
+        assert_eq!(s.pictures.len(), 3);
+        assert_eq!(s.pictures["cid:logo@x"].data.as_slice(), b"hello");
+        assert_eq!(s.pictures[&preview].data.as_slice(), b"jpeg");
+
+        // Another message: nothing of the first one is shown or kept.
+        s.select_message(1);
+        let other = s.selected().unwrap().id;
+        store.save_body(other, b"Subject: Plain\r\n\r\nJust text").unwrap();
+        s.open_selected();
+        assert!(matches!(&s.body, BodyView::Ready(b, _) if *b == other));
+        assert!(s.pictures.is_empty() && s.sent_pictures.is_empty());
+
+        // And a message that still has to be downloaded keeps nothing either.
+        s.select_message(0);
+        s.open_selected();
+        s.select_message(2);
+        assert!(matches!(s.open_selected()[..], [Command::FetchBody(_)]));
+        assert!(s.pictures.is_empty() && s.sent_pictures.is_empty());
     }
 
     #[test]
