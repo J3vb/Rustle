@@ -13,6 +13,8 @@ pub struct ParsedHeaders {
     pub message_id: Option<String>,
     /// The Content-Type says the message probably carries files.
     pub has_attachments: bool,
+    /// The Message-IDs from References and In-Reply-To, in `<id>` form, each once.
+    pub references: Vec<String>,
 }
 
 fn convert(m: Mailbox<'_>) -> Option<Address> {
@@ -28,7 +30,15 @@ pub fn parse(raw: &[u8]) -> ParsedHeaders {
     let Some(msg) = MessageParser::default().parse_headers(raw) else {
         return ParsedHeaders::default();
     };
-    let message_id = msg.message_id().map(|id| format!("<{id}>"));
+    let wrap = |id: &str| format!("<{}>", id.trim().trim_matches(|c| c == '<' || c == '>'));
+    let message_id = msg.message_id().map(wrap);
+    let mut references: Vec<String> = Vec::new();
+    for id in msg.references().into_iter().chain(msg.in_reply_to()).flat_map(|l| l.iter().map(wrap).collect::<Vec<_>>())
+    {
+        if id.len() > 2 && !references.contains(&id) && Some(&id) != message_id.as_ref() {
+            references.push(id);
+        }
+    }
     ParsedHeaders {
         subject: msg.subject().unwrap_or_default().trim().to_string(),
         from: addresses(msg.from()).into_iter().next(),
@@ -36,6 +46,7 @@ pub fn parse(raw: &[u8]) -> ParsedHeaders {
         date: msg.date().map(|d| d.to_timestamp()),
         message_id,
         has_attachments: msg.content_type().is_some_and(|ct| carries_files(ct.ctype(), ct.subtype())),
+        references,
     }
 }
 
@@ -70,6 +81,17 @@ Message-ID: <abc@example.be>\r\n\r\n";
         assert_eq!(h.to[1].name.as_deref(), Some("Other"));
         assert_eq!(h.date, Some(1_797_066_000));
         assert_eq!(h.message_id.as_deref(), Some("<abc@example.be>"));
+    }
+
+    #[test]
+    fn a_reply_names_the_mail_it_answers() {
+        let raw = b"Subject: Re: Hallo\r\nMessage-ID: <c@x>\r\nIn-Reply-To: <b@x>\r\n\
+References: <a@x>\r\n <b@x> <c@x>\r\n\r\n";
+        let h = parse(raw);
+        assert_eq!(h.references, vec!["<a@x>".to_string(), "<b@x>".to_string()], "each once, without itself");
+        // Only In-Reply-To, as some phones send it.
+        assert_eq!(parse(b"Subject: Re: x\r\nIn-Reply-To: <a@x>\r\n\r\n").references, vec!["<a@x>".to_string()]);
+        assert!(parse(b"Subject: new\r\nMessage-ID: <n@x>\r\n\r\n").references.is_empty());
     }
 
     #[test]

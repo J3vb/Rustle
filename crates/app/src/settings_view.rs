@@ -150,6 +150,12 @@ impl Render for SettingsView {
             chip("notify-off".into(), "No notification", !s.notify_new_mail)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.notify_new_mail = false, cx))),
         ];
+        let conversations = vec![
+            chip("conversations-on".into(), "One row per conversation", s.conversations)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.conversations = true, cx))),
+            chip("conversations-off".into(), "One row per mail", !s.conversations)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.conversations = false, cx))),
+        ];
         let mut pictures = vec![
             chip("pictures-ask".into(), "Ask first", s.ask_before_web_pictures)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.ask_before_web_pictures = true, cx))),
@@ -232,6 +238,11 @@ impl Render for SettingsView {
                         intervals,
                     ))
                     .child(row("New mail", "What happens when new mail arrives in an Inbox.", notices))
+                    .child(row(
+                        "Message list",
+                        "A conversation is a mail and its replies. Its row shows the newest; the arrow opens the rest.",
+                        conversations,
+                    ))
                     .child(row(
                         "Pictures from the web",
                         "A sender can see that you opened a message when it loads pictures from the web. \

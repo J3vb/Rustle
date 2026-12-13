@@ -8,6 +8,7 @@ mod contacts;
 mod drafts;
 mod migrations;
 pub mod paths;
+mod threads;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -397,7 +398,9 @@ impl Store {
                     m.has_attachments,
                 ])?;
                 if is_new {
-                    added.push((m.uid, MessageId(tx.last_insert_rowid())));
+                    let row = tx.last_insert_rowid();
+                    added.push((m.uid, MessageId(row)));
+                    threads::join_thread(&tx, account, row, &m.subject, m.message_id_header.as_deref(), &m.references)?;
                     if let Some(from) = &m.from {
                         person.execute(params![account, from.email, from.name, 1])?;
                     }
@@ -453,7 +456,7 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header,
-                    has_attachments
+                    has_attachments, thread
              FROM messages WHERE folder_id = ?1
              ORDER BY date DESC, uid DESC LIMIT ?2 OFFSET ?3",
         )?;
@@ -472,6 +475,7 @@ impl Store {
                 size: r.get::<_, i64>(8)? as u32,
                 message_id_header: r.get(9)?,
                 has_attachments: r.get(10)?,
+                thread: r.get(11)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -642,7 +646,7 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT m.id, m.uid, m.subject, m.from_name, m.from_email, m.to_json, m.date, m.flags, m.size,
-                    m.message_id_header, m.folder_id, f.account_id, f.role, m.has_attachments
+                    m.message_id_header, m.folder_id, f.account_id, f.role, m.has_attachments, m.thread
              FROM message_search s JOIN messages m ON m.id = s.rowid JOIN folders f ON f.id = m.folder_id
              WHERE message_search MATCH ?1
              ORDER BY m.date DESC, m.id DESC LIMIT ?2",
@@ -673,6 +677,7 @@ impl Store {
                     size: r.get::<_, i64>(8)? as u32,
                     message_id_header: r.get(9)?,
                     has_attachments: r.get(13)?,
+                    thread: r.get(14)?,
                 },
             ))
         })?;

@@ -437,6 +437,9 @@ pub struct MessageSummary {
     /// The message carries files (shown as a paperclip). From the headers it is a
     /// good guess; once the message was opened it is exact.
     pub has_attachments: bool,
+    /// The conversation this message belongs to: mail that answers each other
+    /// shares the number. A message on its own has a number nobody else has.
+    pub thread: i64,
 }
 
 /// A message that just arrived in an Inbox and is still unread: what a "new mail" notice shows.
@@ -463,6 +466,26 @@ pub struct MessageHeaders {
     /// The message carries files (shown as a paperclip). From the headers it is a
     /// good guess; once the message was opened it is exact.
     pub has_attachments: bool,
+    /// The Message-IDs this mail answers (its References and In-Reply-To headers),
+    /// in `<id>` form. They tie a reply to its conversation.
+    pub references: Vec<String>,
+}
+
+/// What stays of a subject when the "Re:" and "Fwd:" in front are taken off, in
+/// lower case. Two mails are only put in one conversation when this is the same,
+/// like Gmail does: a new subject starts a new conversation.
+pub fn subject_key(subject: &str) -> String {
+    const PREFIXES: [&str; 12] = ["re", "fw", "fwd", "aw", "antw", "doorst", "tr", "sv", "vs", "wg", "rif", "r"];
+    let mut rest = subject.trim();
+    while let Some((head, tail)) = rest.split_once(':') {
+        // "Re", "RE[2]", "Re (3)" all count.
+        let word = head.trim().trim_end_matches(|c: char| c.is_ascii_digit() || "[]() ".contains(c));
+        if !PREFIXES.iter().any(|p| word.eq_ignore_ascii_case(p)) {
+            break;
+        }
+        rest = tail.trim_start();
+    }
+    rest.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -628,6 +651,24 @@ mod tests {
         };
         assert_eq!(f.display_name(), "Verköft");
         assert_eq!(f.path, "Archief/Verk&APY-ft");
+    }
+
+    #[test]
+    fn a_subject_without_its_reply_marks_is_the_same_for_the_whole_conversation() {
+        for subject in [
+            "Offerte maart",
+            "Re: Offerte maart",
+            "RE: re: FW: Offerte  maart ",
+            "Antw: Fwd: offerte MAART",
+            "Re[2]: Offerte maart",
+            "AW: Doorst: Offerte maart",
+        ] {
+            assert_eq!(subject_key(subject), "offerte maart", "{subject}");
+        }
+        assert_eq!(subject_key("Meeting: tomorrow"), "meeting: tomorrow", "only reply marks are taken off");
+        assert_eq!(subject_key("Re: Re:"), "");
+        assert_eq!(subject_key("Regarding: x"), "regarding: x");
+        assert_ne!(subject_key("Re: Offerte april"), subject_key("Offerte maart"));
     }
 
     #[test]

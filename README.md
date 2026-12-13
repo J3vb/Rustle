@@ -39,6 +39,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Home / End | first / last message |
 | Ctrl+click, Shift+click | select several messages: Ctrl adds or removes one, Shift selects a range |
 | Shift+↑ / Shift+↓ | grow or shrink the selection |
+| → / ← | open / close the selected conversation (same as the small arrow in front of its row) |
 | Ctrl+A | select every message in the list |
 | Alt+↑ / Alt+↓ | previous / next folder |
 | F5 | sync now |
@@ -60,6 +61,8 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+Q | quit |
 
 In Trash and Junk, the **Empty** button above the list deletes everything in the folder for good. It asks first.
+
+Conversations: a mail and its replies are one row in the list. The row shows the newest mail and a number: how many mails it stands for. The arrow in front (or →) opens the conversation so every mail has its own row; ← closes it. Delete, Move, Archive, Flag and Mark read on a closed conversation act on all its mail in that folder; Reply answers the newest. A reply with a new subject starts a new conversation. Search results are never grouped. Prefer one row per mail? Settings, **Message list**.
 
 Right-click: a message (or a selection of several) gives a menu with reply, forward, mark read, flag, archive, spam, move and delete. A folder gives **Mark all read**, **New folder inside…**, **Rename…** and **Delete…**. An account name gives **New folder…** and **Sync now**. Esc or a click next to the menu closes it.
 
@@ -88,6 +91,7 @@ Settings (the **Settings** button at the top, or Ctrl+,): every choice applies r
 - **Font**: the standard font, or one that is made to be easy to read. OpenDyslexic and Atkinson Hyperlegible come with Rustle; Verdana, Tahoma, Calibri, Comic Sans and Lexend are offered when your computer has them.
 - **Check all folders**: every 1, 5, 15 or 30 minutes, or only when you press F5.
 - **New mail**: show a notification or not.
+- **Message list**: one row per conversation (the standard) or one row per mail.
 - **Pictures from the web**: ask first (the standard) or always show. **Forget trusted senders** empties the list of senders you chose "Always show" for.
 
 ## Updates

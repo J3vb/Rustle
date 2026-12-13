@@ -36,7 +36,7 @@ use crate::link::EngineLink;
 use crate::selection::{self, TextPos, TextSelection};
 use crate::settings::{Settings, SettingsFile};
 use crate::settings_view::{SettingsEvent, SettingsView};
-use crate::state::{BodyView, ListFooter, MailState, SpamAction, Status};
+use crate::state::{BodyView, ListFooter, MailState, SpamAction, Status, ThreadRow};
 use crate::theme::{Theme, scaled};
 
 actions!(
@@ -48,6 +48,8 @@ actions!(
         Quit,
         SelectNext,
         SelectPrev,
+        OpenThread,
+        CloseThread,
         SelectFirst,
         SelectLast,
         ExtendDown,
@@ -134,6 +136,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("j", SelectNext, letters),
         KeyBinding::new("up", SelectPrev, ctx),
         KeyBinding::new("k", SelectPrev, letters),
+        KeyBinding::new("right", OpenThread, letters),
+        KeyBinding::new("left", CloseThread, letters),
         KeyBinding::new("shift-down", ExtendDown, letters),
         KeyBinding::new("shift-up", ExtendUp, letters),
         KeyBinding::new("ctrl-a", SelectAll, letters),
@@ -700,6 +704,7 @@ impl MailView {
         self.settings_file = file;
         let cmds = self.state.set_ask_before_web_pictures(self.settings.ask_before_web_pictures);
         self.send_all(cmds);
+        self.state.set_conversations(self.settings.conversations);
         cx.notify();
     }
 
@@ -757,6 +762,7 @@ impl MailView {
         }
         let cmds = self.state.set_ask_before_web_pictures(new.ask_before_web_pictures);
         self.send_all(cmds);
+        self.state.set_conversations(new.conversations);
         self.settings_file.save(&new);
         self.settings = new;
         // Other text size, font or spacing: the measured line heights no longer fit.
@@ -1499,6 +1505,30 @@ impl MailView {
         self.after_selection(ix, cx);
     }
 
+    /// Right arrow: show every mail of the selected conversation.
+    fn open_thread(&mut self, _: &OpenThread, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_thread_open(self.state.selected_message, true, cx);
+    }
+
+    /// Left arrow: fold the selected conversation back into one row.
+    fn close_thread(&mut self, _: &CloseThread, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_thread_open(self.state.selected_message, false, cx);
+    }
+
+    fn set_thread_open(&mut self, row: Option<usize>, open: bool, cx: &mut Context<Self>) {
+        let Some(row) = row else { return };
+        if self.state.set_thread_open(row, open) {
+            self.after_selection(self.state.selected_message, cx);
+        }
+    }
+
+    /// Click on the arrow in front of a conversation.
+    fn toggle_thread(&mut self, row: usize, cx: &mut Context<Self>) {
+        if self.state.toggle_thread(row) {
+            self.after_selection(self.state.selected_message, cx);
+        }
+    }
+
     fn select_first(&mut self, _: &SelectFirst, _: &mut Window, cx: &mut Context<Self>) {
         let ix = self.state.select_first();
         self.after_selection(ix, cx);
@@ -1783,9 +1813,11 @@ impl MailView {
     }
 
     fn render_message_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = self.state.messages.len();
+        // Rows on screen; a closed conversation is one row for several messages.
+        let rows = self.state.messages.len();
+        let count = self.state.loaded_len();
         let footer = self.state.footer();
-        let rows = count + usize::from(footer != ListFooter::None);
+        let rows = rows + usize::from(footer != ListFooter::None);
         let header = div()
             .flex()
             .flex_none()
@@ -1886,7 +1918,28 @@ impl MailView {
                                         .as_ref()
                                         .and_then(|_| this.state.folder(m.folder_id))
                                         .map(|f| f.display_name());
-                                    message_row(m, ix, selected, folder)
+                                    let thread = this.state.thread_row(ix);
+                                    let arrow = matches!(thread, ThreadRow::Lead { .. }).then(|| {
+                                        let open = matches!(thread, ThreadRow::Lead { open: true, .. });
+                                        div()
+                                            .id(("thread-arrow", ix))
+                                            .debug_selector(move || format!("thread-arrow-{ix}"))
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .justify_center()
+                                            .size_full()
+                                            .rounded(px(3.))
+                                            .text_xs()
+                                            .hover(|s| s.bg(Theme::hover()).text_color(Theme::bright()))
+                                            .child(if open { "▾" } else { "▸" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_thread(ix, cx);
+                                            }))
+                                            .into_any_element()
+                                    });
+                                    message_row(m, ix, selected, folder, thread, arrow)
                                         .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
                                         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                                             this.click_row(ix, ev.modifiers(), window, cx);
@@ -2016,7 +2069,7 @@ impl MailView {
                         .text_xl()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(Theme::bright())
-                        .child(format!("{count} messages selected")),
+                        .child(format!("{} messages selected", self.state.selection().len())),
                 )
                 .child(self.render_selection_actions(cx))
                 .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
@@ -2112,7 +2165,33 @@ impl MailView {
                 )
                 .child(self.render_message_actions(m, cx))
                 .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
+                .children(self.render_thread_note(cx))
                 .child(self.render_body(m.id, cx)),
+        )
+    }
+
+    /// Under the buttons of a closed conversation: this is its newest mail, and the
+    /// buttons act on all of it.
+    fn render_thread_note(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let row = self.state.selected_message?;
+        let ThreadRow::Lead { count, open: false, .. } = self.state.thread_row(row) else { return None };
+        Some(
+            div()
+                .debug_selector(|| "thread-note".into())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .text_color(Theme::muted())
+                .child(format!(
+                    "Newest of {count} messages in this conversation. Delete, Move, Flag and Mark read act on all {count}."
+                ))
+                .child(
+                    hint_button("thread-show-all", "Show all", "→")
+                        .debug_selector(|| "thread-show-all".into())
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_thread_open(Some(row), true, cx))),
+                ),
         )
     }
 
@@ -2835,8 +2914,20 @@ fn resize_handle(id: &'static str, handle: ResizeHandle) -> impl IntoElement {
         .on_drag(handle, |_, _, _, cx| cx.new(|_| DragGhost))
 }
 
-fn message_row(m: &MessageSummary, ix: usize, selected: bool, folder: Option<String>) -> gpui::Stateful<gpui::Div> {
-    let unread = !m.flags.seen;
+fn message_row(
+    m: &MessageSummary,
+    ix: usize,
+    selected: bool,
+    folder: Option<String>,
+    thread: ThreadRow,
+    arrow: Option<gpui::AnyElement>,
+) -> gpui::Stateful<gpui::Div> {
+    // A closed conversation speaks for all its mail: unread, flag and paperclip of any of them.
+    let (unread, flagged, files, count) = match thread {
+        ThreadRow::Lead { count, unread, flagged, files, .. } => (unread > 0, flagged, files, Some(count)),
+        _ => (!m.flags.seen, m.flags.flagged, m.has_attachments, None),
+    };
+    let member = thread == ThreadRow::Member;
     let fg = if unread || selected { Theme::bright() } else { Theme::text_read() };
     let from = m.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default();
     let subject = if m.subject.is_empty() { "(no subject)".to_string() } else { m.subject.clone() };
@@ -2859,21 +2950,52 @@ fn message_row(m: &MessageSummary, ix: usize, selected: bool, folder: Option<Str
             d.bg(Theme::selected()).child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(Theme::accent()))
         })
         .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
-        .child(div().flex_none().size(px(6.)).rounded_full().when(unread, |d| d.bg(Theme::accent())))
+        // An older mail of an opened conversation sits a step to the right.
+        .when(member, |d| d.pl(scaled(34.)))
+        // The first column: the arrow of a conversation, or the dot of an unread mail.
+        // An unread conversation has its arrow in the accent colour.
         .child(
             div()
+                .flex()
                 .flex_none()
-                .w(scaled(116.))
+                .items_center()
+                .justify_center()
+                .size(scaled(16.))
+                .text_color(if unread { Theme::accent() } else { Theme::muted() })
+                .map(|d| match arrow {
+                    Some(arrow) => d.child(arrow),
+                    None => d.child(div().size(px(6.)).rounded_full().when(unread, |d| d.bg(Theme::accent()))),
+                }),
+        )
+        .child(
+            div()
+                .debug_selector(move || format!("from-{ix}"))
+                .flex_none()
+                .w(scaled(if member { 100. } else { 116. }))
                 .truncate()
                 .text_color(fg)
                 .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
                 .child(from),
         )
         .child(div().flex_1().min_w_0().truncate().text_color(fg).child(subject))
+        .when_some(count, |d, count| {
+            d.child(
+                div()
+                    .debug_selector(move || format!("thread-count-{ix}"))
+                    .flex_none()
+                    .px(px(5.))
+                    .rounded(px(3.))
+                    .bg(Theme::hover())
+                    .font_family(Theme::mono_family())
+                    .text_xs()
+                    .text_color(Theme::text())
+                    .child(count.to_string()),
+            )
+        })
         .when_some(folder, |d, f| {
             d.child(div().flex_none().max_w(scaled(90.)).truncate().text_xs().text_color(Theme::muted()).child(f))
         })
-        .when(m.has_attachments, |d| {
+        .when(files, |d| {
             d.child(
                 div()
                     .debug_selector(move || format!("clip-{ix}"))
@@ -2883,7 +3005,7 @@ fn message_row(m: &MessageSummary, ix: usize, selected: bool, folder: Option<Str
                     .child("📎"),
             )
         })
-        .when(m.flags.flagged, |d| d.child(div().flex_none().text_xs().text_color(Theme::accent()).child("⚑")))
+        .when(flagged, |d| d.child(div().flex_none().text_xs().text_color(Theme::accent()).child("⚑")))
         .child(
             div()
                 .debug_selector(move || format!("date-{ix}"))
@@ -3092,6 +3214,8 @@ impl Render for MailView {
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_prev))
+            .on_action(cx.listener(Self::open_thread))
+            .on_action(cx.listener(Self::close_thread))
             .on_action(cx.listener(Self::select_first))
             .on_action(cx.listener(Self::select_last))
             .on_action(cx.listener(Self::extend_down))
@@ -3243,6 +3367,7 @@ mod tests {
                 size: 2048,
                 message_id_header: None,
                 has_attachments: false,
+                references: Vec::new(),
             })
             .collect();
         store.upsert_messages(inbox, &msgs).unwrap();
@@ -3261,6 +3386,7 @@ mod tests {
                 size: 1,
                 message_id_header: None,
                 has_attachments: false,
+                references: Vec::new(),
             })
             .collect()
     }
@@ -3623,6 +3749,7 @@ mod tests {
                 size: 1,
                 message_id_header: None,
                 has_attachments: false,
+                references: Vec::new(),
             })
             .collect();
         store.upsert_messages(inbox, &more).unwrap();
@@ -5223,6 +5350,7 @@ mod tests {
                     size: 100,
                     message_id_header: None,
                     has_attachments: false,
+                    references: Vec::new(),
                 }],
             )
             .unwrap();
@@ -5519,6 +5647,125 @@ mod tests {
         let junk = store.upsert_folder(acc, "Junk", Some("/"), Some(FolderRole::Junk)).unwrap();
         store.upsert_messages(junk, &store_headers(2)).unwrap();
         (store, inbox, archive, junk)
+    }
+
+    /// The 30 single mails of `store_with_mail`, and on top a conversation of three:
+    /// "Plan", and two answers to it. Has a Trash folder, so Delete does not ask.
+    fn store_with_conversation() -> Store {
+        let store = store_with_mail();
+        let acc = store.list_accounts().unwrap()[0].id;
+        let inbox =
+            store.list_folders(acc).unwrap().into_iter().find(|f| f.role == Some(FolderRole::Inbox)).unwrap().id;
+        store.upsert_folder(acc, "Trash", Some("/"), Some(FolderRole::Trash)).unwrap();
+        let talk = |uid: u32, subject: &str, own: &str, answers: &[&str], seen: bool| MessageHeaders {
+            uid,
+            subject: subject.into(),
+            from: Some(Address { name: Some("Bert".into()), email: "bert@example.be".into() }),
+            to: vec![Address { name: None, email: "me@telenet.be".into() }],
+            date: 1_797_000_100 + uid as i64,
+            flags: Flags { seen, ..Default::default() },
+            size: 2048,
+            message_id_header: Some(own.into()),
+            has_attachments: false,
+            references: answers.iter().map(|s| s.to_string()).collect(),
+        };
+        store
+            .upsert_messages(
+                inbox,
+                &[
+                    talk(31, "Plan", "<a@x>", &[], true),
+                    talk(32, "Re: Plan", "<b@x>", &["<a@x>"], false),
+                    talk(33, "Re: Plan", "<c@x>", &["<a@x>", "<b@x>"], true),
+                ],
+            )
+            .unwrap();
+        store
+    }
+
+    fn row_subjects(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext, rows: usize) -> Vec<String> {
+        view.read_with(cx, |v, _| v.state.messages.iter().take(rows).map(|m| m.subject.clone()).collect())
+    }
+
+    /// Review: "Conversation view. Today: every mail is its own row."
+    #[gpui::test]
+    fn a_conversation_is_one_row_with_a_count_and_an_arrow_opens_it(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_conversation());
+        assert_eq!(row_subjects(&view, cx, 2), ["Re: Plan", "Subject 30"]);
+        assert!(cx.debug_bounds("thread-count-0").is_some(), "the row says how many mails it stands for");
+        assert!(cx.debug_bounds("thread-arrow-0").is_some());
+        assert!(cx.debug_bounds("thread-count-1").is_none() && cx.debug_bounds("thread-arrow-1").is_none());
+        // Senders line up, with or without an arrow in front.
+        assert_eq!(cx.debug_bounds("from-0").unwrap().left(), cx.debug_bounds("from-1").unwrap().left());
+        // All mail counts, not only the rows.
+        view.read_with(cx, |v, _| assert_eq!((v.state.messages.len(), v.state.loaded_len()), (31, 33)));
+
+        // The arrow opens the conversation without selecting the row.
+        pick(cx, "thread-arrow-0");
+        assert_eq!(row_subjects(&view, cx, 4), ["Re: Plan", "Re: Plan", "Plan", "Subject 30"]);
+        view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, None));
+        // Older mails sit a step to the right of the newest.
+        let (lead, member) = (cx.debug_bounds("date-0").unwrap(), cx.debug_bounds("date-1").unwrap());
+        assert_eq!(lead.right(), member.right(), "dates stay in one column");
+        assert!(cx.debug_bounds("from-1").unwrap().left() > cx.debug_bounds("from-0").unwrap().left());
+        assert!(cx.debug_bounds("thread-arrow-1").is_none() && cx.debug_bounds("thread-count-1").is_none());
+        pick(cx, "thread-arrow-0");
+        assert_eq!(row_subjects(&view, cx, 2), ["Re: Plan", "Subject 30"]);
+
+        // Keys: Right opens the selected conversation, Left closes it, also from inside.
+        cx.simulate_keystrokes("down right");
+        view.read_with(cx, |v, _| assert_eq!((v.state.messages.len(), v.state.selected_message), (33, Some(0))));
+        cx.simulate_keystrokes("down down left");
+        view.read_with(cx, |v, _| assert_eq!((v.state.messages.len(), v.state.selected_message), (31, Some(0))));
+        // On a single mail the keys do nothing.
+        cx.simulate_keystrokes("down right left");
+        view.read_with(cx, |v, _| assert_eq!((v.state.messages.len(), v.state.selected_message), (31, Some(1))));
+    }
+
+    #[gpui::test]
+    fn a_closed_conversation_shows_its_newest_mail_and_delete_takes_all_of_it(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_conversation());
+        assert!(cx.debug_bounds("thread-note").is_none());
+        pick(cx, "message-0");
+        assert!(cx.debug_bounds("thread-note").is_some(), "the reading pane says the buttons act on all three");
+        // "Show all" opens it; then the note is gone, each row is one mail.
+        pick(cx, "thread-show-all");
+        assert_eq!(row_subjects(&view, cx, 3), ["Re: Plan", "Re: Plan", "Plan"]);
+        assert!(cx.debug_bounds("thread-note").is_none());
+        cx.simulate_keystrokes("left");
+        assert!(cx.debug_bounds("thread-note").is_some());
+
+        rec.take();
+        cx.simulate_keystrokes("delete");
+        let deleted: Vec<Command> = moves_and_deletes(&rec);
+        assert!(matches!(&deleted[..], [Command::Delete(ids)] if ids.len() == 3), "{deleted:?}");
+        assert_eq!(row_subjects(&view, cx, 2), ["Subject 30", "Subject 29"]);
+    }
+
+    #[gpui::test]
+    fn the_setting_one_row_per_mail_turns_conversations_off_and_is_saved(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = SettingsFile(Some(dir.path().join("settings.json")));
+        let (view, _rec, cx) = open_with(cx, store_with_conversation());
+        view.update(cx, |v, cx| v.use_settings(file.clone(), cx));
+        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 31));
+
+        open_settings_dialog(&view, cx);
+        pick(cx, "conversations-off");
+        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 33));
+        assert!(cx.debug_bounds("thread-arrow-0").is_none() && cx.debug_bounds("thread-count-0").is_none());
+        assert!(!file.load().conversations);
+
+        // The saved choice is used at the next start.
+        view.update(cx, |v, cx| {
+            v.state.set_conversations(true);
+            v.use_settings(file.clone(), cx);
+        });
+        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 33));
+        open_settings_dialog(&view, cx);
+        pick(cx, "conversations-on");
+        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 31));
+        assert!(file.load().conversations);
     }
 
     /// Review finding: no quick way to archive a message.

@@ -243,7 +243,7 @@ impl FakeBackend {
 
     /// Deliver a message with a given full source.
     pub fn deliver_with_raw(&self, path: &str, subject: &str, from: &str, date: i64, raw: Vec<u8>) -> u32 {
-        let has_attachments = rustle_protocol::headers::parse(&raw).has_attachments;
+        let parsed = rustle_protocol::headers::parse(&raw);
         let mut st = self.state.lock().unwrap();
         let f = st.folders.get_mut(path).expect("no such fake folder");
         let uid = f.next_uid;
@@ -259,8 +259,9 @@ impl FakeBackend {
                 date,
                 flags: Flags::default(),
                 size: 1024,
-                message_id_header: Some(format!("<{uid}.{date}@fake>")),
-                has_attachments,
+                message_id_header: parsed.message_id.or_else(|| Some(format!("<{uid}.{date}@fake>"))),
+                has_attachments: parsed.has_attachments,
+                references: parsed.references,
             },
         );
         uid
@@ -800,6 +801,7 @@ impl MailSession for FakeSession {
                 size: raw.len() as u32,
                 message_id_header: h.message_id,
                 has_attachments: h.has_attachments,
+                references: h.references,
             },
         );
         Ok(())

@@ -101,6 +101,8 @@ pub struct Settings {
     /// Pictures a message loads from the web wait for a click. The sender of such a
     /// picture can see that, and when, the message was opened.
     pub ask_before_web_pictures: bool,
+    /// Show mail that answers each other as one row in the list.
+    pub conversations: bool,
 }
 
 impl Default for Settings {
@@ -112,6 +114,7 @@ impl Default for Settings {
             sync_minutes: 5,
             notify_new_mail: true,
             ask_before_web_pictures: true,
+            conversations: true,
         }
     }
 }
@@ -195,6 +198,7 @@ mod tests {
             sync_minutes: 0,
             notify_new_mail: false,
             ask_before_web_pictures: false,
+            conversations: false,
         };
         file.save(&s);
         assert_eq!(file.load(), s);

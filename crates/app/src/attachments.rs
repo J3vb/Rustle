@@ -268,6 +268,7 @@ mod tests {
                     size: 1,
                     message_id_header: None,
                     has_attachments: false,
+                    references: Vec::new(),
                 }],
             )
             .unwrap();
