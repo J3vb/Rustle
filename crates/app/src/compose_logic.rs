@@ -221,6 +221,48 @@ pub fn to_draft(seed: &Seed, to: &str, cc: &str, subject: &str, body: &str) -> R
     })
 }
 
+/// Where the address being typed starts: after the last comma or semicolon
+/// that is not inside quotes.
+fn term_start(text: &str) -> usize {
+    let mut quoted = false;
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            ',' | ';' if !quoted => start = i + 1,
+            _ => {}
+        }
+    }
+    start
+}
+
+/// The address being typed at the end of a To/Cc field.
+pub fn typed_term(text: &str) -> &str {
+    text[term_start(text)..].trim()
+}
+
+/// The field with the address being typed replaced by `a`, ready for the next one.
+pub fn complete(text: &str, a: &Address) -> String {
+    let head = text[..term_start(text)].trim_end();
+    let sep = if head.is_empty() { "" } else { " " };
+    format!("{head}{sep}{}, ", fmt(a))
+}
+
+/// Suggestions worth showing for a field: only once two letters are typed,
+/// and not addresses that are already in it.
+pub fn worth_suggesting(text: &str, found: Vec<Address>) -> Vec<Address> {
+    let term = typed_term(text);
+    if term.chars().count() < 2 {
+        return Vec::new();
+    }
+    let head = &text[..term_start(text)];
+    let present: Vec<String> = split_recipients(head).iter().map(|e| email_of(e)).collect();
+    found
+        .into_iter()
+        .filter(|a| !present.contains(&a.email.to_lowercase()) && a.email.to_lowercase() != term.to_lowercase())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use rustle_domain::{FolderId, MessageId};
@@ -369,5 +411,27 @@ mod tests {
         m.to = vec![addr(Some("Anna"), "anna@example.be")];
         let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], "ME@telenet.be");
         assert_eq!(s.to, "Anna <anna@example.be>");
+    }
+
+    #[test]
+    fn completing_the_address_being_typed() {
+        let ann = Address { name: Some("Ann Janssens".into()), email: "ann@example.net".into() };
+        assert_eq!(typed_term("bart@example.net, an"), "an");
+        assert_eq!(typed_term("\"Peeters, Bart\" <b@x.be>; ann"), "ann");
+        assert_eq!(complete("an", &ann), "Ann Janssens <ann@example.net>, ");
+        assert_eq!(complete("bart@example.net,an", &ann), "bart@example.net, Ann Janssens <ann@example.net>, ");
+        let done = complete("an", &ann);
+        assert_eq!(split_recipients(&done), vec!["Ann Janssens <ann@example.net>"]);
+        assert_eq!(typed_term(&done), "");
+    }
+
+    #[test]
+    fn suggestions_need_two_letters_and_skip_who_is_there() {
+        let ann = Address { name: Some("Ann".into()), email: "ann@example.net".into() };
+        let anna = Address { name: None, email: "anna@example.org".into() };
+        assert!(worth_suggesting("a", vec![ann.clone()]).is_empty());
+        assert_eq!(worth_suggesting("an", vec![ann.clone(), anna.clone()]).len(), 2);
+        assert_eq!(worth_suggesting("Ann <ann@example.net>, an", vec![ann.clone(), anna.clone()]), vec![anna]);
+        assert!(worth_suggesting("ann@example.net", vec![ann]).is_empty(), "typed in full already");
     }
 }

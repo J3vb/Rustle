@@ -108,3 +108,41 @@ DTSTART:20261215T100000Z\r\nDTEND:20261215T110000Z\r\nSUMMARY:{summary}\r\nEND:V
     dav.delete_event(&url, None).await.unwrap();
     assert!(dav.list_events(&cal).await.unwrap().iter().all(|o| o.url != url));
 }
+
+#[tokio::test]
+#[ignore = "needs Radicale on 127.0.0.1:5232"]
+async fn finds_address_books_and_downloads_contacts() {
+    let user = unique_user();
+    let http = reqwest::Client::new();
+    let mk = r#"<?xml version="1.0"?><D:mkcol xmlns:D="DAV:" xmlns:CR="urn:ietf:params:xml:ns:carddav">
+<D:set><D:prop><D:resourcetype><D:collection/><CR:addressbook/></D:resourcetype>
+<D:displayname>Contacts</D:displayname></D:prop></D:set></D:mkcol>"#;
+    let r = http
+        .request(reqwest::Method::from_bytes(b"MKCOL").unwrap(), format!("{SERVER}/{user}/contacts/"))
+        .basic_auth(&user, Some(any_password()))
+        .body(mk)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "MKCOL: {}", r.status());
+    let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:ann\r\nFN:Ann Janssens\r\nN:Janssens;Ann;;;\r\nEMAIL:ann@example.net\r\nEND:VCARD\r\n";
+    let r = http
+        .put(format!("{SERVER}/{user}/contacts/ann.vcf"))
+        .basic_auth(&user, Some(any_password()))
+        .header("Content-Type", "text/vcard")
+        .body(card)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "PUT: {}", r.status());
+
+    let dav = DavClient::new(&user, Credentials::Password(any_password()), vec!["127.0.0.1".into()]).unwrap();
+    let home = dav.find_addressbook_home(&format!("{SERVER}/.well-known/carddav")).await.unwrap().expect("home");
+    let books = dav.list_addressbooks(&home).await.unwrap();
+    assert_eq!(books, vec![format!("{SERVER}/{user}/contacts/")]);
+    let listed = dav.list_cards(&books[0]).await.unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let got = dav.fetch_cards(&books[0], &[listed[0].url.clone()]).await.unwrap();
+    let (name, emails) = rustle_protocol::contacts::parse_vcard(got[0].ics.as_deref().unwrap()).unwrap();
+    assert_eq!((name.as_str(), emails), ("Ann Janssens", vec!["ann@example.net".to_string()]));
+}

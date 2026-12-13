@@ -93,6 +93,36 @@ impl GraphClient {
         u.to_string()
     }
 
+    /// The user's Outlook contacts that have an email address.
+    #[instrument(skip_all)]
+    pub async fn list_contacts(&self) -> Result<Vec<crate::contacts::RemoteContact>, ProtocolError> {
+        let first =
+            self.url(&["me", "contacts"], &[("$select", "id,changeKey,displayName,emailAddresses"), ("$top", "500")]);
+        Ok(self
+            .all_pages(first)
+            .await?
+            .iter()
+            .filter_map(|c| {
+                let emails: Vec<String> = c
+                    .get("emailAddresses")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|e| e.get("address").and_then(Value::as_str).map(|a| a.trim().to_string()))
+                    .filter(|a| a.contains('@'))
+                    .collect();
+                if emails.is_empty() {
+                    return None;
+                }
+                Some(crate::contacts::RemoteContact {
+                    source: c.get("id")?.as_str()?.to_string(),
+                    etag: c.get("changeKey").and_then(Value::as_str).unwrap_or("").to_string(),
+                    name: c.get("displayName").and_then(Value::as_str).unwrap_or("").to_string(),
+                    emails,
+                })
+            })
+            .collect())
+    }
+
     /// Where the user's calendars live; stored like a CalDAV calendar home.
     pub fn home(&self) -> String {
         self.url(&["me"], &[])

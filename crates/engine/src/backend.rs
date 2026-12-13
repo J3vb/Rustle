@@ -18,6 +18,12 @@ pub trait MailBackend: Send + Sync {
     async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), EngineError>;
     /// A client for the account's calendar server.
     async fn dav(&self, account: &Account, creds: Credentials) -> Result<Box<dyn DavSession>, EngineError>;
+    /// A client for the account's address book.
+    async fn contacts(
+        &self,
+        account: &Account,
+        creds: Credentials,
+    ) -> Result<Box<dyn crate::contacts::ContactSession>, EngineError>;
 }
 
 #[async_trait]
@@ -69,6 +75,31 @@ impl MailBackend for ImapBackend {
         }
         let trusted = crate::calendar::trusted_hosts(account);
         Ok(Box::new(rustle_protocol::caldav::DavClient::new(&account.config.username, creds, trusted)?))
+    }
+
+    async fn contacts(
+        &self,
+        account: &Account,
+        creds: Credentials,
+    ) -> Result<Box<dyn crate::contacts::ContactSession>, EngineError> {
+        use crate::contacts::{CardDavSession, ListedContacts};
+        use rustle_domain::Provider;
+        match (account.config.provider, creds) {
+            (Provider::Gmail, Credentials::OAuth2 { access_token }) => {
+                Ok(Box::new(ListedContacts::google(access_token)))
+            }
+            (Provider::Microsoft, Credentials::OAuth2 { access_token }) => {
+                Ok(Box::new(ListedContacts::outlook(access_token)))
+            }
+            (Provider::Gmail | Provider::Microsoft, _) => {
+                Err(EngineError::Auth("contacts need browser sign-in".into()))
+            }
+            (_, creds) => {
+                let trusted = crate::calendar::trusted_hosts(account);
+                let client = rustle_protocol::caldav::DavClient::new(&account.config.username, creds, trusted)?;
+                Ok(Box::new(CardDavSession::new(client)))
+            }
+        }
     }
 }
 

@@ -14,6 +14,7 @@ use crate::EngineError;
 use crate::backend::{MailBackend, MailSession};
 use crate::calendar::DavSession;
 use rustle_protocol::caldav::{DavObject, RemoteCalendar};
+use rustle_protocol::contacts::RemoteContact;
 
 #[derive(Debug, Clone)]
 struct FakeFolder {
@@ -40,6 +41,18 @@ struct State {
     web_fetches: u32,
     examined: Vec<String>,
     dav: FakeDav,
+    contacts: FakeContacts,
+}
+
+#[derive(Debug, Default)]
+struct FakeContacts {
+    /// `None`: no address book server.
+    home: Option<String>,
+    reject: bool,
+    /// source → contact
+    cards: BTreeMap<String, RemoteContact>,
+    next_etag: u32,
+    fetched: u32,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -92,6 +105,38 @@ impl FakeBackend {
     }
 
     /// Give the fake account a calendar server whose home is `home`.
+    pub fn serve_contacts(&self, home: &str) {
+        self.state.lock().unwrap().contacts.home = Some(home.into());
+    }
+
+    /// The address book refuses the login (like Gmail signed in before contacts existed).
+    pub fn reject_contacts_login(&self, reject: bool) {
+        self.state.lock().unwrap().contacts.reject = reject;
+    }
+
+    /// Add or change a contact; its etag changes.
+    pub fn put_contact(&self, source: &str, name: &str, emails: &[&str]) {
+        let mut st = self.state.lock().unwrap();
+        st.contacts.next_etag += 1;
+        let etag = format!("c{}", st.contacts.next_etag);
+        let contact = RemoteContact {
+            source: source.into(),
+            etag,
+            name: name.into(),
+            emails: emails.iter().map(|e| e.to_string()).collect(),
+        };
+        st.contacts.cards.insert(source.into(), contact);
+    }
+
+    pub fn delete_contact(&self, source: &str) {
+        self.state.lock().unwrap().contacts.cards.remove(source);
+    }
+
+    /// Contacts downloaded so far.
+    pub fn contacts_fetched(&self) -> u32 {
+        self.state.lock().unwrap().contacts.fetched
+    }
+
     pub fn serve_calendars(&self, home: &str) {
         self.state.lock().unwrap().dav.home = Some(home.into());
     }
@@ -327,6 +372,10 @@ impl FakeBackend {
         let work = "https://demo.invalid/cal/work/";
         let home = "https://demo.invalid/cal/home/";
         b.serve_calendars("https://demo.invalid/cal/");
+        b.serve_contacts("https://demo.invalid/contacts/");
+        b.put_contact("ann", "Ann Janssens", &["ann.janssens@example.org"]);
+        b.put_contact("bart", "Bart Peeters", &["bart@example.net", "bart.peeters@example.com"]);
+        b.put_contact("lotte", "Lotte De Smet", &["lotte@example.be"]);
         b.add_calendar(work, "Work");
         b.add_calendar(home, "Home");
         let event = |uid: &str, summary: &str, start: &str, end: &str, rule: &str, location: &str| {
@@ -414,6 +463,14 @@ impl MailBackend for FakeBackend {
     }
 
     async fn dav(&self, _account: &Account, _creds: Credentials) -> Result<Box<dyn DavSession>, EngineError> {
+        Ok(Box::new(self.clone()))
+    }
+
+    async fn contacts(
+        &self,
+        _account: &Account,
+        _creds: Credentials,
+    ) -> Result<Box<dyn crate::contacts::ContactSession>, EngineError> {
         Ok(Box::new(self.clone()))
     }
 }
@@ -717,3 +774,29 @@ impl MailSession for FakeSession {
 const DEMO_INVOICE: &[u8] = b"From: Billing <billing@example.com>\r\nTo: me@example.com\r\nSubject: Your invoice for December\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"x\"\r\n\r\n--x\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello,\r\n\r\nYour invoice for December is attached.\r\nThe amount will be collected on the 15th.\r\n\r\nKind regards,\r\nThe billing team\r\n--x\r\nContent-Type: text/plain; name=\"invoice-december.txt\"\r\nContent-Disposition: attachment; filename=\"invoice-december.txt\"\r\n\r\nInvoice 2026-12: 42.00 EUR\r\n--x--\r\n";
 
 const DEMO_HTML: &[u8] = b"From: Shop <news@shop.example>\r\nTo: me@example.com\r\nSubject: Weekend newsletter\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><h1>Weekend deals</h1><p>This message was <b>HTML</b>. Rustle shows it as plain text.</p><ul><li>First item</li><li>Second item</li></ul><p><a href=\"https://example.com\">Visit the shop</a></p></body></html>\r\n";
+
+#[async_trait]
+impl crate::contacts::ContactSession for FakeBackend {
+    async fn find_home(&self, _start: &str) -> Result<Option<String>, EngineError> {
+        let st = self.state.lock().unwrap();
+        if st.contacts.reject {
+            return Err(EngineError::Auth("fake address book said 403".into()));
+        }
+        Ok(st.contacts.home.clone())
+    }
+
+    async fn contact_versions(&self, _home: &str) -> Result<Vec<(String, String)>, EngineError> {
+        let st = self.state.lock().unwrap();
+        if st.contacts.reject {
+            return Err(EngineError::Auth("fake address book said 403".into()));
+        }
+        Ok(st.contacts.cards.values().map(|c| (c.source.clone(), c.etag.clone())).collect())
+    }
+
+    async fn fetch_contacts(&self, sources: &[String]) -> Result<Vec<RemoteContact>, EngineError> {
+        let mut st = self.state.lock().unwrap();
+        let out: Vec<RemoteContact> = sources.iter().filter_map(|s| st.contacts.cards.get(s).cloned()).collect();
+        st.contacts.fetched += out.len() as u32;
+        Ok(out)
+    }
+}

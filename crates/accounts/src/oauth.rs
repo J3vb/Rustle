@@ -152,6 +152,9 @@ impl OAuthProvider {
                 "https://mail.google.com/".into(),
                 // Calendars over CalDAV.
                 "https://www.googleapis.com/auth/calendar".into(),
+                // Contacts for address suggestions, read-only (People API).
+                "https://www.googleapis.com/auth/contacts.readonly".into(),
+                "https://www.googleapis.com/auth/contacts.other.readonly".into(),
             ],
             mail_scopes: Vec::new(),
             calendar_scopes: Vec::new(),
@@ -433,6 +436,7 @@ mod tests {
         let g = OAuthProvider::google(ClientConfig { client_id: "g".into(), client_secret: None });
         assert!(g.calendar_scopes.is_empty(), "Google's one token covers mail and calendar");
         assert!(g.scopes.iter().any(|s| s.ends_with("/auth/calendar")));
+        assert!(g.scopes.iter().any(|s| s.ends_with("/auth/contacts.readonly")));
     }
 
     #[test]

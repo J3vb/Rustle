@@ -450,7 +450,8 @@ impl MailView {
             seed.to = to;
         }
         tracing::info!(?kind, %account, "compose opened");
-        let view = cx.new(|cx| ComposeView::new(kind, seed, senders, account, cx));
+        let store = self.state.store().clone();
+        let view = cx.new(|cx| ComposeView::new(kind, seed, senders, account, cx).with_suggestions(store));
         self._compose_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &ComposeEvent, cx| match ev {
             ComposeEvent::Send(cmd) => this.engine.send((**cmd).clone()),
             ComposeEvent::Discard => this.close_compose(cx),
@@ -2686,6 +2687,43 @@ mod tests {
         rec.events.try_send(Event::MessageSent { account, saved_copy: true }).unwrap();
         cx.run_until_parked();
         assert!(compose_of(&view, cx).is_none(), "compose closes once sent");
+    }
+
+    #[gpui::test]
+    fn recipients_are_suggested_from_contacts_and_mail(cx: &mut TestAppContext) {
+        let store = store_with_mail();
+        let acc = store.list_accounts().unwrap()[0].id;
+        store.upsert_contact(acc, "card-1", "e", "Bart Peeters", &["bart@example.net".into()]).unwrap();
+        let (view, rec, cx) = open_with(cx, store);
+        cx.simulate_keystrokes("ctrl-n");
+        let compose = compose_of(&view, cx).unwrap();
+        cx.simulate_input("b");
+        assert!(cx.debug_bounds("suggestions").is_none(), "one letter is not enough");
+        cx.simulate_input("ar");
+        assert!(cx.debug_bounds("suggestion-0").is_some());
+        cx.simulate_keystrokes("enter");
+        assert_eq!(compose.read_with(cx, |c, cx| c.fields(cx).0), "Bart Peeters <bart@example.net>, ");
+        assert!(cx.debug_bounds("suggestions").is_none());
+
+        cx.simulate_input("ann");
+        assert_eq!(compose.read_with(cx, |c, _| c.suggestions.len()), 1, "Anna, from received mail");
+        cx.simulate_keystrokes("escape");
+        assert!(cx.debug_bounds("suggestions").is_none());
+        assert!(compose_of(&view, cx).is_some(), "escape only closed the list");
+        cx.simulate_input("a");
+        let at = center(cx, "suggestion-0");
+        cx.simulate_click(at, Modifiers::none());
+        cx.simulate_keystrokes("tab tab");
+        cx.simulate_input("Plans");
+        cx.simulate_keystrokes("ctrl-enter");
+        let state = compose.read_with(cx, |c, cx| (c.fields(cx), c.error.clone()));
+        match &rec.take()[..] {
+            [Command::Send { draft, .. }] => {
+                assert_eq!(draft.to, vec!["Bart Peeters <bart@example.net>", "Anna <anna@example.be>"]);
+                assert_eq!(draft.subject, "Plans");
+            }
+            other => panic!("{other:?} {state:?}"),
+        }
     }
 
     /// Test report: compose had no way to attach a file.
