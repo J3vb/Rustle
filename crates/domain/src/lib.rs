@@ -300,6 +300,41 @@ pub fn decode_folder_name(name: &str) -> String {
     out
 }
 
+/// The other way round: a name the user typed, as IMAP wants it. Plain letters stay as
+/// they are, `&` becomes `&-`, and everything else is packed as `&<base64 of UTF-16>-`.
+pub fn encode_folder_name(name: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,";
+    fn flush(units: &mut Vec<u16>, out: &mut String) {
+        if units.is_empty() {
+            return;
+        }
+        out.push('&');
+        let bytes: Vec<u8> = units.drain(..).flat_map(u16::to_be_bytes).collect();
+        for chunk in bytes.chunks(3) {
+            let n = chunk.iter().fold(0u32, |n, b| (n << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
+            for i in 0..=chunk.len() {
+                out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            }
+        }
+        out.push('-');
+    }
+    let mut out = String::with_capacity(name.len());
+    let mut units = Vec::new();
+    for c in name.chars() {
+        if (' '..='~').contains(&c) {
+            flush(&mut units, &mut out);
+            out.push(c);
+            if c == '&' {
+                out.push('-');
+            }
+        } else {
+            units.extend(c.encode_utf16(&mut [0; 2]).iter().copied());
+        }
+    }
+    flush(&mut units, &mut out);
+    out
+}
+
 /// One `&...-` part: base64 (with `,` for `/`) of UTF-16 text.
 fn decode_utf7_chunk(chunk: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(chunk.len());
@@ -593,6 +628,18 @@ mod tests {
         };
         assert_eq!(f.display_name(), "Verköft");
         assert_eq!(f.path, "Archief/Verk&APY-ft");
+    }
+
+    #[test]
+    fn folder_names_are_packed_for_imap_and_come_back_the_same() {
+        assert_eq!(encode_folder_name("Invoices 2026"), "Invoices 2026");
+        assert_eq!(encode_folder_name("Verköft"), "Verk&APY-ft");
+        assert_eq!(encode_folder_name("Tom & Jerry"), "Tom &- Jerry");
+        assert_eq!(encode_folder_name("日本語"), "&ZeVnLIqe-");
+        for name in ["Café", "Privé & werk", "été", "Ünïcödé 🎉 done", "a", "éé", "ééé", "", "&", "x&-y"]
+        {
+            assert_eq!(decode_folder_name(&encode_folder_name(name)), name);
+        }
     }
 
     #[test]

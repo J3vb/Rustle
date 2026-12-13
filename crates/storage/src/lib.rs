@@ -182,6 +182,25 @@ impl Store {
         Ok(())
     }
 
+    /// A folder got another path on the server. Its subfolders move along, and the
+    /// mail stored for all of them stays.
+    pub fn rename_folder(&self, account: AccountId, from: &str, to: &str, delimiter: &str) -> Result<usize> {
+        let n = self.conn().execute(
+            "UPDATE folders SET path = ?3 || substr(path, length(?2) + 1)
+             WHERE account_id = ?1
+               AND (path = ?2 OR (?4 <> '' AND substr(path, 1, length(?2) + length(?4)) = ?2 || ?4))",
+            params![account.0, from, to, delimiter],
+        )?;
+        debug!(folders = n, "folder renamed locally");
+        Ok(n)
+    }
+
+    /// Forget a folder and the mail stored for it.
+    pub fn remove_folder(&self, folder: FolderId) -> Result<()> {
+        self.conn().execute("DELETE FROM folders WHERE id = ?1", [folder.0])?;
+        Ok(())
+    }
+
     /// Delete local folders that no longer exist on the server.
     pub fn remove_folders_except(&self, account: AccountId, keep: &[&str]) -> Result<usize> {
         let existing = self.list_folders(account)?;

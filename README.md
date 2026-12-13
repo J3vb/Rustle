@@ -61,6 +61,10 @@ In the window: click folders and messages, drag the thin lines between panes to 
 
 In Trash and Junk, the **Empty** button above the list deletes everything in the folder for good. It asks first.
 
+Right-click: a message (or a selection of several) gives a menu with reply, forward, mark read, flag, archive, spam, move and delete. A folder gives **Mark all read**, **New folder inside…**, **Rename…** and **Delete…**. An account name gives **New folder…** and **Sync now**. Esc or a click next to the menu closes it.
+
+Folders: new folders are made on the mail server, so your other mail programs and your phone see them too. Renaming keeps the mail and the folders inside it. Deleting a folder asks first; the mail in it goes to Trash (or is deleted for good when the account has no Trash). Inbox, Sent, Drafts, Trash, Junk and Archive belong to the mail account and cannot be renamed or deleted here. A folder that still has folders inside it cannot be deleted.
+
 Spam: the **Spam** button moves the selected messages to the Junk folder. Inside Junk the button reads **Not spam** and moves them back to the Inbox. The Archive and Spam buttons only show when the account has such a folder.
 
 Attachments: a 📎 in the list marks mail with a file attached. Click a file in the open message to save it to Downloads and open it; **Save as…** next to the name lets you pick the place and the name, and does not open it.

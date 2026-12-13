@@ -474,3 +474,72 @@ async fn headers_from_a_real_server_say_which_mail_has_a_file() {
     let clips: Vec<(&str, bool)> = headers.iter().map(|h| (h.subject.as_str(), h.has_attachments)).collect();
     assert_eq!(clips, [("Plain", false), ("Invoice", true)]);
 }
+
+#[tokio::test]
+#[ignore = "needs GreenMail"]
+async fn folders_are_made_renamed_and_deleted_on_a_real_server() {
+    use rustle_engine::FolderEdit;
+
+    let user = unique_user();
+    deliver(&user, "File me").await;
+    wait_for_messages(&user, 1).await;
+    let login = Credentials::Password(user.clone());
+    let mut c = ImapConnection::connect(&imap(), &user, &login).await.unwrap();
+    c.create_folder("Trash").await.unwrap();
+    c.logout().await;
+
+    let store = Store::open_in_memory().unwrap();
+    let id = store
+        .insert_account(&AccountConfig {
+            display_name: "Test".into(),
+            email: user.clone(),
+            provider: Provider::Custom,
+            username: user.clone(),
+            auth: AuthKind::Password,
+            imap: imap(),
+            smtp: smtp_server(),
+        })
+        .unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets.set(id, SecretKind::Password, &user).unwrap();
+    let creds = Arc::new(StoredCredentials::new(secrets, OAuthClients::default()));
+    let account = store.get_account(id).unwrap();
+    let opts = SyncOptions::default();
+    let sync = || sync_account(&store, &ImapBackend, creds.as_ref(), &account, &opts);
+    sync().await.unwrap();
+    let server_folders = || {
+        let user = user.clone();
+        async move {
+            let mut c = ImapConnection::connect(&imap(), &user, &Credentials::Password(user.clone())).await.unwrap();
+            let mut paths: Vec<String> = c.list_folders().await.unwrap().into_iter().map(|f| f.path).collect();
+            c.logout().await;
+            paths.sort();
+            paths
+        }
+    };
+    let folder = |path: &str| store.list_folders(id).unwrap().into_iter().find(|f| f.path == path).unwrap();
+
+    let pool = rustle_engine::SessionPool::new(store.clone(), Arc::new(ImapBackend), creds.clone());
+    // A name with an accent goes over the wire in IMAP's own spelling.
+    let made = pool.create_folder(id, None, "Privé").await.unwrap();
+    let FolderEdit::Created { folder: private, .. } = made else { panic!("{made:?}") };
+    assert_eq!(server_folders().await, ["INBOX", "Priv&AOk-", "Trash"]);
+    assert_eq!(store.folder(private).unwrap().display_name(), "Privé");
+
+    let message = store.list_messages(folder("INBOX").id, 10, 0).unwrap().remove(0);
+    pool.move_messages(&[message.id], private).await.unwrap();
+    pool.rename_folder(private, "Werk").await.unwrap();
+    assert_eq!(server_folders().await, ["INBOX", "Trash", "Werk"]);
+    sync().await.unwrap();
+    assert_eq!(folder("Werk").id, private, "the sync sees the same folder under its new name");
+    assert_eq!(folder("Werk").total, 1);
+
+    let (_, edit, landed) = pool.delete_folder(private).await.unwrap();
+    pool.close_all().await;
+    assert_eq!(edit, FolderEdit::Deleted { name: "Werk".into(), messages: 1, to_trash: true });
+    assert_eq!(landed, Some(folder("Trash").id));
+    assert_eq!(server_folders().await, ["INBOX", "Trash"]);
+    sync().await.unwrap();
+    let in_trash = store.list_messages(folder("Trash").id, 10, 0).unwrap();
+    assert_eq!(in_trash.iter().map(|m| m.subject.as_str()).collect::<Vec<_>>(), ["File me"]);
+}

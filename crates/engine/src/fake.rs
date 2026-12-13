@@ -365,6 +365,10 @@ impl FakeBackend {
         work
     }
 
+    pub fn has_folder(&self, path: &str) -> bool {
+        self.state.lock().unwrap().folders.contains_key(path)
+    }
+
     /// How many message headers were asked for. Taking the number sets it back to zero.
     pub fn take_headers_fetched(&self) -> u32 {
         std::mem::take(&mut self.state.lock().unwrap().headers_fetched)
@@ -843,6 +847,64 @@ impl MailSession for FakeSession {
             f.raw.remove(uid);
         }
         Ok(())
+    }
+
+    async fn create_folder(&mut self, path: &str) -> Result<(), EngineError> {
+        let mut st = self.state.lock().unwrap();
+        if st.fail_actions {
+            return Err(EngineError::Server("simulated folder failure".into()));
+        }
+        if st.folders.contains_key(path) {
+            return Err(EngineError::Server(format!("folder {path} already exists")));
+        }
+        let uid_validity = st.folders.len() as u32 + 100;
+        st.folders.insert(
+            path.into(),
+            FakeFolder {
+                noselect: false,
+                role: None,
+                uid_validity,
+                next_uid: 1,
+                messages: BTreeMap::new(),
+                raw: BTreeMap::new(),
+            },
+        );
+        Ok(())
+    }
+
+    async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), EngineError> {
+        let mut st = self.state.lock().unwrap();
+        if st.fail_actions {
+            return Err(EngineError::Server("simulated folder failure".into()));
+        }
+        if !st.folders.contains_key(from) {
+            return Err(EngineError::Server(format!("no folder {from}")));
+        }
+        if st.folders.contains_key(to) {
+            return Err(EngineError::Server(format!("folder {to} already exists")));
+        }
+        let inside = format!("{from}/");
+        let moving: Vec<String> = st.folders.keys().filter(|p| *p == from || p.starts_with(&inside)).cloned().collect();
+        for old in moving {
+            let folder = st.folders.remove(&old).expect("listed above");
+            st.folders.insert(format!("{to}{}", &old[from.len()..]), folder);
+        }
+        Ok(())
+    }
+
+    async fn delete_folder(&mut self, path: &str) -> Result<(), EngineError> {
+        let mut st = self.state.lock().unwrap();
+        if st.fail_actions {
+            return Err(EngineError::Server("simulated folder failure".into()));
+        }
+        if self.selected.as_deref() == Some(path) {
+            return Err(EngineError::Server("the selected folder cannot be deleted".into()));
+        }
+        let inside = format!("{path}/");
+        if st.folders.keys().any(|p| p.starts_with(&inside)) {
+            return Err(EngineError::Server(format!("folder {path} has subfolders")));
+        }
+        st.folders.remove(path).map(|_| ()).ok_or_else(|| EngineError::Server(format!("no folder {path}")))
     }
 
     async fn can_idle(&mut self) -> Result<bool, EngineError> {

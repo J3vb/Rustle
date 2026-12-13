@@ -334,6 +334,203 @@ impl SessionPool {
     }
 }
 
+/// What a folder change did, for the status line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderEdit {
+    Created {
+        folder: FolderId,
+        name: String,
+    },
+    Renamed {
+        folder: FolderId,
+        name: String,
+    },
+    /// `messages` were in it; they went to Trash, or were deleted for good without one.
+    Deleted {
+        name: String,
+        messages: usize,
+        to_trash: bool,
+    },
+}
+
+/// Check a folder name the user typed and pack it the way IMAP wants it.
+fn folder_segment(name: &str, delimiter: &str) -> Result<String, EngineError> {
+    let name = name.trim();
+    let problem = if name.is_empty() {
+        Some("Type a name for the folder.".to_string())
+    } else if name.chars().count() > 80 {
+        Some("That name is too long (80 letters at most).".to_string())
+    } else if name.chars().any(char::is_control) || name.contains(['%', '*']) {
+        Some("A folder name cannot contain % or *.".to_string())
+    } else if !delimiter.is_empty() && name.contains(delimiter) {
+        Some(format!("A folder name cannot contain \"{delimiter}\"."))
+    } else {
+        None
+    };
+    match problem {
+        Some(text) => Err(EngineError::Invalid(text)),
+        None => Ok(rustle_domain::encode_folder_name(name)),
+    }
+}
+
+/// Some servers keep every folder inside the Inbox ("INBOX.Work"). There a new
+/// top-level folder has to go inside it too.
+fn top_level_prefix(folders: &[rustle_domain::Folder], delimiter: &str) -> String {
+    let inside_inbox = format!("INBOX{delimiter}");
+    let mut others = folders.iter().filter(|f| !f.path.eq_ignore_ascii_case("INBOX")).peekable();
+    if !delimiter.is_empty() && others.peek().is_some() && others.all(|f| f.path.starts_with(&inside_inbox)) {
+        inside_inbox
+    } else {
+        String::new()
+    }
+}
+
+impl SessionPool {
+    /// Make a new folder on the server, inside `parent` or at the top.
+    pub async fn create_folder(
+        &self,
+        account: AccountId,
+        parent: Option<FolderId>,
+        name: &str,
+    ) -> Result<FolderEdit, EngineError> {
+        let folders = self.store.list_folders(account)?;
+        let parent = match parent {
+            Some(id) => Some(
+                folders
+                    .iter()
+                    .find(|f| f.id == id)
+                    .ok_or_else(|| EngineError::Invalid("The folder to put it in is gone.".into()))?,
+            ),
+            None => None,
+        };
+        let delimiter = parent
+            .and_then(|p| p.delimiter.clone())
+            .or_else(|| folders.iter().find_map(|f| f.delimiter.clone()))
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| "/".into());
+        let segment = folder_segment(name, &delimiter)?;
+        let prefix = match parent {
+            Some(p) => format!("{}{delimiter}", p.path),
+            None => top_level_prefix(&folders, &delimiter),
+        };
+        let path = format!("{prefix}{segment}");
+        if folders.iter().any(|f| f.path == path) || path.eq_ignore_ascii_case("INBOX") {
+            return Err(EngineError::Invalid("There is already a folder with that name.".into()));
+        }
+        let span = info_span!("create_folder", %account);
+        async {
+            self.run(account, |s| {
+                let path = path.clone();
+                Box::pin(async move { s.create_folder(&path).await })
+            })
+            .await?;
+            let folder = self.store.upsert_folder(account, &path, Some(&delimiter), None)?;
+            info!(%folder, inside = parent.is_some(), "folder created");
+            Ok(FolderEdit::Created { folder, name: name.trim().to_string() })
+        }
+        .instrument(span)
+        .await
+    }
+
+    /// Give a folder another name. It stays where it is, and its mail and subfolders stay with it.
+    pub async fn rename_folder(&self, folder: FolderId, name: &str) -> Result<(AccountId, FolderEdit), EngineError> {
+        let f = self.store.folder(folder)?;
+        if f.role.is_some() {
+            return Err(EngineError::Invalid(
+                "The mail account uses this folder itself, so it cannot be renamed.".into(),
+            ));
+        }
+        let delimiter = f.delimiter.clone().unwrap_or_default();
+        let segment = folder_segment(name, &delimiter)?;
+        let parent = match f.path.rfind(&delimiter) {
+            Some(i) if !delimiter.is_empty() => &f.path[..i + delimiter.len()],
+            _ => "",
+        };
+        let path = format!("{parent}{segment}");
+        let edit = FolderEdit::Renamed { folder, name: name.trim().to_string() };
+        if path == f.path {
+            return Ok((f.account_id, edit));
+        }
+        if self.store.list_folders(f.account_id)?.iter().any(|o| o.path == path) {
+            return Err(EngineError::Invalid("There is already a folder with that name.".into()));
+        }
+        let span = info_span!("rename_folder", account = %f.account_id, %folder);
+        async {
+            self.run(f.account_id, |s| {
+                let (from, to) = (f.path.clone(), path.clone());
+                Box::pin(async move { s.rename_folder(&from, &to).await })
+            })
+            .await?;
+            let moved = self.store.rename_folder(f.account_id, &f.path, &path, &delimiter)?;
+            info!(folders = moved, "folder renamed");
+            Ok((f.account_id, edit))
+        }
+        .instrument(span)
+        .await
+    }
+
+    /// Delete a folder. The mail in it goes to Trash first when the account has one.
+    /// Returns the account, what happened, and the Trash folder if mail landed there.
+    pub async fn delete_folder(
+        &self,
+        folder: FolderId,
+    ) -> Result<(AccountId, FolderEdit, Option<FolderId>), EngineError> {
+        let f = self.store.folder(folder)?;
+        if f.role.is_some() {
+            return Err(EngineError::Invalid(
+                "The mail account uses this folder itself, so it cannot be deleted.".into(),
+            ));
+        }
+        let folders = self.store.list_folders(f.account_id)?;
+        let delimiter = f.delimiter.clone().unwrap_or_default();
+        let inside = |parent: &rustle_domain::Folder, child: &rustle_domain::Folder| {
+            !delimiter.is_empty() && child.path.starts_with(&format!("{}{delimiter}", parent.path))
+        };
+        if folders.iter().any(|o| inside(&f, o)) {
+            return Err(EngineError::Invalid("Delete or move the folders inside it first.".into()));
+        }
+        // Mail in a folder that already sits inside Trash is not moved up into Trash.
+        let trash = folders.iter().find(|t| t.role == Some(FolderRole::Trash)).filter(|t| !inside(t, &f));
+        let inbox = folders
+            .iter()
+            .find(|i| i.role == Some(FolderRole::Inbox))
+            .map_or_else(|| "INBOX".to_string(), |i| i.path.clone());
+        let span = info_span!("delete_folder", account = %f.account_id, %folder);
+        async {
+            let messages = self
+                .run(f.account_id, |s| {
+                    let (path, inbox) = (f.path.clone(), inbox.clone());
+                    let trash = trash.map(|t| t.path.clone());
+                    let selectable = f.selectable;
+                    Box::pin(async move {
+                        let mut count = 0;
+                        if selectable {
+                            s.select(&path).await?;
+                            let uids = s.all_uids().await?;
+                            count = uids.len();
+                            if let Some(trash) = &trash {
+                                for chunk in uids.chunks(UIDS_PER_COMMAND) {
+                                    s.move_messages(chunk, trash).await?;
+                                }
+                            }
+                            // Servers refuse to delete the folder a connection has open.
+                            s.examine(&inbox).await?;
+                        }
+                        s.delete_folder(&path).await?;
+                        Ok(count)
+                    })
+                })
+                .await?;
+            self.store.remove_folder(folder)?;
+            info!(messages, to_trash = trash.is_some(), "folder deleted");
+            let edit = FolderEdit::Deleted { name: f.display_name(), messages, to_trash: trash.is_some() };
+            Ok((f.account_id, edit, trash.filter(|_| messages > 0).map(|t| t.id)))
+        }
+        .instrument(span)
+        .await
+    }
+}
+
 /// What happened after a message went out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SendReport {

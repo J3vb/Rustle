@@ -52,6 +52,8 @@ New mail without waiting (`engine/src/watch.rs`): after an account's full sync w
 
 Paperclip: `messages.has_attachments` is a guess from the top-level Content-Type in the headers (`protocol/src/headers.rs`: `multipart/mixed`, or a message that is itself a file), so the list can show it without downloading anything. When a message is opened the app knows for sure and corrects the mark (`Store::set_has_attachments`); a later sync keeps the mark of downloaded mail. Mail stored before the column existed gets its marks once per folder (`folders.attachments_checked`): the first sync after the upgrade fetches the headers of the stored messages again. The mark is our own note, so the update trigger only clears `sync_mark` for changes of folder, UID or flags.
 
+Folders (`SessionPool::create_folder`, `rename_folder`, `delete_folder` in `engine/src/actions.rs`): the name the user typed is checked (not empty, no delimiter, no `%` or `*`, 80 letters at most) and packed in IMAP's modified UTF-7 (`rustle_domain::encode_folder_name`). The server is asked first; only when it agrees is the store changed, so a refusal leaves everything as it was. A rename updates the path of the folder and its subfolders in place (`Store::rename_folder`), which keeps the stored mail. A delete first moves the folder's mail to Trash on the server (all of it, also what was never downloaded), opens the Inbox so the folder is no longer selected, and then deletes it. Folders with a role and folders with subfolders are refused. On servers that keep every folder inside the Inbox ("INBOX.Work") a new top folder goes there too. The UI gets `Event::FolderEdited` or `FolderEditFailed`.
+
 Mail older than the first window stays on the server. Each sync stores how many such messages a folder has (`folders.older_on_server`); the `LoadOlder` command fetches the next batch, newest first, and later syncs keep everything that was loaded.
 
 ## Calendars, in short
@@ -72,10 +74,9 @@ Web pictures (`MailState::load_pictures`): a picture from the web is only asked 
 
 ## Next milestones
 
-1. Folder create/rename/delete, right-click menus.
-2. Speed pass: search in the background, parse a mail once, draw only visible lines.
-3. Conversation view, rich text compose, outbox, calendar week view, contacts screen.
-4. Spam filter with tunable rules, then optional AI features.
+1. Speed pass: search in the background, parse a mail once, draw only visible lines.
+2. Conversation view, rich text compose, outbox, calendar week view, contacts screen.
+3. Spam filter with tunable rules, then optional AI features.
 
 ## Contacts, in short
 

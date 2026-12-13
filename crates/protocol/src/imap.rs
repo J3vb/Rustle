@@ -195,6 +195,38 @@ impl ImapConnection {
         Ok(uids)
     }
 
+    /// Make a new folder and subscribe to it, so other mail programs show it too.
+    #[instrument(skip(self), fields(host = %self.host))]
+    pub async fn create_folder(&mut self, path: &str) -> Result<(), ProtocolError> {
+        self.session.create(path).await?;
+        if let Err(e) = self.session.subscribe(path).await {
+            debug!(error = %e, "could not subscribe to the new folder");
+        }
+        debug!("folder created");
+        Ok(())
+    }
+
+    /// Give a folder another name or place. The server moves its subfolders along.
+    #[instrument(skip(self), fields(host = %self.host))]
+    pub async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), ProtocolError> {
+        self.session.rename(from, to).await?;
+        let _ = self.session.unsubscribe(from).await;
+        if let Err(e) = self.session.subscribe(to).await {
+            debug!(error = %e, "could not subscribe to the renamed folder");
+        }
+        debug!("folder renamed");
+        Ok(())
+    }
+
+    /// Delete a folder and the mail in it for good.
+    #[instrument(skip(self), fields(host = %self.host))]
+    pub async fn delete_folder(&mut self, path: &str) -> Result<(), ProtocolError> {
+        self.session.delete(path).await?;
+        let _ = self.session.unsubscribe(path).await;
+        debug!("folder deleted");
+        Ok(())
+    }
+
     /// UIDs in the selected folder that match a simple search key such as `UNSEEN` or `FLAGGED`, sorted.
     pub async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, ProtocolError> {
         let mut uids: Vec<u32> = self.session.uid_search(key).await?.into_iter().collect();
@@ -348,14 +380,6 @@ impl ImapConnection {
             let _: Vec<_> = self.session.expunge().await?.try_collect().await?;
         }
         debug!(uidplus, "messages expunged");
-        Ok(())
-    }
-
-    /// Create a folder on the server.
-    #[instrument(skip(self), fields(host = %self.host))]
-    pub async fn create_folder(&mut self, path: &str) -> Result<(), ProtocolError> {
-        self.session.create(path).await?;
-        debug!("folder created");
         Ok(())
     }
 

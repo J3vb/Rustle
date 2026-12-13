@@ -48,6 +48,10 @@ pub trait MailSession: Send {
     /// Delete messages in the selected folder for good.
     async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), EngineError>;
     /// Can the server tell us about changes by itself (IMAP IDLE)?
+    async fn create_folder(&mut self, path: &str) -> Result<(), EngineError>;
+    async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), EngineError>;
+    /// Delete a folder for good, with the mail still in it. It must not be the selected one.
+    async fn delete_folder(&mut self, path: &str) -> Result<(), EngineError>;
     async fn can_idle(&mut self) -> Result<bool, EngineError>;
     /// Wait until something changes in the open folder, for at most `max`.
     /// Gives the session back with `true` when the server reported a change.
@@ -150,6 +154,15 @@ impl MailSession for ImapConnection {
     }
     async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), EngineError> {
         Ok(ImapConnection::expunge_messages(self, uids).await?)
+    }
+    async fn create_folder(&mut self, path: &str) -> Result<(), EngineError> {
+        Ok(ImapConnection::create_folder(self, path).await?)
+    }
+    async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), EngineError> {
+        Ok(ImapConnection::rename_folder(self, from, to).await?)
+    }
+    async fn delete_folder(&mut self, path: &str) -> Result<(), EngineError> {
+        Ok(ImapConnection::delete_folder(self, path).await?)
     }
     async fn can_idle(&mut self) -> Result<bool, EngineError> {
         Ok(ImapConnection::can_idle(self).await?)

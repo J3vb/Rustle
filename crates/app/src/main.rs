@@ -13,6 +13,7 @@ mod compose;
 mod compose_logic;
 mod event_draft;
 mod event_form;
+mod folder_dialog;
 mod input;
 mod installer;
 mod layout;
@@ -78,6 +79,7 @@ fn main() -> Result<()> {
         cx.bind_keys(calendar_view::key_bindings());
         cx.bind_keys(textarea::key_bindings());
         cx.bind_keys(settings_view::key_bindings());
+        cx.bind_keys(folder_dialog::key_bindings());
         cx.on_action(|_: &Quit, cx| cx.quit());
         theme::add_bundled_fonts(cx);
 

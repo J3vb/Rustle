@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use rustle_domain::{Account, AccountId, Folder, FolderId, FolderRole, MessageBody, MessageId, MessageSummary};
-use rustle_engine::{Command, Event, FlagChange};
+use rustle_engine::{Command, Event, FlagChange, FolderEdit};
 use rustle_storage::Store;
 use tracing::{debug, error, info};
 
@@ -1192,6 +1192,29 @@ impl MailState {
                 self.status = Status::Error(format!("Could not move or delete: {error}"));
                 self.reload();
             }
+            Event::FolderEdited { edit, .. } => {
+                self.status = Status::Ok(match edit {
+                    FolderEdit::Created { name, .. } => format!("Folder \"{name}\" created"),
+                    FolderEdit::Renamed { name, .. } => format!("Folder renamed to \"{name}\""),
+                    FolderEdit::Deleted { name, messages: 0, .. } => format!("Folder \"{name}\" deleted"),
+                    FolderEdit::Deleted { name, messages: 1, to_trash: true } => {
+                        format!("Folder \"{name}\" deleted. Its message is in Trash.")
+                    }
+                    FolderEdit::Deleted { name, messages, to_trash: true } => {
+                        format!("Folder \"{name}\" deleted. Its {messages} messages are in Trash.")
+                    }
+                    FolderEdit::Deleted { name, messages, to_trash: false } => {
+                        let noun = if *messages == 1 { "message" } else { "messages" };
+                        format!("Folder \"{name}\" and its {messages} {noun} deleted for good")
+                    }
+                });
+                // If the open folder was the deleted one, this goes back to the Inbox.
+                self.reload();
+            }
+            Event::FolderEditFailed { error } => {
+                self.status = Status::Error(format!("Folder not changed: {error}"));
+                self.reload();
+            }
         }
         if !self.syncing.is_empty() {
             self.status = Status::Syncing(self.syncing.len());
@@ -2281,5 +2304,59 @@ mod tests {
         let id = s.selected().unwrap().id;
         assert_eq!(s.spam_action(), Some(SpamAction::NotSpam(inbox)));
         assert_eq!(s.toggle_spam(), vec![Command::Move { messages: vec![id], to: inbox }]);
+    }
+
+    #[test]
+    fn folder_changes_show_in_the_sidebar_and_the_status_line() {
+        use rustle_engine::FolderEdit;
+        let (store, acc, inbox, _) = store_with_mail();
+        let mut s = MailState::new(store.clone());
+        let status = |s: &MailState| match &s.status {
+            Status::Ok(text) | Status::Error(text) => text.clone(),
+            other => format!("{other:?}"),
+        };
+        let paths = |s: &MailState| s.accounts[0].folders.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+
+        let work = store.upsert_folder(acc, "Work", Some("/"), None).unwrap();
+        s.apply_event(&Event::FolderEdited {
+            account: acc,
+            edit: FolderEdit::Created { folder: work, name: "Work".into() },
+        });
+        assert_eq!(paths(&s), ["INBOX", "Sent", "Work"]);
+        assert_eq!(status(&s), "Folder \"Work\" created");
+
+        store.rename_folder(acc, "Work", "Clients", "/").unwrap();
+        s.apply_event(&Event::FolderEdited {
+            account: acc,
+            edit: FolderEdit::Renamed { folder: work, name: "Clients".into() },
+        });
+        assert_eq!(paths(&s), ["INBOX", "Sent", "Clients"]);
+        assert_eq!(status(&s), "Folder renamed to \"Clients\"");
+
+        // Deleting the folder that is open goes back to the Inbox.
+        store.upsert_messages(work, &[headers(1, 10)]).unwrap();
+        s.select_folder(work);
+        s.select_message(0);
+        s.open_selected();
+        store.remove_folder(work).unwrap();
+        let deleted = |messages, to_trash| Event::FolderEdited {
+            account: acc,
+            edit: FolderEdit::Deleted { name: "Clients".into(), messages, to_trash },
+        };
+        s.apply_event(&deleted(3, true));
+        assert_eq!((s.selected_folder, s.selected_message), (Some(inbox), None));
+        assert_eq!(s.messages.len(), 2, "the Inbox list");
+        assert_eq!(status(&s), "Folder \"Clients\" deleted. Its 3 messages are in Trash.");
+        s.apply_event(&deleted(1, true));
+        assert_eq!(status(&s), "Folder \"Clients\" deleted. Its message is in Trash.");
+        s.apply_event(&deleted(0, true));
+        assert_eq!(status(&s), "Folder \"Clients\" deleted");
+        s.apply_event(&deleted(2, false));
+        assert_eq!(status(&s), "Folder \"Clients\" and its 2 messages deleted for good");
+
+        s.apply_event(&Event::FolderEditFailed { error: "There is already a folder with that name.".into() });
+        assert!(
+            matches!(&s.status, Status::Error(e) if e == "Folder not changed: There is already a folder with that name.")
+        );
     }
 }

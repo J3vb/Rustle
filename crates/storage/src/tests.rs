@@ -822,3 +822,41 @@ fn senders_whose_pictures_always_show_are_remembered_without_regard_to_case() {
     assert_eq!(store.forget_picture_senders().unwrap(), 1);
     assert!(!store.pictures_allowed_from("news@shop.example").unwrap());
 }
+
+#[test]
+fn renaming_a_folder_moves_its_subfolders_and_keeps_all_mail() {
+    let (store, acc, _) = setup();
+    let work = store.upsert_folder(acc, "Work", Some("/"), None).unwrap();
+    let sub = store.upsert_folder(acc, "Work/2026", Some("/"), None).unwrap();
+    let alike = store.upsert_folder(acc, "Workshop", Some("/"), None).unwrap();
+    store.upsert_messages(work, &[msg(1, 100, false)]).unwrap();
+    store.upsert_messages(sub, &[msg(1, 100, false), msg(2, 200, false)]).unwrap();
+
+    assert_eq!(store.rename_folder(acc, "Work", "Clients", "/").unwrap(), 2);
+    let path = |id| store.folder(id).unwrap().path;
+    assert_eq!((path(work), path(sub), path(alike)), ("Clients".into(), "Clients/2026".into(), "Workshop".into()));
+    assert_eq!((store.count_messages(work).unwrap(), store.count_messages(sub).unwrap()), (1, 2));
+
+    // Another account's folder with the same name is not touched.
+    let other = store.insert_account(&sample_config("other@example.com")).unwrap();
+    let theirs = store.upsert_folder(other, "Clients", Some("/"), None).unwrap();
+    store.rename_folder(acc, "Clients", "Customers", "/").unwrap();
+    assert_eq!((path(work), path(theirs)), ("Customers".into(), "Clients".into()));
+
+    // Without a delimiter there are no subfolders to move.
+    assert_eq!(store.rename_folder(acc, "Workshop", "Shed", "").unwrap(), 1);
+    assert_eq!(path(alike), "Shed");
+}
+
+#[test]
+fn removing_a_folder_forgets_its_mail() {
+    let (store, acc, inbox) = setup();
+    let old = store.upsert_folder(acc, "Old", Some("/"), None).unwrap();
+    store.upsert_messages(old, &[msg(1, 100, false)]).unwrap();
+    store.upsert_messages(inbox, &[msg(1, 100, false)]).unwrap();
+    store.remove_folder(old).unwrap();
+    assert!(store.folder(old).is_err());
+    assert_eq!(store.list_folders(acc).unwrap().len(), 1);
+    assert_eq!(store.count_messages(inbox).unwrap(), 1);
+    assert!(store.search("subject", 10).unwrap().iter().all(|m| m.folder_id == inbox), "gone from search too");
+}
