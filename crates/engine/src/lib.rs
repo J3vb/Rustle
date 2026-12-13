@@ -46,4 +46,18 @@ impl EngineError {
     pub fn is_auth(&self) -> bool {
         matches!(self, EngineError::Auth(_))
     }
+
+    /// True when only signing in again (or typing the password again) can fix it:
+    /// the server refused the login, the secret is gone, or the OAuth sign-in expired.
+    pub fn needs_sign_in(&self) -> bool {
+        use rustle_accounts::AccountsError;
+        use rustle_accounts::oauth::OAuthError;
+        self.is_auth()
+            || matches!(
+                self,
+                EngineError::Accounts(
+                    AccountsError::MissingSecret { .. } | AccountsError::OAuth(OAuthError::Expired(_))
+                )
+            )
+    }
 }

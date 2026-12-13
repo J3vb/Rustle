@@ -8,6 +8,7 @@ pub mod imap;
 pub mod mime;
 pub mod people;
 pub mod smtp;
+mod timeout;
 mod tls;
 pub mod uidset;
 

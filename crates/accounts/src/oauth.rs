@@ -38,6 +38,10 @@ pub enum OAuthError {
     Denied(String),
     #[error("token request failed: {0}")]
     Token(String),
+    /// The provider no longer accepts the stored sign-in (expired, withdrawn or
+    /// password changed). Only signing in again fixes it.
+    #[error("the sign-in has expired; sign in again ({0})")]
+    Expired(String),
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -287,7 +291,17 @@ pub async fn refresh_with(p: &OAuthProvider, refresh_token: &str, scopes: &[Stri
         .add_scopes(scopes.iter().cloned().map(Scope::new))
         .request_async(&http_client()?)
         .await
-        .map_err(|e| OAuthError::Token(describe_token_error(&e)))?;
+        .map_err(|e| {
+            let text = describe_token_error(&e);
+            match &e {
+                oauth2::RequestTokenError::ServerResponse(r)
+                    if matches!(r.error(), oauth2::basic::BasicErrorResponseType::InvalidGrant) =>
+                {
+                    OAuthError::Expired(text)
+                }
+                _ => OAuthError::Token(text),
+            }
+        })?;
     debug!("access token refreshed");
     Ok(to_token_set(&token))
 }
@@ -303,12 +317,34 @@ fn describe_token_error<E: std::error::Error>(e: &E) -> String {
     s
 }
 
+/// How long one browser connection gets to send its request line.
+const REQUEST_LINE_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn wait_for_redirect(listener: &TcpListener) -> Result<(String, String), OAuthError> {
+    wait_for_redirect_with(listener, REQUEST_LINE_TIMEOUT).await
+}
+
+async fn wait_for_redirect_with(
+    listener: &TcpListener,
+    per_connection: Duration,
+) -> Result<(String, String), OAuthError> {
     loop {
         let (mut stream, _) = listener.accept().await?;
         let mut reader = BufReader::new(&mut stream);
         let mut line = String::new();
-        reader.read_line(&mut line).await?;
+        // Browsers open spare connections and send nothing on them. Waiting on one
+        // would keep the real redirect, on the next connection, from being read.
+        match tokio::time::timeout(per_connection, reader.read_line(&mut line)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                debug!(error = %e, "redirect connection dropped; waiting for the next one");
+                continue;
+            }
+            Err(_) => {
+                debug!("redirect connection sent nothing; waiting for the next one");
+                continue;
+            }
+        }
 
         // Browsers also ask for /favicon.ico; ignore anything without a query.
         let result = parse_redirect(&line);
@@ -372,6 +408,93 @@ mod tests {
     fn provider_error_is_denied() {
         let r = parse_redirect("GET /?error=access_denied&error_description=nope HTTP/1.1");
         assert!(matches!(r, Err(OAuthError::Denied(m)) if m == "access_denied nope"));
+    }
+
+    /// Review finding: a browser's spare connection (opened, nothing sent) blocked
+    /// the listener, so the real redirect was never read and sign-in timed out.
+    #[tokio::test]
+    async fn an_idle_connection_does_not_block_the_redirect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut real = tokio::net::TcpStream::connect(addr).await.unwrap();
+        real.write_all(b"GET /?code=abc&state=xyz HTTP/1.1\r\nhost: localhost\r\n\r\n").await.unwrap();
+
+        let got = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_for_redirect_with(&listener, Duration::from_millis(200)),
+        )
+        .await
+        .expect("the idle connection blocked the listener")
+        .unwrap();
+        assert_eq!(got, ("abc".to_string(), "xyz".to_string()));
+    }
+
+    /// A token endpoint on a local port that answers every request the same way.
+    async fn token_endpoint(status: &'static str, body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return };
+                let mut reader = BufReader::new(&mut stream);
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut form = vec![0u8; length];
+                let _ = tokio::io::AsyncReadExt::read_exact(&mut reader, &mut form).await;
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    async fn test_provider(status: &'static str, body: &'static str) -> OAuthProvider {
+        let clients = OAuthClients::parse("[google]\nclient_id = \"g\"\n").unwrap();
+        let mut p = clients.provider(Provider::Gmail).unwrap();
+        p.token_url = token_endpoint(status, body).await;
+        p
+    }
+
+    /// Review finding: a refresh token that the provider no longer accepts (Google
+    /// test apps: after 7 days) gave a vague error instead of "sign in again".
+    #[tokio::test]
+    async fn a_refused_refresh_token_means_sign_in_again() {
+        let p = test_provider(
+            "400 Bad Request",
+            r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#,
+        )
+        .await;
+        let err = refresh(&p, "old-refresh-token").await.unwrap_err();
+        assert!(matches!(err, OAuthError::Expired(_)), "{err}");
+        assert!(!err.to_string().contains("old-refresh-token"));
+    }
+
+    #[tokio::test]
+    async fn other_token_errors_are_not_a_reason_to_sign_in_again() {
+        let p = test_provider("400 Bad Request", r#"{"error":"invalid_client"}"#).await;
+        assert!(matches!(refresh(&p, "rt").await.unwrap_err(), OAuthError::Token(_)));
+
+        let p = test_provider("503 Service Unavailable", "{}").await;
+        assert!(matches!(refresh(&p, "rt").await.unwrap_err(), OAuthError::Token(_)));
+    }
+
+    #[tokio::test]
+    async fn a_good_refresh_returns_the_new_token() {
+        let p = test_provider("200 OK", r#"{"access_token":"new","token_type":"Bearer","expires_in":3600}"#).await;
+        let t = refresh(&p, "rt").await.unwrap();
+        assert_eq!(t.access_token, "new");
     }
 
     #[test]

@@ -67,6 +67,12 @@ impl Store {
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
     }
 
+    /// True when both handles use the same database connection (clones do).
+    /// The window and the engine must not: one long write would freeze the other.
+    pub fn same_connection(&self, other: &Store) -> bool {
+        Arc::ptr_eq(&self.conn, &other.conn)
+    }
+
     fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -173,14 +179,7 @@ impl Store {
     /// Folders for one account, Inbox first, with unread/total counts.
     pub fn list_folders(&self, account: AccountId) -> Result<Vec<Folder>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT f.id, f.path, f.delimiter, f.role, f.uid_validity,
-                COALESCE(SUM(CASE WHEN (m.flags & 1) = 0 THEN 1 ELSE 0 END), 0),
-                COUNT(m.id), f.selectable
-             FROM folders f LEFT JOIN messages m ON m.folder_id = f.id
-             WHERE f.account_id = ?1
-             GROUP BY f.id",
-        )?;
+        let mut stmt = conn.prepare(LIST_FOLDERS_SQL)?;
         let rows = stmt.query_map([account.0], |r| {
             let role: Option<String> = r.get(3)?;
             Ok(Folder {
@@ -229,7 +228,7 @@ impl Store {
     #[instrument(skip(self))]
     pub fn set_uid_validity(&self, folder: FolderId, uid_validity: u32) -> Result<bool> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = write_tx(&mut conn)?;
         let old: Option<i64> =
             tx.query_row("SELECT uid_validity FROM folders WHERE id = ?1", [folder.0], |r| r.get(0))?;
         let reset = matches!(old, Some(v) if v as u32 != uid_validity);
@@ -252,7 +251,7 @@ impl Store {
     /// Insert or update message headers in one transaction.
     pub fn upsert_messages(&self, folder: FolderId, msgs: &[MessageHeaders]) -> Result<()> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = write_tx(&mut conn)?;
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO messages (folder_id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header)
@@ -286,7 +285,7 @@ impl Store {
     /// Update flags for existing messages. Unknown UIDs are ignored.
     pub fn update_flags(&self, folder: FolderId, flags: &[(u32, Flags)]) -> Result<usize> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = write_tx(&mut conn)?;
         let mut changed = 0;
         {
             let mut stmt =
@@ -301,7 +300,7 @@ impl Store {
 
     pub fn delete_uids(&self, folder: FolderId, uids: &[u32]) -> Result<usize> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = write_tx(&mut conn)?;
         let mut n = 0;
         {
             let mut stmt = tx.prepare("DELETE FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
@@ -385,16 +384,7 @@ impl Store {
     /// the same flags. Gmail shares flags between its label copies, so reading a
     /// mail in Inbox also makes it read in All Mail. Returns how many copies changed.
     pub fn copy_flags_to_label_copies(&self, id: MessageId) -> Result<usize> {
-        Ok(self.conn().execute(
-            "UPDATE messages SET flags = (SELECT flags FROM messages WHERE id = ?1)
-             WHERE id != ?1
-               AND message_id_header IS NOT NULL
-               AND message_id_header = (SELECT message_id_header FROM messages WHERE id = ?1)
-               AND flags != (SELECT flags FROM messages WHERE id = ?1)
-               AND folder_id IN (SELECT id FROM folders WHERE account_id =
-                   (SELECT f.account_id FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1))",
-            [id.0],
-        )?)
+        Ok(self.conn().execute(COPY_FLAGS_SQL, [id.0])?)
     }
 
     pub fn save_body(&self, id: MessageId, raw: &[u8]) -> Result<()> {
@@ -584,6 +574,31 @@ pub fn sort_as_tree(folders: &mut [Folder]) {
             .collect()
     };
     folders.sort_by_cached_key(key);
+}
+
+/// Folders with their unread and total counts. Answered from the
+/// `messages_folder_flags` index alone, without reading the mail rows.
+const LIST_FOLDERS_SQL: &str = "SELECT f.id, f.path, f.delimiter, f.role, f.uid_validity,
+        COALESCE(SUM(CASE WHEN (m.flags & 1) = 0 THEN 1 ELSE 0 END), 0),
+        COUNT(m.id), f.selectable
+     FROM folders f LEFT JOIN messages m ON m.folder_id = f.id
+     WHERE f.account_id = ?1
+     GROUP BY f.id";
+
+/// Finds the other copies through the `messages_message_id` index.
+const COPY_FLAGS_SQL: &str = "UPDATE messages SET flags = (SELECT flags FROM messages WHERE id = ?1)
+     WHERE id != ?1
+       AND message_id_header IS NOT NULL
+       AND message_id_header = (SELECT message_id_header FROM messages WHERE id = ?1)
+       AND flags != (SELECT flags FROM messages WHERE id = ?1)
+       AND folder_id IN (SELECT id FROM folders WHERE account_id =
+           (SELECT f.account_id FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1))";
+
+/// A transaction that takes the write lock at once. The window and the engine
+/// have their own connections; a transaction that reads first and only then asks
+/// for the write lock would fail when the other side wrote in between.
+fn write_tx(conn: &mut Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
 }
 
 fn migrate(conn: &mut Connection) -> Result<()> {
