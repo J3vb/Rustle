@@ -112,6 +112,10 @@ impl MailView {
         if self.compose.is_some() {
             return;
         }
+        // The writing window cannot hold the calendar part of an invitation answer.
+        if self.outbox.iter().any(|item| item.id == id && item.draft.calendar.is_some()) {
+            return;
+        }
         if let Some(item) = self.take_from_outbox(id) {
             match self.state.store().save_draft(None, item.account, &as_draft(&item)) {
                 Ok(draft) => {
@@ -235,10 +239,13 @@ impl MailView {
                         link(format!("outbox-send-{ix}"), "Send now", false)
                             .on_click(cx.listener(move |this, _, _, cx| this.outbox_send_now(id, cx))),
                     )
-                    .child(
-                        link(format!("outbox-edit-{ix}"), "Change", false)
-                            .on_click(cx.listener(move |this, _, _, cx| this.outbox_edit(id, cx))),
-                    )
+                    // An answer to an invitation is changed on the invitation itself.
+                    .when(d.calendar.is_none(), |row| {
+                        row.child(
+                            link(format!("outbox-edit-{ix}"), "Change", false)
+                                .on_click(cx.listener(move |this, _, _, cx| this.outbox_edit(id, cx))),
+                        )
+                    })
                     .child(
                         link(
                             format!("outbox-delete-{ix}"),

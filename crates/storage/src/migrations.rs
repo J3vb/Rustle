@@ -277,4 +277,15 @@ pub const MIGRATIONS: &[&str] = &[
         done_at INTEGER NOT NULL
     ) WITHOUT ROWID;
     "#,
+    // 18: what the user answered to a meeting invitation, so the mail shows it next time.
+    r#"
+    CREATE TABLE invite_answers (
+        account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        uid         TEXT NOT NULL,
+        sequence    INTEGER NOT NULL DEFAULT 0,
+        answer      TEXT NOT NULL,
+        answered_at INTEGER NOT NULL,
+        PRIMARY KEY (account_id, uid)
+    ) WITHOUT ROWID;
+    "#,
 ];

@@ -74,7 +74,26 @@ fn body_of(msg: &Message<'_>) -> MessageBody {
             None => (Vec::new(), false),
         },
     };
-    from_lines(lines, from_html, attachment_list(msg))
+    let mut body = from_lines(lines, from_html, attachment_list(msg));
+    body.invite = invite_in(msg);
+    body
+}
+
+/// The calendar text of a meeting invitation, answer or cancellation in the mail.
+/// A plain event file someone attached (no METHOD line) is not one.
+fn invite_in(msg: &Message<'_>) -> Option<String> {
+    msg.parts().find_map(|part| {
+        let ct = part.content_type()?;
+        let kind = format!("{}/{}", ct.ctype(), ct.subtype().unwrap_or("")).to_ascii_lowercase();
+        if kind != "text/calendar" && kind != "application/ics" {
+            return None;
+        }
+        let text = match part.text() {
+            Some(text) => text.into_owned(),
+            None => String::from_utf8_lossy(&part.decoded()).into_owned(),
+        };
+        text.lines().any(|l| l.trim_end().to_ascii_uppercase().starts_with("METHOD:")).then_some(text)
+    })
 }
 
 fn from_lines(lines: Vec<BodyLine>, from_html: bool, attachments: Vec<AttachmentInfo>) -> MessageBody {
@@ -87,7 +106,7 @@ fn from_lines(lines: Vec<BodyLine>, from_html: bool, attachments: Vec<Attachment
         })
         .collect::<Vec<_>>()
         .join("\n");
-    MessageBody { text, lines, from_html, attachments }
+    MessageBody { text, lines, from_html, attachments, invite: None }
 }
 
 /// Parts shown as attachment chips, with their position in `msg.attachments()`.

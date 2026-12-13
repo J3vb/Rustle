@@ -17,6 +17,7 @@ mod event_form;
 mod folder_dialog;
 mod input;
 mod installer;
+mod invite;
 mod layout;
 mod link;
 mod notify;

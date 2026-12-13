@@ -53,6 +53,50 @@ pub enum Alarm {
     At(DateTime<Utc>),
 }
 
+/// Someone named on an event: the organizer or a guest.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Person {
+    /// Lower case, without `mailto:`.
+    pub email: String,
+    pub name: String,
+}
+
+/// What a guest answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PartStat {
+    #[default]
+    NeedsAction,
+    Accepted,
+    Tentative,
+    Declined,
+}
+
+impl PartStat {
+    pub fn as_ics(&self) -> &'static str {
+        match self {
+            PartStat::NeedsAction => "NEEDS-ACTION",
+            PartStat::Accepted => "ACCEPTED",
+            PartStat::Tentative => "TENTATIVE",
+            PartStat::Declined => "DECLINED",
+        }
+    }
+
+    fn from_ics(value: &str) -> Self {
+        match value.trim().to_ascii_uppercase().as_str() {
+            "ACCEPTED" => PartStat::Accepted,
+            "TENTATIVE" => PartStat::Tentative,
+            "DECLINED" => PartStat::Declined,
+            _ => PartStat::NeedsAction,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attendee {
+    pub who: Person,
+    pub status: PartStat,
+}
+
 /// One VEVENT. A repeating event is one master plus optional changed instances
 /// (same `uid`, with `recurrence_id` set).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -71,6 +115,11 @@ pub struct VEvent {
     pub cancelled: bool,
     /// Reminders to show. Email reminders and switched-off ones are left out.
     pub alarms: Vec<Alarm>,
+    /// Who sent the invitation, if the event is a meeting.
+    pub organizer: Option<Person>,
+    pub attendees: Vec<Attendee>,
+    /// Goes up each time the organizer changes the meeting.
+    pub sequence: u32,
 }
 
 impl VEvent {
@@ -158,6 +207,14 @@ pub fn parse(text: &str) -> Vec<VEvent> {
                     "RRULE" => ev.rrule = Some(value.to_string()),
                     "EXDATE" => ev.exdates.extend(value.split(',').filter_map(|v| parse_time(v, &params))),
                     "RDATE" => ev.rdates.extend(value.split(',').filter_map(|v| parse_time(v, &params))),
+                    "SEQUENCE" => ev.sequence = value.trim().parse().unwrap_or(0),
+                    "ORGANIZER" => ev.organizer = parse_person(value, &params),
+                    "ATTENDEE" => {
+                        if let Some(who) = parse_person(value, &params) {
+                            let status = param(&params, "PARTSTAT").map(PartStat::from_ics).unwrap_or_default();
+                            ev.attendees.push(Attendee { who, status });
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -197,6 +254,29 @@ fn parse_trigger(value: &str, params: &Params) -> Option<Alarm> {
         EventTime::Utc(t) => Some(Alarm::At(t)),
         _ => None,
     }
+}
+
+/// `;CN=Ann Peeters:mailto:ann@example.org`. `None` without a mail address.
+fn parse_person(value: &str, params: &Params) -> Option<Person> {
+    let value = value.trim();
+    let address = match value.get(..7) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("mailto:") => &value[7..],
+        // Some servers put a made-up address in the value and the real one in EMAIL.
+        _ => param(params, "EMAIL").unwrap_or(value),
+    };
+    let email = address.trim().to_ascii_lowercase();
+    if !email.contains('@') || email.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(Person { email, name: param(params, "CN").unwrap_or("").trim().to_string() })
+}
+
+/// The METHOD of a calendar text: what the sender wants done with it (`REQUEST`, `REPLY`, `CANCEL`).
+pub fn method(text: &str) -> Option<String> {
+    unfold(text).iter().find_map(|line| {
+        let (name, _, value) = split_line(line)?;
+        (name == "METHOD").then(|| value.trim().to_ascii_uppercase())
+    })
 }
 
 /// Join folded lines (a line that starts with a space or tab continues the one before).
@@ -388,6 +468,31 @@ BEGIN:VEVENT\nUID:2\nDTSTART:20261201T080000Z\nDURATION:PT1H30M\nEND:VEVENT\n";
         assert_eq!(parse_duration("-PT15M"), Some(-Duration::minutes(15)));
         assert_eq!(parse_duration("P1W2D"), Some(Duration::days(9)));
         assert_eq!(parse_duration("nonsense"), None);
+    }
+
+    #[test]
+    fn a_meeting_knows_its_organizer_and_guests() {
+        let text = "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:m1\nSEQUENCE:2\nDTSTART:20261214T090000Z\n\
+ORGANIZER;CN=\"Peeters, Ann\":MAILTO:Ann@Example.org\n\
+ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=Jo:mailto:jo@example.org\n\
+ATTENDEE;PARTSTAT=ACCEPTED:mailto:bea@example.org\n\
+ATTENDEE;CN=Room 2;EMAIL=room2@example.org:urn:uuid:1234\n\
+ATTENDEE;CN=No address:urn:uuid:5678\nEND:VEVENT\nEND:VCALENDAR";
+        assert_eq!(method(text).as_deref(), Some("REQUEST"));
+        let ev = &parse(text)[0];
+        assert_eq!(ev.sequence, 2);
+        assert_eq!(ev.organizer, Some(Person { email: "ann@example.org".into(), name: "Peeters, Ann".into() }));
+        let guests: Vec<(&str, &str, PartStat)> =
+            ev.attendees.iter().map(|a| (a.who.email.as_str(), a.who.name.as_str(), a.status)).collect();
+        assert_eq!(
+            guests,
+            vec![
+                ("jo@example.org", "Jo", PartStat::NeedsAction),
+                ("bea@example.org", "", PartStat::Accepted),
+                ("room2@example.org", "Room 2", PartStat::NeedsAction),
+            ]
+        );
+        assert_eq!(method("BEGIN:VCALENDAR\nBEGIN:VEVENT\nEND:VEVENT"), None, "a plain event file has no method");
     }
 
     #[test]

@@ -1223,3 +1223,34 @@ fn dismissed_reminders_are_remembered_and_old_ones_forgotten() {
     left.sort();
     assert_eq!(left, vec!["b".to_string(), "c".to_string()]);
 }
+
+#[test]
+fn the_answer_to_an_invitation_is_kept_per_account_and_meeting() {
+    let s = Store::open_in_memory().unwrap();
+    let a = s.insert_account(&sample_config("a@example.org")).unwrap();
+    let b = s.insert_account(&sample_config("b@example.org")).unwrap();
+    assert_eq!(s.invite_answer(a, "meet-1").unwrap(), None);
+    s.set_invite_answer(a, "meet-1", 0, "tentative", 100).unwrap();
+    s.set_invite_answer(a, "meet-1", 1, "accepted", 200).unwrap();
+    let got = s.invite_answer(a, "meet-1").unwrap().unwrap();
+    assert_eq!((got.answer.as_str(), got.sequence, got.answered_at), ("accepted", 1, 200), "the newer answer wins");
+    assert_eq!(s.invite_answer(b, "meet-1").unwrap(), None, "another account did not answer");
+    assert_eq!(s.invite_answer(a, "meet-2").unwrap(), None);
+    s.delete_account(a).unwrap();
+    assert_eq!(s.invite_answer(a, "meet-1").unwrap(), None, "gone with the account");
+}
+
+#[test]
+fn a_meeting_is_found_in_the_calendar_by_its_uid() {
+    let s = Store::open_in_memory().unwrap();
+    let a = s.insert_account(&sample_config("a@example.org")).unwrap();
+    let b = s.insert_account(&sample_config("b@example.org")).unwrap();
+    let cal = s.upsert_calendar(a, "https://x/cal/", "Work", None).unwrap();
+    let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:meet-1@example.org\r\nDTSTART:20261214T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    s.upsert_calendar_object(cal, "https://x/cal/1.ics", "e", ics).unwrap();
+    assert!(s.calendar_has_uid(a, "meet-1@example.org").unwrap());
+    assert!(!s.calendar_has_uid(a, "meet-1").unwrap(), "part of a UID is not that UID");
+    assert!(!s.calendar_has_uid(a, "other").unwrap());
+    assert!(!s.calendar_has_uid(a, "").unwrap());
+    assert!(!s.calendar_has_uid(b, "meet-1@example.org").unwrap(), "another account's calendar does not count");
+}

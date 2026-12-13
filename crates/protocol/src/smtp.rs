@@ -111,10 +111,24 @@ pub fn compose(
     let text = SinglePart::plain(d.body.replace("\r\n", "\n"));
     // With formatting the mail holds the text twice: plain, and as HTML. The
     // reader's mail program picks the one it can show.
-    let both = d
-        .html
-        .as_ref()
-        .map(|html| MultiPart::alternative().singlepart(text.clone()).singlepart(SinglePart::html(html.clone())));
+    let html = d.html.as_ref().map(|html| SinglePart::html(html.clone()));
+    // An answer to an invitation: the organizer's calendar program reads this part.
+    let calendar = match &d.calendar {
+        Some(c) => {
+            let method: String = c.method.chars().filter(char::is_ascii_alphabetic).collect();
+            let ct = ContentType::parse(&format!("text/calendar; method={method}; charset=UTF-8"))
+                .map_err(|e| ProtocolError::Smtp(format!("bad calendar part: {e}")))?;
+            Some(SinglePart::builder().header(ct).body(c.ics.clone()))
+        }
+        None => None,
+    };
+    let both = (html.is_some() || calendar.is_some()).then(|| {
+        let mut parts = MultiPart::alternative().singlepart(text.clone());
+        for part in [html, calendar].into_iter().flatten() {
+            parts = parts.singlepart(part);
+        }
+        parts
+    });
     let result = if attachments.is_empty() {
         match both {
             Some(both) => b.multipart(both),
@@ -293,6 +307,45 @@ mod tests {
         // Without formatting nothing changes: one plain text part.
         let raw = compose("Jeroen", "me@example.com", &draft(), &[]).unwrap().message.formatted();
         assert!(!String::from_utf8_lossy(&raw).contains("multipart"), "plain mail stays plain");
+    }
+
+    /// Review: "Meeting invites". The answer travels as a calendar part next to the text,
+    /// and Rustle reads such a part back as an invitation answer.
+    #[test]
+    fn an_answer_to_an_invitation_goes_out_as_text_and_calendar() {
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:meet-1\r\n\
+DTSTART:20261214T090000Z\r\nSUMMARY:Budget café\r\nORGANIZER:mailto:ann@example.org\r\n\
+ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let mut d = draft();
+        d.body = "Jeroen accepted: Budget café".into();
+        d.calendar = Some(rustle_domain::CalendarPart { method: "REPLY".into(), ics: ics.into() });
+        let raw = compose("Jeroen", "me@example.com", &d, &[]).unwrap().message.formatted();
+        let text = String::from_utf8_lossy(&raw).to_string();
+        assert!(text.contains("multipart/alternative"), "{text}");
+        assert!(
+            text.to_ascii_lowercase().contains("content-type: text/calendar; method=reply; charset=utf-8"),
+            "{text}"
+        );
+
+        let body = crate::mime::parse_body(&raw);
+        assert_eq!(body.text.trim_end(), "Jeroen accepted: Budget café");
+        let invite = rustle_calendar::read_invite(body.invite.as_deref().expect("the calendar part is found")).unwrap();
+        assert_eq!(invite.method, rustle_calendar::Method::Reply);
+        assert_eq!(invite.event.summary, "Budget café");
+        assert_eq!(invite.event.attendees[0].status, rustle_calendar::PartStat::Accepted);
+
+        // A mail without one has none, and an attached event file without a METHOD is only a file.
+        let plain = compose("Jeroen", "me@example.com", &draft(), &[]).unwrap().message.formatted();
+        assert_eq!(crate::mime::parse_body(&plain).invite, None);
+        let file = OutgoingAttachment {
+            filename: "party.ics".into(),
+            mime: "text/calendar".into(),
+            data: b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:p\r\nDTSTART:20261231T200000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n".to_vec(),
+        };
+        let with_file = compose("Jeroen", "me@example.com", &draft(), &[file]).unwrap().message.formatted();
+        let body = crate::mime::parse_body(&with_file);
+        assert_eq!(body.invite, None);
+        assert_eq!(body.attachments.len(), 1, "it is still listed as a file");
     }
 
     #[test]
