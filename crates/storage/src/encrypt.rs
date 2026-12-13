@@ -1,0 +1,147 @@
+//! Turning an old, unencrypted database into an encrypted one, once.
+//!
+//! Steps, each safe to cut off (the next start picks up where it stopped):
+//! 1. copy everything into `rustle.db.encrypting` with SQLCipher's export;
+//! 2. check that copy opens with the key;
+//! 3. move the old file aside as `rustle.db.wiping`;
+//! 4. move the copy to `rustle.db`;
+//! 5. overwrite the old file with zeros and delete it.
+//!
+//! Overwriting removes the old text from the file itself. On an SSD the drive can
+//! still hold old copies of those blocks until it reuses them; only full-disk
+//! encryption (BitLocker / Device encryption) covers that.
+
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use rusqlite::Connection;
+use tracing::{info, instrument, warn};
+
+use crate::vault::DbKey;
+use crate::{Result, StoreError};
+
+const PLAIN_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+fn encrypting(path: &Path) -> PathBuf {
+    with_suffix(path, ".encrypting")
+}
+
+fn wiping(path: &Path) -> PathBuf {
+    with_suffix(path, ".wiping")
+}
+
+/// True when the file is an ordinary, readable SQLite database.
+pub fn is_plain_database(path: &Path) -> bool {
+    let mut head = [0u8; 16];
+    fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && &head == PLAIN_HEADER
+}
+
+/// Overwrite a file with zeros, flush it to disk, then delete it. A missing file is fine.
+pub fn wipe_file(path: &Path) -> std::io::Result<()> {
+    let len = match fs::metadata(path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    {
+        let mut f = OpenOptions::new().write(true).open(path)?;
+        let zeros = vec![0u8; 1024 * 1024];
+        let mut left = len;
+        while left > 0 {
+            let n = left.min(zeros.len() as u64) as usize;
+            f.write_all(&zeros[..n])?;
+            left -= n as u64;
+        }
+        f.sync_all()?;
+    }
+    fs::remove_file(path)
+}
+
+fn wipe_with_journals(path: &Path) -> std::io::Result<()> {
+    for p in [with_suffix(path, "-wal"), with_suffix(path, "-shm"), with_suffix(path, "-journal"), path.to_path_buf()] {
+        wipe_file(&p)?;
+    }
+    Ok(())
+}
+
+fn io(e: std::io::Error) -> StoreError {
+    StoreError::Io(e.to_string())
+}
+
+/// Finish an encryption that was cut off, or start one for an unencrypted database.
+/// Does nothing for a database that is already encrypted (the usual case).
+#[instrument(skip_all, fields(path = %path.display()))]
+pub fn prepare(path: &Path, key: &DbKey) -> Result<()> {
+    let enc = encrypting(path);
+    let old = wiping(path);
+
+    // Cut off after step 4: only the old file is left to wipe.
+    if old.exists() && path.exists() && !enc.exists() {
+        info!("finishing the wipe of the old unencrypted database");
+        wipe_with_journals(&old).map_err(io)?;
+    }
+    // Cut off between steps 3 and 4.
+    if !path.exists() && enc.exists() && old.exists() {
+        info!("finishing the move of the encrypted copy");
+        fs::rename(&enc, path).map_err(io)?;
+        wipe_with_journals(&old).map_err(io)?;
+    }
+    // Cut off before step 3: the copy may be half done, start it again.
+    if enc.exists() {
+        wipe_with_journals(&enc).map_err(io)?;
+    }
+    if is_plain_database(path) {
+        encrypt_plain(path, key)?;
+    }
+    Ok(())
+}
+
+fn encrypt_plain(path: &Path, key: &DbKey) -> Result<()> {
+    let started = std::time::Instant::now();
+    let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    info!(bytes = size, "encrypting the existing database");
+    let enc = encrypting(path);
+    {
+        let plain = Connection::open(path)?;
+        plain.pragma_update(None, "journal_mode", "DELETE")?;
+        let version: u32 = plain.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let target = enc.to_string_lossy().replace('\'', "''");
+        plain.execute_batch(&format!("ATTACH DATABASE '{target}' AS encrypted KEY {}", key.sql_literal().as_str()))?;
+        plain.query_row("SELECT sqlcipher_export('encrypted')", [], |_| Ok(()))?;
+        plain.execute_batch(&format!("PRAGMA encrypted.user_version = {version}; DETACH DATABASE encrypted;"))?;
+    }
+    // Step 2: the copy must open with the key and hold the same tables.
+    {
+        let check = crate::Store::open_raw(&enc, key)?;
+        let tables: i64 = check.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+        let integrity: String = check.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        if integrity != "ok" || tables == 0 {
+            warn!(%integrity, tables, "encrypted copy failed its check; keeping the old file");
+            drop(check);
+            let _ = wipe_with_journals(&enc);
+            return Err(StoreError::Io(format!("encrypted copy failed its check: {integrity}")));
+        }
+    }
+    fs::OpenOptions::new().write(true).open(&enc).and_then(|f| f.sync_all()).map_err(io)?;
+    let old = wiping(path);
+    // The old journals are gone (journal_mode DELETE checkpointed and removed the WAL),
+    // but make sure no stray -wal is left that SQLite would pair with the new file.
+    for j in ["-wal", "-shm"] {
+        let p = with_suffix(path, j);
+        if p.exists() {
+            fs::rename(&p, with_suffix(&old, j)).map_err(io)?;
+        }
+    }
+    fs::rename(path, &old).map_err(io)?;
+    fs::rename(&enc, path).map_err(io)?;
+    wipe_with_journals(&old).map_err(io)?;
+    info!(ms = started.elapsed().as_millis() as u64, "database encrypted; old file overwritten and deleted");
+    Ok(())
+}

@@ -74,6 +74,32 @@ impl SecretStore for KeyringSecrets {
     }
 }
 
+/// The database key's slot in Windows Credential Manager (`rustle` / `database-key`).
+#[derive(Default)]
+pub struct KeyringKeySlot;
+
+impl KeyringKeySlot {
+    fn entry() -> Result<keyring::Entry, String> {
+        keyring::Entry::new(SERVICE, "database-key").map_err(|e| e.to_string())
+    }
+}
+
+impl rustle_storage::KeySlot for KeyringKeySlot {
+    fn load(&self) -> Result<Option<String>, String> {
+        match Self::entry()?.get_password() {
+            Ok(v) => Ok(Some(v)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn save(&self, value: &str) -> Result<(), String> {
+        Self::entry()?.set_password(value).map_err(|e| e.to_string())?;
+        debug!("database key slot saved");
+        Ok(())
+    }
+}
+
 /// In-memory store for tests and the demo mode.
 #[derive(Default)]
 pub struct MemorySecrets {

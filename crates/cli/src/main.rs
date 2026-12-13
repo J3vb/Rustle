@@ -13,8 +13,8 @@ use rustle_accounts::{
 use rustle_domain::{AccountId, AuthKind, FolderId, Provider, Security};
 use rustle_engine::fake::FakeBackend;
 use rustle_engine::{ImapBackend, MailBackend, SyncOptions, sync_account};
-use rustle_storage::Store;
 use rustle_storage::paths::AppPaths;
+use rustle_storage::{Store, StoreError, Vault};
 use rustle_telemetry::TelemetryOptions;
 
 #[derive(Parser)]
@@ -99,6 +99,26 @@ enum AccountsCmd {
     },
 }
 
+/// Open the encrypted database; asks for the unlock password when one is set.
+fn open_store(paths: &AppPaths) -> Result<Store> {
+    let slot = rustle_accounts::KeyringKeySlot;
+    let vault = Vault::new(&slot);
+    let key = match vault.open_without_password()? {
+        Some(key) => key,
+        None => {
+            let password = zeroize::Zeroizing::new(rpassword::prompt_password("Rustle unlock password: ")?);
+            vault.unlock(&password)?
+        }
+    };
+    match Store::open(paths.db_path(), &key) {
+        Err(StoreError::WrongKey) => bail!(
+            "the database at {} cannot be opened with the saved key; start the app to start fresh",
+            paths.db_path().display()
+        ),
+        r => r.context("opening database"),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let paths = AppPaths::resolve();
@@ -109,7 +129,7 @@ async fn main() -> Result<()> {
         ..Default::default()
     });
     let cli = Cli::parse();
-    let store = Store::open(paths.db_path()).context("opening database")?;
+    let store = open_store(&paths)?;
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecrets);
     let oauth_clients = OAuthClients::load_with_built_in(&paths.oauth_clients())?;
 
