@@ -103,6 +103,22 @@ The **Spam** button moves the selected messages to the Junk folder. Inside Junk 
 
 A 📎 in the list marks mail with a file attached. Click a file in the open message to save it to Downloads and open it; **Save as…** next to the name lets you pick the place and the name, and does not open it.
 
+## Original look and clean view
+
+A mail that was made as a web page (most newsletters, order confirmations and invoices) is shown the way its sender made it: its layout, colours, tables and pictures, on a light card under the header. The card scrolls by itself; the subject and the buttons stay at the top.
+
+Above the mail is a small switch: **Original** and **Clean**. **Clean** shows only the text, in your own font, text size and line spacing. The switch counts for that mail. Which of the two every mail starts in is a choice under Settings (**Mail look**).
+
+Good to know:
+
+- A mail that is plain text has no switch: there is only one way to show it.
+- The page can do nothing by itself. Scripts are taken out, it cannot load anything from the internet, and a click on a link goes to Rustle, which opens it in your browser.
+- Pictures from the web follow the same rule as in the clean view (see below). Tracking pixels are never loaded.
+- The page follows the text size of the window. Your font and line spacing only count in the clean view.
+- After a click inside the page, the keys (Delete, arrows, R) work again once you click in the message list.
+- While a menu or a window like Settings is open, the card is empty for that moment.
+- The original look uses the web view that comes with Windows (WebView2). If it is missing, Rustle says so above the mail and shows the clean view.
+
 ## Pictures from the web
 
 A sender can see that you opened a message when it loads pictures from the web, so Rustle waits. **Show pictures** loads them for that message; **Always show from …** also does it for all later mail from that sender. Pictures sent inside the mail always show. You can change this under Settings. Mail in Junk always asks first.
@@ -137,6 +153,7 @@ Open it with the **Settings** button at the top, or Ctrl+,. Every choice applies
 - **Check all folders**: every 1, 5, 15 or 30 minutes, or only when you press F5.
 - **New mail**: show a notification or not.
 - **Message list**: one row per conversation (the standard) or one row per mail.
+- **Mail look**: original look (the standard) or clean view, for mail that was made as a web page. Every mail also has its own switch.
 - **Pictures from the web**: ask first (the standard) or always show. **Forget trusted senders** empties the list of senders you chose "Always show" for.
 - **Unlock password**: set, change or remove the password Rustle asks for at start (see below).
 

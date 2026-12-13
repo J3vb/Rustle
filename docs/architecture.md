@@ -30,6 +30,7 @@
 | `rustle-protocol` | IMAP (`async-imap`), SMTP (`lettre`) and CalDAV (`reqwest` + `roxmltree`), password and OAuth login. | yes |
 | `rustle-engine` | Sync logic and the background runtime. `MailBackend` trait so tests use an in-memory fake server. | through protocol |
 | `rustle-cli` | Command-line front end: add accounts, sync, list mail, send a test message. | yes |
+| `rustle-webpane` | The system's web view (WebView2 through `wry`) as a part of a window, for mail in its original look. Windows only; elsewhere it says it is not there. | no (answers the page from memory) |
 | `rustle-app` | The GPUI desktop app. | through engine |
 
 ## Rules that keep it maintainable
@@ -109,6 +110,12 @@ The list groups per folder, in the UI state (`state.rs`): `messages` holds the r
 Search waits 150 ms after the last key (`view::SEARCH_DELAY`) and then runs on a background thread; a result that arrives after more typing is dropped (`search_round`). Enter searches at once. Recipient suggestions read the small `known_addresses` table (see Contacts).
 
 Opening a mail reads it from SQLite once and unpacks it once (`mime::open_mail`: text, pictures inside the mail, previews of attached pictures). The state keeps those pictures while the mail is open, so a web picture arriving does not read the mail again. This stays on the UI thread on purpose. Measured in a release build: reading a 12 MB mail takes about 10 ms, unpacking the MIME parts 1 ms, turning 2000 HTML paragraphs into lines 22 ms; a normal mail is a few ms in total.
+
+Mail in its original look has three parts.
+
+1. `protocol/src/original.rs` turns a mail's HTML into a page that can do nothing by itself (`safe_page`): scripts, frames, `<link>`, `<base>`, the mail's own `<meta>` lines and every `on…` attribute are taken out, and each picture address becomes `/pic?src=…`, an address inside the app. It also lists the pictures the page shows; pictures of at most 3 pixels or hidden by their style (tracking pixels) are not on that list.
+2. `crates/webpane` owns the web view. It is made with scripts off and without a profile, and it is never given the mail's HTML directly: it loads `http://rustle.localhost/mail`, and that request and every picture request are answered from memory by `answer()`. A picture that was not downloaded is answered with an empty picture. The page is sent with a strict `Content-Security-Policy` as a second lock (it also stands in the page itself); that policy is what stops styles, fonts and background pictures from the web. `going_to()` decides about every address the web view wants to open: only the mail's own page loads; a click on a link is sent to the app through a channel.
+3. `app/src/view/web.rs` decides what is on screen. Once per frame `sync_web` gives the web view the page and the pictures that are in `MailState::pictures` (so "ask before web pictures" and the Junk rule count here too), and the reading pane paints a card whose place the web view takes. The web view is a window of its own on top of everything GPUI draws, so it is hidden while a menu or dialog is open. It is started the first time a mail needs it, from a task and not inside a GPUI update, because making it lets window messages through. The view only knows the `WebPane` trait, so the tests use a pane that writes down what it was asked.
 
 Table rows in HTML mail (`protocol/src/rows.rs`): the text converter gives every table cell a line of its own, so an order line ("1", the dish, the price) took three lines. Before the conversion `join_short_rows` reads the HTML into a tree and moves the cells of a row into one cell when each of them is one short line of text (at most 48 characters a cell, 110 a row). Rows with a paragraph, a list, two lines in a cell or text next to a picture are page layout and stay as they were; a picture alone keeps its cell. Hidden cells stay hidden, and a row that uses a CSS class the mail hides somewhere is not touched. Only when a row was joined is the tree written back to HTML for the converter; other mail is converted from its own bytes as before.
 

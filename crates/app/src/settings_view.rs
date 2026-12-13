@@ -5,7 +5,9 @@ use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString, Window, actions, div, px,
 };
 
-use crate::settings::{BUNDLED_FONTS, LineSpacing, SYNC_CHOICES, SYSTEM_FONTS, Settings, TextSize, sync_label};
+use crate::settings::{
+    BUNDLED_FONTS, LineSpacing, MailLook, SYNC_CHOICES, SYSTEM_FONTS, Settings, TextSize, sync_label,
+};
 use crate::theme::{Theme, scaled};
 
 actions!(settings_view, [CloseSettings]);
@@ -221,6 +223,12 @@ impl Render for SettingsView {
             chip("conversations-off".into(), "One row per mail", !s.conversations)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.conversations = false, cx))),
         ];
+        let looks = vec![
+            chip("look-original-default".into(), "Original look", s.mail_look == MailLook::Original)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.mail_look = MailLook::Original, cx))),
+            chip("look-clean-default".into(), "Clean view", s.mail_look == MailLook::Clean)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.mail_look = MailLook::Clean, cx))),
+        ];
         let mut pictures = vec![
             chip("pictures-ask".into(), "Ask first", s.ask_before_web_pictures)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.ask_before_web_pictures = true, cx))),
@@ -354,6 +362,12 @@ impl Render for SettingsView {
                         "Message list",
                         "A conversation is a mail and its replies. Its row shows the newest; the arrow opens the rest.",
                         conversations,
+                    ))
+                    .child(row(
+                        "Mail look",
+                        "Original look shows a mail the way its sender made it, with its layout, colours and tables. \
+                         Clean view shows only the text, in your own font and size. Every mail has a switch as well.",
+                        looks,
                     ))
                     .child(row(
                         "Pictures from the web",

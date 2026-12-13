@@ -19,6 +19,7 @@ A fast email client for Windows. Built in Rust with [GPUI](https://www.gpui.rs/)
 - ⚡ **New mail in seconds**: with a Windows notification.
 - 💬 **Conversations**: a mail and its replies share one row.
 - 🪟 **Own window**: double-click a mail to read it in its own window.
+- 🎨 **Original look**: newsletters and order mails look the way the sender made them, or as clean text with one click.
 - ✍️ **Writing**: bold, italic, lists, Bcc, a signature per account, drafts that save themselves.
 - 📤 **Outbox**: mail waits and retries by itself when you are offline.
 - 🔎 **Search**: all your mail, with `from:`, `to:` and `subject:`.

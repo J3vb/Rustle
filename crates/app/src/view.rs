@@ -47,6 +47,9 @@ mod outbox;
 mod reader;
 mod reminders;
 mod sidebar;
+mod web;
+
+pub use web::WebMaker;
 
 actions!(
     rustle,
@@ -391,6 +394,13 @@ pub struct MailView {
     readers: Vec<(MessageId, gpui::WindowHandle<MailView>)>,
     /// In a one-mail window: the main window, to tell it when the mail was deleted or moved here.
     main: Option<gpui::WeakEntity<MailView>>,
+    /// Makes the web view that shows HTML mail in its original look. `None`: clean view only.
+    web_maker: Option<WebMaker>,
+    web: web::Web,
+    /// The mail the web view shows in this frame (the reading pane then draws no text for it).
+    web_shows: Option<MessageId>,
+    /// The look the user picked on the open mail itself; it counts for that mail only.
+    look_choice: Option<(MessageId, crate::settings::MailLook)>,
 }
 
 impl MailView {
@@ -509,6 +519,10 @@ impl MailView {
             reader: only.is_some(),
             readers: Vec::new(),
             main: None,
+            web_maker: None,
+            web: web::Web::default(),
+            web_shows: None,
+            look_choice: None,
         }
     }
 
@@ -931,6 +945,10 @@ impl MailView {
         let reminders_on = new.calendar_reminders && !self.settings.calendar_reminders;
         let week_numbers = new.calendar_week_numbers;
         self.calendar.update(cx, |c, cx| c.set_week_numbers(week_numbers, cx));
+        if new.mail_look != self.settings.mail_look {
+            // The new choice counts for the open mail too, whatever was picked on it.
+            self.look_choice = None;
+        }
         self.settings = new;
         if reminders_on {
             self.plan_reminders(cx);
@@ -2227,73 +2245,94 @@ impl MailView {
             format!("to {}", m.to.iter().map(|a| a.display().to_string()).collect::<Vec<_>>().join(", "))
         };
 
-        pane.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .px(px(28.))
-                .py(px(22.))
-                .child(
-                    div()
-                        .text_xl()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Theme::bright())
-                        .child(if m.subject.is_empty() { "(no subject)".to_string() } else { m.subject.clone() }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .text_sm()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .justify_center()
-                                .size(scaled(32.))
-                                .rounded(px(4.))
-                                .bg(gpui::rgb(0x3a3550))
-                                .text_color(gpui::rgb(0xc9b8ff))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(initials(&name)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(Theme::bright())
-                                                .child(name),
-                                        )
-                                        .child(div().text_color(Theme::muted()).child(email)),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap_1()
-                                        .text_xs()
-                                        .text_color(Theme::muted())
-                                        .child(format!("{to} · {account} ·"))
-                                        .child(div().font_family(Theme::mono_family()).child(format_date_long(m.date))),
-                                ),
-                        ),
-                )
-                .child(self.render_message_actions(m, cx))
-                .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
-                .children(self.render_thread_note(cx))
-                .child(self.render_body(m.id, cx)),
-        )
+        let head = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .px(px(28.))
+            .py(px(22.))
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Theme::bright())
+                    .child(if m.subject.is_empty() { "(no subject)".to_string() } else { m.subject.clone() }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .text_sm()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(scaled(32.))
+                            .rounded(px(4.))
+                            .bg(gpui::rgb(0x3a3550))
+                            .text_color(gpui::rgb(0xc9b8ff))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(initials(&name)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child(name),
+                                    )
+                                    .child(div().text_color(Theme::muted()).child(email)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(Theme::muted())
+                                    .child(format!("{to} · {account} ·"))
+                                    .child(div().font_family(Theme::mono_family()).child(format_date_long(m.date))),
+                            ),
+                    ),
+            )
+            .child(self.render_message_actions(m, cx))
+            .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
+            .children(self.render_thread_note(cx))
+            .child(self.render_body(m.id, cx));
+        if !self.shows_page(m.id) {
+            return pane.child(head);
+        }
+        // The original look: the header keeps its place at the top (it scrolls by itself
+        // when it is long) and the page of the mail fills the rest and scrolls in itself.
+        div()
+            .id("reading")
+            .debug_selector(|| "reading".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(
+                div()
+                    .id("reading-top")
+                    .debug_selector(|| "reading-top".into())
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .max_h(gpui::relative(0.6))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.reading_scroll)
+                    .child(head.pb(px(6.))),
+            )
+            .child(self.render_page_slot(m.id))
     }
 
     /// Under the buttons of a closed conversation: this is its newest mail, and the
@@ -2607,6 +2646,11 @@ impl MailView {
                         )
                     }),
             );
+        }
+        col = col.children(self.render_look_switch(id, cx));
+        if self.shows_page(id) {
+            // The web view draws the mail itself, under this.
+            return col;
         }
         if body.lines.is_empty() {
             return col.child(div().text_color(Theme::muted()).child("(this message has no text)"));
@@ -3325,6 +3369,7 @@ impl Render for MailView {
         if let Some(handle) = self.pending_focus.take() {
             window.focus(&handle, cx);
         }
+        self.sync_web(window, cx);
         self.sync_pictures();
         self.sync_pdfs(cx);
         self.fitted = self.layout.fit(f32::from(window.viewport_size().width));
@@ -8043,4 +8088,6 @@ mod tests {
         cx.simulate_keystrokes("down");
         view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
     }
+
+    mod web;
 }

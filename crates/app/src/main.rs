@@ -184,11 +184,15 @@ fn open_main(
     let engine = Engine::start(engine_cfg);
     engine.send(Command::SyncAll);
     let layout_file = LayoutFile(Some(paths.config_dir.join("layout.json")));
+    let web_maker = web_maker(paths.data_dir.join("webview"));
     cx.open_window(window_options("Rustle", 1280., 800., cx), |window, cx| {
         let view = cx.new(|cx| {
             let mut view = MailView::new(store, link::EngineLink::new(engine), logs, layout_file, cx);
             view.use_settings(settings_file, cx);
             view.use_security(security);
+            if let Some(maker) = web_maker {
+                view.use_web(maker, cx);
+            }
             view
         });
         window.focus(&view.read(cx).focus_handle_clone(), cx);
@@ -202,6 +206,20 @@ fn open_main(
         view
     })
     .detach_and_log_err(cx);
+}
+
+/// HTML mail in its original look needs the system's web view (WebView2), so it is there
+/// on Windows only. Set RUSTLE_NO_WEBVIEW=1 to turn it off: every mail is then shown in
+/// the clean view and no web view is ever started.
+fn web_maker(data_dir: std::path::PathBuf) -> Option<view::WebMaker> {
+    if !rustle_webpane::AVAILABLE || std::env::var_os("RUSTLE_NO_WEBVIEW").is_some() {
+        tracing::info!("original look of mail is off (no web view in this build, or RUSTLE_NO_WEBVIEW is set)");
+        return None;
+    }
+    Some(std::rc::Rc::new(move |window, links| {
+        let window = window.ok_or("this window has no handle for a web view")?;
+        rustle_webpane::system_pane(window, data_dir.clone(), links)
+    }))
 }
 
 /// Auto-update only for release builds on Windows (that is what GitHub Releases

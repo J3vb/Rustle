@@ -26,6 +26,7 @@ rustle-storage = { path = "crates/storage" }
 rustle-accounts = { path = "crates/accounts" }
 rustle-protocol = { path = "crates/protocol" }
 rustle-engine = { path = "crates/engine" }
+rustle-webpane = { path = "crates/webpane" }
 
 anyhow = "1"
 async-channel = "2.5"

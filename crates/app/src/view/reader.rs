@@ -53,7 +53,7 @@ impl MailView {
         let subject = if mail.subject.trim().is_empty() { "(no subject)" } else { mail.subject.trim() };
         let title: SharedString = format!("{subject} - Rustle").into();
         let (store, engine) = (self.state.store().clone(), self.engine.commands_only());
-        let (logs, settings) = (self.logs.clone(), self.settings.clone());
+        let (logs, settings, web_maker) = (self.logs.clone(), self.settings.clone(), self.web_maker());
         let bounds = Bounds::centered(None, size(px(900.), px(720.)), cx);
         // The window is made after this click is done, not in the middle of it.
         cx.spawn(async move |this, cx| {
@@ -65,7 +65,13 @@ impl MailView {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let view = cx.new(|cx| MailView::reader(store, engine, logs, message, settings, main, cx));
+                    let view = cx.new(|cx| {
+                        let mut view = MailView::reader(store, engine, logs, message, settings, main, cx);
+                        if let Some(maker) = web_maker {
+                            view.use_web(maker, cx);
+                        }
+                        view
+                    });
                     window.focus(&view.read(cx).focus_handle_clone(), cx);
                     // Closed with the X in the middle of a reply: the reply is kept as a draft.
                     let closing = view.downgrade();
@@ -110,6 +116,9 @@ impl MailView {
                 if let Some(compose) = &reader.compose {
                     let line_px = settings.line_spacing.line_px();
                     compose.update(cx, |v, cx| v.set_line_px(line_px, cx));
+                }
+                if settings.mail_look != reader.settings.mail_look {
+                    reader.look_choice = None;
                 }
                 reader.settings = settings;
                 cx.notify();
