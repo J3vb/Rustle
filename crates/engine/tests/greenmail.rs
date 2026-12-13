@@ -111,7 +111,7 @@ async fn full_engine_sync_over_real_imap() {
 
     let r = sync_account(&store, &ImapBackend, &creds, &account, &SyncOptions::default()).await.unwrap();
     assert_eq!(r.new_messages, 3);
-    assert!(r.folder_errors.is_empty(), "{:?}", r.folder_errors);
+    assert_eq!(r.folder_errors.len(), 0, "every folder synced");
 
     deliver(&user, "Message 3").await;
     wait_for_messages(&user, 4).await;
