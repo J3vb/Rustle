@@ -296,6 +296,22 @@ fn messages_listed_newest_first() {
     assert_eq!(list[0].to.len(), 1);
 }
 
+/// A mail in its own window is read by its id, wherever the list is.
+#[test]
+fn one_message_can_be_read_by_its_id_and_is_gone_when_deleted() {
+    let (store, _, inbox) = setup();
+    store.upsert_messages(inbox, &[msg(1, 100, false), msg(2, 300, true)]).unwrap();
+    let list = store.list_messages(inbox, 10, 0).unwrap();
+    for row in &list {
+        assert_eq!(store.message_summary(row.id).unwrap().as_ref(), Some(row), "the same as its row in the list");
+    }
+    assert_eq!(store.message_summary(list[0].id).unwrap().unwrap().folder_id, inbox);
+    assert_eq!(store.message_summary(MessageId(9_999)).unwrap(), None);
+    let old = list.iter().find(|m| m.uid == 1).unwrap().id;
+    store.delete_uids(inbox, &[1]).unwrap();
+    assert_eq!(store.message_summary(old).unwrap(), None);
+}
+
 #[test]
 fn upsert_messages_updates_existing_rows() {
     let (store, _, inbox) = setup();
