@@ -122,6 +122,7 @@ enum MenuItem {
     AccountSettings(AccountId),
     /// One place up (-1) or down (+1) in the folder list.
     StepFolder(FolderId, isize),
+    StepAccount(AccountId, isize),
 }
 const TITLE_BAR_H: f32 = 36.0;
 const STATUS_BAR_H: f32 = 24.0;
@@ -480,12 +481,7 @@ impl MailView {
             this.settings.calendar_mode = ev.0;
             this.settings_file.save(&this.settings);
         });
-        let mut state = MailState::new(store.clone());
-        state.collapsed = layout.collapsed.clone();
-        if layout.order != state.order {
-            state.order = layout.order.clone();
-            state.reload();
-        }
+        let state = MailState::arranged(store.clone(), layout.collapsed.clone(), layout.order.clone());
         Self {
             state,
             engine,
@@ -844,14 +840,17 @@ impl MailView {
         let trusted = self.state.store().picture_sender_count().unwrap_or(0);
         let lock = self.security.as_ref().map(Security::password_set);
         let own_folder_order = !self.state.order.folders.is_empty();
+        let own_account_order = !self.state.order.accounts.is_empty();
         let view = cx.new(|cx| {
             let mut view = SettingsView::new(settings, fonts, trusted, cx).with_lock(lock);
             view.own_folder_order = own_folder_order;
+            view.own_account_order = own_account_order;
             view
         });
         self._settings_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &SettingsEvent, cx| match ev {
             SettingsEvent::Changed(new) => this.apply_settings(new.clone(), cx),
             SettingsEvent::StandardFolderOrder => this.reset_folder_order(cx),
+            SettingsEvent::StandardAccountOrder => this.reset_account_order(cx),
             SettingsEvent::ForgetPictureSenders => {
                 match this.state.store().forget_picture_senders() {
                     Ok(n) => tracing::info!(senders = n, "always-show-pictures list emptied"),
@@ -1218,6 +1217,12 @@ impl MailView {
                 items.push((MenuItem::NewFolder(id, None), "menu-new-folder", "New folder…"));
                 items.push((MenuItem::SyncAccount(id), "menu-sync", "Sync now"));
                 items.push((MenuItem::AccountSettings(id), "menu-account", "Account and signature…"));
+                if self.state.can_step_account(id, -1) {
+                    items.push((MenuItem::StepAccount(id, -1), "menu-account-up", "Move up"));
+                }
+                if self.state.can_step_account(id, 1) {
+                    items.push((MenuItem::StepAccount(id, 1), "menu-account-down", "Move down"));
+                }
             }
         }
         items
@@ -1237,6 +1242,7 @@ impl MailView {
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
             MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
+            MenuItem::StepAccount(account, by) => self.step_account(account, by, cx),
             MenuItem::NewFolder(account, parent) => {
                 let parent = parent.and_then(|id| self.state.folder(id)).map(|f| (f.id, f.display_name()));
                 self.ask_folder(FolderAsk::New { account, parent }, cx);
@@ -4525,6 +4531,91 @@ mod tests {
         right_click(cx, "folder-INBOX/Jobs");
         assert!(drawn(cx, &["menu-folder-up", "menu-folder-down"]).is_empty());
         assert!(rec.take().is_empty());
+    }
+
+    fn account_names(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Vec<String> {
+        view.read_with(cx, |v, _| v.state.accounts.iter().map(|t| t.account.config.display_name.clone()).collect())
+    }
+
+    /// Jeroen, Dec 2026: "we also need to be able to move around which emails I want in which
+    /// orders. For example, if I want the Outlook email at the top, then I want to be able to do that."
+    #[gpui::test]
+    fn an_account_dragged_onto_another_takes_that_place_and_that_is_remembered(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("layout.json");
+        let (view, rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
+        rec.take();
+        assert_eq!(account_names(&view, cx), ["Home", "Work mail"]);
+        let tints = |view: &Entity<MailView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, _| {
+                (v.account_tint(rustle_domain::AccountId(1)), v.account_tint(rustle_domain::AccountId(2)))
+            })
+        };
+        let before = tints(&view, cx);
+
+        drag(cx, "account-2", "account-1");
+        assert_eq!(account_names(&view, cx), ["Work mail", "Home"]);
+        let top = |cx: &mut VisualTestContext, s: &'static str| f32::from(cx.debug_bounds(s).unwrap().top());
+        assert!(top(cx, "account-2") < top(cx, "account-1"), "and it is drawn that way");
+        assert!(top(cx, "folder-Work") < top(cx, "folder-INBOX"), "its folders came along");
+        assert_eq!(tints(&view, cx), before, "every account keeps its colour");
+        assert_eq!(drawn(cx, &["folder-INBOX", "folder-Work"]).len(), 2, "a drag closes nothing");
+        let selected = view
+            .read_with(cx, |v, _| v.state.selected_folder.and_then(|id| v.state.folder(id)).map(|f| f.path.clone()));
+        assert_eq!(selected.as_deref(), Some("INBOX"), "the open folder stays open");
+        assert_eq!(Layout::load(&file).order.accounts, ["work@example.com", "me@example.com"]);
+        assert!(rec.take().is_empty());
+
+        // A sync or a new folder reads the accounts again: the order stays.
+        view.update(cx, |v, cx| {
+            v.state.reload();
+            cx.notify();
+        });
+        assert_eq!(account_names(&view, cx), ["Work mail", "Home"]);
+
+        // Alt+↓ walks the list as it is on screen now: from Work down into Home.
+        click(cx, "folder-Work");
+        cx.simulate_keystrokes("alt-down");
+        let selected = view
+            .read_with(cx, |v, _| v.state.selected_folder.and_then(|id| v.state.folder(id)).map(|f| f.path.clone()));
+        assert_eq!(selected.as_deref(), Some("INBOX"));
+    }
+
+    #[gpui::test]
+    fn the_account_order_survives_a_restart_and_the_menu_and_settings_change_it(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("layout.json");
+        let mut layout = Layout::default();
+        layout.order.accounts = vec!["work@example.com".into(), "me@example.com".into()];
+        layout.save(&file);
+        let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
+        assert_eq!(account_names(&view, cx), ["Work mail", "Home"]);
+        let selected = view
+            .read_with(cx, |v, _| v.state.selected_folder.and_then(|id| v.state.folder(id)).map(|f| f.path.clone()));
+        assert_eq!(selected.as_deref(), Some("Work"), "Rustle opens on the Inbox of the account on top");
+
+        right_click(cx, "account-2");
+        assert_eq!(
+            drawn(cx, &["menu-account-up", "menu-account-down"]),
+            ["menu-account-down"],
+            "the first cannot go up"
+        );
+        pick(cx, "menu-account-down");
+        assert_eq!(account_names(&view, cx), ["Home", "Work mail"]);
+        right_click(cx, "account-2");
+        assert_eq!(
+            drawn(cx, &["menu-account-up", "menu-account-down"]),
+            ["menu-account-up"],
+            "the last cannot go down"
+        );
+        pick(cx, "menu-account-up");
+        assert_eq!(account_names(&view, cx), ["Work mail", "Home"]);
+
+        open_settings_dialog(&view, cx);
+        pick(cx, "account-order-standard");
+        assert_eq!(account_names(&view, cx), ["Home", "Work mail"]);
+        assert!(Layout::load(&file).order.accounts.is_empty());
+        assert_eq!(drawn(cx, &["account-order-standard", "account-order-is-standard"]), ["account-order-is-standard"]);
     }
 
     /// Jeroen, Dec 2026: "I see that they are syncing, but I think most of them are duplicates."

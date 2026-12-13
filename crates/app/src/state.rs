@@ -157,12 +157,19 @@ fn thread_key(m: &MessageSummary) -> i64 {
 }
 
 impl MailState {
+    #[cfg(test)]
     pub fn new(store: Store) -> Self {
+        Self::arranged(store, Collapsed::default(), Order::default())
+    }
+
+    /// Start with what the user closed and the order they chose, so the first folder
+    /// that opens is the Inbox of the account they put on top.
+    pub fn arranged(store: Store, collapsed: Collapsed, order: Order) -> Self {
         let mut s = Self {
             store,
             accounts: Vec::new(),
-            collapsed: Collapsed::default(),
-            order: Order::default(),
+            collapsed,
+            order,
             selected_folder: None,
             messages: Vec::new(),
             selected_message: None,
@@ -215,6 +222,8 @@ impl MailState {
                 AccountTree { account, folders, needs_sign_in }
             })
             .collect();
+        // Stable: accounts without a chosen place keep the order they were added in, after the others.
+        self.accounts.sort_by_key(|t| self.order.account_place(&t.account.config.email));
 
         let still_exists =
             self.selected_folder.is_some_and(|sel| self.accounts.iter().any(|t| t.folders.iter().any(|f| f.id == sel)));
@@ -762,6 +771,62 @@ impl MailState {
         if changed {
             info!("folder order back to standard");
             self.refresh_counts();
+        }
+        changed
+    }
+
+    fn account_emails(&self) -> Vec<String> {
+        self.accounts.iter().map(|t| t.account.config.email.clone()).collect()
+    }
+
+    fn email_of(&self, account: AccountId) -> Option<String> {
+        self.accounts.iter().find(|t| t.account.id == account).map(|t| t.account.config.email.clone())
+    }
+
+    /// After the account order changed: put the accounts in their new places. The open
+    /// folder and the message list stay as they are.
+    fn sort_accounts(&mut self) {
+        let order = &self.order;
+        self.accounts.sort_by_key(|t| order.account_place(&t.account.config.email));
+    }
+
+    /// Put the account `moved` on the place of `target` in the folder list.
+    pub fn move_account_onto(&mut self, moved: AccountId, target: AccountId) -> bool {
+        let (Some(from), Some(to)) = (self.email_of(moved), self.email_of(target)) else { return false };
+        let changed = self.order.move_account(&self.account_emails(), &from, &to);
+        if changed {
+            debug!(account = %moved, onto = %target, "account moved in the folder list");
+            self.sort_accounts();
+        }
+        changed
+    }
+
+    /// Can the account go one place up (-1) or down (+1)?
+    pub fn can_step_account(&self, account: AccountId, by: isize) -> bool {
+        self.accounts
+            .iter()
+            .position(|t| t.account.id == account)
+            .and_then(|at| usize::try_from(at as isize + by).ok())
+            .is_some_and(|at| at < self.accounts.len())
+    }
+
+    /// Move an account one place up (-1) or down (+1).
+    pub fn step_account(&mut self, account: AccountId, by: isize) -> bool {
+        let Some(email) = self.email_of(account) else { return false };
+        let changed = self.order.step_account(&self.account_emails(), &email, by);
+        if changed {
+            debug!(%account, by, "account moved one place in the folder list");
+            self.sort_accounts();
+        }
+        changed
+    }
+
+    /// Back to the order the accounts were added in.
+    pub fn reset_account_order(&mut self) -> bool {
+        let changed = self.order.reset_accounts();
+        if changed {
+            info!("account order back to standard");
+            self.accounts.sort_by_key(|t| t.account.id.0);
         }
         changed
     }

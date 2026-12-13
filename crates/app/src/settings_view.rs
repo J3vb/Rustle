@@ -23,6 +23,8 @@ pub enum SettingsEvent {
     Password(crate::lock::PasswordAsk),
     /// Forget the order the user gave the folders.
     StandardFolderOrder,
+    /// Forget the order the user gave the accounts.
+    StandardAccountOrder,
     Close,
 }
 
@@ -48,6 +50,8 @@ pub struct SettingsView {
     lock: Option<bool>,
     /// The folders are in an order the user chose.
     pub own_folder_order: bool,
+    /// The accounts are in an order the user chose.
+    pub own_account_order: bool,
     focus: FocusHandle,
 }
 
@@ -59,7 +63,15 @@ impl SettingsView {
         if !settings.font.is_empty() && !fonts.contains(&settings.font) {
             fonts.push(settings.font.clone());
         }
-        Self { settings, fonts, picture_senders, own_folder_order: false, lock: None, focus: cx.focus_handle() }
+        Self {
+            settings,
+            fonts,
+            picture_senders,
+            lock: None,
+            own_folder_order: false,
+            own_account_order: false,
+            focus: cx.focus_handle(),
+        }
     }
 
     pub fn with_lock(mut self, password_set: Option<bool>) -> Self {
@@ -77,6 +89,14 @@ impl SettingsView {
         if self.own_folder_order {
             self.own_folder_order = false;
             cx.emit(SettingsEvent::StandardFolderOrder);
+            cx.notify();
+        }
+    }
+
+    fn standard_account_order(&mut self, cx: &mut Context<Self>) {
+        if self.own_account_order {
+            self.own_account_order = false;
+            cx.emit(SettingsEvent::StandardAccountOrder);
             cx.notify();
         }
     }
@@ -188,6 +208,12 @@ impl Render for SettingsView {
                 .on_click(cx.listener(|t, _, _, cx| t.standard_folder_order(cx)))
         } else {
             chip("folder-order-is-standard".into(), "Standard order", true)
+        }];
+        let account_order = vec![if self.own_account_order {
+            chip("account-order-standard".into(), "Back to the standard order", false)
+                .on_click(cx.listener(|t, _, _, cx| t.standard_account_order(cx)))
+        } else {
+            chip("account-order-is-standard".into(), "Standard order", true)
         }];
         let conversations = vec![
             chip("conversations-on".into(), "One row per conversation", s.conversations)
@@ -311,6 +337,12 @@ impl Render for SettingsView {
                         "Week numbers",
                         "In the calendar: a number in front of each week of the month, and in the title of the week view.",
                         week_numbers,
+                    ))
+                    .child(row(
+                        "Account order",
+                        "Drag an account's name in the folder list onto another account to give it that place, or \
+                         right-click it and pick Move up or Move down. The standard order is the order you added them in.",
+                        account_order,
                     ))
                     .child(row(
                         "Folder order",

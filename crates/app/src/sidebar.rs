@@ -80,9 +80,55 @@ pub struct Order {
     /// Per place in the tree (mail address plus the path of the folder they sit in,
     /// empty for the top of the account): the folders there, in the chosen order.
     pub folders: BTreeMap<String, Vec<String>>,
+    /// The accounts (by mail address) in the chosen order. Empty: the order they were added in.
+    pub accounts: Vec<String>,
 }
 
 impl Order {
+    /// Put the account `moved` on the place of `target`. `on_screen` is the list of
+    /// accounts as it stands now. Says whether anything changed.
+    pub fn move_account(&mut self, on_screen: &[String], moved: &str, target: &str) -> bool {
+        let (Some(from), Some(to)) =
+            (on_screen.iter().position(|a| a == moved), on_screen.iter().position(|a| a == target))
+        else {
+            return false;
+        };
+        if from == to {
+            return false;
+        }
+        let mut accounts = on_screen.to_vec();
+        let account = accounts.remove(from);
+        accounts.insert(to, account);
+        self.accounts = accounts;
+        true
+    }
+
+    /// Move an account one place up (-1) or down (+1).
+    pub fn step_account(&mut self, on_screen: &[String], moved: &str, by: isize) -> bool {
+        let target = on_screen
+            .iter()
+            .position(|a| a == moved)
+            .and_then(|at| usize::try_from(at as isize + by).ok())
+            .and_then(|at| on_screen.get(at));
+        match target {
+            Some(target) => self.move_account(on_screen, moved, &target.clone()),
+            None => false,
+        }
+    }
+
+    /// Forget the chosen order of the accounts.
+    pub fn reset_accounts(&mut self) -> bool {
+        let had = !self.accounts.is_empty();
+        self.accounts.clear();
+        had
+    }
+
+    /// Where an account stands in the chosen order. Accounts the order does not know
+    /// (added later) come after the others.
+    pub fn account_place(&self, email: &str) -> usize {
+        self.accounts.iter().position(|a| a == email).unwrap_or(usize::MAX)
+    }
+
     /// Put the folder `moved` on the place of `target`. Both must sit in the same folder
     /// (or both at the top of the account); `folders` is the account's list as it is on
     /// screen. Says whether anything changed.
@@ -376,6 +422,38 @@ mod tests {
         assert!(order.reset_folders());
         assert!(!order.reset_folders(), "nothing left to forget");
         assert_eq!(paths(&arrange("me@example.com", tree(), &order)), paths(&standard));
+    }
+
+    /// Jeroen, Dec 2026: "if I want the Outlook email at the top, then I want to be able to do that."
+    #[test]
+    fn accounts_take_the_place_you_give_them() {
+        let on_screen = |order: &Order| {
+            let mut all =
+                vec!["home@example.com".to_string(), "gmail@example.com".into(), "outlook@example.com".into()];
+            // Stable: accounts the order does not know keep the order they were added in.
+            all.sort_by_key(|a| order.account_place(a));
+            all
+        };
+        let mut order = Order::default();
+        assert_eq!(on_screen(&order)[0], "home@example.com", "nothing chosen: as they were added");
+
+        assert!(order.move_account(&on_screen(&order), "outlook@example.com", "home@example.com"));
+        assert_eq!(on_screen(&order), ["outlook@example.com", "home@example.com", "gmail@example.com"]);
+        assert!(order.step_account(&on_screen(&order), "outlook@example.com", 1));
+        assert_eq!(on_screen(&order), ["home@example.com", "outlook@example.com", "gmail@example.com"]);
+        assert!(!order.step_account(&on_screen(&order), "home@example.com", -1), "already on top");
+        assert!(!order.step_account(&on_screen(&order), "gmail@example.com", 1), "already last");
+        assert!(!order.move_account(&on_screen(&order), "gmail@example.com", "gmail@example.com"));
+        assert!(!order.move_account(&on_screen(&order), "gmail@example.com", "gone@example.com"));
+
+        // An account added later is not in the saved order: it comes last.
+        assert_eq!(order.account_place("new@example.com"), usize::MAX);
+        let text = serde_json::to_string(&order).unwrap();
+        assert_eq!(serde_json::from_str::<Order>(&text).unwrap(), order);
+
+        assert!(order.reset_accounts());
+        assert!(!order.reset_accounts());
+        assert_eq!(on_screen(&order)[0], "home@example.com");
     }
 
     #[test]

@@ -85,6 +85,8 @@ Every folder has an icon in the colour of its kind (Inbox blue, Drafts purple, S
 
 Your own order: drag a folder onto a folder next to it and it takes that place (an orange line shows where it lands). Or right-click a folder and pick **Move up** or **Move down**. Subfolders move along with their folder. A folder can only change places with the folders next to it, not go into another folder. The order is Rustle's own: nothing changes on the mail server or in other mail programs. A folder made later comes after the ones you ordered. Settings, **Folder order**, brings the standard order back.
 
+Accounts work the same way: drag an account's name onto another account, or right-click it and pick **Move up** or **Move down**. Its folders come along and it keeps its colour. Rustle opens on the Inbox of the account on top. An account added later comes last. Settings, **Account order**, brings back the order you added them in.
+
 New folders are made on the mail server, so your other mail programs and your phone see them too. Renaming keeps the mail and the folders inside it. Deleting a folder asks first; the mail in it goes to Trash (or is deleted for good when the account has no Trash). Inbox, Sent, Drafts, Trash, Junk and Archive belong to the mail account and cannot be renamed or deleted here. A folder that still has folders inside it cannot be deleted.
 
 ## Spam
