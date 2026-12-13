@@ -47,6 +47,7 @@ struct State {
     no_modseq: bool,
     uid_lists: u32,
     flag_fetches: u32,
+    headers_fetched: u32,
     searches: u32,
     /// The server cannot report changes by itself (no IDLE).
     no_idle: bool,
@@ -242,6 +243,7 @@ impl FakeBackend {
 
     /// Deliver a message with a given full source.
     pub fn deliver_with_raw(&self, path: &str, subject: &str, from: &str, date: i64, raw: Vec<u8>) -> u32 {
+        let has_attachments = rustle_protocol::headers::parse(&raw).has_attachments;
         let mut st = self.state.lock().unwrap();
         let f = st.folders.get_mut(path).expect("no such fake folder");
         let uid = f.next_uid;
@@ -258,6 +260,7 @@ impl FakeBackend {
                 flags: Flags::default(),
                 size: 1024,
                 message_id_header: Some(format!("<{uid}.{date}@fake>")),
+                has_attachments,
             },
         );
         uid
@@ -360,6 +363,11 @@ impl FakeBackend {
         let work = (st.uid_lists, st.flag_fetches, st.searches);
         (st.uid_lists, st.flag_fetches, st.searches) = (0, 0, 0);
         work
+    }
+
+    /// How many message headers were asked for. Taking the number sets it back to zero.
+    pub fn take_headers_fetched(&self) -> u32 {
+        std::mem::take(&mut self.state.lock().unwrap().headers_fetched)
     }
 
     /// Behave like a server without IDLE: it never reports new mail by itself.
@@ -713,6 +721,7 @@ impl MailSession for FakeSession {
     }
 
     async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<MessageHeaders>, EngineError> {
+        self.state.lock().unwrap().headers_fetched += uids.len() as u32;
         self.with_selected(|f| uids.iter().filter_map(|u| f.messages.get(u).cloned()).collect())
     }
 
@@ -786,6 +795,7 @@ impl MailSession for FakeSession {
                 flags: Flags::from_imap(flags.iter().copied()),
                 size: raw.len() as u32,
                 message_id_header: h.message_id,
+                has_attachments: h.has_attachments,
             },
         );
         Ok(())

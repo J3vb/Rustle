@@ -403,6 +403,7 @@ fn fetch_to_headers(f: &Fetch) -> Option<MessageHeaders> {
         flags: flags_of(f),
         size: f.size.unwrap_or(0),
         message_id_header: parsed.message_id,
+        has_attachments: parsed.has_attachments,
     })
 }
 

@@ -52,6 +52,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | F | flag / unflag (all selected messages) |
 | Ctrl+C | copy text from the open message: drag with the mouse to mark text first (double-click marks a word, triple-click a line, Shift+click extends). With nothing marked it copies the whole message. |
 | Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good (asks first) |
+| A | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
 | Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Enter or ↓ goes to the results, Esc clears. |
 | Ctrl+, | settings |
@@ -59,6 +60,12 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+Q | quit |
 
 In Trash and Junk, the **Empty** button above the list deletes everything in the folder for good. It asks first.
+
+Spam: the **Spam** button moves the selected messages to the Junk folder. Inside Junk the button reads **Not spam** and moves them back to the Inbox. The Archive and Spam buttons only show when the account has such a folder.
+
+Attachments: a 📎 in the list marks mail with a file attached. Click a file in the open message to save it to Downloads and open it; **Save as…** next to the name lets you pick the place and the name, and does not open it.
+
+Pictures from the web: a sender can see that you opened a message when it loads pictures from the web, so Rustle waits. **Show pictures** loads them for that message; **Always show from …** also does it for all later mail from that sender. Pictures sent inside the mail always show. You can change this under Settings. Mail in Junk always asks first.
 
 Writing: click **Bcc** next to the Cc line to add people the other recipients do not see. Your own copy in Sent keeps the Bcc list.
 
@@ -77,6 +84,7 @@ Settings (the **Settings** button at the top, or Ctrl+,): every choice applies r
 - **Font**: the standard font, or one that is made to be easy to read. OpenDyslexic and Atkinson Hyperlegible come with Rustle; Verdana, Tahoma, Calibri, Comic Sans and Lexend are offered when your computer has them.
 - **Check all folders**: every 1, 5, 15 or 30 minutes, or only when you press F5.
 - **New mail**: show a notification or not.
+- **Pictures from the web**: ask first (the standard) or always show. **Forget trusted senders** empties the list of senders you chose "Always show" for.
 
 ## Updates
 

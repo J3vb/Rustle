@@ -456,3 +456,21 @@ fn the_engine_announces_new_mail_by_itself() {
     assert_eq!(inbox.total, 2);
     handle.shutdown();
 }
+
+#[tokio::test]
+#[ignore = "needs GreenMail"]
+async fn headers_from_a_real_server_say_which_mail_has_a_file() {
+    let user = unique_user();
+    deliver(&user, "Plain").await;
+    wait_for_messages(&user, 1).await;
+
+    let with_file = b"From: billing@localhost\r\nTo: me@localhost\r\nSubject: Invoice\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nSee attached\r\n--b\r\nContent-Type: application/pdf; name=\"inv.pdf\"\r\nContent-Disposition: attachment; filename=\"inv.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b--\r\n";
+    let mut c = ImapConnection::connect(&imap(), &user, &Credentials::Password(user.clone())).await.unwrap();
+    c.append("INBOX", with_file, &[]).await.unwrap();
+    c.examine("INBOX").await.unwrap();
+    let uids = c.all_uids().await.unwrap();
+    let headers = c.fetch_headers(&uids).await.unwrap();
+    c.logout().await;
+    let clips: Vec<(&str, bool)> = headers.iter().map(|h| (h.subject.as_str(), h.has_attachments)).collect();
+    assert_eq!(clips, [("Plain", false), ("Invoice", true)]);
+}

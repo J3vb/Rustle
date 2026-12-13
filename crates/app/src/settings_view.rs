@@ -17,6 +17,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 pub enum SettingsEvent {
     /// The user picked something; the new settings are in effect from now.
     Changed(Settings),
+    /// Empty the list of senders whose web pictures always show.
+    ForgetPictureSenders,
     Close,
 }
 
@@ -36,18 +38,26 @@ pub fn fonts_to_offer(cx: &App) -> Vec<String> {
 pub struct SettingsView {
     pub settings: Settings,
     fonts: Vec<String>,
+    /// How many senders are on the "always show pictures" list.
+    picture_senders: usize,
     focus: FocusHandle,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
 impl SettingsView {
-    pub fn new(settings: Settings, mut fonts: Vec<String>, cx: &mut Context<Self>) -> Self {
+    pub fn new(settings: Settings, mut fonts: Vec<String>, picture_senders: usize, cx: &mut Context<Self>) -> Self {
         // A font chosen earlier stays in the list, also when this computer does not have it (any more).
         if !settings.font.is_empty() && !fonts.contains(&settings.font) {
             fonts.push(settings.font.clone());
         }
-        Self { settings, fonts, focus: cx.focus_handle() }
+        Self { settings, fonts, picture_senders, focus: cx.focus_handle() }
+    }
+
+    fn forget_picture_senders(&mut self, cx: &mut Context<Self>) {
+        self.picture_senders = 0;
+        cx.emit(SettingsEvent::ForgetPictureSenders);
+        cx.notify();
     }
 
     fn change(&mut self, edit: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
@@ -140,6 +150,22 @@ impl Render for SettingsView {
             chip("notify-off".into(), "No notification", !s.notify_new_mail)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.notify_new_mail = false, cx))),
         ];
+        let mut pictures = vec![
+            chip("pictures-ask".into(), "Ask first", s.ask_before_web_pictures)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.ask_before_web_pictures = true, cx))),
+            chip("pictures-always".into(), "Always show", !s.ask_before_web_pictures)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.ask_before_web_pictures = false, cx))),
+        ];
+        if self.picture_senders > 0 {
+            let label = match self.picture_senders {
+                1 => "Forget 1 trusted sender".to_string(),
+                n => format!("Forget {n} trusted senders"),
+            };
+            pictures.push(
+                chip("pictures-forget".into(), label, false)
+                    .on_click(cx.listener(|t, _, _, cx| t.forget_picture_senders(cx))),
+            );
+        }
 
         let sample = div()
             .debug_selector(|| "settings-sample".into())
@@ -205,7 +231,13 @@ impl Render for SettingsView {
                         "New mail in the Inbox comes in by itself. This is how often every other folder is checked.",
                         intervals,
                     ))
-                    .child(row("New mail", "What happens when new mail arrives in an Inbox.", notices)),
+                    .child(row("New mail", "What happens when new mail arrives in an Inbox.", notices))
+                    .child(row(
+                        "Pictures from the web",
+                        "A sender can see that you opened a message when it loads pictures from the web. \
+                         Mail in Junk always asks first.",
+                        pictures,
+                    )),
             )
             .child(
                 div()
