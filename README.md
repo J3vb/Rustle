@@ -11,7 +11,7 @@
 
 A fast desktop email client for Windows, written in Rust with [GPUI](https://www.gpui.rs/) (the UI framework behind the Zed editor).
 
-Status: early but usable. Add Gmail, Outlook or any IMAP/SMTP account in the app. Read your mail with pictures and attachments, write, reply and forward, mark read or flagged, move, delete and search. See your Gmail, Outlook and CalDAV calendars by month (read-only for now). Spam filtering comes later.
+Status: early but usable. Add Gmail, Outlook or any IMAP/SMTP account in the app. Read your mail with pictures and attachments, write, reply and forward, mark read or flagged, move, delete and search. See your Gmail, Outlook and CalDAV calendars by month, and add, change or delete events. Spam filtering comes later.
 
 ## Try it
 

@@ -3,17 +3,22 @@
 
 use chrono::{Datelike, NaiveDate};
 use gpui::{
-    App, Context, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window, actions, div, prelude::FluentBuilder, px, rgb,
+    App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, actions, div,
+    prelude::FluentBuilder, px, rgb,
 };
 use rustle_calendar::DisplayZone;
 use rustle_domain::{Calendar, CalendarId};
 use rustle_storage::Store;
 
 use crate::calendar_state::{CalendarState, DayEvent};
+use crate::event_form::Target;
 use crate::theme::Theme;
 
-actions!(calendar, [DayLeft, DayRight, WeekUp, WeekDown, PrevMonth, NextMonth, Today]);
+actions!(calendar, [DayLeft, DayRight, WeekUp, WeekDown, PrevMonth, NextMonth, Today, NewEvent]);
+
+/// Asks the window to open the event dialog.
+pub struct OpenEventForm(pub Target);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some("CalendarView");
@@ -25,6 +30,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("pageup", PrevMonth, ctx),
         KeyBinding::new("pagedown", NextMonth, ctx),
         KeyBinding::new("t", Today, ctx),
+        KeyBinding::new("n", NewEvent, ctx),
     ]
 }
 
@@ -40,6 +46,8 @@ pub struct CalendarView {
     pub problems: Vec<String>,
     focus: FocusHandle,
 }
+
+impl EventEmitter<OpenEventForm> for CalendarView {}
 
 impl CalendarView {
     pub fn new(store: Store, cx: &mut Context<Self>) -> Self {
@@ -84,6 +92,24 @@ impl CalendarView {
     fn today(&mut self, _: &Today, _: &mut Window, cx: &mut Context<Self>) {
         self.state.go_today();
         cx.notify();
+    }
+
+    fn new_event(&mut self, _: &NewEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_new(cx);
+    }
+
+    /// New event on the chosen day, in the first calendar on screen.
+    pub fn open_new(&mut self, cx: &mut Context<Self>) {
+        let shown = self.state.calendars.iter().find(|c| !self.state.hidden.contains(&c.id));
+        if let Some(cal) = shown.or(self.state.calendars.first()) {
+            cx.emit(OpenEventForm(Target::New { day: self.state.selected, calendar: cal.id }));
+        }
+    }
+
+    pub fn open_existing(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(ev) = self.state.day(self.state.selected).get(ix).filter(|e| e.url.is_some()) {
+            cx.emit(OpenEventForm(Target::Existing(ev.clone())));
+        }
     }
 
     fn color_of(&self, id: CalendarId) -> Hsla {
@@ -277,7 +303,7 @@ impl CalendarView {
         }
     }
 
-    fn render_day_pane(&self) -> impl IntoElement {
+    fn render_day_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let day = self.state.selected;
         let mut col = div()
             .id("day-pane")
@@ -295,10 +321,23 @@ impl CalendarView {
             .text_sm()
             .child(
                 div()
-                    .debug_selector(|| "day-title".into())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(Theme::bright())
-                    .child(day.format("%A %-d %B").to_string()),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .debug_selector(|| "day-title".into())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Theme::bright())
+                            .child(day.format("%A %-d %B").to_string()),
+                    )
+                    .when(self.state.has_calendars(), |d| {
+                        d.child(
+                            nav_button("new-event", "+ New   N")
+                                .on_click(cx.listener(|this, _, _, cx| this.open_new(cx))),
+                        )
+                    }),
             );
         let events = self.state.day(day);
         if events.is_empty() {
@@ -316,9 +355,14 @@ impl CalendarView {
             let calendar = self.state.calendar(ev.calendar).map(|c: &Calendar| c.name.clone()).unwrap_or_default();
             let title = if o.summary.is_empty() { "(no title)".to_string() } else { o.summary.clone() };
             let mut item = div()
+                .id(("day-event", ix))
                 .debug_selector(move || format!("day-event-{ix}"))
                 .flex()
                 .gap_2()
+                .p_1()
+                .rounded(px(4.))
+                .when(ev.url.is_some(), |d| d.cursor_pointer().hover(|s| s.bg(Theme::hover())))
+                .on_click(cx.listener(move |this, _, _, cx| this.open_existing(ix, cx)))
                 .child(div().flex_none().w(px(3.)).rounded(px(2.)).bg(self.color_of(ev.calendar)))
                 .child({
                     let mut body = div()
@@ -390,12 +434,13 @@ impl Render for CalendarView {
             .on_action(cx.listener(Self::prev_month))
             .on_action(cx.listener(Self::next_month))
             .on_action(cx.listener(Self::today))
+            .on_action(cx.listener(Self::new_event))
             .flex()
             .flex_1()
             .min_h_0()
             .child(self.render_calendar_list(cx))
             .child(self.render_month(cx))
-            .child(self.render_day_pane())
+            .child(self.render_day_pane(cx))
     }
 }
 

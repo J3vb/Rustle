@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use rustle_accounts::{MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials, preset};
 use rustle_domain::{Account, AuthKind, FolderRole, Provider};
-use rustle_engine::calendar::{CALDAV, RETRY_MISSING_SECS, start_url, sync_calendars_at};
+use rustle_engine::calendar::{
+    CALDAV, EventDraft, RETRY_MISSING_SECS, delete_event, save_event, start_url, sync_calendars_at,
+};
 use rustle_engine::fake::FakeBackend;
 use rustle_engine::{Command, Engine, EngineConfig, Event, SyncOptions};
 use rustle_storage::Store;
@@ -188,5 +190,158 @@ fn engine_syncs_calendars_after_mail() {
     }
     assert!(matches!(seen[1], Event::SyncFinished { .. }), "mail first: {seen:?}");
     assert_eq!(seen.last(), Some(&Event::CalendarSynced { account: s.account.id, changed: true }));
+    handle.shutdown();
+}
+
+fn lunch(hour: u32) -> rustle_calendar::EventFields {
+    use chrono::TimeZone;
+    rustle_calendar::EventFields {
+        summary: "Lunch".into(),
+        location: "Cafe".into(),
+        description: "".into(),
+        when: rustle_calendar::When::Timed {
+            start: chrono::Utc.with_ymd_and_hms(2026, 12, 15, hour, 0, 0).unwrap(),
+            end: chrono::Utc.with_ymd_and_hms(2026, 12, 15, hour + 1, 0, 0).unwrap(),
+        },
+    }
+}
+
+impl Setup {
+    fn work_id(&self) -> rustle_domain::CalendarId {
+        self.store.list_calendars(self.account.id).unwrap().into_iter().find(|c| c.url == WORK).unwrap().id
+    }
+
+    async fn save(&self, draft: &EventDraft) -> Result<rustle_domain::AccountId, rustle_engine::EngineError> {
+        save_event(&self.store, &self.server, self.creds.as_ref(), draft).await
+    }
+}
+
+#[tokio::test]
+async fn new_event_goes_to_the_server_and_the_store() {
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.sync_at(1000).await;
+    let draft = EventDraft { calendar: s.work_id(), url: None, fields: lunch(11), change_times: true };
+    assert_eq!(s.save(&draft).await.unwrap(), s.account.id);
+
+    let files = s.server.event_files(WORK);
+    assert_eq!(files.len(), 1);
+    assert!(files[0].starts_with(WORK) && files[0].ends_with(".ics"), "{files:?}");
+    let on_server = s.server.event_file(WORK, &files[0]).unwrap();
+    assert!(on_server.contains("SUMMARY:Lunch") && on_server.contains("DTSTART:20261215T110000Z"), "{on_server}");
+    assert_eq!(s.work_events(), vec![on_server], "stored right away, no sync needed");
+
+    // The next sync sees the server's copy is the one we have: nothing to download.
+    let r = s.sync_at(1100).await.unwrap();
+    assert_eq!((r.fetched, r.removed), (0, 0));
+}
+
+#[tokio::test]
+async fn changing_an_event_keeps_what_the_form_does_not_show() {
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let url = "https://dav.example.org/cal/me/work/1.ics";
+    let original = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nSUMMARY:Standup\r\nDTSTART:20261214T090000Z\r\n\
+        DTEND:20261214T091500Z\r\nRRULE:FREQ=DAILY\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n\
+        END:VEVENT\r\nEND:VCALENDAR\r\n";
+    s.server.put_event(WORK, url, original);
+    s.sync_at(1000).await;
+    let mut fields = lunch(11);
+    fields.summary = "Daily standup".into();
+    let draft = EventDraft { calendar: s.work_id(), url: Some(url.into()), fields, change_times: false };
+    s.save(&draft).await.unwrap();
+
+    let on_server = s.server.event_file(WORK, url).unwrap();
+    assert!(on_server.contains("SUMMARY:Daily standup"), "{on_server}");
+    assert!(on_server.contains("RRULE:FREQ=DAILY") && on_server.contains("TRIGGER:-PT5M"), "{on_server}");
+    assert!(on_server.contains("DTSTART:20261214T090000Z"), "times kept for a repeating event: {on_server}");
+    assert_eq!(s.work_events(), vec![on_server]);
+}
+
+#[tokio::test]
+async fn an_event_changed_elsewhere_is_not_overwritten() {
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let url = "https://dav.example.org/cal/me/work/1.ics";
+    s.server.put_event(WORK, url, &ics("1", "Standup"));
+    s.sync_at(1000).await;
+    s.server.put_event(WORK, url, &ics("1", "Changed on the phone"));
+    let draft = EventDraft { calendar: s.work_id(), url: Some(url.into()), fields: lunch(11), change_times: true };
+    let err = s.save(&draft).await.unwrap_err();
+    assert!(err.to_string().contains("changed somewhere else"), "{err}");
+    assert!(s.server.event_file(WORK, url).unwrap().contains("Changed on the phone"));
+}
+
+#[tokio::test]
+async fn deleting_an_event_removes_it_everywhere() {
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let url = "https://dav.example.org/cal/me/work/1.ics";
+    s.server.put_event(WORK, url, &ics("1", "Standup"));
+    s.sync_at(1000).await;
+    delete_event(&s.store, &s.server, s.creds.as_ref(), s.work_id(), url).await.unwrap();
+    assert!(s.server.event_files(WORK).is_empty());
+    assert!(s.work_events().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_save_changes_nothing_locally() {
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.sync_at(1000).await;
+    s.server.fail_calendar_writes(true);
+    let draft = EventDraft { calendar: s.work_id(), url: None, fields: lunch(11), change_times: true };
+    assert!(s.save(&draft).await.is_err());
+    assert!(s.work_events().is_empty());
+    assert!(s.server.event_files(WORK).is_empty());
+}
+
+#[test]
+fn engine_saves_an_event_then_syncs_the_calendar() {
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(s.sync_at(1000));
+    let handle = Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+    });
+    let next = || {
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await })
+            .expect("event in time")
+            .unwrap()
+    };
+    handle.send(Command::SaveEvent(EventDraft {
+        calendar: s.work_id(),
+        url: None,
+        fields: lunch(11),
+        change_times: true,
+    }));
+    assert_eq!(next(), Event::EventSaved { account: s.account.id, deleted: false });
+    assert!(matches!(next(), Event::CalendarSynced { .. }));
+
+    s.server.fail_calendar_writes(true);
+    let url = s.server.event_files(WORK).remove(0);
+    handle.send(Command::DeleteEvent { calendar: s.work_id(), url });
+    match next() {
+        Event::EventFailed { error, needs_sign_in } => {
+            assert!(error.contains("500"), "{error}");
+            assert!(!needs_sign_in);
+        }
+        other => panic!("expected EventFailed, got {other:?}"),
+    }
+    assert_eq!(s.work_events().len(), 1, "still there after a failed delete");
     handle.shutdown();
 }

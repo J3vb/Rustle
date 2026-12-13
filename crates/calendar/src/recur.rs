@@ -17,6 +17,15 @@ pub enum DisplayZone {
 }
 
 impl DisplayZone {
+    /// A wall-clock time in this zone as UTC. `None` for a time that doesn't
+    /// exist (skipped by a daylight-saving jump); a doubled hour takes the first.
+    pub fn to_utc(&self, t: NaiveDateTime) -> Option<DateTime<Utc>> {
+        match self {
+            DisplayZone::Local => chrono::Local.from_local_datetime(&t).earliest().map(|d| d.with_timezone(&Utc)),
+            DisplayZone::Zone(z) => z.from_local_datetime(&t).earliest().map(|d| d.with_timezone(&Utc)),
+        }
+    }
+
     fn show(&self, t: DateTime<Utc>) -> NaiveDateTime {
         match self {
             DisplayZone::Local => t.with_timezone(&chrono::Local).naive_local(),

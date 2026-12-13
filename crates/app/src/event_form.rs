@@ -1,0 +1,410 @@
+//! The dialog to create, change or delete a calendar event.
+
+use chrono::NaiveDate;
+use gpui::prelude::*;
+use gpui::{
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString, Subscription,
+    Window, actions, div, px,
+};
+use rustle_calendar::DisplayZone;
+use rustle_domain::{Calendar, CalendarId};
+use rustle_engine::{Command, EventDraft};
+
+use crate::account_form::button;
+use crate::calendar_state::DayEvent;
+use crate::event_draft::{FormValues, now_in};
+use crate::input::{Changed, TextInput};
+use crate::textarea::TextArea;
+use crate::theme::Theme;
+
+actions!(event_form, [FocusNext, FocusPrev, Submit, Cancel]);
+
+pub fn key_bindings() -> Vec<KeyBinding> {
+    let ctx = Some("EventForm");
+    vec![
+        KeyBinding::new("tab", FocusNext, ctx),
+        KeyBinding::new("shift-tab", FocusPrev, ctx),
+        KeyBinding::new("enter", Submit, ctx),
+        KeyBinding::new("escape", Cancel, ctx),
+    ]
+}
+
+/// What the dialog opens on.
+#[derive(Debug, Clone)]
+pub enum Target {
+    New { day: NaiveDate, calendar: CalendarId },
+    Existing(DayEvent),
+}
+
+pub enum EventFormEvent {
+    Send(Box<Command>),
+    Close,
+}
+
+pub struct EventForm {
+    pub calendar: CalendarId,
+    calendars: Vec<Calendar>,
+    /// The stored event file being changed; `None` for a new event.
+    url: Option<String>,
+    /// A repeating event: only the text can change.
+    pub repeats: bool,
+    zone: DisplayZone,
+    today: NaiveDate,
+    title: Entity<TextInput>,
+    start_date: Entity<TextInput>,
+    start_time: Entity<TextInput>,
+    end_date: Entity<TextInput>,
+    end_time: Entity<TextInput>,
+    location: Entity<TextInput>,
+    notes: Entity<TextArea>,
+    pub all_day: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+    confirm_delete: bool,
+    focus: FocusHandle,
+    _subs: Vec<Subscription>,
+}
+
+impl EventEmitter<EventFormEvent> for EventForm {}
+
+impl EventForm {
+    pub fn new(
+        target: Target,
+        calendars: Vec<Calendar>,
+        zone: DisplayZone,
+        today: NaiveDate,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (calendar, url, repeats, values) = match &target {
+            Target::New { day, calendar } => (*calendar, None, false, FormValues::for_new(*day, now_in(&zone))),
+            Target::Existing(ev) => (ev.calendar, ev.url.clone(), ev.repeats, FormValues::for_event(&ev.occurrence)),
+        };
+        let input = |cx: &mut Context<Self>, placeholder: &'static str, tab: isize, text: &str| {
+            let text = text.to_string();
+            cx.new(|cx| {
+                let mut i = TextInput::new(placeholder, tab, cx);
+                i.set_text(text, cx);
+                i
+            })
+        };
+        let title = input(cx, "Title", 1, &values.title);
+        let start_date = input(cx, "dd/mm/yyyy", 2, &values.start_date);
+        let start_time = input(cx, "hh:mm", 3, &values.start_time);
+        let end_date = input(cx, "dd/mm/yyyy", 4, &values.end_date);
+        let end_time = input(cx, "hh:mm", 5, &values.end_time);
+        let location = input(cx, "Location (optional)", 6, &values.location);
+        let notes_text = values.notes.clone();
+        let notes = cx.new(|cx| {
+            let mut a = TextArea::new("Notes (optional)", 7, cx);
+            a.set_text(notes_text, 0, cx);
+            a
+        });
+        let mut subs = Vec::new();
+        for field in [&title, &start_date, &start_time, &end_date, &end_time, &location] {
+            subs.push(cx.subscribe(field, |this: &mut Self, _, _: &Changed, cx| {
+                this.error = None;
+                this.confirm_delete = false;
+                cx.notify();
+            }));
+        }
+        Self {
+            calendar,
+            calendars,
+            url,
+            repeats,
+            zone,
+            today,
+            title,
+            start_date,
+            start_time,
+            end_date,
+            end_time,
+            location,
+            notes,
+            all_day: values.all_day,
+            busy: false,
+            error: None,
+            confirm_delete: false,
+            focus: cx.focus_handle(),
+            _subs: subs,
+        }
+    }
+
+    pub fn is_new(&self) -> bool {
+        self.url.is_none()
+    }
+
+    pub fn first_field(&self, cx: &App) -> FocusHandle {
+        self.title.read(cx).focus_handle(cx)
+    }
+
+    pub fn values(&self, cx: &App) -> FormValues {
+        let t = |e: &Entity<TextInput>| e.read(cx).text().to_string();
+        FormValues {
+            title: t(&self.title),
+            start_date: t(&self.start_date),
+            start_time: t(&self.start_time),
+            end_date: t(&self.end_date),
+            end_time: t(&self.end_time),
+            all_day: self.all_day,
+            location: t(&self.location),
+            notes: self.notes.read(cx).text().to_string(),
+        }
+    }
+
+    pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.busy = false;
+        self.error = Some(error);
+        cx.notify();
+    }
+
+    pub fn set_all_day(&mut self, all_day: bool, cx: &mut Context<Self>) {
+        if !self.repeats {
+            self.all_day = all_day;
+            self.error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn set_calendar(&mut self, calendar: CalendarId, cx: &mut Context<Self>) {
+        if self.is_new() {
+            self.calendar = calendar;
+            cx.notify();
+        }
+    }
+
+    pub fn save(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        match self.values(cx).to_fields(&self.zone, self.today) {
+            Err(e) => self.set_error(e, cx),
+            Ok(fields) => {
+                self.busy = true;
+                self.error = None;
+                let draft =
+                    EventDraft { calendar: self.calendar, url: self.url.clone(), fields, change_times: !self.repeats };
+                tracing::info!(new = draft.url.is_none(), "event form: save");
+                cx.emit(EventFormEvent::Send(Box::new(Command::SaveEvent(draft))));
+                cx.notify();
+            }
+        }
+    }
+
+    /// First click asks to confirm, the second deletes.
+    pub fn delete(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = self.url.clone() else { return };
+        if self.busy {
+            return;
+        }
+        if !self.confirm_delete {
+            self.confirm_delete = true;
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        tracing::info!("event form: delete");
+        cx.emit(EventFormEvent::Send(Box::new(Command::DeleteEvent { calendar: self.calendar, url })));
+        cx.notify();
+    }
+
+    fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+        self.save(cx);
+    }
+
+    fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(EventFormEvent::Close);
+    }
+
+    fn focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_next(cx);
+    }
+
+    fn focus_prev(&mut self, _: &FocusPrev, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_prev(cx);
+    }
+
+    fn render_times(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.repeats {
+            let v = self.values(cx);
+            let when = if v.all_day {
+                format!("{} – {}", v.start_date, v.end_date)
+            } else {
+                format!("{} {} – {} {}", v.start_date, v.start_time, v.end_date, v.end_time)
+            };
+            return div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().font_family(Theme::mono_family()).text_xs().child(when))
+                .child(
+                    div()
+                        .debug_selector(|| "event-repeats".into())
+                        .text_xs()
+                        .text_color(Theme::muted())
+                        .child("This event repeats. Rustle changes its title, place and notes; change the times where you made it."),
+                );
+        }
+        let date_time = |date: &Entity<TextInput>, time: &Entity<TextInput>, all_day: bool| {
+            div()
+                .flex()
+                .gap_2()
+                .child(div().w(px(130.)).child(date.clone()))
+                .when(!all_day, |d| d.child(div().w(px(80.)).child(time.clone())))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .gap_4()
+                    .child(label("Starts", date_time(&self.start_date, &self.start_time, self.all_day)))
+                    .child(label("Ends", date_time(&self.end_date, &self.end_time, self.all_day))),
+            )
+            .child(
+                div()
+                    .id("event-all-day")
+                    .debug_selector(|| "event-all-day".into())
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(Theme::input_border())
+                            .when(self.all_day, |d| d.bg(Theme::accent()).border_color(Theme::accent())),
+                    )
+                    .child("All day")
+                    .on_click(cx.listener(|t, _, _, cx| {
+                        let next = !t.all_day;
+                        t.set_all_day(next, cx);
+                    })),
+            )
+    }
+}
+
+fn label(text: &'static str, field: impl IntoElement) -> impl IntoElement {
+    div().flex().flex_col().gap_1().text_xs().text_color(Theme::muted()).child(text).child(field)
+}
+
+impl Focusable for EventForm {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for EventForm {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let heading: SharedString = if self.is_new() { "New event".into() } else { "Edit event".into() };
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .px(px(20.))
+            .py(px(18.))
+            .text_sm()
+            .child(label("Title", self.title.clone()))
+            .child(self.render_times(cx))
+            .child(label("Location", self.location.clone()))
+            .child(label("Notes", div().h(px(90.)).child(self.notes.clone())));
+
+        if self.is_new() && self.calendars.len() > 1 {
+            let mut chips = div().flex().flex_wrap().gap(px(6.));
+            for (ix, cal) in self.calendars.iter().enumerate() {
+                let chosen = cal.id == self.calendar;
+                let id = cal.id;
+                chips = chips.child(
+                    div()
+                        .id(("event-calendar", ix))
+                        .debug_selector(move || format!("event-calendar-{ix}"))
+                        .h(px(26.))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.))
+                        .border_1()
+                        .text_xs()
+                        .cursor_pointer()
+                        .when(chosen, |d| {
+                            d.border_color(Theme::accent()).bg(Theme::accent_soft()).text_color(Theme::bright())
+                        })
+                        .when(!chosen, |d| {
+                            d.border_color(Theme::input_border())
+                                .text_color(Theme::muted())
+                                .hover(|s| s.bg(Theme::hover()))
+                        })
+                        .child(cal.name.clone())
+                        .on_click(cx.listener(move |t, _, _, cx| t.set_calendar(id, cx))),
+                );
+            }
+            body = body.child(label("Calendar", chips));
+        }
+
+        if self.busy {
+            body = body.child(
+                div()
+                    .debug_selector(|| "event-busy".into())
+                    .text_xs()
+                    .text_color(Theme::muted())
+                    .child("Sending to the calendar server…"),
+            );
+        }
+        if let Some(err) = &self.error {
+            body = body.child(
+                div().debug_selector(|| "event-error".into()).text_xs().text_color(Theme::error()).child(err.clone()),
+            );
+        }
+
+        let mut buttons =
+            div().flex().items_center().gap_2().px(px(20.)).py(px(14.)).border_t_1().border_color(Theme::border());
+        if !self.is_new() {
+            let text = if self.confirm_delete { "Click again to delete" } else { "Delete" };
+            buttons =
+                buttons.child(button("event-delete", text, false).on_click(cx.listener(|t, _, _, cx| t.delete(cx))));
+        }
+        buttons = buttons
+            .child(div().flex_1())
+            .child(
+                button("event-cancel", "Cancel", false)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(EventFormEvent::Close))),
+            )
+            .child(button("event-save", "Save", true).on_click(cx.listener(|t, _, _, cx| t.save(cx))));
+
+        div()
+            .id("event-form")
+            .debug_selector(|| "event-form".into())
+            .key_context("EventForm")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::focus_next))
+            .on_action(cx.listener(Self::focus_prev))
+            .w(px(460.))
+            .flex()
+            .flex_col()
+            .bg(Theme::bar())
+            .border_1()
+            .border_color(Theme::input_border())
+            .rounded(px(6.))
+            .shadow_lg()
+            .font_family(Theme::font_family())
+            .text_color(Theme::text())
+            .child(
+                div()
+                    .px(px(20.))
+                    .pt(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Theme::bright())
+                    .child(heading),
+            )
+            .child(body)
+            .child(buttons)
+    }
+}

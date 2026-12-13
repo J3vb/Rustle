@@ -5635,6 +5635,7 @@ dependencies = [
  "imagesize",
  "reqwest",
  "rustle-accounts",
+ "rustle-calendar",
  "rustle-domain",
  "rustle-protocol",
  "rustle-storage",

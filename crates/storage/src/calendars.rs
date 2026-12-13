@@ -129,6 +129,35 @@ impl Store {
         Ok(n)
     }
 
+    pub fn calendar(&self, id: CalendarId) -> Result<Option<Calendar>> {
+        let conn = self.conn();
+        let cal = conn
+            .query_row("SELECT id, account_id, url, name, color FROM calendars WHERE id = ?1", [id.0], read_calendar)
+            .optional()?;
+        Ok(cal)
+    }
+
+    /// One stored event file: (etag, ics).
+    pub fn calendar_object(&self, id: CalendarId, url: &str) -> Result<Option<(String, String)>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT etag, ics FROM calendar_objects WHERE calendar_id = ?1 AND url = ?2",
+                params![id.0, url],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// (URL, `.ics` text) of every event file in the calendar.
+    pub fn calendar_files(&self, id: CalendarId) -> Result<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT url, ics FROM calendar_objects WHERE calendar_id = ?1 ORDER BY id")?;
+        let rows = stmt.query_map([id.0], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     /// The `.ics` text of every event file in the calendar.
     pub fn calendar_objects(&self, id: CalendarId) -> Result<Vec<String>> {
         let conn = self.conn();

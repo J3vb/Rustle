@@ -29,8 +29,11 @@ async fn serve(routes: Vec<(&'static str, String)>) -> (String, Arc<Mutex<Vec<St
                 .find(|(prefix, _)| path.starts_with(prefix))
                 .map(|(_, b)| b.clone())
                 .unwrap_or_else(|| "{\"value\":[]}".into());
+            // A body like "!403" answers with that status instead.
+            let status = body.strip_prefix('!').map(|code| format!("{code} No")).unwrap_or_else(|| "200 OK".into());
+            let body = if status == "200 OK" { body } else { String::new() };
             let resp = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = sock.write_all(resp.as_bytes()).await;
@@ -93,4 +96,46 @@ async fn never_follows_a_next_link_to_another_server() {
     let err = g.list_calendars().await.unwrap_err();
     assert!(err.to_string().contains("another server"), "{err}");
     assert_eq!(seen.lock().unwrap().len(), 1, "the token never left for evil.example");
+}
+
+#[tokio::test]
+async fn creates_changes_and_deletes_events() {
+    let reply = r##"{"id":"new1","changeKey":"c2","subject":"Lunch","isAllDay":false,
+        "start":{"dateTime":"2026-12-15T11:00:00.0000000"},"end":{"dateTime":"2026-12-15T12:00:00.0000000"}}"##;
+    let (base, seen) =
+        serve(vec![("/v1.0/me/calendars/cal1/events", reply.to_string()), ("/v1.0/me/events/new1", reply.to_string())])
+            .await;
+    let g = GraphClient::new("tok", &base).unwrap();
+    let fields = rustle_calendar::EventFields {
+        summary: "Lunch".into(),
+        location: "".into(),
+        description: "".into(),
+        when: rustle_calendar::When::Timed {
+            start: Utc.with_ymd_and_hms(2026, 12, 15, 11, 0, 0).unwrap(),
+            end: Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap(),
+        },
+    };
+    let created = g.create_event(&format!("{base}/me/calendars/cal1"), &fields).await.unwrap();
+    assert_eq!(created.url, format!("{base}/me/events/new1"));
+    assert_eq!(created.etag, "c2");
+    assert!(created.ics.as_deref().unwrap().contains("SUMMARY:Lunch"));
+    g.update_event(&created.url, &fields, false).await.unwrap();
+    g.delete_event(&created.url).await.unwrap();
+    let heads = seen.lock().unwrap().clone();
+    let methods: Vec<&str> = heads.iter().map(|h| h.split_whitespace().next().unwrap_or("")).collect();
+    assert_eq!(methods, vec!["POST", "PATCH", "DELETE"]);
+    assert!(heads[0].contains("\"dateTime\":\"2026-12-15T11:00:00\""), "{}", heads[0]);
+    assert!(!heads[1].contains("dateTime"), "text-only change sends no times: {}", heads[1]);
+}
+
+#[tokio::test]
+async fn a_refused_change_says_read_only_and_a_refused_token_asks_to_sign_in() {
+    let (base, _) =
+        serve(vec![("/v1.0/me/events/shared", "!403".into()), ("/v1.0/me/events/expired", "!401".into())]).await;
+    let g = GraphClient::new("tok", &base).unwrap();
+    let err = g.delete_event(&format!("{base}/me/events/shared")).await.unwrap_err();
+    assert!(err.to_string().contains("read-only"), "{err}");
+    assert!(!err.is_auth());
+    let err = g.delete_event(&format!("{base}/me/events/expired")).await.unwrap_err();
+    assert!(err.is_auth(), "{err}");
 }

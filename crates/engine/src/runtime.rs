@@ -8,10 +8,13 @@ use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use rustle_accounts::{Authorizer, CredentialSource, SecretStore};
-use rustle_domain::{AccountConfig, AccountId, Flags, FolderId, FolderRole, MessageId, OutgoingDraft, Secret};
+use rustle_domain::{
+    AccountConfig, AccountId, CalendarId, Flags, FolderId, FolderRole, MessageId, OutgoingDraft, Secret,
+};
 use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
 
+use crate::EngineError;
 use crate::actions::{FlagChange, SessionPool};
 use crate::backend::MailBackend;
 use crate::setup::AccountSetup;
@@ -56,6 +59,12 @@ pub enum Command {
         message: MessageId,
         urls: Vec<String>,
     },
+    /// Create or change a calendar event.
+    SaveEvent(crate::calendar::EventDraft),
+    DeleteEvent {
+        calendar: CalendarId,
+        url: String,
+    },
     Shutdown,
 }
 
@@ -82,6 +91,8 @@ impl Command {
             Command::Move { messages, to } => format!("Move count={} to={to}", messages.len()),
             Command::Delete(messages) => format!("Delete count={}", messages.len()),
             Command::FetchImages { message, urls } => format!("FetchImages message={} count={}", message.0, urls.len()),
+            Command::SaveEvent(d) => format!("SaveEvent calendar={} new={}", d.calendar.0, d.url.is_none()),
+            Command::DeleteEvent { calendar, .. } => format!("DeleteEvent calendar={}", calendar.0),
             Command::Shutdown => "Shutdown".into(),
         }
     }
@@ -176,6 +187,16 @@ pub enum Event {
     /// Calendar sync failed. Mail is not affected.
     CalendarFailed {
         account: AccountId,
+        error: String,
+        needs_sign_in: bool,
+    },
+    /// An event was saved or deleted (on the server and in the store).
+    EventSaved {
+        account: AccountId,
+        deleted: bool,
+    },
+    /// Saving or deleting an event failed; nothing changed. `error` is for the user.
+    EventFailed {
         error: String,
         needs_sign_in: bool,
     },
@@ -417,6 +438,35 @@ impl Engine {
                         me.after_relocate(account, messages.len(), trash.into_iter().collect(), result).await;
                     });
                 }
+                Command::SaveEvent(draft) => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let cfg = &me.cfg;
+                        let result = crate::calendar::save_event(
+                            &cfg.store,
+                            cfg.backend.as_ref(),
+                            cfg.credentials.as_ref(),
+                            &draft,
+                        )
+                        .await;
+                        me.after_event_write(result, false).await;
+                    });
+                }
+                Command::DeleteEvent { calendar, url } => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let cfg = &me.cfg;
+                        let result = crate::calendar::delete_event(
+                            &cfg.store,
+                            cfg.backend.as_ref(),
+                            cfg.credentials.as_ref(),
+                            calendar,
+                            &url,
+                        )
+                        .await;
+                        me.after_event_write(result, true).await;
+                    });
+                }
                 Command::FetchImages { message, urls } => {
                     let me = self.clone();
                     tokio::spawn(async move {
@@ -519,6 +569,23 @@ impl Engine {
             secrets: self.cfg.secrets.as_ref(),
             authorizer: self.cfg.authorizer.as_ref(),
             credentials: self.cfg.credentials.as_ref(),
+        }
+    }
+
+    /// Tell the UI, then sync the calendar so it holds the server's copy.
+    async fn after_event_write(&self, result: Result<AccountId, EngineError>, deleted: bool) {
+        match result {
+            Ok(account) => {
+                let _ = self.events.send(Event::EventSaved { account, deleted }).await;
+                if let Some(ev) = self.sync_calendars(account).await {
+                    let _ = self.events.send(ev).await;
+                }
+            }
+            Err(e) => {
+                let needs_sign_in = e.is_auth();
+                warn!(error = %e, needs_sign_in, "event change failed");
+                let _ = self.events.send(Event::EventFailed { error: e.to_string(), needs_sign_in }).await;
+            }
         }
     }
 

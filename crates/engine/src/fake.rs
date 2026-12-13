@@ -55,6 +55,8 @@ struct FakeDav {
     /// The calendar home, found from any start URL. `None`: no calendar server.
     home: Option<String>,
     reject: bool,
+    fail_writes: bool,
+    writes: u32,
     calendars: BTreeMap<String, FakeCalendar>,
     next_etag: u32,
     lists: u32,
@@ -123,6 +125,28 @@ impl FakeBackend {
         let cal = st.dav.calendars.get_mut(calendar).expect("add_calendar first");
         cal.ctag += 1;
         cal.events.remove(file);
+    }
+
+    /// Saving or deleting events fails with a server error.
+    pub fn fail_calendar_writes(&self, fail: bool) {
+        self.state.lock().unwrap().dav.fail_writes = fail;
+    }
+
+    /// Events saved or deleted through Rustle.
+    pub fn calendar_writes(&self) -> u32 {
+        self.state.lock().unwrap().dav.writes
+    }
+
+    /// The event file on the fake server, if there is one.
+    pub fn event_file(&self, calendar: &str, file: &str) -> Option<String> {
+        let st = self.state.lock().unwrap();
+        st.dav.calendars.get(calendar).and_then(|c| c.events.get(file)).map(|(_, ics)| ics.clone())
+    }
+
+    /// The event files in a calendar on the fake server.
+    pub fn event_files(&self, calendar: &str) -> Vec<String> {
+        let st = self.state.lock().unwrap();
+        st.dav.calendars.get(calendar).map(|c| c.events.keys().cloned().collect()).unwrap_or_default()
     }
 
     /// (event lists asked for, event files downloaded)
@@ -463,6 +487,63 @@ impl DavSession for FakeBackend {
                 .collect();
             d.fetched += out.len() as u32;
             Ok(out)
+        })
+    }
+
+    async fn save_event(
+        &self,
+        calendar: &str,
+        existing: Option<&DavObject>,
+        fields: &rustle_calendar::EventFields,
+        change_times: bool,
+    ) -> Result<DavObject, EngineError> {
+        self.dav_state(|d| {
+            if d.fail_writes {
+                return Err(EngineError::Server("fake calendar server said 500".into()));
+            }
+            let now = chrono::Utc::now();
+            let cal = d.calendars.get_mut(calendar).ok_or_else(|| EngineError::Server("404".into()))?;
+            let (url, ics) = match existing {
+                Some(old) => {
+                    let current = cal.events.get(&old.url).map(|(etag, _)| etag);
+                    if current != Some(&old.etag) {
+                        return Err(EngineError::Server("this event was changed somewhere else".into()));
+                    }
+                    let ics = rustle_calendar::update_event_ics(
+                        old.ics.as_deref().unwrap_or_default(),
+                        fields,
+                        change_times,
+                        now,
+                    );
+                    (old.url.clone(), ics)
+                }
+                None => {
+                    let uid = crate::calendar::new_uid();
+                    (crate::calendar::event_url(calendar, &uid), rustle_calendar::new_event_ics(&uid, fields, now))
+                }
+            };
+            d.next_etag += 1;
+            d.writes += 1;
+            let etag = format!("\"{}\"", d.next_etag);
+            let cal = d.calendars.get_mut(calendar).expect("checked above");
+            cal.ctag += 1;
+            cal.events.insert(url.clone(), (etag.clone(), ics.clone()));
+            Ok(DavObject { url, etag, ics: Some(ics) })
+        })
+    }
+
+    async fn remove_event(&self, url: &str, _etag: &str) -> Result<(), EngineError> {
+        self.dav_state(|d| {
+            if d.fail_writes {
+                return Err(EngineError::Server("fake calendar server said 500".into()));
+            }
+            d.writes += 1;
+            for cal in d.calendars.values_mut() {
+                if cal.events.remove(url).is_some() {
+                    cal.ctag += 1;
+                }
+            }
+            Ok(())
         })
     }
 }

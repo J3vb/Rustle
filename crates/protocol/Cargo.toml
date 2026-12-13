@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 rustle-domain.workspace = true
 rustle-accounts.workspace = true
+rustle-calendar.workspace = true
 async-imap.workspace = true
 chrono.workspace = true
 futures.workspace = true
@@ -26,5 +27,4 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-rustle-calendar.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

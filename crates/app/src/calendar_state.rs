@@ -14,6 +14,17 @@ use tracing::warn;
 pub struct DayEvent {
     pub calendar: CalendarId,
     pub occurrence: Occurrence,
+    /// The stored event file it comes from (to change or delete it).
+    pub url: Option<String>,
+    /// Part of a repeating series: the form only changes its text.
+    pub repeats: bool,
+}
+
+/// Where an event (by calendar and UID) is stored, and whether it repeats.
+#[derive(Debug, Clone)]
+struct Source {
+    url: String,
+    repeats: bool,
 }
 
 pub struct CalendarState {
@@ -26,6 +37,7 @@ pub struct CalendarState {
     pub calendars: Vec<Calendar>,
     pub hidden: HashSet<CalendarId>,
     events: Vec<(CalendarId, VEvent)>,
+    sources: std::collections::HashMap<(CalendarId, String), Source>,
     /// Events by day for the six weeks on screen.
     by_day: BTreeMap<NaiveDate, Vec<DayEvent>>,
 }
@@ -50,6 +62,7 @@ impl CalendarState {
             calendars: Vec::new(),
             hidden: HashSet::new(),
             events: Vec::new(),
+            sources: Default::default(),
             by_day: BTreeMap::new(),
         };
         s.reload();
@@ -63,11 +76,19 @@ impl CalendarState {
             Vec::new()
         });
         self.events.clear();
+        self.sources.clear();
         for cal in &self.calendars {
-            match self.store.calendar_objects(cal.id) {
+            match self.store.calendar_files(cal.id) {
                 Ok(files) => {
-                    for ics in files {
-                        self.events.extend(rustle_calendar::parse(&ics).into_iter().map(|e| (cal.id, e)));
+                    for (url, ics) in files {
+                        let parsed = rustle_calendar::parse(&ics);
+                        let repeats = parsed
+                            .iter()
+                            .any(|e| e.rrule.is_some() || e.recurrence_id.is_some() || !e.rdates.is_empty());
+                        for e in &parsed {
+                            self.sources.insert((cal.id, e.uid.clone()), Source { url: url.clone(), repeats });
+                        }
+                        self.events.extend(parsed.into_iter().map(|e| (cal.id, e)));
                     }
                 }
                 Err(e) => warn!(calendar = cal.id.0, error = %e, "could not read events"),
@@ -104,7 +125,13 @@ impl CalendarState {
                 let last_moment = if occ.end > occ.start { occ.end - Duration::seconds(1) } else { occ.start };
                 let mut day = occ.start.date().max(first);
                 while day <= last_moment.date().min(last) {
-                    self.by_day.entry(day).or_default().push(DayEvent { calendar: cal, occurrence: occ.clone() });
+                    let source = self.sources.get(&(cal, occ.uid.clone()));
+                    self.by_day.entry(day).or_default().push(DayEvent {
+                        calendar: cal,
+                        occurrence: occ.clone(),
+                        url: source.map(|s| s.url.clone()),
+                        repeats: source.is_some_and(|s| s.repeats),
+                    });
                     day += Duration::days(1);
                 }
             }
@@ -158,6 +185,10 @@ impl CalendarState {
             self.hidden.insert(id);
         }
         self.refresh();
+    }
+
+    pub fn zone(&self) -> DisplayZone {
+        self.zone
     }
 
     pub fn has_calendars(&self) -> bool {
@@ -264,6 +295,12 @@ pub(crate) mod tests {
         assert_eq!(titles(d(2027, 1, 1)), vec!["Party"], "runs past midnight");
         assert_eq!(s.day(d(2026, 12, 7))[0].calendar, work);
         assert_eq!(s.day(d(2026, 12, 24))[0].calendar, home);
+        let standup = &s.day(d(2026, 12, 14))[0];
+        assert_eq!(standup.url.as_deref(), Some("https://x/work/1.ics"));
+        assert!(standup.repeats);
+        let holiday = &s.day(d(2026, 12, 24))[0];
+        assert_eq!(holiday.url.as_deref(), Some("https://x/home/2.ics"));
+        assert!(!holiday.repeats);
     }
 
     #[test]
