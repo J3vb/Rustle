@@ -17,6 +17,7 @@ mod input;
 mod installer;
 mod layout;
 mod link;
+mod notify;
 mod pdf;
 mod selection;
 mod state;
@@ -71,6 +72,7 @@ fn main() -> Result<()> {
         cx.bind_keys(textarea::key_bindings());
         cx.on_action(|_: &Quit, cx| cx.quit());
 
+        notify::identify(cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         cx.open_window(
             WindowOptions {
@@ -81,6 +83,7 @@ fn main() -> Result<()> {
             |window, cx| {
                 let view = cx.new(|cx| MailView::new(store, link::EngineLink::new(engine), logs, layout_file, cx));
                 window.focus(&view.read(cx).focus_handle_clone(), cx);
+                notify::open_on_click(window, &view, cx);
                 view
             },
         )
@@ -120,8 +123,14 @@ fn real_setup(paths: &AppPaths) -> Result<(Store, EngineConfig)> {
         secrets,
         authorizer: Arc::new(BrowserAuthorizer::new(oauth).with_config_path(paths.oauth_clients())),
         sync_interval: Some(Duration::from_secs(5 * 60)),
-        sync_options: SyncOptions::default(),
+        sync_options: SyncOptions {
+            // RUSTLE_FULL_SYNC=1: compare every folder on every sync, as a way out if a folder ever looks stale.
+            skip_unchanged: std::env::var_os("RUSTLE_FULL_SYNC").is_none(),
+            ..Default::default()
+        },
         updates: update_config(paths),
+        // RUSTLE_NO_WATCH=1: no open connection per Inbox; new mail then only comes with the timed sync.
+        watch: std::env::var_os("RUSTLE_NO_WATCH").is_none().then(rustle_engine::WatchOptions::default),
     };
     Ok((store, cfg))
 }
@@ -143,6 +152,7 @@ fn demo_setup() -> Result<(Store, EngineConfig)> {
         sync_interval: Some(Duration::from_secs(30)),
         sync_options: SyncOptions::default(),
         updates: None,
+        watch: Some(rustle_engine::WatchOptions::default()),
     };
     Ok((store, cfg))
 }

@@ -14,12 +14,14 @@ pub mod search;
 pub mod setup;
 pub mod sync;
 pub mod update;
+pub mod watch;
 
 pub use actions::{BulkFlagReport, FlagChange, MAX_ATTACHMENTS, SessionPool};
 pub use backend::{ImapBackend, MailBackend, MailSession};
 pub use calendar::EventDraft;
 pub use runtime::{Command, Engine, EngineConfig, EngineHandle, Event};
 pub use sync::{OlderReport, SyncOptions, SyncReport, load_older, sync_account};
+pub use watch::WatchOptions;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {

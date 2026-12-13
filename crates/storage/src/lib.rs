@@ -275,6 +275,51 @@ impl Store {
             .unwrap_or(0))
     }
 
+    /// What the server said about the folder at its last full sync, if nothing here changed since.
+    pub fn sync_mark(&self, folder: FolderId) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT sync_mark FROM folders WHERE id = ?1", [folder.0], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_sync_mark(&self, folder: FolderId, mark: Option<&str>) -> Result<()> {
+        self.conn().execute("UPDATE folders SET sync_mark = ?2 WHERE id = ?1", params![folder.0, mark])?;
+        Ok(())
+    }
+
+    /// Make "read" and "flagged" of the folder's mail match the server's lists of
+    /// unread and flagged UIDs. Other flags stay. Returns how many messages changed.
+    pub fn apply_unseen_and_flagged(&self, folder: FolderId, unseen: &[u32], flagged: &[u32]) -> Result<usize> {
+        let unseen: std::collections::HashSet<u32> = unseen.iter().copied().collect();
+        let flagged: std::collections::HashSet<u32> = flagged.iter().copied().collect();
+        let rows: Vec<(u32, i64)> = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare("SELECT uid, flags FROM messages WHERE folder_id = ?1")?;
+            stmt.query_map([folder.0], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        let changes: Vec<(u32, Flags)> = rows
+            .into_iter()
+            .filter_map(|(uid, bits)| {
+                let old = Flags::from_bits(bits);
+                let new = Flags { seen: !unseen.contains(&uid), flagged: flagged.contains(&uid), ..old };
+                (new != old).then_some((uid, new))
+            })
+            .collect();
+        if changes.is_empty() { Ok(0) } else { self.update_flags(folder, &changes) }
+    }
+
+    /// Has a sync of this folder ever finished? False while its first sync is still to come or running.
+    pub fn folder_was_synced(&self, folder: FolderId) -> Result<bool> {
+        let at: Option<i64> = self
+            .conn()
+            .query_row("SELECT last_synced FROM folders WHERE id = ?1", [folder.0], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(folder.to_string()))?;
+        Ok(at.is_some())
+    }
+
     pub fn mark_folder_synced(&self, folder: FolderId) -> Result<()> {
         self.conn().execute("UPDATE folders SET last_synced = unixepoch() WHERE id = ?1", [folder.0])?;
         Ok(())
@@ -283,10 +328,13 @@ impl Store {
     // ---- messages ----
 
     /// Insert or update message headers in one transaction.
-    pub fn upsert_messages(&self, folder: FolderId, msgs: &[MessageHeaders]) -> Result<()> {
+    /// Returns the messages that were not in the folder before, as (UID, id).
+    pub fn upsert_messages(&self, folder: FolderId, msgs: &[MessageHeaders]) -> Result<Vec<(u32, MessageId)>> {
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
+        let mut added = Vec::new();
         {
+            let mut known = tx.prepare("SELECT 1 FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
             let mut stmt = tx.prepare(
                 "INSERT INTO messages (folder_id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -297,6 +345,7 @@ impl Store {
                     message_id_header = excluded.message_id_header",
             )?;
             for m in msgs {
+                let is_new = !known.exists(params![folder.0, m.uid as i64])?;
                 let to_json = serde_json::to_string(&m.to).unwrap_or_else(|_| "[]".into());
                 stmt.execute(params![
                     folder.0,
@@ -310,10 +359,13 @@ impl Store {
                     m.size as i64,
                     m.message_id_header,
                 ])?;
+                if is_new {
+                    added.push((m.uid, MessageId(tx.last_insert_rowid())));
+                }
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(added)
     }
 
     /// Update flags for existing messages. Unknown UIDs are ignored.

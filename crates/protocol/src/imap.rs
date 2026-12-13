@@ -46,13 +46,44 @@ pub struct RemoteFolderStatus {
     pub uid_validity: u32,
     pub uid_next: Option<u32>,
     pub exists: u32,
+    /// A number the server raises on every change in the folder, flags included.
+    /// Only servers with CONDSTORE send it.
+    pub highest_modseq: Option<u64>,
+}
+
+impl RemoteFolderStatus {
+    fn of(mb: &async_imap::types::Mailbox) -> Self {
+        Self {
+            uid_validity: mb.uid_validity.unwrap_or(0),
+            uid_next: mb.uid_next,
+            exists: mb.exists,
+            highest_modseq: mb.highest_modseq,
+        }
+    }
+
+    /// A short text that stays the same as long as no mail came or went. With
+    /// `highest_modseq` it also covers flags. `None`: this server gives too little to tell.
+    pub fn mark(&self) -> Option<String> {
+        let next = self.uid_next?;
+        let modseq = self.highest_modseq.map_or("-".to_string(), |m| m.to_string());
+        Some(format!("{}:{next}:{}:{modseq}", self.uid_validity, self.exists))
+    }
 }
 
 pub struct ImapConnection {
     session: async_imap::Session<IdleTimeout<MaybeTls>>,
     host: String,
-    /// (MOVE, UIDPLUS) support, asked once per connection.
-    caps: Option<(bool, bool)>,
+    /// (MOVE, UIDPLUS, IDLE) support, asked once per connection.
+    caps: Option<(bool, bool, bool)>,
+}
+
+/// How a wait for news ([`ImapConnection::idle`]) ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleEnd {
+    /// The server said something changed in the open folder.
+    Changed,
+    /// Nothing happened for the whole wait.
+    Quiet,
 }
 
 struct XOAuth2(String);
@@ -152,8 +183,7 @@ impl ImapConnection {
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn examine(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
         let mb = self.session.examine(path).await?;
-        let status =
-            RemoteFolderStatus { uid_validity: mb.uid_validity.unwrap_or(0), uid_next: mb.uid_next, exists: mb.exists };
+        let status = RemoteFolderStatus::of(&mb);
         debug!(?status, "examined");
         Ok(status)
     }
@@ -161,6 +191,13 @@ impl ImapConnection {
     /// All UIDs in the selected folder, sorted.
     pub async fn all_uids(&mut self) -> Result<Vec<u32>, ProtocolError> {
         let mut uids: Vec<u32> = self.session.uid_search("ALL").await?.into_iter().collect();
+        uids.sort_unstable();
+        Ok(uids)
+    }
+
+    /// UIDs in the selected folder that match a simple search key such as `UNSEEN` or `FLAGGED`, sorted.
+    pub async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, ProtocolError> {
+        let mut uids: Vec<u32> = self.session.uid_search(key).await?.into_iter().collect();
         uids.sort_unstable();
         Ok(uids)
     }
@@ -198,7 +235,7 @@ impl ImapConnection {
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
         let mb = self.session.select(path).await?;
-        Ok(RemoteFolderStatus { uid_validity: mb.uid_validity.unwrap_or(0), uid_next: mb.uid_next, exists: mb.exists })
+        Ok(RemoteFolderStatus::of(&mb))
     }
 
     /// The full source of one message in the selected folder, without marking it read.
@@ -231,15 +268,48 @@ impl ImapConnection {
         Ok(())
     }
 
-    async fn caps(&mut self) -> Result<(bool, bool), ProtocolError> {
+    async fn caps(&mut self) -> Result<(bool, bool, bool), ProtocolError> {
         if let Some(c) = self.caps {
             return Ok(c);
         }
         let caps = self.session.capabilities().await?;
-        let c = (caps.has_str("MOVE"), caps.has_str("UIDPLUS"));
-        debug!(r#move = c.0, uidplus = c.1, "server capabilities");
+        let c = (caps.has_str("MOVE"), caps.has_str("UIDPLUS"), caps.has_str("IDLE"));
+        debug!(r#move = c.0, uidplus = c.1, idle = c.2, "server capabilities");
         self.caps = Some(c);
         Ok(c)
+    }
+
+    /// Can this server tell us about new mail by itself (IMAP IDLE)?
+    pub async fn can_idle(&mut self) -> Result<bool, ProtocolError> {
+        Ok(self.caps().await?.2)
+    }
+
+    /// Wait until the server reports a change in the open folder, for at most `max`.
+    ///
+    /// Open the folder first (`examine`). An error means the connection is gone;
+    /// it cannot be used again, which is why this takes the connection and hands it back.
+    #[instrument(skip(self), fields(host = %self.host))]
+    pub async fn idle(self, max: Duration) -> Result<(Self, IdleEnd), ProtocolError> {
+        let Self { session, host, caps } = self;
+        let mut handle = session.idle();
+        handle.init().await?;
+        // While waiting the server is meant to be silent, far longer than in a normal command.
+        let normal = handle.as_mut().read_limit();
+        handle.as_mut().set_read_limit(max + normal);
+        let outcome = {
+            // `_stop` has to live as long as the wait: dropping it ends the wait.
+            let (wait, _stop) = handle.wait_with_timeout(max);
+            tokio::time::timeout(max, wait).await
+        };
+        handle.as_mut().set_read_limit(normal);
+        let end = match outcome {
+            Ok(Ok(async_imap::extensions::idle::IdleResponse::NewData(_))) => IdleEnd::Changed,
+            Ok(Ok(_)) | Err(_) => IdleEnd::Quiet,
+            Ok(Err(e)) => return Err(e.into()),
+        };
+        let session = handle.done().await?;
+        debug!(?end, "wait for news ended");
+        Ok((Self { session, host, caps }, end))
     }
 
     /// Move messages from the selected folder to `dest`. Uses MOVE when the
@@ -249,7 +319,7 @@ impl ImapConnection {
         if uids.is_empty() {
             return Ok(());
         }
-        let (has_move, _) = self.caps().await?;
+        let (has_move, _, _) = self.caps().await?;
         for chunk in uids.chunks(500) {
             let set = uidset::format(chunk);
             if has_move {
@@ -269,7 +339,7 @@ impl ImapConnection {
         if uids.is_empty() {
             return Ok(());
         }
-        let (_, uidplus) = self.caps().await?;
+        let (_, uidplus, _) = self.caps().await?;
         let set = uidset::format(uids);
         let _: Vec<Fetch> = self.session.uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect().await?;
         if uidplus {
@@ -445,6 +515,100 @@ mod tests {
         let server = quiet_server(Some("* OK ready\r\n"), Some("NO [AUTHENTICATIONFAILED] wrong password")).await;
         let err = connect_quickly(&server).await;
         assert!(err.is_auth(), "{err}");
+    }
+
+    /// What the fake server does once the client is waiting for news (IDLE).
+    #[derive(Clone, Copy)]
+    enum WhileWaiting {
+        /// A new message arrives.
+        NewMail,
+        /// Only "still here" lines, as Dovecot sends them.
+        KeepAlive,
+        /// The line goes dead: no more answers at all.
+        Dead,
+    }
+
+    /// A fake server that speaks just enough IMAP to log in, open INBOX and wait for news.
+    async fn waiting_server(mode: WhileWaiting) -> ServerConfig {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut lines = BufReader::new(read).lines();
+            write.write_all(b"* OK ready\r\n").await.unwrap();
+            let mut idle_tag = String::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let mut words = line.split(' ');
+                let tag = words.next().unwrap_or_default().to_string();
+                let reply = match words.next().unwrap_or_default().to_ascii_uppercase().as_str() {
+                    "LOGIN" => format!("{tag} OK logged in\r\n"),
+                    "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK done\r\n"),
+                    "EXAMINE" => format!(
+                        "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 2] ok\r\n{tag} OK [READ-ONLY] done\r\n"
+                    ),
+                    "IDLE" => {
+                        idle_tag = tag;
+                        match mode {
+                            WhileWaiting::NewMail => "+ idling\r\n* 2 EXISTS\r\n".to_string(),
+                            WhileWaiting::KeepAlive => "+ idling\r\n* OK Still here\r\n".to_string(),
+                            WhileWaiting::Dead => {
+                                write.write_all(b"+ idling\r\n").await.unwrap();
+                                std::future::pending::<()>().await;
+                                unreachable!()
+                            }
+                        }
+                    }
+                    _ if tag.eq_ignore_ascii_case("DONE") => format!("{idle_tag} OK idle ended\r\n"),
+                    other => format!("{tag} BAD unknown command {other}\r\n"),
+                };
+                write.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain }
+    }
+
+    async fn waiting_connection(mode: WhileWaiting) -> ImapConnection {
+        let server = waiting_server(mode).await;
+        let creds = Credentials::Password("pw".into());
+        let limit = Duration::from_millis(300);
+        let mut conn = ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, limit).await.unwrap();
+        assert!(conn.can_idle().await.unwrap());
+        conn.examine("INBOX").await.unwrap();
+        conn
+    }
+
+    #[tokio::test]
+    async fn waiting_for_news_ends_when_mail_arrives_and_the_connection_still_works() {
+        let conn = waiting_connection(WhileWaiting::NewMail).await;
+        let (mut conn, end) = conn.idle(Duration::from_secs(20)).await.unwrap();
+        assert_eq!(end, IdleEnd::Changed);
+        assert_eq!(conn.examine("INBOX").await.unwrap().uid_validity, 7);
+    }
+
+    /// The wait is far longer than the normal "server went silent" limit (300 ms here),
+    /// and "still here" lines are not news.
+    #[tokio::test]
+    async fn a_quiet_wait_ends_by_itself_and_the_connection_still_works() {
+        let conn = waiting_connection(WhileWaiting::KeepAlive).await;
+        let started = std::time::Instant::now();
+        let (mut conn, end) = conn.idle(Duration::from_millis(900)).await.unwrap();
+        assert_eq!(end, IdleEnd::Quiet);
+        assert!(started.elapsed() >= Duration::from_millis(900), "the wait ended early");
+        assert_eq!(conn.examine("INBOX").await.unwrap().exists, 1);
+    }
+
+    /// A line that died while waiting (sleeping laptop, dropped Wi-Fi) must be noticed, not waited on forever.
+    #[tokio::test]
+    async fn a_dead_line_while_waiting_is_an_error_not_a_hang() {
+        let conn = waiting_connection(WhileWaiting::Dead).await;
+        let result = tokio::time::timeout(Duration::from_secs(20), conn.idle(Duration::from_millis(400))).await;
+        match result {
+            Ok(Err(e)) => assert!(!e.is_auth(), "{e}"),
+            Ok(Ok(_)) => panic!("a dead line cannot end the wait cleanly"),
+            Err(_) => panic!("waiting on a dead line hung"),
+        }
     }
 
     fn remote(path: &str, role: Option<FolderRole>, special_use: bool) -> RemoteFolder {

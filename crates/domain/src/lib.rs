@@ -401,6 +401,16 @@ pub struct MessageSummary {
     pub message_id_header: Option<String>,
 }
 
+/// A message that just arrived in an Inbox and is still unread: what a "new mail" notice shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewMail {
+    pub message: MessageId,
+    pub folder: FolderId,
+    /// The sender's name, or their address when there is no name.
+    pub from: String,
+    pub subject: String,
+}
+
 /// Header data for one message as it comes off the server, before it has a local id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageHeaders {

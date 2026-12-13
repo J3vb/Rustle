@@ -152,13 +152,13 @@ async fn first_sync_respects_initial_window() {
     for i in 0..10 {
         s.server.deliver("INBOX", &format!("m{i}"), "a@example.com", i);
     }
-    let r = s.sync_with(&SyncOptions { initial_window: 3 }).await;
+    let r = s.sync_with(&SyncOptions { initial_window: 3, ..Default::default() }).await;
     assert_eq!(r.new_messages, 3);
     assert_eq!(s.store.list_uids(s.inbox().id).unwrap(), vec![8, 9, 10]);
 
     // Old messages skipped on purpose must not come back on the next sync.
     s.server.deliver("INBOX", "new", "a@example.com", 100);
-    let r = s.sync_with(&SyncOptions { initial_window: 3 }).await;
+    let r = s.sync_with(&SyncOptions { initial_window: 3, ..Default::default() }).await;
     assert_eq!(r.new_messages, 1);
     assert_eq!(s.store.list_uids(s.inbox().id).unwrap(), vec![8, 9, 10, 11]);
 }
@@ -167,7 +167,7 @@ async fn first_sync_respects_initial_window() {
 
 impl Setup {
     async fn load_older(&self, window: usize) -> rustle_engine::OlderReport {
-        let opts = SyncOptions { initial_window: window };
+        let opts = SyncOptions { initial_window: window, ..Default::default() };
         rustle_engine::load_older(&self.store, &self.server, self.creds.as_ref(), &self.account, self.inbox().id, &opts)
             .await
             .unwrap()
@@ -181,7 +181,7 @@ async fn older_mail_is_counted_and_loads_in_batches_newest_first() {
     for i in 0..10 {
         s.server.deliver("INBOX", &format!("m{i}"), "a@example.com", i);
     }
-    s.sync_with(&SyncOptions { initial_window: 3 }).await;
+    s.sync_with(&SyncOptions { initial_window: 3, ..Default::default() }).await;
     let inbox = s.inbox().id;
     assert_eq!(s.store.older_on_server(inbox).unwrap(), 7);
 
@@ -191,7 +191,7 @@ async fn older_mail_is_counted_and_loads_in_batches_newest_first() {
     assert_eq!(s.store.older_on_server(inbox).unwrap(), 4);
 
     // The next sync keeps what was loaded and still knows how much is left.
-    let r = s.sync_with(&SyncOptions { initial_window: 3 }).await;
+    let r = s.sync_with(&SyncOptions { initial_window: 3, ..Default::default() }).await;
     assert_eq!(r.new_messages, 0);
     assert_eq!(s.store.list_uids(inbox).unwrap(), vec![5, 6, 7, 8, 9, 10]);
     assert_eq!(s.store.older_on_server(inbox).unwrap(), 4);
@@ -221,7 +221,7 @@ async fn loading_older_mail_after_the_server_renumbered_rebuilds_the_folder() {
     for i in 0..6 {
         s.server.deliver("INBOX", &format!("m{i}"), "a@example.com", i);
     }
-    s.sync_with(&SyncOptions { initial_window: 2 }).await;
+    s.sync_with(&SyncOptions { initial_window: 2, ..Default::default() }).await;
     s.server.reset_uid_validity("INBOX");
     let r = s.load_older(2).await;
     assert_eq!((r.loaded, r.remaining), (2, 4));
@@ -235,7 +235,7 @@ fn engine_loads_older_mail_on_command() {
         s.server.deliver("INBOX", &format!("m{i}"), "a@example.com", i);
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-    rt.block_on(s.sync_with(&SyncOptions { initial_window: 2 }));
+    rt.block_on(s.sync_with(&SyncOptions { initial_window: 2, ..Default::default() }));
     let inbox = s.inbox().id;
     let handle = Engine::start(EngineConfig {
         store: s.store.clone(),
@@ -244,8 +244,9 @@ fn engine_loads_older_mail_on_command() {
         secrets: Arc::new(MemorySecrets::default()),
         authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
         sync_interval: None,
-        sync_options: SyncOptions { initial_window: 2 },
+        sync_options: SyncOptions { initial_window: 2, ..Default::default() },
         updates: None,
+        watch: None,
     });
     handle.send(Command::LoadOlder(inbox));
     assert_eq!(next_events(&handle, 1), vec![Event::OlderLoaded { folder: inbox, loaded: 2, remaining: 1 }]);
@@ -302,6 +303,7 @@ fn engine_runs_sync_on_command_and_reports_events() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        watch: None,
     });
     handle.send(Command::SyncAll);
 
@@ -333,6 +335,7 @@ fn sync_timer_does_not_fire_at_startup() {
         sync_interval: Some(Duration::from_millis(400)),
         sync_options: SyncOptions::default(),
         updates: None,
+        watch: None,
     });
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     let early = rt.block_on(async { tokio::time::timeout(Duration::from_millis(150), handle.events.recv()).await });
@@ -358,6 +361,7 @@ fn engine_reports_auth_failure_as_needs_sign_in() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        watch: None,
     });
     handle.send(Command::SyncAccount(s.account.id));
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
@@ -411,6 +415,7 @@ fn engine_reports_an_expired_oauth_sign_in_as_needs_sign_in() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        watch: None,
     });
     handle.send(Command::SyncAccount(s.account.id));
     let events = next_events(&handle, 2);
@@ -435,6 +440,7 @@ fn a_crashed_sync_reports_failure_and_does_not_block_the_next_one() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        watch: None,
     });
     handle.send(Command::SyncAccount(s.account.id));
     let events = next_events(&handle, 2);
@@ -447,6 +453,115 @@ fn a_crashed_sync_reports_failure_and_does_not_block_the_next_one() {
     assert_eq!(events[0], Event::SyncStarted { account: s.account.id });
     assert!(matches!(&events[1], Event::SyncFinished { report, .. } if report.new_messages == 1), "{events:?}");
     handle.shutdown();
+}
+
+// ---- Skipping folders where nothing changed ----
+
+/// Review finding: every sync asked the server for all UIDs and all flags of
+/// every folder, also when nothing had changed.
+#[tokio::test]
+async fn a_folder_where_nothing_changed_is_not_read_again() {
+    let s = setup();
+    for i in 0..3 {
+        s.server.deliver("INBOX", "Hello", "a@example.com", 100 + i);
+    }
+    let first = s.sync().await;
+    assert_eq!((first.folders, first.unchanged_folders, first.new_messages), (2, 0, 3));
+    s.server.take_sync_work();
+
+    let second = s.sync().await;
+    assert_eq!((second.folders, second.unchanged_folders), (2, 2));
+    assert_eq!(s.server.take_sync_work(), (0, 0, 0), "no UID list, no flags, no searches");
+
+    // New mail in one folder: only that folder is read.
+    s.server.deliver("INBOX", "New", "a@example.com", 500);
+    let third = s.sync().await;
+    assert_eq!((third.unchanged_folders, third.new_messages), (1, 1));
+    assert_eq!(s.server.take_sync_work(), (1, 1, 0));
+    assert_eq!(s.store.count_messages(s.inbox().id).unwrap(), 4);
+
+    // Mail deleted on the server is noticed too.
+    let gone = s.server.uids("INBOX")[0];
+    s.server.expunge("INBOX", gone);
+    assert_eq!(s.sync().await.removed_messages, 1);
+}
+
+#[tokio::test]
+async fn a_flag_changed_on_another_device_is_still_picked_up() {
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    s.sync().await;
+    s.sync().await;
+    s.server.set_flags("INBOX", uid, Flags { seen: true, ..Default::default() });
+    let r = s.sync().await;
+    assert_eq!((r.flag_changes, r.unchanged_folders), (1, 1), "INBOX is read again, Sent is skipped");
+    assert_eq!(s.inbox().unread, 0);
+}
+
+/// Servers without CONDSTORE (Outlook) cannot say whether flags changed. The
+/// sync then asks which mail is unread and which is flagged instead of
+/// fetching the flags of every message.
+#[tokio::test]
+async fn without_modseq_read_and_flagged_follow_the_server_cheaply() {
+    let s = setup();
+    s.server.without_modseq(true);
+    let a = s.server.deliver("INBOX", "A", "a@example.com", 100);
+    let b = s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    s.server.take_sync_work();
+
+    s.server.set_flags("INBOX", a, Flags { seen: true, ..Default::default() });
+    s.server.set_flags("INBOX", b, Flags { flagged: true, ..Default::default() });
+    let r = s.sync().await;
+    assert_eq!((r.unchanged_folders, r.flag_changes), (2, 2));
+    assert_eq!(s.server.take_sync_work(), (0, 0, 4), "two short searches per folder, nothing else");
+    let msgs = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+    let flags = |subject: &str| msgs.iter().find(|m| m.subject == subject).unwrap().flags;
+    assert!(flags("A").seen && !flags("A").flagged);
+    assert!(!flags("B").seen && flags("B").flagged);
+
+    // And back again.
+    s.server.set_flags("INBOX", a, Flags::default());
+    assert_eq!(s.sync().await.flag_changes, 1);
+    assert_eq!(s.inbox().unread, 2);
+    // Nothing changed: nothing is written.
+    assert_eq!(s.sync().await.flag_changes, 0);
+}
+
+/// The mark only holds while this computer's copy is untouched. A change made
+/// here (for example a delete that the server then refused) must be checked
+/// against the server on the next sync, even if the server itself did not change.
+#[tokio::test]
+async fn a_change_made_here_makes_the_next_sync_look_again() {
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    s.sync().await;
+    assert_eq!(s.sync().await.unchanged_folders, 2);
+
+    s.store.delete_uids(s.inbox().id, &[uid]).unwrap();
+    let r = s.sync().await;
+    assert_eq!((r.unchanged_folders, r.new_messages), (1, 1), "the message comes back");
+
+    let id = s.first_inbox_message().id;
+    s.store.set_message_flags(id, Flags { seen: true, ..Default::default() }).unwrap();
+    let r = s.sync().await;
+    assert_eq!(r.flag_changes, 1, "the server still says unread");
+    assert_eq!(s.inbox().unread, 1);
+}
+
+#[tokio::test]
+async fn skipping_unchanged_folders_can_be_turned_off() {
+    let s = setup();
+    s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    let opts = SyncOptions { skip_unchanged: false, ..Default::default() };
+    s.sync_with(&opts).await;
+    s.server.take_sync_work();
+    let r = s.sync_with(&opts).await;
+    assert_eq!(r.unchanged_folders, 0);
+    assert_eq!(s.server.take_sync_work(), (2, 1, 0), "both folders listed, INBOX flags fetched");
+    // Turning it on later starts with one full look, then skips.
+    assert_eq!(s.sync().await.unchanged_folders, 0);
+    assert_eq!(s.sync().await.unchanged_folders, 2);
 }
 
 // ---- Reading messages: bodies and flags ----
@@ -596,6 +711,7 @@ fn engine_changes_flags_on_many_messages_and_reports_once() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        watch: None,
     });
     let change = rustle_engine::FlagChange { flagged: Some(true), ..Default::default() };
     handle.send(Command::SetFlagsMany { messages: ids.clone(), change });
@@ -637,7 +753,7 @@ async fn emptying_trash_deletes_everything_also_mail_never_downloaded() {
         s.server.deliver("Trash", &format!("t{i}"), "a@example.com", i);
     }
     s.server.deliver("INBOX", "keep", "a@example.com", 1);
-    s.sync_with(&SyncOptions { initial_window: 2 }).await;
+    s.sync_with(&SyncOptions { initial_window: 2, ..Default::default() }).await;
     let trash = s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == "Trash").unwrap();
     assert_eq!((trash.total, s.store.older_on_server(trash.id).unwrap()), (2, 4));
 
@@ -715,6 +831,7 @@ fn engine_fetch_body_and_set_flags_send_events() {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
+        watch: None,
     });
     let next = || {
         rt.block_on(async {
@@ -909,6 +1026,7 @@ mod account_setup {
             sync_interval: None,
             sync_options: SyncOptions::default(),
             updates: None,
+            watch: None,
         });
         handle.send(Command::AddAccount { config: telenet(), password: Some(Secret::new("pw")) });
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
@@ -1087,6 +1205,7 @@ mod sending {
             sync_interval: None,
             sync_options: SyncOptions::default(),
             updates: None,
+            watch: None,
         });
         s.server.take_examined();
         handle.send(Command::Send { account: s.account.id, draft: draft("anna@example.be") });
@@ -1231,6 +1350,7 @@ mod relocate {
             sync_interval: None,
             sync_options: SyncOptions::default(),
             updates: None,
+            watch: None,
         });
         s.server.take_examined();
         handle.send(Command::Delete(vec![m.id]));
@@ -1299,6 +1419,7 @@ mod search {
             sync_interval: None,
             sync_options: SyncOptions::default(),
             updates: None,
+            watch: None,
         });
         let mut found = false;
         for _ in 0..100 {
@@ -1373,6 +1494,7 @@ mod pictures {
             sync_interval: None,
             sync_options: SyncOptions::default(),
             updates: None,
+            watch: None,
         });
         handle.send(Command::FetchImages { message: m.id, urls: vec!["https://img.x.be/a.png".into()] });
         let ev = rt.block_on(async {
@@ -1404,4 +1526,248 @@ fn command_log_lines_hold_no_mail_text_or_web_addresses() {
     let fetch =
         Command::FetchImages { message: rustle_domain::MessageId(3), urls: vec!["https://track.x.be/?user=me".into()] };
     assert!(!fetch.summary().contains("track.x.be"), "the FetchImages log line holds a web address");
+}
+
+// ---- New mail arrives by itself (inbox watch) ----
+
+/// An engine that watches inboxes, with short waits so the tests are quick.
+fn watching_engine(s: &Setup) -> rustle_engine::EngineHandle {
+    Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+        watch: Some(rustle_engine::WatchOptions {
+            idle_for: Duration::from_millis(200),
+            retry: Duration::from_millis(20),
+            max_retry: Duration::from_millis(40),
+        }),
+    })
+}
+
+/// Wait (up to 10 s) until `ready` says yes.
+fn wait_until(what: &str, ready: impl Fn() -> bool) {
+    let started = std::time::Instant::now();
+    while !ready() {
+        assert!(started.elapsed() < Duration::from_secs(10), "timed out waiting until {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Events until one matches, within 10 s. Returns everything seen, the match last.
+fn events_until(handle: &rustle_engine::EngineHandle, wanted: impl Fn(&Event) -> bool) -> Vec<Event> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(async {
+        let mut seen = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), handle.events.recv()).await {
+                Ok(Ok(ev)) => {
+                    let done = wanted(&ev);
+                    seen.push(ev);
+                    if done {
+                        return seen;
+                    }
+                }
+                other => panic!("no matching event ({other:?}); saw {seen:?}"),
+            }
+        }
+    })
+}
+
+/// No events at all for a short while.
+fn assert_quiet(handle: &rustle_engine::EngineHandle) {
+    std::thread::sleep(Duration::from_millis(300));
+    if let Ok(ev) = handle.events.try_recv() {
+        panic!("expected no event, got {ev:?}");
+    }
+}
+
+fn new_mail_subjects(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::NewMail { mail, .. } => Some(mail.iter().map(|m| m.subject.clone())),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// Review finding: new mail only showed up at the next timed sync, up to five minutes late.
+#[test]
+fn new_mail_shows_up_by_itself_without_a_sync() {
+    let s = setup();
+    s.server.deliver("INBOX", "Already there", "a@example.com", 100);
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    let events = events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    assert!(new_mail_subjects(&events).is_empty(), "mail from before the first sync is not news: {events:?}");
+    wait_until("the inbox is being watched", || s.server.idle_counts().1 == 1);
+
+    let uid = s.server.deliver("INBOX", "Just in", "Anna <anna@example.com>", 200);
+    let events = events_until(&handle, |e| matches!(e, Event::NewMail { .. }));
+    assert_eq!(events[0], Event::FoldersRefreshed { account: s.account.id }, "{events:?}");
+    let Some(Event::NewMail { account, mail }) = events.last() else { unreachable!() };
+    assert_eq!(*account, s.account.id);
+    assert_eq!(mail.len(), 1);
+    assert_eq!((mail[0].subject.as_str(), mail[0].from.as_str()), ("Just in", "Anna <anna@example.com>"));
+    let stored = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+    assert_eq!(stored[0].id, mail[0].message, "the notice points at the stored message");
+    assert_eq!(stored.len(), 2);
+
+    // Read on the phone: the list follows, but that is not new mail.
+    s.server.set_flags("INBOX", uid, Flags { seen: true, ..Default::default() });
+    let events = events_until(&handle, |e| matches!(e, Event::FoldersRefreshed { .. }));
+    assert!(new_mail_subjects(&events).is_empty(), "{events:?}");
+    assert_eq!(s.inbox().unread, 1);
+    assert_quiet(&handle);
+    handle.shutdown();
+}
+
+/// A quiet wait is ended and started again all the time (routers drop silent connections).
+/// That must not cost a new login each time, and must not miss mail.
+#[test]
+fn the_watch_keeps_one_connection_through_many_quiet_waits() {
+    let s = setup();
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    wait_until("several waits have passed", || s.server.idle_counts().0 >= 3);
+    assert_eq!(s.server.connect_count(), 2, "one login for the sync, one for the watch");
+
+    s.server.deliver("INBOX", "After a long quiet time", "a@example.com", 300);
+    let events = events_until(&handle, |e| matches!(e, Event::NewMail { .. }));
+    assert_eq!(new_mail_subjects(&events), vec!["After a long quiet time"]);
+    handle.shutdown();
+}
+
+#[test]
+fn the_watch_comes_back_after_its_connection_is_lost() {
+    let s = setup();
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    wait_until("the inbox is being watched", || s.server.idle_counts().1 == 1);
+
+    let waits = s.server.idle_counts().0;
+    s.server.drop_connections();
+    // Mail that arrives while the watch is reconnecting is found when it is back.
+    s.server.deliver("INBOX", "While you were away", "a@example.com", 300);
+    let events = events_until(&handle, |e| matches!(e, Event::NewMail { .. }));
+    assert_eq!(new_mail_subjects(&events), vec!["While you were away"]);
+    wait_until("the inbox is being watched again", || {
+        let (started, now) = s.server.idle_counts();
+        started > waits && now == 1
+    });
+    handle.shutdown();
+}
+
+/// Not every server has IDLE. There the timed sync still brings (and announces) new mail,
+/// and nothing keeps knocking on the server's door.
+#[test]
+fn a_server_without_idle_is_left_alone_and_the_sync_announces_new_mail() {
+    let s = setup();
+    s.server.without_idle(true);
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    wait_until("the watch has asked the server once", || s.server.connect_count() == 2);
+
+    s.server.deliver("INBOX", "Found by the timed sync", "a@example.com", 300);
+    assert_quiet(&handle);
+    assert_eq!(s.server.idle_counts(), (0, 0));
+
+    handle.send(Command::SyncAccount(s.account.id));
+    let events = events_until(&handle, |e| matches!(e, Event::NewMail { .. }));
+    assert!(matches!(&events[events.len() - 2], Event::SyncFinished { report, .. } if report.new_messages == 1));
+    assert_eq!(new_mail_subjects(&events), vec!["Found by the timed sync"]);
+    assert_quiet(&handle);
+    assert_eq!(s.server.connect_count(), 3, "the second sync must not start another watch");
+    handle.shutdown();
+}
+
+/// A changed password must not make the watch try to log in over and over
+/// (servers lock accounts for that). The next sync that works starts it again.
+#[test]
+fn a_refused_login_stops_the_watch_until_a_sync_works_again() {
+    let s = setup();
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    wait_until("the inbox is being watched", || s.server.idle_counts().1 == 1);
+
+    s.server.reject_login(true);
+    s.server.drop_connections();
+    wait_until("the watch has given up", || s.server.connect_count() == 4);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(s.server.connect_count(), 4, "two refused logins, then no more tries");
+    assert_eq!(s.server.idle_counts().1, 0);
+
+    s.server.reject_login(false);
+    handle.send(Command::SyncAccount(s.account.id));
+    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    wait_until("the inbox is being watched again", || s.server.idle_counts().1 == 1);
+    s.server.deliver("INBOX", "Back in business", "a@example.com", 300);
+    let events = events_until(&handle, |e| matches!(e, Event::NewMail { .. }));
+    assert_eq!(new_mail_subjects(&events), vec!["Back in business"]);
+    handle.shutdown();
+}
+
+#[test]
+fn removing_an_account_ends_its_watch() {
+    let s = setup();
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    wait_until("the inbox is being watched", || s.server.idle_counts().1 == 1);
+
+    handle.send(Command::RemoveAccount(s.account.id));
+    events_until(&handle, |e| matches!(e, Event::AccountRemoved { .. }));
+    wait_until("the watch has ended", || s.server.idle_counts().1 == 0);
+    let connects = s.server.connect_count();
+    s.server.deliver("INBOX", "Nobody home", "a@example.com", 300);
+    assert_quiet(&handle);
+    assert_eq!(s.server.connect_count(), connects);
+    handle.shutdown();
+}
+
+/// What counts as "new mail" worth a notice: unread, in the Inbox, arrived since the last sync.
+#[tokio::test]
+async fn only_unread_mail_that_just_arrived_in_the_inbox_is_announced() {
+    let s = setup();
+    s.server.deliver("INBOX", "Old one", "a@example.com", 100);
+    assert!(s.sync().await.new_mail.is_empty(), "a first sync announces nothing");
+
+    s.server.deliver("INBOX", "Fresh", "Bart <bart@example.com>", 200);
+    let read = s.server.deliver("INBOX", "Read on the phone already", "a@example.com", 210);
+    s.server.set_flags("INBOX", read, Flags { seen: true, ..Default::default() });
+    s.server.deliver("Sent", "My own mail", "me@example.com", 220);
+    let report = s.sync().await;
+    assert_eq!(report.new_messages, 3);
+    let subjects: Vec<&str> = report.new_mail.iter().map(|m| m.subject.as_str()).collect();
+    assert_eq!(subjects, vec!["Fresh"]);
+    assert_eq!(report.new_mail[0].folder, s.inbox().id);
+
+    assert!(s.sync().await.new_mail.is_empty(), "announced once, not again");
+
+    // The server renumbers the folder: everything is fetched again, nothing of it is news.
+    s.server.reset_uid_validity("INBOX");
+    let report = s.sync().await;
+    assert_eq!(report.new_messages, 3);
+    assert!(report.new_mail.is_empty(), "mail fetched again after a renumbering is not news");
+}
+
+/// A folder that was synced and is empty (inbox zero) still announces its next mail.
+#[tokio::test]
+async fn the_first_mail_in_an_empty_inbox_is_announced() {
+    let s = setup();
+    s.sync().await;
+    s.server.deliver("INBOX", "First ever", "a@example.com", 100);
+    let report = s.sync().await;
+    assert_eq!(report.new_mail.len(), 1);
+    assert_eq!(report.new_mail[0].subject, "First ever");
 }

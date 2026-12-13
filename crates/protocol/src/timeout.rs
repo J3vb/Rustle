@@ -56,6 +56,18 @@ impl<S> IdleTimeout<S> {
     pub fn new(inner: S, limit: Duration) -> Self {
         Self { inner, read: Waiting::new(limit), write: Waiting::new(limit) }
     }
+
+    /// How long a read may wait for the other side.
+    pub fn read_limit(&self) -> Duration {
+        self.read.limit
+    }
+
+    /// Change how long a read may wait. IMAP IDLE needs this: there the server
+    /// is meant to stay silent for minutes.
+    pub fn set_read_limit(&mut self, limit: Duration) {
+        self.read.limit = limit;
+        self.read.timer = None;
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for IdleTimeout<S> {
@@ -143,6 +155,22 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(600)).await;
         theirs.write_u8(2).await.unwrap();
         assert_eq!(stream.read_u8().await.unwrap(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_read_limit_can_be_raised_and_lowered_again() {
+        let (ours, _theirs) = tokio::io::duplex(64);
+        let mut stream = IdleTimeout::new(ours, LIMIT);
+        stream.set_read_limit(Duration::from_secs(600));
+        let started = Instant::now();
+        assert_eq!(stream.read_u8().await.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(started.elapsed().as_secs(), 600);
+
+        stream.set_read_limit(LIMIT);
+        assert_eq!(stream.read_limit(), LIMIT);
+        let started = Instant::now();
+        assert_eq!(stream.read_u8().await.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(started.elapsed().as_secs(), 90);
     }
 
     #[tokio::test(start_paused = true)]

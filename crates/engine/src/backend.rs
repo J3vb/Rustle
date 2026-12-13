@@ -1,5 +1,7 @@
 //! The seam between sync logic and the network. Tests swap in [`crate::fake::FakeBackend`].
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use rustle_accounts::Credentials;
 use rustle_domain::{Account, Flags, MessageHeaders};
@@ -31,6 +33,8 @@ pub trait MailSession: Send {
     async fn list_folders(&mut self) -> Result<Vec<RemoteFolder>, EngineError>;
     async fn examine(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError>;
     async fn all_uids(&mut self) -> Result<Vec<u32>, EngineError>;
+    /// UIDs in the open folder that match a simple search key: `UNSEEN` or `FLAGGED`.
+    async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, EngineError>;
     async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<MessageHeaders>, EngineError>;
     async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, EngineError>;
     /// Open a folder read-write.
@@ -43,6 +47,12 @@ pub trait MailSession: Send {
     async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), EngineError>;
     /// Delete messages in the selected folder for good.
     async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), EngineError>;
+    /// Can the server tell us about changes by itself (IMAP IDLE)?
+    async fn can_idle(&mut self) -> Result<bool, EngineError>;
+    /// Wait until something changes in the open folder, for at most `max`.
+    /// Gives the session back with `true` when the server reported a change.
+    /// An error means the connection is gone.
+    async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, bool), EngineError>;
     async fn logout(self: Box<Self>);
 }
 
@@ -114,6 +124,9 @@ impl MailSession for ImapConnection {
     async fn all_uids(&mut self) -> Result<Vec<u32>, EngineError> {
         Ok(ImapConnection::all_uids(self).await?)
     }
+    async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, EngineError> {
+        Ok(ImapConnection::search_uids(self, key).await?)
+    }
     async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<MessageHeaders>, EngineError> {
         Ok(ImapConnection::fetch_headers(self, uids).await?)
     }
@@ -137,6 +150,13 @@ impl MailSession for ImapConnection {
     }
     async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), EngineError> {
         Ok(ImapConnection::expunge_messages(self, uids).await?)
+    }
+    async fn can_idle(&mut self) -> Result<bool, EngineError> {
+        Ok(ImapConnection::can_idle(self).await?)
+    }
+    async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, bool), EngineError> {
+        let (conn, end) = ImapConnection::idle(*self, max).await?;
+        Ok((Box::new(conn), end == rustle_protocol::IdleEnd::Changed))
     }
     async fn logout(self: Box<Self>) {
         ImapConnection::logout(*self).await

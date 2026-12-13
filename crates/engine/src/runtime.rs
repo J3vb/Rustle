@@ -1,7 +1,7 @@
 //! Runs the engine on its own thread with its own Tokio runtime, so the UI
 //! thread never blocks on the network.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use async_channel::{Receiver, Sender};
 use futures::FutureExt;
 use rustle_accounts::{Authorizer, CredentialSource, SecretStore};
 use rustle_domain::{
-    AccountConfig, AccountId, CalendarId, Flags, FolderId, FolderRole, MessageId, OutgoingDraft, Secret,
+    AccountConfig, AccountId, CalendarId, Flags, FolderId, FolderRole, MessageId, NewMail, OutgoingDraft, Secret,
 };
 use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
@@ -99,7 +99,7 @@ impl Command {
             Command::Send { account, draft } => {
                 format!(
                     "Send {account} recipients={} attachments_from={:?} files={}",
-                    draft.to.len() + draft.cc.len(),
+                    draft.to.len() + draft.cc.len() + draft.bcc.len(),
                     draft.attachments_from.map(|m| m.0),
                     draft.files.len()
                 )
@@ -140,9 +140,15 @@ pub enum Event {
     UpdateFailed {
         error: String,
     },
-    /// Some folders of the account were synced after a move, delete or send.
+    /// Some folders of the account were synced: after a move, delete or send,
+    /// or because the server reported a change in the Inbox.
     FoldersRefreshed {
         account: AccountId,
+    },
+    /// Unread mail just arrived in the account's Inbox.
+    NewMail {
+        account: AccountId,
+        mail: Vec<NewMail>,
     },
     /// A batch of older mail was downloaded. `remaining` is still only on the server.
     OlderLoaded {
@@ -260,6 +266,8 @@ pub struct EngineConfig {
     pub sync_options: SyncOptions,
     /// Look for new Rustle versions. `None` turns auto-update off (tests, demo, dev builds).
     pub updates: Option<crate::update::UpdateConfig>,
+    /// Keep a connection open on each Inbox so new mail arrives by itself. `None`: only timed syncs.
+    pub watch: Option<crate::watch::WatchOptions>,
 }
 
 pub struct EngineHandle {
@@ -299,6 +307,8 @@ pub struct Engine {
     running: Mutex<HashSet<AccountId>>,
     events: Sender<Event>,
     pool: SessionPool,
+    /// One inbox watch per account, see [`crate::watch`].
+    watchers: Mutex<HashMap<AccountId, tokio::task::JoinHandle<()>>>,
 }
 
 impl Engine {
@@ -321,7 +331,13 @@ impl Engine {
                     }
                 };
                 let pool = SessionPool::new(cfg.store.clone(), cfg.backend.clone(), cfg.credentials.clone());
-                let engine = Arc::new(Engine { cfg, running: Mutex::new(HashSet::new()), events: ev_tx, pool });
+                let engine = Arc::new(Engine {
+                    cfg,
+                    running: Mutex::new(HashSet::new()),
+                    events: ev_tx,
+                    pool,
+                    watchers: Mutex::new(HashMap::new()),
+                });
                 rt.block_on(engine.run(cmd_rx));
                 rt.shutdown_timeout(Duration::from_secs(5));
                 info!("engine stopped");
@@ -370,6 +386,9 @@ impl Engine {
             debug!(cmd = %cmd.summary(), "engine command");
             match cmd {
                 Command::Shutdown => {
+                    for (_, watch) in self.watchers.lock().unwrap().drain() {
+                        watch.abort();
+                    }
                     self.pool.close_all().await;
                     break;
                 }
@@ -424,6 +443,8 @@ impl Engine {
                         match result {
                             Ok(()) => {
                                 me.pool.forget(account).await;
+                                // The watch may have given up on the old sign-in; the sync below starts a new one.
+                                me.stop_watching(account);
                                 let _ = me.events.send(Event::SignedIn { account }).await;
                                 me.clone().spawn_sync(account);
                             }
@@ -438,6 +459,7 @@ impl Engine {
                     });
                 }
                 Command::RemoveAccount(account) => {
+                    self.stop_watching(account);
                     self.pool.forget(account).await;
                     let ev = match self.setup().remove(account) {
                         Ok(()) => Event::AccountRemoved { account },
@@ -672,6 +694,31 @@ impl Engine {
         });
     }
 
+    /// Start the account's inbox watch unless one is running.
+    fn ensure_watching(&self, account: AccountId) {
+        let Some(options) = self.cfg.watch.clone() else { return };
+        let mut watchers = self.watchers.lock().unwrap();
+        if watchers.get(&account).is_some_and(|w| !w.is_finished()) {
+            return;
+        }
+        let watcher = crate::watch::Watcher {
+            store: self.cfg.store.clone(),
+            backend: self.cfg.backend.clone(),
+            credentials: self.cfg.credentials.clone(),
+            sync_options: self.cfg.sync_options.clone(),
+            options,
+            events: self.events.clone(),
+        };
+        watchers.insert(account, tokio::spawn(watcher.run(account)));
+    }
+
+    fn stop_watching(&self, account: AccountId) {
+        if let Some(watch) = self.watchers.lock().unwrap().remove(&account) {
+            watch.abort();
+            debug!(%account, "inbox watch ended");
+        }
+    }
+
     fn setup(&self) -> AccountSetup<'_> {
         AccountSetup {
             store: &self.cfg.store,
@@ -767,6 +814,7 @@ impl Engine {
 
     /// One full round for an account: mail, then calendars and contacts.
     async fn sync_once(&self, account: AccountId) {
+        let mut new_mail = Vec::new();
         let event = match self.cfg.store.get_account(account) {
             Ok(acc) => {
                 match sync_account(
@@ -778,7 +826,10 @@ impl Engine {
                 )
                 .await
                 {
-                    Ok(report) => Event::SyncFinished { account, report },
+                    Ok(mut report) => {
+                        new_mail = std::mem::take(&mut report.new_mail);
+                        Event::SyncFinished { account, report }
+                    }
                     Err(e) => {
                         let needs_sign_in = e.needs_sign_in();
                         error!(%account, error = %e, needs_sign_in, "sync failed");
@@ -790,7 +841,11 @@ impl Engine {
         };
         let mail_ok = matches!(event, Event::SyncFinished { .. });
         let _ = self.events.send(event).await;
+        if !new_mail.is_empty() {
+            let _ = self.events.send(Event::NewMail { account, mail: new_mail }).await;
+        }
         if mail_ok {
+            self.ensure_watching(account);
             if let Some(ev) = self.sync_calendars(account).await {
                 let _ = self.events.send(ev).await;
             }

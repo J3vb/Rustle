@@ -176,4 +176,22 @@ pub const MIGRATIONS: &[&str] = &[
         updated_at  INTEGER NOT NULL
     );
     "#,
+    // 12: sync_mark = what the server said about the folder when it was last
+    // synced in full. Any change to the folder's mail here clears it, so the
+    // next sync looks at the folder again.
+    r#"
+    ALTER TABLE folders ADD COLUMN sync_mark TEXT;
+
+    CREATE TRIGGER messages_changed_insert AFTER INSERT ON messages BEGIN
+        UPDATE folders SET sync_mark = NULL WHERE id = new.folder_id AND sync_mark IS NOT NULL;
+    END;
+
+    CREATE TRIGGER messages_changed_update AFTER UPDATE ON messages BEGIN
+        UPDATE folders SET sync_mark = NULL WHERE id IN (old.folder_id, new.folder_id) AND sync_mark IS NOT NULL;
+    END;
+
+    CREATE TRIGGER messages_changed_delete AFTER DELETE ON messages BEGIN
+        UPDATE folders SET sync_mark = NULL WHERE id = old.folder_id AND sync_mark IS NOT NULL;
+    END;
+    "#,
 ];

@@ -1,0 +1,144 @@
+//! "New mail" notices: what they say, and what a click on one does.
+//!
+//! The operating system shows them (on Windows as a toast, bottom right), so
+//! they are seen while Rustle is behind other windows or minimized.
+
+use gpui::{App, Entity, SystemNotification, Window};
+use rustle_domain::{AccountId, NewMail};
+
+use crate::view::MailView;
+
+/// How Windows knows the app (its AppUserModelID) and what it calls it in the notice.
+pub const APP_ID: &str = "Rustle.Mail";
+pub const APP_NAME: &str = "Rustle";
+
+/// Lines of "sender: subject" shown when several messages arrive together.
+const MAX_LINES: usize = 3;
+const MAX_SUBJECT: usize = 70;
+
+/// One notice per account: a newer one replaces the one still on screen.
+pub fn tag(account: AccountId) -> String {
+    format!("new-mail-{}", account.0)
+}
+
+fn shorten(text: &str) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() <= MAX_SUBJECT {
+        return text;
+    }
+    let cut: String = text.chars().take(MAX_SUBJECT - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
+fn subject_of(mail: &NewMail) -> String {
+    let subject = shorten(&mail.subject);
+    if subject.is_empty() { "(no subject)".into() } else { subject }
+}
+
+fn sender_of(mail: &NewMail) -> String {
+    let from = shorten(&mail.from);
+    if from.is_empty() { "Unknown sender".into() } else { from }
+}
+
+/// The notice for mail that just arrived, oldest first. `account_label` is the
+/// account's address; pass it only when there is more than one account.
+pub fn notice(account: AccountId, account_label: Option<&str>, mail: &[NewMail]) -> Option<SystemNotification> {
+    let (title, mut lines) = match mail {
+        [] => return None,
+        [one] => (sender_of(one), vec![subject_of(one)]),
+        many => {
+            // Newest first, like the message list.
+            let mut lines: Vec<String> =
+                many.iter().rev().take(MAX_LINES).map(|m| format!("{}: {}", sender_of(m), subject_of(m))).collect();
+            if many.len() > MAX_LINES {
+                lines.push(format!("and {} more", many.len() - MAX_LINES));
+            }
+            (format!("{} new messages", many.len()), lines)
+        }
+    };
+    if let Some(label) = account_label {
+        lines.push(label.to_string());
+    }
+    Some(SystemNotification {
+        tag: tag(account).into(),
+        title: title.into(),
+        body: lines.join("\n").into(),
+        actions: Vec::new(),
+    })
+}
+
+/// Tell the system who we are. Without this Windows shows no notices. Call once at startup.
+pub fn identify(cx: &mut App) {
+    cx.set_app_identity(APP_ID, APP_NAME);
+}
+
+/// A click on a notice brings the window to the front and opens the new mail.
+pub fn open_on_click(window: &Window, view: &Entity<MailView>, cx: &mut App) {
+    let handle = window.window_handle();
+    let view = view.downgrade();
+    cx.on_system_notification_response(move |response, cx| {
+        tracing::info!(tag = %response.tag, "notice clicked");
+        cx.activate(true);
+        let view = view.clone();
+        let result = handle.update(cx, |_, window, cx| {
+            window.activate_window();
+            if let Some(view) = view.upgrade() {
+                view.update(cx, |v, cx| v.open_from_notice(&response.tag, window, cx));
+            }
+        });
+        if let Err(e) = result {
+            tracing::debug!(error = %e, "notice clicked, but the window is gone");
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use rustle_domain::{FolderId, MessageId};
+
+    use super::*;
+
+    fn mail(n: i64, from: &str, subject: &str) -> NewMail {
+        NewMail { message: MessageId(n), folder: FolderId(1), from: from.into(), subject: subject.into() }
+    }
+
+    #[test]
+    fn one_message_shows_who_and_what() {
+        let n = notice(AccountId(7), None, &[mail(1, "Anna", "Lunch on Friday?")]).unwrap();
+        assert_eq!((n.title.as_ref(), n.body.as_ref()), ("Anna", "Lunch on Friday?"));
+        assert_eq!(n.tag.as_ref(), "new-mail-7");
+    }
+
+    #[test]
+    fn several_messages_are_counted_and_listed_newest_first() {
+        let many: Vec<NewMail> = (1..=5).map(|i| mail(i, &format!("Sender {i}"), &format!("Subject {i}"))).collect();
+        let n = notice(AccountId(1), None, &many).unwrap();
+        assert_eq!(n.title.as_ref(), "5 new messages");
+        assert_eq!(n.body.as_ref(), "Sender 5: Subject 5\nSender 4: Subject 4\nSender 3: Subject 3\nand 2 more");
+    }
+
+    #[test]
+    fn with_more_than_one_account_the_notice_says_which() {
+        let n = notice(AccountId(1), Some("me@example.com"), &[mail(1, "Anna", "Hi")]).unwrap();
+        assert_eq!(n.body.as_ref(), "Hi\nme@example.com");
+    }
+
+    #[test]
+    fn empty_and_overlong_texts_stay_readable() {
+        let n = notice(AccountId(1), None, &[mail(1, "", "  ")]).unwrap();
+        assert_eq!((n.title.as_ref(), n.body.as_ref()), ("Unknown sender", "(no subject)"));
+
+        let long = "word ".repeat(40);
+        let n = notice(AccountId(1), None, &[mail(1, "Anna", &long)]).unwrap();
+        assert_eq!(n.body.chars().count(), 70);
+        assert!(n.body.ends_with('…'), "{}", n.body);
+
+        let n = notice(AccountId(1), None, &[mail(1, "Anna", "two\r\nlines")]).unwrap();
+        assert_eq!(n.body.as_ref(), "two lines");
+    }
+
+    #[test]
+    fn no_mail_no_notice() {
+        assert!(notice(AccountId(1), None, &[]).is_none());
+    }
+}

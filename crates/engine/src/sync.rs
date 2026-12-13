@@ -8,6 +8,12 @@
 //!
 //! One failing folder is logged and skipped; it does not stop the others.
 //!
+//! A folder where nothing changed since its last full sync stops after step 1:
+//! the server's answer to EXAMINE (UIDVALIDITY, UIDNEXT, message count and, if
+//! the server has it, HIGHESTMODSEQ) is kept as the folder's "sync mark". A
+//! server without HIGHESTMODSEQ cannot say whether flags changed, so there the
+//! sync asks which mail is unread and which is flagged, two short answers.
+//!
 //! Mail older than the first window stays on the server until the user asks for
 //! it ([`load_older`]). Each folder remembers how many such messages there are.
 
@@ -15,7 +21,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use rustle_accounts::CredentialSource;
-use rustle_domain::Account;
+use rustle_domain::{Account, NewMail};
 use rustle_storage::Store;
 use tracing::{Instrument, debug, info, info_span, warn};
 
@@ -27,22 +33,42 @@ pub struct SyncOptions {
     /// On a folder's first sync, only fetch this many of the newest messages.
     /// "Load older mail" fetches the same number per request.
     pub initial_window: usize,
+    /// Skip folders the server reports as unchanged. Off: every sync looks at every message.
+    pub skip_unchanged: bool,
 }
 
 impl Default for SyncOptions {
     fn default() -> Self {
-        Self { initial_window: 2000 }
+        Self { initial_window: 2000, skip_unchanged: true }
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncReport {
     pub folders: usize,
+    /// Folders where the server said nothing changed, so their mail was not compared.
+    pub unchanged_folders: usize,
     pub new_messages: usize,
     pub flag_changes: usize,
     pub removed_messages: usize,
     pub folder_errors: Vec<(String, String)>,
     pub duration: Duration,
+    /// Unread mail that arrived in an Inbox since its last sync. Empty on a folder's first sync.
+    pub new_mail: Vec<NewMail>,
+}
+
+impl SyncReport {
+    /// Add one folder's numbers. Only an Inbox announces its new mail.
+    fn add_folder(&mut self, folder: &rustle_domain::Folder, r: SyncReport) {
+        self.folders += 1;
+        self.unchanged_folders += r.unchanged_folders;
+        self.new_messages += r.new_messages;
+        self.flag_changes += r.flag_changes;
+        self.removed_messages += r.removed_messages;
+        if folder.role == Some(rustle_domain::FolderRole::Inbox) {
+            self.new_mail.extend(r.new_mail);
+        }
+    }
 }
 
 pub async fn sync_account(
@@ -72,6 +98,7 @@ pub async fn sync_account(
         report.duration = started.elapsed();
         info!(
             folders = report.folders,
+            unchanged = report.unchanged_folders,
             new = report.new_messages,
             flags = report.flag_changes,
             removed = report.removed_messages,
@@ -104,12 +131,7 @@ pub async fn sync_some_folders(
             let folder = store.folder(*id)?;
             let span = info_span!("folder", path = %folder.path);
             match sync_folder(store, session.as_mut(), folder.id, &folder.path, opts).instrument(span).await {
-                Ok(r) => {
-                    report.folders += 1;
-                    report.new_messages += r.new_messages;
-                    report.flag_changes += r.flag_changes;
-                    report.removed_messages += r.removed_messages;
-                }
+                Ok(r) => report.add_folder(&folder, r),
                 Err(e) => {
                     warn!(folder = %folder.path, error = %e, "folder sync failed");
                     report.folder_errors.push((folder.path.clone(), e.to_string()));
@@ -215,12 +237,7 @@ async fn sync_folders(
         let Some(local) = local_folders.iter().find(|f| f.path == rf.path) else { continue };
         let span = info_span!("folder", path = %rf.path);
         match sync_folder(store, session, local.id, &rf.path, opts).instrument(span).await {
-            Ok(r) => {
-                report.folders += 1;
-                report.new_messages += r.new_messages;
-                report.flag_changes += r.flag_changes;
-                report.removed_messages += r.removed_messages;
-            }
+            Ok(r) => report.add_folder(local, r),
             Err(e) if e.is_auth() => return Err(e),
             Err(e) => {
                 warn!(folder = %rf.path, error = %e, "folder sync failed, skipping");
@@ -231,7 +248,7 @@ async fn sync_folders(
     Ok(report)
 }
 
-async fn sync_folder(
+pub(crate) async fn sync_folder(
     store: &Store,
     session: &mut dyn MailSession,
     folder: rustle_domain::FolderId,
@@ -239,9 +256,30 @@ async fn sync_folder(
     opts: &SyncOptions,
 ) -> Result<SyncReport, EngineError> {
     let mut report = SyncReport::default();
+    // Mail found by a folder's first sync was already there; it is not "new mail".
+    let synced_before = store.folder_was_synced(folder)?;
     let status = session.examine(path).await?;
-    if store.set_uid_validity(folder, status.uid_validity)? {
+    let renumbered = store.set_uid_validity(folder, status.uid_validity)?;
+    if renumbered {
         info!("UIDVALIDITY changed; refetching folder");
+    }
+
+    let mark = status.mark().filter(|_| opts.skip_unchanged);
+    if !renumbered && mark.is_some() && store.sync_mark(folder)? == mark {
+        if status.highest_modseq.is_none() {
+            // No mail came or went, but this server cannot say whether flags
+            // changed. Ask which mail is unread and which is flagged.
+            let unseen = session.search_uids("UNSEEN").await?;
+            let flagged = session.search_uids("FLAGGED").await?;
+            report.flag_changes = store.apply_unseen_and_flagged(folder, &unseen, &flagged)?;
+            if report.flag_changes > 0 {
+                store.set_sync_mark(folder, mark.as_deref())?;
+            }
+        }
+        store.mark_folder_synced(folder)?;
+        report.unchanged_folders = 1;
+        debug!(flags = report.flag_changes, "folder unchanged on the server, skipped");
+        return Ok(report);
     }
 
     let server_uids = session.all_uids().await?;
@@ -272,8 +310,25 @@ async fn sync_folder(
 
     if !missing.is_empty() {
         let headers = session.fetch_headers(&missing).await?;
-        store.upsert_messages(folder, &headers)?;
+        let added = store.upsert_messages(folder, &headers)?;
         report.new_messages = headers.len();
+        if synced_before && !renumbered {
+            // Only mail above everything we had: a gap filled in later is old mail.
+            let newest_before = local_uids.last().copied().unwrap_or(0);
+            report.new_mail = headers
+                .iter()
+                .filter(|h| h.uid > newest_before && !h.flags.seen && !h.flags.deleted)
+                .filter_map(|h| {
+                    let (_, message) = added.iter().find(|(uid, _)| *uid == h.uid)?;
+                    Some(NewMail {
+                        message: *message,
+                        folder,
+                        from: h.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default(),
+                        subject: h.subject.clone(),
+                    })
+                })
+                .collect();
+        }
     }
 
     let existing: Vec<u32> = local_uids.iter().copied().filter(|u| server_set.contains(u)).collect();
@@ -282,6 +337,8 @@ async fn sync_folder(
         report.flag_changes = store.update_flags(folder, &flags)?;
     }
 
+    // Written last: the mail rows changed above cleared the old mark.
+    store.set_sync_mark(folder, mark.as_deref())?;
     store.mark_folder_synced(folder)?;
     debug!(
         server = server_uids.len(),
