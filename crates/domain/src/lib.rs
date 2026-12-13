@@ -589,6 +589,8 @@ mod secret_tests {
 pub struct OutgoingDraft {
     pub to: Vec<String>,
     pub cc: Vec<String>,
+    /// People who get the message without the others seeing their address.
+    pub bcc: Vec<String>,
     pub subject: String,
     pub body: String,
     /// Message-ID of the message being answered, for threading.

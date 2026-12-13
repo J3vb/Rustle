@@ -953,6 +953,24 @@ mod sending {
         assert_eq!(s.server.raw("Sent", copies[0]).unwrap(), sent[0], "the copy is the exact message sent");
     }
 
+    /// Review finding: there was no Bcc. The people in Bcc must get the mail,
+    /// nobody else may see them, and our own copy in Sent keeps the list.
+    #[tokio::test]
+    async fn bcc_is_delivered_hidden_from_others_and_kept_in_our_sent_copy() {
+        let s = setup();
+        s.sync().await;
+        let mut d = draft("anna@example.be");
+        d.bcc = vec!["Boss <boss@example.com>".into()];
+        let report = s.pool().send(s.account.id, d).await.unwrap();
+        assert!(report.saved_copy);
+        assert_eq!(s.server.sent_to(), vec![vec!["anna@example.be".to_string(), "boss@example.com".to_string()]]);
+        let wire = String::from_utf8_lossy(&s.server.sent()[0]).to_string();
+        assert!(!wire.contains("boss@example.com"), "{wire}");
+        let copies = s.server.uids("Sent");
+        let copy = String::from_utf8_lossy(&s.server.raw("Sent", copies[0]).unwrap()).to_string();
+        assert!(copy.contains("Bcc: Boss <boss@example.com>"), "{copy}");
+    }
+
     #[tokio::test]
     async fn reply_threads_and_marks_original_answered() {
         let s = setup();

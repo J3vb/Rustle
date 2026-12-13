@@ -59,6 +59,10 @@ In the window: click folders and messages, drag the thin lines between panes to 
 
 In Trash and Junk, the **Empty** button above the list deletes everything in the folder for good. It asks first.
 
+Writing: click **Bcc** next to the Cc line to add people the other recipients do not see. Your own copy in Sent keeps the Bcc list.
+
+Signature: click an account name in the sidebar, type the text under **Signature** and press **Save signature**. It is put under every new message, reply and forward from that account (above the quoted mail). Picking another sender while writing swaps in that account's signature.
+
 Big folders: the first sync brings in the newest 2000 messages of each folder. The list shows 500 at a time and loads more as you scroll. At the very end, the last row says how many older messages are still on the server; click it to load the next 2000.
 
 ## Updates

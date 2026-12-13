@@ -57,13 +57,21 @@ pub fn message_id_for(from_email: &str) -> String {
     format!("<{:x}.{:016x}@{domain}>", nanos, std::hash::Hasher::finish(&h))
 }
 
+/// A message ready to go out.
+pub struct Composed {
+    /// What the server gets. It has no Bcc line, so nobody can see who was in Bcc.
+    pub message: Message,
+    /// The same message with the Bcc line, for the sender's own Sent folder.
+    pub sent_copy: Vec<u8>,
+}
+
 /// Build a full message from what the user wrote: recipients, threading headers, attachments.
 pub fn compose(
     from_name: &str,
     from_email: &str,
     d: &OutgoingDraft,
     attachments: &[OutgoingAttachment],
-) -> Result<Message, ProtocolError> {
+) -> Result<Composed, ProtocolError> {
     let bad = |s: &str, e: &dyn std::fmt::Display| ProtocolError::Smtp(format!("bad address {s}: {e}"));
     let name = from_name.trim();
     let from = from_email
@@ -78,7 +86,7 @@ pub fn compose(
         .map_err(|e| bad(from_email, &e))?;
     let mut b =
         Message::builder().from(from).subject(d.subject.trim()).message_id(Some(message_id_for(from_email))).date_now();
-    if d.to.is_empty() && d.cc.is_empty() {
+    if d.to.is_empty() && d.cc.is_empty() && d.bcc.is_empty() {
         return Err(ProtocolError::Smtp("no recipients".into()));
     }
     for to in &d.to {
@@ -87,6 +95,11 @@ pub fn compose(
     for cc in &d.cc {
         b = b.cc(parse_recipient(cc)?);
     }
+    for bcc in &d.bcc {
+        b = b.bcc(parse_recipient(bcc)?);
+    }
+    // Keep the Bcc line for our own copy; it is taken out again before sending.
+    b = b.keep_bcc();
     if let Some(id) = &d.in_reply_to {
         b = b.in_reply_to(id.clone());
         let mut refs = d.references.clone();
@@ -107,7 +120,10 @@ pub fn compose(
         }
         b.multipart(mixed)
     };
-    result.map_err(|e| ProtocolError::Smtp(e.to_string()))
+    let mut message = result.map_err(|e| ProtocolError::Smtp(e.to_string()))?;
+    let sent_copy = message.formatted();
+    message.headers_mut().remove::<lettre::message::header::Bcc>();
+    Ok(Composed { message, sent_copy })
 }
 
 fn transport(
@@ -189,7 +205,7 @@ mod tests {
 
     #[test]
     fn compose_sets_threading_and_recipients() {
-        let m = compose("Jeroen", "me@telenet.be", &draft(), &[]).unwrap();
+        let m = compose("Jeroen", "me@telenet.be", &draft(), &[]).unwrap().message;
         let raw = String::from_utf8(m.formatted()).unwrap();
         assert!(raw.contains("From: Jeroen <me@telenet.be>"), "{raw}");
         assert!(raw.contains("Cc: bart@example.com"));
@@ -201,6 +217,28 @@ mod tests {
         assert!(body.text.contains("Sounds good."));
     }
 
+    /// Review finding: there was no Bcc at all.
+    #[test]
+    fn bcc_people_get_the_mail_but_are_not_named_in_it() {
+        let mut d = draft();
+        d.bcc = vec!["Boss <boss@example.com>".into()];
+        let c = compose("Jeroen", "me@example.com", &d, &[]).unwrap();
+        let to: Vec<String> = c.message.envelope().to().iter().map(|a| a.to_string()).collect();
+        assert_eq!(to, ["anna@example.be", "bart@example.com", "boss@example.com"]);
+        let wire = String::from_utf8(c.message.formatted()).unwrap();
+        assert!(!wire.to_lowercase().contains("boss"), "{wire}");
+        let own = String::from_utf8(c.sent_copy).unwrap();
+        assert!(own.contains("Bcc: Boss <boss@example.com>"), "our own copy keeps the list: {own}");
+        assert_eq!(
+            wire.replace("Bcc: Boss <boss@example.com>\r\n", ""),
+            own.replace("Bcc: Boss <boss@example.com>\r\n", "")
+        );
+
+        // Only Bcc is enough to send.
+        let only = OutgoingDraft { bcc: vec!["boss@example.com".into()], ..Default::default() };
+        assert!(compose("", "me@example.com", &only, &[]).is_ok());
+    }
+
     #[test]
     fn compose_with_attachment_roundtrips() {
         let att = OutgoingAttachment {
@@ -208,7 +246,7 @@ mod tests {
             mime: "application/pdf".into(),
             data: b"%PDF-1.4".to_vec(),
         };
-        let m = compose("", "me@telenet.be", &draft(), &[att]).unwrap();
+        let m = compose("", "me@telenet.be", &draft(), &[att]).unwrap().message;
         let raw = m.formatted();
         let back = crate::mime::all_attachments(&raw);
         assert_eq!(back.len(), 1);
@@ -239,7 +277,7 @@ mod tests {
             body: "ok".into(),
             ..Default::default()
         };
-        let m = compose("dragon@gmail.com", "dragon@gmail.com", &d, &[]).unwrap();
+        let m = compose("dragon@gmail.com", "dragon@gmail.com", &d, &[]).unwrap().message;
         let raw = String::from_utf8(m.formatted()).unwrap();
         assert!(raw.contains("From: dragon@gmail.com\r\n"), "a name equal to the address is dropped: {raw}");
         let parsed = mail_parser::MessageParser::default().parse(raw.as_bytes()).unwrap();
@@ -264,7 +302,7 @@ mod tests {
     /// Test report: Message-IDs ended in @localhost.
     #[test]
     fn message_id_uses_the_sender_domain_and_is_unique() {
-        let m = compose("Jeroen", "me@example.be", &draft(), &[]).unwrap();
+        let m = compose("Jeroen", "me@example.be", &draft(), &[]).unwrap().message;
         let raw = String::from_utf8(m.formatted()).unwrap();
         let line = raw.lines().find(|l| l.to_ascii_lowercase().starts_with("message-id:")).unwrap();
         assert!(line.ends_with("@example.be>"), "{line}");

@@ -37,6 +37,7 @@ struct State {
     fail_actions: bool,
     generation: u32,
     sent: Vec<Vec<u8>>,
+    sent_to: Vec<Vec<String>>,
     fail_send: bool,
     web: BTreeMap<String, (String, Vec<u8>)>,
     web_fetches: u32,
@@ -317,6 +318,11 @@ impl FakeBackend {
         self.state.lock().unwrap().sent.clone()
     }
 
+    /// For each message sent: the addresses the server was told to deliver it to.
+    pub fn sent_to(&self) -> Vec<Vec<String>> {
+        self.state.lock().unwrap().sent_to.clone()
+    }
+
     /// Make the fake SMTP server refuse messages.
     pub fn fail_send(&self, fail: bool) {
         self.state.lock().unwrap().fail_send = fail;
@@ -462,6 +468,7 @@ impl MailBackend for FakeBackend {
         if st.fail_send {
             return Err(EngineError::Server("fake SMTP refused the message".into()));
         }
+        st.sent_to.push(message.envelope().to().iter().map(|a| a.to_string()).collect());
         st.sent.push(message.formatted());
         Ok(())
     }

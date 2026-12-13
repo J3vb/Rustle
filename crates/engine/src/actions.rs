@@ -362,7 +362,7 @@ async fn read_files(paths: &[std::path::PathBuf]) -> Result<Vec<OutgoingAttachme
 impl SessionPool {
     /// Send a message, keep a copy in Sent, and mark the original as answered.
     pub async fn send(&self, account: AccountId, draft: OutgoingDraft) -> Result<SendReport, EngineError> {
-        let span = info_span!("send", %account, to = draft.to.len(), cc = draft.cc.len());
+        let span = info_span!("send", %account, to = draft.to.len(), cc = draft.cc.len(), bcc = draft.bcc.len());
         async {
             let acc = self.store.get_account(account)?;
             let mut attachments = match draft.attachments_from {
@@ -381,10 +381,10 @@ impl SessionPool {
                     total.div_ceil(1_048_576)
                 )));
             }
-            let message =
+            let composed =
                 rustle_protocol::smtp::compose(&acc.config.display_name, &acc.config.email, &draft, &attachments)
                     .map_err(|e| EngineError::Invalid(e.to_string().replace("smtp: ", "")))?;
-            let raw = message.formatted();
+            let (message, raw) = (composed.message, composed.sent_copy);
             let creds = self.credentials.credentials(&acc).await?;
             if let Err(e) = self.backend.send(&acc, &creds, message).await {
                 if e.is_auth() {
