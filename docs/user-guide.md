@@ -52,6 +52,12 @@ In Trash and Junk, the **Empty** button above the list deletes everything in the
 
 A mail and its replies are one row in the list. The row shows the newest mail and a number: how many mails it stands for. The arrow in front (or →) opens the conversation so every mail has its own row; ← closes it. Delete, Move, Archive, Flag and Mark read on a closed conversation act on all its mail in that folder; Reply answers the newest. A reply with a new subject starts a new conversation. Search results are never grouped. Prefer one row per mail? Settings, **Message list**.
 
+## A mail in its own window
+
+Double-click a mail in the list, or right-click it and pick **Open in its own window**. The mail opens in a window of its own, so you can keep it next to the list, or open a few mails side by side. The window has the same buttons and keys as the reading pane: Reply, Forward, Delete, Archive, Move, Flag. A reply is written in that window.
+
+Esc closes the window. It also closes by itself when its mail is deleted or moved, here or in the main window. Double-click the same mail again and its window comes to the front. On a closed conversation the double-click opens the newest mail. All these windows close together with the main window; a reply you were writing is kept as a draft.
+
 ## Writing with bold and lists
 
 The **B**, **I**, **U** and **• List** buttons sit above the text you write. Mark text and press one, or press it first and type. In a list, Enter starts the next bullet (a line like `1. ` counts on); Enter on an empty bullet ends the list. A mail with bold, italic, underline or a list goes out with two versions inside, plain text and HTML, so every mail program can show it. In the HTML version web addresses become links and quoted lines (`>`) get a line in front. A mail without any of this is sent as plain text, as before.
