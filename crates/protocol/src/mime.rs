@@ -230,6 +230,15 @@ const NO_ALT: &str = "\u{FFFC}";
 
 fn html_lines(html: &str) -> Vec<BodyLine> {
     let hidden = invisible_images(html);
+    // "1 | Soup | €4.50" in three table cells reads as one line, not three.
+    let joined = crate::rows::join_short_rows(html);
+    let html = match &joined {
+        Some((with_rows, rows)) => {
+            tracing::debug!(rows, "short table rows put on one line");
+            with_rows.as_str()
+        }
+        None => html,
+    };
     let lines = html2text::config::rich()
         .use_doc_css()
         .empty_img_mode(ImageRenderMode::Replace(NO_ALT))
@@ -611,6 +620,62 @@ Content-Type: multipart/mixed; boundary=\"XX\"\r\n\r\n\
         assert!(b.lines[0].heading);
         let link = b.lines[4].spans.iter().find(|s| s.link.is_some()).unwrap();
         assert_eq!((link.text.as_str(), link.link.as_deref()), ("Bekijk", Some("https://telenet.be")));
+    }
+
+    /// A made-up order mail in the shape shops send them: layout tables around a table
+    /// with one row per order line, extras under it, and the totals.
+    const ORDER_MAIL: &str = r#"<html><head><style>.small { font-size: 12px }</style></head><body>
+<table width="100%"><tr><td align="center">
+  <table width="600">
+    <tr><td><h1>Your order's been received</h1></td></tr>
+    <tr><td><p>Great news! The Soup Corner has received your order. Do you have questions or comments about your order? Please call the shop.</p></td></tr>
+    <tr><td>
+      <table width="100%">
+        <tr><td width="30"><p>1</p></td><td><p><b>Soup of the day</b></p></td><td align="right"><p>&euro;4.50</p></td></tr>
+        <tr><td></td><td colspan="2"><p class="small">Extra bread</p></td></tr>
+        <tr><td></td><td colspan="2"><p class="small">Extra bread</p></td></tr>
+        <tr><td width="30"><p>2</p></td><td><p><b>Cheese toast</b></p></td><td align="right"><p>&euro;7.00</p></td></tr>
+        <tr><td></td><td colspan="2"><p class="small">No sauce</p></td></tr>
+      </table>
+    </td></tr>
+    <tr><td>
+      <table width="100%">
+        <tr><td>Subtotal:</td><td align="right">&euro;11.50</td></tr>
+        <tr><td>Delivery:</td><td align="right">&euro;3.00</td></tr>
+        <tr><td><b>Total:</b></td><td align="right"><b>&euro;14.50</b></td></tr>
+      </table>
+    </td></tr>
+  </table>
+</td></tr></table>
+</body></html>"#;
+
+    /// Jeroen, Dec 2026: an order mail showed "1", "Tacos (L)" and "€9.99" on three lines.
+    #[test]
+    fn the_cells_of_an_order_row_are_on_one_line() {
+        let raw = format!("Content-Type: text/html; charset=utf-8\r\n\r\n{ORDER_MAIL}\r\n");
+        let b = parse_body(raw.as_bytes());
+        let text: Vec<&str> = b.text.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(
+            text,
+            vec![
+                "Your order's been received",
+                "Great news! The Soup Corner has received your order. Do you have questions or comments about your order? Please call the shop.",
+                "1   Soup of the day   €4.50",
+                // Twice in the mail (two times the same extra), so twice on screen.
+                "Extra bread",
+                "Extra bread",
+                "2   Cheese toast   €7.00",
+                "No sauce",
+                "Subtotal:   €11.50",
+                "Delivery:   €3.00",
+                "Total:   €14.50",
+            ]
+        );
+        // Bold survives the join: the name of the dish, not the amount or the price.
+        let row = b.lines.iter().find(|l| l.text().starts_with("1 ")).unwrap();
+        let bold: Vec<&str> = row.spans.iter().filter(|s| s.bold).map(|s| s.text.as_str()).collect();
+        assert_eq!(bold, vec!["Soup of the day"]);
+        assert!(b.lines[0].heading, "the heading above the table is still a heading");
     }
 
     fn fixture(name: &str) -> Vec<u8> {

@@ -7,6 +7,7 @@ pub mod headers;
 pub mod imap;
 pub mod mime;
 pub mod people;
+mod rows;
 pub mod smtp;
 mod timeout;
 mod tls;
