@@ -266,6 +266,11 @@ fn sealing_key(key: &[u8; KEY_LEN]) -> Result<LessSafeKey, VaultError> {
 mod tests {
     use super::*;
 
+    /// A made-up password, different every run (no fixed passwords in the code).
+    fn made_up() -> String {
+        hex::encode(random::<8>().unwrap())
+    }
+
     #[test]
     fn first_start_makes_one_key_and_keeps_it() {
         let slot = MemorySlot::default();
@@ -282,17 +287,18 @@ mod tests {
         let slot = MemorySlot::default();
         let v = Vault::new(&slot);
         let key = v.open_without_password().unwrap().unwrap();
-        v.set_password(&key, "correct horse").unwrap();
+        let (first, second, wrong) = (made_up(), made_up(), made_up());
+        v.set_password(&key, &first).unwrap();
         assert_eq!(v.lock().unwrap(), Lock::Password);
         assert!(v.open_without_password().unwrap().is_none(), "needs the password now");
         assert!(!slot.raw().unwrap().contains(&key.to_hex().as_str()[..16]), "key not saved readable");
 
-        assert!(matches!(v.unlock("wrong horse"), Err(VaultError::WrongPassword)));
-        assert_eq!(v.unlock("correct horse").unwrap().0.as_ref(), key.0.as_ref());
+        assert!(matches!(v.unlock(&wrong), Err(VaultError::WrongPassword)));
+        assert_eq!(v.unlock(&first).unwrap().0.as_ref(), key.0.as_ref());
 
-        v.set_password(&key, "battery staple").unwrap();
-        assert!(matches!(v.unlock("correct horse"), Err(VaultError::WrongPassword)));
-        assert_eq!(v.unlock("battery staple").unwrap().0.as_ref(), key.0.as_ref());
+        v.set_password(&key, &second).unwrap();
+        assert!(matches!(v.unlock(&first), Err(VaultError::WrongPassword)));
+        assert_eq!(v.unlock(&second).unwrap().0.as_ref(), key.0.as_ref());
 
         v.remove_password(&key).unwrap();
         assert_eq!(v.lock().unwrap(), Lock::Device);
@@ -304,7 +310,7 @@ mod tests {
         let slot = MemorySlot::default();
         let v = Vault::new(&slot);
         let key = v.open_without_password().unwrap().unwrap();
-        assert!(matches!(v.set_password(&key, "short"), Err(VaultError::PasswordTooShort)));
+        assert!(matches!(v.set_password(&key, &made_up()[..5]), Err(VaultError::PasswordTooShort)));
         assert_eq!(v.lock().unwrap(), Lock::Device);
     }
 

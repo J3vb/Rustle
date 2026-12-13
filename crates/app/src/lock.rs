@@ -432,6 +432,14 @@ mod tests {
         Security { slot, key }
     }
 
+    /// A made-up password, different every run (no fixed passwords in the code).
+    fn made_up() -> String {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u8(0);
+        format!("{:016x}", h.finish())
+    }
+
     fn typed(current: &str, new: &str, repeat: &str) -> Typed {
         Typed {
             current: Zeroizing::new(current.into()),
@@ -442,30 +450,28 @@ mod tests {
 
     #[test]
     fn set_change_and_remove_the_password() {
+        let (first, second, wrong) = (made_up(), made_up(), made_up());
         let s = security();
         assert!(!s.password_set());
-        apply(PasswordAsk::Set, &s, &typed("", "first password", "first password")).unwrap();
+        apply(PasswordAsk::Set, &s, &typed("", &first, &first)).unwrap();
         assert!(s.password_set());
 
-        let wrong = apply(PasswordAsk::Change, &s, &typed("nope", "second password", "second password"));
-        assert!(wrong.unwrap_err().contains("not right"));
-        apply(PasswordAsk::Change, &s, &typed("first password", "second password", "second password")).unwrap();
-        assert!(Vault::new(&*s.slot).unlock("second password").is_ok());
+        let refused = apply(PasswordAsk::Change, &s, &typed(&wrong, &second, &second));
+        assert!(refused.unwrap_err().contains("not right"));
+        apply(PasswordAsk::Change, &s, &typed(&first, &second, &second)).unwrap();
+        assert!(Vault::new(&*s.slot).unlock(&second).is_ok());
 
-        assert!(apply(PasswordAsk::Remove, &s, &typed("first password", "", "")).is_err());
-        apply(PasswordAsk::Remove, &s, &typed("second password", "", "")).unwrap();
+        assert!(apply(PasswordAsk::Remove, &s, &typed(&first, "", "")).is_err());
+        apply(PasswordAsk::Remove, &s, &typed(&second, "", "")).unwrap();
         assert!(!s.password_set());
     }
 
     #[test]
     fn typing_mistakes_are_caught_before_saving() {
         let s = security();
-        assert!(apply(PasswordAsk::Set, &s, &typed("", "short", "short")).unwrap_err().contains("at least"));
-        assert!(
-            apply(PasswordAsk::Set, &s, &typed("", "long enough 1", "long enough 2"))
-                .unwrap_err()
-                .contains("not the same")
-        );
+        let short = &made_up()[..5];
+        assert!(apply(PasswordAsk::Set, &s, &typed("", short, short)).unwrap_err().contains("at least"));
+        assert!(apply(PasswordAsk::Set, &s, &typed("", &made_up(), &made_up())).unwrap_err().contains("not the same"));
         assert!(!s.password_set());
     }
 
