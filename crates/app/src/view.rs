@@ -633,7 +633,9 @@ impl MailView {
             }
             Event::CalendarFailed { account, error, needs_sign_in } => {
                 let email = self.state.account_email(*account);
-                let text = if *needs_sign_in {
+                let text = if let Some(advice) = self.state.permission_advice(*account, error) {
+                    format!("{email}: {advice}")
+                } else if *needs_sign_in {
                     format!("{email}: sign in again to allow calendar access.")
                 } else {
                     format!("{email}: {error}")
@@ -696,7 +698,7 @@ impl MailView {
         let Some(form) = self.form.clone() else { return };
         match event {
             Event::AccountAdded { .. } | Event::SignedIn { .. } | Event::AccountRemoved { .. } => self.close_form(cx),
-            Event::AccountSetupFailed { error, .. } => form.update(cx, |f, cx| f.set_error(error.clone(), cx)),
+            Event::AccountSetupFailed { error, .. } => form.update(cx, |f, cx| f.set_failure(error.clone(), cx)),
             _ => {}
         }
     }
@@ -1011,7 +1013,12 @@ impl MailView {
 
     fn open_account(&mut self, account: rustle_domain::AccountId, cx: &mut Context<Self>) {
         let Some(t) = self.state.accounts.iter().find(|t| t.account.id == account) else { return };
-        let mode = Mode::Existing { account, email: t.account.config.email.clone(), auth: t.account.config.auth };
+        let mode = Mode::Existing {
+            account,
+            email: t.account.config.email.clone(),
+            auth: t.account.config.auth,
+            provider: t.account.config.provider,
+        };
         self.open_form(mode, cx);
         let signature = self.state.store().signature(account).unwrap_or_default();
         if let Some(form) = &self.form {
@@ -4525,6 +4532,34 @@ mod tests {
         assert_eq!(problems, vec!["me@example.org: sign in again to allow calendar access.".to_string()]);
     }
 
+    /// A switched-off Google API was reported as "sign in again", which cannot fix it.
+    #[gpui::test]
+    fn a_calendar_or_contacts_error_about_a_switched_off_api_says_what_to_switch_on(cx: &mut TestAppContext) {
+        let store = store_with_mail();
+        let gmail = store.insert_account(&preset(Provider::Gmail, "me@gmail.com", "Me")).unwrap();
+        let (view, rec, cx) = open_with(cx, store);
+        let error = "calendar server: calendar server said 403: the API is switched off".to_string();
+        rec.events.try_send(Event::CalendarFailed { account: gmail, error, needs_sign_in: false }).unwrap();
+        cx.run_until_parked();
+        let problems = view.read_with(cx, |v, cx| v.calendar.read(cx).problems.clone());
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].starts_with("me@gmail.com: An API that Rustle needs is switched off"), "{problems:?}");
+        assert!(problems[0].contains("CalDAV API") && problems[0].contains("APIs & Services"), "{problems:?}");
+        assert!(!problems[0].contains("403"), "no raw error: {problems:?}");
+
+        let error = "login failed: Google contacts said 403: a permission is missing".to_string();
+        rec.events.try_send(Event::ContactsFailed { account: gmail, error, needs_sign_in: true }).unwrap();
+        cx.run_until_parked();
+        let status = view.read_with(cx, |v, _| v.state.status.clone());
+        match status {
+            crate::state::Status::Error(text) => {
+                assert!(text.starts_with("me@gmail.com contacts: Rustle did not get all the permissions"), "{text}");
+                assert!(text.contains("tick every box"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[gpui::test]
     fn clicking_a_folder_and_a_message_selects_them(cx: &mut TestAppContext) {
         let (view, cx) = open(cx);
@@ -4981,6 +5016,104 @@ mod tests {
         });
         cx.simulate_keystrokes("escape");
         assert!(form_of(&view, cx).is_none());
+    }
+
+    /// What Microsoft answers when the app registration only allows work accounts.
+    const TENANT_ERROR: &str = "sign-in was refused: invalid_request AADSTS50020: User account 'x@outlook.com' from \
+        identity provider 'live.com' does not exist in tenant 'Microsoft Services' and cannot access the application.";
+
+    /// Jeroen got Microsoft's own tenant error and could not tell what to change.
+    #[gpui::test]
+    fn a_known_sign_in_error_is_shown_in_plain_words_with_the_raw_text_behind_details(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        view.update(cx, |v, cx| v.open_form(Mode::Add, cx));
+        cx.run_until_parked();
+        cx.simulate_input("me@outlook.com");
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(&rec.take()[..], [Command::AddAccount { password: None, .. }]));
+        rec.events.try_send(Event::AccountSetupFailed { account: None, error: TENANT_ERROR.into() }).unwrap();
+        cx.run_until_parked();
+
+        let form = form_of(&view, cx).expect("dialog stays open");
+        form.read_with(cx, |f, _| {
+            assert!(!f.busy);
+            let shown = f.error.clone().unwrap();
+            assert!(shown.contains("does not allow this kind of account"), "{shown}");
+            assert!(!shown.contains("AADSTS") && !shown.contains("tenant"), "plain words only: {shown}");
+            let steps = f.error_steps.join(" ");
+            assert!(steps.contains("Supported account types") && steps.contains("entra.microsoft.com"), "{steps}");
+            assert_eq!(f.error_details.as_deref(), Some(TENANT_ERROR), "the raw error is kept");
+        });
+        assert!(cx.debug_bounds("form-error").is_some() && cx.debug_bounds("form-error-steps").is_some());
+        assert!(cx.debug_bounds("form-error-details").is_none(), "the raw text is hidden at first");
+        let toggle = center(cx, "form-error-details-toggle");
+        cx.simulate_click(toggle, Modifiers::none());
+        assert!(cx.debug_bounds("form-error-details").is_some());
+        let toggle = center(cx, "form-error-details-toggle");
+        cx.simulate_click(toggle, Modifiers::none());
+        assert!(cx.debug_bounds("form-error-details").is_none());
+
+        // An error Rustle does not know is shown as it is, without made-up advice.
+        cx.simulate_keystrokes("enter");
+        rec.take();
+        let odd = "local redirect listener: address in use";
+        rec.events.try_send(Event::AccountSetupFailed { account: None, error: odd.into() }).unwrap();
+        cx.run_until_parked();
+        form.read_with(cx, |f, _| {
+            assert_eq!(f.error.as_deref(), Some(odd));
+            assert!(f.error_steps.is_empty() && f.error_details.is_none());
+        });
+        assert!(cx.debug_bounds("form-error-steps").is_none());
+        assert!(cx.debug_bounds("form-error-details-toggle").is_none());
+
+        // Typing in the form takes the old error away, steps and all.
+        rec.events.try_send(Event::AccountSetupFailed { account: None, error: TENANT_ERROR.into() }).unwrap();
+        cx.run_until_parked();
+        form.update(cx, |f, cx| f.set_kind(crate::account_form::Kind::Gmail, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("form-error").is_none() && cx.debug_bounds("form-error-steps").is_none());
+    }
+
+    /// An error page in the browser never reaches Rustle: the dialog lists those pages,
+    /// and the sign-in can be started again without waiting five minutes.
+    #[gpui::test]
+    fn the_dialog_lists_browser_errors_and_the_browser_can_be_opened_again(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        view.update(cx, |v, cx| v.open_form(Mode::Add, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("form-browser-help-toggle").is_none(), "not for a password account");
+        cx.simulate_input("me@outlook.com");
+        assert!(cx.debug_bounds("form-browser-error-0").is_none(), "closed at first");
+        let toggle = center(cx, "form-browser-help-toggle");
+        cx.simulate_click(toggle, Modifiers::none());
+        assert!(cx.debug_bounds("form-browser-help").is_some() && cx.debug_bounds("form-browser-error-0").is_some());
+        let form = form_of(&view, cx).unwrap();
+        assert_eq!(form.read_with(cx, |f, _| f.browser_provider()), Some(Provider::Microsoft));
+
+        // Waiting for the browser: Enter starts the sign-in again.
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(&rec.take()[..], [Command::AddAccount { password: None, .. }]));
+        assert!(form.read_with(cx, |f, _| f.busy));
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(&rec.take()[..], [Command::AddAccount { password: None, .. }]), "the browser opens again");
+        assert!(form.read_with(cx, |f, _| f.busy));
+
+        // Gmail has its own list; with an app password there is no browser.
+        form.update(cx, |f, cx| {
+            f.busy = false;
+            f.set_kind(crate::account_form::Kind::Gmail, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(form.read_with(cx, |f, _| f.browser_provider()), Some(Provider::Gmail));
+        assert!(cx.debug_bounds("form-browser-error-0").is_some());
+        form.update(cx, |f, cx| f.set_app_password(true, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("form-browser-help-toggle").is_none());
+        // A password login that is being checked cannot be sent twice.
+        cx.simulate_input("x");
+        form.update(cx, |f, _| f.busy = true);
+        cx.simulate_keystrokes("enter");
+        assert!(rec.take().is_empty());
     }
 
     #[gpui::test]
