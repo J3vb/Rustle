@@ -46,6 +46,36 @@ impl Render for DraggedFolder {
     }
 }
 
+/// An account line being dragged to another place in the folder list.
+#[derive(Clone)]
+pub struct DraggedAccount {
+    pub id: AccountId,
+    /// Its place in the list, to show where it would land.
+    pub place: usize,
+    pub name: SharedString,
+}
+
+impl Render for DraggedAccount {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px_2()
+            .py_1()
+            .max_w(scaled(220.))
+            .rounded(px(3.))
+            .bg(Theme::selected())
+            .border_1()
+            .border_color(Theme::accent())
+            .text_xs()
+            .text_color(Theme::bright())
+            .font_family(Theme::font_family())
+            .child(icon(Icon::Envelope, 14., Theme::muted()))
+            .child(div().truncate().child(self.name.clone()))
+    }
+}
+
 /// Each level of subfolders moves this far to the right.
 const INDENT: f32 = 16.;
 
@@ -114,8 +144,27 @@ impl MailView {
         }
     }
 
+    /// An account was dropped on another account: it takes that place.
+    fn drop_account_on(&mut self, dragged: &DraggedAccount, target: AccountId, cx: &mut Context<Self>) {
+        if self.state.move_account_onto(dragged.id, target) {
+            self.remember_sidebar(cx);
+        }
+    }
+
+    pub(super) fn step_account(&mut self, account: AccountId, by: isize, cx: &mut Context<Self>) {
+        if self.state.step_account(account, by) {
+            self.remember_sidebar(cx);
+        }
+    }
+
+    pub(super) fn reset_account_order(&mut self, cx: &mut Context<Self>) {
+        if self.state.reset_account_order() {
+            self.remember_sidebar(cx);
+        }
+    }
+
     /// An account keeps its colour when accounts are added, removed or put in another order.
-    fn account_tint(&self, account: AccountId) -> gpui::Hsla {
+    pub(super) fn account_tint(&self, account: AccountId) -> gpui::Hsla {
         let older = self.state.accounts.iter().filter(|t| t.account.id.0 < account.0).count();
         Theme::account_tint(older)
     }
@@ -191,6 +240,27 @@ impl MailView {
                     .cursor_pointer()
                     .hover(|s| s.bg(Theme::hover()))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_account(account_id, cx)))
+                    // An account dragged over another one: an orange line shows where it will land.
+                    .drag_over::<DraggedAccount>(move |s, d, _, _| {
+                        if d.id == account_id {
+                            s
+                        } else if d.place < ix {
+                            s.border_b_2().border_color(Theme::accent())
+                        } else {
+                            s.border_t_2().border_color(Theme::accent())
+                        }
+                    })
+                    .on_drop(
+                        cx.listener(move |this, d: &DraggedAccount, _, cx| this.drop_account_on(d, account_id, cx)),
+                    )
+                    .on_drag(
+                        DraggedAccount {
+                            id: account_id,
+                            place: ix,
+                            name: tree.account.config.display_name.clone().into(),
+                        },
+                        |d, _, _, cx| cx.new(|_| d.clone()),
+                    )
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
