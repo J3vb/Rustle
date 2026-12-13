@@ -159,6 +159,17 @@ pub fn save(store: &Store, message: MessageId, index: usize, filename: &str, dir
     Ok(path)
 }
 
+/// Write attachment `index` of a cached message to the exact file the user chose.
+/// An existing file is replaced: the system's save window already asked about that.
+pub fn save_to(store: &Store, message: MessageId, index: usize, path: &Path) -> anyhow::Result<()> {
+    let raw = store.get_body(message)?.ok_or_else(|| anyhow!("message is not downloaded yet"))?;
+    let bytes = rustle_protocol::mime::attachment_bytes(&raw, index).ok_or_else(|| anyhow!("attachment not found"))?;
+    std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+    mark_as_downloaded(path);
+    info!(message_id = message.0, index, bytes = bytes.len(), "attachment saved to a chosen place");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,6 +267,7 @@ mod tests {
                     flags: Default::default(),
                     size: 1,
                     message_id_header: None,
+                    has_attachments: false,
                 }],
             )
             .unwrap();

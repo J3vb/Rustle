@@ -336,13 +336,17 @@ impl Store {
         {
             let mut known = tx.prepare("SELECT 1 FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
             let mut stmt = tx.prepare(
-                "INSERT INTO messages (folder_id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "INSERT INTO messages (folder_id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header, has_attachments)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT (folder_id, uid) DO UPDATE SET
                     subject = excluded.subject, from_name = excluded.from_name,
                     from_email = excluded.from_email, to_json = excluded.to_json,
                     date = excluded.date, flags = excluded.flags, size = excluded.size,
-                    message_id_header = excluded.message_id_header",
+                    message_id_header = excluded.message_id_header,
+                    -- Once the message was downloaded the mark is exact; headers are only a guess.
+                    has_attachments = CASE
+                        WHEN EXISTS (SELECT 1 FROM message_bodies b WHERE b.message_id = messages.id)
+                        THEN messages.has_attachments ELSE excluded.has_attachments END",
             )?;
             for m in msgs {
                 let is_new = !known.exists(params![folder.0, m.uid as i64])?;
@@ -358,6 +362,7 @@ impl Store {
                     m.flags.to_bits(),
                     m.size as i64,
                     m.message_id_header,
+                    m.has_attachments,
                 ])?;
                 if is_new {
                     added.push((m.uid, MessageId(tx.last_insert_rowid())));
@@ -409,7 +414,8 @@ impl Store {
     pub fn list_messages(&self, folder: FolderId, limit: u32, offset: u32) -> Result<Vec<MessageSummary>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header
+            "SELECT id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header,
+                    has_attachments
              FROM messages WHERE folder_id = ?1
              ORDER BY date DESC, uid DESC LIMIT ?2 OFFSET ?3",
         )?;
@@ -427,6 +433,7 @@ impl Store {
                 flags: Flags::from_bits(r.get(7)?),
                 size: r.get::<_, i64>(8)? as u32,
                 message_id_header: r.get(9)?,
+                has_attachments: r.get(10)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -471,6 +478,72 @@ impl Store {
     /// mail in Inbox also makes it read in All Mail. Returns how many copies changed.
     pub fn copy_flags_to_label_copies(&self, id: MessageId) -> Result<usize> {
         Ok(self.conn().execute(COPY_FLAGS_SQL, [id.0])?)
+    }
+
+    /// Set the paperclip mark of one message. Returns true if it changed.
+    pub fn set_has_attachments(&self, id: MessageId, has: bool) -> Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE messages SET has_attachments = ?2 WHERE id = ?1 AND has_attachments <> ?2",
+            params![id.0, has],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Has the mail that was stored before paperclips existed got its marks?
+    pub fn attachments_checked(&self, folder: FolderId) -> Result<bool> {
+        let checked: Option<bool> = self
+            .conn()
+            .query_row("SELECT attachments_checked FROM folders WHERE id = ?1", [folder.0], |r| r.get(0))
+            .optional()?;
+        checked.ok_or_else(|| StoreError::NotFound(folder.to_string()))
+    }
+
+    /// Store paperclip marks for mail already in the folder (messages that were
+    /// downloaded keep their exact mark), and remember that the folder is done.
+    pub fn set_attachment_marks(&self, folder: FolderId, marks: &[(u32, bool)]) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        let mut changed = 0;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE messages SET has_attachments = ?3
+                 WHERE folder_id = ?1 AND uid = ?2 AND has_attachments <> ?3
+                   AND NOT EXISTS (SELECT 1 FROM message_bodies b WHERE b.message_id = messages.id)",
+            )?;
+            for (uid, has) in marks {
+                changed += stmt.execute(params![folder.0, *uid as i64, has])?;
+            }
+        }
+        tx.execute("UPDATE folders SET attachments_checked = 1 WHERE id = ?1", [folder.0])?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Always show web pictures in mail from this address.
+    pub fn allow_pictures_from(&self, email: &str) -> Result<()> {
+        let email = email.trim();
+        if !email.is_empty() {
+            self.conn().execute("INSERT OR IGNORE INTO picture_senders (email) VALUES (?1)", [email])?;
+        }
+        Ok(())
+    }
+
+    /// How many senders are on the "always show pictures" list.
+    pub fn picture_sender_count(&self) -> Result<usize> {
+        let n: i64 = self.conn().query_row("SELECT COUNT(*) FROM picture_senders", [], |r| r.get(0))?;
+        Ok(n as usize)
+    }
+
+    /// Empty the "always show pictures" list. Returns how many senders it held.
+    pub fn forget_picture_senders(&self) -> Result<usize> {
+        Ok(self.conn().execute("DELETE FROM picture_senders", [])?)
+    }
+
+    pub fn pictures_allowed_from(&self, email: &str) -> Result<bool> {
+        let n: i64 =
+            self.conn()
+                .query_row("SELECT COUNT(*) FROM picture_senders WHERE email = ?1", [email.trim()], |r| r.get(0))?;
+        Ok(n > 0)
     }
 
     pub fn save_body(&self, id: MessageId, raw: &[u8]) -> Result<()> {
@@ -531,7 +604,7 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT m.id, m.uid, m.subject, m.from_name, m.from_email, m.to_json, m.date, m.flags, m.size,
-                    m.message_id_header, m.folder_id, f.account_id, f.role
+                    m.message_id_header, m.folder_id, f.account_id, f.role, m.has_attachments
              FROM message_search s JOIN messages m ON m.id = s.rowid JOIN folders f ON f.id = m.folder_id
              WHERE message_search MATCH ?1
              ORDER BY m.date DESC, m.id DESC LIMIT ?2",
@@ -561,6 +634,7 @@ impl Store {
                     flags: Flags::from_bits(r.get(7)?),
                     size: r.get::<_, i64>(8)? as u32,
                     message_id_header: r.get(9)?,
+                    has_attachments: r.get(13)?,
                 },
             ))
         })?;

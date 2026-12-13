@@ -11,6 +11,8 @@ pub struct ParsedHeaders {
     /// Unix seconds from the Date header, if it parsed.
     pub date: Option<i64>,
     pub message_id: Option<String>,
+    /// The Content-Type says the message probably carries files.
+    pub has_attachments: bool,
 }
 
 fn convert(m: Mailbox<'_>) -> Option<Address> {
@@ -33,7 +35,19 @@ pub fn parse(raw: &[u8]) -> ParsedHeaders {
         to: addresses(msg.to()),
         date: msg.date().map(|d| d.to_timestamp()),
         message_id,
+        has_attachments: msg.content_type().is_some_and(|ct| carries_files(ct.ctype(), ct.subtype())),
     }
+}
+
+/// A guess from the top-level Content-Type alone: `multipart/mixed` is how mail
+/// programs wrap text plus files, and a message that is itself a PDF or picture is a file.
+/// Text, `multipart/alternative` (plain + HTML) and `multipart/related` (HTML + its pictures) are not.
+fn carries_files(ctype: &str, subtype: Option<&str>) -> bool {
+    let subtype = subtype.unwrap_or_default();
+    if ctype.eq_ignore_ascii_case("multipart") {
+        return subtype.eq_ignore_ascii_case("mixed");
+    }
+    !ctype.eq_ignore_ascii_case("text") && !ctype.eq_ignore_ascii_case("message")
 }
 
 #[cfg(test)]
@@ -74,5 +88,18 @@ Message-ID: <abc@example.be>\r\n\r\n";
     fn garbage_does_not_panic() {
         let _ = parse(&[0xff, 0xfe, 0x00, b'\n']);
         let _ = parse(b"");
+    }
+
+    #[test]
+    fn the_content_type_says_whether_files_are_likely_attached() {
+        let clip =
+            |content_type: &str| parse(format!("Subject: x\r\n{content_type}\r\n\r\n").as_bytes()).has_attachments;
+        assert!(clip("Content-Type: multipart/mixed; boundary=\"b\""), "text plus files");
+        assert!(clip("Content-Type: Multipart/Mixed; boundary=b"));
+        assert!(clip("Content-Type: application/pdf; name=\"a.pdf\""), "the message is the file");
+        assert!(!clip("Content-Type: multipart/alternative; boundary=b"), "plain text and HTML of the same mail");
+        assert!(!clip("Content-Type: multipart/related; boundary=b"), "HTML with its own pictures");
+        assert!(!clip("Content-Type: text/html; charset=utf-8"));
+        assert!(!clip("X-Nothing: here"), "no Content-Type means plain text");
     }
 }

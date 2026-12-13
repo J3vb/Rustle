@@ -350,6 +350,7 @@ mod tests {
             flags: Default::default(),
             size: 1,
             message_id_header: Some("<p1@example.be>".into()),
+            has_attachments: false,
         }
     }
 

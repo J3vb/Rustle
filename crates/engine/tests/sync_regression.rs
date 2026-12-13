@@ -489,6 +489,61 @@ fn a_crashed_sync_reports_failure_and_does_not_block_the_next_one() {
 
 // ---- Skipping folders where nothing changed ----
 
+const MAIL_WITH_FILE: &[u8] = b"From: billing@example.com\r\nSubject: Invoice\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nSee attached\r\n--b\r\nContent-Type: application/pdf; name=\"inv.pdf\"\r\nContent-Disposition: attachment; filename=\"inv.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b--\r\n";
+
+fn paperclips(s: &Setup) -> Vec<(String, bool)> {
+    s.store.list_messages(s.inbox().id, 10, 0).unwrap().into_iter().map(|m| (m.subject, m.has_attachments)).collect()
+}
+
+/// Review finding: the message list did not show which mail has a file attached.
+#[tokio::test]
+async fn mail_with_a_file_gets_a_paperclip_from_its_headers_alone() {
+    let s = setup();
+    s.server.deliver("INBOX", "Plain", "a@example.com", 100);
+    s.server.deliver_with_raw("INBOX", "Invoice", "billing@example.com", 200, MAIL_WITH_FILE.to_vec());
+    s.sync().await;
+    assert_eq!(paperclips(&s), [("Invoice".to_string(), true), ("Plain".to_string(), false)]);
+    assert_eq!(s.server.raw_fetch_count(), 0, "no message was downloaded for it");
+}
+
+/// Mail stored by a version without paperclips gets its marks on the next sync:
+/// one look at the headers per folder, and never again.
+#[tokio::test]
+async fn mail_stored_before_paperclips_existed_is_marked_once() {
+    let s = setup();
+    s.server.deliver("INBOX", "Plain", "a@example.com", 100);
+    s.server.deliver_with_raw("INBOX", "Invoice", "billing@example.com", 200, MAIL_WITH_FILE.to_vec());
+    // The store as the older version left it: the mail is there, without marks.
+    let inbox = s.store.upsert_folder(s.account.id, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    let old = |uid, subject: &str, date| rustle_domain::MessageHeaders {
+        uid,
+        subject: subject.into(),
+        from: None,
+        to: vec![],
+        date,
+        flags: Flags::default(),
+        size: 1,
+        message_id_header: None,
+        has_attachments: false,
+    };
+    s.store.upsert_messages(inbox, &[old(1, "Plain", 100), old(2, "Invoice", 200)]).unwrap();
+    assert_eq!(paperclips(&s), [("Invoice".to_string(), false), ("Plain".to_string(), false)]);
+
+    s.sync().await;
+    assert_eq!(paperclips(&s), [("Invoice".to_string(), true), ("Plain".to_string(), false)]);
+    assert_eq!(s.server.take_headers_fetched(), 2, "the two stored messages, once");
+
+    // The marks are our own notes: the folder still counts as unchanged, and nothing is asked again.
+    let again = s.sync().await;
+    assert_eq!(again.unchanged_folders, 2);
+    assert_eq!(s.server.take_headers_fetched(), 0);
+
+    // New mail only costs its own headers.
+    s.server.deliver("INBOX", "New", "a@example.com", 300);
+    s.sync().await;
+    assert_eq!(s.server.take_headers_fetched(), 1);
+}
+
 /// Review finding: every sync asked the server for all UIDs and all flags of
 /// every folder, also when nothing had changed.
 #[tokio::test]

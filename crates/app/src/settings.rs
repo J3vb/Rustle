@@ -98,6 +98,9 @@ pub struct Settings {
     pub sync_minutes: u32,
     /// Show a system notification when new mail arrives.
     pub notify_new_mail: bool,
+    /// Pictures a message loads from the web wait for a click. The sender of such a
+    /// picture can see that, and when, the message was opened.
+    pub ask_before_web_pictures: bool,
 }
 
 impl Default for Settings {
@@ -108,6 +111,7 @@ impl Default for Settings {
             font: String::new(),
             sync_minutes: 5,
             notify_new_mail: true,
+            ask_before_web_pictures: true,
         }
     }
 }
@@ -171,6 +175,14 @@ mod tests {
         assert!(s.notify_new_mail);
     }
 
+    /// Loading a web picture tells its sender the mail was opened, so the safe choice is the default.
+    #[test]
+    fn web_pictures_ask_first_unless_the_user_chose_otherwise() {
+        assert!(Settings::default().ask_before_web_pictures);
+        let s: Settings = serde_json::from_str(r#"{"ask_before_web_pictures":false}"#).unwrap();
+        assert!(!s.ask_before_web_pictures);
+    }
+
     #[test]
     fn save_and_load_roundtrip_and_a_bad_file_gives_defaults() {
         let dir = tempfile::tempdir().unwrap();
@@ -182,6 +194,7 @@ mod tests {
             font: "OpenDyslexic".into(),
             sync_minutes: 0,
             notify_new_mail: false,
+            ask_before_web_pictures: false,
         };
         file.save(&s);
         assert_eq!(file.load(), s);

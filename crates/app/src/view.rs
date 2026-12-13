@@ -31,7 +31,7 @@ use crate::link::EngineLink;
 use crate::selection::{self, TextPos, TextSelection};
 use crate::settings::{Settings, SettingsFile};
 use crate::settings_view::{SettingsEvent, SettingsView};
-use crate::state::{BodyView, ListFooter, MailState, Status};
+use crate::state::{BodyView, ListFooter, MailState, SpamAction, Status};
 use crate::theme::{Theme, scaled};
 
 actions!(
@@ -58,6 +58,7 @@ actions!(
         ReplyAll,
         Forward,
         DeleteMessage,
+        ArchiveMessage,
         OpenMoveMenu,
         CloseMenu,
         CopyText,
@@ -108,6 +109,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-f", Forward, ctx),
         KeyBinding::new("delete", DeleteMessage, letters),
         KeyBinding::new("ctrl-d", DeleteMessage, letters),
+        KeyBinding::new("a", ArchiveMessage, letters),
         KeyBinding::new("m", OpenMoveMenu, letters),
         KeyBinding::new("escape", CloseMenu, letters),
         KeyBinding::new("ctrl-c", CopyText, letters),
@@ -636,6 +638,8 @@ impl MailView {
     pub fn use_settings(&mut self, file: SettingsFile, cx: &mut Context<Self>) {
         self.settings = file.load();
         self.settings_file = file;
+        let cmds = self.state.set_ask_before_web_pictures(self.settings.ask_before_web_pictures);
+        self.send_all(cmds);
         cx.notify();
     }
 
@@ -649,9 +653,17 @@ impl MailView {
         }
         self.move_menu = false;
         let (settings, fonts) = (self.settings.clone(), crate::settings_view::fonts_to_offer(cx));
-        let view = cx.new(|cx| SettingsView::new(settings, fonts, cx));
+        let trusted = self.state.store().picture_sender_count().unwrap_or(0);
+        let view = cx.new(|cx| SettingsView::new(settings, fonts, trusted, cx));
         self._settings_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &SettingsEvent, cx| match ev {
             SettingsEvent::Changed(new) => this.apply_settings(new.clone(), cx),
+            SettingsEvent::ForgetPictureSenders => {
+                match this.state.store().forget_picture_senders() {
+                    Ok(n) => tracing::info!(senders = n, "always-show-pictures list emptied"),
+                    Err(e) => tracing::error!(error = %e, "could not empty the always-show-pictures list"),
+                }
+                cx.notify();
+            }
             SettingsEvent::Close => this.close_settings(cx),
         }));
         self.pending_focus = Some(view.read(cx).focus_handle(cx));
@@ -683,6 +695,8 @@ impl MailView {
             let line_px = new.line_spacing.line_px();
             compose.update(cx, |v, cx| v.set_line_px(line_px, cx));
         }
+        let cmds = self.state.set_ask_before_web_pictures(new.ask_before_web_pictures);
+        self.send_all(cmds);
         self.settings_file.save(&new);
         self.settings = new;
         cx.notify();
@@ -871,6 +885,45 @@ impl MailView {
         let cmds = self.state.delete_selected();
         self.send_all(cmds);
         self.after_selection(self.state.selected_message, cx);
+    }
+
+    fn archive_message(&mut self, _: &ArchiveMessage, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_menu = false;
+        let cmds = self.state.archive_selected();
+        self.send_all(cmds);
+        self.after_selection(self.state.selected_message, cx);
+    }
+
+    fn toggle_spam(&mut self, cx: &mut Context<Self>) {
+        self.move_menu = false;
+        let cmds = self.state.toggle_spam();
+        self.send_all(cmds);
+        self.after_selection(self.state.selected_message, cx);
+    }
+
+    /// The Archive and Spam buttons, each only when the account has a folder for it.
+    fn render_filing_buttons(&self, cx: &mut Context<Self>) -> Vec<gpui::Stateful<gpui::Div>> {
+        let mut buttons = Vec::new();
+        if self.state.archive_target().is_some() {
+            buttons.push(
+                hint_button("archive", "Archive", "A")
+                    .debug_selector(|| "archive".into())
+                    .on_click(cx.listener(|this, _, w, cx| this.archive_message(&ArchiveMessage, w, cx))),
+            );
+        }
+        let spam = match self.state.spam_action() {
+            Some(SpamAction::Spam(_)) => Some("Spam"),
+            Some(SpamAction::NotSpam(_)) => Some("Not spam"),
+            None => None,
+        };
+        if let Some(label) = spam {
+            buttons.push(
+                hint_button("spam", label, "")
+                    .debug_selector(|| "spam".into())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_spam(cx))),
+            );
+        }
+        buttons
     }
 
     fn open_move_menu(&mut self, _: &OpenMoveMenu, _: &mut Window, cx: &mut Context<Self>) {
@@ -1096,6 +1149,39 @@ impl MailView {
                     )),
                     Err(e) => {
                         tracing::warn!(error = %e, "could not open attachment");
+                        Status::Error(format!("Attachment: {e}"))
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Ask where to save an attachment, then write it there. The file is not opened.
+    fn save_attachment_as(&mut self, message: MessageId, att: AttachmentInfo, cx: &mut Context<Self>) {
+        let dir = crate::attachments::download_dir().unwrap_or_default();
+        let name = crate::attachments::safe_file_name(&att.filename);
+        let chosen = cx.prompt_for_new_path(&dir, Some(&name));
+        let store = self.state.store().clone();
+        cx.spawn(async move |this, cx| {
+            let result = match chosen.await {
+                Ok(Ok(Some(path))) => {
+                    cx.background_spawn(async move {
+                        crate::attachments::save_to(&store, message, att.index, &path)?;
+                        anyhow::Ok(path)
+                    })
+                    .await
+                }
+                // The save window was closed without picking a place.
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(e)) => Err(e),
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.state.status = match result {
+                    Ok(path) => Status::Ok(format!("Saved {}", path.display())),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not save attachment");
                         Status::Error(format!("Attachment: {e}"))
                     }
                 };
@@ -1751,6 +1837,7 @@ impl MailView {
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_flag(&ToggleFlag, w, cx))),
             )
             .child(div().w(px(10.)))
+            .children(self.render_filing_buttons(cx))
             .child(
                 hint_button("move", "Move to…", "M")
                     .debug_selector(|| "move".into())
@@ -1785,6 +1872,7 @@ impl MailView {
                     .debug_selector(|| "toggle-flag".into())
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_flag(&ToggleFlag, w, cx))),
             )
+            .children(self.render_filing_buttons(cx))
             .child(
                 hint_button("move", "Move to…", "M")
                     .debug_selector(|| "move".into())
@@ -1871,6 +1959,8 @@ impl MailView {
             let mut chips = div().flex().flex_wrap().gap_2().pb_3();
             for att in &body.attachments {
                 let a = att.clone();
+                let save_as = att.clone();
+                let ix = att.index;
                 chips = chips.child(
                     div()
                         .id(("attachment", att.index))
@@ -1896,6 +1986,21 @@ impl MailView {
                                 .font_family(Theme::mono_family())
                                 .text_color(Theme::muted())
                                 .child(human_size(att.size)),
+                        )
+                        .child(
+                            div()
+                                .id(("attachment-save", ix))
+                                .debug_selector(move || format!("attachment-save-{ix}"))
+                                .pl_2()
+                                .border_l_1()
+                                .border_color(Theme::border())
+                                .text_color(Theme::muted())
+                                .hover(|s| s.text_color(Theme::bright()))
+                                .child("Save as…")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.save_attachment_as(id, save_as.clone(), cx);
+                                })),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| this.open_attachment(id, a.clone(), cx))),
                 );
@@ -1931,15 +2036,22 @@ impl MailView {
             }
         }
         if self.state.pictures_blocked {
+            let sender = self.state.blocked_pictures_sender();
             col = col.child(
                 div()
+                    .debug_selector(|| "pictures-bar".into())
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .mb_3()
                     .text_xs()
                     .text_color(Theme::muted())
-                    .child("Pictures from the web are not loaded for mail in Junk.")
+                    .child(if sender.is_some() {
+                        "Pictures from the web are not loaded yet."
+                    } else {
+                        "Pictures from the web are not loaded for mail in Junk."
+                    })
                     .child(
                         hint_button("show-pictures", "Show pictures", "")
                             .debug_selector(|| "show-pictures".into())
@@ -1948,7 +2060,28 @@ impl MailView {
                                 this.send_all(cmds);
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .when_some(sender, |bar, email| {
+                        bar.child(
+                            div()
+                                .id("always-show-pictures")
+                                .debug_selector(|| "always-show-pictures".into())
+                                .flex()
+                                .items_center()
+                                .h(scaled(24.))
+                                .px_2()
+                                .rounded(px(3.))
+                                .text_color(Theme::text())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(Theme::hover()))
+                                .child(format!("Always show from {email}"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let cmds = this.state.always_show_pictures_from_sender();
+                                    this.send_all(cmds);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             );
         }
         if body.lines.is_empty() {
@@ -2387,6 +2520,16 @@ fn message_row(m: &MessageSummary, ix: usize, selected: bool, folder: Option<Str
         .when_some(folder, |d, f| {
             d.child(div().flex_none().max_w(scaled(90.)).truncate().text_xs().text_color(Theme::muted()).child(f))
         })
+        .when(m.has_attachments, |d| {
+            d.child(
+                div()
+                    .debug_selector(move || format!("clip-{ix}"))
+                    .flex_none()
+                    .text_xs()
+                    .text_color(Theme::muted())
+                    .child("📎"),
+            )
+        })
         .when(m.flags.flagged, |d| d.child(div().flex_none().text_xs().text_color(Theme::accent()).child("⚑")))
         .child(
             div()
@@ -2602,6 +2745,7 @@ impl Render for MailView {
             .on_action(cx.listener(Self::reply_all))
             .on_action(cx.listener(Self::forward))
             .on_action(cx.listener(Self::delete_message))
+            .on_action(cx.listener(Self::archive_message))
             .on_action(cx.listener(Self::open_move_menu))
             .on_action(cx.listener(Self::close_menu))
             .on_action(cx.listener(Self::copy_text))
@@ -2720,6 +2864,7 @@ mod tests {
                 flags: Flags { seen: uid % 2 == 0, ..Default::default() },
                 size: 2048,
                 message_id_header: None,
+                has_attachments: false,
             })
             .collect();
         store.upsert_messages(inbox, &msgs).unwrap();
@@ -2737,6 +2882,7 @@ mod tests {
                 flags: Flags { seen: true, ..Default::default() },
                 size: 1,
                 message_id_header: None,
+                has_attachments: false,
             })
             .collect()
     }
@@ -3097,6 +3243,7 @@ mod tests {
                 flags: Flags::default(),
                 size: 1,
                 message_id_header: None,
+                has_attachments: false,
             })
             .collect();
         store.upsert_messages(inbox, &more).unwrap();
@@ -4415,6 +4562,7 @@ mod tests {
                     flags: Flags::default(),
                     size: 100,
                     message_id_header: None,
+                    has_attachments: false,
                 }],
             )
             .unwrap();
@@ -4680,5 +4828,211 @@ mod tests {
         assert!(cx.shown_system_notifications().is_empty());
         assert_eq!(cx.window_title().as_deref(), Some("(16) Rustle"), "the count still follows");
         view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("New mail from Bart".into())));
+    }
+
+    /// Review finding: the list did not show which mail has a file attached.
+    #[gpui::test]
+    fn mail_with_a_file_shows_a_paperclip_in_the_list(cx: &mut TestAppContext) {
+        let store = store_with_mail();
+        let mail = deliver_new(&store, 31, "Bart", "Invoice");
+        store.set_has_attachments(mail.message, true).unwrap();
+        let (view, _rec, cx) = open_with(cx, store.clone());
+        assert!(cx.debug_bounds("clip-0").is_some(), "the newest mail has a file");
+        assert!(cx.debug_bounds("clip-1").is_none());
+
+        // The guess was wrong: opening the mail shows there is no file, and the paperclip goes.
+        store.save_body(mail.message, b"Subject: Invoice\r\n\r\nNo file after all.\r\n").unwrap();
+        let row = center(cx, "message-0");
+        cx.simulate_click(row, Modifiers::none());
+        assert!(cx.debug_bounds("clip-0").is_none());
+        view.read_with(cx, |v, _| assert!(!v.state.messages[0].has_attachments));
+        assert!(!store.list_messages(mail.folder, 1, 0).unwrap()[0].has_attachments, "stored too");
+    }
+
+    fn store_with_archive_and_junk()
+    -> (Store, rustle_domain::FolderId, rustle_domain::FolderId, rustle_domain::FolderId) {
+        let store = store_with_mail();
+        let acc = store.list_accounts().unwrap()[0].id;
+        let inbox =
+            store.list_folders(acc).unwrap().into_iter().find(|f| f.role == Some(FolderRole::Inbox)).unwrap().id;
+        let archive = store.upsert_folder(acc, "Archive", Some("/"), Some(FolderRole::Archive)).unwrap();
+        let junk = store.upsert_folder(acc, "Junk", Some("/"), Some(FolderRole::Junk)).unwrap();
+        store.upsert_messages(junk, &store_headers(2)).unwrap();
+        (store, inbox, archive, junk)
+    }
+
+    /// Review finding: no quick way to archive a message.
+    #[gpui::test]
+    fn the_archive_button_and_the_a_key_move_mail_to_the_archive_folder(cx: &mut TestAppContext) {
+        let (store, _, archive, _) = store_with_archive_and_junk();
+        let (view, rec, cx) = open_with(cx, store);
+        assert!(cx.debug_bounds("archive").is_none(), "nothing selected yet");
+        let row = center(cx, "message-0");
+        cx.simulate_click(row, Modifiers::none());
+        rec.take();
+        let first = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
+        let button = center(cx, "archive");
+        cx.simulate_click(button, Modifiers::none());
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Move { messages: vec![first], to: archive }]);
+
+        // The next message is selected; A archives that one. Several at once work too.
+        let second = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
+        cx.simulate_keystrokes("a");
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Move { messages: vec![second], to: archive }]);
+        cx.simulate_keystrokes("shift-down shift-down");
+        let three = view.read_with(cx, |v, _| v.state.selection());
+        assert_eq!(three.len(), 3);
+        let button = center(cx, "archive");
+        cx.simulate_click(button, Modifiers::none());
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Move { messages: three, to: archive }]);
+        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 25));
+    }
+
+    #[gpui::test]
+    fn without_an_archive_folder_there_is_no_archive_button(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        let row = center(cx, "message-0");
+        cx.simulate_click(row, Modifiers::none());
+        assert!(cx.debug_bounds("archive").is_none());
+        assert!(cx.debug_bounds("spam").is_none(), "and no Junk folder, so no spam button");
+        cx.simulate_keystrokes("a");
+        assert!(moves_and_deletes(&rec).is_empty());
+        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 30));
+    }
+
+    /// Review finding: no way to mark mail as spam, or to rescue mail from Junk.
+    #[gpui::test]
+    fn the_spam_button_moves_to_junk_and_in_junk_it_moves_back_to_the_inbox(cx: &mut TestAppContext) {
+        let (store, inbox, _, junk) = store_with_archive_and_junk();
+        let (view, rec, cx) = open_with(cx, store);
+        let row = center(cx, "message-0");
+        cx.simulate_click(row, Modifiers::none());
+        rec.take();
+        let id = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
+        view.read_with(cx, |v, _| assert_eq!(v.state.spam_action(), Some(SpamAction::Spam(junk))));
+        let button = center(cx, "spam");
+        cx.simulate_click(button, Modifiers::none());
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Move { messages: vec![id], to: junk }]);
+
+        view.update(cx, |v, cx| {
+            v.state.select_folder(junk);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let row = center(cx, "message-0");
+        cx.simulate_click(row, Modifiers::none());
+        rec.take();
+        let id = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
+        view.read_with(cx, |v, _| assert_eq!(v.state.spam_action(), Some(SpamAction::NotSpam(inbox))));
+        let button = center(cx, "spam");
+        cx.simulate_click(button, Modifiers::none());
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Move { messages: vec![id], to: inbox }]);
+    }
+
+    const RAW_WITH_WEB_PICTURE: &[u8] = b"From: Anna <anna@example.be>\r\nSubject: Subject 30\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n<p>Hello</p><img src=\"https://img.example.be/banner.png\">\r\n";
+
+    fn fetches(rec: &crate::link::Recorder) -> Vec<Command> {
+        rec.take().into_iter().filter(|c| matches!(c, Command::FetchImages { .. })).collect()
+    }
+
+    /// Review finding: web pictures loaded by themselves, which tells the sender the mail was opened.
+    #[gpui::test]
+    fn web_pictures_wait_for_a_click_and_a_sender_can_be_trusted(cx: &mut TestAppContext) {
+        let store = store_with_mail();
+        let (view, rec, cx) = open_with(cx, store.clone());
+        let (first, second) = view.read_with(cx, |v, _| (v.state.messages[0].id, v.state.messages[1].id));
+        store.save_body(first, RAW_WITH_WEB_PICTURE).unwrap();
+        store.save_body(second, RAW_WITH_WEB_PICTURE).unwrap();
+        let banner =
+            |id| vec![Command::FetchImages { message: id, urls: vec!["https://img.example.be/banner.png".into()] }];
+
+        let row = center(cx, "message-0");
+        cx.simulate_click(row, Modifiers::none());
+        assert!(fetches(&rec).is_empty(), "nothing is asked from the web");
+        assert!(cx.debug_bounds("pictures-bar").is_some());
+        let show = center(cx, "show-pictures");
+        cx.simulate_click(show, Modifiers::none());
+        assert_eq!(fetches(&rec), banner(first));
+        assert!(cx.debug_bounds("pictures-bar").is_none());
+
+        // The next mail of the same sender asks again, until the sender is trusted.
+        let row = center(cx, "message-1");
+        cx.simulate_click(row, Modifiers::none());
+        assert!(fetches(&rec).is_empty());
+        let always = center(cx, "always-show-pictures");
+        cx.simulate_click(always, Modifiers::none());
+        assert_eq!(fetches(&rec), banner(second));
+        assert!(cx.debug_bounds("pictures-bar").is_none());
+        assert!(store.pictures_allowed_from("anna@example.be").unwrap());
+
+        // Settings can forget the trusted senders again.
+        open_settings_dialog(&view, cx);
+        pick(cx, "pictures-forget");
+        assert!(cx.debug_bounds("pictures-forget").is_none());
+        assert_eq!(store.picture_sender_count().unwrap(), 0);
+    }
+
+    #[gpui::test]
+    fn the_setting_always_show_loads_web_pictures_without_asking_and_is_saved(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = SettingsFile(Some(dir.path().join("settings.json")));
+        let store = store_with_mail();
+        let (view, rec, cx) = open_with(cx, store.clone());
+        view.update(cx, |v, cx| v.use_settings(file.clone(), cx));
+        let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+        store.save_body(first, RAW_WITH_WEB_PICTURE).unwrap();
+        let row = center(cx, "message-0");
+        cx.simulate_click(row, Modifiers::none());
+        assert!(fetches(&rec).is_empty());
+        assert!(cx.debug_bounds("pictures-forget").is_none(), "no trusted senders, nothing to forget");
+
+        // Choosing "Always show" loads the pictures of the open mail right away.
+        open_settings_dialog(&view, cx);
+        pick(cx, "pictures-always");
+        assert_eq!(fetches(&rec).len(), 1);
+        assert!(!file.load().ask_before_web_pictures);
+        cx.simulate_keystrokes("escape");
+        assert!(cx.debug_bounds("pictures-bar").is_none());
+
+        // The saved choice is used at the next start.
+        let again = MailState::new(store.clone());
+        assert!(again.ask_before_web_pictures, "a fresh state asks first");
+        view.update(cx, |v, cx| {
+            v.state.ask_before_web_pictures = true;
+            v.use_settings(file.clone(), cx);
+        });
+        view.read_with(cx, |v, _| assert!(!v.state.ask_before_web_pictures));
+    }
+
+    /// Review finding: an attachment could only be saved to Downloads and was opened at once.
+    #[gpui::test]
+    fn save_as_writes_the_attachment_where_the_user_chose_and_does_not_open_it(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open(cx);
+        let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+        view.read_with(cx, |v, _| v.state.store().save_body(id, RAW_WITH_ATTACHMENT).unwrap());
+        let row = center(cx, "message-0");
+        cx.simulate_click(row, Modifiers::none());
+        let status_before = view.read_with(cx, |v, _| v.state.status.clone());
+
+        // Closing the save window without picking a place changes nothing.
+        let save_as = center(cx, "attachment-save-0");
+        cx.simulate_click(save_as, Modifiers::none());
+        assert!(cx.did_prompt_for_new_path());
+        cx.simulate_new_path_selection(|_| None);
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert_eq!(v.state.status, status_before, "the click did not also open the file"));
+
+        let target = dir.path().join("my invoice.pdf");
+        cx.simulate_click(save_as, Modifiers::none());
+        cx.simulate_new_path_selection({
+            let target = target.clone();
+            move |_| Some(target)
+        });
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-1.4\n");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.status, Status::Ok(format!("Saved {}", target.display())));
+        });
     }
 }

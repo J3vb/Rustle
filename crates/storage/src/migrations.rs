@@ -194,4 +194,21 @@ pub const MIGRATIONS: &[&str] = &[
         UPDATE folders SET sync_mark = NULL WHERE id = old.folder_id AND sync_mark IS NOT NULL;
     END;
     "#,
+    // 13: paperclip in the message list, and senders whose web pictures are always shown.
+    // `attachments_checked`: the mail stored before this version got its paperclip marks.
+    // The update trigger now only fires for changes the server also knows (place and flags),
+    // so setting a paperclip mark does not make the next sync compare the whole folder.
+    r#"
+    ALTER TABLE messages ADD COLUMN has_attachments INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE folders ADD COLUMN attachments_checked INTEGER NOT NULL DEFAULT 0;
+
+    DROP TRIGGER messages_changed_update;
+    CREATE TRIGGER messages_changed_update AFTER UPDATE OF folder_id, uid, flags ON messages BEGIN
+        UPDATE folders SET sync_mark = NULL WHERE id IN (old.folder_id, new.folder_id) AND sync_mark IS NOT NULL;
+    END;
+
+    CREATE TABLE picture_senders (
+        email TEXT PRIMARY KEY COLLATE NOCASE
+    ) WITHOUT ROWID;
+    "#,
 ];

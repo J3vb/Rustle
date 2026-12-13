@@ -22,6 +22,7 @@ fn msg(uid: u32, date: i64, seen: bool) -> MessageHeaders {
         flags: Flags { seen, ..Default::default() },
         size: 1000 + uid,
         message_id_header: Some(format!("<{uid}@example.com>")),
+        has_attachments: false,
     }
 }
 
@@ -323,6 +324,7 @@ fn search_shows_gmail_label_copies_once() {
     // The same message (same Message-ID) in three folders, under other UIDs.
     let copy = |uid| MessageHeaders {
         message_id_header: Some("<bill@x.be>".into()),
+        has_attachments: false,
         ..mail(uid, "Factuur", ("P", "p@x.be"), 9)
     };
     store.upsert_messages(all, &[copy(50)]).unwrap();
@@ -331,6 +333,7 @@ fn search_shows_gmail_label_copies_once() {
     // Only in Trash and All Mail: All Mail wins.
     let gone = |uid| MessageHeaders {
         message_id_header: Some("<old@x.be>".into()),
+        has_attachments: false,
         ..mail(uid, "Factuur oud", ("P", "p@x.be"), 1)
     };
     store.upsert_messages(trash, &[gone(4)]).unwrap();
@@ -714,4 +717,108 @@ fn a_folder_counts_as_synced_only_after_a_finished_sync() {
     store.mark_folder_synced(inbox).unwrap();
     assert!(store.folder_was_synced(inbox).unwrap());
     assert!(store.folder_was_synced(FolderId(999)).is_err());
+}
+
+#[test]
+fn paperclip_marks_are_stored_listed_and_found_by_search() {
+    let (store, _, inbox) = setup();
+    let with_file = MessageHeaders { has_attachments: true, subject: "Factuur maart".into(), ..msg(2, 200, false) };
+    store.upsert_messages(inbox, &[msg(1, 100, false), with_file.clone()]).unwrap();
+    let clips =
+        || store.list_messages(inbox, 10, 0).unwrap().iter().map(|m| (m.uid, m.has_attachments)).collect::<Vec<_>>();
+    assert_eq!(clips(), [(2, true), (1, false)]);
+    assert!(store.search("factuur", 10).unwrap()[0].has_attachments);
+
+    // Headers are only a guess. A later sync may change it while the mail is not downloaded...
+    store.upsert_messages(inbox, &[MessageHeaders { has_attachments: false, ..with_file.clone() }]).unwrap();
+    assert_eq!(clips(), [(2, false), (1, false)]);
+    // ...but once it is downloaded the app knows for sure, and a sync leaves that alone.
+    let id = store.list_messages(inbox, 10, 0).unwrap()[0].id;
+    store.save_body(id, b"raw").unwrap();
+    assert!(store.set_has_attachments(id, true).unwrap());
+    assert!(!store.set_has_attachments(id, true).unwrap(), "already set");
+    store.upsert_messages(inbox, &[MessageHeaders { has_attachments: false, ..with_file }]).unwrap();
+    assert_eq!(clips(), [(2, true), (1, false)]);
+}
+
+/// Mail stored by an older version has no paperclip marks. They are added once per folder.
+#[test]
+fn old_mail_gets_paperclip_marks_once_and_the_folder_remembers() {
+    let (store, _, inbox) = setup();
+    assert!(!store.attachments_checked(inbox).unwrap());
+    store.upsert_messages(inbox, &[msg(1, 100, false), msg(2, 200, false), msg(3, 300, false)]).unwrap();
+    let downloaded = store.list_messages(inbox, 10, 0).unwrap().into_iter().find(|m| m.uid == 3).unwrap().id;
+    store.save_body(downloaded, b"raw").unwrap();
+
+    // UID 9 is not stored here; UID 3 is downloaded, so its exact mark stays.
+    assert_eq!(store.set_attachment_marks(inbox, &[(1, true), (2, false), (3, true), (9, true)]).unwrap(), 1);
+    assert!(store.attachments_checked(inbox).unwrap());
+    let clips: Vec<(u32, bool)> =
+        store.list_messages(inbox, 10, 0).unwrap().iter().map(|m| (m.uid, m.has_attachments)).collect();
+    assert_eq!(clips, [(3, false), (2, false), (1, true)]);
+    assert!(store.attachments_checked(FolderId(999)).is_err());
+}
+
+/// A paperclip mark is our own note, not something the server changed:
+/// the next sync must still be able to skip the folder.
+#[test]
+fn paperclip_marks_do_not_clear_the_sync_mark_but_flags_still_do() {
+    let (store, _, inbox) = setup();
+    store.upsert_messages(inbox, &[msg(1, 100, false)]).unwrap();
+    let id = store.list_messages(inbox, 10, 0).unwrap()[0].id;
+    store.set_sync_mark(inbox, Some("1:1:2:7")).unwrap();
+
+    assert_eq!(store.set_attachment_marks(inbox, &[(1, true)]).unwrap(), 1);
+    assert!(store.set_has_attachments(id, false).unwrap());
+    assert_eq!(store.sync_mark(inbox).unwrap().as_deref(), Some("1:1:2:7"));
+
+    store.set_message_flags(id, Flags { seen: true, ..Default::default() }).unwrap();
+    assert_eq!(store.sync_mark(inbox).unwrap(), None);
+}
+
+#[test]
+fn upgrading_keeps_mail_and_leaves_folders_to_be_checked_for_paperclips() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    {
+        let mut conn = Connection::open(&path).unwrap();
+        let tx = conn.transaction().unwrap();
+        for migration in &MIGRATIONS[..12] {
+            tx.execute_batch(migration).unwrap();
+        }
+        tx.pragma_update(None, "user_version", 12).unwrap();
+        tx.execute_batch(
+            "INSERT INTO accounts (id, display_name, email, provider, username, auth, imap_host, imap_port,
+                imap_security, smtp_host, smtp_port, smtp_security)
+             VALUES (1, 'T', 'me@x.be', 'other', 'me', 'password', 'h', 993, 'tls', 'h', 587, 'starttls');
+             INSERT INTO folders (id, account_id, path) VALUES (1, 1, 'INBOX');
+             INSERT INTO messages (folder_id, uid, subject, date) VALUES (1, 1, 'Pakket onderweg', 1);
+             UPDATE folders SET sync_mark = '1:1:2:7' WHERE id = 1;",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let listed = store.list_messages(FolderId(1), 10, 0).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(!listed[0].has_attachments);
+    assert!(!store.attachments_checked(FolderId(1)).unwrap());
+    assert_eq!(store.sync_mark(FolderId(1)).unwrap().as_deref(), Some("1:1:2:7"), "the upgrade is not a change");
+    // The replaced trigger still does its job.
+    store.set_message_flags(listed[0].id, Flags { seen: true, ..Default::default() }).unwrap();
+    assert_eq!(store.sync_mark(FolderId(1)).unwrap(), None);
+}
+
+#[test]
+fn senders_whose_pictures_always_show_are_remembered_without_regard_to_case() {
+    let (store, _, _) = setup();
+    assert!(!store.pictures_allowed_from("news@shop.example").unwrap());
+    store.allow_pictures_from(" News@Shop.example ").unwrap();
+    store.allow_pictures_from("news@shop.example").unwrap();
+    store.allow_pictures_from("").unwrap();
+    assert!(store.pictures_allowed_from("NEWS@shop.example").unwrap());
+    assert!(!store.pictures_allowed_from("other@shop.example").unwrap());
+    assert_eq!(store.picture_sender_count().unwrap(), 1);
+    assert_eq!(store.forget_picture_senders().unwrap(), 1);
+    assert!(!store.pictures_allowed_from("news@shop.example").unwrap());
 }

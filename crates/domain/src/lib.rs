@@ -399,6 +399,9 @@ pub struct MessageSummary {
     pub flags: Flags,
     pub size: u32,
     pub message_id_header: Option<String>,
+    /// The message carries files (shown as a paperclip). From the headers it is a
+    /// good guess; once the message was opened it is exact.
+    pub has_attachments: bool,
 }
 
 /// A message that just arrived in an Inbox and is still unread: what a "new mail" notice shows.
@@ -422,6 +425,9 @@ pub struct MessageHeaders {
     pub flags: Flags,
     pub size: u32,
     pub message_id_header: Option<String>,
+    /// The message carries files (shown as a paperclip). From the headers it is a
+    /// good guess; once the message was opened it is exact.
+    pub has_attachments: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

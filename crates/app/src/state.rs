@@ -56,6 +56,13 @@ pub struct AccountTree {
 const MAX_PREVIEW_BYTES: usize = 15 * 1_048_576;
 
 /// The `pictures` key for the preview of attachment `index`.
+/// What the spam button does, and the folder the mail goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpamAction {
+    Spam(FolderId),
+    NotSpam(FolderId),
+}
+
 pub fn attachment_key(index: usize) -> String {
     format!("attachment:{index}")
 }
@@ -89,6 +96,8 @@ pub struct MailState {
     /// Web pictures are not loaded for mail in Junk until asked, so spammers can't see it was opened.
     pub pictures_blocked: bool,
     pictures_unblocked: Option<MessageId>,
+    /// Web pictures wait for a click, unless the sender is on the "always show" list.
+    pub ask_before_web_pictures: bool,
     /// An unread message that was opened: it becomes read once it stayed open for
     /// a moment (see `mark_read_if_still_open`), not while arrowing past it.
     pub read_later: Option<MessageId>,
@@ -130,6 +139,7 @@ impl MailState {
             pictures: std::collections::HashMap::new(),
             pictures_blocked: false,
             pictures_unblocked: None,
+            ask_before_web_pictures: true,
             confirm_delete: None,
             marked: HashSet::new(),
             anchor: None,
@@ -477,6 +487,7 @@ impl MailState {
         if !already_shown {
             match self.load_cached(id) {
                 Some(body) => {
+                    self.correct_paperclip(id, &body);
                     self.body = BodyView::Ready(id, body);
                     cmds.extend(self.load_pictures(false));
                 }
@@ -689,6 +700,54 @@ impl MailState {
         self.move_messages(&ids, to)
     }
 
+    /// The folder of the selection's account with one of these roles (first role wins),
+    /// unless the selection is already in it.
+    fn role_target(&self, roles: &[FolderRole]) -> Option<FolderId> {
+        let first = *self.selection().first()?;
+        let from = self.messages.iter().find(|m| m.id == first)?.folder_id;
+        let tree = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == from))?;
+        let target =
+            roles.iter().find_map(|role| tree.folders.iter().find(|f| f.role == Some(*role) && f.selectable))?;
+        (target.id != from).then_some(target.id)
+    }
+
+    /// Where "Archive" puts the selection: the Archive folder, or "All Mail" without one.
+    pub fn archive_target(&self) -> Option<FolderId> {
+        if self.selection_in(FolderRole::Archive) || self.selection_in(FolderRole::All) {
+            return None;
+        }
+        self.role_target(&[FolderRole::Archive, FolderRole::All])
+    }
+
+    pub fn archive_selected(&mut self) -> Vec<Command> {
+        match self.archive_target() {
+            Some(to) => self.move_selected(to),
+            None => Vec::new(),
+        }
+    }
+
+    fn selection_in(&self, role: FolderRole) -> bool {
+        self.selection_len() > 0
+            && self.selection_all(|m| self.folder(m.folder_id).is_some_and(|f| f.role == Some(role)))
+    }
+
+    /// What the spam button does for the selection, if anything.
+    pub fn spam_action(&self) -> Option<SpamAction> {
+        if self.selection_in(FolderRole::Junk) {
+            self.role_target(&[FolderRole::Inbox]).map(SpamAction::NotSpam)
+        } else {
+            self.role_target(&[FolderRole::Junk]).map(SpamAction::Spam)
+        }
+    }
+
+    /// Move the selection to Junk, or from Junk back to the Inbox.
+    pub fn toggle_spam(&mut self) -> Vec<Command> {
+        match self.spam_action() {
+            Some(SpamAction::Spam(to) | SpamAction::NotSpam(to)) => self.move_selected(to),
+            None => Vec::new(),
+        }
+    }
+
     /// What to drag when a drag starts on this row: the whole selection if the
     /// row is part of it, otherwise just this row.
     pub fn drag_ids(&self, index: usize) -> Vec<MessageId> {
@@ -757,9 +816,57 @@ impl MailState {
         std::mem::take(&mut self.pending)
     }
 
-    /// The user asked to see web pictures in a Junk message.
+    /// The user asked to see the web pictures of the open message.
     pub fn show_blocked_pictures(&mut self) -> Vec<Command> {
         self.load_pictures(true)
+    }
+
+    /// The sender of the open message, when "always show pictures from this sender"
+    /// can be offered: pictures are waiting and the mail is not in Junk.
+    pub fn blocked_pictures_sender(&self) -> Option<String> {
+        let BodyView::Ready(id, _) = &self.body else { return None };
+        let m = self.messages.iter().find(|m| m.id == *id)?;
+        if !self.pictures_blocked || self.in_junk(m) {
+            return None;
+        }
+        m.from.as_ref().map(|a| a.email.clone()).filter(|e| !e.is_empty())
+    }
+
+    /// Show the pictures of the open message, and from now on of all mail from its sender.
+    pub fn always_show_pictures_from_sender(&mut self) -> Vec<Command> {
+        if let Some(email) = self.blocked_pictures_sender() {
+            match self.store.allow_pictures_from(&email) {
+                Ok(()) => info!("sender added to the always-show-pictures list"),
+                Err(e) => error!(error = %e, "could not remember the sender"),
+            }
+        }
+        self.load_pictures(true)
+    }
+
+    /// Change the "ask before loading web pictures" setting; the open message follows.
+    pub fn set_ask_before_web_pictures(&mut self, ask: bool) -> Vec<Command> {
+        if self.ask_before_web_pictures == ask {
+            return Vec::new();
+        }
+        self.ask_before_web_pictures = ask;
+        self.load_pictures(false)
+    }
+
+    fn in_junk(&self, m: &MessageSummary) -> bool {
+        self.folder(m.folder_id).is_some_and(|f| f.role == Some(FolderRole::Junk))
+    }
+
+    /// The header-only guess can be wrong; once the mail is downloaded we know for sure.
+    fn correct_paperclip(&mut self, id: MessageId, body: &MessageBody) {
+        let has = !body.attachments.is_empty();
+        let Some(m) = self.messages.iter_mut().find(|m| m.id == id) else { return };
+        if m.has_attachments == has {
+            return;
+        }
+        m.has_attachments = has;
+        if let Err(e) = self.store.set_has_attachments(id, has) {
+            error!(error = %e, "could not store the paperclip mark");
+        }
     }
 
     /// Gather the pictures of the open message: those sent with it, and web ones
@@ -788,16 +895,18 @@ impl MailState {
         } else {
             None
         };
-        let in_junk = self
-            .messages
-            .iter()
-            .find(|m| m.id == id)
-            .and_then(|m| self.folder(m.folder_id))
-            .is_some_and(|f| f.role == Some(FolderRole::Junk));
         if allow_web {
             self.pictures_unblocked = Some(id);
         }
-        let web_allowed = !in_junk || self.pictures_unblocked == Some(id);
+        let web_allowed = self.pictures_unblocked == Some(id) || {
+            let m = self.messages.iter().find(|m| m.id == id);
+            let in_junk = m.is_some_and(|m| self.in_junk(m));
+            let trusted = || {
+                m.and_then(|m| m.from.as_ref())
+                    .is_some_and(|a| self.store.pictures_allowed_from(&a.email).unwrap_or(false))
+            };
+            !in_junk && (!self.ask_before_web_pictures || trusted())
+        };
         let mut pictures = std::collections::HashMap::new();
         let mut missing = Vec::new();
         let mut blocked = false;
@@ -807,13 +916,15 @@ impl MailState {
             }
             let found = if src.starts_with("cid:") {
                 raw.as_deref().and_then(|r| rustle_protocol::mime::inline_image(r, &src))
-            } else if !web_allowed {
-                blocked = true;
-                None
             } else {
                 match self.store.web_image(&src) {
+                    // Already downloaded once: showing it again contacts nobody.
                     Ok(Some((mime, data))) if !data.is_empty() => Some((mime, data)),
                     Ok(Some(_)) => None,
+                    Ok(None) if !web_allowed => {
+                        blocked = true;
+                        None
+                    }
                     Ok(None) => {
                         missing.push(src.clone());
                         None
@@ -1002,7 +1113,10 @@ impl MailState {
             Event::BodyReady { message } => {
                 if self.body == BodyView::Loading(*message) {
                     self.body = match self.load_cached(*message) {
-                        Some(b) => BodyView::Ready(*message, b),
+                        Some(b) => {
+                            self.correct_paperclip(*message, &b);
+                            BodyView::Ready(*message, b)
+                        }
                         None => BodyView::Failed(*message, "downloaded message could not be read".into()),
                     };
                     let cmds = self.load_pictures(false);
@@ -1117,6 +1231,7 @@ mod tests {
             flags: Flags::default(),
             size: 1,
             message_id_header: None,
+            has_attachments: false,
         }
     }
 
@@ -1924,6 +2039,7 @@ mod tests {
     fn pictures_sent_with_the_mail_show_and_web_ones_are_downloaded() {
         let (store, _, inbox, _) = store_with_mail();
         let (mut s, id) = open_with_pictures(&store, inbox);
+        s.ask_before_web_pictures = false;
         let cmds = s.open_selected();
         assert!(cmds.contains(&Command::FetchImages { message: id, urls: vec!["https://img.x.be/banner.png".into()] }));
         assert_eq!(s.pictures["cid:logo@x"].data.as_slice(), b"hello");
@@ -1940,6 +2056,7 @@ mod tests {
     fn downloaded_body_asks_for_pictures_through_pending() {
         let (store, _, inbox, _) = store_with_mail();
         let mut s = MailState::new(store.clone());
+        s.ask_before_web_pictures = false;
         s.select_folder(inbox);
         s.select_message(0);
         let id = s.selected().unwrap().id;
@@ -1966,5 +2083,203 @@ mod tests {
         let cmds = s.show_blocked_pictures();
         assert_eq!(cmds, vec![Command::FetchImages { message: id, urls: vec!["https://img.x.be/banner.png".into()] }]);
         assert!(!s.pictures_blocked);
+    }
+
+    fn banner(id: MessageId) -> Vec<Command> {
+        vec![Command::FetchImages { message: id, urls: vec!["https://img.x.be/banner.png".into()] }]
+    }
+
+    /// Loading a web picture tells the sender the mail was opened: nothing is fetched before a click.
+    #[test]
+    fn web_pictures_wait_for_a_click() {
+        let (store, _, inbox, _) = store_with_mail();
+        let (mut s, id) = open_with_pictures(&store, inbox);
+        let cmds = s.open_selected();
+        assert!(!cmds.iter().any(|c| matches!(c, Command::FetchImages { .. })), "nothing asked from the web");
+        assert!(s.pictures_blocked);
+        assert!(s.pictures.contains_key("cid:logo@x"), "pictures inside the mail are safe to show");
+        assert_eq!(s.blocked_pictures_sender().as_deref(), Some("a@b.c"));
+
+        assert_eq!(s.show_blocked_pictures(), banner(id));
+        assert!(!s.pictures_blocked);
+        assert_eq!(s.blocked_pictures_sender(), None);
+
+        // A click counts for that message only: the other mail of this sender still asks.
+        s.select_message(1);
+        let other = s.selected().unwrap().id;
+        store.save_body(other, WITH_PICTURES).unwrap();
+        assert!(!s.open_selected().iter().any(|c| matches!(c, Command::FetchImages { .. })));
+        assert!(s.pictures_blocked);
+    }
+
+    #[test]
+    fn downloaded_body_does_not_ask_for_web_pictures_either() {
+        let (store, _, inbox, _) = store_with_mail();
+        let mut s = MailState::new(store.clone());
+        s.select_folder(inbox);
+        s.select_message(0);
+        let id = s.selected().unwrap().id;
+        s.open_selected();
+        store.save_body(id, WITH_PICTURES).unwrap();
+        s.apply_event(&Event::BodyReady { message: id });
+        assert!(s.take_pending().is_empty());
+        assert!(s.pictures_blocked);
+    }
+
+    #[test]
+    fn a_trusted_sender_shows_pictures_without_asking_from_then_on() {
+        let (store, _, inbox, _) = store_with_mail();
+        let (mut s, id) = open_with_pictures(&store, inbox);
+        s.open_selected();
+        assert_eq!(s.always_show_pictures_from_sender(), banner(id));
+        assert!(!s.pictures_blocked);
+        assert!(store.pictures_allowed_from("A@B.C").unwrap(), "upper or lower case is the same sender");
+
+        // Next time, and for the sender's other mail, nothing is asked.
+        let mut again = MailState::new(store.clone());
+        again.select_folder(inbox);
+        again.select_message(1);
+        let other = again.selected().unwrap().id;
+        store.save_body(other, WITH_PICTURES).unwrap();
+        assert_eq!(again.open_selected(), banner(other));
+        assert!(!again.pictures_blocked);
+
+        // The list can be emptied again in Settings.
+        assert_eq!(store.forget_picture_senders().unwrap(), 1);
+        let mut later = MailState::new(store.clone());
+        later.select_folder(inbox);
+        later.select_message(1);
+        assert!(later.open_selected().is_empty());
+        assert!(later.pictures_blocked);
+    }
+
+    #[test]
+    fn pictures_downloaded_before_show_again_without_a_click() {
+        let (store, _, inbox, _) = store_with_mail();
+        let (mut s, _) = open_with_pictures(&store, inbox);
+        store.save_web_image("https://img.x.be/banner.png", "image/png", b"png").unwrap();
+        assert!(s.open_selected().is_empty(), "nothing to fetch");
+        assert!(!s.pictures_blocked);
+        assert_eq!(s.pictures["https://img.x.be/banner.png"].mime, "image/png");
+    }
+
+    #[test]
+    fn the_setting_always_show_loads_web_pictures_at_once_except_in_junk() {
+        let (store, acc, inbox, _) = store_with_mail();
+        let (mut s, id) = open_with_pictures(&store, inbox);
+        s.open_selected();
+        assert!(s.pictures_blocked);
+        // Changing the setting while the mail is open loads its pictures.
+        assert_eq!(s.set_ask_before_web_pictures(false), banner(id));
+        assert!(!s.pictures_blocked);
+        assert!(s.set_ask_before_web_pictures(false).is_empty(), "no change, nothing to do");
+
+        // Junk stays careful, whatever the setting and whoever the sender.
+        let junk = store.upsert_folder(acc, "Junk", Some("/"), Some(FolderRole::Junk)).unwrap();
+        store.upsert_messages(junk, &[headers(7, 70)]).unwrap();
+        store.allow_pictures_from("a@b.c").unwrap();
+        let (mut j, junk_id) = open_with_pictures(&store, junk);
+        j.ask_before_web_pictures = false;
+        assert!(j.open_selected().is_empty());
+        assert!(j.pictures_blocked);
+        assert_eq!(j.blocked_pictures_sender(), None, "no 'always show' offer for junk");
+        assert!(j.always_show_pictures_from_sender() == banner(junk_id), "a click still shows this one message");
+    }
+
+    const WITH_FILE: &[u8] = b"Subject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n\
+--b\r\nContent-Type: application/pdf; name=\"a.pdf\"\r\nContent-Disposition: attachment; filename=\"a.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b--\r\n";
+    const MIXED_WITHOUT_FILE: &[u8] = b"Subject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: text/plain\r\n\r\nfooter added by a mailing list\r\n--b--\r\n";
+
+    /// The paperclip in the list is a guess from the headers. Opening the mail settles it.
+    #[test]
+    fn opening_a_message_corrects_its_paperclip() {
+        let (store, _, inbox, _) = store_with_mail();
+        store.upsert_messages(inbox, &[MessageHeaders { has_attachments: true, ..headers(3, 30) }]).unwrap();
+        let mut s = MailState::new(store.clone());
+        s.select_folder(inbox);
+        let clips = |s: &MailState| s.messages.iter().map(|m| m.has_attachments).collect::<Vec<_>>();
+        assert_eq!(clips(&s), [true, false, false], "newest first: uid 3 was guessed to have a file");
+
+        // Wrong guess one way: a mailing-list footer made it look like a file.
+        s.select_message(0);
+        store.save_body(s.selected().unwrap().id, MIXED_WITHOUT_FILE).unwrap();
+        s.open_selected();
+        // Wrong guess the other way: the file only shows once the mail is downloaded.
+        s.select_message(1);
+        let id = s.selected().unwrap().id;
+        s.open_selected();
+        store.save_body(id, WITH_FILE).unwrap();
+        s.apply_event(&Event::BodyReady { message: id });
+        assert_eq!(clips(&s), [false, true, false]);
+
+        // Stored, and a later sync with the same header guess does not undo it.
+        store
+            .upsert_messages(inbox, &[MessageHeaders { has_attachments: true, ..headers(3, 30) }, headers(2, 20)])
+            .unwrap();
+        let fresh = MailState::new(store.clone());
+        assert_eq!(clips(&fresh), [false, true, false]);
+    }
+
+    fn with_folder(store: &Store, acc: AccountId, name: &str, role: FolderRole) -> FolderId {
+        store.upsert_folder(acc, name, Some("/"), Some(role)).unwrap()
+    }
+
+    #[test]
+    fn archive_moves_to_the_archive_folder_or_all_mail() {
+        let (store, acc, inbox, _) = store_with_mail();
+        let mut s = MailState::new(store.clone());
+        s.select_message(0);
+        assert_eq!(s.archive_target(), None, "this account has no folder to archive into");
+        assert!(s.archive_selected().is_empty());
+
+        let all = with_folder(&store, acc, "All Mail", FolderRole::All);
+        s.reload();
+        assert_eq!(s.archive_target(), Some(all));
+        let archive = with_folder(&store, acc, "Archive", FolderRole::Archive);
+        s.reload();
+        assert_eq!(s.archive_target(), Some(archive), "a real Archive folder wins");
+
+        // The whole selection goes in one command and leaves the list.
+        s.select_all();
+        let ids = s.selection();
+        assert_eq!(s.archive_selected(), vec![Command::Move { messages: ids, to: archive }]);
+        assert!(s.messages.is_empty());
+
+        // Mail that is already archived has nowhere to go.
+        store.upsert_messages(archive, &[headers(5, 50)]).unwrap();
+        store.upsert_messages(all, &[headers(6, 60)]).unwrap();
+        for folder in [archive, all] {
+            s.select_folder(folder);
+            s.select_message(0);
+            assert_eq!(s.archive_target(), None);
+        }
+        s.select_folder(inbox);
+        assert_eq!(s.archive_target(), None, "nothing selected");
+    }
+
+    #[test]
+    fn spam_moves_to_junk_and_not_spam_moves_back_to_the_inbox() {
+        let (store, acc, inbox, _) = store_with_mail();
+        let mut s = MailState::new(store.clone());
+        s.select_message(0);
+        assert_eq!(s.spam_action(), None, "no Junk folder, no button");
+        assert!(s.toggle_spam().is_empty());
+
+        let junk = with_folder(&store, acc, "Junk", FolderRole::Junk);
+        s.reload();
+        s.select_message(0);
+        let id = s.selected().unwrap().id;
+        assert_eq!(s.spam_action(), Some(SpamAction::Spam(junk)));
+        assert_eq!(s.toggle_spam(), vec![Command::Move { messages: vec![id], to: junk }]);
+        assert_eq!(s.messages.len(), 1, "it left the list right away");
+
+        store.upsert_messages(junk, &[headers(9, 90)]).unwrap();
+        s.select_folder(junk);
+        s.select_message(0);
+        let id = s.selected().unwrap().id;
+        assert_eq!(s.spam_action(), Some(SpamAction::NotSpam(inbox)));
+        assert_eq!(s.toggle_spam(), vec![Command::Move { messages: vec![id], to: inbox }]);
     }
 }

@@ -264,6 +264,17 @@ pub(crate) async fn sync_folder(
         info!("UIDVALIDITY changed; refetching folder");
     }
 
+    if !store.attachments_checked(folder)? {
+        // Once per folder: mail stored by an older version has no paperclip marks yet.
+        let stored = store.list_uids(folder)?;
+        let mut marks = Vec::with_capacity(stored.len());
+        if !stored.is_empty() {
+            marks.extend(session.fetch_headers(&stored).await?.iter().map(|h| (h.uid, h.has_attachments)));
+        }
+        let marked = store.set_attachment_marks(folder, &marks)?;
+        debug!(looked_at = stored.len(), marked, "paperclip marks added to stored mail");
+    }
+
     let mark = status.mark().filter(|_| opts.skip_unchanged);
     if !renumbered && mark.is_some() && store.sync_mark(folder)? == mark {
         if status.highest_modseq.is_none() {

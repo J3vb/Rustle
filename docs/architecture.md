@@ -50,6 +50,8 @@ New mail without waiting (`engine/src/watch.rs`): after an account's full sync w
 
 `Event::NewMail` lists unread mail that just arrived in an Inbox. A sync fills it (`SyncReport::new_mail`) from the rows `Store::upsert_messages` reports as newly inserted, so two syncs that overlap announce a message once. A folder's first sync and a refetch after UIDVALIDITY changed announce nothing. The app turns the event into a system notification (`app/src/notify.rs`, GPUI's `show_system_notification`; on Windows a toast under the app id `Rustle.Mail`) and shows the unread count of all inboxes in the window title. A click on the notification opens the newest mail it named.
 
+Paperclip: `messages.has_attachments` is a guess from the top-level Content-Type in the headers (`protocol/src/headers.rs`: `multipart/mixed`, or a message that is itself a file), so the list can show it without downloading anything. When a message is opened the app knows for sure and corrects the mark (`Store::set_has_attachments`); a later sync keeps the mark of downloaded mail. Mail stored before the column existed gets its marks once per folder (`folders.attachments_checked`): the first sync after the upgrade fetches the headers of the stored messages again. The mark is our own note, so the update trigger only clears `sync_mark` for changes of folder, UID or flags.
+
 Mail older than the first window stays on the server. Each sync stores how many such messages a folder has (`folders.older_on_server`); the `LoadOlder` command fetches the next batch, newest first, and later syncs keep everything that was loaded.
 
 ## Calendars, in short
@@ -66,9 +68,11 @@ Drafts are local: the `drafts` table holds the compose fields as JSON (`storage/
 
 `app/src/settings.rs` holds the choices (text size, line spacing, font, minutes between syncs, notifications on or off) and saves them as `settings.json` in the config folder; `settings_view.rs` is the dialog. Text size sets GPUI's "rem" for the window (`window.set_rem_size`). Text sizes were already given in rems, and every height or width that has to fit text goes through `theme::scaled(pixels at Normal size)`, so rows, bars, inputs and dialogs grow with the text. At Normal (16 px) everything is the same size as before settings existed. Use `scaled` for new sizes that hold text and plain `px` only for lines, gaps and pictures. Line spacing changes the line height of message text in the reading pane and of the text area in compose. The font is set once on the window's root element; OpenDyslexic and Atkinson Hyperlegible are built in from `assets/fonts` (SIL Open Font License, texts next to the files). A new sync interval goes to the engine as `Command::SetSyncInterval`.
 
+Web pictures (`MailState::load_pictures`): a picture from the web is only asked for when the user clicked "Show pictures" for that message, the sender is in the `picture_senders` table ("Always show from …"), or the setting says "Always show". Mail in Junk needs the click whatever the setting. A picture that was downloaded before is shown from the store without asking, because that contacts nobody. Pictures inside the mail (`cid:`) always show.
+
 ## Next milestones
 
-1. Blocking web pictures until asked, archive and spam buttons, folder create/rename/delete, right-click menus.
+1. Folder create/rename/delete, right-click menus.
 2. Speed pass: search in the background, parse a mail once, draw only visible lines.
 3. Conversation view, rich text compose, outbox, calendar week view, contacts screen.
 4. Spam filter with tunable rules, then optional AI features.
