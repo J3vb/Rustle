@@ -255,4 +255,19 @@ pub const MIGRATIONS: &[&str] = &[
 
     ALTER TABLE folders ADD COLUMN threads_checked INTEGER NOT NULL DEFAULT 0;
     "#,
+    // 16: the outbox. A message stays here from Send until the mail server took
+    // it, so it survives a lost connection and closing the program.
+    r#"
+    CREATE TABLE outbox (
+        id          INTEGER PRIMARY KEY,
+        account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        draft       TEXT NOT NULL,
+        source      TEXT,
+        state       TEXT NOT NULL DEFAULT 'waiting',
+        attempts    INTEGER NOT NULL DEFAULT 0,
+        last_error  TEXT,
+        next_try_at INTEGER NOT NULL DEFAULT 0,
+        created_at  INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+    "#,
 ];

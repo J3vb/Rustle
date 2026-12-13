@@ -66,6 +66,8 @@ The compose screen (`app/src/compose.rs`, logic in `compose_logic.rs`) turns its
 
 Formatting: the text in the editor stays plain. `app/src/rich.rs` keeps which byte ranges are bold, italic or underlined (`Spans`), the text area (`textarea.rs`) moves them along with every edit and draws them, and `rich::to_html` makes the HTML version: one block per line, `<ul>`/`<ol>` for list lines, `<blockquote>` for `>` lines, links for web addresses. `OutgoingDraft.html` is only set when there is something to show (`rich::wants_html`); then `smtp::compose` sends `multipart/alternative` (plain + HTML). A draft stores the ranges in `DraftContent.marks`.
 
+Outbox: `Command::Send` only checks the message (addresses, files) and puts it in the `outbox` table (`storage/src/outbox.rs`); the answer is `SendQueued`, or `SendFailed { kept: No }` when a check fails and the compose screen keeps it. One worker (`engine/src/outbox.rs`) sends what is due, oldest first, and reports `MessageSent` or `SendFailed`. After a failure: trouble reaching the server waits and is tried again (`OutboxOptions::retry`, and at once after a working sync); a refusal by the server (`ProtocolError::Rejected`) or a failed check stops and waits for the user; a failed login waits for the next sign-in. A row found in state `sending` at start was cut off by closing the program: it may have gone out, so it is stopped and not sent twice. On close, a send in flight gets `finish_on_close` to end. The UI reads the table itself and changes it only through `outbox_take` and `outbox_retry_now`, which leave a row alone while it is being sent.
+
 Drafts are local: the `drafts` table holds the compose fields as JSON (`storage/src/drafts.rs`). The compose screen saves 1.5 s after the last change, on close and on quit; sending or Discard deletes the row. They are not uploaded to the server's Drafts folder.
 
 ## Settings, in short
@@ -90,7 +92,7 @@ A mail of 200 lines or more draws only the lines near the screen (`app/src/body_
 
 ## Next milestones
 
-1. Outbox, calendar week view, contacts screen.
+1. Calendar week view, contacts screen.
 2. Spam filter with tunable rules, then optional AI features.
 
 ## Contacts, in short

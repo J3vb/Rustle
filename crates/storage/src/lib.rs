@@ -7,6 +7,7 @@ mod calendars;
 mod contacts;
 mod drafts;
 mod migrations;
+mod outbox;
 pub mod paths;
 mod threads;
 
@@ -22,6 +23,7 @@ use tracing::{debug, info, instrument};
 
 pub use calendars::DavEndpoint;
 pub use migrations::MIGRATIONS;
+pub use outbox::INTERRUPTED as OUTBOX_INTERRUPTED;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {

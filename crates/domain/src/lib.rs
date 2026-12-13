@@ -728,7 +728,8 @@ mod secret_tests {
 }
 
 /// A message the user wrote, ready to send.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OutgoingDraft {
     pub to: Vec<String>,
     pub cc: Vec<String>,
@@ -748,6 +749,61 @@ pub struct OutgoingDraft {
     pub attachments_from: Option<MessageId>,
     /// Files from disk to attach. The engine reads them when sending.
     pub files: Vec<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct OutboxId(pub i64);
+
+/// Where a message in the outbox stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxState {
+    /// Will be sent (again) by itself, at `next_try_at`.
+    Waiting,
+    /// Being sent right now.
+    Sending,
+    /// Sending did not work and trying again will not help: the user has to
+    /// change the message or delete it.
+    Stopped,
+    /// The account has to be signed in again first.
+    SignIn,
+}
+
+impl OutboxState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OutboxState::Waiting => "waiting",
+            OutboxState::Sending => "sending",
+            OutboxState::Stopped => "stopped",
+            OutboxState::SignIn => "sign_in",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "sending" => OutboxState::Sending,
+            "stopped" => OutboxState::Stopped,
+            "sign_in" => OutboxState::SignIn,
+            _ => OutboxState::Waiting,
+        }
+    }
+}
+
+/// A message on its way out: kept until the mail server has taken it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxItem {
+    pub id: OutboxId,
+    pub account: AccountId,
+    pub draft: OutgoingDraft,
+    /// The compose screen as it was, so the message can be changed again.
+    pub source: Option<DraftContent>,
+    pub state: OutboxState,
+    /// How often sending was tried.
+    pub attempts: u32,
+    /// Why the last try failed, in words for the user.
+    pub last_error: Option<String>,
+    /// Unix time of the next try (for `Waiting`).
+    pub next_try_at: i64,
+    pub created_at: i64,
 }
 
 /// A file to attach to an outgoing message.

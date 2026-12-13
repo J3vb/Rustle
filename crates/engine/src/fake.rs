@@ -40,6 +40,8 @@ struct State {
     sent: Vec<Vec<u8>>,
     sent_to: Vec<Vec<String>>,
     fail_send: bool,
+    /// Sending takes this long.
+    slow_send: Option<std::time::Duration>,
     web: BTreeMap<String, (String, Vec<u8>)>,
     web_fetches: u32,
     examined: Vec<String>,
@@ -343,6 +345,11 @@ impl FakeBackend {
         self.state.lock().unwrap().fail_send = fail;
     }
 
+    /// Make sending take a while, like a big attachment on a slow line.
+    pub fn slow_send(&self, takes: Option<std::time::Duration>) {
+        self.state.lock().unwrap().slow_send = takes;
+    }
+
     /// Raw source of a message on the server.
     pub fn raw(&self, path: &str, uid: u32) -> Option<Vec<u8>> {
         self.state.lock().unwrap().folders.get(path).and_then(|f| f.raw.get(&uid).cloned())
@@ -510,6 +517,10 @@ impl MailBackend for FakeBackend {
         _creds: &Credentials,
         message: OutgoingMessage,
     ) -> Result<(), EngineError> {
+        let slow = self.state.lock().unwrap().slow_send;
+        if let Some(takes) = slow {
+            tokio::time::sleep(takes).await;
+        }
         let mut st = self.state.lock().unwrap();
         if st.reject_login {
             return Err(EngineError::Auth("fake SMTP rejected login".into()));

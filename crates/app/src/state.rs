@@ -1415,8 +1415,19 @@ impl MailState {
             Event::MessageSent { saved_copy, .. } => {
                 self.status = Status::Ok(if *saved_copy { "Sent, copy saved in Sent".into() } else { "Sent".into() });
             }
-            Event::SendFailed { error, .. } => {
-                self.status = Status::Error(format!("Not sent: {error}"));
+            Event::SendQueued { .. } => {
+                self.status = Status::Ok("Sending…".into());
+            }
+            Event::OutboxChanged => {}
+            Event::SendFailed { error, kept, .. } => {
+                use rustle_engine::Kept;
+                self.status = Status::Error(match kept {
+                    Kept::No => format!("Not sent: {error}"),
+                    Kept::WillRetry => {
+                        format!("Not sent yet: {error}. It waits in the Outbox and Rustle tries again by itself.")
+                    }
+                    Kept::Stopped => format!("Not sent: {error}. It is in the Outbox, at the top of the window."),
+                });
             }
             Event::FolderEmptied { count, .. } => {
                 let noun = if *count == 1 { "message" } else { "messages" };

@@ -9,6 +9,7 @@ pub mod calendar;
 pub mod contacts;
 pub mod fake;
 pub mod images;
+pub mod outbox;
 mod runtime;
 pub mod search;
 pub mod setup;
@@ -19,7 +20,8 @@ pub mod watch;
 pub use actions::{BulkFlagReport, FlagChange, FolderEdit, MAX_ATTACHMENTS, SessionPool};
 pub use backend::{ImapBackend, MailBackend, MailSession};
 pub use calendar::EventDraft;
-pub use runtime::{Command, Engine, EngineConfig, EngineHandle, Event};
+pub use outbox::OutboxOptions;
+pub use runtime::{Command, Engine, EngineConfig, EngineHandle, Event, Kept};
 pub use sync::{OlderReport, SyncOptions, SyncReport, load_older, sync_account};
 pub use watch::WatchOptions;
 
@@ -40,7 +42,12 @@ pub enum EngineError {
 
 impl From<rustle_protocol::ProtocolError> for EngineError {
     fn from(e: rustle_protocol::ProtocolError) -> Self {
-        if e.is_auth() { EngineError::Auth(e.to_string()) } else { EngineError::Server(e.to_string()) }
+        match e {
+            e if e.is_auth() => EngineError::Auth(e.to_string()),
+            // Trying again will not help: the user has to change the message.
+            rustle_protocol::ProtocolError::Rejected(_) => EngineError::Invalid(e.to_string()),
+            e => EngineError::Server(e.to_string()),
+        }
     }
 }
 

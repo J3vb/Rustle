@@ -557,6 +557,30 @@ async fn read_files(paths: &[std::path::PathBuf]) -> Result<Vec<OutgoingAttachme
 }
 
 impl SessionPool {
+    /// The checks that need no network, done before a message goes into the
+    /// outbox: the addresses can be read, the files are there and not too big.
+    pub async fn check_outgoing(&self, account: AccountId, draft: &OutgoingDraft) -> Result<(), EngineError> {
+        let acc = self.store.get_account(account)?;
+        rustle_protocol::smtp::compose(&acc.config.display_name, &acc.config.email, draft, &[])
+            .map_err(|e| EngineError::Invalid(e.to_string().replace("smtp: ", "")))?;
+        let mut total = 0u64;
+        for path in &draft.files {
+            let name =
+                path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "attachment".into());
+            let meta = tokio::fs::metadata(path)
+                .await
+                .map_err(|e| EngineError::Invalid(format!("Could not read {name}: {e}")))?;
+            total += meta.len();
+        }
+        if total > MAX_ATTACHMENTS as u64 {
+            return Err(EngineError::Invalid(format!(
+                "The attachments are {} MB together. Most mail servers take at most 25 MB.",
+                total.div_ceil(1_048_576)
+            )));
+        }
+        Ok(())
+    }
+
     /// Send a message, keep a copy in Sent, and mark the original as answered.
     pub async fn send(&self, account: AccountId, draft: OutgoingDraft) -> Result<SendReport, EngineError> {
         let span = info_span!("send", %account, to = draft.to.len(), cc = draft.cc.len(), bcc = draft.bcc.len());

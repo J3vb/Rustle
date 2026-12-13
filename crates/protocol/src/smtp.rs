@@ -171,6 +171,8 @@ pub async fn send(
     let resp = t.send(message).await.map_err(|e| {
         if e.is_permanent() && e.to_string().contains("535") {
             ProtocolError::Auth(e.to_string())
+        } else if e.is_permanent() {
+            ProtocolError::Rejected(e.to_string())
         } else {
             ProtocolError::Smtp(e.to_string())
         }

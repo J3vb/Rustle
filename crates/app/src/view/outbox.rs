@@ -1,0 +1,308 @@
+//! The Outbox: mail that was sent off and is not out yet.
+
+use gpui::prelude::*;
+use gpui::{Context, FontWeight, div, px};
+use rustle_domain::{DraftContent, OutboxId, OutboxItem, OutboxState};
+use rustle_engine::{Command, Event};
+
+use super::{MailView, Screen, format_date};
+use crate::state::Status;
+use crate::theme::{Theme, scaled};
+
+/// What the outbox says about a message, in one line.
+pub fn state_line(item: &OutboxItem) -> String {
+    let why = item.last_error.as_deref().unwrap_or("no reason given");
+    match item.state {
+        OutboxState::Sending => "Sending…".into(),
+        OutboxState::Waiting if item.attempts == 0 => "Waiting to be sent".into(),
+        OutboxState::Waiting => {
+            let next = chrono::DateTime::from_timestamp_millis(item.next_try_at)
+                .map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string())
+                .unwrap_or_default();
+            format!("Not sent yet: {why}. Rustle tries again at {next}.")
+        }
+        OutboxState::SignIn => format!("Not sent: {why}. Sign in to the account again; it is sent after that."),
+        OutboxState::Stopped => format!("Not sent: {why}"),
+    }
+}
+
+/// The compose screen for a message taken back out of the outbox.
+pub fn as_draft(item: &OutboxItem) -> DraftContent {
+    if let Some(source) = &item.source {
+        return source.clone();
+    }
+    let d = &item.draft;
+    DraftContent {
+        kind: "new".into(),
+        to: d.to.join(", "),
+        cc: d.cc.join(", "),
+        bcc: d.bcc.join(", "),
+        subject: d.subject.clone(),
+        body: d.body.clone(),
+        in_reply_to: d.in_reply_to.clone(),
+        references: d.references.clone(),
+        replying_to: d.replying_to,
+        attachments_from: d.attachments_from,
+        files: d.files.clone(),
+        ..Default::default()
+    }
+}
+
+impl MailView {
+    /// Read the outbox again after something in it changed.
+    pub(super) fn refresh_outbox(&mut self, cx: &mut Context<Self>) {
+        self.outbox = self.state.store().outbox_list().unwrap_or_else(|e| {
+            tracing::error!(error = %e, "could not read the outbox");
+            Vec::new()
+        });
+        if self.outbox.is_empty() {
+            self.show_outbox = false;
+        }
+        self.confirm_outbox_delete = None;
+        cx.notify();
+    }
+
+    pub(super) fn outbox_sees(&mut self, event: &Event, cx: &mut Context<Self>) {
+        if matches!(
+            event,
+            Event::SendQueued { .. } | Event::OutboxChanged | Event::MessageSent { .. } | Event::SendFailed { .. }
+        ) {
+            self.refresh_outbox(cx);
+        }
+    }
+
+    /// The Outbox button: show or hide the list.
+    pub(super) fn toggle_outbox(&mut self, cx: &mut Context<Self>) {
+        self.refresh_outbox(cx);
+        self.show_outbox = !self.show_outbox && !self.outbox.is_empty();
+        self.show_drafts = false;
+        self.show_screen(Screen::Mail, cx);
+    }
+
+    /// "Send now": do not wait for the next try.
+    pub(super) fn outbox_send_now(&mut self, id: OutboxId, cx: &mut Context<Self>) {
+        match self.state.store().outbox_retry_now(id) {
+            Ok(true) => {
+                tracing::info!(outbox = id.0, "send now asked for");
+                self.engine.send(Command::SendOutbox);
+            }
+            Ok(false) => {}
+            Err(e) => self.state.status = Status::Error(format!("Could not read the Outbox: {e}")),
+        }
+        self.refresh_outbox(cx);
+    }
+
+    /// Take a message out of the outbox. `None` (with a status line) when that is not possible.
+    fn take_from_outbox(&mut self, id: OutboxId) -> Option<OutboxItem> {
+        match self.state.store().outbox_take(id) {
+            Ok(Some(item)) => Some(item),
+            Ok(None) => {
+                self.state.status = Status::Error("That message is being sent right now.".into());
+                None
+            }
+            Err(e) => {
+                self.state.status = Status::Error(format!("Could not read the Outbox: {e}"));
+                None
+            }
+        }
+    }
+
+    /// "Change": the message leaves the outbox and opens as a draft.
+    pub(super) fn outbox_edit(&mut self, id: OutboxId, cx: &mut Context<Self>) {
+        if self.compose.is_some() {
+            return;
+        }
+        if let Some(item) = self.take_from_outbox(id) {
+            match self.state.store().save_draft(None, item.account, &as_draft(&item)) {
+                Ok(draft) => {
+                    tracing::info!(outbox = id.0, draft = draft.0, "message taken back to change it");
+                    self.refresh_drafts(cx);
+                    self.resume_draft(draft, cx);
+                }
+                Err(e) => {
+                    // Nothing may get lost: back into the outbox it goes, parked.
+                    tracing::error!(error = %e, "could not make a draft of an outbox message");
+                    let store = self.state.store();
+                    if let Ok(back) = store.outbox_add(item.account, &item.draft, item.source.as_ref()) {
+                        let _ = store.outbox_claim(back);
+                        let _ =
+                            store.outbox_failed(back, OutboxState::Stopped, "It could not be opened as a draft.", 0);
+                    }
+                    self.state.status = Status::Error(format!("Could not open it as a draft: {e}"));
+                }
+            }
+        }
+        self.refresh_outbox(cx);
+    }
+
+    /// "Delete": the first click asks, the second deletes.
+    pub(super) fn outbox_delete(&mut self, id: OutboxId, cx: &mut Context<Self>) {
+        if self.confirm_outbox_delete != Some(id) {
+            self.confirm_outbox_delete = Some(id);
+            cx.notify();
+            return;
+        }
+        if self.take_from_outbox(id).is_some() {
+            tracing::info!(outbox = id.0, "unsent message deleted");
+            self.state.status = Status::Ok("Deleted. It was not sent.".into());
+        }
+        self.refresh_outbox(cx);
+    }
+
+    pub(super) fn render_outbox(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut pane = div()
+            .id("outbox")
+            .debug_selector(|| "outbox".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .px(px(20.))
+            .py(px(14.))
+            .gap_1()
+            .text_sm()
+            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child("Outbox"))
+            .child(div().pb_2().text_xs().text_color(Theme::muted()).child(
+                "Mail you sent that is not out yet. Rustle keeps trying by itself, also after you close and open it again.",
+            ));
+        let link = |name: String, label: &'static str, warn: bool| {
+            div()
+                .id(gpui::SharedString::from(name.clone()))
+                .debug_selector(move || name.clone())
+                .flex_none()
+                .px_2()
+                .text_xs()
+                .cursor_pointer()
+                .text_color(if warn { Theme::error() } else { Theme::muted() })
+                .hover(move |s| s.text_color(if warn { Theme::error() } else { Theme::bright() }))
+                .child(label)
+        };
+        for (ix, item) in self.outbox.iter().enumerate() {
+            let id = item.id;
+            let d = &item.draft;
+            let subject = if d.subject.trim().is_empty() { "(no subject)".to_string() } else { d.subject.clone() };
+            let to: Vec<&str> = d.to.iter().chain(&d.cc).chain(&d.bcc).map(String::as_str).collect();
+            let sending = item.state == OutboxState::Sending;
+            let trouble = item.attempts > 0 && !sending;
+            let asking = self.confirm_outbox_delete == Some(id);
+            let mut row = div()
+                .debug_selector(move || format!("outbox-{ix}"))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .min_h(scaled(58.))
+                .py_1()
+                .px_2()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(Theme::border())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().text_color(Theme::bright()).child(subject))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(Theme::muted())
+                                .child(format!("To: {}", to.join(", "))),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(move || format!("outbox-state-{ix}"))
+                                .text_xs()
+                                .text_color(if trouble { Theme::error() } else { Theme::muted() })
+                                .child(state_line(item)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(Theme::mono_family())
+                        .text_xs()
+                        .text_color(Theme::muted())
+                        .child(format_date(item.created_at)),
+                );
+            if !sending {
+                row = row
+                    .child(
+                        link(format!("outbox-send-{ix}"), "Send now", false)
+                            .on_click(cx.listener(move |this, _, _, cx| this.outbox_send_now(id, cx))),
+                    )
+                    .child(
+                        link(format!("outbox-edit-{ix}"), "Change", false)
+                            .on_click(cx.listener(move |this, _, _, cx| this.outbox_edit(id, cx))),
+                    )
+                    .child(
+                        link(
+                            format!("outbox-delete-{ix}"),
+                            if asking { "Delete? Click again" } else { "Delete" },
+                            asking,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| this.outbox_delete(id, cx))),
+                    );
+            }
+            pane = pane.child(row);
+        }
+        pane
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustle_domain::{AccountId, OutgoingDraft};
+
+    use super::*;
+
+    fn item(state: OutboxState, attempts: u32, error: Option<&str>) -> OutboxItem {
+        OutboxItem {
+            id: OutboxId(1),
+            account: AccountId(1),
+            draft: OutgoingDraft {
+                to: vec!["Anna <anna@example.be>".into(), "bart@example.be".into()],
+                cc: vec!["cc@example.be".into()],
+                subject: "Plans".into(),
+                body: "Hello".into(),
+                in_reply_to: Some("<a@x>".into()),
+                ..Default::default()
+            },
+            source: None,
+            state,
+            attempts,
+            last_error: error.map(str::to_string),
+            next_try_at: 0,
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn the_outbox_says_in_plain_words_where_a_message_stands() {
+        assert_eq!(state_line(&item(OutboxState::Waiting, 0, None)), "Waiting to be sent");
+        assert_eq!(state_line(&item(OutboxState::Sending, 2, Some("old"))), "Sending…");
+        let waiting = state_line(&item(OutboxState::Waiting, 1, Some("server: no connection")));
+        assert!(waiting.starts_with("Not sent yet: server: no connection. Rustle tries again at "), "{waiting}");
+        assert_eq!(state_line(&item(OutboxState::Stopped, 1, Some("bad address"))), "Not sent: bad address");
+        assert!(
+            state_line(&item(OutboxState::SignIn, 1, Some("login failed"))).contains("Sign in to the account again")
+        );
+    }
+
+    #[test]
+    fn a_message_without_its_compose_screen_can_still_be_changed() {
+        let mut it = item(OutboxState::Stopped, 1, None);
+        let made = as_draft(&it);
+        assert_eq!((made.to.as_str(), made.cc.as_str()), ("Anna <anna@example.be>, bart@example.be", "cc@example.be"));
+        assert_eq!((made.subject.as_str(), made.body.as_str(), made.kind.as_str()), ("Plans", "Hello", "new"));
+        assert_eq!(made.in_reply_to.as_deref(), Some("<a@x>"));
+        // With the compose screen kept, that is what comes back (bold and all).
+        let kept = DraftContent { subject: "Plans".into(), marks: vec![(0, 2, 1)], ..Default::default() };
+        it.source = Some(kept.clone());
+        assert_eq!(as_draft(&it), kept);
+    }
+}

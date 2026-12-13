@@ -1,0 +1,160 @@
+//! The outbox: every message goes through it on its way out.
+//!
+//! Send puts the message in the `outbox` table and one worker sends what is
+//! due, oldest first. A try that fails because the server could not be reached
+//! is repeated after a pause that grows. A message the server refuses, or one
+//! that needs a new sign-in, waits for the user instead.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustle_domain::{FolderRole, OutboxItem, OutboxState};
+use tracing::{debug, error, info, warn};
+
+use crate::EngineError;
+use crate::runtime::{Engine, Event, Kept};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxOptions {
+    /// How long to wait after the first, second, ... failed try. The last one repeats.
+    pub retry: Vec<Duration>,
+    /// When the program closes while a message is going out: how long it may take to finish.
+    pub finish_on_close: Duration,
+}
+
+impl Default for OutboxOptions {
+    fn default() -> Self {
+        let secs = [30, 60, 120, 300, 900];
+        Self { retry: secs.into_iter().map(Duration::from_secs).collect(), finish_on_close: Duration::from_secs(10) }
+    }
+}
+
+impl OutboxOptions {
+    /// The pause after try number `attempts` (1 = the first) failed.
+    pub fn wait_after(&self, attempts: u32) -> Duration {
+        let ix = (attempts.max(1) as usize - 1).min(self.retry.len().saturating_sub(1));
+        self.retry.get(ix).copied().unwrap_or(Duration::from_secs(900))
+    }
+}
+
+/// Unix time in milliseconds: what `outbox.next_try_at` holds.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// What happens to a message after a failed try.
+pub(crate) fn after_failure(e: &EngineError) -> (OutboxState, Kept) {
+    if e.needs_sign_in() {
+        (OutboxState::SignIn, Kept::Stopped)
+    } else if matches!(e, EngineError::Invalid(_)) {
+        (OutboxState::Stopped, Kept::Stopped)
+    } else {
+        (OutboxState::Waiting, Kept::WillRetry)
+    }
+}
+
+impl Engine {
+    /// Runs as long as the engine: sends what is due, then sleeps until the
+    /// next message is due or somebody calls.
+    pub(crate) async fn run_outbox(self: Arc<Self>) {
+        let store = &self.cfg.store;
+        match store.outbox_interrupted() {
+            Ok(0) => {}
+            Ok(n) => {
+                warn!(messages = n, "the program was closed while sending; these wait for the user");
+                let _ = self.events.send(Event::OutboxChanged).await;
+            }
+            Err(e) => error!(error = %e, "could not read the outbox"),
+        }
+        loop {
+            let due = store.outbox_due(now_ms()).unwrap_or_else(|e| {
+                error!(error = %e, "could not read the outbox");
+                Vec::new()
+            });
+            for item in due {
+                let _busy = self.outbox_busy.lock().await;
+                if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                self.send_from_outbox(item).await;
+            }
+            let wait = match store.outbox_next_due() {
+                Ok(Some(at)) => Duration::from_millis((at - now_ms()).clamp(20, 3_600_000) as u64),
+                _ => Duration::from_secs(3600),
+            };
+            tokio::select! {
+                _ = self.outbox_wake.notified() => {}
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+
+    async fn send_from_outbox(self: &Arc<Self>, item: OutboxItem) {
+        let (id, account) = (item.id, item.account);
+        let store = &self.cfg.store;
+        match store.outbox_claim(id) {
+            Ok(true) => {}
+            // Deleted or taken back to change it since the list was read.
+            Ok(false) => return,
+            Err(e) => return error!(error = %e, "could not read the outbox"),
+        }
+        let _ = self.events.send(Event::OutboxChanged).await;
+        debug!(%account, outbox = id.0, attempt = item.attempts + 1, "sending from the outbox");
+        match self.pool.send(account, item.draft).await {
+            Ok(report) => {
+                if let Err(e) = store.outbox_sent(id) {
+                    error!(error = %e, "sent, but the message could not be taken out of the outbox");
+                }
+                info!(%account, outbox = id.0, "message left the outbox");
+                let _ = self.events.send(Event::MessageSent { account, saved_copy: report.saved_copy }).await;
+                if report.saved_copy {
+                    let sent = self.folder_with_role(account, FolderRole::Sent);
+                    self.clone().spawn_refresh(account, sent.into_iter().collect());
+                }
+            }
+            Err(e) => {
+                let (state, kept) = after_failure(&e);
+                let wait = self.cfg.outbox.wait_after(item.attempts + 1);
+                warn!(%account, outbox = id.0, error = %e, ?state, retry_in = ?wait, "send failed");
+                let next = now_ms() + wait.as_millis() as i64;
+                if let Err(e) = store.outbox_failed(id, state, &e.to_string(), next) {
+                    error!(error = %e, "could not update the outbox");
+                }
+                let _ = self.events.send(Event::SendFailed { account, error: e.to_string(), kept }).await;
+            }
+        }
+    }
+
+    /// The account's server answered (or was signed in to again): send its waiting mail now.
+    pub(crate) fn hurry_outbox(&self, account: rustle_domain::AccountId, signed_in: bool) {
+        match self.cfg.store.outbox_hurry(account, signed_in) {
+            Ok(0) => {}
+            Ok(n) => {
+                debug!(%account, messages = n, "outbox woken");
+                self.outbox_wake.notify_one();
+            }
+            Err(e) => error!(error = %e, "could not read the outbox"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pause_between_tries_grows_and_then_stays() {
+        let o = OutboxOptions::default();
+        let secs: Vec<u64> = (1..=8).map(|n| o.wait_after(n).as_secs()).collect();
+        assert_eq!(secs, [30, 60, 120, 300, 900, 900, 900, 900]);
+        assert_eq!(OutboxOptions { retry: vec![], ..o }.wait_after(1).as_secs(), 900);
+    }
+
+    #[test]
+    fn only_trouble_reaching_the_server_is_tried_again() {
+        use rustle_domain::OutboxState::*;
+        assert_eq!(after_failure(&EngineError::Server("timed out".into())), (Waiting, Kept::WillRetry));
+        assert_eq!(after_failure(&EngineError::Invalid("bad address".into())), (Stopped, Kept::Stopped));
+        assert_eq!(after_failure(&EngineError::Auth("535".into())), (SignIn, Kept::Stopped));
+    }
+}
