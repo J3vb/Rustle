@@ -1,11 +1,12 @@
-//! Keep each account's calendars in step with its CalDAV server. Read-only:
-//! Rustle downloads events, it does not change them (yet).
+//! Keep each account's calendars in step with its server (CalDAV or
+//! Microsoft Graph), and send event changes made in Rustle.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use rustle_accounts::CredentialSource;
-use rustle_domain::{Account, AuthKind, Provider};
+use rustle_calendar::{EventFields, new_event_ics, update_event_ics};
+use rustle_domain::{Account, AccountId, AuthKind, CalendarId, Provider};
 use rustle_protocol::caldav::{DavClient, DavObject, RemoteCalendar};
 use rustle_protocol::graph::{GRAPH_BASE, GraphClient};
 use rustle_storage::Store;
@@ -26,6 +27,31 @@ pub trait DavSession: Send + Sync {
     async fn list_calendars(&self, home: &str) -> Result<Vec<RemoteCalendar>, EngineError>;
     async fn list_events(&self, calendar: &str) -> Result<Vec<DavObject>, EngineError>;
     async fn fetch_events(&self, calendar: &str, urls: &[String]) -> Result<Vec<DavObject>, EngineError>;
+    /// Create an event in `calendar`, or change `existing`. `change_times`
+    /// false keeps the times (repeating events). Returns what to store.
+    async fn save_event(
+        &self,
+        calendar: &str,
+        existing: Option<&DavObject>,
+        fields: &EventFields,
+        change_times: bool,
+    ) -> Result<DavObject, EngineError>;
+    /// Delete an event file. One that is gone already counts as deleted.
+    async fn remove_event(&self, url: &str, etag: &str) -> Result<(), EngineError>;
+}
+
+/// A new, unique event id.
+pub fn new_uid() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{nanos:x}-{:x}-{:x}@rustle", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Where a new event file goes in a CalDAV calendar.
+pub fn event_url(calendar: &str, uid: &str) -> String {
+    let name: String = uid.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    format!("{}/{name}.ics", calendar.trim_end_matches('/'))
 }
 
 #[async_trait]
@@ -41,6 +67,32 @@ impl DavSession for DavClient {
     }
     async fn fetch_events(&self, calendar: &str, urls: &[String]) -> Result<Vec<DavObject>, EngineError> {
         Ok(DavClient::fetch_events(self, calendar, urls).await?)
+    }
+    async fn save_event(
+        &self,
+        calendar: &str,
+        existing: Option<&DavObject>,
+        fields: &EventFields,
+        change_times: bool,
+    ) -> Result<DavObject, EngineError> {
+        let now = chrono::Utc::now();
+        let (url, ics, etag) = match existing {
+            Some(old) => (
+                old.url.clone(),
+                update_event_ics(old.ics.as_deref().unwrap_or_default(), fields, change_times, now),
+                Some(old.etag.as_str()),
+            ),
+            None => {
+                let uid = new_uid();
+                (event_url(calendar, &uid), new_event_ics(&uid, fields, now), None)
+            }
+        };
+        let etag = self.put_event(&url, &ics, etag).await?;
+        // No etag back: store an empty one, so the next sync downloads the server's copy.
+        Ok(DavObject { url, etag: etag.unwrap_or_default(), ics: Some(ics) })
+    }
+    async fn remove_event(&self, url: &str, etag: &str) -> Result<(), EngineError> {
+        Ok(self.delete_event(url, Some(etag).filter(|e| !e.is_empty())).await?)
     }
 }
 
@@ -137,6 +189,21 @@ impl DavSession for GraphSession {
     async fn fetch_events(&self, _calendar: &str, urls: &[String]) -> Result<Vec<DavObject>, EngineError> {
         let cache = self.fetched.lock().unwrap();
         Ok(urls.iter().filter_map(|u| cache.get(u).cloned()).collect())
+    }
+    async fn save_event(
+        &self,
+        calendar: &str,
+        existing: Option<&DavObject>,
+        fields: &EventFields,
+        change_times: bool,
+    ) -> Result<DavObject, EngineError> {
+        Ok(match existing {
+            Some(old) => self.client.update_event(&old.url, fields, change_times).await?,
+            None => self.client.create_event(calendar, fields).await?,
+        })
+    }
+    async fn remove_event(&self, url: &str, _etag: &str) -> Result<(), EngineError> {
+        Ok(self.client.delete_event(url).await?)
     }
 }
 
@@ -249,6 +316,81 @@ pub async fn sync_calendars_at(
     Ok(Some(report))
 }
 
+/// A new or changed event, as the event form sends it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventDraft {
+    pub calendar: CalendarId,
+    /// The stored event file being changed. `None`: a new event.
+    pub url: Option<String>,
+    pub fields: EventFields,
+    /// False for repeating events: only the text changes, not the times.
+    pub change_times: bool,
+}
+
+async fn open_calendar(
+    store: &Store,
+    backend: &dyn MailBackend,
+    credentials: &dyn CredentialSource,
+    calendar: CalendarId,
+) -> Result<(rustle_domain::Calendar, Box<dyn DavSession>), EngineError> {
+    let cal = store.calendar(calendar)?.ok_or_else(|| EngineError::Server("that calendar is gone".into()))?;
+    let account = store.get_account(cal.account_id)?;
+    let creds = match credentials.calendar_credentials(&account).await {
+        Ok(c) => c,
+        Err(e) if account.config.auth == AuthKind::OAuth2 => {
+            return Err(EngineError::Auth(format!("no calendar access: {e}")));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let dav = backend.dav(&account, creds).await?;
+    Ok((cal, dav))
+}
+
+fn stored(store: &Store, calendar: CalendarId, url: &str) -> Result<DavObject, EngineError> {
+    let (etag, ics) = store
+        .calendar_object(calendar, url)?
+        .ok_or_else(|| EngineError::Server("that event is gone; it may have been deleted elsewhere".into()))?;
+    Ok(DavObject { url: url.into(), etag, ics: Some(ics) })
+}
+
+/// Send a new or changed event to the server, then store it. Returns the account.
+#[instrument(skip_all, fields(calendar = draft.calendar.0, new = draft.url.is_none()))]
+pub async fn save_event(
+    store: &Store,
+    backend: &dyn MailBackend,
+    credentials: &dyn CredentialSource,
+    draft: &EventDraft,
+) -> Result<AccountId, EngineError> {
+    let (cal, dav) = open_calendar(store, backend, credentials, draft.calendar).await?;
+    let existing = draft.url.as_deref().map(|u| stored(store, cal.id, u)).transpose()?;
+    let saved = dav.save_event(&cal.url, existing.as_ref(), &draft.fields, draft.change_times).await?;
+    if let Some(ics) = &saved.ics {
+        store.upsert_calendar_object(cal.id, &saved.url, &saved.etag, ics)?;
+    }
+    // The calendar changed: the next sync looks at it again.
+    store.set_calendar_ctag(cal.id, None)?;
+    info!("event saved");
+    Ok(cal.account_id)
+}
+
+/// Delete an event on the server, then locally. Returns the account.
+#[instrument(skip_all, fields(calendar = calendar.0))]
+pub async fn delete_event(
+    store: &Store,
+    backend: &dyn MailBackend,
+    credentials: &dyn CredentialSource,
+    calendar: CalendarId,
+    url: &str,
+) -> Result<AccountId, EngineError> {
+    let (cal, dav) = open_calendar(store, backend, credentials, calendar).await?;
+    let etag = store.calendar_object(cal.id, url)?.map(|(etag, _)| etag).unwrap_or_default();
+    dav.remove_event(url, &etag).await?;
+    store.delete_calendar_objects(cal.id, &[url.to_string()])?;
+    store.set_calendar_ctag(cal.id, None)?;
+    info!("event deleted");
+    Ok(cal.account_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,5 +403,15 @@ mod tests {
         assert_eq!(base_domain("example.org"), "example.org");
         assert_eq!(base_domain("127.0.0.1"), "127.0.0.1");
         assert_eq!(base_domain(""), "");
+    }
+
+    #[test]
+    fn new_event_files_get_safe_names() {
+        assert_eq!(
+            event_url("https://dav.example.org/cal/", "a1-b2@rustle"),
+            "https://dav.example.org/cal/a1-b2_rustle.ics"
+        );
+        assert_eq!(event_url("https://dav.example.org/cal", "x/y"), "https://dav.example.org/cal/x_y.ics");
+        assert_ne!(new_uid(), new_uid());
     }
 }

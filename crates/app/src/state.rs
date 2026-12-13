@@ -652,6 +652,12 @@ impl MailState {
             Event::AccountSetupFailed { error, .. } => {
                 self.status = Status::Error(error.clone());
             }
+            Event::EventSaved { deleted, .. } => {
+                self.status = Status::Ok(if *deleted { "Event deleted".into() } else { "Event saved".into() });
+            }
+            Event::EventFailed { error, .. } => {
+                self.status = Status::Error(format!("Event not saved: {error}"));
+            }
             Event::MessageSent { saved_copy, .. } => {
                 self.status = Status::Ok(if *saved_copy { "Sent, copy saved in Sent".into() } else { "Sent".into() });
             }

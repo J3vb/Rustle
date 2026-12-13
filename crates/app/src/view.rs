@@ -18,9 +18,10 @@ use rustle_telemetry::{LogBuffer, LogEntry};
 use tracing::Level;
 
 use crate::account_form::{AccountForm, FormEvent, Mode};
-use crate::calendar_view::CalendarView;
+use crate::calendar_view::{CalendarView, OpenEventForm};
 use crate::compose::{ComposeEvent, ComposeView, Sender};
 use crate::compose_logic::{ComposeKind, seed};
+use crate::event_form::{EventForm, EventFormEvent};
 use crate::input::{Changed, TextInput};
 use crate::layout::{HANDLE, Layout, LayoutFile};
 use crate::link::EngineLink;
@@ -174,6 +175,9 @@ pub struct MailView {
     pending_focus: Option<FocusHandle>,
     pub screen: Screen,
     calendar: Entity<CalendarView>,
+    _calendar_sub: Subscription,
+    event_form: Option<Entity<EventForm>>,
+    _event_form_sub: Option<Subscription>,
 }
 
 impl MailView {
@@ -236,6 +240,9 @@ impl MailView {
             this.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
             cx.notify();
         });
+        let calendar = cx.new(|cx| CalendarView::new(store.clone(), cx));
+        let calendar_sub = cx
+            .subscribe(&calendar, |this: &mut Self, _, ev: &OpenEventForm, cx| this.open_event_form(ev.0.clone(), cx));
         Self {
             state: MailState::new(store.clone()),
             engine,
@@ -258,7 +265,10 @@ impl MailView {
             _search_sub: search_sub,
             pending_focus: None,
             screen: Screen::Mail,
-            calendar: cx.new(|cx| CalendarView::new(store.clone(), cx)),
+            calendar,
+            _calendar_sub: calendar_sub,
+            event_form: None,
+            _event_form_sub: None,
         }
     }
 
@@ -296,6 +306,28 @@ impl MailView {
         cx.notify();
     }
 
+    pub fn open_event_form(&mut self, target: crate::event_form::Target, cx: &mut Context<Self>) {
+        let (calendars, zone, today) = {
+            let c = self.calendar.read(cx);
+            (c.state.calendars.clone(), c.state.zone(), c.state.today)
+        };
+        let form = cx.new(|cx| EventForm::new(target, calendars, zone, today, cx));
+        self._event_form_sub = Some(cx.subscribe(&form, |this: &mut Self, _, ev: &EventFormEvent, cx| match ev {
+            EventFormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
+            EventFormEvent::Close => this.close_event_form(cx),
+        }));
+        self.pending_focus = Some(form.read(cx).first_field(cx));
+        self.event_form = Some(form);
+        cx.notify();
+    }
+
+    fn close_event_form(&mut self, cx: &mut Context<Self>) {
+        self.event_form = None;
+        self._event_form_sub = None;
+        self.pending_focus = Some(self.calendar.read(cx).focus_handle(cx));
+        cx.notify();
+    }
+
     /// Close the dialog when its job is done, or show why it failed.
     fn calendar_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
         use rustle_engine::Event;
@@ -307,6 +339,22 @@ impl MailView {
                 }
             }),
             Event::AccountRemoved { .. } => self.calendar.update(cx, |c, cx| c.reload(cx)),
+            Event::EventSaved { .. } => {
+                self.calendar.update(cx, |c, cx| c.reload(cx));
+                if self.event_form.is_some() {
+                    self.close_event_form(cx);
+                }
+            }
+            Event::EventFailed { error, needs_sign_in } => {
+                let text = if *needs_sign_in {
+                    "The calendar server refused the login. Sign in to this account again, then retry.".to_string()
+                } else {
+                    format!("Not saved: {error}")
+                };
+                if let Some(form) = &self.event_form {
+                    form.update(cx, |f, cx| f.set_error(text, cx));
+                }
+            }
             Event::CalendarFailed { account, error, needs_sign_in } => {
                 let email = self.state.account_email(*account);
                 let text = if *needs_sign_in {
@@ -1833,20 +1881,38 @@ impl Render for MailView {
             })
             .child(self.render_status_bar(cx));
 
-        div().relative().size_full().child(main).when_some(self.form.clone(), |d, form| {
-            d.child(
-                div()
-                    .id("form-overlay")
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(gpui::hsla(0., 0., 0., 0.55))
-                    .child(form),
-            )
-        })
+        div()
+            .relative()
+            .size_full()
+            .child(main)
+            .when_some(self.event_form.clone(), |d, form| {
+                d.child(
+                    div()
+                        .id("event-form-overlay")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui::hsla(0., 0., 0., 0.55))
+                        .child(form),
+                )
+            })
+            .when_some(self.form.clone(), |d, form| {
+                d.child(
+                    div()
+                        .id("form-overlay")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui::hsla(0., 0., 0., 0.55))
+                        .child(form),
+                )
+            })
     }
 }
 
@@ -1905,6 +1971,7 @@ mod tests {
             cx.bind_keys(key_bindings());
             cx.bind_keys(crate::input::key_bindings());
             cx.bind_keys(crate::account_form::key_bindings());
+            cx.bind_keys(crate::event_form::key_bindings());
             cx.bind_keys(crate::compose::key_bindings());
             cx.bind_keys(crate::textarea::key_bindings());
         });
@@ -1995,6 +2062,147 @@ mod tests {
         assert!(day_titles(&view, cx, 2026, 12, 7).is_empty(), "Work is hidden");
         cx.simulate_click(work, Modifiers::none());
         assert_eq!(day_titles(&view, cx, 2026, 12, 7), vec!["Standup"]);
+    }
+
+    fn event_form_of(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Option<Entity<EventForm>> {
+        view.read_with(cx, |v, _| v.event_form.clone())
+    }
+
+    fn select_day(view: &Entity<MailView>, cx: &mut VisualTestContext, day: u32) {
+        let calendar = view.read_with(cx, |v, _| v.calendar.clone());
+        calendar.update(cx, |c, cx| {
+            c.state.select(chrono::NaiveDate::from_ymd_opt(2026, 12, day).unwrap());
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn new_event_from_the_day_pane(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_calendar(cx);
+        select_day(&view, cx, 15);
+        {
+            let at = center(cx, "new-event");
+            cx.simulate_click(at, Modifiers::none());
+        }
+        assert!(event_form_of(&view, cx).is_some());
+        // Letters that are calendar shortcuts (t = today, n = new) go into the title.
+        cx.simulate_input("Lunch with Tom");
+        cx.simulate_keystrokes("tab tab");
+        cx.simulate_input(" ");
+        cx.simulate_keystrokes("enter");
+        let calendar = view.read_with(cx, |v, cx| v.calendar.read(cx).state.selected);
+        assert_eq!(calendar, chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(), "typing moved nothing");
+        let home = view.read_with(cx, |v, cx| v.calendar.read(cx).state.calendars[0].id);
+        match &rec.take()[..] {
+            [Command::SaveEvent(d)] => {
+                assert_eq!(d.fields.summary, "Lunch with Tom");
+                assert_eq!(d.calendar, home, "first calendar on screen");
+                assert_eq!(d.url, None);
+                assert!(d.change_times);
+                let nine = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap().and_hms_opt(9, 0, 0).unwrap();
+                let start = rustle_calendar::DisplayZone::Local.to_utc(nine).unwrap();
+                assert_eq!(
+                    d.fields.when,
+                    rustle_calendar::When::Timed { start, end: start + chrono::Duration::hours(1) }
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(cx.debug_bounds("event-busy").is_some());
+
+        let account = view.read_with(cx, |v, _| v.state.store().list_accounts().unwrap()[0].id);
+        rec.events.try_send(Event::EventSaved { account, deleted: false }).unwrap();
+        cx.run_until_parked();
+        assert!(event_form_of(&view, cx).is_none(), "closes once saved");
+
+        cx.simulate_keystrokes("n");
+        assert!(event_form_of(&view, cx).is_some(), "N opens it too");
+        cx.simulate_keystrokes("escape");
+        assert!(event_form_of(&view, cx).is_none());
+        assert!(rec.take().is_empty());
+    }
+
+    #[gpui::test]
+    fn edit_and_delete_an_event(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_calendar(cx);
+        select_day(&view, cx, 24);
+        {
+            let at = center(cx, "day-event-0");
+            cx.simulate_click(at, Modifiers::none());
+        }
+        let form = event_form_of(&view, cx).expect("click opens the event");
+        let values = form.read_with(cx, |f, cx| f.values(cx));
+        assert_eq!((values.title.as_str(), values.all_day), ("Holiday", true));
+        assert_eq!((values.start_date.as_str(), values.end_date.as_str()), ("24/12/2026", "26/12/2026"));
+
+        {
+            let at = center(cx, "event-delete");
+            cx.simulate_click(at, Modifiers::none());
+        }
+        assert!(rec.take().is_empty(), "first click only asks");
+        {
+            let at = center(cx, "event-delete");
+            cx.simulate_click(at, Modifiers::none());
+        }
+        match &rec.take()[..] {
+            [Command::DeleteEvent { url, .. }] => assert_eq!(url, "https://x/home/2.ics"),
+            other => panic!("{other:?}"),
+        }
+
+        rec.events.try_send(Event::EventFailed { error: "server said 500".into(), needs_sign_in: false }).unwrap();
+        cx.run_until_parked();
+        assert!(event_form_of(&view, cx).is_some(), "stays open to retry");
+        assert!(cx.debug_bounds("event-error").is_some());
+        assert!(cx.debug_bounds("event-busy").is_none());
+    }
+
+    #[gpui::test]
+    fn a_repeating_event_keeps_its_times(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_calendar(cx);
+        select_day(&view, cx, 14);
+        {
+            let at = center(cx, "day-event-0");
+            cx.simulate_click(at, Modifiers::none());
+        }
+        assert!(cx.debug_bounds("event-repeats").is_some());
+        assert!(cx.debug_bounds("event-all-day").is_none());
+        cx.simulate_input(" (weekly)");
+        {
+            let at = center(cx, "event-save");
+            cx.simulate_click(at, Modifiers::none());
+        }
+        match &rec.take()[..] {
+            [Command::SaveEvent(d)] => {
+                assert_eq!(d.url.as_deref(), Some("https://x/work/1.ics"));
+                assert!(!d.change_times);
+                assert!(
+                    d.fields.summary.starts_with("Standup") && d.fields.summary.ends_with("(weekly)"),
+                    "{}",
+                    d.fields.summary
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn a_bad_date_is_explained_before_sending(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_calendar(cx);
+        {
+            let at = center(cx, "new-event");
+            cx.simulate_click(at, Modifiers::none());
+        }
+        cx.simulate_input("Dentist");
+        let form = event_form_of(&view, cx).unwrap();
+        form.update(cx, |f, cx| f.set_all_day(true, cx));
+        cx.simulate_keystrokes("tab");
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("someday");
+        cx.simulate_keystrokes("enter");
+        assert!(rec.take().is_empty());
+        let err = form.read_with(cx, |f, _| f.error.clone()).unwrap_or_default();
+        assert!(err.contains("Start date"), "{err}");
     }
 
     #[gpui::test]

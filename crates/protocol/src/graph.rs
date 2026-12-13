@@ -13,6 +13,7 @@ use url::Url;
 
 use crate::ProtocolError;
 use crate::caldav::{DavObject, RemoteCalendar};
+use rustle_calendar::{EventFields, When};
 
 pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Graph pages are followed at most this many times per list.
@@ -147,6 +148,109 @@ impl GraphClient {
             })
             .collect())
     }
+}
+
+impl GraphClient {
+    async fn send_json(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        body: Option<Value>,
+    ) -> Result<Option<Value>, ProtocolError> {
+        let url = Url::parse(url).map_err(|e| ProtocolError::Http(format!("bad address: {e}")))?;
+        if !self.same_origin(&url) {
+            return Err(ProtocolError::Http("refusing to send the token to another server".into()));
+        }
+        let mut req = self
+            .http
+            .request(method.clone(), url.clone())
+            .bearer_auth(&self.token)
+            .header("Prefer", "outlook.timezone=\"UTC\"");
+        if let Some(b) = body {
+            req = req.header(header::CONTENT_TYPE, "application/json").body(b.to_string());
+        }
+        let resp = req.send().await.map_err(|e| ProtocolError::Http(e.without_url().to_string()))?;
+        let status = resp.status();
+        debug!(method = %method, path = url.path(), status = status.as_u16(), "graph write");
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(ProtocolError::Auth("Microsoft Graph said 401".into()));
+        }
+        if status == StatusCode::FORBIDDEN {
+            return Err(ProtocolError::Http(crate::caldav::READ_ONLY.into()));
+        }
+        if !status.is_success() {
+            return Err(ProtocolError::HttpStatus(status.as_u16()));
+        }
+        let text = resp.text().await.map_err(|e| ProtocolError::Http(e.without_url().to_string()))?;
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_str(&text).map(Some).map_err(|e| ProtocolError::Http(format!("bad Graph reply: {e}")))
+    }
+
+    fn stored(&self, e: &Value) -> Result<DavObject, ProtocolError> {
+        let id =
+            e.get("id").and_then(Value::as_str).ok_or_else(|| ProtocolError::Http("Graph sent no event id".into()))?;
+        Ok(DavObject {
+            url: self.url(&["me", "events", id], &[]),
+            etag: e.get("changeKey").and_then(Value::as_str).unwrap_or("").to_string(),
+            ics: event_to_ics(e),
+        })
+    }
+
+    /// Add an event to a calendar (its URL from `list_calendars`).
+    #[instrument(skip_all)]
+    pub async fn create_event(&self, calendar: &str, fields: &EventFields) -> Result<DavObject, ProtocolError> {
+        let mut url = Url::parse(calendar).map_err(|e| ProtocolError::Http(format!("bad address: {e}")))?;
+        url.path_segments_mut().map_err(|_| ProtocolError::Http("bad calendar address".into()))?.push("events");
+        let created = self.send_json(reqwest::Method::POST, url.as_str(), Some(event_json(fields, true))).await?;
+        self.stored(&created.ok_or_else(|| ProtocolError::Http("Graph sent nothing back".into()))?)
+    }
+
+    /// Change an event (its URL as stored).
+    #[instrument(skip_all)]
+    /// With `times` false only the text changes (for repeating events).
+    pub async fn update_event(
+        &self,
+        event: &str,
+        fields: &EventFields,
+        times: bool,
+    ) -> Result<DavObject, ProtocolError> {
+        let changed = self.send_json(reqwest::Method::PATCH, event, Some(event_json(fields, times))).await?;
+        self.stored(&changed.ok_or_else(|| ProtocolError::Http("Graph sent nothing back".into()))?)
+    }
+
+    /// Delete an event. Gone already counts as done.
+    #[instrument(skip_all)]
+    pub async fn delete_event(&self, event: &str) -> Result<(), ProtocolError> {
+        match self.send_json(reqwest::Method::DELETE, event, None).await {
+            Err(ProtocolError::HttpStatus(404)) => Ok(()),
+            other => other.map(|_| ()),
+        }
+    }
+}
+
+/// The JSON Graph wants for an event. `times` false leaves the times out.
+pub fn event_json(f: &EventFields, times: bool) -> Value {
+    let (start, end, all_day) = match f.when {
+        When::AllDay { start, end } => {
+            (format!("{}T00:00:00", start.format("%Y-%m-%d")), format!("{}T00:00:00", end.format("%Y-%m-%d")), true)
+        }
+        When::Timed { start, end } => {
+            (start.format("%Y-%m-%dT%H:%M:%S").to_string(), end.format("%Y-%m-%dT%H:%M:%S").to_string(), false)
+        }
+    };
+    let mut json = serde_json::json!({
+        "subject": f.summary,
+        "body": {"contentType": "text", "content": f.description},
+        "location": {"displayName": f.location},
+    });
+    if times {
+        json["start"] = serde_json::json!({"dateTime": start, "timeZone": "UTC"});
+        json["end"] = serde_json::json!({"dateTime": end, "timeZone": "UTC"});
+        json["isAllDay"] = Value::Bool(all_day);
+    }
+    json
 }
 
 /// Graph times come as `2026-12-14T09:00:00.0000000` (in UTC, as asked).

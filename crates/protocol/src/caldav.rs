@@ -38,6 +38,9 @@ pub struct DavObject {
     pub ics: Option<String>,
 }
 
+/// What a refused change means once reading the calendar worked.
+pub const READ_ONLY: &str = "this calendar is read-only: the server does not allow changes";
+
 pub struct DavClient {
     http: reqwest::Client,
     username: String,
@@ -125,6 +128,69 @@ impl DavClient {
             return Ok((url, text));
         }
         Err(ProtocolError::Http("too many redirects".into()))
+    }
+
+    /// Create (`etag` None) or replace (`etag` Some) an event file. Returns the
+    /// new etag when the server sends one. Fails if someone else changed it first.
+    #[instrument(skip_all)]
+    pub async fn put_event(&self, url: &str, ics: &str, etag: Option<&str>) -> Result<Option<String>, ProtocolError> {
+        let target = Url::parse(url).map_err(|e| ProtocolError::Http(format!("bad address: {e}")))?;
+        let mut req = self
+            .http
+            .put(target.clone())
+            .header(header::CONTENT_TYPE, "text/calendar; charset=utf-8")
+            .body(ics.to_string());
+        req = match etag {
+            Some(tag) => req.header(header::IF_MATCH, tag),
+            None => req.header(header::IF_NONE_MATCH, "*"),
+        };
+        let resp = self.send_write(req, &target).await?;
+        Ok(resp.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string))
+    }
+
+    /// Delete an event file. Gone already counts as done.
+    #[instrument(skip_all)]
+    pub async fn delete_event(&self, url: &str, etag: Option<&str>) -> Result<(), ProtocolError> {
+        let target = Url::parse(url).map_err(|e| ProtocolError::Http(format!("bad address: {e}")))?;
+        let mut req = self.http.delete(target.clone());
+        if let Some(tag) = etag {
+            req = req.header(header::IF_MATCH, tag);
+        }
+        match self.send_write(req, &target).await {
+            Err(ProtocolError::HttpStatus(404 | 410)) => Ok(()),
+            other => other.map(|_| ()),
+        }
+    }
+
+    async fn send_write(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        url: &Url,
+    ) -> Result<reqwest::Response, ProtocolError> {
+        if !self.may_send_login(url) {
+            return Err(ProtocolError::Http("refusing to change events on a server that isn't trusted".into()));
+        }
+        req = match &self.creds {
+            Credentials::Password(pw) => req.basic_auth(&self.username, Some(pw)),
+            Credentials::OAuth2 { access_token } => req.bearer_auth(access_token),
+        };
+        let resp = req.send().await.map_err(|e| ProtocolError::Http(e.without_url().to_string()))?;
+        let status = resp.status();
+        debug!(host = url.host_str().unwrap_or(""), status = status.as_u16(), "dav write");
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(ProtocolError::Auth("calendar server said 401".into()));
+        }
+        // Reading worked, so this is about the calendar, not the login.
+        if status == StatusCode::FORBIDDEN {
+            return Err(ProtocolError::Http(READ_ONLY.into()));
+        }
+        if status == StatusCode::PRECONDITION_FAILED {
+            return Err(ProtocolError::Http("the event was changed somewhere else; sync and try again".into()));
+        }
+        if !status.is_success() {
+            return Err(ProtocolError::HttpStatus(status.as_u16()));
+        }
+        Ok(resp)
     }
 
     /// The login only goes to trusted hosts, and only over https (or to this computer).

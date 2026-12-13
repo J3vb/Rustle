@@ -78,3 +78,33 @@ async fn finds_calendars_and_downloads_events() {
     names.sort();
     assert_eq!(names, vec!["Review", "Standup"]);
 }
+
+#[tokio::test]
+#[ignore = "needs Radicale on 127.0.0.1:5232"]
+async fn creates_changes_and_deletes_an_event() {
+    let user = unique_user();
+    seed(&user).await;
+    let dav = DavClient::new(&user, Credentials::Password(any_password()), vec!["127.0.0.1".into()]).unwrap();
+    let cal = format!("{SERVER}/{user}/work/");
+    let url = format!("{cal}new-event.ics");
+    let ics = |summary: &str| {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Rustle//EN\r\nBEGIN:VEVENT\r\nUID:new-event\r\nDTSTAMP:20261201T000000Z\r\n\
+DTSTART:20261215T100000Z\r\nDTEND:20261215T110000Z\r\nSUMMARY:{summary}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    };
+    dav.put_event(&url, &ics("Lunch"), None).await.unwrap();
+    assert!(dav.put_event(&url, &ics("Again"), None).await.is_err(), "create refuses to overwrite");
+
+    let listed = dav.list_events(&cal).await.unwrap();
+    let etag = listed.iter().find(|o| o.url == url).expect("listed").etag.clone();
+    dav.put_event(&url, &ics("Lunch with Anna"), Some(&etag)).await.unwrap();
+    assert!(dav.put_event(&url, &ics("Stale"), Some(&etag)).await.is_err(), "old etag is refused");
+
+    let got = dav.fetch_events(&cal, std::slice::from_ref(&url)).await.unwrap();
+    assert!(got[0].ics.as_deref().unwrap().contains("SUMMARY:Lunch with Anna"));
+
+    dav.delete_event(&url, None).await.unwrap();
+    dav.delete_event(&url, None).await.unwrap();
+    assert!(dav.list_events(&cal).await.unwrap().iter().all(|o| o.url != url));
+}
