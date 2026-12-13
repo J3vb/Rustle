@@ -61,7 +61,12 @@ impl FormValues {
     /// today, else at 9:00.
     pub fn for_new(day: NaiveDate, now: NaiveDateTime) -> Self {
         let start_hour = if day == now.date() && now.hour() < 23 { now.hour() + 1 } else { 9 };
-        let start = day.and_hms_opt(start_hour, 0, 0).expect("valid hour");
+        Self::for_new_at(day, start_hour)
+    }
+
+    /// A new one-hour event on `day` that starts at `hour`.
+    pub fn for_new_at(day: NaiveDate, hour: u32) -> Self {
+        let start = day.and_hms_opt(hour.min(23), 0, 0).expect("valid hour");
         let end = start + Duration::hours(1);
         Self {
             start_date: show_date(start.date()),

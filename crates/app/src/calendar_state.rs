@@ -9,6 +9,34 @@ use rustle_domain::{Calendar, CalendarId};
 use rustle_storage::Store;
 use tracing::warn;
 
+/// What the middle of the calendar screen shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarMode {
+    /// Six weeks, a few event titles per day.
+    #[default]
+    Month,
+    /// Seven days side by side with the hours down the side.
+    Week,
+}
+
+/// A timed event as the week view draws it in the column of one day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Block {
+    /// Which event of that day ([`CalendarState::day`]).
+    pub index: usize,
+    /// Minutes after midnight where it starts and ends on this day.
+    pub start_min: u32,
+    pub end_min: u32,
+    /// Events at the same time share the width: this one is in `column` of `columns`.
+    pub column: usize,
+    pub columns: usize,
+}
+
+/// The shortest a block is drawn, so its title can be read.
+const MIN_BLOCK: u32 = 30;
+const DAY_MINUTES: u32 = 24 * 60;
+
 /// One event on one day, with the calendar it belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DayEvent {
@@ -34,12 +62,21 @@ pub struct CalendarState {
     /// First day of the month on screen.
     pub month: NaiveDate,
     pub selected: NaiveDate,
+    pub mode: CalendarMode,
     pub calendars: Vec<Calendar>,
     pub hidden: HashSet<CalendarId>,
     events: Vec<(CalendarId, VEvent)>,
     sources: std::collections::HashMap<(CalendarId, String), Source>,
     /// Events by day for the six weeks on screen.
     by_day: BTreeMap<NaiveDate, Vec<DayEvent>>,
+}
+
+/// Every event of a group gets the same share of the width.
+fn close_group(group: &mut [Block]) {
+    let columns = group.iter().map(|b| b.column + 1).max().unwrap_or(1);
+    for b in group {
+        b.columns = columns;
+    }
 }
 
 fn first_of_month(d: NaiveDate) -> NaiveDate {
@@ -59,6 +96,7 @@ impl CalendarState {
             today,
             month: first_of_month(today),
             selected: today,
+            mode: CalendarMode::default(),
             calendars: Vec::new(),
             hidden: HashSet::new(),
             events: Vec::new(),
@@ -159,6 +197,76 @@ impl CalendarState {
         let days_in_month = (add_months(self.month, 1) - self.month).num_days() as u32;
         self.selected = self.month.with_day(wanted.min(days_in_month)).unwrap_or(self.month);
         self.refresh();
+    }
+
+    /// The seven days, Monday first, of the week of the chosen day.
+    pub fn week(&self) -> Vec<NaiveDate> {
+        let monday = self.selected - Duration::days(self.selected.weekday().num_days_from_monday() as i64);
+        (0..7).map(|i| monday + Duration::days(i)).collect()
+    }
+
+    /// A page back (-1) or on (1): a month in the month view, a week in the week view.
+    pub fn page(&mut self, n: i32) {
+        match self.mode {
+            CalendarMode::Month => self.shift_month(n),
+            CalendarMode::Week => self.move_selection(7 * n as i64),
+        }
+    }
+
+    /// What is on screen, in words: "December 2026" or "7 – 13 December 2026".
+    pub fn title(&self) -> String {
+        if self.mode == CalendarMode::Month {
+            return self.month.format("%B %Y").to_string();
+        }
+        let week = self.week();
+        let (first, last) = (week[0], week[6]);
+        if first.year() != last.year() {
+            format!("{} – {}", first.format("%-d %B %Y"), last.format("%-d %B %Y"))
+        } else if first.month() != last.month() {
+            format!("{} – {}", first.format("%-d %B"), last.format("%-d %B %Y"))
+        } else {
+            format!("{} – {}", first.format("%-d"), last.format("%-d %B %Y"))
+        }
+    }
+
+    /// The timed events of a day as the week view draws them: where each starts
+    /// and ends on that day, and how events at the same time share the width.
+    /// All-day events are not in here; the week view lists them above the hours.
+    pub fn blocks(&self, day: NaiveDate) -> Vec<Block> {
+        let midnight = day.and_time(NaiveTime::MIN);
+        let minutes = |t: chrono::NaiveDateTime| (t - midnight).num_minutes().clamp(0, DAY_MINUTES as i64) as u32;
+        let mut blocks: Vec<Block> = self
+            .day(day)
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.occurrence.all_day)
+            .map(|(index, e)| {
+                let start = minutes(e.occurrence.start).min(DAY_MINUTES - MIN_BLOCK);
+                let end = minutes(e.occurrence.end).max(start + MIN_BLOCK).min(DAY_MINUTES);
+                Block { index, start_min: start, end_min: end, column: 0, columns: 1 }
+            })
+            .collect();
+        blocks.sort_by_key(|b| (b.start_min, std::cmp::Reverse(b.end_min), b.index));
+        // Events that touch in time form a group; inside a group each event takes
+        // the first column that is free when it starts.
+        let mut group_start = 0;
+        let mut group_end = 0;
+        for i in 0..blocks.len() {
+            if blocks[i].start_min >= group_end {
+                close_group(&mut blocks[group_start..i]);
+                group_start = i;
+            }
+            let taken: Vec<usize> =
+                blocks[group_start..i].iter().filter(|b| b.end_min > blocks[i].start_min).map(|b| b.column).collect();
+            blocks[i].column = (0..).find(|c| !taken.contains(c)).unwrap_or(0);
+            group_end = group_end.max(blocks[i].end_min);
+        }
+        close_group(&mut blocks[group_start..]);
+        blocks
+    }
+
+    pub fn set_mode(&mut self, mode: CalendarMode) {
+        self.mode = mode;
     }
 
     pub fn go_today(&mut self) {
@@ -322,6 +430,76 @@ pub(crate) mod tests {
         assert_eq!((s.month, s.selected), (d(2026, 12, 1), d(2026, 12, 12)));
         s.move_selection(21);
         assert_eq!(s.month, d(2027, 1, 1), "arrowing past the month turns the page");
+    }
+
+    /// Review: "Calendar week view. Today: month view only."
+    #[test]
+    fn the_week_is_monday_to_sunday_and_pages_go_by_week() {
+        let (store, ..) = store_with_events();
+        let mut s = CalendarState::new(store, d(2026, 12, 12), BRUSSELS);
+        assert_eq!(s.title(), "December 2026");
+        s.set_mode(CalendarMode::Week);
+        assert_eq!(s.week(), (7..=13).map(|day| d(2026, 12, day)).collect::<Vec<_>>(), "the 12th is a Saturday");
+        assert_eq!(s.title(), "7 – 13 December 2026");
+        s.page(1);
+        assert_eq!(s.selected, d(2026, 12, 19));
+        s.page(2);
+        assert_eq!(s.week()[0], d(2026, 12, 28));
+        assert_eq!(s.title(), "28 December 2026 – 3 January 2027");
+        assert_eq!(s.day(d(2027, 1, 1))[0].occurrence.summary, "Party", "the week past the month's end has its events");
+        s.page(-4);
+        assert_eq!(s.title(), "30 November – 6 December 2026");
+        // In the month view a page is a month again.
+        s.set_mode(CalendarMode::Month);
+        assert_eq!(s.title(), "December 2026");
+        s.page(1);
+        assert_eq!(s.month, d(2027, 1, 1));
+    }
+
+    fn timed(store: &Store, cal: CalendarId, uid: &str, start: &str, end: &str) {
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:{uid}\r\n\
+             DTSTART;TZID=Europe/Brussels:{start}\r\nDTEND;TZID=Europe/Brussels:{end}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        store.upsert_calendar_object(cal, &format!("https://x/work/{uid}.ics"), "e", &ics).unwrap();
+    }
+
+    #[test]
+    fn events_at_the_same_time_stand_side_by_side_in_the_week_view() {
+        let (store, work, _) = store_with_events();
+        timed(&store, work, "long", "20261215T090000", "20261215T120000");
+        timed(&store, work, "early", "20261215T093000", "20261215T100000");
+        timed(&store, work, "late", "20261215T103000", "20261215T113000");
+        timed(&store, work, "alone", "20261215T140000", "20261215T141000");
+        let s = CalendarState::new(store, d(2026, 12, 15), BRUSSELS);
+        let day = s.day(d(2026, 12, 15));
+        let found: Vec<(&str, u32, u32, usize, usize)> = s
+            .blocks(d(2026, 12, 15))
+            .iter()
+            .map(|b| (day[b.index].occurrence.summary.as_str(), b.start_min, b.end_min, b.column, b.columns))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("long", 540, 720, 0, 2),
+                // "late" starts when "early" is over: it takes the same column.
+                ("early", 570, 600, 1, 2),
+                ("late", 630, 690, 1, 2),
+                // Ten minutes are drawn as half an hour, and it has the full width.
+                ("alone", 840, 870, 0, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_event_past_midnight_is_cut_at_the_day_and_all_day_events_are_left_out() {
+        let (store, ..) = store_with_events();
+        let s = CalendarState::new(store, d(2026, 12, 31), BRUSSELS);
+        let span = |day| s.blocks(day).iter().map(|b| (b.start_min, b.end_min)).collect::<Vec<_>>();
+        assert_eq!(span(d(2026, 12, 31)), vec![(20 * 60, 24 * 60)], "the party until midnight");
+        assert_eq!(span(d(2027, 1, 1)), vec![(0, 120)], "and from midnight to two");
+        assert_eq!(s.day(d(2026, 12, 24)).len(), 1);
+        assert!(span(d(2026, 12, 24)).is_empty(), "the holiday is an all-day event");
     }
 
     #[test]

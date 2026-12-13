@@ -1,24 +1,27 @@
-//! The calendar screen: calendars on the left, the month in the middle, the
-//! chosen day's events on the right.
+//! The calendar screen: calendars on the left, the month or the week in the
+//! middle, the chosen day's events on the right.
 
 use chrono::{Datelike, NaiveDate};
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, actions, div,
-    prelude::FluentBuilder, px, rgb,
+    MouseButton, MouseDownEvent, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Window, actions, div, point, prelude::FluentBuilder, px, relative, rgb,
 };
 use rustle_calendar::DisplayZone;
 use rustle_domain::{Calendar, CalendarId};
 use rustle_storage::Store;
 
-use crate::calendar_state::{CalendarState, DayEvent};
+use crate::calendar_state::{CalendarMode, CalendarState, DayEvent};
 use crate::event_form::Target;
 use crate::theme::{Theme, scaled};
 
-actions!(calendar, [DayLeft, DayRight, WeekUp, WeekDown, PrevMonth, NextMonth, Today, NewEvent]);
+actions!(calendar, [DayLeft, DayRight, WeekUp, WeekDown, PrevMonth, NextMonth, Today, NewEvent, MonthMode, WeekMode]);
 
 /// Asks the window to open the event dialog.
 pub struct OpenEventForm(pub Target);
+
+/// The user switched between month and week; the window remembers it.
+pub struct ModeChanged(pub CalendarMode);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some("CalendarView");
@@ -31,6 +34,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("pagedown", NextMonth, ctx),
         KeyBinding::new("t", Today, ctx),
         KeyBinding::new("n", NewEvent, ctx),
+        KeyBinding::new("m", MonthMode, ctx),
+        KeyBinding::new("w", WeekMode, ctx),
     ]
 }
 
@@ -39,15 +44,25 @@ const EVENTS_PER_CELL: usize = 3;
 const SIDE_W: f32 = 220.;
 const DAY_PANE_W: f32 = 300.;
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+/// Height of one hour in the week view, at Normal text size.
+const HOUR_H: f32 = 40.;
+/// Width of the column with the hours.
+const HOURS_W: f32 = 52.;
+/// The week view opens with this hour at the top.
+const FIRST_HOUR_SHOWN: f32 = 7.;
 
 pub struct CalendarView {
     pub state: CalendarState,
     /// Accounts whose calendar sync failed, with what to tell the user.
     pub problems: Vec<String>,
     focus: FocusHandle,
+    week_scroll: ScrollHandle,
+    /// The week view was just opened: scroll to the morning at the next draw.
+    scroll_to_morning: bool,
 }
 
 impl EventEmitter<OpenEventForm> for CalendarView {}
+impl EventEmitter<ModeChanged> for CalendarView {}
 
 impl CalendarView {
     pub fn new(store: Store, cx: &mut Context<Self>) -> Self {
@@ -56,7 +71,34 @@ impl CalendarView {
             state: CalendarState::new(store, today, DisplayZone::Local),
             problems: Vec::new(),
             focus: cx.focus_handle(),
+            week_scroll: ScrollHandle::new(),
+            scroll_to_morning: false,
         }
+    }
+
+    /// Show the month or the week (from the saved settings; says nothing back).
+    pub fn use_mode(&mut self, mode: CalendarMode, cx: &mut Context<Self>) {
+        if self.state.mode != mode {
+            self.state.set_mode(mode);
+            self.scroll_to_morning = mode == CalendarMode::Week;
+            cx.notify();
+        }
+    }
+
+    /// The Month and Week buttons.
+    pub fn set_mode(&mut self, mode: CalendarMode, cx: &mut Context<Self>) {
+        if self.state.mode != mode {
+            self.use_mode(mode, cx);
+            cx.emit(ModeChanged(mode));
+        }
+    }
+
+    fn month_mode(&mut self, _: &MonthMode, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_mode(CalendarMode::Month, cx);
+    }
+
+    fn week_mode(&mut self, _: &WeekMode, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_mode(CalendarMode::Week, cx);
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
@@ -81,12 +123,13 @@ impl CalendarView {
         self.state.move_selection(7);
         cx.notify();
     }
+    /// A month back in the month view, a week back in the week view.
     fn prev_month(&mut self, _: &PrevMonth, _: &mut Window, cx: &mut Context<Self>) {
-        self.state.shift_month(-1);
+        self.state.page(-1);
         cx.notify();
     }
     fn next_month(&mut self, _: &NextMonth, _: &mut Window, cx: &mut Context<Self>) {
-        self.state.shift_month(1);
+        self.state.page(1);
         cx.notify();
     }
     fn today(&mut self, _: &Today, _: &mut Window, cx: &mut Context<Self>) {
@@ -102,8 +145,25 @@ impl CalendarView {
     pub fn open_new(&mut self, cx: &mut Context<Self>) {
         let shown = self.state.calendars.iter().find(|c| !self.state.hidden.contains(&c.id));
         if let Some(cal) = shown.or(self.state.calendars.first()) {
-            cx.emit(OpenEventForm(Target::New { day: self.state.selected, calendar: cal.id }));
+            cx.emit(OpenEventForm(Target::New { day: self.state.selected, calendar: cal.id, hour: None }));
         }
+    }
+
+    /// New event on `day` starting at `hour` (a double-click in the week view).
+    pub fn open_new_at(&mut self, day: NaiveDate, hour: u32, cx: &mut Context<Self>) {
+        let shown = self.state.calendars.iter().find(|c| !self.state.hidden.contains(&c.id));
+        if let Some(cal) = shown.or(self.state.calendars.first()) {
+            cx.emit(OpenEventForm(Target::New { day, calendar: cal.id, hour: Some(hour) }));
+        }
+    }
+
+    /// Open event number `ix` of `day` (a click on it in the week view).
+    pub fn open_event(&mut self, day: NaiveDate, ix: usize, cx: &mut Context<Self>) {
+        self.state.select(day);
+        if let Some(ev) = self.state.day(day).get(ix).filter(|e| e.url.is_some()) {
+            cx.emit(OpenEventForm(Target::Existing(ev.clone())));
+        }
+        cx.notify();
     }
 
     pub fn open_existing(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -181,9 +241,13 @@ impl CalendarView {
         col
     }
 
-    fn render_month(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let month = self.state.month;
-        let header = div()
+    /// What is on screen, the Month and Week buttons, and back / today / on.
+    fn render_header(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mode = self.state.mode;
+        let pick = |id: &'static str, label: &'static str, on: bool| {
+            nav_button(id, label).when(on, |d| d.bg(Theme::selected()).text_color(Theme::bright()))
+        };
+        div()
             .flex()
             .flex_none()
             .items_center()
@@ -198,9 +262,18 @@ impl CalendarView {
                     .text_lg()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(Theme::bright())
-                    .child(month.format("%B %Y").to_string()),
+                    .child(self.state.title()),
             )
             .child(div().flex_1())
+            .child(
+                pick("mode-month", "Month  M", mode == CalendarMode::Month)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_mode(CalendarMode::Month, cx))),
+            )
+            .child(
+                pick("mode-week", "Week  W", mode == CalendarMode::Week)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_mode(CalendarMode::Week, cx))),
+            )
+            .child(div().w(px(8.)))
             .child(
                 nav_button("prev-month", "‹")
                     .on_click(cx.listener(|this, _, w, cx| this.prev_month(&PrevMonth, w, cx))),
@@ -209,7 +282,219 @@ impl CalendarView {
             .child(
                 nav_button("next-month", "›")
                     .on_click(cx.listener(|this, _, w, cx| this.next_month(&NextMonth, w, cx))),
+            )
+    }
+
+    /// Seven days side by side: all-day events on top, the hours below.
+    fn render_week(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let week = self.state.week();
+        let key = |day: &NaiveDate| day.format("%Y-%m-%d").to_string();
+        let hours_w = || div().flex_none().w(scaled(HOURS_W));
+
+        let mut heads =
+            div().flex().flex_none().h(scaled(30.)).border_b_1().border_color(Theme::border()).child(hours_w());
+        let mut strip = div()
+            .flex()
+            .flex_none()
+            .min_h(scaled(24.))
+            .border_b_1()
+            .border_color(Theme::border())
+            .child(hours_w().px_2().pt(px(4.)).text_xs().text_color(Theme::muted()).child("all day"));
+        for (ix, day) in week.iter().enumerate() {
+            let (day, k) = (*day, key(day));
+            let (today, selected) = (day == self.state.today, day == self.state.selected);
+            heads = heads.child(
+                div()
+                    .id(SharedString::from(format!("week-day-{k}")))
+                    .debug_selector(move || format!("week-day-{k}"))
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .border_l_1()
+                    .border_color(Theme::row_border())
+                    .text_xs()
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(Theme::selected()))
+                    .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.select(day);
+                        cx.notify();
+                    }))
+                    .child(div().text_color(Theme::muted()).child(WEEKDAYS[ix]))
+                    .child(
+                        div()
+                            .px(px(5.))
+                            .rounded(px(9.))
+                            .font_family(Theme::mono_family())
+                            .text_color(if today { Theme::bg() } else { Theme::text() })
+                            .when(today, |d| d.bg(Theme::accent()))
+                            .child(day.day().to_string()),
+                    ),
             );
+            let mut whole = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .p(px(2.))
+                .border_l_1()
+                .border_color(Theme::row_border());
+            let all_day: Vec<(usize, &DayEvent)> =
+                self.state.day(day).iter().enumerate().filter(|(_, e)| e.occurrence.all_day).collect();
+            for (index, ev) in all_day.iter().take(EVENTS_PER_CELL) {
+                let (index, k) = (*index, key(&day));
+                whole = whole.child(
+                    div()
+                        .id(SharedString::from(format!("week-all-day-{k}-{index}")))
+                        .debug_selector(move || format!("week-all-day-{k}-{index}"))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_event(day, index, cx)))
+                        .child(self.event_chip(ev)),
+                );
+            }
+            if all_day.len() > EVENTS_PER_CELL {
+                whole = whole.child(
+                    div()
+                        .text_xs()
+                        .text_color(Theme::muted())
+                        .child(format!("+{} more", all_day.len() - EVENTS_PER_CELL)),
+                );
+            }
+            strip = strip.child(whole);
+        }
+
+        let mut hours = hours_w().flex().flex_col();
+        for hour in 0..24 {
+            hours = hours.child(
+                div()
+                    .h(scaled(HOUR_H))
+                    .px_2()
+                    .font_family(Theme::mono_family())
+                    .text_xs()
+                    .text_color(Theme::muted())
+                    .child(format!("{hour:02}:00")),
+            );
+        }
+        let now = chrono::Local::now().time();
+        let now_min = chrono::Timelike::hour(&now) * 60 + chrono::Timelike::minute(&now);
+        let mut grid = div().flex().child(hours);
+        for day in &week {
+            let (day, k) = (*day, key(day));
+            let selected = day == self.state.selected;
+            let mut col = div()
+                .debug_selector({
+                    let k = k.clone();
+                    move || format!("week-col-{k}")
+                })
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .border_l_1()
+                .border_color(Theme::row_border())
+                .when(selected, |d| d.bg(Theme::hover()));
+            for hour in 0..24u32 {
+                let k = k.clone();
+                col = col.child(
+                    div()
+                        .debug_selector(move || format!("week-slot-{k}-{hour:02}"))
+                        .h(scaled(HOUR_H))
+                        .border_b_1()
+                        .border_color(Theme::row_border())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                this.state.select(day);
+                                if ev.click_count == 2 {
+                                    this.open_new_at(day, hour, cx);
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+            let events = self.state.day(day);
+            for b in self.state.blocks(day) {
+                let ev = &events[b.index];
+                let (index, k) = (b.index, k.clone());
+                let color = self.color_of(ev.calendar);
+                let o = &ev.occurrence;
+                let title = if o.summary.is_empty() { "(no title)".to_string() } else { o.summary.clone() };
+                let minutes = |m: u32| scaled(HOUR_H * m as f32 / 60.);
+                col = col.child(
+                    div()
+                        .absolute()
+                        .top(minutes(b.start_min))
+                        .h(minutes(b.end_min - b.start_min))
+                        .left(relative(b.column as f32 / b.columns as f32))
+                        .w(relative(1. / b.columns as f32))
+                        .p(px(1.))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("week-event-{k}-{index}")))
+                                .debug_selector(move || format!("week-event-{k}-{index}"))
+                                .occlude()
+                                .size_full()
+                                .overflow_hidden()
+                                .px(px(4.))
+                                .rounded(px(3.))
+                                .border_l_2()
+                                .border_color(color)
+                                .bg(color.opacity(0.28))
+                                .text_xs()
+                                .when(ev.url.is_some(), |d| d.cursor_pointer())
+                                .on_click(cx.listener(move |this, _, _, cx| this.open_event(day, index, cx)))
+                                .child(div().truncate().text_color(Theme::bright()).child(title))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(Theme::mono_family())
+                                        .text_color(Theme::muted())
+                                        .child(format!("{} – {}", o.start.format("%H:%M"), o.end.format("%H:%M"))),
+                                ),
+                        ),
+                );
+            }
+            if day == self.state.today {
+                // A line across today's column at the time it is now.
+                col = col.child(
+                    div()
+                        .debug_selector(|| "week-now".into())
+                        .absolute()
+                        .top(scaled(HOUR_H * now_min as f32 / 60.))
+                        .left_0()
+                        .w_full()
+                        .h(px(2.))
+                        .bg(Theme::error()),
+                );
+            }
+            grid = grid.child(col);
+        }
+        let scroller = div()
+            .id("week-hours")
+            .debug_selector(|| "week-hours".into())
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.week_scroll)
+            .child(grid);
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(self.render_header(cx))
+            .child(heads)
+            .child(strip)
+            .child(scroller)
+    }
+
+    fn render_month(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = self.render_header(cx);
 
         let weekdays = div().flex().flex_none().h(scaled(26.)).border_b_1().border_color(Theme::border()).children(
             WEEKDAYS
@@ -423,7 +708,13 @@ impl Focusable for CalendarView {
 }
 
 impl Render for CalendarView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let week = self.state.mode == CalendarMode::Week;
+        if week && self.scroll_to_morning {
+            let hour = window.rem_size() * (HOUR_H / 16.);
+            self.week_scroll.set_offset(point(px(0.), -(hour * FIRST_HOUR_SHOWN)));
+            self.scroll_to_morning = false;
+        }
         div()
             .id("calendar-view")
             .key_context("CalendarView")
@@ -436,11 +727,17 @@ impl Render for CalendarView {
             .on_action(cx.listener(Self::next_month))
             .on_action(cx.listener(Self::today))
             .on_action(cx.listener(Self::new_event))
+            .on_action(cx.listener(Self::month_mode))
+            .on_action(cx.listener(Self::week_mode))
             .flex()
             .flex_1()
             .min_h_0()
             .child(self.render_calendar_list(cx))
-            .child(self.render_month(cx))
+            .child(if week {
+                self.render_week(cx).into_any_element()
+            } else {
+                self.render_month(cx).into_any_element()
+            })
             .child(self.render_day_pane(cx))
     }
 }

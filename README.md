@@ -11,7 +11,7 @@
 
 A fast desktop email client for Windows, written in Rust with [GPUI](https://www.gpui.rs/) (the UI framework behind the Zed editor).
 
-Status: early but usable. Add Gmail, Outlook or any IMAP/SMTP account in the app. Read your mail with pictures and attachments, write, reply and forward, mark read or flagged, move, delete and search. See your Gmail, Outlook and CalDAV calendars by month, and add, change or delete events. While you type a recipient, Rustle suggests addresses from your Gmail, Outlook or CardDAV contacts and from mail you sent and received. Spam filtering comes later.
+Status: early but usable. Add Gmail, Outlook or any IMAP/SMTP account in the app. Read your mail with pictures and attachments, write, reply and forward, mark read or flagged, move, delete and search. See your Gmail, Outlook and CalDAV calendars by month or by week, and add, change or delete events. While you type a recipient, Rustle suggests addresses from your Gmail, Outlook or CardDAV contacts and from mail you sent and received. Spam filtering comes later.
 
 ## Try it
 
@@ -69,6 +69,8 @@ Conversations: a mail and its replies are one row in the list. The row shows the
 Writing with bold and lists: the **B**, **I**, **U** and **• List** buttons sit above the text you write. Mark text and press one, or press it first and type. In a list, Enter starts the next bullet (a line like `1. ` counts on); Enter on an empty bullet ends the list. A mail with bold, italic, underline or a list goes out with two versions inside, plain text and HTML, so every mail program can show it. In the HTML version web addresses become links and quoted lines (`>`) get a line in front. A mail without any of this is sent as plain text, as before.
 
 Outbox: when you press Send the message goes into the Outbox and the screen is free again at once. Rustle sends it in the background. If the mail server cannot be reached (no internet, server down) the message stays in the Outbox and Rustle tries again by itself: after 30 seconds, then 1, 2 and 5 minutes, then every 15 minutes, and right away when a sync works again. This also goes on after you close and open Rustle. The **Outbox** button at the top only shows when something waits; it lists each message with the reason, and **Send now**, **Change** (opens it as a draft again) and **Delete**. A message the server refuses for good (for example an address that does not exist) is not tried again: change or delete it. A message that waits for a new sign-in is sent as soon as you have signed in. If you close Rustle while a message is going out, it gets up to 10 seconds to finish.
+
+Calendar: **Month** and **Week** at the top (or the keys M and W) switch the view; Rustle remembers your choice. The week view shows Monday to Sunday with the hours down the side, opens on 07:00, and puts all-day events in a row above the hours. Events at the same time stand side by side. A red line marks now. Click a day's name to see its events on the right, click an event to open it, double-click an empty hour to make a new event there. ← → move a day, PageUp / PageDown go back or on (a month in the month view, a week in the week view), T goes to today, N makes a new event.
 
 Right-click: a message (or a selection of several) gives a menu with reply, forward, mark read, flag, archive, spam, move and delete. A folder gives **Mark all read**, **New folder inside…**, **Rename…** and **Delete…**. An account name gives **New folder…** and **Sync now**. Esc or a click next to the menu closes it.
 

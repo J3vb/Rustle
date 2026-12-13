@@ -103,6 +103,8 @@ pub struct Settings {
     pub ask_before_web_pictures: bool,
     /// Show mail that answers each other as one row in the list.
     pub conversations: bool,
+    /// The calendar shows the month or the week.
+    pub calendar_mode: crate::calendar_state::CalendarMode,
 }
 
 impl Default for Settings {
@@ -115,6 +117,7 @@ impl Default for Settings {
             notify_new_mail: true,
             ask_before_web_pictures: true,
             conversations: true,
+            calendar_mode: Default::default(),
         }
     }
 }
@@ -199,6 +202,7 @@ mod tests {
             notify_new_mail: false,
             ask_before_web_pictures: false,
             conversations: false,
+            calendar_mode: crate::calendar_state::CalendarMode::Week,
         };
         file.save(&s);
         assert_eq!(file.load(), s);
