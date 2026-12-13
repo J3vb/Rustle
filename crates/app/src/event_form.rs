@@ -32,7 +32,12 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 /// What the dialog opens on.
 #[derive(Debug, Clone)]
 pub enum Target {
-    New { day: NaiveDate, calendar: CalendarId },
+    /// `hour`: start at this hour; without it the form picks a usual time.
+    New {
+        day: NaiveDate,
+        calendar: CalendarId,
+        hour: Option<u32>,
+    },
     Existing(DayEvent),
 }
 
@@ -76,7 +81,13 @@ impl EventForm {
         cx: &mut Context<Self>,
     ) -> Self {
         let (calendar, url, repeats, values) = match &target {
-            Target::New { day, calendar } => (*calendar, None, false, FormValues::for_new(*day, now_in(&zone))),
+            Target::New { day, calendar, hour } => {
+                let values = match hour {
+                    Some(hour) => FormValues::for_new_at(*day, *hour),
+                    None => FormValues::for_new(*day, now_in(&zone)),
+                };
+                (*calendar, None, false, values)
+            }
             Target::Existing(ev) => (ev.calendar, ev.url.clone(), ev.repeats, FormValues::for_event(&ev.occurrence)),
         };
         let input = |cx: &mut Context<Self>, placeholder: &'static str, tab: isize, text: &str| {
