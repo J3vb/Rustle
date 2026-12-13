@@ -18,7 +18,7 @@ use crate::compose_logic::{
 };
 use crate::input::{Changed, TextInput};
 use crate::textarea::TextArea;
-use crate::theme::Theme;
+use crate::theme::{Theme, scaled};
 
 actions!(
     compose,
@@ -494,6 +494,16 @@ impl ComposeView {
     }
 
     /// Where the cursor goes first: the body for replies, To otherwise.
+    #[cfg(test)]
+    pub fn body_line_px(&self, cx: &App) -> f32 {
+        self.body.read(cx).line_px()
+    }
+
+    /// Room between the lines of the message text (from Settings).
+    pub fn set_line_px(&mut self, line_px: f32, cx: &mut Context<Self>) {
+        self.body.update(cx, |b, cx| b.set_line_px(line_px, cx));
+    }
+
     pub fn first_field(&self, cx: &App) -> FocusHandle {
         match self.kind {
             ComposeKind::Reply | ComposeKind::ReplyAll => self.body.read(cx).focus_handle(cx),
@@ -616,7 +626,7 @@ fn row(label: &'static str, field: impl IntoElement) -> impl IntoElement {
         .flex()
         .items_center()
         .gap_3()
-        .child(div().w(px(56.)).flex_none().text_xs().text_color(Theme::muted()).child(label))
+        .child(div().w(scaled(56.)).flex_none().text_xs().text_color(Theme::muted()).child(label))
         .child(div().flex_1().min_w_0().child(field))
 }
 
@@ -686,7 +696,7 @@ impl Render for ComposeView {
         if !self.seed.attachment_names.is_empty() || !self.files.is_empty() {
             let chip = || {
                 div()
-                    .h(px(24.))
+                    .h(scaled(24.))
                     .px_2()
                     .flex()
                     .items_center()
@@ -728,7 +738,7 @@ impl Render for ComposeView {
             .flex_none()
             .items_center()
             .gap_2()
-            .h(px(52.))
+            .h(scaled(52.))
             .px(px(20.))
             .border_t_1()
             .border_color(Theme::border())
@@ -799,7 +809,7 @@ impl Render for ComposeView {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .h(px(36.))
+                    .h(scaled(36.))
                     .px(px(20.))
                     .border_b_1()
                     .border_color(Theme::border())

@@ -29,14 +29,17 @@ use crate::input::{Changed, TextInput};
 use crate::layout::{HANDLE, Layout, LayoutFile};
 use crate::link::EngineLink;
 use crate::selection::{self, TextPos, TextSelection};
+use crate::settings::{Settings, SettingsFile};
+use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::state::{BodyView, ListFooter, MailState, Status};
-use crate::theme::Theme;
+use crate::theme::{Theme, scaled};
 
 actions!(
     rustle,
     [
         SyncAll,
         ToggleActivity,
+        OpenSettings,
         Quit,
         SelectNext,
         SelectPrev,
@@ -84,6 +87,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("f5", SyncAll, ctx),
         KeyBinding::new("ctrl-`", ToggleActivity, ctx),
+        KeyBinding::new("ctrl-,", OpenSettings, ctx),
         KeyBinding::new("down", SelectNext, ctx),
         KeyBinding::new("j", SelectNext, letters),
         KeyBinding::new("up", SelectPrev, ctx),
@@ -208,7 +212,7 @@ impl Render for DraggedMessage {
         div()
             .px_2()
             .py_1()
-            .max_w(px(260.))
+            .max_w(scaled(260.))
             .truncate()
             .rounded(px(3.))
             .bg(Theme::selected())
@@ -274,6 +278,10 @@ pub struct MailView {
     _calendar_sub: Subscription,
     event_form: Option<Entity<EventForm>>,
     _event_form_sub: Option<Subscription>,
+    pub settings: Settings,
+    settings_file: SettingsFile,
+    settings_view: Option<Entity<SettingsView>>,
+    _settings_sub: Option<Subscription>,
     /// The newest mail of each "new mail" notice still worth a click, by the notice's tag.
     noticed: HashMap<String, rustle_domain::NewMail>,
     /// The unread count the window title shows now.
@@ -377,6 +385,10 @@ impl MailView {
             _calendar_sub: calendar_sub,
             event_form: None,
             _event_form_sub: None,
+            settings: Settings::default(),
+            settings_file: SettingsFile::default(),
+            settings_view: None,
+            _settings_sub: None,
             noticed: HashMap::new(),
             title_unread: None,
         }
@@ -613,9 +625,77 @@ impl MailView {
             ComposeEvent::Discard => this.close_compose(cx),
             ComposeEvent::DraftSaved => this.refresh_drafts(cx),
         }));
+        let line_px = self.settings.line_spacing.line_px();
+        view.update(cx, |v, cx| v.set_line_px(line_px, cx));
         self.pending_focus = Some(view.read(cx).first_field(cx));
         self.compose = Some(view);
         cx.notify();
+    }
+
+    /// Use the settings stored in this file, and save later changes there.
+    pub fn use_settings(&mut self, file: SettingsFile, cx: &mut Context<Self>) {
+        self.settings = file.load();
+        self.settings_file = file;
+        cx.notify();
+    }
+
+    fn open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings(cx);
+    }
+
+    pub fn show_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_view.is_some() || self.form.is_some() || self.event_form.is_some() {
+            return;
+        }
+        self.move_menu = false;
+        let (settings, fonts) = (self.settings.clone(), crate::settings_view::fonts_to_offer(cx));
+        let view = cx.new(|cx| SettingsView::new(settings, fonts, cx));
+        self._settings_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &SettingsEvent, cx| match ev {
+            SettingsEvent::Changed(new) => this.apply_settings(new.clone(), cx),
+            SettingsEvent::Close => this.close_settings(cx),
+        }));
+        self.pending_focus = Some(view.read(cx).focus_handle(cx));
+        self.settings_view = Some(view);
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_view = None;
+        self._settings_sub = None;
+        self.pending_focus = Some(match (&self.compose, self.screen) {
+            (Some(compose), _) => compose.read(cx).first_field(cx),
+            (None, Screen::Mail) => self.focus.clone(),
+            (None, Screen::Calendar) => self.calendar.read(cx).focus_handle(cx),
+        });
+        cx.notify();
+    }
+
+    /// Put new settings to work and save them.
+    pub fn apply_settings(&mut self, new: Settings, cx: &mut Context<Self>) {
+        if new == self.settings {
+            return;
+        }
+        tracing::info!(settings = ?new, "settings changed");
+        if new.sync_minutes != self.settings.sync_minutes {
+            self.engine.send(Command::SetSyncInterval(new.sync_interval()));
+        }
+        if let Some(compose) = &self.compose {
+            let line_px = new.line_spacing.line_px();
+            compose.update(cx, |v, cx| v.set_line_px(line_px, cx));
+        }
+        self.settings_file.save(&new);
+        self.settings = new;
+        cx.notify();
+    }
+
+    /// The font for the whole window.
+    fn font_family(&self) -> SharedString {
+        if self.settings.font.is_empty() { Theme::font_family().into() } else { self.settings.font.clone().into() }
+    }
+
+    /// How much bigger (or smaller) than Normal everything is drawn.
+    fn text_scale(&self) -> f32 {
+        self.settings.text_size.base_px() / 16.
     }
 
     fn start_compose_to(&mut self, kind: ComposeKind, to: Option<String>, cx: &mut Context<Self>) {
@@ -671,6 +751,9 @@ impl MailView {
     /// New mail: show the system's notice (on Windows a toast).
     fn notice_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
         let rustle_engine::Event::NewMail { account, mail } = event else { return };
+        if !self.settings.notify_new_mail {
+            return;
+        }
         let label = (self.state.accounts.len() > 1).then(|| self.state.account_email(*account));
         let Some(notice) = crate::notify::notice(*account, label.as_deref(), mail) else { return };
         if let Some(newest) = mail.last() {
@@ -1062,8 +1145,9 @@ impl MailView {
             ResizeHandle::Sidebar => self.layout.drag_sidebar(pos.x.into(), size.width.into()),
             ResizeHandle::List => self.layout.drag_list(pos.x.into(), size.width.into()),
             ResizeHandle::Activity => {
-                let bottom: f32 = f32::from(size.height) - STATUS_BAR_H;
-                self.layout.drag_activity(pos.y.into(), bottom, TITLE_BAR_H)
+                let k = self.text_scale();
+                let bottom: f32 = f32::from(size.height) - STATUS_BAR_H * k;
+                self.layout.drag_activity(pos.y.into(), bottom, TITLE_BAR_H * k)
             }
         }
         if self.layout != before {
@@ -1089,13 +1173,13 @@ impl MailView {
             .flex_none()
             .items_center()
             .gap_3()
-            .h(px(TITLE_BAR_H))
+            .h(scaled(TITLE_BAR_H))
             .px_3()
             .bg(Theme::bar())
             .border_b_1()
             .border_color(Theme::border())
             .text_xs()
-            .child(gpui::img(app_icon()).debug_selector(|| "app-icon".into()).size(px(18.)).flex_none())
+            .child(gpui::img(app_icon()).debug_selector(|| "app-icon".into()).size(scaled(18.)).flex_none())
             .child(
                 div()
                     .font_family(Theme::mono_family())
@@ -1125,7 +1209,7 @@ impl MailView {
                         .key_context("SearchBox")
                         .on_action(cx.listener(Self::clear_search))
                         .on_action(cx.listener(Self::search_to_list))
-                        .w(px(280.))
+                        .w(scaled(280.))
                         .child(self.search.clone()),
                 )
             })
@@ -1151,6 +1235,11 @@ impl MailView {
             .child(
                 hint_button("sync", "Sync", "F5")
                     .on_click(cx.listener(|this, _, w, cx| this.sync_all(&SyncAll, w, cx))),
+            )
+            .child(
+                hint_button("settings", "Settings", "Ctrl ,")
+                    .debug_selector(|| "settings-button".into())
+                    .on_click(cx.listener(|this, _, _, cx| this.show_settings(cx))),
             )
             .child(
                 hint_button("activity", if self.layout.show_activity { "Hide activity" } else { "Activity" }, "Ctrl `")
@@ -1190,7 +1279,7 @@ impl MailView {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .h(px(26.))
+                    .h(scaled(26.))
                     .px_2()
                     .when(ix > 0, |d| d.mt_2())
                     .text_xs()
@@ -1213,7 +1302,7 @@ impl MailView {
                         .flex_none()
                         .items_center()
                         .justify_between()
-                        .h(px(24.))
+                        .h(scaled(24.))
                         .pl(px(28. + depth as f32 * 12.))
                         .pr(px(10.))
                         .rounded(px(3.))
@@ -1268,7 +1357,7 @@ impl MailView {
                 .flex_none()
                 .items_center()
                 .gap_2()
-                .h(px(26.))
+                .h(scaled(26.))
                 .mt_3()
                 .px_2()
                 .rounded(px(3.))
@@ -1305,7 +1394,7 @@ impl MailView {
             .flex_none()
             .items_center()
             .gap(px(14.))
-            .h(px(34.))
+            .h(scaled(34.))
             .px_3()
             .border_b_1()
             .border_color(Theme::border())
@@ -1456,7 +1545,7 @@ impl MailView {
                     .flex_none()
                     .items_center()
                     .gap_3()
-                    .h(px(46.))
+                    .h(scaled(46.))
                     .px_2()
                     .rounded(px(4.))
                     .border_1()
@@ -1581,7 +1670,7 @@ impl MailView {
                                 .flex_none()
                                 .items_center()
                                 .justify_center()
-                                .size(px(32.))
+                                .size(scaled(32.))
                                 .rounded(px(4.))
                                 .bg(gpui::rgb(0x3a3550))
                                 .text_color(gpui::rgb(0xc9b8ff))
@@ -1716,8 +1805,8 @@ impl MailView {
             .id("move-menu")
             .flex()
             .flex_col()
-            .min_w(px(220.))
-            .max_h(px(420.))
+            .min_w(scaled(220.))
+            .max_h(scaled(420.))
             .overflow_y_scroll()
             .p_1()
             .rounded(px(4.))
@@ -1735,7 +1824,7 @@ impl MailView {
                 div()
                     .id(("move-to", id.0 as u64))
                     .debug_selector(move || format!("move-to-{path}"))
-                    .h(px(26.))
+                    .h(scaled(26.))
                     .flex()
                     .flex_none()
                     .items_center()
@@ -1774,7 +1863,7 @@ impl MailView {
         let mut col = div()
             .flex()
             .flex_col()
-            .max_w(px(760.))
+            .max_w(scaled(760.))
             .text_sm()
             .text_color(Theme::text())
             .debug_selector(|| "body".into());
@@ -1792,7 +1881,7 @@ impl MailView {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .h(px(26.))
+                        .h(scaled(26.))
                         .px_2()
                         .rounded(px(3.))
                         .border_1()
@@ -2063,7 +2152,8 @@ impl MailView {
                 }
             });
             let tracked = TrackedText { inner: interactive, line: ix, layout, seen: self.body_layouts.clone() };
-            let row = div().min_h(px(20.)).line_height(px(20.)).child(tracked);
+            let line_px = self.settings.line_spacing.line_px();
+            let row = div().min_h(scaled(line_px)).line_height(scaled(line_px)).child(tracked);
             if line.heading {
                 row.text_base().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).mt_1().into_any_element()
             } else {
@@ -2223,7 +2313,7 @@ impl MailView {
             .flex_none()
             .items_center()
             .gap_4()
-            .h(px(STATUS_BAR_H))
+            .h(scaled(STATUS_BAR_H))
             .px_3()
             .bg(Theme::bar())
             .border_t_1()
@@ -2272,7 +2362,7 @@ fn message_row(m: &MessageSummary, ix: usize, selected: bool, folder: Option<Str
         .flex()
         .items_center()
         .gap(px(10.))
-        .h(px(32.))
+        .h(scaled(32.))
         .px_3()
         .text_sm()
         .border_b_1()
@@ -2287,7 +2377,7 @@ fn message_row(m: &MessageSummary, ix: usize, selected: bool, folder: Option<Str
         .child(
             div()
                 .flex_none()
-                .w(px(116.))
+                .w(scaled(116.))
                 .truncate()
                 .text_color(fg)
                 .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
@@ -2295,14 +2385,14 @@ fn message_row(m: &MessageSummary, ix: usize, selected: bool, folder: Option<Str
         )
         .child(div().flex_1().min_w_0().truncate().text_color(fg).child(subject))
         .when_some(folder, |d, f| {
-            d.child(div().flex_none().max_w(px(90.)).truncate().text_xs().text_color(Theme::muted()).child(f))
+            d.child(div().flex_none().max_w(scaled(90.)).truncate().text_xs().text_color(Theme::muted()).child(f))
         })
         .when(m.flags.flagged, |d| d.child(div().flex_none().text_xs().text_color(Theme::accent()).child("⚑")))
         .child(
             div()
                 .debug_selector(move || format!("date-{ix}"))
                 .flex_none()
-                .w(px(64.))
+                .w(scaled(64.))
                 .flex()
                 .justify_end()
                 .font_family(Theme::mono_family())
@@ -2329,7 +2419,7 @@ fn footer_row(ix: usize, footer: ListFooter) -> gpui::Stateful<gpui::Div> {
         .flex()
         .items_center()
         .justify_center()
-        .h(px(32.))
+        .h(scaled(32.))
         .px_3()
         .text_xs()
         .text_color(if clickable { Theme::accent() } else { Theme::muted() })
@@ -2364,7 +2454,7 @@ fn screen_tab(id: &'static str, label: &'static str, chosen: bool) -> gpui::Stat
         .debug_selector(move || id.to_string())
         .flex()
         .items_center()
-        .h(px(24.))
+        .h(scaled(24.))
         .px(px(10.))
         .rounded(px(4.))
         .cursor_pointer()
@@ -2380,7 +2470,7 @@ fn hint_button(id: impl Into<gpui::ElementId>, label: &'static str, key: &'stati
         .flex()
         .items_center()
         .gap_2()
-        .h(px(24.))
+        .h(scaled(24.))
         .px_2()
         .rounded(px(3.))
         .text_color(Theme::text())
@@ -2480,6 +2570,10 @@ impl Render for MailView {
         self.sync_pictures();
         self.sync_pdfs(cx);
         self.fitted = self.layout.fit(f32::from(window.viewport_size().width));
+        let base = px(self.settings.text_size.base_px());
+        if window.rem_size() != base {
+            window.set_rem_size(base);
+        }
         let unread = self.state.total_unread();
         if self.title_unread != Some(unread) {
             self.title_unread = Some(unread);
@@ -2490,6 +2584,7 @@ impl Render for MailView {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::sync_all))
             .on_action(cx.listener(Self::toggle_activity))
+            .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_prev))
             .on_action(cx.listener(Self::select_first))
@@ -2518,8 +2613,6 @@ impl Render for MailView {
             .flex_col()
             .size_full()
             .bg(Theme::bg())
-            .font_family(Theme::font_family())
-            .text_color(Theme::text())
             .child(self.render_title_bar(cx))
             .when(self.screen == Screen::Mail, |d| {
                 d.child(
@@ -2543,7 +2636,24 @@ impl Render for MailView {
         div()
             .relative()
             .size_full()
+            .font_family(self.font_family())
+            .text_color(Theme::text())
             .child(main)
+            .when_some(self.settings_view.clone(), |d, view| {
+                d.child(
+                    div()
+                        .id("settings-overlay")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_4()
+                        .bg(gpui::hsla(0., 0., 0., 0.55))
+                        .child(view),
+                )
+            })
             .when_some(self.event_form.clone(), |d, form| {
                 d.child(
                     div()
@@ -2648,6 +2758,7 @@ mod tests {
             cx.bind_keys(crate::event_form::key_bindings());
             cx.bind_keys(crate::compose::key_bindings());
             cx.bind_keys(crate::textarea::key_bindings());
+            cx.bind_keys(crate::settings_view::key_bindings());
         });
         let (view, cx) =
             cx.add_window_view(move |_, cx| MailView::new(store, link, LogBuffer::new(50), LayoutFile::default(), cx));
@@ -4410,5 +4521,164 @@ mod tests {
             assert_eq!(v.state.selected_folder, Some(inbox));
             assert_eq!(v.state.messages.len(), 30);
         });
+    }
+
+    // ---- Settings ----
+
+    fn open_settings_dialog(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext) {
+        let button = center(cx, "settings-button");
+        cx.simulate_click(button, Modifiers::none());
+        assert!(view.read_with(cx, |v, _| v.settings_view.is_some()));
+    }
+
+    fn pick(cx: &mut VisualTestContext, chip: &'static str) {
+        let at = center(cx, chip);
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn height(cx: &mut VisualTestContext, selector: &'static str) -> f32 {
+        f32::from(cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} not drawn")).size.height)
+    }
+
+    #[gpui::test]
+    fn settings_open_with_the_button_or_ctrl_comma_and_close_with_esc(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        assert!(cx.debug_bounds("settings").is_none());
+        open_settings_dialog(&view, cx);
+        assert!(cx.debug_bounds("settings").is_some());
+        cx.simulate_keystrokes("escape");
+        assert!(cx.debug_bounds("settings").is_none());
+
+        cx.simulate_keystrokes("ctrl-,");
+        assert!(cx.debug_bounds("settings").is_some());
+        // Keys for the mail list do nothing while the dialog is open.
+        let selected = view.read_with(cx, |v, _| v.state.selected_message);
+        cx.simulate_keystrokes("down down");
+        assert_eq!(view.read_with(cx, |v, _| v.state.selected_message), selected);
+        let close = center(cx, "settings-close");
+        cx.simulate_click(close, Modifiers::none());
+        assert!(cx.debug_bounds("settings").is_none());
+        cx.simulate_keystrokes("down");
+        assert!(view.read_with(cx, |v, _| v.state.selected_message).is_some(), "the list has the keyboard again");
+    }
+
+    /// Review finding: text had one fixed size. Bigger text needs taller rows, or lines get cut off.
+    #[gpui::test]
+    fn text_size_makes_rows_and_bars_grow_with_the_text(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        assert_eq!(height(cx, "message-0"), 32.);
+        let folder_row = height(cx, "folder-INBOX");
+        open_settings_dialog(&view, cx);
+
+        pick(cx, "text-size-ExtraLarge");
+        assert_eq!(view.read_with(cx, |v, _| v.settings.text_size), crate::settings::TextSize::ExtraLarge);
+        assert_eq!(height(cx, "message-0"), 40., "32 px at 16 px text is 40 px at 20 px text");
+        assert_eq!(height(cx, "folder-INBOX"), folder_row * 1.25);
+        let (first, second) = (cx.debug_bounds("message-0").unwrap(), cx.debug_bounds("message-1").unwrap());
+        assert!(second.top() >= first.bottom(), "rows must not overlap");
+        let dialog = cx.debug_bounds("settings").unwrap();
+        let window = cx.update(|window, _| window.viewport_size());
+        assert!(dialog.size.height <= window.height, "the dialog still fits in the window");
+
+        pick(cx, "text-size-Small");
+        assert_eq!(height(cx, "message-0"), 28.);
+        pick(cx, "text-size-Normal");
+        assert_eq!(height(cx, "message-0"), 32.);
+        assert_eq!(height(cx, "folder-INBOX"), folder_row);
+    }
+
+    #[gpui::test]
+    fn line_spacing_widens_message_text_and_the_text_being_written(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
+        let line_height = |view: &gpui::Entity<MailView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, _| f32::from(v.body_layouts.borrow()[0].1.line_height()))
+        };
+        let normal_text = height(cx, "body-text");
+        assert_eq!(line_height(&view, cx), 20.);
+
+        open_settings_dialog(&view, cx);
+        pick(cx, "line-spacing-ExtraWide");
+        assert_eq!(line_height(&view, cx), 30.);
+        let wide_text = height(cx, "body-text");
+        assert!(wide_text > normal_text * 1.3, "the whole text got taller: {normal_text} -> {wide_text}");
+        pick(cx, "line-spacing-Wide");
+        assert_eq!(line_height(&view, cx), 25.);
+        // Both settings together: wide lines at extra large text.
+        pick(cx, "text-size-ExtraLarge");
+        assert_eq!(line_height(&view, cx), 31., "25 px times 1.25, on whole pixels");
+        cx.simulate_keystrokes("escape");
+
+        // A message being written uses the same spacing, also when it changes while writing.
+        cx.simulate_keystrokes("ctrl-n");
+        let writing = |view: &gpui::Entity<MailView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, cx| v.compose.as_ref().expect("compose open").read(cx).body_line_px(cx))
+        };
+        assert_eq!(writing(&view, cx), 25.);
+        view.update(cx, |v, cx| {
+            let mut s = v.settings.clone();
+            s.line_spacing = crate::settings::LineSpacing::Normal;
+            v.apply_settings(s, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(writing(&view, cx), 20.);
+    }
+
+    #[gpui::test]
+    fn settings_are_saved_and_used_again_next_time(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = crate::settings::SettingsFile(Some(dir.path().join("settings.json")));
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        view.update(cx, |v, cx| v.use_settings(file.clone(), cx));
+        open_settings_dialog(&view, cx);
+        rec.take();
+
+        pick(cx, "font-OpenDyslexic");
+        pick(cx, "text-size-Large");
+        pick(cx, "sync-15");
+        pick(cx, "notify-off");
+        let wanted = Settings {
+            text_size: crate::settings::TextSize::Large,
+            font: "OpenDyslexic".into(),
+            sync_minutes: 15,
+            notify_new_mail: false,
+            ..Settings::default()
+        };
+        assert_eq!(view.read_with(cx, |v, _| v.settings.clone()), wanted);
+        assert_eq!(file.load(), wanted, "saved at once, there is no Save button");
+        assert_eq!(view.read_with(cx, |v, _| v.font_family().to_string()), "OpenDyslexic");
+        assert_eq!(
+            rec.take(),
+            vec![Command::SetSyncInterval(Some(Duration::from_secs(15 * 60)))],
+            "only the sync choice concerns the engine, and only once"
+        );
+
+        pick(cx, "sync-0");
+        assert_eq!(rec.take(), vec![Command::SetSyncInterval(None)]);
+        pick(cx, "font-standard");
+        assert_eq!(view.read_with(cx, |v, _| v.font_family().to_string()), Theme::font_family());
+
+        // The next start reads the file.
+        let again = file.load();
+        assert_eq!((again.text_size, again.sync_minutes, again.font.as_str()), (wanted.text_size, 0, ""));
+    }
+
+    #[gpui::test]
+    fn with_notifications_off_new_mail_only_shows_in_the_window(cx: &mut TestAppContext) {
+        let store = store_with_mail();
+        let account = store.list_accounts().unwrap()[0].id;
+        cx.update(crate::notify::identify);
+        let (view, rec, cx) = open_with(cx, store.clone());
+        open_settings_dialog(&view, cx);
+        pick(cx, "notify-off");
+        cx.simulate_keystrokes("escape");
+
+        let mail = deliver_new(&store, 31, "Bart", "Quiet please");
+        rec.events.try_send(Event::NewMail { account, mail: vec![mail] }).unwrap();
+        cx.run_until_parked();
+        assert!(cx.shown_system_notifications().is_empty());
+        assert_eq!(cx.window_title().as_deref(), Some("(16) Rustle"), "the count still follows");
+        view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("New mail from Bart".into())));
     }
 }

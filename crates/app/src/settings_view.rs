@@ -1,0 +1,232 @@
+//! The Settings dialog. Every click applies at once; there is nothing to save or cancel.
+
+use gpui::prelude::*;
+use gpui::{
+    App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString, Window, actions, div, px,
+};
+
+use crate::settings::{BUNDLED_FONTS, LineSpacing, SYNC_CHOICES, SYSTEM_FONTS, Settings, TextSize, sync_label};
+use crate::theme::{Theme, scaled};
+
+actions!(settings_view, [CloseSettings]);
+
+pub fn key_bindings() -> Vec<KeyBinding> {
+    vec![KeyBinding::new("escape", CloseSettings, Some("Settings"))]
+}
+
+pub enum SettingsEvent {
+    /// The user picked something; the new settings are in effect from now.
+    Changed(Settings),
+    Close,
+}
+
+/// The fonts to offer: the ones that come with Rustle, then the known easy-to-read
+/// fonts this computer has.
+pub fn fonts_to_offer(cx: &App) -> Vec<String> {
+    let installed = cx.text_system().all_font_names();
+    let mut fonts: Vec<String> = BUNDLED_FONTS.iter().map(|f| f.to_string()).collect();
+    for font in SYSTEM_FONTS {
+        if installed.iter().any(|name| name.eq_ignore_ascii_case(font)) {
+            fonts.push(font.to_string());
+        }
+    }
+    fonts
+}
+
+pub struct SettingsView {
+    pub settings: Settings,
+    fonts: Vec<String>,
+    focus: FocusHandle,
+}
+
+impl EventEmitter<SettingsEvent> for SettingsView {}
+
+impl SettingsView {
+    pub fn new(settings: Settings, mut fonts: Vec<String>, cx: &mut Context<Self>) -> Self {
+        // A font chosen earlier stays in the list, also when this computer does not have it (any more).
+        if !settings.font.is_empty() && !fonts.contains(&settings.font) {
+            fonts.push(settings.font.clone());
+        }
+        Self { settings, fonts, focus: cx.focus_handle() }
+    }
+
+    fn change(&mut self, edit: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
+        let before = self.settings.clone();
+        edit(&mut self.settings);
+        if self.settings != before {
+            cx.emit(SettingsEvent::Changed(self.settings.clone()));
+            cx.notify();
+        }
+    }
+
+    fn close(&mut self, _: &CloseSettings, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(SettingsEvent::Close);
+    }
+}
+
+fn chip(id: String, text: impl Into<SharedString>, chosen: bool) -> gpui::Stateful<gpui::Div> {
+    let selector = id.clone();
+    div()
+        .id(SharedString::from(id))
+        .debug_selector(move || selector.clone())
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(scaled(28.))
+        .px_3()
+        .rounded(px(4.))
+        .border_1()
+        .text_xs()
+        .cursor_pointer()
+        .when(chosen, |d| d.border_color(Theme::accent()).bg(Theme::accent_soft()).text_color(Theme::bright()))
+        .when(!chosen, |d| {
+            d.border_color(Theme::input_border()).text_color(Theme::muted()).hover(|s| s.bg(Theme::hover()))
+        })
+        .child(text.into())
+}
+
+/// One setting: its name, a line of help, and the choices.
+fn row(name: &'static str, help: &'static str, chips: Vec<gpui::Stateful<gpui::Div>>) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child(name))
+        .child(div().text_xs().text_color(Theme::muted()).child(help))
+        .child(div().flex().flex_wrap().gap_2().pt_1().children(chips))
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.settings.clone();
+
+        let sizes = TextSize::ALL
+            .into_iter()
+            .map(|size| {
+                chip(format!("text-size-{size:?}"), size.label(), s.text_size == size)
+                    .on_click(cx.listener(move |t, _, _, cx| t.change(|s| s.text_size = size, cx)))
+            })
+            .collect();
+        let spacings = LineSpacing::ALL
+            .into_iter()
+            .map(|spacing| {
+                chip(format!("line-spacing-{spacing:?}"), spacing.label(), s.line_spacing == spacing)
+                    .on_click(cx.listener(move |t, _, _, cx| t.change(|s| s.line_spacing = spacing, cx)))
+            })
+            .collect();
+        let mut fonts = vec![
+            chip("font-standard".into(), "Standard", s.font.is_empty())
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.font.clear(), cx))),
+        ];
+        for font in self.fonts.clone() {
+            let chosen = s.font == font;
+            let label = font.clone();
+            fonts.push(
+                chip(format!("font-{font}"), label, chosen)
+                    .font_family(font.clone())
+                    .on_click(cx.listener(move |t, _, _, cx| t.change(|s| s.font = font.clone(), cx))),
+            );
+        }
+        let intervals = SYNC_CHOICES
+            .into_iter()
+            .map(|minutes| {
+                chip(format!("sync-{minutes}"), sync_label(minutes), s.sync_minutes == minutes)
+                    .on_click(cx.listener(move |t, _, _, cx| t.change(|s| s.sync_minutes = minutes, cx)))
+            })
+            .collect();
+        let notices = vec![
+            chip("notify-on".into(), "Show a notification", s.notify_new_mail)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.notify_new_mail = true, cx))),
+            chip("notify-off".into(), "No notification", !s.notify_new_mail)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.notify_new_mail = false, cx))),
+        ];
+
+        let sample = div()
+            .debug_selector(|| "settings-sample".into())
+            .p_3()
+            .rounded(px(4.))
+            .bg(Theme::bg())
+            .border_1()
+            .border_color(Theme::border())
+            .line_height(scaled(s.line_spacing.line_px()))
+            .child("This is how a message looks with these choices.")
+            .child(div().child("A second line shows the room between lines."));
+
+        div()
+            .id("settings")
+            .debug_selector(|| "settings".into())
+            .key_context("Settings")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::close))
+            .w(scaled(600.))
+            .max_h_full()
+            .flex()
+            .flex_col()
+            .bg(Theme::bar())
+            .border_1()
+            .border_color(Theme::input_border())
+            .rounded(px(6.))
+            .shadow_lg()
+            .text_color(Theme::text())
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(scaled(40.))
+                    .px_4()
+                    .border_b_1()
+                    .border_color(Theme::border())
+                    .text_sm()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child("Settings")),
+            )
+            .child(
+                div()
+                    .id("settings-body")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap_4()
+                    .px(px(20.))
+                    .py(px(18.))
+                    .text_sm()
+                    .child(row("Text size", "For everything in the window.", sizes))
+                    .child(row("Line spacing", "Room between the lines of a message you read or write.", spacings))
+                    .child(row(
+                        "Font",
+                        "OpenDyslexic and Atkinson Hyperlegible come with Rustle and are made to be easy to read.",
+                        fonts,
+                    ))
+                    .child(sample)
+                    .child(row(
+                        "Check all folders",
+                        "New mail in the Inbox comes in by itself. This is how often every other folder is checked.",
+                        intervals,
+                    ))
+                    .child(row("New mail", "What happens when new mail arrives in an Inbox.", notices)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(scaled(56.))
+                    .px_4()
+                    .border_t_1()
+                    .border_color(Theme::border())
+                    .child(div().flex_1().text_xs().text_color(Theme::muted()).child("Changes apply right away."))
+                    .child(
+                        crate::account_form::button("settings-close", "Close", true)
+                            .on_click(cx.listener(|t, _, w, cx| t.close(&CloseSettings, w, cx))),
+                    ),
+            )
+    }
+}
+
+impl Focusable for SettingsView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}

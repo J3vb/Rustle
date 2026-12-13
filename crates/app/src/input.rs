@@ -13,7 +13,7 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::theme::Theme;
+use crate::theme::{Theme, scaled};
 
 actions!(text_input, [Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, Paste, Cut, Copy]);
 
@@ -596,15 +596,15 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .h(px(30.))
+            .h(scaled(30.))
             .px(px(10.))
             .overflow_hidden()
             .bg(Theme::bg())
             .border_1()
             .border_color(if focused { Theme::accent() } else { Theme::input_border() })
             .rounded(px(4.))
-            .text_size(px(13.))
-            .line_height(px(18.))
+            .text_size(scaled(13.))
+            .line_height(scaled(18.))
             .text_color(Theme::text())
             .child(TextElement { input: cx.entity() })
     }

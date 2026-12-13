@@ -17,10 +17,11 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::input::{
     Backspace, Changed, Copy, Cut, Delete, End, Home, Left, Paste, Right, SelectAll, SelectLeft, SelectRight,
 };
-use crate::theme::Theme;
+use crate::theme::{Theme, scaled};
 
 actions!(text_area, [Up, Down, SelectUp, SelectDown, Newline]);
 
+/// Line height in pixels at Normal text size and Normal line spacing.
 const LINE_HEIGHT: f32 = 20.;
 const FONT_SIZE: f32 = 13.;
 
@@ -74,6 +75,16 @@ pub struct TextArea {
     /// Column to keep when moving up and down.
     goal_x: Option<Pixels>,
     is_selecting: bool,
+    /// Line height at Normal text size (the Settings screen can widen it).
+    line_px: f32,
+    /// Line height in real pixels at the last paint.
+    last_lh: Pixels,
+}
+
+/// (font size, line height) in real pixels: both grow with the window's text size.
+fn metrics(line_px: f32, window: &Window) -> (Pixels, Pixels) {
+    let k = window.rem_size() / px(16.);
+    (px(FONT_SIZE) * k, px(line_px) * k)
 }
 
 impl EventEmitter<Changed> for TextArea {}
@@ -91,6 +102,21 @@ impl TextArea {
             last_bounds: None,
             goal_x: None,
             is_selecting: false,
+            line_px: LINE_HEIGHT,
+            last_lh: px(LINE_HEIGHT),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn line_px(&self) -> f32 {
+        self.line_px
+    }
+
+    /// Room between lines, as the line height in pixels at Normal text size.
+    pub fn set_line_px(&mut self, line_px: f32, cx: &mut Context<Self>) {
+        if self.line_px != line_px {
+            self.line_px = line_px;
+            cx.notify();
         }
     }
 
@@ -268,7 +294,7 @@ impl TextArea {
 
     /// Where a byte offset is drawn, relative to the editor's top-left.
     fn position_for(&self, offset: usize) -> Option<Point<Pixels>> {
-        let lh = px(LINE_HEIGHT);
+        let lh = self.last_lh;
         let ranges = line_ranges(&self.content);
         for (range, (line, top)) in ranges.iter().zip(&self.last_lines) {
             if offset >= range.start && offset <= range.end {
@@ -281,7 +307,7 @@ impl TextArea {
 
     /// The byte offset nearest to a point relative to the editor's top-left.
     fn offset_for(&self, p: Point<Pixels>) -> usize {
-        let lh = px(LINE_HEIGHT);
+        let lh = self.last_lh;
         let ranges = line_ranges(&self.content);
         if self.last_lines.len() != ranges.len() || p.y < px(0.) {
             return 0;
@@ -311,7 +337,7 @@ impl TextArea {
         let c = self.cursor_offset();
         let Some(pos) = self.position_for(c) else { return c };
         let x = *self.goal_x.get_or_insert(pos.x);
-        let y = pos.y + px(LINE_HEIGHT) * dir as f32 + px(LINE_HEIGHT / 2.);
+        let y = pos.y + self.last_lh * dir as f32 + self.last_lh / 2.;
         if y < px(0.) {
             return 0;
         }
@@ -459,7 +485,7 @@ impl EntityInputHandler for TextArea {
         let end = self.position_for(range.end)?;
         Some(Bounds::from_corners(
             point(bounds.left() + start.x, bounds.top() + start.y),
-            point(bounds.left() + end.x.max(start.x), bounds.top() + end.y + px(LINE_HEIGHT)),
+            point(bounds.left() + end.x.max(start.x), bounds.top() + end.y + self.last_lh),
         ))
     }
 
@@ -475,11 +501,18 @@ struct AreaElement {
 
 struct AreaPrepaint {
     lines: Vec<(WrappedLine, Pixels)>,
+    line_height: Pixels,
     cursor: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
 }
 
-fn shape(text: &SharedString, width: Pixels, color: gpui::Hsla, window: &mut Window) -> Vec<WrappedLine> {
+fn shape(
+    text: &SharedString,
+    width: Pixels,
+    color: gpui::Hsla,
+    font_size: Pixels,
+    window: &mut Window,
+) -> Vec<WrappedLine> {
     let style = window.text_style();
     let run = TextRun {
         len: text.len(),
@@ -491,7 +524,7 @@ fn shape(text: &SharedString, width: Pixels, color: gpui::Hsla, window: &mut Win
     };
     window
         .text_system()
-        .shape_text(text.clone(), px(FONT_SIZE), &[run], Some(width), None)
+        .shape_text(text.clone(), font_size, &[run], Some(width), None)
         .map(|v| v.into_vec())
         .unwrap_or_default()
 }
@@ -516,6 +549,7 @@ impl Element for AreaElement {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let text = self.input.read(cx).content.clone();
+        let line_px = self.input.read(cx).line_px;
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         let id = window.request_measured_layout(style, move |known, available, window, _cx| {
@@ -523,9 +557,10 @@ impl Element for AreaElement {
                 AvailableSpace::Definite(w) => w,
                 _ => px(600.),
             });
-            let lines = shape(&text, width, Theme::text(), window);
-            let rows: f32 = lines.iter().map(|l| (l.size(px(LINE_HEIGHT)).height / px(LINE_HEIGHT)).max(1.)).sum();
-            Size { width, height: px(LINE_HEIGHT * rows.max(1.)) }
+            let (font_size, lh) = metrics(line_px, window);
+            let lines = shape(&text, width, Theme::text(), font_size, window);
+            let rows: f32 = lines.iter().map(|l| (l.size(lh).height / lh).max(1.)).sum();
+            Size { width, height: lh * rows.max(1.) }
         });
         (id, ())
     }
@@ -539,8 +574,8 @@ impl Element for AreaElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let lh = px(LINE_HEIGHT);
         let input = self.input.read(cx);
+        let (font_size, lh) = metrics(input.line_px, window);
         let empty = input.content.is_empty();
         let (text, color) =
             if empty { (input.placeholder.clone(), Theme::muted()) } else { (input.content.clone(), Theme::text()) };
@@ -548,7 +583,7 @@ impl Element for AreaElement {
         let cursor_at = input.cursor_offset();
         let content = input.content.clone();
 
-        let shaped = shape(&text, bounds.size.width, color, window);
+        let shaped = shape(&text, bounds.size.width, color, font_size, window);
         let mut lines = Vec::with_capacity(shaped.len());
         let mut y = px(0.);
         for l in shaped {
@@ -598,7 +633,7 @@ impl Element for AreaElement {
                 quad(px(0.), b.y, b.x);
             }
         }
-        AreaPrepaint { lines, cursor, selection }
+        AreaPrepaint { lines, line_height: lh, cursor, selection }
     }
 
     fn paint(
@@ -616,7 +651,7 @@ impl Element for AreaElement {
         for q in prepaint.selection.drain(..) {
             window.paint_quad(q);
         }
-        let lh = px(LINE_HEIGHT);
+        let lh = prepaint.line_height;
         for (line, top) in &prepaint.lines {
             let _ = line.paint(
                 point(bounds.left(), bounds.top() + *top),
@@ -637,6 +672,7 @@ impl Element for AreaElement {
         self.input.update(cx, |input, _| {
             input.last_lines = if empty { Vec::new() } else { lines };
             input.last_bounds = Some(bounds);
+            input.last_lh = lh;
         });
     }
 }
@@ -669,9 +705,9 @@ impl Render for TextArea {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
-            .min_h(px(LINE_HEIGHT * 8.))
-            .text_size(px(FONT_SIZE))
-            .line_height(px(LINE_HEIGHT))
+            .min_h(scaled(self.line_px * 8.))
+            .text_size(scaled(FONT_SIZE))
+            .line_height(scaled(self.line_px))
             .text_color(Theme::text())
             .child(AreaElement { input: cx.entity() })
     }

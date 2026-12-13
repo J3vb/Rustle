@@ -12,7 +12,7 @@ use rustle_engine::Command;
 
 use crate::input::{Changed, TextInput};
 use crate::textarea::TextArea;
-use crate::theme::Theme;
+use crate::theme::{Theme, scaled};
 
 actions!(account_form, [FocusNext, FocusPrev, Submit, Cancel]);
 
@@ -400,7 +400,7 @@ fn tab(id: &'static str, text: &'static str, chosen: bool) -> gpui::Stateful<gpu
         .debug_selector(move || id.to_string())
         .flex()
         .items_center()
-        .h(px(28.))
+        .h(scaled(28.))
         .px_3()
         .rounded(px(4.))
         .border_1()
@@ -419,7 +419,7 @@ pub(crate) fn button(id: &'static str, text: impl Into<SharedString>, primary: b
         .debug_selector(move || id.to_string())
         .flex()
         .items_center()
-        .h(px(30.))
+        .h(scaled(30.))
         .px(px(14.))
         .rounded(px(4.))
         .text_sm()
@@ -441,9 +441,9 @@ fn server_row(name: &'static str, s: &ServerConfig) -> impl IntoElement {
         .flex()
         .items_center()
         .gap(px(10.))
-        .h(px(34.))
+        .h(scaled(34.))
         .px_3()
-        .child(div().w(px(52.)).text_color(Theme::muted()).child(name))
+        .child(div().w(scaled(52.)).text_color(Theme::muted()).child(name))
         .child(div().flex_1().child(s.host.clone()))
         .child(format!("{} · {sec}", s.port))
 }
@@ -518,7 +518,7 @@ impl Render for AccountForm {
                                                     .flex_1()
                                                     .child(label("Incoming server (IMAP)", self.imap_host.clone())),
                                             )
-                                            .child(div().w(px(80.)).child(label("Port", self.imap_port.clone()))),
+                                            .child(div().w(scaled(80.)).child(label("Port", self.imap_port.clone()))),
                                     )
                                     .child(
                                         div()
@@ -529,7 +529,7 @@ impl Render for AccountForm {
                                                     .flex_1()
                                                     .child(label("Outgoing server (SMTP)", self.smtp_host.clone())),
                                             )
-                                            .child(div().w(px(80.)).child(label("Port", self.smtp_port.clone()))),
+                                            .child(div().w(scaled(80.)).child(label("Port", self.smtp_port.clone()))),
                                     );
                             }
                         }
@@ -580,7 +580,7 @@ impl Render for AccountForm {
                         div()
                             .id("form-signature")
                             .debug_selector(|| "form-signature".into())
-                            .h(px(96.))
+                            .h(scaled(96.))
                             .overflow_y_scroll()
                             .px_2()
                             .py_1()
@@ -651,7 +651,7 @@ impl Render for AccountForm {
             .flex_none()
             .items_center()
             .gap_2()
-            .h(px(56.))
+            .h(scaled(56.))
             .px_4()
             .border_t_1()
             .border_color(Theme::border());
@@ -683,7 +683,7 @@ impl Render for AccountForm {
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::focus_next))
             .on_action(cx.listener(Self::focus_prev))
-            .w(px(520.))
+            .w(scaled(520.))
             .flex()
             .flex_col()
             .bg(Theme::bar())
@@ -691,14 +691,13 @@ impl Render for AccountForm {
             .border_color(Theme::input_border())
             .rounded(px(6.))
             .shadow_lg()
-            .font_family(Theme::font_family())
             .text_color(Theme::text())
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
-                    .h(px(40.))
+                    .h(scaled(40.))
                     .px_4()
                     .border_b_1()
                     .border_color(Theme::border())

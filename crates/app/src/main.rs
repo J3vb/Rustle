@@ -20,6 +20,8 @@ mod link;
 mod notify;
 mod pdf;
 mod selection;
+mod settings;
+mod settings_view;
 mod state;
 mod textarea;
 mod theme;
@@ -43,6 +45,7 @@ use rustle_storage::paths::AppPaths;
 use rustle_telemetry::TelemetryOptions;
 
 use crate::layout::LayoutFile;
+use crate::settings::SettingsFile;
 use crate::view::{MailView, Quit, key_bindings};
 
 fn main() -> Result<()> {
@@ -56,7 +59,11 @@ fn main() -> Result<()> {
     });
     tracing::info!(demo, db = %paths.db_path().display(), "starting Rustle");
 
-    let (store, engine_cfg) = if demo { demo_setup()? } else { real_setup(&paths)? };
+    let settings_file = SettingsFile(Some(paths.config_dir.join("settings.json")));
+    let (store, mut engine_cfg) = if demo { demo_setup()? } else { real_setup(&paths)? };
+    if !demo {
+        engine_cfg.sync_interval = settings_file.load().sync_interval();
+    }
     let engine = Engine::start(engine_cfg);
     engine.send(Command::SyncAll);
     let logs = telemetry.buffer.clone();
@@ -70,7 +77,9 @@ fn main() -> Result<()> {
         cx.bind_keys(compose::key_bindings());
         cx.bind_keys(calendar_view::key_bindings());
         cx.bind_keys(textarea::key_bindings());
+        cx.bind_keys(settings_view::key_bindings());
         cx.on_action(|_: &Quit, cx| cx.quit());
+        theme::add_bundled_fonts(cx);
 
         notify::identify(cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
@@ -81,7 +90,11 @@ fn main() -> Result<()> {
                 ..Default::default()
             },
             |window, cx| {
-                let view = cx.new(|cx| MailView::new(store, link::EngineLink::new(engine), logs, layout_file, cx));
+                let view = cx.new(|cx| {
+                    let mut view = MailView::new(store, link::EngineLink::new(engine), logs, layout_file, cx);
+                    view.use_settings(settings_file, cx);
+                    view
+                });
                 window.focus(&view.read(cx).focus_handle_clone(), cx);
                 notify::open_on_click(window, &view, cx);
                 view

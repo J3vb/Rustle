@@ -62,9 +62,13 @@ The compose screen (`app/src/compose.rs`, logic in `compose_logic.rs`) turns its
 
 Drafts are local: the `drafts` table holds the compose fields as JSON (`storage/src/drafts.rs`). The compose screen saves 1.5 s after the last change, on close and on quit; sending or Discard deletes the row. They are not uploaded to the server's Drafts folder.
 
+## Settings, in short
+
+`app/src/settings.rs` holds the choices (text size, line spacing, font, minutes between syncs, notifications on or off) and saves them as `settings.json` in the config folder; `settings_view.rs` is the dialog. Text size sets GPUI's "rem" for the window (`window.set_rem_size`). Text sizes were already given in rems, and every height or width that has to fit text goes through `theme::scaled(pixels at Normal size)`, so rows, bars, inputs and dialogs grow with the text. At Normal (16 px) everything is the same size as before settings existed. Use `scaled` for new sizes that hold text and plain `px` only for lines, gaps and pictures. Line spacing changes the line height of message text in the reading pane and of the text area in compose. The font is set once on the window's root element; OpenDyslexic and Atkinson Hyperlegible are built in from `assets/fonts` (SIL Open Font License, texts next to the files). A new sync interval goes to the engine as `Command::SetSyncInterval`.
+
 ## Next milestones
 
-1. Settings screen (font size, line spacing, sync interval, notifications on or off), blocking web pictures until asked, archive and spam buttons, folder create/rename/delete, right-click menus.
+1. Blocking web pictures until asked, archive and spam buttons, folder create/rename/delete, right-click menus.
 2. Speed pass: search in the background, parse a mail once, draw only visible lines.
 3. Conversation view, rich text compose, outbox, calendar week view, contacts screen.
 4. Spam filter with tunable rules, then optional AI features.

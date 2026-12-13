@@ -27,6 +27,8 @@ pub enum Command {
     /// Download the newer version that `UpdateAvailable` announced.
     DownloadUpdate,
     SyncAccount(AccountId),
+    /// Change how often every account is synced by itself. `None`: only when asked.
+    SetSyncInterval(Option<Duration>),
     /// Download the next batch of mail that is older than what the folder holds.
     LoadOlder(FolderId),
     /// Download a message's full content so it can be shown.
@@ -87,6 +89,7 @@ impl Command {
             Command::SyncAll => "SyncAll".into(),
             Command::DownloadUpdate => "DownloadUpdate".into(),
             Command::SyncAccount(a) => format!("SyncAccount {a}"),
+            Command::SetSyncInterval(d) => format!("SetSyncInterval {:?}", d.map(|d| d.as_secs())),
             Command::LoadOlder(f) => format!("LoadOlder folder={f}"),
             Command::FetchBody(m) => format!("FetchBody message={}", m.0),
             Command::SetFlags { message, change } => format!("SetFlags message={} {change:?}", message.0),
@@ -369,12 +372,13 @@ impl Engine {
                 }
             });
         }
-        let mut ticker = self.cfg.sync_interval.map(|d| {
-            // The app asks for a sync at startup itself, so the first tick waits a full period.
-            let mut t = tokio::time::interval_at(tokio::time::Instant::now() + d, d);
+        // The app asks for a sync at startup itself, so the first tick waits a full period.
+        let timer = |every: Duration| {
+            let mut t = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
             t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             t
-        });
+        };
+        let mut ticker = self.cfg.sync_interval.map(timer);
         loop {
             let cmd = match &mut ticker {
                 Some(t) => tokio::select! {
@@ -401,6 +405,10 @@ impl Engine {
                     Err(e) => error!(error = %e, "could not list accounts"),
                 },
                 Command::SyncAccount(id) => self.clone().spawn_sync(id),
+                Command::SetSyncInterval(every) => {
+                    info!(interval = ?every, "sync interval changed");
+                    ticker = every.filter(|d| !d.is_zero()).map(timer);
+                }
                 Command::DownloadUpdate => {
                     let me = self.clone();
                     tokio::spawn(async move {

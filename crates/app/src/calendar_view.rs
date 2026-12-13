@@ -13,7 +13,7 @@ use rustle_storage::Store;
 
 use crate::calendar_state::{CalendarState, DayEvent};
 use crate::event_form::Target;
-use crate::theme::Theme;
+use crate::theme::{Theme, scaled};
 
 actions!(calendar, [DayLeft, DayRight, WeekUp, WeekDown, PrevMonth, NextMonth, Today, NewEvent]);
 
@@ -126,7 +126,7 @@ impl CalendarView {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(SIDE_W))
+            .w(scaled(SIDE_W))
             .h_full()
             .overflow_y_scroll()
             .bg(Theme::sidebar())
@@ -153,7 +153,7 @@ impl CalendarView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .h(px(26.))
+                    .h(scaled(26.))
                     .px_2()
                     .rounded(px(4.))
                     .cursor_pointer()
@@ -188,7 +188,7 @@ impl CalendarView {
             .flex_none()
             .items_center()
             .gap_2()
-            .h(px(44.))
+            .h(scaled(44.))
             .px_4()
             .border_b_1()
             .border_color(Theme::border())
@@ -211,7 +211,7 @@ impl CalendarView {
                     .on_click(cx.listener(|this, _, w, cx| this.next_month(&NextMonth, w, cx))),
             );
 
-        let weekdays = div().flex().flex_none().h(px(26.)).border_b_1().border_color(Theme::border()).children(
+        let weekdays = div().flex().flex_none().h(scaled(26.)).border_b_1().border_color(Theme::border()).children(
             WEEKDAYS
                 .iter()
                 .map(|d| div().flex_1().flex().items_center().px_2().text_xs().text_color(Theme::muted()).child(*d)),
@@ -287,7 +287,8 @@ impl CalendarView {
         let color = self.color_of(ev.calendar);
         let o = &ev.occurrence;
         let title = if o.summary.is_empty() { "(no title)".to_string() } else { o.summary.clone() };
-        let chip = div().flex().items_center().gap(px(4.)).h(px(18.)).px(px(4.)).rounded(px(3.)).text_xs().min_w_0();
+        let chip =
+            div().flex().items_center().gap(px(4.)).h(scaled(18.)).px(px(4.)).rounded(px(3.)).text_xs().min_w_0();
         if o.all_day {
             chip.bg(color.opacity(0.25)).child(div().truncate().text_color(Theme::bright()).child(title))
         } else {
@@ -310,7 +311,7 @@ impl CalendarView {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(DAY_PANE_W))
+            .w(scaled(DAY_PANE_W))
             .h_full()
             .overflow_y_scroll()
             .border_l_1()
@@ -397,7 +398,7 @@ fn nav_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div
         .debug_selector(move || id.to_string())
         .flex()
         .items_center()
-        .h(px(26.))
+        .h(scaled(26.))
         .px_3()
         .rounded(px(4.))
         .border_1()

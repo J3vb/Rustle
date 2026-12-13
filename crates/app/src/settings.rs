@@ -1,0 +1,213 @@
+//! What the user chose on the Settings screen. Saved to `settings.json` in the config folder.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tracing::{debug, warn};
+
+/// How big all text in the window is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextSize {
+    Small,
+    #[default]
+    Normal,
+    Large,
+    ExtraLarge,
+}
+
+impl TextSize {
+    pub const ALL: [TextSize; 4] = [TextSize::Small, TextSize::Normal, TextSize::Large, TextSize::ExtraLarge];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TextSize::Small => "Small",
+            TextSize::Normal => "Normal",
+            TextSize::Large => "Large",
+            TextSize::ExtraLarge => "Extra large",
+        }
+    }
+
+    /// The window's base text size in pixels. Rows and buttons grow with it.
+    pub fn base_px(self) -> f32 {
+        match self {
+            TextSize::Small => 14.,
+            TextSize::Normal => 16.,
+            TextSize::Large => 18.,
+            TextSize::ExtraLarge => 20.,
+        }
+    }
+}
+
+/// Room between the lines of a message you read or write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineSpacing {
+    #[default]
+    Normal,
+    Wide,
+    ExtraWide,
+}
+
+impl LineSpacing {
+    pub const ALL: [LineSpacing; 3] = [LineSpacing::Normal, LineSpacing::Wide, LineSpacing::ExtraWide];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LineSpacing::Normal => "Normal",
+            LineSpacing::Wide => "Wide",
+            LineSpacing::ExtraWide => "Extra wide",
+        }
+    }
+
+    /// Line height of message text, in pixels at Normal text size.
+    pub fn line_px(self) -> f32 {
+        match self {
+            LineSpacing::Normal => 20.,
+            LineSpacing::Wide => 25.,
+            LineSpacing::ExtraWide => 30.,
+        }
+    }
+}
+
+/// Fonts that come with Rustle. Both are made to be easy to read.
+pub const BUNDLED_FONTS: [&str; 2] = ["OpenDyslexic", "Atkinson Hyperlegible"];
+/// Fonts offered when the computer has them.
+pub const SYSTEM_FONTS: [&str; 5] = ["Verdana", "Tahoma", "Calibri", "Comic Sans MS", "Lexend"];
+
+/// Minutes between automatic checks of all folders. 0: only when asked (F5).
+pub const SYNC_CHOICES: [u32; 5] = [1, 5, 15, 30, 0];
+
+pub fn sync_label(minutes: u32) -> String {
+    match minutes {
+        0 => "Only with F5".into(),
+        1 => "1 minute".into(),
+        n => format!("{n} minutes"),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub text_size: TextSize,
+    pub line_spacing: LineSpacing,
+    /// Font family for the whole window. Empty: the system's standard font.
+    pub font: String,
+    /// Minutes between automatic checks of all folders. 0: only when asked.
+    pub sync_minutes: u32,
+    /// Show a system notification when new mail arrives.
+    pub notify_new_mail: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            text_size: TextSize::default(),
+            line_spacing: LineSpacing::default(),
+            font: String::new(),
+            sync_minutes: 5,
+            notify_new_mail: true,
+        }
+    }
+}
+
+impl Settings {
+    pub fn sync_interval(&self) -> Option<Duration> {
+        (self.sync_minutes > 0).then(|| Duration::from_secs(u64::from(self.sync_minutes) * 60))
+    }
+
+    pub fn load(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
+                warn!(error = %e, "settings.json unreadable, using defaults");
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self, path: &Path) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        match serde_json::to_string_pretty(self) {
+            Ok(json) => match std::fs::write(path, json) {
+                Ok(()) => debug!(?self, "settings saved"),
+                Err(e) => warn!(error = %e, "could not save settings"),
+            },
+            Err(e) => warn!(error = %e, "could not encode settings"),
+        }
+    }
+}
+
+/// Where the settings live. `None` (demo mode, tests) means don't save.
+#[derive(Debug, Clone, Default)]
+pub struct SettingsFile(pub Option<PathBuf>);
+
+impl SettingsFile {
+    pub fn load(&self) -> Settings {
+        self.0.as_deref().map(Settings::load).unwrap_or_default()
+    }
+
+    pub fn save(&self, settings: &Settings) {
+        if let Some(path) = &self.0 {
+            settings.save(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_how_rustle_looked_before_settings_existed() {
+        let s = Settings::default();
+        assert_eq!(s.text_size.base_px(), 16.);
+        assert_eq!(s.line_spacing.line_px(), 20.);
+        assert_eq!(s.font, "");
+        assert_eq!(s.sync_interval(), Some(Duration::from_secs(300)));
+        assert!(s.notify_new_mail);
+    }
+
+    #[test]
+    fn save_and_load_roundtrip_and_a_bad_file_gives_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = SettingsFile(Some(dir.path().join("sub/settings.json")));
+        assert_eq!(file.load(), Settings::default(), "no file yet");
+        let s = Settings {
+            text_size: TextSize::ExtraLarge,
+            line_spacing: LineSpacing::Wide,
+            font: "OpenDyslexic".into(),
+            sync_minutes: 0,
+            notify_new_mail: false,
+        };
+        file.save(&s);
+        assert_eq!(file.load(), s);
+        assert_eq!(s.sync_interval(), None);
+
+        std::fs::write(file.0.as_ref().unwrap(), "not json").unwrap();
+        assert_eq!(file.load(), Settings::default());
+    }
+
+    /// A settings file from an older or newer version must not reset everything.
+    #[test]
+    fn missing_and_unknown_fields_are_fine() {
+        let s: Settings = serde_json::from_str(r#"{"text_size":"large","from_the_future":1}"#).unwrap();
+        assert_eq!(s, Settings { text_size: TextSize::Large, ..Settings::default() });
+    }
+
+    #[test]
+    fn without_a_file_nothing_is_written() {
+        let file = SettingsFile(None);
+        file.save(&Settings::default());
+        assert_eq!(file.load(), Settings::default());
+    }
+
+    #[test]
+    fn sync_choices_read_well() {
+        let labels: Vec<String> = SYNC_CHOICES.iter().map(|m| sync_label(*m)).collect();
+        assert_eq!(labels, vec!["1 minute", "5 minutes", "15 minutes", "30 minutes", "Only with F5"]);
+    }
+}
