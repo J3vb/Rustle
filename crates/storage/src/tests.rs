@@ -589,3 +589,46 @@ fn signature_is_kept_per_account_and_trimmed() {
     assert_eq!(store.signature(a).unwrap(), "");
     assert!(store.set_signature(AccountId(999), "x").is_err(), "unknown account");
 }
+
+#[test]
+fn drafts_are_saved_changed_listed_and_deleted() {
+    use rustle_domain::{DraftContent, DraftId};
+    let (store, acc, _) = setup();
+    let first =
+        DraftContent { kind: "new".into(), to: "anna@example.be".into(), subject: "Hi".into(), ..Default::default() };
+    let a = store.save_draft(None, acc, &first).unwrap();
+    let b = store.save_draft(None, acc, &DraftContent { subject: "Second".into(), ..Default::default() }).unwrap();
+    assert_ne!(a, b);
+    assert_eq!(store.get_draft(a).unwrap().unwrap().content, first);
+
+    // Saving again under the same id replaces it: no second copy.
+    let changed = DraftContent {
+        body: "Hello\n\n> quoted".into(),
+        tail: "\n\n> quoted".into(),
+        references: vec!["<x@y>".into()],
+        files: vec!["/tmp/factuur.pdf".into()],
+        ..first.clone()
+    };
+    assert_eq!(store.save_draft(Some(a), acc, &changed).unwrap(), a);
+    let all = store.list_drafts().unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all.iter().find(|d| d.id == a).unwrap().content, changed);
+    assert!(all.iter().all(|d| d.account == acc && d.updated_at > 0));
+
+    store.delete_draft(a).unwrap();
+    store.delete_draft(a).unwrap();
+    assert_eq!(store.get_draft(a).unwrap(), None);
+    // A draft deleted elsewhere while it was open comes back on the next save.
+    assert_eq!(store.save_draft(Some(a), acc, &first).unwrap(), a);
+    assert_eq!(store.list_drafts().unwrap().len(), 2);
+    assert_eq!(store.get_draft(DraftId(999)).unwrap(), None);
+}
+
+#[test]
+fn drafts_go_away_with_their_account() {
+    use rustle_domain::DraftContent;
+    let (store, acc, _) = setup();
+    store.save_draft(None, acc, &DraftContent::default()).unwrap();
+    store.delete_account(acc).unwrap();
+    assert!(store.list_drafts().unwrap().is_empty());
+}

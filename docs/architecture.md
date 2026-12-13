@@ -50,12 +50,18 @@ Mail older than the first window stays on the server. Each sync stores how many 
 
 After each mail sync the engine syncs the account's calendars over CalDAV. It finds the server once (`/.well-known/caldav` on the mail domain, or Google's CalDAV address for Gmail) and remembers it; when there is none it looks again after a week. Per calendar it skips everything when the server's ctag is unchanged, otherwise compares etags and downloads only new or changed event files. The login (password or token) is only sent over https to the mail server's own domain (`imap.example.org` → `example.org` and its subdomains), or to Google's CalDAV host for Gmail. Every other host, including where a redirect or a server reply points, is asked without it, so a web server on the email domain run by someone else never sees the password. The raw `.ics` text is stored; the app expands repeating events for the month on screen. Outlook calendars come from Microsoft Graph instead (`protocol/src/graph.rs`): the sign-in asks for mail and Graph access at once, then Rustle gets a separate Graph token from the same refresh token (Microsoft gives one token per service). Graph events are turned into small `.ics` texts so storage and the screen work the same; repeats come already expanded for 180 days back and 365 ahead. Tests for Graph use a local stand-in server (`protocol/tests/graph_mock.rs`). Changing events: the event form (`app/src/event_form.rs`, text checks in `event_draft.rs`) sends `Command::SaveEvent` or `DeleteEvent`. CalDAV writes the whole `.ics` file with `If-Match` on the stored etag (or `If-None-Match: *` for a new one), so a change made elsewhere is never overwritten; `calendar/src/write.rs` rewrites only title, place, notes and times and keeps alarms, attendees and repeat rules. Repeating events only get their text changed from Rustle. Graph uses POST/PATCH/DELETE on `/me/events`. After a write the engine stores the result and syncs that calendar. Tests: `crates/engine/tests/calendar_sync.rs` (fake server) and `crates/protocol/tests/radicale.rs` (real Radicale server, run in CI).
 
+## Writing mail, in short
+
+The compose screen (`app/src/compose.rs`, logic in `compose_logic.rs`) turns its fields into an `OutgoingDraft` and sends `Command::Send`. `protocol::smtp::compose` builds the message twice over: the one for the server has no Bcc line, the copy for the Sent folder keeps it. Each account can have a signature (`accounts.signature`); it goes above the quoted mail.
+
+Drafts are local: the `drafts` table holds the compose fields as JSON (`storage/src/drafts.rs`). The compose screen saves 1.5 s after the last change, on close and on quit; sending or Discard deletes the row. They are not uploaded to the server's Drafts folder.
+
 ## Next milestones
 
-1. Message bodies (fetch on open, cache, HTML rendering in a safe way).
-2. Add-account dialog in the app (today: `rustle-cli accounts add`).
-3. Compose, reply, forward; flag/move/delete back to the server.
-4. IMAP IDLE for instant new mail.
+1. IMAP IDLE for instant new mail, skipping unchanged folders in a sync, Windows notifications.
+2. Settings screen (font size, line spacing, sync interval), blocking web pictures until asked, archive and spam buttons, folder create/rename/delete, right-click menus.
+3. Speed pass: search in the background, parse a mail once, draw only visible lines.
+4. Conversation view, rich text compose, outbox, calendar week view, contacts screen.
 5. Spam filter with tunable rules, then optional AI features.
 
 ## Contacts, in short

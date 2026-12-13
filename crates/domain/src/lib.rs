@@ -15,6 +15,42 @@ pub struct MessageId(pub i64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CalendarId(pub i64);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DraftId(pub i64);
+
+/// A message that is still being written, as the compose screen holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DraftContent {
+    /// "new", "reply", "reply_all" or "forward".
+    pub kind: String,
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    pub body: String,
+    /// The quoted or forwarded mail the body started with.
+    pub tail: String,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    pub replying_to: Option<MessageId>,
+    pub attachments_from: Option<MessageId>,
+    /// Names of the attachments that come along from a forwarded mail.
+    pub attachment_names: Vec<String>,
+    /// Files from disk to attach.
+    pub files: Vec<std::path::PathBuf>,
+}
+
+/// A draft as kept on this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedDraft {
+    pub id: DraftId,
+    pub account: AccountId,
+    /// Unix time of the last change.
+    pub updated_at: i64,
+    pub content: DraftContent,
+}
+
 /// A calendar of an account, as kept locally.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Calendar {

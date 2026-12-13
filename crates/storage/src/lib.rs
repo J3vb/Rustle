@@ -5,6 +5,7 @@
 
 mod calendars;
 mod contacts;
+mod drafts;
 mod migrations;
 pub mod paths;
 

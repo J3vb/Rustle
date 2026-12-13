@@ -46,7 +46,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+R / Ctrl+Shift+R | reply / reply all |
 | Ctrl+F | forward (attachments go along) |
 | Ctrl+Enter | send (while writing) |
-| Esc | discard (asks first if you typed something) |
+| Esc | close the message you are writing. What you typed is kept as a draft. |
 | U | mark read / unread (all selected messages) |
 | Shift+U | mark every message in the folder as read (also the **Mark all read** button above the list) |
 | F | flag / unflag (all selected messages) |
@@ -60,6 +60,8 @@ In the window: click folders and messages, drag the thin lines between panes to 
 In Trash and Junk, the **Empty** button above the list deletes everything in the folder for good. It asks first.
 
 Writing: click **Bcc** next to the Cc line to add people the other recipients do not see. Your own copy in Sent keeps the Bcc list.
+
+Drafts: a message you are writing is saved by itself a moment after you stop typing, and when you close it with Esc or **Close**. The **Drafts** button at the top (it shows only when there are drafts) lists them; click one to go on writing. Sending removes the draft, **Discard** throws it away (it asks first). Drafts are kept on this computer only, not in the Drafts folder on the mail server.
 
 Signature: click an account name in the sidebar, type the text under **Signature** and press **Save signature**. It is put under every new message, reply and forward from that account (above the quoted mail). Picking another sender while writing swaps in that account's signature.
 

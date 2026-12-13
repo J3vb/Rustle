@@ -7,7 +7,7 @@ use gpui::{
     App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding,
     PathPromptOptions, SharedString, Subscription, Window, actions, div, px,
 };
-use rustle_domain::{AccountId, Address};
+use rustle_domain::{AccountId, Address, DraftContent, DraftId, SavedDraft};
 use rustle_engine::Command;
 use rustle_storage::Store;
 use tracing::{debug, warn};
@@ -20,13 +20,19 @@ use crate::input::{Changed, TextInput};
 use crate::textarea::TextArea;
 use crate::theme::Theme;
 
-actions!(compose, [SendMessage, DiscardMessage, NextField, PrevField, SuggestDown, SuggestUp, AcceptSuggestion]);
+actions!(
+    compose,
+    [SendMessage, CloseCompose, DiscardMessage, NextField, PrevField, SuggestDown, SuggestUp, AcceptSuggestion]
+);
+
+/// How long after the last change a draft is saved.
+pub const AUTOSAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some("Compose");
     vec![
         KeyBinding::new("ctrl-enter", SendMessage, ctx),
-        KeyBinding::new("escape", DiscardMessage, ctx),
+        KeyBinding::new("escape", CloseCompose, ctx),
         KeyBinding::new("tab", NextField, ctx),
         KeyBinding::new("shift-tab", PrevField, ctx),
         KeyBinding::new("down", SuggestDown, ctx),
@@ -47,7 +53,14 @@ pub struct Sender {
 
 pub enum ComposeEvent {
     Send(Box<Command>),
+    /// Closed without sending. `kept` says a draft of it is saved.
+    Close {
+        kept: bool,
+    },
+    /// Thrown away, draft and all.
     Discard,
+    /// A draft was saved for the first time.
+    DraftSaved,
 }
 
 pub struct ComposeView {
@@ -69,8 +82,12 @@ pub struct ComposeView {
     pub busy: bool,
     pub error: Option<String>,
     confirm_discard: bool,
-    /// Where address suggestions come from; none in some tests.
+    /// Where address suggestions come from and drafts go; none in some tests.
     store: Option<Store>,
+    /// The saved draft of this message, once there is one.
+    draft_id: Option<DraftId>,
+    /// Counts changes, so only the last one in a row saves the draft.
+    save_round: u64,
     /// Addresses offered under To or Cc while typing.
     pub suggestions: Vec<Address>,
     suggest_field: Option<Field>,
@@ -99,6 +116,44 @@ impl ComposeView {
         let sender_ix = senders.iter().position(|s| s.account == sender).unwrap_or(0);
         let tail = seed.body.clone();
         seed.body = with_signature(&tail, senders.get(sender_ix).map_or("", |s| s.signature.as_str()));
+        Self::build(kind, seed, tail, senders, sender_ix, cx)
+    }
+
+    /// Open a saved draft again, as it was left.
+    pub fn resume(draft: &SavedDraft, senders: Vec<Sender>, cx: &mut Context<Self>) -> Self {
+        let c = &draft.content;
+        let seed = Seed {
+            to: c.to.clone(),
+            cc: c.cc.clone(),
+            bcc: c.bcc.clone(),
+            subject: c.subject.clone(),
+            body: c.body.clone(),
+            in_reply_to: c.in_reply_to.clone(),
+            references: c.references.clone(),
+            replying_to: c.replying_to,
+            attachments_from: c.attachments_from,
+            attachment_names: c.attachment_names.clone(),
+        };
+        let sender_ix = senders.iter().position(|s| s.account == draft.account).unwrap_or(0);
+        let mut view = Self::build(ComposeKind::from_name(&c.kind), seed, c.tail.clone(), senders, sender_ix, cx);
+        view.draft_id = Some(draft.id);
+        for path in &c.files {
+            match std::fs::metadata(path) {
+                Ok(meta) if meta.is_file() => view.files.push((path.clone(), meta.len())),
+                _ => warn!("a file attached to the draft is gone"),
+            }
+        }
+        view
+    }
+
+    fn build(
+        kind: ComposeKind,
+        seed: Seed,
+        tail: String,
+        senders: Vec<Sender>,
+        sender_ix: usize,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let to = cx.new(|cx| TextInput::new("Recipients, separated by commas", 1, cx));
         let cc = cx.new(|cx| TextInput::new("", 2, cx));
         let bcc = cx.new(|cx| TextInput::new("Hidden from the other recipients", 3, cx));
@@ -124,6 +179,13 @@ impl ComposeView {
         }));
         subs.push(cx.subscribe(&subject, |this: &mut Self, _, _: &Changed, cx| this.touched(cx)));
         subs.push(cx.subscribe(&body, |this: &mut Self, _, _: &Changed, cx| this.touched(cx)));
+        // Quitting in the middle of a message keeps it as a draft.
+        subs.push(cx.on_app_quit(|this: &mut Self, cx| {
+            if !this.busy {
+                this.save_draft(cx);
+            }
+            async {}
+        }));
         Self {
             kind,
             senders,
@@ -141,6 +203,8 @@ impl ComposeView {
             error: None,
             confirm_discard: false,
             store: None,
+            draft_id: None,
+            save_round: 0,
             suggestions: Vec::new(),
             suggest_field: None,
             suggest_ix: 0,
@@ -149,10 +213,85 @@ impl ComposeView {
         }
     }
 
-    /// Offer addresses from contacts and past mail while typing To and Cc.
-    pub fn with_suggestions(mut self, store: Store) -> Self {
+    /// Offer addresses from contacts and past mail while typing, and keep drafts.
+    pub fn with_store(mut self, store: Store) -> Self {
         self.store = Some(store);
         self
+    }
+
+    #[cfg(test)]
+    pub fn draft_id(&self) -> Option<DraftId> {
+        self.draft_id
+    }
+
+    /// The whole screen as a draft.
+    fn content(&self, cx: &App) -> DraftContent {
+        let t = self.typed(cx);
+        let s = &self.seed;
+        DraftContent {
+            kind: self.kind.as_str().into(),
+            to: t.to,
+            cc: t.cc,
+            bcc: t.bcc,
+            subject: t.subject,
+            body: t.body,
+            tail: self.tail.clone(),
+            in_reply_to: s.in_reply_to.clone(),
+            references: s.references.clone(),
+            replying_to: s.replying_to,
+            attachments_from: s.attachments_from,
+            attachment_names: s.attachment_names.clone(),
+            files: self.files.iter().map(|(p, _)| p.clone()).collect(),
+        }
+    }
+
+    /// Save the draft now, if there is something worth keeping. True if a draft exists afterwards.
+    pub fn save_draft(&mut self, cx: &mut Context<Self>) -> bool {
+        let (Some(store), Some(sender)) = (self.store.clone(), self.sender().cloned()) else { return false };
+        if self.draft_id.is_none() && !self.is_edited(cx) {
+            return false;
+        }
+        match store.save_draft(self.draft_id, sender.account, &self.content(cx)) {
+            Ok(id) => {
+                if self.draft_id.replace(id).is_none() {
+                    cx.emit(ComposeEvent::DraftSaved);
+                }
+                true
+            }
+            Err(e) => {
+                warn!(error = %e, "could not save the draft");
+                self.draft_id.is_some()
+            }
+        }
+    }
+
+    /// Save the draft a moment after the last change.
+    fn save_soon(&mut self, cx: &mut Context<Self>) {
+        if self.store.is_none() {
+            return;
+        }
+        self.save_round += 1;
+        let round = self.save_round;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTOSAVE_DELAY).await;
+            let _ = this.update(cx, |t, cx| {
+                if t.save_round == round && !t.busy {
+                    t.save_draft(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Delete the saved draft: the message was sent or thrown away.
+    pub fn drop_draft(&mut self) {
+        // No late autosave may bring it back.
+        self.save_round += 1;
+        if let (Some(store), Some(id)) = (&self.store, self.draft_id.take())
+            && let Err(e) = store.delete_draft(id)
+        {
+            warn!(error = %e, "could not delete the draft");
+        }
     }
 
     fn field(&self, f: Field) -> &Entity<TextInput> {
@@ -257,6 +396,7 @@ impl ComposeView {
 
     fn touched(&mut self, cx: &mut Context<Self>) {
         self.confirm_discard = false;
+        self.save_soon(cx);
         cx.notify();
     }
 
@@ -344,6 +484,11 @@ impl ComposeView {
     }
 
     #[cfg(test)]
+    pub fn set_body_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.body.update(cx, |a, cx| a.set_text(text.to_string(), 0, cx));
+    }
+
+    #[cfg(test)]
     pub fn to_text(&self, cx: &App) -> String {
         self.to.read(cx).text().to_string()
     }
@@ -395,18 +540,30 @@ impl ComposeView {
         }
     }
 
-    pub fn discard(&mut self, _: &DiscardMessage, _: &mut Window, cx: &mut Context<Self>) {
+    /// Esc: close the screen. What was typed is kept as a draft.
+    pub fn close(&mut self, _: &CloseCompose, _: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
         if !self.suggestions.is_empty() {
             return self.hide_suggestions(cx);
         }
-        if self.is_edited(cx) && !self.confirm_discard {
+        let kept = self.save_draft(cx);
+        self.save_round += 1;
+        cx.emit(ComposeEvent::Close { kept });
+    }
+
+    /// The Discard button: throw the message away, also its saved draft. Asks first if there is text to lose.
+    pub fn discard(&mut self, _: &DiscardMessage, _: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if (self.is_edited(cx) || self.draft_id.is_some()) && !self.confirm_discard {
             self.confirm_discard = true;
             cx.notify();
             return;
         }
+        self.drop_draft();
         cx.emit(ComposeEvent::Discard);
     }
 
@@ -416,6 +573,7 @@ impl ComposeView {
         }
         let old = self.sender().map(|s| s.signature.clone()).unwrap_or_default();
         self.sender_ix = (self.sender_ix + 1) % self.senders.len();
+        self.save_soon(cx);
         let new = self.sender().map(|s| s.signature.clone()).unwrap_or_default();
         // The other account's signature takes the place of this one's.
         let body = self.body.read(cx).text().to_string();
@@ -596,17 +754,35 @@ impl Render for ComposeView {
                     .child(err.clone()),
             );
         }
-        footer = footer.child(
-            button("compose-discard", if self.confirm_discard { "Discard? Press again" } else { "Discard" }, false)
-                .when(self.confirm_discard, |d| d.text_color(Theme::error()))
-                .on_click(cx.listener(|t, _, w, cx| t.discard(&DiscardMessage, w, cx))),
-        );
+        if self.draft_id.is_some() && self.error.is_none() {
+            footer = footer.child(
+                div()
+                    .debug_selector(|| "compose-draft-saved".into())
+                    .text_xs()
+                    .text_color(Theme::muted())
+                    .child("Draft saved"),
+            );
+        }
+        footer = footer
+            .child(
+                button("compose-close", "Close", false)
+                    .debug_selector(|| "compose-close".into())
+                    .on_click(cx.listener(|t, _, w, cx| t.close(&CloseCompose, w, cx))),
+            )
+            .child(div().font_family(Theme::mono_family()).text_xs().text_color(Theme::muted()).child("Esc"))
+            .child(
+                button("compose-discard", if self.confirm_discard { "Discard? Press again" } else { "Discard" }, false)
+                    .debug_selector(|| "compose-discard".into())
+                    .when(self.confirm_discard, |d| d.text_color(Theme::error()))
+                    .on_click(cx.listener(|t, _, w, cx| t.discard(&DiscardMessage, w, cx))),
+            );
 
         div()
             .id("compose")
             .key_context("Compose")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::send))
+            .on_action(cx.listener(Self::close))
             .on_action(cx.listener(Self::discard))
             .on_action(cx.listener(Self::next_field))
             .on_action(cx.listener(Self::prev_field))
