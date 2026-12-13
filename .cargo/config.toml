@@ -1,0 +1,4 @@
+# SQLCipher (the encrypted SQLite that rusqlite bundles) gets its AES from
+# AWS-LC through the aws-lc-sqlcipher crate, so no OpenSSL is needed to build.
+[env]
+LIBSQLITE3_FLAGS = "-DSQLCIPHER_CRYPTO_CUSTOM=aws_lc_sqlcipher_setup -DSQLITE_EXTRA_INIT_MUTEXED=sqlcipher_extra_init"

@@ -1,0 +1,489 @@
+//! The unlock screen, and the password dialog in Settings.
+//!
+//! The mail database is always encrypted (see `rustle_storage::vault`). Without an
+//! unlock password the key opens by itself; with one, [`UnlockView`] asks for it
+//! before anything is read.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gpui::prelude::*;
+use gpui::{
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString, Window, actions,
+    div, px,
+};
+use rustle_storage::{DbKey, KeySlot, Lock, Vault, VaultError};
+use tracing::{info, warn};
+use zeroize::Zeroizing;
+
+use crate::account_form::button;
+use crate::input::TextInput;
+use crate::theme::{Theme, scaled};
+
+actions!(lock, [Submit, CancelDialog]);
+
+pub fn key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("enter", Submit, Some("Unlock")),
+        KeyBinding::new("enter", Submit, Some("PasswordDialog")),
+        KeyBinding::new("escape", CancelDialog, Some("PasswordDialog")),
+    ]
+}
+
+/// What the open app needs to change the password: where the key is kept, and the key.
+#[derive(Clone)]
+pub struct Security {
+    pub slot: Arc<dyn KeySlot>,
+    pub key: DbKey,
+}
+
+impl Security {
+    pub fn password_set(&self) -> bool {
+        matches!(Vault::new(&*self.slot).lock(), Ok(Lock::Password))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordAsk {
+    Set,
+    Change,
+    Remove,
+}
+
+/// What the user typed in the password dialog.
+#[derive(Default)]
+pub struct Typed {
+    pub current: Zeroizing<String>,
+    pub new: Zeroizing<String>,
+    pub repeat: Zeroizing<String>,
+}
+
+/// Do what the dialog asks. `Ok` has the line to show; `Err` the problem to fix.
+pub fn apply(ask: PasswordAsk, security: &Security, typed: &Typed) -> Result<&'static str, String> {
+    let vault = Vault::new(&*security.slot);
+    if matches!(ask, PasswordAsk::Change | PasswordAsk::Remove) {
+        match vault.unlock(&typed.current) {
+            Ok(_) => {}
+            Err(VaultError::WrongPassword) => return Err("The current password is not right.".into()),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    if matches!(ask, PasswordAsk::Set | PasswordAsk::Change) {
+        if typed.new.chars().count() < rustle_storage::vault::MIN_PASSWORD_CHARS {
+            return Err(format!(
+                "Use at least {} characters. A short sentence is easy to remember and hard to guess.",
+                rustle_storage::vault::MIN_PASSWORD_CHARS
+            ));
+        }
+        if *typed.new != *typed.repeat {
+            return Err("The two new passwords are not the same.".into());
+        }
+    }
+    match ask {
+        PasswordAsk::Set | PasswordAsk::Change => {
+            vault.set_password(&security.key, &typed.new).map_err(|e| e.to_string())?;
+            Ok("Unlock password saved. Rustle asks for it every time it starts.")
+        }
+        PasswordAsk::Remove => {
+            vault.remove_password(&security.key).map_err(|e| e.to_string())?;
+            Ok("Unlock password removed. Your mail stays encrypted; Rustle opens without asking.")
+        }
+    }
+}
+
+/// Move a database that cannot be opened out of the way and make a new key.
+/// The old file stays (still encrypted) as `rustle.db.unreadable-<time>`.
+pub fn start_fresh(db: &Path, slot: &dyn KeySlot) -> anyhow::Result<DbKey> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let with = |suffix: &str| {
+        let mut s = db.as_os_str().to_owned();
+        s.push(suffix);
+        PathBuf::from(s)
+    };
+    for suffix in ["", "-wal", "-shm"] {
+        let from = with(suffix);
+        if from.exists() {
+            std::fs::rename(&from, with(&format!(".unreadable-{stamp}{suffix}")))?;
+        }
+    }
+    let key = Vault::new(slot).reset()?;
+    warn!("started with an empty database; the old one was kept aside");
+    Ok(key)
+}
+
+/// Why the unlock screen is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnlockMode {
+    /// A password is set: ask for it.
+    Password,
+    /// The saved key does not open the database (Windows lost it, or it was copied
+    /// from another PC). Only starting fresh helps.
+    KeyLost,
+}
+
+pub enum UnlockEvent {
+    Unlocked(DbKey),
+}
+
+pub struct UnlockView {
+    mode: UnlockMode,
+    slot: Arc<dyn KeySlot>,
+    db: PathBuf,
+    password: Entity<TextInput>,
+    focus: FocusHandle,
+    problem: Option<SharedString>,
+    busy: bool,
+    /// "Start fresh" was clicked once; the second click does it.
+    confirm_fresh: bool,
+}
+
+impl EventEmitter<UnlockEvent> for UnlockView {}
+
+impl UnlockView {
+    pub fn new(mode: UnlockMode, slot: Arc<dyn KeySlot>, db: PathBuf, cx: &mut Context<Self>) -> Self {
+        let password = cx.new(|cx| TextInput::new("Unlock password", 1, cx).password());
+        Self { mode, slot, db, password, focus: cx.focus_handle(), problem: None, busy: false, confirm_fresh: false }
+    }
+
+    pub fn first_field(&self, cx: &App) -> FocusHandle {
+        match self.mode {
+            UnlockMode::Password => self.password.read(cx).focus_handle(cx),
+            UnlockMode::KeyLost => self.focus.clone(),
+        }
+    }
+
+    /// Shown when the key was right but opening still failed.
+    pub fn fail(&mut self, problem: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.busy = false;
+        self.problem = Some(problem.into());
+        cx.notify();
+    }
+
+    fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.mode == UnlockMode::KeyLost {
+            return;
+        }
+        let typed = Zeroizing::new(self.password.read(cx).text().to_string());
+        if typed.is_empty() {
+            self.fail("Type your unlock password.", cx);
+            return;
+        }
+        self.busy = true;
+        self.problem = None;
+        cx.notify();
+        let slot = self.slot.clone();
+        // Argon2 takes about half a second: keep the window responsive.
+        let task = cx.background_spawn(async move { Vault::new(&*slot).unlock(&typed) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(key) => cx.emit(UnlockEvent::Unlocked(key)),
+                Err(VaultError::WrongPassword) => {
+                    view.password.update(cx, |p, cx| p.set_text("", cx));
+                    view.fail("That password is not right. Try again.", cx);
+                }
+                Err(e) => view.fail(e.to_string(), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn start_fresh(&mut self, cx: &mut Context<Self>) {
+        if !self.confirm_fresh {
+            self.confirm_fresh = true;
+            cx.notify();
+            return;
+        }
+        match start_fresh(&self.db, &*self.slot) {
+            Ok(key) => {
+                info!("starting fresh after a lost key or password");
+                cx.emit(UnlockEvent::Unlocked(key));
+            }
+            Err(e) => self.fail(format!("Could not start fresh: {e}"), cx),
+        }
+    }
+}
+
+impl Render for UnlockView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (title, text) = match self.mode {
+            UnlockMode::Password => {
+                ("Rustle is locked", "Your mail on this PC is encrypted. Type your unlock password to open it.")
+            }
+            UnlockMode::KeyLost => (
+                "Rustle cannot open your mail",
+                "The key for the encrypted mail on this PC is missing from Windows. Without it the mail cannot be read.",
+            ),
+        };
+        let fresh_text = if self.confirm_fresh {
+            "Click again to start fresh: mail downloads again from the server. Drafts and unsent mail that were only on this PC are lost."
+        } else {
+            "Forgot it? You can start fresh."
+        };
+        div()
+            .id("unlock")
+            .debug_selector(|| "unlock".into())
+            .key_context("Unlock")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::submit))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(Theme::bg())
+            .font_family(Theme::font_family())
+            .text_color(Theme::text())
+            .child(
+                div()
+                    .w(scaled(420.))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .px(px(24.))
+                    .py(px(22.))
+                    .bg(Theme::bar())
+                    .border_1()
+                    .border_color(Theme::input_border())
+                    .rounded(px(6.))
+                    .text_sm()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child(title))
+                    .child(div().child(text))
+                    .when(self.mode == UnlockMode::Password, |d| d.child(self.password.clone()))
+                    .when_some(self.problem.clone(), |d, p| {
+                        d.child(div().debug_selector(|| "unlock-problem".into()).text_color(Theme::error()).child(p))
+                    })
+                    .when(self.mode == UnlockMode::Password, |d| {
+                        d.child(
+                            div().flex().justify_end().child(
+                                button("unlock-ok", if self.busy { "Unlocking…" } else { "Unlock" }, true)
+                                    .on_click(cx.listener(|t, _, w, cx| t.submit(&Submit, w, cx))),
+                            ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(Theme::border())
+                            .text_xs()
+                            .child(div().text_color(Theme::muted()).child(fresh_text))
+                            .child(
+                                div().flex().child(
+                                    button("unlock-fresh", "Start fresh", false)
+                                        .on_click(cx.listener(|t, _, _, cx| t.start_fresh(cx))),
+                                ),
+                            ),
+                    ),
+            )
+    }
+}
+
+impl Focusable for UnlockView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+pub enum PasswordDialogEvent {
+    /// Done; the line to show in the status bar.
+    Done(&'static str),
+    Close,
+}
+
+pub struct PasswordDialog {
+    ask: PasswordAsk,
+    security: Security,
+    current: Entity<TextInput>,
+    new: Entity<TextInput>,
+    repeat: Entity<TextInput>,
+    focus: FocusHandle,
+    problem: Option<String>,
+}
+
+impl EventEmitter<PasswordDialogEvent> for PasswordDialog {}
+
+impl PasswordDialog {
+    pub fn new(ask: PasswordAsk, security: Security, cx: &mut Context<Self>) -> Self {
+        Self {
+            ask,
+            security,
+            current: cx.new(|cx| TextInput::new("Current password", 1, cx).password()),
+            new: cx.new(|cx| TextInput::new("New password", 2, cx).password()),
+            repeat: cx.new(|cx| TextInput::new("New password again", 3, cx).password()),
+            focus: cx.focus_handle(),
+            problem: None,
+        }
+    }
+
+    pub fn first_field(&self, cx: &App) -> FocusHandle {
+        match self.ask {
+            PasswordAsk::Set => self.new.read(cx).focus_handle(cx),
+            _ => self.current.read(cx).focus_handle(cx),
+        }
+    }
+
+    fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+        let typed = Typed {
+            current: Zeroizing::new(self.current.read(cx).text().to_string()),
+            new: Zeroizing::new(self.new.read(cx).text().to_string()),
+            repeat: Zeroizing::new(self.repeat.read(cx).text().to_string()),
+        };
+        match apply(self.ask, &self.security, &typed) {
+            Ok(done) => cx.emit(PasswordDialogEvent::Done(done)),
+            Err(problem) => {
+                self.problem = Some(problem);
+                cx.notify();
+            }
+        }
+    }
+
+    fn cancel(&mut self, _: &CancelDialog, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(PasswordDialogEvent::Close);
+    }
+}
+
+impl Render for PasswordDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (title, text, action) = match self.ask {
+            PasswordAsk::Set => (
+                "Set an unlock password",
+                "Rustle will ask for this password every time it starts. There is no way to get it back: if you forget it, you can only start fresh and download your mail again.",
+                "Set password",
+            ),
+            PasswordAsk::Change => {
+                ("Change the unlock password", "Type the current password, then the new one twice.", "Change")
+            }
+            PasswordAsk::Remove => (
+                "Remove the unlock password",
+                "Your mail stays encrypted, but Rustle opens without asking. Anyone who can sign in to your Windows account can then read it.",
+                "Remove password",
+            ),
+        };
+        let asks_current = self.ask != PasswordAsk::Set;
+        let asks_new = self.ask != PasswordAsk::Remove;
+        div()
+            .id("password-dialog")
+            .debug_selector(|| "password-dialog".into())
+            .key_context("PasswordDialog")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::cancel))
+            .w(scaled(440.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .px(px(20.))
+            .py(px(18.))
+            .bg(Theme::bar())
+            .border_1()
+            .border_color(Theme::input_border())
+            .rounded(px(6.))
+            .shadow_lg()
+            .text_sm()
+            .text_color(Theme::text())
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child(title))
+            .child(div().child(text))
+            .when(asks_current, |d| d.child(self.current.clone()))
+            .when(asks_new, |d| d.child(self.new.clone()).child(self.repeat.clone()))
+            .when_some(self.problem.clone(), |d, problem| {
+                d.child(
+                    div()
+                        .debug_selector(|| "password-dialog-problem".into())
+                        .text_xs()
+                        .text_color(Theme::error())
+                        .child(problem),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        button("password-dialog-cancel", "Cancel", false)
+                            .on_click(cx.listener(|t, _, w, cx| t.cancel(&CancelDialog, w, cx))),
+                    )
+                    .child(
+                        button("password-dialog-ok", action, true)
+                            .on_click(cx.listener(|t, _, w, cx| t.submit(&Submit, w, cx))),
+                    ),
+            )
+    }
+}
+
+impl Focusable for PasswordDialog {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustle_storage::MemorySlot;
+
+    fn security() -> Security {
+        let slot: Arc<dyn KeySlot> = Arc::new(MemorySlot::default());
+        let key = Vault::new(&*slot).open_without_password().unwrap().unwrap();
+        Security { slot, key }
+    }
+
+    fn typed(current: &str, new: &str, repeat: &str) -> Typed {
+        Typed {
+            current: Zeroizing::new(current.into()),
+            new: Zeroizing::new(new.into()),
+            repeat: Zeroizing::new(repeat.into()),
+        }
+    }
+
+    #[test]
+    fn set_change_and_remove_the_password() {
+        let s = security();
+        assert!(!s.password_set());
+        apply(PasswordAsk::Set, &s, &typed("", "first password", "first password")).unwrap();
+        assert!(s.password_set());
+
+        let wrong = apply(PasswordAsk::Change, &s, &typed("nope", "second password", "second password"));
+        assert!(wrong.unwrap_err().contains("not right"));
+        apply(PasswordAsk::Change, &s, &typed("first password", "second password", "second password")).unwrap();
+        assert!(Vault::new(&*s.slot).unlock("second password").is_ok());
+
+        assert!(apply(PasswordAsk::Remove, &s, &typed("first password", "", "")).is_err());
+        apply(PasswordAsk::Remove, &s, &typed("second password", "", "")).unwrap();
+        assert!(!s.password_set());
+    }
+
+    #[test]
+    fn typing_mistakes_are_caught_before_saving() {
+        let s = security();
+        assert!(apply(PasswordAsk::Set, &s, &typed("", "short", "short")).unwrap_err().contains("at least"));
+        assert!(
+            apply(PasswordAsk::Set, &s, &typed("", "long enough 1", "long enough 2"))
+                .unwrap_err()
+                .contains("not the same")
+        );
+        assert!(!s.password_set());
+    }
+
+    #[test]
+    fn starting_fresh_keeps_the_old_file_aside_and_makes_a_new_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rustle.db");
+        let slot = MemorySlot::default();
+        let old = Vault::new(&slot).open_without_password().unwrap().unwrap();
+        drop(rustle_storage::Store::open(&db, &old).unwrap());
+
+        let key = start_fresh(&db, &slot).unwrap();
+        assert!(!db.exists());
+        let kept = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with("rustle.db.unreadable-"));
+        assert!(kept, "old file kept aside");
+        assert!(rustle_storage::Store::open(&db, &key).is_ok(), "new empty database opens with the new key");
+    }
+}

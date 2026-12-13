@@ -1,0 +1,320 @@
+//! The key that encrypts the database, and where it is kept.
+//!
+//! The database is encrypted with SQLCipher (AES-256) using one random 32-byte
+//! key. That key is kept in a [`KeySlot`] (Windows Credential Manager in the app),
+//! in one of two ways:
+//! - `device`: the key as is. Rustle opens without asking anything; the key is
+//!   as safe as the Windows account.
+//! - `password`: the key locked with the user's unlock password (Argon2id to
+//!   turn the password into a key, AES-256-GCM to lock). Rustle asks for the
+//!   password at start; without it the key, and so the mail, cannot be read.
+//!
+//! Changing or removing the password only locks the same key again, so the
+//! database itself is never rewritten for it.
+
+use std::fmt;
+use std::sync::Mutex;
+
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+use zeroize::Zeroizing;
+
+pub const KEY_LEN: usize = 32;
+const SALT_LEN: usize = 16;
+
+/// Argon2id settings for new passwords: 64 MiB, 3 passes. About half a second
+/// on a normal PC, which makes guessing many passwords slow.
+const ARGON_MEMORY_KIB: u32 = 64 * 1024;
+const ARGON_PASSES: u32 = 3;
+const ARGON_LANES: u32 = 1;
+
+/// Shortest unlock password accepted.
+pub const MIN_PASSWORD_CHARS: usize = 8;
+
+#[derive(Debug, thiserror::Error)]
+pub enum VaultError {
+    #[error("wrong password")]
+    WrongPassword,
+    #[error("the password must be at least {MIN_PASSWORD_CHARS} characters")]
+    PasswordTooShort,
+    #[error("the database key could not be read or saved: {0}")]
+    Slot(String),
+    #[error("the saved database key is damaged: {0}")]
+    Damaged(String),
+    #[error("encryption failed")]
+    Crypto,
+}
+
+/// The database key. Wiped from memory when dropped; never printed.
+#[derive(Clone)]
+pub struct DbKey(Zeroizing<[u8; KEY_LEN]>);
+
+impl DbKey {
+    pub fn generate() -> Result<Self, VaultError> {
+        let mut k = Zeroizing::new([0u8; KEY_LEN]);
+        aws_lc_rs::rand::fill(k.as_mut()).map_err(|_| VaultError::Crypto)?;
+        Ok(Self(k))
+    }
+
+    pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    fn from_hex(text: &str) -> Result<Self, VaultError> {
+        let mut k = Zeroizing::new([0u8; KEY_LEN]);
+        hex::decode_to_slice(text, k.as_mut()).map_err(|e| VaultError::Damaged(e.to_string()))?;
+        Ok(Self(k))
+    }
+
+    fn to_hex(&self) -> Zeroizing<String> {
+        Zeroizing::new(hex::encode(self.0.as_ref()))
+    }
+
+    /// The value for `PRAGMA key`: a raw key, so SQLCipher skips its own slow
+    /// password step and opening stays fast.
+    pub(crate) fn sql_literal(&self) -> Zeroizing<String> {
+        Zeroizing::new(format!("\"x'{}'\"", self.to_hex().as_str()))
+    }
+}
+
+impl fmt::Debug for DbKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DbKey(hidden)")
+    }
+}
+
+/// Where the (possibly locked) key text is kept. One small text value.
+pub trait KeySlot: Send + Sync {
+    fn load(&self) -> Result<Option<String>, String>;
+    fn save(&self, value: &str) -> Result<(), String>;
+}
+
+/// A slot in memory, for tests and the demo.
+#[derive(Default)]
+pub struct MemorySlot(Mutex<Option<String>>);
+
+impl MemorySlot {
+    pub fn raw(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl KeySlot for MemorySlot {
+    fn load(&self) -> Result<Option<String>, String> {
+        Ok(self.raw())
+    }
+    fn save(&self, value: &str) -> Result<(), String> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(value.to_string());
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+enum Saved {
+    Device { key: String },
+    Password { salt: String, memory_kib: u32, passes: u32, lanes: u32, nonce: String, sealed: String },
+}
+
+/// How the key is kept right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lock {
+    /// No key yet: the first start, or the key was lost.
+    None,
+    /// Opens without asking.
+    Device,
+    /// Needs the unlock password.
+    Password,
+}
+
+pub struct Vault<'a> {
+    slot: &'a dyn KeySlot,
+}
+
+impl<'a> Vault<'a> {
+    pub fn new(slot: &'a dyn KeySlot) -> Self {
+        Self { slot }
+    }
+
+    fn read(&self) -> Result<Option<Saved>, VaultError> {
+        let Some(text) = self.slot.load().map_err(VaultError::Slot)? else { return Ok(None) };
+        let text = Zeroizing::new(text);
+        serde_json::from_str(&text).map(Some).map_err(|e| VaultError::Damaged(e.to_string()))
+    }
+
+    fn write(&self, saved: &Saved) -> Result<(), VaultError> {
+        let text = Zeroizing::new(serde_json::to_string(saved).map_err(|e| VaultError::Damaged(e.to_string()))?);
+        self.slot.save(&text).map_err(VaultError::Slot)
+    }
+
+    pub fn lock(&self) -> Result<Lock, VaultError> {
+        Ok(match self.read()? {
+            None => Lock::None,
+            Some(Saved::Device { .. }) => Lock::Device,
+            Some(Saved::Password { .. }) => Lock::Password,
+        })
+    }
+
+    /// The key when no password is set. Makes and saves a new key on the first start.
+    /// `Ok(None)` means a password is needed.
+    pub fn open_without_password(&self) -> Result<Option<DbKey>, VaultError> {
+        match self.read()? {
+            Some(Saved::Device { key }) => Ok(Some(DbKey::from_hex(&key)?)),
+            Some(Saved::Password { .. }) => Ok(None),
+            None => {
+                let key = DbKey::generate()?;
+                self.write(&Saved::Device { key: key.to_hex().to_string() })?;
+                info!("new database key made and saved");
+                Ok(Some(key))
+            }
+        }
+    }
+
+    /// The key, unlocked with the user's password.
+    pub fn unlock(&self, password: &str) -> Result<DbKey, VaultError> {
+        match self.read()? {
+            Some(Saved::Password { salt, memory_kib, passes, lanes, nonce, sealed }) => {
+                let salt = hex::decode(&salt).map_err(|e| VaultError::Damaged(e.to_string()))?;
+                let wrap = password_key(password, &salt, memory_kib, passes, lanes)?;
+                let mut nonce_bytes = [0u8; NONCE_LEN];
+                hex::decode_to_slice(&nonce, &mut nonce_bytes).map_err(|e| VaultError::Damaged(e.to_string()))?;
+                let mut data = Zeroizing::new(hex::decode(&sealed).map_err(|e| VaultError::Damaged(e.to_string()))?);
+                let opened = sealing_key(&wrap)?
+                    .open_in_place(Nonce::assume_unique_for_key(nonce_bytes), Aad::from(b"rustle-db-key"), &mut data)
+                    .map_err(|_| {
+                        warn!("unlock refused: wrong password");
+                        VaultError::WrongPassword
+                    })?;
+                let bytes: [u8; KEY_LEN] = opened.try_into().map_err(|_| VaultError::Damaged("key length".into()))?;
+                info!("database key unlocked with the password");
+                Ok(DbKey::from_bytes(bytes))
+            }
+            Some(Saved::Device { key }) => Ok(DbKey::from_hex(&key)?),
+            None => Err(VaultError::Damaged("no key saved".into())),
+        }
+    }
+
+    /// Lock the key with a (new) password. The old way of keeping it is replaced.
+    pub fn set_password(&self, key: &DbKey, password: &str) -> Result<(), VaultError> {
+        if password.chars().count() < MIN_PASSWORD_CHARS {
+            return Err(VaultError::PasswordTooShort);
+        }
+        let mut salt = [0u8; SALT_LEN];
+        let mut nonce = [0u8; NONCE_LEN];
+        aws_lc_rs::rand::fill(&mut salt).map_err(|_| VaultError::Crypto)?;
+        aws_lc_rs::rand::fill(&mut nonce).map_err(|_| VaultError::Crypto)?;
+        let wrap = password_key(password, &salt, ARGON_MEMORY_KIB, ARGON_PASSES, ARGON_LANES)?;
+        let mut data = Zeroizing::new(key.0.to_vec());
+        sealing_key(&wrap)?
+            .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(b"rustle-db-key"), &mut *data)
+            .map_err(|_| VaultError::Crypto)?;
+        self.write(&Saved::Password {
+            salt: hex::encode(salt),
+            memory_kib: ARGON_MEMORY_KIB,
+            passes: ARGON_PASSES,
+            lanes: ARGON_LANES,
+            nonce: hex::encode(nonce),
+            sealed: hex::encode(&*data),
+        })?;
+        info!("unlock password set");
+        Ok(())
+    }
+
+    /// Back to opening without a password.
+    pub fn remove_password(&self, key: &DbKey) -> Result<(), VaultError> {
+        self.write(&Saved::Device { key: key.to_hex().to_string() })?;
+        info!("unlock password removed");
+        Ok(())
+    }
+
+    /// Forget the key (used by "start fresh" after a lost key or password).
+    pub fn reset(&self) -> Result<DbKey, VaultError> {
+        let key = DbKey::generate()?;
+        self.write(&Saved::Device { key: key.to_hex().to_string() })?;
+        warn!("database key replaced; the old database cannot be read anymore");
+        Ok(key)
+    }
+}
+
+fn password_key(
+    password: &str,
+    salt: &[u8],
+    memory_kib: u32,
+    passes: u32,
+    lanes: u32,
+) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> {
+    use argon2::{Algorithm, Argon2, Params, Version};
+    let params =
+        Params::new(memory_kib, passes, lanes, Some(KEY_LEN)).map_err(|e| VaultError::Damaged(e.to_string()))?;
+    let mut out = Zeroizing::new([0u8; KEY_LEN]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(password.as_bytes(), salt, out.as_mut())
+        .map_err(|_| VaultError::Crypto)?;
+    Ok(out)
+}
+
+fn sealing_key(key: &[u8; KEY_LEN]) -> Result<LessSafeKey, VaultError> {
+    Ok(LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).map_err(|_| VaultError::Crypto)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_start_makes_one_key_and_keeps_it() {
+        let slot = MemorySlot::default();
+        let v = Vault::new(&slot);
+        assert_eq!(v.lock().unwrap(), Lock::None);
+        let a = v.open_without_password().unwrap().unwrap();
+        let b = v.open_without_password().unwrap().unwrap();
+        assert_eq!(a.0.as_ref(), b.0.as_ref());
+        assert_eq!(v.lock().unwrap(), Lock::Device);
+    }
+
+    #[test]
+    fn password_locks_the_same_key() {
+        let slot = MemorySlot::default();
+        let v = Vault::new(&slot);
+        let key = v.open_without_password().unwrap().unwrap();
+        v.set_password(&key, "correct horse").unwrap();
+        assert_eq!(v.lock().unwrap(), Lock::Password);
+        assert!(v.open_without_password().unwrap().is_none(), "needs the password now");
+        assert!(!slot.raw().unwrap().contains(&key.to_hex().as_str()[..16]), "key not saved readable");
+
+        assert!(matches!(v.unlock("wrong horse"), Err(VaultError::WrongPassword)));
+        assert_eq!(v.unlock("correct horse").unwrap().0.as_ref(), key.0.as_ref());
+
+        v.set_password(&key, "battery staple").unwrap();
+        assert!(matches!(v.unlock("correct horse"), Err(VaultError::WrongPassword)));
+        assert_eq!(v.unlock("battery staple").unwrap().0.as_ref(), key.0.as_ref());
+
+        v.remove_password(&key).unwrap();
+        assert_eq!(v.lock().unwrap(), Lock::Device);
+        assert_eq!(v.open_without_password().unwrap().unwrap().0.as_ref(), key.0.as_ref());
+    }
+
+    #[test]
+    fn short_passwords_are_refused() {
+        let slot = MemorySlot::default();
+        let v = Vault::new(&slot);
+        let key = v.open_without_password().unwrap().unwrap();
+        assert!(matches!(v.set_password(&key, "short"), Err(VaultError::PasswordTooShort)));
+        assert_eq!(v.lock().unwrap(), Lock::Device);
+    }
+
+    #[test]
+    fn the_key_never_shows_in_debug_output() {
+        let key = DbKey::from_bytes([0xAB; KEY_LEN]);
+        assert_eq!(format!("{key:?}"), "DbKey(hidden)");
+    }
+
+    #[test]
+    fn a_damaged_slot_is_an_error_not_a_new_key() {
+        let slot = MemorySlot::default();
+        slot.save("not json").unwrap();
+        assert!(matches!(Vault::new(&slot).open_without_password(), Err(VaultError::Damaged(_))));
+        assert_eq!(slot.raw().unwrap(), "not json", "left alone");
+    }
+}

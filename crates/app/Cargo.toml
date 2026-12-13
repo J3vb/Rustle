@@ -33,6 +33,8 @@ unicode-segmentation.workspace = true
 hayro = "0.10"
 self-replace.workspace = true
 
+zeroize.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio.workspace = true

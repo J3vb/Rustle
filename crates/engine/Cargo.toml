@@ -29,3 +29,4 @@ tracing.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 tracing-subscriber.workspace = true
+rustle-telemetry.workspace = true

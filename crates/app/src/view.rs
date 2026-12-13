@@ -34,6 +34,7 @@ use crate::folder_dialog::{FolderAsk, FolderDialog, FolderDialogEvent};
 use crate::input::{Changed, TextInput};
 use crate::layout::{HANDLE, Layout, LayoutFile};
 use crate::link::EngineLink;
+use crate::lock::{PasswordAsk, PasswordDialog, PasswordDialogEvent, Security};
 use crate::selection::{self, TextPos, TextSelection};
 use crate::settings::{Settings, SettingsFile};
 use crate::settings_view::{SettingsEvent, SettingsView};
@@ -361,6 +362,10 @@ pub struct MailView {
     menu: Option<ContextMenu>,
     folder_dialog: Option<Entity<FolderDialog>>,
     _folder_dialog_sub: Option<Subscription>,
+    /// The database key and where it is kept; `None` in the demo.
+    security: Option<Security>,
+    password_dialog: Option<Entity<PasswordDialog>>,
+    _password_dialog_sub: Option<Subscription>,
     /// The newest mail of each "new mail" notice still worth a click, by the notice's tag.
     noticed: HashMap<String, rustle_domain::NewMail>,
     /// The unread count the window title shows now.
@@ -522,6 +527,9 @@ impl MailView {
             menu: None,
             folder_dialog: None,
             _folder_dialog_sub: None,
+            security: None,
+            password_dialog: None,
+            _password_dialog_sub: None,
             noticed: HashMap::new(),
             title_unread: None,
             reminders: Self::stored_reminders(&store),
@@ -819,7 +827,8 @@ impl MailView {
         self.move_menu = false;
         let (settings, fonts) = (self.settings.clone(), crate::settings_view::fonts_to_offer(cx));
         let trusted = self.state.store().picture_sender_count().unwrap_or(0);
-        let view = cx.new(|cx| SettingsView::new(settings, fonts, trusted, cx));
+        let lock = self.security.as_ref().map(Security::password_set);
+        let view = cx.new(|cx| SettingsView::new(settings, fonts, trusted, cx).with_lock(lock));
         self._settings_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &SettingsEvent, cx| match ev {
             SettingsEvent::Changed(new) => this.apply_settings(new.clone(), cx),
             SettingsEvent::ForgetPictureSenders => {
@@ -828,6 +837,10 @@ impl MailView {
                     Err(e) => tracing::error!(error = %e, "could not empty the always-show-pictures list"),
                 }
                 cx.notify();
+            }
+            SettingsEvent::Password(ask) => {
+                this.close_settings(cx);
+                this.ask_password(*ask, cx);
             }
             SettingsEvent::Close => this.close_settings(cx),
         }));
@@ -1218,6 +1231,30 @@ impl MailView {
             let delimiter = trash.delimiter.clone().unwrap_or_default();
             delimiter.is_empty() || !folder.path.starts_with(&format!("{}{delimiter}", trash.path))
         })
+    }
+
+    pub fn use_security(&mut self, security: Option<Security>) {
+        self.security = security;
+    }
+
+    fn ask_password(&mut self, ask: PasswordAsk, cx: &mut Context<Self>) {
+        let Some(security) = self.security.clone() else { return };
+        if self.password_dialog.is_some() || self.form.is_some() || self.settings_view.is_some() {
+            return;
+        }
+        let dialog = cx.new(|cx| PasswordDialog::new(ask, security, cx));
+        self._password_dialog_sub = Some(cx.subscribe(&dialog, |this: &mut Self, _, ev: &PasswordDialogEvent, cx| {
+            if let PasswordDialogEvent::Done(line) = ev {
+                this.state.status = Status::Ok((*line).into());
+            }
+            this.password_dialog = None;
+            this._password_dialog_sub = None;
+            this.pending_focus = Some(this.focus.clone());
+            cx.notify();
+        }));
+        self.pending_focus = Some(dialog.read(cx).first_field(cx));
+        self.password_dialog = Some(dialog);
+        cx.notify();
     }
 
     fn ask_folder(&mut self, ask: FolderAsk, cx: &mut Context<Self>) {
@@ -3419,6 +3456,21 @@ impl Render for MailView {
                         .child(dialog),
                 )
             })
+            .when_some(self.password_dialog.clone(), |d, dialog| {
+                d.child(
+                    div()
+                        .id("password-dialog-overlay")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_4()
+                        .bg(gpui::hsla(0., 0., 0., 0.55))
+                        .child(dialog),
+                )
+            })
             .when_some(self.settings_view.clone(), |d, view| {
                 d.child(
                     div()
@@ -3544,6 +3596,7 @@ mod tests {
             cx.bind_keys(crate::textarea::key_bindings());
             cx.bind_keys(crate::settings_view::key_bindings());
             cx.bind_keys(crate::folder_dialog::key_bindings());
+            cx.bind_keys(crate::lock::key_bindings());
             cx.bind_keys(crate::contacts_view::key_bindings());
         });
         let (view, cx) =
