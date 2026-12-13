@@ -119,6 +119,8 @@ enum MenuItem {
     DeleteFolder(FolderId),
     SyncAccount(AccountId),
     AccountSettings(AccountId),
+    /// One place up (-1) or down (+1) in the folder list.
+    StepFolder(FolderId, isize),
 }
 const TITLE_BAR_H: f32 = 36.0;
 const STATUS_BAR_H: f32 = 24.0;
@@ -475,6 +477,10 @@ impl MailView {
         });
         let mut state = MailState::new(store.clone());
         state.collapsed = layout.collapsed.clone();
+        if layout.order != state.order {
+            state.order = layout.order.clone();
+            state.reload();
+        }
         Self {
             state,
             engine,
@@ -828,9 +834,15 @@ impl MailView {
         self.move_menu = false;
         let (settings, fonts) = (self.settings.clone(), crate::settings_view::fonts_to_offer(cx));
         let trusted = self.state.store().picture_sender_count().unwrap_or(0);
-        let view = cx.new(|cx| SettingsView::new(settings, fonts, trusted, cx));
+        let own_folder_order = !self.state.order.folders.is_empty();
+        let view = cx.new(|cx| {
+            let mut view = SettingsView::new(settings, fonts, trusted, cx);
+            view.own_folder_order = own_folder_order;
+            view
+        });
         self._settings_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &SettingsEvent, cx| match ev {
             SettingsEvent::Changed(new) => this.apply_settings(new.clone(), cx),
+            SettingsEvent::StandardFolderOrder => this.reset_folder_order(cx),
             SettingsEvent::ForgetPictureSenders => {
                 match this.state.store().forget_picture_senders() {
                     Ok(n) => tracing::info!(senders = n, "always-show-pictures list emptied"),
@@ -1182,6 +1194,12 @@ impl MailView {
                     items.push((MenuItem::RenameFolder(id), "menu-rename-folder", "Rename…"));
                     items.push((MenuItem::DeleteFolder(id), "menu-delete-folder", "Delete…"));
                 }
+                if self.state.can_step_folder(id, -1) {
+                    items.push((MenuItem::StepFolder(id, -1), "menu-folder-up", "Move up"));
+                }
+                if self.state.can_step_folder(id, 1) {
+                    items.push((MenuItem::StepFolder(id, 1), "menu-folder-down", "Move down"));
+                }
             }
             MenuAbout::Account(id) => {
                 items.push((MenuItem::NewFolder(id, None), "menu-new-folder", "New folder…"));
@@ -1205,6 +1223,7 @@ impl MailView {
             MenuItem::Move => self.move_menu = true,
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
             MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
+            MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
             MenuItem::NewFolder(account, parent) => {
                 let parent = parent.and_then(|id| self.state.folder(id)).map(|f| (f.id, f.display_name()));
                 self.ask_folder(FolderAsk::New { account, parent }, cx);
@@ -4364,6 +4383,95 @@ mod tests {
         assert!(view.read_with(cx, |v, _| v.form.is_none()));
         click(cx, "account-settings-2");
         assert!(view.read_with(cx, |v, _| v.form.is_some()));
+    }
+
+    /// The folders of the first account as they stand in the folder list.
+    fn folder_paths(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Vec<String> {
+        view.read_with(cx, |v, _| v.state.accounts[0].folders.iter().map(|f| f.path.clone()).collect())
+    }
+
+    fn drag(cx: &mut VisualTestContext, from: &'static str, to: &'static str) {
+        let (start, end) = (center(cx, from), center(cx, to));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(gpui::point(start.x + px(4.), start.y + px(6.)), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    /// Jeroen, Dec 2026: "we also need to be able to move around the order of which folders they are."
+    #[gpui::test]
+    fn a_folder_dragged_onto_one_next_to_it_takes_that_place_and_that_is_remembered(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("layout.json");
+        let (view, rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
+        rec.take();
+        assert_eq!(folder_paths(&view, cx), ["INBOX", "INBOX/Jobs", "INBOX/Jobs/Old", "Sent", "Trash"]);
+
+        // Trash up onto the Inbox: Trash is first, the Inbox keeps its subfolders under it.
+        drag(cx, "folder-Trash", "folder-INBOX");
+        assert_eq!(folder_paths(&view, cx), ["Trash", "INBOX", "INBOX/Jobs", "INBOX/Jobs/Old", "Sent"]);
+        let top = |cx: &mut VisualTestContext, s: &'static str| f32::from(cx.debug_bounds(s).unwrap().top());
+        assert!(top(cx, "folder-Trash") < top(cx, "folder-INBOX"), "and it is drawn that way");
+        // The Inbox down onto Sent: it lands behind Sent.
+        drag(cx, "folder-INBOX", "folder-Sent");
+        assert_eq!(folder_paths(&view, cx), ["Trash", "Sent", "INBOX", "INBOX/Jobs", "INBOX/Jobs/Old"]);
+
+        // Onto a folder that sits somewhere else nothing happens: that would be moving it on the server.
+        drag(cx, "folder-Sent", "folder-INBOX/Jobs");
+        drag(cx, "folder-INBOX/Jobs", "folder-Work");
+        assert_eq!(folder_paths(&view, cx), ["Trash", "Sent", "INBOX", "INBOX/Jobs", "INBOX/Jobs/Old"]);
+        let selected = view
+            .read_with(cx, |v, _| v.state.selected_folder.and_then(|id| v.state.folder(id)).map(|f| f.path.clone()));
+        assert_eq!(selected.as_deref(), Some("INBOX"), "dragging selects nothing");
+        assert!(rec.take().is_empty(), "the order is Rustle's own: nothing goes to the mail server");
+
+        // Written down at once, and a sync keeps it.
+        let saved = Layout::load(&file).order;
+        assert_eq!(
+            saved.folders.get("me@example.com\n").map(Vec::as_slice),
+            Some(&["Trash".to_string(), "Sent".into(), "INBOX".into()][..])
+        );
+        let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+        rec.events.try_send(Event::SyncFinished { account, report: Default::default() }).unwrap();
+        cx.run_until_parked();
+        assert_eq!(folder_paths(&view, cx), ["Trash", "Sent", "INBOX", "INBOX/Jobs", "INBOX/Jobs/Old"]);
+    }
+
+    #[gpui::test]
+    fn the_folder_order_is_the_same_after_a_restart_and_settings_bring_the_standard_back(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("layout.json");
+        let mut layout = Layout::default();
+        layout.order.folders.insert("me@example.com\n".into(), vec!["Sent".into(), "Trash".into(), "INBOX".into()]);
+        layout.save(&file);
+        let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
+        assert_eq!(folder_paths(&view, cx), ["Sent", "Trash", "INBOX", "INBOX/Jobs", "INBOX/Jobs/Old"]);
+
+        open_settings_dialog(&view, cx);
+        assert!(cx.debug_bounds("folder-order-is-standard").is_none());
+        pick(cx, "folder-order-standard");
+        assert_eq!(folder_paths(&view, cx), ["INBOX", "INBOX/Jobs", "INBOX/Jobs/Old", "Sent", "Trash"]);
+        assert!(Layout::load(&file).order.folders.is_empty());
+        assert_eq!(drawn(cx, &["folder-order-standard", "folder-order-is-standard"]), ["folder-order-is-standard"]);
+    }
+
+    #[gpui::test]
+    fn right_click_moves_a_folder_one_place_up_or_down(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_folder_tree());
+        rec.take();
+        right_click(cx, "folder-INBOX");
+        assert_eq!(drawn(cx, &["menu-folder-up", "menu-folder-down"]), ["menu-folder-down"], "the first cannot go up");
+        pick(cx, "menu-folder-down");
+        assert_eq!(folder_paths(&view, cx), ["Sent", "INBOX", "INBOX/Jobs", "INBOX/Jobs/Old", "Trash"]);
+        right_click(cx, "folder-Trash");
+        assert_eq!(drawn(cx, &["menu-folder-up", "menu-folder-down"]), ["menu-folder-up"], "the last cannot go down");
+        pick(cx, "menu-folder-up");
+        assert_eq!(folder_paths(&view, cx), ["Sent", "Trash", "INBOX", "INBOX/Jobs", "INBOX/Jobs/Old"]);
+        // The only folder inside another has nowhere to go.
+        right_click(cx, "folder-INBOX/Jobs");
+        assert!(drawn(cx, &["menu-folder-up", "menu-folder-down"]).is_empty());
+        assert!(rec.take().is_empty());
     }
 
     /// Jeroen, Dec 2026: "I see that they are syncing, but I think most of them are duplicates."
