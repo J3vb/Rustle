@@ -112,7 +112,8 @@ impl ImapConnection {
     }
 
     /// Like [`connect`](Self::connect), with a chosen limit on how long the server may stay silent.
-    #[instrument(skip(creds, io_timeout), fields(host = %server.host, port = server.port))]
+    // Not in the span: the user name (an address) and the whole server config; host and port say enough.
+    #[instrument(skip(server, username, creds, io_timeout), fields(host = %server.host, port = server.port))]
     pub async fn connect_with_timeout(
         server: &ServerConfig,
         username: &str,
@@ -143,7 +144,10 @@ impl ImapConnection {
             port: server.port,
             source,
         })?;
-        debug!(greeting = ?greeting.as_ref().map(|g| format!("{:?}", g.parsed())), "server greeting");
+        // The text of a greeting can hold the user's own IP address (Gmail does that), so it
+        // is only written when someone asks for trace logs.
+        debug!(got_one = greeting.is_some(), "server greeting");
+        tracing::trace!(greeting = ?greeting.as_ref().map(|g| format!("{:?}", g.parsed())), "server greeting text");
 
         let session = match creds {
             Credentials::Password(pw) => client.login(username, pw).await.map_err(|(e, _)| login_error(e))?,
