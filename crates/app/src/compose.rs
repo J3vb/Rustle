@@ -14,7 +14,7 @@ use tracing::{debug, warn};
 
 use crate::account_form::button;
 use crate::compose_logic::{
-    ComposeKind, Seed, Typed, complete, swap_signature, to_draft, with_signature, worth_suggesting,
+    ComposeKind, Seed, Typed, complete, mentions_attachment, swap_signature, to_draft, with_signature, worth_suggesting,
 };
 use crate::input::{Changed, TextInput};
 use crate::rich::{Mark, Spans};
@@ -25,6 +25,9 @@ actions!(
     compose,
     [SendMessage, CloseCompose, DiscardMessage, NextField, PrevField, SuggestDown, SuggestUp, AcceptSuggestion]
 );
+
+pub const FORGOT_ATTACHMENT: &str =
+    "You mention an attachment, but nothing is attached. Press Send again to send anyway.";
 
 /// How long after the last change a draft is saved.
 pub const AUTOSAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -83,6 +86,8 @@ pub struct ComposeView {
     pub busy: bool,
     pub error: Option<String>,
     confirm_discard: bool,
+    /// Send was pressed once while the text speaks of a file that isn't attached.
+    warned_attachment: bool,
     /// Where address suggestions come from and drafts go; none in some tests.
     store: Option<Store>,
     /// The saved draft of this message, once there is one.
@@ -205,6 +210,7 @@ impl ComposeView {
             busy: false,
             error: None,
             confirm_discard: false,
+            warned_attachment: false,
             store: None,
             draft_id: None,
             save_round: 0,
@@ -527,6 +533,9 @@ impl ComposeView {
             }
         }
         debug!(files = self.files.len(), "attachments changed");
+        if self.error.as_deref() == Some(FORGOT_ATTACHMENT) && !self.files.is_empty() {
+            self.error = None;
+        }
         self.touched(cx);
     }
 
@@ -616,7 +625,13 @@ impl ComposeView {
         let Some(sender) = self.sender().cloned() else {
             return self.set_error("Add an account first.".into(), cx);
         };
-        match to_draft(&self.seed, &self.typed(cx)) {
+        let typed = self.typed(cx);
+        match to_draft(&self.seed, &typed) {
+            Ok(_) if self.forgot_attachment(&typed) => {
+                self.warned_attachment = true;
+                debug!("send held: the text mentions an attachment and none is added");
+                self.set_error(FORGOT_ATTACHMENT.into(), cx);
+            }
             Ok(mut draft) => {
                 draft.files = self.files.iter().map(|(p, _)| p.clone()).collect();
                 self.busy = true;
@@ -627,6 +642,14 @@ impl ComposeView {
             }
             Err(e) => self.set_error(e, cx),
         }
+    }
+
+    /// The text speaks of an attachment, nothing is attached and the user wasn't told yet.
+    fn forgot_attachment(&self, typed: &Typed) -> bool {
+        !self.warned_attachment
+            && self.files.is_empty()
+            && self.seed.attachment_names.is_empty()
+            && mentions_attachment(&typed.subject, &typed.body, &self.tail)
     }
 
     /// Esc: close the screen. What was typed is kept as a draft.

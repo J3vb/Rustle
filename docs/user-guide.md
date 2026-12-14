@@ -103,6 +103,8 @@ The **Spam** button moves the selected messages to the Junk folder. Inside Junk 
 
 A 📎 in the list marks mail with a file attached. Click a file in the open message to save it to Downloads and open it; **Save as…** next to the name lets you pick the place and the name, and does not open it.
 
+Forgot to attach? When your text says "attached", "bijlage", "pièce jointe" or similar and nothing is attached, the first **Send** stops and says so. Press **Send** again to send it anyway. Words in the quoted mail and in your signature don't count.
+
 ## Original look and clean view
 
 A mail that was made as a web page (most newsletters, order confirmations and invoices) is shown the way its sender made it: its layout, colours, tables and pictures, on a light card under the header. The card scrolls by itself; the subject and the buttons stay at the top.

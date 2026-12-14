@@ -293,6 +293,39 @@ pub fn to_draft(seed: &Seed, typed: &Typed) -> Result<OutgoingDraft, String> {
     })
 }
 
+/// Words that say a file comes with the mail, in English, Dutch, French and German.
+const ATTACHMENT_WORDS: &[&str] = &[
+    "attach",
+    "enclosed",
+    "bijlage",
+    "bijgevoegd",
+    "bijgevoegde",
+    "pièce jointe",
+    "pièces jointes",
+    "ci-joint",
+    "ci-jointe",
+    "en annexe",
+    "anhang",
+    "angehängt",
+    "beigefügt",
+];
+
+/// Whether the text the user wrote speaks of an attachment. The quoted or
+/// forwarded mail (`tail`), quote lines and the signature don't count.
+pub fn mentions_attachment(subject: &str, body: &str, tail: &str) -> bool {
+    let own = match body.find(tail).filter(|_| !tail.trim().is_empty()) {
+        Some(at) => &body[..at],
+        None => body,
+    };
+    let own = own.split("\n-- \n").next().unwrap_or(own);
+    let text: String = std::iter::once(subject)
+        .chain(own.lines().filter(|l| !l.trim_start().starts_with('>')))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_lowercase();
+    ATTACHMENT_WORDS.iter().any(|w| text.contains(w))
+}
+
 /// Where the address being typed starts: after the last comma or semicolon
 /// that is not inside quotes.
 fn term_start(text: &str) -> usize {
@@ -547,5 +580,19 @@ mod tests {
         assert_eq!(worth_suggesting("an", vec![ann.clone(), anna.clone()]).len(), 2);
         assert_eq!(worth_suggesting("Ann <ann@example.net>, an", vec![ann.clone(), anna.clone()]), vec![anna]);
         assert!(worth_suggesting("ann@example.net", vec![ann]).is_empty(), "typed in full already");
+    }
+
+    #[test]
+    fn a_mentioned_attachment_is_noticed_in_own_text_only() {
+        assert!(mentions_attachment("", "Hi,\n\nSee the attached file.", ""));
+        assert!(mentions_attachment("Factuur in bijlage", "", ""));
+        assert!(mentions_attachment("", "Voici la PIÈCE JOINTE.", ""));
+        assert!(!mentions_attachment("Lunch?", "Shall we eat at noon?", ""));
+        // The quoted mail, quote lines and the signature are not the user's words.
+        let tail = "\n\nOn Monday Ann wrote:\n> see attachment";
+        assert!(!mentions_attachment("Re: plan", &format!("Thanks!{tail}"), tail));
+        assert!(!mentions_attachment("", "Fine.\n> the attached plan", ""));
+        assert!(!mentions_attachment("", "Fine.\n\n-- \nAttached Ltd.", ""));
+        assert!(mentions_attachment("", &format!("New version attached.{tail}"), tail));
     }
 }

@@ -8171,5 +8171,6 @@ mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
     }
 
+    mod compose;
     mod web;
 }
