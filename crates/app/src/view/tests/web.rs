@@ -341,6 +341,10 @@ fn the_page_follows_the_text_size_and_works_in_a_mail_window(cx: &mut TestAppCon
     });
     cx.run_until_parked();
     assert_eq!(seen.borrow().zoom, 18. / 16.);
+    cx.simulate_keystrokes("ctrl-=");
+    assert_eq!(seen.borrow().zoom, f64::from(18. / 16. * 1.1_f32), "the mail zoom comes on top");
+    cx.simulate_keystrokes("ctrl-0");
+    assert_eq!(seen.borrow().zoom, 18. / 16.);
 
     double_click(cx, "message-0");
     let mut windows = own_windows(&view, cx);

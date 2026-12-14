@@ -123,7 +123,7 @@ impl MailView {
         };
         let shown = {
             let mut pane = pane.borrow_mut();
-            pane.set_zoom(f64::from(self.text_scale()));
+            pane.set_zoom(f64::from(self.text_scale() * self.zoom.factor()));
             let shown = pane.show(&page);
             if shown.is_err() || self.page_is_covered(id) {
                 pane.hide();

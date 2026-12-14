@@ -51,6 +51,7 @@ mod reminders;
 mod sidebar;
 mod web;
 mod window_place;
+mod zoom;
 
 pub use web::WebMaker;
 
@@ -91,7 +92,10 @@ actions!(
         ShowCalendar,
         ShowContacts,
         NextUnread,
-        ShowKeys
+        ShowKeys,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset
     ]
 );
 
@@ -178,6 +182,10 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-/", ShowKeys, letters),
         KeyBinding::new("?", ShowKeys, letters),
         KeyBinding::new("f1", ShowKeys, ctx),
+        KeyBinding::new("ctrl-=", ZoomIn, ctx),
+        KeyBinding::new("ctrl-+", ZoomIn, ctx),
+        KeyBinding::new("ctrl--", ZoomOut, ctx),
+        KeyBinding::new("ctrl-0", ZoomReset, ctx),
         KeyBinding::new("ctrl-n", NewMessage, ctx),
         KeyBinding::new("ctrl-r", Reply, ctx),
         KeyBinding::new("ctrl-shift-r", ReplyAll, ctx),
@@ -393,6 +401,8 @@ pub struct MailView {
     notices_open: bool,
     /// The list of keys (`?`) is shown.
     keys_open: bool,
+    /// How big the open mail is drawn (Ctrl and + / -).
+    zoom: zoom::MailZoom,
     folder_dialog: Option<Entity<FolderDialog>>,
     _folder_dialog_sub: Option<Subscription>,
     /// The database key and where it is kept; `None` in the demo.
@@ -535,6 +545,7 @@ impl MailView {
             menu: None,
             notices_open: false,
             keys_open: false,
+            zoom: zoom::MailZoom::default(),
             folder_dialog: None,
             _folder_dialog_sub: None,
             security: None,
@@ -2457,13 +2468,15 @@ impl MailView {
     }
 
     fn render_body_text(&self, id: MessageId, body: &MessageBody, cx: &mut Context<Self>) -> impl IntoElement {
+        let z = self.zoom.factor();
         let mut col = div()
             .flex()
             .flex_col()
-            .max_w(scaled(760.))
-            .text_sm()
+            .max_w(scaled(760. * z))
+            .text_size(zoom::mail_text(z))
             .text_color(Theme::text())
             .debug_selector(|| "body".into())
+            .on_scroll(cx.listener(Self::zoom_by_wheel))
             .children(self.render_invite(id, body, cx));
         if !body.attachments.is_empty() {
             let mut chips = div().flex().flex_wrap().gap_2().pb_3();
@@ -2791,7 +2804,7 @@ impl MailView {
         let content: gpui::AnyElement = if let Some(image) = &line.image {
             self.render_picture(ix, image, cx)
         } else if line.is_blank() {
-            div().h(px(10.)).into_any_element()
+            div().h(zoom::blank_line(self.zoom.factor())).into_any_element()
         } else {
             let marked = sel.and_then(|s| s.in_line(ix, line.spans.iter().map(|s| s.text.len()).sum()));
             let mut text = String::new();
@@ -2835,11 +2848,16 @@ impl MailView {
                 }
             });
             let tracked = TrackedText { inner: interactive, line: ix, layout, seen: self.body_layouts.clone() };
-            let line_px = self.settings.line_spacing.line_px();
+            let z = self.zoom.factor();
+            let line_px = self.settings.line_spacing.line_px() * z;
             let row = div().min_h(scaled(line_px)).line_height(scaled(line_px)).child(tracked);
             if line.heading {
                 // Padding, not a margin: line heights must add up (see `body_window`).
-                row.text_base().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).pt_1().into_any_element()
+                row.text_size(gpui::rems(z))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Theme::bright())
+                    .pt_1()
+                    .into_any_element()
             } else {
                 row.into_any_element()
             }
@@ -3434,6 +3452,9 @@ impl Render for MailView {
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::next_unread))
             .on_action(cx.listener(Self::show_keys))
+            .on_action(cx.listener(Self::zoom_in))
+            .on_action(cx.listener(Self::zoom_out))
+            .on_action(cx.listener(Self::zoom_reset))
             .on_action(cx.listener(Self::select_prev))
             .on_action(cx.listener(Self::open_thread))
             .on_action(cx.listener(Self::close_thread))
@@ -7710,6 +7731,49 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(writing(&view, cx), 20.);
+    }
+
+    /// Ctrl and + / - / 0 (or Ctrl and the wheel over the text) zoom the open mail only.
+    #[gpui::test]
+    fn zoom_keys_and_ctrl_wheel_make_only_the_mail_bigger(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
+        let line_height = |view: &gpui::Entity<MailView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, _| f32::from(v.body_layouts.borrow()[0].1.line_height()))
+        };
+        let row = height(cx, "message-0");
+        assert_eq!(line_height(&view, cx), 20.);
+
+        cx.simulate_keystrokes("ctrl-=");
+        assert_eq!(line_height(&view, cx), 22.);
+        cx.simulate_keystrokes("ctrl-+");
+        assert_eq!(line_height(&view, cx), 24.);
+        assert_eq!(height(cx, "message-0"), row, "the list stays as it was");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.status, Status::Ok("Mail zoom 120%. Ctrl+0 sets it back.".into()))
+        });
+        cx.simulate_keystrokes("ctrl-- ctrl-- ctrl--");
+        assert_eq!(line_height(&view, cx), 18.);
+        cx.simulate_keystrokes("ctrl-0");
+        assert_eq!(line_height(&view, cx), 20.);
+
+        let body = cx.debug_bounds("body").expect("mail text drawn");
+        let wheel = |cx: &mut VisualTestContext, control: bool| {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: body.center(),
+                delta: gpui::ScrollDelta::Lines(gpui::point(0., 1.)),
+                modifiers: gpui::Modifiers { control, ..Default::default() },
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        };
+        wheel(cx, false);
+        assert_eq!(line_height(&view, cx), 20., "the wheel alone only scrolls");
+        wheel(cx, true);
+        assert_eq!(line_height(&view, cx), 22.);
+        // The zoom stays for the next mail.
+        cx.simulate_keystrokes("j");
+        view.read_with(cx, |v, _| assert_eq!(v.zoom.percent(), 110));
     }
 
     #[gpui::test]

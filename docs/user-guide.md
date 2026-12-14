@@ -42,6 +42,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Shift+U | mark every message in the folder as read (also the **Mark all read** button above the list) |
 | F | flag / unflag (all selected messages) |
 | Ctrl+C | copy text from the open message: drag with the mouse to mark text first (double-click marks a word, triple-click a line, Shift+click extends). With nothing marked it copies the whole message. |
+| Ctrl and + / - (or Ctrl + mouse wheel over the text) | make the open mail bigger or smaller. It stays for the next mail until you close Rustle. Ctrl+0 sets it back. |
 | Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good (asks first) |
 | A | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
@@ -127,7 +128,7 @@ Good to know:
 - A mail that is plain text has no switch: there is only one way to show it.
 - The page can do nothing by itself. Scripts are taken out, it cannot load anything from the internet, and a click on a link goes to Rustle, which opens it in your browser.
 - Pictures from the web follow the same rule as in the clean view (see below). Tracking pixels are never loaded.
-- The page follows the text size of the window. Your font and line spacing only count in the clean view.
+- The page follows the text size of the window and the mail zoom (Ctrl and + / -). Your font and line spacing only count in the clean view.
 - After a click inside the page, the keys (Delete, arrows, R) work again once you click in the message list.
 - While a menu or a window like Settings is open, the card is empty for that moment.
 - The original look uses the web view that comes with Windows (WebView2). If it is missing, Rustle says so above the mail and shows the clean view.
