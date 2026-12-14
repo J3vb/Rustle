@@ -290,6 +290,7 @@ pub fn to_draft(seed: &Seed, typed: &Typed) -> Result<OutgoingDraft, String> {
         attachments_from: seed.attachments_from,
         files: Vec::new(),
         calendar: None,
+        send_at: None,
     })
 }
 
@@ -335,6 +336,75 @@ pub fn mentions_attachment(subject: &str, body: &str, tail: &str) -> bool {
         .join("\n")
         .to_lowercase();
     ATTACHMENT_WORDS.iter().any(|w| text.contains(w))
+}
+/// A moment in Unix milliseconds as the user reads it: "Mon 21 Dec 08:00".
+pub fn local_time(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| d.with_timezone(&chrono::Local).format("%a %d %b %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+/// The quick choices of "Send later", from `now`: in an hour, tomorrow at 8, next Monday at 8.
+pub fn later_choices<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>) -> Vec<(&'static str, chrono::DateTime<Tz>)> {
+    use chrono::{Datelike, Duration, NaiveTime};
+    let tz = now.timezone();
+    let at_eight = |days: i64| {
+        let day = now.date_naive() + Duration::days(days);
+        day.and_time(NaiveTime::from_hms_opt(8, 0, 0).unwrap_or_default()).and_local_timezone(tz.clone()).earliest()
+    };
+    let to_monday = 7 - i64::from(now.weekday().num_days_from_monday());
+    let mut out = vec![("In 1 hour", now.clone() + Duration::hours(1))];
+    out.extend(at_eight(1).map(|t| ("Tomorrow 08:00", t)));
+    out.extend(at_eight(to_monday).map(|t| ("Monday 08:00", t)));
+    out
+}
+
+/// A time typed for "Send later": `2026-12-24 08:30`, `24-12-2026 08:30`, `24/12 8:30`, or only `14:00`
+/// (today, or tomorrow when that has passed). It must be in the future and at most a year ahead.
+pub fn parse_send_time<Tz: chrono::TimeZone>(
+    text: &str,
+    now: &chrono::DateTime<Tz>,
+) -> Result<chrono::DateTime<Tz>, String> {
+    use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
+    let text = text.trim();
+    let bad = || format!("\"{text}\" is not a time. Type it like 2026-12-24 08:30 or 14:00.");
+    let tz = now.timezone();
+    let local_now = now.naive_local();
+    let time_of = |t: &str| NaiveTime::parse_from_str(t, "%H:%M").or_else(|_| NaiveTime::parse_from_str(t, "%H.%M"));
+    let when: NaiveDateTime = match text.split_once(' ') {
+        None => {
+            let time = time_of(text).map_err(|_| bad())?;
+            let today = local_now.date().and_time(time);
+            if today > local_now { today } else { today + Duration::days(1) }
+        }
+        Some((date, time)) => {
+            let time = time_of(time.trim()).map_err(|_| bad())?;
+            let date = ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"]
+                .iter()
+                .find_map(|f| NaiveDate::parse_from_str(date, f).ok())
+                .or_else(|| {
+                    // Day and month only: this year, or next year when that date has passed.
+                    let (d, m) = date.split_once('/').or_else(|| date.split_once('-'))?;
+                    let (d, m) = (d.parse().ok()?, m.parse().ok()?);
+                    let this_year = NaiveDate::from_ymd_opt(local_now.year(), m, d)?;
+                    if this_year.and_time(time) > local_now {
+                        Some(this_year)
+                    } else {
+                        NaiveDate::from_ymd_opt(local_now.year() + 1, m, d)
+                    }
+                })
+                .ok_or_else(bad)?;
+            date.and_time(time)
+        }
+    };
+    let when = when.and_local_timezone(tz).earliest().ok_or_else(bad)?;
+    if when <= *now {
+        return Err("That time has passed. Pick a time later than now.".into());
+    }
+    if when > now.clone() + Duration::days(366) {
+        return Err("Pick a time within a year.".into());
+    }
+    Ok(when)
 }
 
 /// Where the address being typed starts: after the last comma or semicolon
@@ -609,5 +679,35 @@ mod tests {
         let fwd = format!("FYI\n\n{FORWARD_LINE}\nSubject: plan\n\nThe plan is attached.");
         assert!(!mentions_attachment("Fwd: plan", &fwd, "something else"));
         assert!(!mentions_attachment("", "-- \nAttached Ltd.", ""));
+    }
+
+    #[test]
+    fn send_later_choices_and_typed_times() {
+        use chrono::{TimeZone, Utc};
+        // Wednesday 16 December 2026, 17:20.
+        let now = Utc.with_ymd_and_hms(2026, 12, 16, 17, 20, 0).unwrap();
+        let at = |y, mo, d, h, mi| Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap();
+        let choices = later_choices(&now);
+        assert_eq!(
+            choices,
+            vec![
+                ("In 1 hour", at(2026, 12, 16, 18, 20)),
+                ("Tomorrow 08:00", at(2026, 12, 17, 8, 0)),
+                ("Monday 08:00", at(2026, 12, 21, 8, 0)),
+            ]
+        );
+        assert_eq!(parse_send_time("2026-12-24 08:30", &now), Ok(at(2026, 12, 24, 8, 30)));
+        assert_eq!(parse_send_time(" 24-12-2026 8:30 ", &now), Ok(at(2026, 12, 24, 8, 30)));
+        assert_eq!(parse_send_time("24/12 08.30", &now), Ok(at(2026, 12, 24, 8, 30)));
+        assert_eq!(parse_send_time("1/1 09:00", &now), Ok(at(2027, 1, 1, 9, 0)), "next year");
+        assert_eq!(parse_send_time("18:00", &now), Ok(at(2026, 12, 16, 18, 0)), "later today");
+        assert_eq!(parse_send_time("08:00", &now), Ok(at(2026, 12, 17, 8, 0)), "passed today: tomorrow");
+        assert!(parse_send_time("2026-12-01 08:00", &now).unwrap_err().contains("passed"));
+        assert!(parse_send_time("2028-12-01 08:00", &now).unwrap_err().contains("year"));
+        assert!(parse_send_time("soon", &now).unwrap_err().contains("not a time"));
+        assert!(parse_send_time("31/02 08:00", &now).is_err());
+        // On a Monday, "Monday" is next week's.
+        let monday = Utc.with_ymd_and_hms(2026, 12, 21, 9, 0, 0).unwrap();
+        assert_eq!(later_choices(&monday)[2].1, at(2026, 12, 28, 8, 0));
     }
 }

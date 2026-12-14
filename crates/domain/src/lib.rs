@@ -754,6 +754,8 @@ pub struct OutgoingDraft {
     /// The answer to a meeting invitation, sent next to the text so the
     /// organizer's calendar program can read it.
     pub calendar: Option<CalendarPart>,
+    /// Send no earlier than this (Unix time in milliseconds); `None` sends right away.
+    pub send_at: Option<i64>,
 }
 
 /// Calendar text inside a mail, with what the receiver should do with it.
@@ -816,6 +818,8 @@ pub struct OutboxItem {
     pub last_error: Option<String>,
     /// Unix time of the next try (for `Waiting`).
     pub next_try_at: i64,
+    /// Not sent before this time (Unix milliseconds); 0 when it was not sent for later.
+    pub send_at: i64,
     pub created_at: i64,
 }
 

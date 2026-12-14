@@ -14,7 +14,8 @@ use tracing::{debug, warn};
 
 use crate::account_form::button;
 use crate::compose_logic::{
-    ComposeKind, Seed, Typed, complete, mentions_attachment, swap_signature, to_draft, with_signature, worth_suggesting,
+    ComposeKind, Seed, Typed, complete, later_choices, mentions_attachment, parse_send_time, swap_signature, to_draft,
+    with_signature, worth_suggesting,
 };
 use crate::input::{Changed, TextInput};
 use crate::rich::{Mark, Spans};
@@ -86,6 +87,8 @@ pub struct ComposeView {
     pub busy: bool,
     pub error: Option<String>,
     confirm_discard: bool,
+    /// "Send later": the time typed in its box, shown while the choices are open.
+    later: Option<Entity<TextInput>>,
     /// Send was pressed once while the text speaks of a file that isn't attached.
     warned_attachment: bool,
     /// Where address suggestions come from and drafts go; none in some tests.
@@ -211,6 +214,7 @@ impl ComposeView {
             error: None,
             confirm_discard: false,
             warned_attachment: false,
+            later: None,
             store: None,
             draft_id: None,
             save_round: 0,
@@ -366,6 +370,10 @@ impl ComposeView {
 
     fn accept(&mut self, _: &AcceptSuggestion, window: &mut Window, cx: &mut Context<Self>) {
         if self.suggestions.is_empty() {
+            // Enter in the "Send later" box schedules.
+            if self.later.as_ref().is_some_and(|l| l.read(cx).focus_handle(cx).is_focused(window)) {
+                return self.schedule_typed(cx);
+            }
             return cx.propagate();
         }
         self.accept_suggestion(self.suggest_ix, window, cx);
@@ -621,6 +629,32 @@ impl ComposeView {
     }
 
     pub fn send(&mut self, _: &SendMessage, _: &mut Window, cx: &mut Context<Self>) {
+        self.send_at(None, cx);
+    }
+
+    /// The "Send later" button: show the choices, or hide them again.
+    pub fn toggle_later(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.later.take().is_none() {
+            let input = cx.new(|cx| TextInput::new("2026-12-24 08:30, or 14:00", 7, cx));
+            let focus = input.read(cx).focus_handle(cx);
+            self.later = Some(input);
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// "Schedule": send at the time typed in the box.
+    pub fn schedule_typed(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = &self.later else { return };
+        let text = input.read(cx).text().to_string();
+        match parse_send_time(&text, &chrono::Local::now()) {
+            Ok(at) => self.send_at(Some(at.timestamp_millis()), cx),
+            Err(e) => self.set_error(e, cx),
+        }
+    }
+
+    /// Put the message in the outbox, to go out now or at `at` (Unix milliseconds).
+    pub fn send_at(&mut self, at: Option<i64>, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -636,6 +670,10 @@ impl ComposeView {
             }
             Ok(mut draft) => {
                 draft.files = self.files.iter().map(|(p, _)| p.clone()).collect();
+                draft.send_at = at;
+                if at.is_some() {
+                    debug!("message sent for later");
+                }
                 self.busy = true;
                 self.error = None;
                 let source = Some(Box::new(self.content(cx)));
@@ -871,6 +909,12 @@ impl Render for ComposeView {
             )
             .child(div().font_family(Theme::mono_family()).text_xs().text_color(Theme::muted()).child("Ctrl+Enter"))
             .child(
+                button("compose-later", "Send later", false)
+                    .debug_selector(|| "compose-later".into())
+                    .when(self.later.is_some(), |d| d.bg(Theme::selected()))
+                    .on_click(cx.listener(|t, _, w, cx| t.toggle_later(w, cx))),
+            )
+            .child(
                 button("compose-attach", "Attach file", false)
                     .debug_selector(|| "compose-attach".into())
                     .on_click(cx.listener(|t, _, _, cx| t.pick_files(cx))),
@@ -944,6 +988,7 @@ impl Render for ComposeView {
                     ),
             )
             .child(fields)
+            .children(self.render_later(cx))
             .child(self.render_format_bar(cx))
             .child(
                 div()
@@ -956,6 +1001,42 @@ impl Render for ComposeView {
                     .child(self.body.clone()),
             )
             .child(footer)
+    }
+}
+
+const LATER_IDS: [&str; 3] = ["compose-later-0", "compose-later-1", "compose-later-2"];
+
+impl ComposeView {
+    /// The "Send later" row: quick choices and a box for a time of your own.
+    fn render_later(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let input = self.later.clone()?;
+        let mut row = div()
+            .debug_selector(|| "compose-later-row".into())
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px(px(20.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(Theme::border())
+            .child(div().text_xs().text_color(Theme::muted()).child("Send at"));
+        for (id, (label, at)) in LATER_IDS.into_iter().zip(later_choices(&chrono::Local::now())) {
+            let ms = at.timestamp_millis();
+            row = row.child(
+                button(id, label, false)
+                    .debug_selector(move || id.into())
+                    .on_click(cx.listener(move |t, _, _, cx| t.send_at(Some(ms), cx))),
+            );
+        }
+        Some(
+            row.child(div().w(scaled(200.)).child(input)).child(
+                button("compose-later-go", "Schedule", true)
+                    .debug_selector(|| "compose-later-go".into())
+                    .on_click(cx.listener(|t, _, _, cx| t.schedule_typed(cx))),
+            ),
+        )
     }
 }
 

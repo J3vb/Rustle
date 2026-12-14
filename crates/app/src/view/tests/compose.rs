@@ -100,3 +100,71 @@ fn a_change_after_the_warning_checks_again(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-enter");
     assert!(rec.take().is_empty(), "warned again");
 }
+
+/// Feature list: "Send later at a set time".
+#[gpui::test]
+fn send_later_puts_a_time_on_the_message(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    let compose = compose_of(&view, cx).unwrap();
+    compose.update(cx, |c, cx| c.set_body_for_test("See you.", cx));
+    let later = center(cx, "compose-later");
+    cx.simulate_click(later, Modifiers::none());
+    assert!(cx.debug_bounds("compose-later-row").is_some());
+
+    // A typed time that is wrong says so and sends nothing.
+    cx.simulate_input("yesterday");
+    cx.simulate_keystrokes("enter");
+    assert!(rec.take().is_empty());
+    assert!(compose.read_with(cx, |c, _| c.error.clone()).unwrap().contains("not a time"));
+
+    // "Tomorrow 08:00".
+    let before = chrono::Utc::now().timestamp_millis();
+    let tomorrow = center(cx, "compose-later-1");
+    cx.simulate_click(tomorrow, Modifiers::none());
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => {
+            let at = draft.send_at.expect("a time");
+            assert!(at > before + 60_000 && at < before + 2 * 86_400_000, "{at}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[gpui::test]
+fn a_typed_time_schedules_with_enter(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    let compose = compose_of(&view, cx).unwrap();
+    compose.update(cx, |c, cx| c.set_body_for_test("See you.", cx));
+    let later = center(cx, "compose-later");
+    cx.simulate_click(later, Modifiers::none());
+    let day = chrono::Local::now().date_naive() + chrono::Duration::days(30);
+    cx.simulate_input(&format!("{} 09:15", day.format("%Y-%m-%d")));
+    cx.simulate_keystrokes("enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => {
+            let at = chrono::DateTime::from_timestamp_millis(draft.send_at.unwrap()).unwrap();
+            assert_eq!(
+                at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string(),
+                format!("{} 09:15", day.format("%Y-%m-%d"))
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // The status line says when it goes.
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    let store = view.read_with(cx, |v, _| v.state.store().clone());
+    let draft = rustle_domain::OutgoingDraft {
+        to: vec!["anna@example.be".into()],
+        send_at: Some(chrono::Utc::now().timestamp_millis() + 86_400_000),
+        ..Default::default()
+    };
+    let id = store.outbox_add(account, &draft, None).unwrap();
+    rec.events.try_send(Event::SendQueued { account, id }).unwrap();
+    cx.run_until_parked();
+    let status = view.read_with(cx, |v, _| format!("{:?}", v.state.status));
+    assert!(status.contains("In the Outbox, sends "), "{status}");
+}

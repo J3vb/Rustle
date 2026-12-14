@@ -1675,8 +1675,12 @@ impl MailState {
             Event::MessageSent { saved_copy, .. } => {
                 self.status = Status::Ok(if *saved_copy { "Sent, copy saved in Sent".into() } else { "Sent".into() });
             }
-            Event::SendQueued { .. } => {
-                self.status = Status::Ok("Sending…".into());
+            Event::SendQueued { id, .. } => {
+                let later = self.store.outbox_get(*id).ok().flatten().map(|i| i.send_at);
+                self.status = Status::Ok(match later.filter(|at| *at > chrono::Utc::now().timestamp_millis()) {
+                    Some(at) => format!("In the Outbox, sends {}", crate::compose_logic::local_time(at)),
+                    None => "Sending…".into(),
+                });
             }
             Event::OutboxChanged => {}
             Event::SendFailed { error, kept, .. } => {

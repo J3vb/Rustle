@@ -1577,3 +1577,32 @@ fn speed_check() {
     drop(Store::open(dir.path().join("enc.db"), &test_key()).unwrap());
     println!("open encrypted database: {} ms", t.elapsed().as_millis());
 }
+
+/// Feature list: "Send later at a set time".
+#[test]
+fn mail_sent_for_later_waits_for_its_time_and_send_now_cancels_the_wait() {
+    let (store, acc, _) = setup();
+    let later = rustle_domain::OutgoingDraft { send_at: Some(10_000), ..outgoing("Later") };
+    let id = store.outbox_add(acc, &later, None).unwrap();
+    let now = store.outbox_add(acc, &outgoing("Now"), None).unwrap();
+    assert_eq!(store.outbox_get(id).unwrap().unwrap().send_at, 10_000);
+    assert_eq!(store.outbox_due(9_999).unwrap().iter().map(|i| i.id).collect::<Vec<_>>(), [now]);
+    assert_eq!(store.outbox_next_due().unwrap(), Some(0));
+    assert!(store.outbox_claim(now).unwrap());
+    store.outbox_sent(now).unwrap();
+    assert_eq!(store.outbox_next_due().unwrap(), Some(10_000), "the worker sleeps until then");
+
+    // A working sync hurries waiting mail, but not mail that was sent for later.
+    store.outbox_hurry(acc, true).unwrap();
+    assert!(store.outbox_due(9_999).unwrap().is_empty());
+    // A failed try after its time waits for the retry, not for the old time.
+    assert!(store.outbox_claim(id).unwrap());
+    store.outbox_failed(id, rustle_domain::OutboxState::Waiting, "no connection", 20_000).unwrap();
+    assert!(store.outbox_due(15_000).unwrap().is_empty());
+    assert_eq!(store.outbox_due(20_000).unwrap().len(), 1);
+
+    // "Send now" goes at once.
+    store.outbox_failed(id, rustle_domain::OutboxState::Waiting, "no connection", 20_000).unwrap();
+    assert!(store.outbox_retry_now(id).unwrap());
+    assert_eq!(store.outbox_due(0).unwrap().len(), 1);
+}
