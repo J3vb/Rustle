@@ -21,7 +21,8 @@ pub struct InviteCard {
     pub guests: usize,
     /// The user can answer: it is an invitation and somebody else sent it.
     pub can_answer: bool,
-    /// Who the answer goes to, with the address: "Ann Peeters <ann@example.org>".
+    /// Who the answer goes to, address first (a name can be made to look
+    /// like another address): "ann@example.org (Ann Peeters)".
     pub organizer: Option<String>,
     pub event: VEvent,
 }
@@ -113,7 +114,7 @@ pub fn card(ics: &str, zone: &DisplayZone, my_email: &str) -> Option<InviteCard>
             if name.is_empty() || name.eq_ignore_ascii_case(&o.email) {
                 o.email.clone()
             } else {
-                format!("{name} <{}>", o.email)
+                format!("{} ({name})", o.email)
             }
         }),
         event,
@@ -211,7 +212,7 @@ pub(crate) mod tests {
     #[test]
     fn the_card_names_where_the_answer_goes_and_spots_a_different_sender() {
         let c = card(&invite_ics("REQUEST", ""), &BRUSSELS, "jo@example.org").unwrap();
-        assert_eq!(c.organizer.as_deref(), Some("Ann Peeters <ann@example.org>"));
+        assert_eq!(c.organizer.as_deref(), Some("ann@example.org (Ann Peeters)"));
         assert_eq!(sender_differs(&c, Some("Ann@Example.org")), None, "the organizer sent it herself");
         assert_eq!(sender_differs(&c, Some("ann@evil.example")).as_deref(), Some("ann@evil.example"));
         assert_eq!(sender_differs(&c, None).as_deref(), Some("(unknown)"));

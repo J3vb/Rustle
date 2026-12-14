@@ -16,6 +16,14 @@ fn an_invitation_from_someone_else_than_the_organizer_asks_before_answering(cx: 
     cx.simulate_click(accept, Modifiers::none());
     assert!(rec.take().is_empty(), "nothing is sent before the user agrees");
     assert!(cx.debug_bounds("invite-confirm").is_some());
+    cx.simulate_click(accept, Modifiers::none());
+    assert!(rec.take().is_empty(), "a second press (double-click) still only asks");
+
+    // Review: a calendar change empties the card's cache; the click still asks.
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    view.update(cx, |v, _| v.invite_sees(&rustle_engine::Event::CalendarSynced { account, changed: true }));
+    cx.simulate_click(accept, Modifiers::none());
+    assert!(rec.take().is_empty(), "an emptied cache does not let the answer through");
 
     let cancel = center(cx, "invite-cancel");
     cx.simulate_click(cancel, Modifiers::none());

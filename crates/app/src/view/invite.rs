@@ -22,8 +22,6 @@ pub(super) struct InviteShown {
     pub(super) in_calendar: bool,
     /// The mail came from this address, not from the organizer the answer goes to.
     pub(super) other_sender: Option<String>,
-    /// The answer waiting for "send anyway" (only when `other_sender` is set).
-    pub(super) confirm: Option<Answer>,
 }
 
 impl MailView {
@@ -36,8 +34,6 @@ impl MailView {
     /// The invitation in this mail, if it has one.
     fn read_invite(&self, id: MessageId, body: &MessageBody, cx: &gpui::App) -> Option<InviteShown> {
         let ics = body.invite.as_deref()?;
-        let sender =
-            self.state.messages.iter().find(|m| m.id == id).and_then(|m| m.from.as_ref()).map(|a| a.email.clone());
         let account = self.account_of_message(id);
         let me = account.map(|a| a.config.email.clone()).unwrap_or_default();
         let card = card(ics, &self.calendar.read(cx).state.zone(), &me)?;
@@ -46,8 +42,8 @@ impl MailView {
             .and_then(|a| store.invite_answer(a, &card.event.uid).ok().flatten())
             .and_then(|a| Some((Answer::from_name(&a.answer)?, a.sequence)));
         let in_calendar = account.is_some_and(|a| store.calendar_has_uid(a, &card.event.uid).unwrap_or(false));
-        let other_sender = if card.can_answer { sender_differs(&card, sender.as_deref()) } else { None };
-        Some(InviteShown { card, answered, in_calendar, other_sender, confirm: None })
+        let other_sender = if card.can_answer { self.other_sender(id, &card) } else { None };
+        Some(InviteShown { card, answered, in_calendar, other_sender })
     }
 
     fn invite_shown(&self, id: MessageId, body: &MessageBody, cx: &gpui::App) -> Option<InviteShown> {
@@ -69,20 +65,18 @@ impl MailView {
         }
     }
 
-    /// A button was pressed. When the mail is not from the organizer, first
-    /// ask: the answer would go to an address the sender chose.
+    /// The mail's sender, when it is not the organizer the answer goes to.
+    fn other_sender(&self, id: MessageId, card: &InviteCard) -> Option<String> {
+        let sender = self.state.messages.iter().find(|m| m.id == id).and_then(|m| m.from.as_ref());
+        sender_differs(card, sender.map(|a| a.email.as_str()))
+    }
+
+    /// A button was pressed. When the mail is not from the organizer, only
+    /// ask: the answer would go to an address the sender chose. Decided from
+    /// the card itself, never from what was drawn last.
     fn press_answer(&mut self, id: MessageId, invite: &InviteCard, answer: Answer, cx: &mut Context<Self>) {
-        let ask = {
-            let mut cache = self.invite_shown.borrow_mut();
-            match cache.as_mut().and_then(|(shown, s)| s.as_mut().filter(|_| *shown == id)) {
-                Some(s) if s.other_sender.is_some() && s.confirm != Some(answer) => {
-                    s.confirm = Some(answer);
-                    true
-                }
-                _ => false,
-            }
-        };
-        if ask {
+        if self.other_sender(id, invite).is_some() {
+            self.invite_confirm = Some((id, answer));
             cx.notify();
         } else {
             self.answer_invite(id, invite, answer, cx);
@@ -90,9 +84,7 @@ impl MailView {
     }
 
     fn cancel_answer(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, Some(s))) = self.invite_shown.borrow_mut().as_mut() {
-            s.confirm = None;
-        }
+        self.invite_confirm = None;
         cx.notify();
     }
 
@@ -115,6 +107,7 @@ impl MailView {
             tracing::error!(error = %e, "could not save the answer to the invitation");
         }
         self.state.status = Status::Ok(format!("You {}. Your answer goes to {organizer}.", answer_word(answer)));
+        self.invite_confirm = None;
         self.invite_shown.take();
         cx.notify();
     }
@@ -129,8 +122,8 @@ impl MailView {
 
     /// The card above the mail text. `None` for a mail without an invitation.
     pub(super) fn render_invite(&self, id: MessageId, body: &MessageBody, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let InviteShown { card: invite, answered, in_calendar, other_sender, confirm } =
-            self.invite_shown(id, body, cx)?;
+        let InviteShown { card: invite, answered, in_calendar, other_sender } = self.invite_shown(id, body, cx)?;
+        let confirm = self.invite_confirm.filter(|(waiting, _)| *waiting == id).map(|(_, answer)| answer);
 
         let line = |label: &'static str, text: String| {
             div()
