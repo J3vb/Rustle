@@ -21,9 +21,14 @@ pub struct AwayWatch {
     pub away: Away,
     started: bool,
     _keys: Option<Subscription>,
-    /// The thread that stops the engine after a lock; `main.rs` waits for it before a new engine starts.
-    stopping: Option<std::thread::JoinHandle<()>>,
+    /// Closes when the engine stopped after a lock; `main.rs` waits for it before a new engine starts.
+    stopping: Option<async_channel::Receiver<()>>,
+    /// A lock that waits for a mail being handed to the engine, and since when.
+    waiting: Option<(Why, std::time::Instant)>,
 }
+
+/// How long a lock waits for a mail that is being sent before it locks anyway (the mail is then kept as a draft).
+pub const SEND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl MailView {
     /// Start watching, in the main window of an encrypted store (not the demo, not a one-mail window).
@@ -45,7 +50,8 @@ impl MailView {
                 cx.background_executor().timer(CHECK_EVERY).await;
                 let alive = this.update(cx, |view, cx| {
                     let seen = view.away.away.look();
-                    if let Some(why) = view.away.away.check(seen, &view.settings) {
+                    let why = view.away.away.check(seen, &view.settings).or(view.away.waiting.map(|(why, _)| why));
+                    if let Some(why) = why {
                         view.lock_now(why, cx);
                     }
                 });
@@ -55,6 +61,12 @@ impl MailView {
             }
         })
         .detach();
+    }
+
+    /// The mouse moved over the window: where Windows cannot say how long the user was away,
+    /// this counts as being here, like a key press.
+    pub(super) fn mouse_seen(&mut self) {
+        self.away.away.last_key = std::time::Instant::now();
     }
 
     /// The unlock password was set, changed or removed in Settings.
@@ -76,13 +88,23 @@ impl MailView {
         if !self.can_lock() || self.away.away.locking {
             return;
         }
+        // A mail that is being handed to the engine right now would be lost: wait for it (the
+        // checks every 2 seconds try again), but not for ever.
+        let sending = self.compose.as_ref().is_some_and(|c| c.read(cx).busy);
+        if sending {
+            let since = *self.away.waiting.get_or_insert((why, std::time::Instant::now()));
+            if since.1.elapsed() < SEND_WAIT {
+                tracing::info!(?why, "lock waits for the mail being sent");
+                return;
+            }
+            tracing::warn!("locking while a mail is still being sent; it is kept as a draft");
+        }
+        self.away.waiting = None;
         self.away.away.locking = true;
         tracing::info!(?why, "locking Rustle");
         if let Some(compose) = self.compose.clone() {
             compose.update(cx, |c, cx| {
-                if !c.busy {
-                    c.save_draft(cx);
-                }
+                c.save_draft(cx);
             });
         }
         self.close_readers(cx);
@@ -95,7 +117,7 @@ impl MailView {
     }
 
     /// The thread that stops the engine, once, for `main.rs` after `Locked`.
-    pub fn take_engine_stopper(&mut self) -> Option<std::thread::JoinHandle<()>> {
+    pub fn take_engine_stopper(&mut self) -> Option<async_channel::Receiver<()>> {
         self.away.stopping.take()
     }
 
@@ -111,6 +133,9 @@ impl MailView {
         }
         if self.folder_dialog.is_some() {
             lost.push("the folder name you were typing");
+        }
+        if self.password_dialog.is_some() {
+            lost.push("the unlock password change (the old password still works)");
         }
         (!lost.is_empty()).then(|| format!("Not kept: {}.", lost.join(", ")))
     }

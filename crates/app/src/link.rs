@@ -31,8 +31,8 @@ impl EngineLink {
         if let Some(sent) = &self.sent {
             sent.lock().unwrap().push(cmd.clone());
         }
-        if let Some(h) = self.handle.as_ref().and_then(|h| h.lock().ok()) {
-            match h.as_ref() {
+        if let Some(h) = &self.handle {
+            match h.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 Some(engine) => engine.send(cmd),
                 None => tracing::debug!("engine is stopped; command dropped"),
             }
@@ -42,16 +42,20 @@ impl EngineLink {
     /// Stop the engine on its own thread: stopping waits for a message that is going out and
     /// for the servers to say goodbye, and no window may wait for that. The one-mail windows
     /// lose the engine too. The engine's database connection, and with it the key, closes
-    /// when it has stopped; the returned thread ends then.
-    pub fn stop_in_background(&mut self) -> Option<std::thread::JoinHandle<()>> {
-        let engine = self.handle.take()?.lock().ok()?.take()?;
-        match std::thread::Builder::new().name("engine-stop".into()).spawn(move || engine.shutdown()) {
-            Ok(thread) => Some(thread),
-            Err(e) => {
-                tracing::warn!(error = %e, "could not start a thread to stop the engine; it stopped here");
-                None
-            }
+    /// when it has stopped; the returned channel closes then. The app waits for every such
+    /// thread before it ends ([`wait_for_stopping_engines`]), so quitting never cuts one off.
+    pub fn stop_in_background(&mut self) -> Option<async_channel::Receiver<()>> {
+        let engine = self.handle.take()?.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        let (done, stopped) = async_channel::bounded::<()>(1);
+        let stopper = std::thread::Builder::new().name("engine-stop".into()).spawn(move || {
+            engine.shutdown();
+            drop(done);
+        });
+        match stopper {
+            Ok(thread) => STOPPING.lock().unwrap_or_else(|e| e.into_inner()).push(thread),
+            Err(e) => tracing::warn!(error = %e, "could not start a thread to stop the engine; it stopped here"),
         }
+        Some(stopped)
     }
 
     pub fn events(&self) -> Receiver<Event> {
@@ -68,6 +72,19 @@ impl EngineLink {
             events: never,
             #[cfg(test)]
             sent: self.sent.clone(),
+        }
+    }
+}
+
+/// Engines that are being stopped after a lock.
+static STOPPING: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
+
+/// Wait until every engine stopped after a lock has finished (at quit).
+pub fn wait_for_stopping_engines() {
+    let threads = std::mem::take(&mut *STOPPING.lock().unwrap_or_else(|e| e.into_inner()));
+    for thread in threads {
+        if thread.join().is_err() {
+            tracing::warn!("an engine stopped with a panic");
         }
     }
 }
@@ -115,11 +132,13 @@ mod tests {
         let reader = main.commands_only();
         assert!(reader.has_engine());
 
-        let thread = main.stop_in_background().expect("a stopper thread");
+        let stopped = main.stop_in_background().expect("a stopper thread");
         assert!(!reader.has_engine(), "the one-mail window no longer holds the engine");
         assert!(!main.has_engine());
         reader.send(Command::SyncAll);
-        thread.join().unwrap();
+        wait_for_stopping_engines();
+        assert!(stopped.is_closed() || stopped.try_recv().is_err(), "the channel says it stopped");
+        assert!(STOPPING.lock().unwrap().is_empty());
         assert!(main.stop_in_background().is_none(), "stopping twice does nothing");
     }
 }

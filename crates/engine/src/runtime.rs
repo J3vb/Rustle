@@ -330,6 +330,9 @@ pub struct EngineConfig {
     pub outbox: crate::outbox::OutboxOptions,
 }
 
+/// How long closing waits for the servers to answer a goodbye (LOGOUT).
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+
 pub struct EngineHandle {
     commands: Sender<Command>,
     pub events: Receiver<Event>,
@@ -450,7 +453,11 @@ impl Engine {
             t
         };
         let mut ticker = self.cfg.sync_interval.map(timer);
+        // What the user asked for (send, move, delete, flags, folders...). On stop these get
+        // time to finish: cut off, the change would quietly come undone at the next sync.
+        let mut busy = tokio::task::JoinSet::new();
         loop {
+            while busy.try_join_next().is_some() {}
             let cmd = match &mut ticker {
                 Some(t) => tokio::select! {
                     _ = t.tick() => Command::SyncAll,
@@ -464,14 +471,25 @@ impl Engine {
                     // A message that is going out right now gets time to finish:
                     // cut off, it would wait for the user at the next start.
                     self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
-                    if tokio::time::timeout(self.cfg.outbox.finish_on_close, self.outbox_busy.lock()).await.is_err() {
+                    let until = tokio::time::Instant::now() + self.cfg.outbox.finish_on_close;
+                    if tokio::time::timeout_at(until, self.outbox_busy.lock()).await.is_err() {
                         warn!("closing while a message is still being sent");
+                    }
+                    if !busy.is_empty() {
+                        info!(running = busy.len(), "letting running actions finish before closing");
+                        let all_done = async { while busy.join_next().await.is_some() {} };
+                        if tokio::time::timeout_at(until, all_done).await.is_err() {
+                            warn!(cut_off = busy.len(), "closing while actions are still running");
+                        }
                     }
                     outbox.abort();
                     for (_, watch) in self.watchers.lock().unwrap().drain() {
                         watch.abort();
                     }
-                    self.pool.close_all().await;
+                    // Saying goodbye to a server that is gone (after sleep) would wait for the network timeout.
+                    if tokio::time::timeout(CLOSE_TIMEOUT, self.pool.close_all()).await.is_err() {
+                        warn!("servers did not answer the goodbye in time; closing anyway");
+                    }
                     break;
                 }
                 Command::SyncAll => match self.cfg.store.list_accounts() {
@@ -489,7 +507,7 @@ impl Engine {
                 }
                 Command::DownloadUpdate => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let ev = match &me.cfg.updates {
                             None => Event::UpdateFailed { error: "updates are off in this build".into() },
                             Some(cfg) => match crate::update::download(&crate::update::WebGet, cfg).await {
@@ -506,7 +524,7 @@ impl Engine {
                 Command::AddAccount { config, password } => {
                     let me = self.clone();
                     let attempt = self.next_setup_attempt();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let result = me.setup().add(config, password).await;
                         match result {
                             Ok(account) => {
@@ -529,7 +547,7 @@ impl Engine {
                 Command::SignIn { account, password } => {
                     let me = self.clone();
                     let attempt = self.next_setup_attempt();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let result = me.setup().sign_in(account, password).await;
                         match result {
                             Ok(()) => {
@@ -564,7 +582,7 @@ impl Engine {
                 }
                 Command::Send { account, draft, source } => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let queued = match me.pool.check_outgoing(account, &draft).await {
                             Ok(()) => me.cfg.store.outbox_add(account, &draft, source.as_deref()).map_err(Into::into),
                             Err(e) => Err(e),
@@ -587,7 +605,7 @@ impl Engine {
                 Command::Move { messages, to } => {
                     let account = self.cfg.store.folder(to).map(|f| f.account_id).ok();
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let result = me.pool.move_messages(&messages, to).await;
                         me.after_relocate(account, messages.len(), vec![to], result).await;
                     });
@@ -600,14 +618,14 @@ impl Engine {
                         .and_then(|a| self.folder_with_role(a, FolderRole::Trash))
                         .filter(|t| from.as_ref().is_none_or(|l| l.folder != *t));
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let result = me.pool.delete_messages(&messages).await;
                         me.after_relocate(account, messages.len(), trash.into_iter().collect(), result).await;
                     });
                 }
                 Command::SaveEvent(draft) => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let cfg = &me.cfg;
                         let result = crate::calendar::save_event(
                             &cfg.store,
@@ -621,7 +639,7 @@ impl Engine {
                 }
                 Command::DeleteEvent { calendar, url } => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let cfg = &me.cfg;
                         let result = crate::calendar::delete_event(
                             &cfg.store,
@@ -636,14 +654,14 @@ impl Engine {
                 }
                 Command::FetchImages { message, urls } => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         crate::images::fetch_all(&me.cfg.store, me.cfg.backend.as_ref(), &urls).await;
                         let _ = me.events.send(Event::ImagesReady { message }).await;
                     });
                 }
                 Command::LoadOlder(folder) => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let cfg = &me.cfg;
                         let result = match cfg.store.folder(folder).and_then(|f| cfg.store.get_account(f.account_id)) {
                             Ok(acc) => {
@@ -671,7 +689,7 @@ impl Engine {
                 }
                 Command::FetchBody(message) => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let ev = match me.pool.fetch_body(message).await {
                             Ok(()) => Event::BodyReady { message },
                             Err(e) => {
@@ -684,7 +702,7 @@ impl Engine {
                 }
                 Command::SetFlagsMany { messages, change } => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let report = me.pool.set_flags_many(&messages, change).await;
                         let error = report.error.map(|e| e.to_string());
                         let _ = me.events.send(Event::FlagsChanged { changed: report.changed, error }).await;
@@ -692,7 +710,7 @@ impl Engine {
                 }
                 Command::MarkFolderRead(folder) => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let report = me.pool.mark_folder_read(folder).await;
                         let error = report.error.map(|e| e.to_string());
                         let _ = me.events.send(Event::FlagsChanged { changed: report.changed, error }).await;
@@ -701,7 +719,7 @@ impl Engine {
                 Command::EmptyFolder(folder) => {
                     let account = self.cfg.store.folder(folder).map(|f| f.account_id).ok();
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         match me.pool.empty_folder(folder).await {
                             Ok((account, count)) => {
                                 let _ = me.events.send(Event::FolderEmptied { account, count }).await;
@@ -719,28 +737,28 @@ impl Engine {
                 }
                 Command::CreateFolder { account, parent, name } => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let result = me.pool.create_folder(account, parent, &name).await;
                         me.after_folder_edit(result.map(|edit| (account, edit, None))).await;
                     });
                 }
                 Command::RenameFolder { folder, name } => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let result = me.pool.rename_folder(folder, &name).await;
                         me.after_folder_edit(result.map(|(account, edit)| (account, edit, None))).await;
                     });
                 }
                 Command::DeleteFolder(folder) => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let result = me.pool.delete_folder(folder).await;
                         me.after_folder_edit(result).await;
                     });
                 }
                 Command::SetFlags { message, change } => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         match me.pool.set_flags(message, change).await {
                             Ok(flags) => {
                                 let _ = me.events.send(Event::FlagsUpdated { message, flags }).await;

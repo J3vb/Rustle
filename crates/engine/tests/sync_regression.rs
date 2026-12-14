@@ -2040,6 +2040,75 @@ mod relocate {
         assert_eq!(s.server.take_examined(), ["INBOX", "Trash"]);
         handle.shutdown();
     }
+
+    /// A server that takes a while to answer a login.
+    struct SlowLogin(FakeBackend);
+
+    #[async_trait::async_trait]
+    impl rustle_engine::MailBackend for SlowLogin {
+        async fn connect(
+            &self,
+            account: &rustle_domain::Account,
+            creds: &rustle_accounts::Credentials,
+        ) -> Result<Box<dyn rustle_engine::MailSession>, rustle_engine::EngineError> {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            self.0.connect(account, creds).await
+        }
+        async fn send(
+            &self,
+            account: &rustle_domain::Account,
+            creds: &rustle_accounts::Credentials,
+            message: rustle_protocol::smtp::OutgoingMessage,
+        ) -> Result<(), rustle_engine::EngineError> {
+            self.0.send(account, creds, message).await
+        }
+        async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), rustle_engine::EngineError> {
+            self.0.fetch_web(url).await
+        }
+        async fn dav(
+            &self,
+            account: &rustle_domain::Account,
+            creds: rustle_accounts::Credentials,
+        ) -> Result<Box<dyn rustle_engine::calendar::DavSession>, rustle_engine::EngineError> {
+            self.0.dav(account, creds).await
+        }
+        async fn contacts(
+            &self,
+            account: &rustle_domain::Account,
+            creds: rustle_accounts::Credentials,
+        ) -> Result<Box<dyn rustle_engine::contacts::ContactSession>, rustle_engine::EngineError> {
+            self.0.contacts(account, creds).await
+        }
+    }
+
+    /// Review finding (lock when away): stopping the engine cut off a delete that was still
+    /// running, so the mail came back after the next sync without a word. A running action
+    /// now gets time to finish, like a message that is going out.
+    #[test]
+    fn stopping_lets_a_running_delete_finish() {
+        let s = with_trash();
+        s.server.deliver("INBOX", "Gone", "x@y.be", 1);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(s.sync());
+        let m = s.first_inbox_message();
+        let handle = Engine::start(EngineConfig {
+            store: s.store.clone(),
+            backend: Arc::new(SlowLogin(s.server.clone())),
+            credentials: s.creds.clone(),
+            secrets: Arc::new(MemorySecrets::default()),
+            authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+            sync_interval: None,
+            sync_options: SyncOptions::default(),
+            updates: None,
+            outbox: Default::default(),
+            watch: None,
+        });
+        handle.send(Command::Delete(vec![m.id]));
+        std::thread::sleep(Duration::from_millis(50));
+        handle.shutdown();
+        assert!(s.server.uids("INBOX").is_empty(), "the delete was done on the server");
+        assert_eq!(s.server.uids("Trash").len(), 1);
+    }
 }
 
 // ---- Search ----

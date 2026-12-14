@@ -98,10 +98,14 @@ fn main() -> Result<()> {
                 let (store, cfg) = *ready;
                 open_main(store, cfg, security, demo, &paths, logs, cx)
             }
-            Start::Locked(mode) => open_unlock(mode, slot, paths, logs, AfterLock::default(), cx),
+            Start::Locked(mode) => {
+                open_unlock(mode, slot, paths, logs, AfterLock::default(), cx).detach_and_log_err(cx);
+            }
         }
         cx.activate(true);
     });
+    // An engine stopped by a lock may still be finishing a send: let it.
+    link::wait_for_stopping_engines();
     drop(telemetry);
     Ok(())
 }
@@ -144,11 +148,12 @@ fn window_options(title: &str, w: f32, h: f32, cx: &App) -> WindowOptions {
 struct AfterLock {
     /// What could not be kept, shown on the unlock screen.
     not_kept: Option<String>,
-    /// The thread stopping the old engine. A new engine waits for it, so two never run at once.
-    stopping: Option<std::thread::JoinHandle<()>>,
+    /// Closes when the old engine has stopped. A new engine waits for it, so two never run at once.
+    stopping: Option<async_channel::Receiver<()>>,
 }
 
 /// The small window that asks for the unlock password; opens the mail window once it is right.
+/// The task ends when the window is open, or with why it could not open.
 fn open_unlock(
     mode: UnlockMode,
     slot: Arc<dyn KeySlot>,
@@ -156,7 +161,7 @@ fn open_unlock(
     logs: LogBuffer,
     after: AfterLock,
     cx: &mut App,
-) {
+) -> gpui::Task<anyhow::Result<gpui::WindowHandle<UnlockView>>> {
     cx.open_window(window_options("Rustle", 560., 420., cx), move |window, cx| {
         let db = paths.db_path();
         let view = cx.new(|cx| UnlockView::new(mode, slot.clone(), db, cx).with_note(after.not_kept));
@@ -184,15 +189,13 @@ fn open_unlock(
                     view.update(cx, |v, cx| v.fail(text, cx));
                 }
             };
-            match stopping.borrow_mut().take().filter(|t| !t.is_finished()) {
+            match stopping.borrow_mut().take().filter(|s| !s.is_closed()) {
                 None => open(view, cx),
-                Some(thread) => {
+                Some(stopped) => {
                     tracing::info!("waiting for the old engine to stop before opening the mail");
-                    let waited = cx.background_spawn(async move { thread.join().is_ok() });
                     cx.spawn(async move |cx| {
-                        if !waited.await {
-                            tracing::warn!("the old engine stopped with a panic");
-                        }
+                        // Closed (an error) once the engine has stopped.
+                        let _ = stopped.recv().await;
                         cx.update(|cx| open(view, cx))
                     })
                     .detach();
@@ -203,7 +206,6 @@ fn open_unlock(
         window.focus(&view.read(cx).first_field(cx), cx);
         view
     })
-    .detach_and_log_err(cx);
 }
 
 fn open_main(
@@ -250,9 +252,20 @@ fn open_main(
                 tracing::info!(why = ?locked.why, "locked; asking for the unlock password again");
                 let stopping = view.update(cx, |v, _| v.take_engine_stopper());
                 let after = AfterLock { not_kept: locked.not_kept.clone(), stopping };
-                // The unlock window opens first, so the app is never without a window.
-                open_unlock(UnlockMode::Away, slot.clone(), paths.clone(), logs.clone(), after, cx);
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                // The unlock window opens first, so the app is never without a window. Without
+                // it the mail must not stay on screen: close Rustle instead.
+                let opening = open_unlock(UnlockMode::Away, slot.clone(), paths.clone(), logs.clone(), after, cx);
+                cx.spawn(async move |cx| {
+                    let opened = opening.await;
+                    cx.update(|cx| {
+                        if let Err(e) = opened {
+                            tracing::error!(error = %e, "closing Rustle: the lock could not show the unlock window");
+                            cx.quit();
+                        }
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    })
+                })
+                .detach();
             })
             .detach();
         }

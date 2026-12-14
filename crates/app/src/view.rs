@@ -3399,6 +3399,7 @@ impl Render for MailView {
         let main = div()
             .key_context("MailView")
             .track_focus(&self.focus)
+            .on_mouse_move(cx.listener(|view, _, _, _| view.mouse_seen()))
             .on_action(cx.listener(Self::sync_all))
             .on_action(cx.listener(Self::toggle_activity))
             .on_action(cx.listener(Self::open_settings))

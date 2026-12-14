@@ -180,3 +180,47 @@ fn settings_change_the_lock_time_and_the_windows_switch(cx: &mut TestAppContext)
         assert!(!v.settings.lock_with_windows);
     });
 }
+
+/// Review finding: a lock while a mail was being handed to the engine lost it. The lock now
+/// waits for that (and locks anyway after a while, keeping the mail as a draft).
+#[gpui::test]
+fn a_lock_waits_for_a_mail_being_sent(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
+    let locked = locks(&view, cx);
+    cx.simulate_keystrokes("ctrl-n");
+    let compose = compose_of(&view, cx).unwrap();
+    compose.update(cx, |c, _| c.busy = true);
+
+    view.update(cx, |v, cx| v.lock_now(Why::WindowsLocked, cx));
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+    assert!(locked.borrow().is_empty(), "waits while the mail is being sent");
+
+    compose.update(cx, |c, _| c.busy = false);
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+    assert_eq!(*locked.borrow(), vec![Why::WindowsLocked], "locks on the next check");
+}
+
+/// Review finding: where Windows cannot say how long the user was away, only key presses
+/// counted, so reading with the mouse alone locked Rustle.
+#[gpui::test]
+fn the_mouse_counts_as_being_here(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.settings.lock_after_minutes = 5;
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+        v.away.away.last_key = Instant::now() - Duration::from_secs(3600);
+    });
+    let locked = locks(&view, cx);
+    let at = center(cx, "message-0");
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+    assert!(locked.borrow().is_empty());
+}
