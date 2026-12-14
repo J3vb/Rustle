@@ -243,7 +243,11 @@ fn open_main(
         // The windows that show one mail close together with the main window.
         let main = view.downgrade();
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = main.update(cx, |view, cx| view.close_readers(cx));
+            let _ = main.update(cx, |view, cx| {
+                view.close_readers(cx);
+                // Closing may wait for a running send or move; the window must not freeze for it.
+                view.stop_engine_in_background();
+            });
             true
         });
         if let Some(slot) = slot {

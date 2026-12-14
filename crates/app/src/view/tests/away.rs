@@ -182,7 +182,8 @@ fn settings_change_the_lock_time_and_the_windows_switch(cx: &mut TestAppContext)
 }
 
 /// Review finding: a lock while a mail was being handed to the engine lost it. The lock now
-/// waits for that (and locks anyway after a while, keeping the mail as a draft).
+/// waits for that. (After `SEND_WAIT` it locks anyway; the engine still gets time to queue
+/// the mail, and no draft is saved, as the sent mail would then stay in Drafts.)
 #[gpui::test]
 fn a_lock_waits_for_a_mail_being_sent(cx: &mut TestAppContext) {
     let (view, _rec, cx) = open_with(cx, store_with_mail());
@@ -242,4 +243,31 @@ fn a_mail_window_the_lock_missed_closes_itself(cx: &mut TestAppContext) {
     cx.executor().advance_clock(CHECK_EVERY);
     cx.run_until_parked();
     assert_eq!(cx.windows().len(), 1, "the one-mail window closed itself");
+}
+
+/// Review finding: a reply being sent from a one-mail window did not hold the lock back.
+#[gpui::test]
+fn a_lock_waits_for_a_reply_being_sent_from_a_mail_window(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail_and_trash());
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
+    let locked = locks(&view, cx);
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    view.read_with(cx, |v, _| v.state.store().save_body(first, RAW_WITH_ATTACHMENT).unwrap());
+    double_click(cx, "message-0");
+    let (_, reader, mut own) = own_windows(&view, cx).remove(0);
+    own.simulate_keystrokes("ctrl-r");
+    let compose = reader.read_with(&mut own, |r, _| r.compose.clone()).expect("a reply");
+    compose.update(&mut own, |c, _| c.busy = true);
+
+    view.update(cx, |v, cx| v.lock_now(Why::Idle, cx));
+    cx.run_until_parked();
+    assert!(locked.borrow().is_empty(), "waits for the reply being sent");
+
+    compose.update(&mut own, |c, _| c.busy = false);
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+    assert_eq!(*locked.borrow(), vec![Why::Idle]);
 }

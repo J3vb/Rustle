@@ -52,7 +52,11 @@ impl EngineLink {
             drop(done);
         });
         match stopper {
-            Ok(thread) => STOPPING.lock().unwrap_or_else(|e| e.into_inner()).push(thread),
+            Ok(thread) => {
+                let mut stopping = STOPPING.lock().unwrap_or_else(|e| e.into_inner());
+                stopping.retain(|t| !t.is_finished());
+                stopping.push(thread);
+            }
             Err(e) => tracing::warn!(error = %e, "could not start a thread to stop the engine; it stopped here"),
         }
         Some(stopped)

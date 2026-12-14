@@ -63,7 +63,7 @@ impl MailView {
         self.away.away.password_set = security.password_set();
         self.away.started = true;
         tracing::info!(password_set = self.away.away.password_set, "watching for the user going away");
-        if crate::away::system_idle().is_none() {
+        if (self.away.away.probes.idle)().is_none() {
             // Not on Windows: only key presses in Rustle's own windows count as "here".
             self.away._keys =
                 Some(cx.observe_keystrokes(|view, _, _, _| view.away.away.last_key = std::time::Instant::now()));
@@ -138,7 +138,11 @@ impl MailView {
         }
         // A mail that is being handed to the engine right now would be lost: wait for it (the
         // checks every 2 seconds try again), but not for ever.
-        let sending = self.compose.as_ref().is_some_and(|c| c.read(cx).busy);
+        let sending = self.compose.as_ref().is_some_and(|c| c.read(cx).busy)
+            || self
+                .readers
+                .iter()
+                .any(|(_, w)| w.read(cx).is_ok_and(|r| r.compose.as_ref().is_some_and(|c| c.read(cx).busy)));
         if sending {
             let since = *self.away.waiting.get_or_insert((why, std::time::Instant::now()));
             if since.1.elapsed() < SEND_WAIT {
@@ -167,6 +171,11 @@ impl MailView {
     }
 
     /// The thread that stops the engine, once, for `main.rs` after `Locked`.
+    /// The main window closes (quit): stop the engine without making the window wait.
+    pub fn stop_engine_in_background(&mut self) {
+        self.engine.stop_in_background();
+    }
+
     pub fn take_engine_stopper(&mut self) -> Option<async_channel::Receiver<()>> {
         self.away.stopping.take()
     }
