@@ -10,7 +10,16 @@ impl MailView {
     /// Keep the window's place in the layout whenever it moves or changes size.
     pub fn remember_window_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.observe_window_bounds(window, |view, window, _| {
-            view.window_moved(WindowPlace::from_bounds(window.window_bounds()))
+            // Minimizing moves the window out of sight and reads as "not maximized": keep what was there.
+            if !WindowPlace::is_minimized_spot(window.bounds()) {
+                view.window_moved(WindowPlace::from_bounds(window.window_bounds()));
+            }
+        })
+        .detach();
+        // A move or a folder change just before quitting is not lost to the save timer.
+        cx.on_app_quit(|view, _| {
+            view.save_layout_now();
+            async {}
         })
         .detach();
     }
