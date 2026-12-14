@@ -4,6 +4,7 @@
 //! `examples/input.rs`, Apache-2.0), plus newlines, up/down and wrapping.
 
 use std::ops::Range;
+use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
@@ -14,13 +15,41 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::editing::{Edit, History, line_at, word_at, word_left, word_right};
 use crate::input::{
-    Backspace, Changed, Copy, Cut, Delete, End, Home, Left, Paste, Right, SelectAll, SelectLeft, SelectRight,
+    Backspace, Changed, Copy, Cut, Delete, DeleteWordLeft, DeleteWordRight, End, Home, Left, Paste, Redo, Right,
+    SelectAll, SelectEnd, SelectHome, SelectLeft, SelectRight, SelectWordLeft, SelectWordRight, Undo, WordLeft,
+    WordRight,
 };
 use crate::rich::{BULLET, Mark, Marks, Spans, list_start};
 use crate::theme::{Theme, scaled};
 
-actions!(text_area, [Up, Down, SelectUp, SelectDown, Newline, ToggleBold, ToggleItalic, ToggleUnderline, ToggleList]);
+actions!(
+    text_area,
+    [
+        Up,
+        Down,
+        SelectUp,
+        SelectDown,
+        TextStart,
+        TextEnd,
+        SelectToTextStart,
+        SelectToTextEnd,
+        Newline,
+        ToggleBold,
+        ToggleItalic,
+        ToggleUnderline,
+        ToggleList
+    ]
+);
+
+/// What one undo step brings back: the text, its marks and the selection.
+#[derive(Debug, Clone)]
+struct Snapshot {
+    text: SharedString,
+    spans: Spans,
+    selected: Range<usize>,
+}
 
 /// Line height in pixels at Normal text size and Normal line spacing.
 const LINE_HEIGHT: f32 = 20.;
@@ -46,6 +75,21 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-x", Cut, ctx),
         KeyBinding::new("home", Home, ctx),
         KeyBinding::new("end", End, ctx),
+        KeyBinding::new("shift-home", SelectHome, ctx),
+        KeyBinding::new("shift-end", SelectEnd, ctx),
+        KeyBinding::new("ctrl-home", TextStart, ctx),
+        KeyBinding::new("ctrl-end", TextEnd, ctx),
+        KeyBinding::new("ctrl-shift-home", SelectToTextStart, ctx),
+        KeyBinding::new("ctrl-shift-end", SelectToTextEnd, ctx),
+        KeyBinding::new("ctrl-left", WordLeft, ctx),
+        KeyBinding::new("ctrl-right", WordRight, ctx),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, ctx),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, ctx),
+        KeyBinding::new("ctrl-backspace", DeleteWordLeft, ctx),
+        KeyBinding::new("ctrl-delete", DeleteWordRight, ctx),
+        KeyBinding::new("ctrl-z", Undo, ctx),
+        KeyBinding::new("ctrl-y", Redo, ctx),
+        KeyBinding::new("ctrl-shift-z", Redo, ctx),
         KeyBinding::new("ctrl-b", ToggleBold, ctx),
         KeyBinding::new("ctrl-i", ToggleItalic, ctx),
         KeyBinding::new("ctrl-u", ToggleUnderline, ctx),
@@ -88,6 +132,8 @@ pub struct TextArea {
     line_px: f32,
     /// Line height in real pixels at the last paint.
     last_lh: Pixels,
+    /// Ctrl+Z and Ctrl+Y.
+    history: History<Snapshot>,
 }
 
 /// (font size, line height) in real pixels: both grow with the window's text size.
@@ -115,6 +161,7 @@ impl TextArea {
             is_selecting: false,
             line_px: LINE_HEIGHT,
             last_lh: px(LINE_HEIGHT),
+            history: History::default(),
         }
     }
 
@@ -175,6 +222,7 @@ impl TextArea {
             let now = self.marks_now();
             self.typing = Some(now.with(mark, !now.has(mark)));
         } else {
+            self.checkpoint(Edit::Other);
             self.spans.toggle(self.selected_range.clone(), mark);
             cx.emit(Changed);
         }
@@ -189,6 +237,7 @@ impl TextArea {
             .chain(self.content[first..sel.end].match_indices('\n').map(|(i, _)| first + i + 1))
             .collect();
         let all = lines.iter().all(|start| self.content[*start..].starts_with(BULLET));
+        self.checkpoint(Edit::Other);
         let mut text = self.content.to_string();
         let (mut start, mut end) = (sel.start, sel.end);
         // From the last line up, so the places further up stay right.
@@ -237,6 +286,7 @@ impl TextArea {
     /// Replace a part of the text from outside (the signature of another account).
     /// Marks on the rest of the text stay where they are.
     pub fn replace_part(&mut self, range: Range<usize>, new_text: &str, cursor: usize, cx: &mut Context<Self>) {
+        self.checkpoint(Edit::Other);
         self.content = (self.content[..range.start].to_owned() + new_text + &self.content[range.end..]).into();
         self.spans.edit(range, new_text.len(), Marks::default());
         let c = cursor.min(self.content.len());
@@ -250,9 +300,11 @@ impl TextArea {
     }
 
     /// Replace the text and put the cursor at `cursor` (a byte offset). The new text is plain.
+    /// Ctrl+Z does not bring the old text back.
     pub fn set_text(&mut self, text: impl Into<SharedString>, cursor: usize, cx: &mut Context<Self>) {
         self.content = text.into();
         self.spans = Spans::default();
+        self.history.clear();
         self.typing = None;
         let c = cursor.min(self.content.len());
         self.selected_range = c..c;
@@ -264,6 +316,125 @@ impl TextArea {
 
     pub fn cursor_offset(&self) -> usize {
         if self.selection_reversed { self.selected_range.start } else { self.selected_range.end }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot { text: self.content.clone(), spans: self.spans.clone(), selected: self.selected_range.clone() }
+    }
+
+    /// Remember the state before a change that is a step of its own.
+    fn checkpoint(&mut self, edit: Edit) {
+        let at = self.cursor_offset();
+        self.history.record(self.snapshot(), edit, at, at, Instant::now());
+    }
+
+    /// Replace `range` with `text` as one change the user made, so Ctrl+Z can take it back.
+    fn edit(&mut self, range: Range<usize>, text: &str, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
+        let after = range.start + text.len();
+        self.history.record(self.snapshot(), edit, self.cursor_offset(), after, Instant::now());
+        let marks = self.marks_for_edit(&range);
+        self.content = (self.content[..range.start].to_owned() + text + &self.content[range.end..]).into();
+        self.spans.edit(range, text.len(), marks);
+        self.selected_range = after..after;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.goal_x = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(Changed);
+        cx.notify();
+    }
+
+    fn restore(&mut self, s: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        let len = s.text.len();
+        self.content = s.text;
+        self.spans = s.spans;
+        self.selected_range = s.selected.start.min(len)..s.selected.end.min(len);
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.typing = None;
+        self.goal_x = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(Changed);
+        cx.notify();
+    }
+
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(before) = self.history.undo(self.snapshot()) {
+            self.restore(before, window, cx);
+        }
+    }
+
+    fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(after) = self.history.redo(self.snapshot()) {
+            self.restore(after, window, cx);
+        }
+    }
+
+    fn word_left(&mut self, _: &WordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(word_left(&self.content, self.cursor_offset()), window, cx);
+    }
+
+    fn word_right(&mut self, _: &WordRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(word_right(&self.content, self.cursor_offset()), window, cx);
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(word_left(&self.content, self.cursor_offset()), window, cx);
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(word_right(&self.content, self.cursor_offset()), window, cx);
+    }
+
+    /// Shift+Home: select to the start of the line.
+    fn select_home(&mut self, _: &SelectHome, window: &mut Window, cx: &mut Context<Self>) {
+        let start = line_at(&self.content, self.cursor_offset()).start;
+        self.select_to(start, window, cx);
+    }
+
+    /// Shift+End: select to the end of the line.
+    fn select_end(&mut self, _: &SelectEnd, window: &mut Window, cx: &mut Context<Self>) {
+        let end = line_at(&self.content, self.cursor_offset()).end;
+        self.select_to(end, window, cx);
+    }
+
+    fn text_start(&mut self, _: &TextStart, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(0, window, cx);
+    }
+
+    fn text_end(&mut self, _: &TextEnd, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.content.len(), window, cx);
+    }
+
+    fn select_to_text_start(&mut self, _: &SelectToTextStart, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(0, window, cx);
+    }
+
+    fn select_to_text_end(&mut self, _: &SelectToTextEnd, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.content.len(), window, cx);
+    }
+
+    /// Ctrl+Backspace: the word before the cursor goes (or the selection).
+    fn delete_word_left(&mut self, _: &DeleteWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.cursor_offset();
+        let range =
+            if self.selected_range.is_empty() { word_left(&self.content, at)..at } else { self.selected_range.clone() };
+        if !range.is_empty() {
+            self.edit(range, "", Edit::Other, window, cx);
+        }
+    }
+
+    /// Ctrl+Delete: up to the start of the next word goes (or the selection).
+    fn delete_word_right(&mut self, _: &DeleteWordRight, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.cursor_offset();
+        let range = if self.selected_range.is_empty() {
+            at..word_right(&self.content, at)
+        } else {
+            self.selected_range.clone()
+        };
+        if !range.is_empty() {
+            self.edit(range, "", Edit::Other, window, cx);
+        }
     }
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
@@ -343,47 +514,47 @@ impl TextArea {
         let line_end = self.content[at..].find('\n').map_or(self.content.len(), |i| at + i);
         let line = &self.content[line_start..line_end];
         let list = list_start(line).filter(|(len, _)| self.selected_range.is_empty() && at >= line_start + len);
+        let sel = self.selected_range.clone();
         match list {
-            Some((len, _)) if line.len() == len => {
-                let range = self.range_to_utf16(&(line_start..line_end));
-                self.replace_text_in_range(Some(range), "", window, cx);
-            }
+            Some((len, _)) if line.len() == len => self.edit(line_start..line_end, "", Edit::Other, window, cx),
             Some((len, number)) => {
                 let next = match number {
                     Some(n) => format!("\n{}{}", n + 1, &line[len - 2..len]),
                     None => format!("\n{}", &line[..len]),
                 };
-                self.replace_text_in_range(None, &next, window, cx);
+                self.edit(sel, &next, Edit::Other, window, cx);
             }
-            None => self.replace_text_in_range(None, "\n", window, cx),
+            None => self.edit(sel, "\n", Edit::Other, window, cx),
         }
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            let prev = self.previous_boundary(self.cursor_offset());
-            if self.cursor_offset() == prev {
-                return;
-            }
-            self.select_to(prev, window, cx)
+        if !self.selected_range.is_empty() {
+            self.edit(self.selected_range.clone(), "", Edit::Other, window, cx);
+            return;
         }
-        self.replace_text_in_range(None, "", window, cx)
+        let at = self.cursor_offset();
+        let prev = self.previous_boundary(at);
+        if prev != at {
+            self.edit(prev..at, "", Edit::Deleting, window, cx);
+        }
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            let next = self.next_boundary(self.cursor_offset());
-            if self.cursor_offset() == next {
-                return;
-            }
-            self.select_to(next, window, cx)
+        if !self.selected_range.is_empty() {
+            self.edit(self.selected_range.clone(), "", Edit::Other, window, cx);
+            return;
         }
-        self.replace_text_in_range(None, "", window, cx)
+        let at = self.cursor_offset();
+        let next = self.next_boundary(at);
+        if next != at {
+            self.edit(at..next, "", Edit::Deleting, window, cx);
+        }
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace_text_in_range(None, &text.replace("\r\n", "\n"), window, cx);
+            self.edit(self.selected_range.clone(), &text.replace("\r\n", "\n"), Edit::Other, window, cx);
         }
     }
 
@@ -396,14 +567,28 @@ impl TextArea {
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
-            self.replace_text_in_range(None, "", window, cx)
+            self.edit(self.selected_range.clone(), "", Edit::Other, window, cx);
         }
     }
 
+    /// A double-click selects a word, a triple-click the line.
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.is_selecting = true;
         let ix = self.index_for_position(event.position);
-        if event.modifiers.shift { self.select_to(ix, window, cx) } else { self.move_to(ix, window, cx) }
+        match event.click_count {
+            2 => self.select_range(word_at(&self.content, ix), window, cx),
+            3.. => self.select_range(line_at(&self.content, ix), window, cx),
+            _ if event.modifiers.shift => self.select_to(ix, window, cx),
+            _ => self.move_to(ix, window, cx),
+        }
+    }
+
+    fn select_range(&mut self, range: Range<usize>, window: &Window, cx: &mut Context<Self>) {
+        self.selected_range = range;
+        self.selection_reversed = false;
+        self.typing = None;
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify()
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -596,6 +781,12 @@ impl EntityInputHandler for TextArea {
             .map(|r| self.range_from_utf16(r))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        if self.marked_range.is_none() {
+            let edit = if range.is_empty() { Edit::typed(new_text) } else { Edit::Other };
+            self.edit(range, new_text, edit, window, cx);
+            return;
+        }
+        // The end of a composition (IME): its start was already a step for undo.
         let marks = self.marks_for_edit(&range);
         self.content = (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..]).into();
         self.spans.edit(range.clone(), new_text.len(), marks);
@@ -621,6 +812,9 @@ impl EntityInputHandler for TextArea {
             .map(|r| self.range_from_utf16(r))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        if self.marked_range.is_none() {
+            self.checkpoint(Edit::Other);
+        }
         let marks = self.marks_for_edit(&range);
         self.content = (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..]).into();
         self.spans.edit(range.clone(), new_text.len(), marks);
@@ -870,6 +1064,20 @@ impl Render for TextArea {
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
+            .on_action(cx.listener(Self::text_start))
+            .on_action(cx.listener(Self::text_end))
+            .on_action(cx.listener(Self::select_to_text_start))
+            .on_action(cx.listener(Self::select_to_text_end))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::delete_word_left))
+            .on_action(cx.listener(Self::delete_word_right))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
@@ -1096,5 +1304,93 @@ mod tests {
         area.update(cx, |a, cx| a.set_text("fresh", 0, cx));
         area.read_with(cx, |a, _| assert!(a.spans().is_empty()));
         cx.run_until_parked();
+    }
+
+    /// Overview 14 Dec: Ctrl+Z / Ctrl+Y when writing mail, with bold and lists.
+    #[gpui::test]
+    fn ctrl_z_undoes_words_bold_and_lists_and_ctrl_y_redoes_them(cx: &mut TestAppContext) {
+        let (area, cx) = open(cx);
+        cx.simulate_input("Hello there");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("bye");
+        cx.simulate_keystrokes("ctrl-z");
+        area.read_with(cx, |a, _| assert_eq!(a.text(), "Hello there\n"));
+        cx.simulate_keystrokes("ctrl-z");
+        area.read_with(cx, |a, _| assert_eq!(a.text(), "Hello there", "Enter is a step of its own"));
+        cx.simulate_keystrokes("ctrl-z");
+        area.read_with(cx, |a, _| assert_eq!(a.text(), "Hello"));
+        cx.simulate_keystrokes("ctrl-shift-left ctrl-b");
+        area.read_with(cx, |a, _| assert_eq!(a.spans().to_saved(), vec![(0, 5, 1)]));
+        cx.simulate_keystrokes("ctrl-z");
+        area.read_with(cx, |a, _| {
+            assert!(a.spans().is_empty(), "bold is taken back");
+            assert_eq!(&a.text()[a.selected_range.clone()], "Hello", "with the selection it had");
+        });
+        cx.simulate_keystrokes("ctrl-y");
+        area.read_with(cx, |a, _| assert_eq!(a.spans().to_saved(), vec![(0, 5, 1)]));
+        cx.simulate_keystrokes("ctrl-shift-l");
+        area.read_with(cx, |a, _| assert_eq!(a.text(), "• Hello"));
+        cx.simulate_keystrokes("ctrl-z");
+        area.read_with(cx, |a, _| {
+            assert_eq!(a.text(), "Hello");
+            assert_eq!(a.spans().to_saved(), vec![(0, 5, 1)], "bold stays on the word");
+        });
+        // A signature swapped in from outside is a step too.
+        area.update(cx, |a, cx| a.replace_part(5..5, "\n-- \nJeroen", 0, cx));
+        cx.simulate_keystrokes("ctrl-z");
+        area.read_with(cx, |a, _| assert_eq!(a.text(), "Hello"));
+    }
+
+    /// Overview 14 Dec: word jumps, Ctrl+Home/End and Shift+Home/End in the mail editor.
+    #[gpui::test]
+    fn ctrl_keys_move_and_delete_by_word_and_line(cx: &mut TestAppContext) {
+        let (area, cx) = open(cx);
+        cx.simulate_input("Dag Jan,");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("hoe gaat het?");
+        cx.simulate_keystrokes("ctrl-home");
+        area.read_with(cx, |a, _| assert_eq!(a.cursor_offset(), 0));
+        cx.simulate_keystrokes("ctrl-right ctrl-right");
+        area.read_with(cx, |a, _| assert_eq!(a.cursor_offset(), "Dag Jan".len()));
+        cx.simulate_keystrokes("shift-home");
+        area.read_with(cx, |a, _| assert_eq!(&a.text()[a.selected_range.clone()], "Dag Jan"));
+        cx.simulate_keystrokes("ctrl-end shift-home");
+        area.read_with(cx, |a, _| assert_eq!(&a.text()[a.selected_range.clone()], "hoe gaat het?"));
+        cx.simulate_keystrokes("end ctrl-backspace ctrl-backspace");
+        area.read_with(cx, |a, _| assert_eq!(a.text(), "Dag Jan,\nhoe gaat "));
+        cx.simulate_keystrokes("ctrl-shift-home");
+        area.read_with(cx, |a, _| assert_eq!(a.selected_range, 0..a.text().len()));
+        cx.simulate_keystrokes("ctrl-home ctrl-delete");
+        area.read_with(cx, |a, _| assert_eq!(a.text(), "Jan,\nhoe gaat "));
+    }
+
+    #[gpui::test]
+    fn double_click_selects_a_word_and_triple_click_the_line(cx: &mut TestAppContext) {
+        let (area, cx) = open(cx);
+        cx.simulate_input("Dag Jan");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("tot morgen");
+        cx.run_until_parked();
+        let at = area.read_with(cx, |a, _| a.last_bounds.expect("painted").origin) + point(px(2.), px(4.));
+        let click = |cx: &mut VisualTestContext, count: usize| {
+            cx.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers: Default::default(),
+                click_count: count,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers: Default::default(),
+                click_count: count,
+            });
+        };
+        click(cx, 1);
+        click(cx, 2);
+        area.read_with(cx, |a, _| assert_eq!(&a.text()[a.selected_range.clone()], "Dag"));
+        click(cx, 3);
+        area.read_with(cx, |a, _| assert_eq!(&a.text()[a.selected_range.clone()], "Dag Jan"));
     }
 }
