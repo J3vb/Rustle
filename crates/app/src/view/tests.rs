@@ -479,6 +479,7 @@ mod snooze;
 mod tags;
 mod tasks;
 mod templates;
+mod tray;
 mod unsubscribe;
 mod web;
 mod web_calendars;

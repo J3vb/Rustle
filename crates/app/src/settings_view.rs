@@ -68,6 +68,8 @@ pub struct SettingsView {
     picture_senders: usize,
     /// `Some(password set?)` when the mail is encrypted (not in the demo).
     lock: Option<bool>,
+    /// There is a tray icon, so closing the window can keep Rustle running.
+    pub tray: bool,
     /// `Some(on?)` where Rustle can start with Windows.
     pub autostart: Option<bool>,
     /// Switches starting with Windows; tests put a stand-in here.
@@ -123,6 +125,7 @@ impl SettingsView {
             fonts,
             picture_senders,
             lock: None,
+            tray: false,
             autostart: None,
             autostart_switch: crate::autostart::switch,
             autostart_problem: None,
@@ -456,6 +459,12 @@ impl Render for SettingsView {
             chip("dark-mail-off".into(), "As the sender made it", !s.dark_mail)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.dark_mail = false, cx))),
         ];
+        let closing = vec![
+            chip("close-to-tray".into(), "Keep running in the tray", s.close_to_tray)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.close_to_tray = true, cx))),
+            chip("close-quits".into(), "Quit Rustle", !s.close_to_tray)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.close_to_tray = false, cx))),
+        ];
         let autostart = self.autostart.map(|on| {
             let mut chips = vec![
                 chip("autostart-on".into(), "Start with Windows", on)
@@ -647,6 +656,14 @@ impl Render for SettingsView {
                 notice_details,
             ),
         ];
+        if self.tray {
+            entries.push(entry(
+                GROUPS[1],
+                "Closing the window",
+                "In the tray (by the clock) Rustle keeps getting new mail and reminders. Right-click its icon to quit.",
+                closing,
+            ));
+        }
         entries.extend(autostart);
         entries.extend(lock);
         entries.extend(away);

@@ -41,6 +41,7 @@ impl MailView {
             view.own_folder_order = own_folder_order;
             view.own_account_order = own_account_order;
             view.autostart = autostart;
+            view.tray = crate::tray::active();
             view
         });
         let events = cx.subscribe(&view, |this: &mut Self, _, ev: &SettingsEvent, cx| match ev {
