@@ -12,6 +12,19 @@ use wry::{NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder, WebViewB
 // wry serves the custom scheme `rustle` on Windows as the web address `ORIGIN`.
 use crate::{Going, ORIGIN, PAGE_PATH, Page, WebPane, answer, going_to};
 
+/// See [`crate::load_system_dlls_only`].
+pub(crate) fn load_system_dlls_only() {
+    use ::windows::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories, SetDllDirectoryW,
+    };
+    // SAFETY: process-wide settings with no pointers kept; called before other threads load DLLs.
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let _ = SetDllDirectoryW(::windows::core::w!(""));
+    }
+    tracing::debug!("DLLs load from System32 only");
+}
+
 /// The window the web view becomes a child of.
 struct Parent(RawWindowHandle);
 
@@ -223,6 +236,8 @@ mod tests {
     #[test]
     #[ignore = "needs the WebView2 runtime and a desktop session"]
     fn the_real_web_view_shows_a_page_from_memory_runs_nothing_and_follows_no_link() {
+        // As in rustle.exe: the web view must work when DLLs load from System32 only.
+        crate::load_system_dlls_only();
         // SAFETY: a plain top-level window of a class Windows always has.
         let hwnd = unsafe {
             CreateWindowExW(

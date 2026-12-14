@@ -2543,7 +2543,7 @@ impl MailView {
                         .cursor_pointer()
                         .hover(|s| s.bg(Theme::hover()))
                         .text_xs()
-                        .child(div().text_color(Theme::bright()).child(att.filename.clone()))
+                        .child(div().text_color(Theme::bright()).child(crate::attachments::display_name(&att.filename)))
                         .child(
                             div()
                                 .font_family(Theme::mono_family())
@@ -2706,14 +2706,15 @@ impl MailView {
         col.child(text.child(lines))
     }
 
-    /// Turn stored picture bytes into drawable images, once per picture.
+    /// Turn stored picture bytes into drawable images, once per picture. The bytes
+    /// decide the type; SVG and pictures too big to decode are never drawn.
     fn sync_pictures(&mut self) {
         self.pictures.retain(|src, _| self.state.pictures.contains_key(src));
         for (src, pic) in &self.state.pictures {
             if self.pictures.contains_key(src) {
                 continue;
             }
-            let Some(format) = image_format(&pic.mime) else { continue };
+            let Some(format) = rustle_engine::images::drawable(&pic.data).and_then(image_format) else { continue };
             let size = imagesize::blob_size(&pic.data).map(|s| (s.width as f32, s.height as f32)).unwrap_or((0., 0.));
             self.pictures.insert(src.clone(), (Arc::new(gpui::Image::from_bytes(format, pic.data.to_vec())), size));
         }
@@ -2801,7 +2802,7 @@ impl MailView {
             .items_center()
             .gap_2()
             .text_xs()
-            .child(div().text_color(Theme::bright()).child(att.filename.clone()))
+            .child(div().text_color(Theme::bright()).child(crate::attachments::display_name(&att.filename)))
             .child(div().flex_1().min_w_0().truncate().text_color(Theme::muted()).child(note))
             .child(
                 hint_button(("open-pdf", ix), "Open in PDF app", "")
@@ -3303,7 +3304,6 @@ fn image_format(mime: &str) -> Option<gpui::ImageFormat> {
         "image/jpeg" | "image/jpg" | "image/pjpeg" => Jpeg,
         "image/gif" => Gif,
         "image/webp" => Webp,
-        "image/svg+xml" => Svg,
         "image/bmp" => Bmp,
         "image/tiff" => Tiff,
         "image/x-icon" | "image/vnd.microsoft.icon" => Ico,

@@ -61,6 +61,7 @@ use crate::settings::SettingsFile;
 use crate::view::{MailView, Quit, key_bindings};
 
 fn main() -> Result<()> {
+    rustle_webpane::load_system_dlls_only();
     let demo = std::env::args().any(|a| a == "--demo");
     let paths = AppPaths::resolve();
     let telemetry = rustle_telemetry::init(TelemetryOptions {

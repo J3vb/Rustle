@@ -251,7 +251,9 @@ pub async fn authorize_interactive(p: &OAuthProvider, login_hint: &str) -> Resul
     let (url, csrf) = req.url();
 
     info!("opening browser for sign-in");
-    if let Err(e) = open::that(url.as_str()) {
+    // Not `open::that`: on Windows it starts powershell.exe by name, and Windows looks
+    // for that next to rustle.exe first (often Downloads, where attachments land).
+    if let Err(e) = open::that_detached(url.as_str()) {
         warn!(error = %e, "could not open browser; open this URL yourself: {url}");
     }
 
