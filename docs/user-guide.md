@@ -30,6 +30,11 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+Enter | send (while writing) |
 | Ctrl+B / Ctrl+I / Ctrl+U | bold / italic / underline (while writing): for the marked text, or for what you type next |
 | Ctrl+Shift+L | bullet list on the marked lines, or off again (while writing) |
+| Ctrl+Z / Ctrl+Y | undo / redo in any text field. Typing goes back a word at a time; bold and lists go back too. Ctrl+Shift+Z also redoes |
+| Ctrl+← / Ctrl+→ | jump a word back / forward in any text field; with Shift it selects |
+| Ctrl+Backspace / Ctrl+Delete | delete the word before / after the cursor |
+| Shift+Home / Shift+End | select to the start / end of the line. Ctrl+Home / Ctrl+End go to the start / end of the whole text (with Shift: select) |
+| Double-click / triple-click | select a word / a whole line in a text field |
 | Esc | close the message you are writing. What you typed is kept as a draft. |
 | U | mark read / unread (all selected messages) |
 | Shift+U | mark every message in the folder as read (also the **Mark all read** button above the list) |
