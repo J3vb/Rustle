@@ -253,6 +253,8 @@ pub enum Event {
     },
     /// A move or delete failed; the account is resynced so the messages come back.
     RelocateFailed {
+        /// The account of the mail, when known, so the window that sent it can match the answer.
+        account: Option<AccountId>,
         error: String,
     },
     /// A folder was made, renamed or deleted on the server and in the store.
@@ -708,7 +710,7 @@ impl Engine {
                             }
                             Err(e) => {
                                 warn!(%folder, error = %e, "emptying the folder failed");
-                                let _ = me.events.send(Event::RelocateFailed { error: e.to_string() }).await;
+                                let _ = me.events.send(Event::RelocateFailed { account, error: e.to_string() }).await;
                                 // The list was cleared before the server said no: a sync brings the mail back.
                                 if let Some(account) = account {
                                     me.spawn_sync(account);
@@ -791,7 +793,7 @@ impl Engine {
             }
             Err(e) => {
                 warn!(error = %e, "move/delete failed");
-                let _ = self.events.send(Event::RelocateFailed { error: e.to_string() }).await;
+                let _ = self.events.send(Event::RelocateFailed { account, error: e.to_string() }).await;
                 // The mail left the list before the server said no: a full sync brings it back.
                 if let Some(account) = account {
                     self.spawn_sync(account);
