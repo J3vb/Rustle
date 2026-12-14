@@ -122,6 +122,8 @@ pub struct Settings {
     pub calendar_week_numbers: bool,
     /// How HTML mail is shown. Each mail also has a switch.
     pub mail_look: MailLook,
+    /// The column the mail list is sorted on, and which way.
+    pub list_order: rustle_storage::ListOrder,
 }
 
 impl Default for Settings {
@@ -138,6 +140,7 @@ impl Default for Settings {
             calendar_reminders: true,
             calendar_week_numbers: true,
             mail_look: MailLook::default(),
+            list_order: Default::default(),
         }
     }
 }
@@ -236,6 +239,7 @@ mod tests {
             calendar_reminders: false,
             calendar_week_numbers: false,
             mail_look: MailLook::Clean,
+            list_order: rustle_storage::ListOrder { by: rustle_storage::SortBy::Subject, ascending: true },
         };
         file.save(&s);
         assert_eq!(file.load(), s);

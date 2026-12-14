@@ -7,6 +7,8 @@ use rustle_engine::{Command, Event, FlagChange, FolderEdit};
 use rustle_storage::Store;
 use tracing::{debug, error, info};
 
+mod quick;
+
 use crate::sidebar::{Collapsed, Order, arrange};
 
 /// How many messages the list loads at first, and how many more each time the
@@ -111,6 +113,9 @@ pub struct MailState {
     pub body: BodyView,
     /// While set, the list shows search results from all folders instead of one folder.
     pub search: Option<String>,
+    /// The quick filter of the folder view (see `state/quick.rs`).
+    quick: rustle_storage::QuickFilter,
+    list_order: rustle_storage::ListOrder,
     /// Pictures of the open message by their `src` (cid: or web address).
     pub pictures: std::collections::HashMap<String, Picture>,
     /// The pictures that came inside the open message, unpacked once when it was opened.
@@ -228,6 +233,8 @@ impl MailState {
             last_sync: None,
             body: BodyView::Nothing,
             search: None,
+            quick: Default::default(),
+            list_order: Default::default(),
             pictures: std::collections::HashMap::new(),
             sent_pictures: std::collections::HashMap::new(),
             original: None,
@@ -312,10 +319,12 @@ impl MailState {
                 error!(error = %e, "search failed");
                 Vec::new()
             }),
-            (None, Some(f)) => self.store.list_messages(f, ask, 0).unwrap_or_else(|e| {
-                error!(error = %e, "could not load messages");
-                Vec::new()
-            }),
+            (None, Some(f)) => {
+                self.store.list_messages_filtered(f, &self.quick, self.list_order, ask, 0).unwrap_or_else(|e| {
+                    error!(error = %e, "could not load messages");
+                    Vec::new()
+                })
+            }
             (None, None) => Vec::new(),
         };
         self.show_messages(found);
@@ -352,7 +361,7 @@ impl MailState {
 
     /// Mail is grouped by conversation in a folder, not in search results.
     fn grouping(&self) -> bool {
-        self.conversations && self.search.is_none()
+        self.conversations && self.search.is_none() && self.plain_view()
     }
 
     /// Turn loaded messages (newest first) into list rows: a conversation is one row,

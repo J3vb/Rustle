@@ -44,6 +44,7 @@ use crate::theme::{Theme, scaled};
 
 mod invite;
 mod outbox;
+mod quick_filter;
 mod reader;
 mod reminders;
 mod sidebar;
@@ -179,6 +180,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("escape", CloseMenu, letters),
         KeyBinding::new("ctrl-c", CopyText, letters),
         KeyBinding::new("ctrl-e", FocusSearch, ctx),
+        KeyBinding::new("ctrl-shift-k", quick_filter::FocusQuickFilter, ctx),
         KeyBinding::new("/", FocusSearch, letters),
         KeyBinding::new("escape", ClearSearch, Some("SearchBox")),
         KeyBinding::new("enter", SearchToList, Some("SearchBox")),
@@ -352,6 +354,9 @@ pub struct MailView {
     pdfs: HashMap<(MessageId, usize), PdfView>,
     search: Entity<TextInput>,
     _search_sub: Subscription,
+    /// The words box of the quick filter bar.
+    quick_text: Entity<TextInput>,
+    _quick_sub: Subscription,
     /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
     search_round: u64,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
@@ -427,6 +432,7 @@ impl MailView {
         }
         let layout = layout_file.0.as_deref().map(Layout::load).unwrap_or_default();
         let search = cx.new(|cx| TextInput::new("Search all mail   Ctrl E", 0, cx));
+        let (quick_text, quick_sub) = quick_filter::text_box(cx);
         let search_sub = cx.subscribe(&search, |this: &mut Self, input, _: &Changed, cx| {
             let query = input.read(cx).text().to_string();
             this.move_menu = false;
@@ -490,6 +496,8 @@ impl MailView {
             pdfs: HashMap::new(),
             search,
             _search_sub: search_sub,
+            quick_text,
+            _quick_sub: quick_sub,
             search_round: 0,
             pending_focus: None,
             screen: Screen::Mail,
@@ -865,6 +873,7 @@ impl MailView {
         let cmds = self.state.set_ask_before_web_pictures(self.settings.ask_before_web_pictures);
         self.send_all(cmds);
         self.state.set_conversations(self.settings.conversations);
+        self.state.set_list_order(self.settings.list_order);
         let (mode, week_numbers) = (self.settings.calendar_mode, self.settings.calendar_week_numbers);
         self.calendar.update(cx, |c, cx| {
             c.use_mode(mode, cx);
@@ -941,6 +950,7 @@ impl MailView {
         let cmds = self.state.set_ask_before_web_pictures(new.ask_before_web_pictures);
         self.send_all(cmds);
         self.state.set_conversations(new.conversations);
+        self.state.set_list_order(new.list_order);
         self.settings_file.save(&new);
         let reminders_on = new.calendar_reminders && !self.settings.calendar_reminders;
         let week_numbers = new.calendar_week_numbers;
@@ -2008,16 +2018,18 @@ impl MailView {
             .w(px(self.fitted.1))
             .h_full()
             .child(header)
+            .children(self.render_quick_filter(cx))
             .when(rows == 0, |d| {
                 d.child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_sm()
-                        .text_color(Theme::muted())
-                        .child(if self.state.search.is_some() { "Nothing found" } else { "No messages" }),
+                    div().flex_1().flex().items_center().justify_center().text_sm().text_color(Theme::muted()).child(
+                        if self.state.search.is_some() {
+                            "Nothing found"
+                        } else if !self.state.quick_filter().is_empty() {
+                            "No messages match the filter"
+                        } else {
+                            "No messages"
+                        },
+                    ),
                 )
             })
             .when(rows > 0, |d| {
@@ -3415,6 +3427,7 @@ impl Render for MailView {
             .on_action(cx.listener(Self::close_menu))
             .on_action(cx.listener(Self::copy_text))
             .on_action(cx.listener(Self::focus_search))
+            .on_action(cx.listener(Self::focus_quick_filter))
             .on_action(cx.listener(Self::show_mail))
             .on_action(cx.listener(Self::show_calendar))
             .on_action(cx.listener(Self::show_contacts))
@@ -8171,5 +8184,6 @@ mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
     }
 
+    mod quick_filter;
     mod web;
 }

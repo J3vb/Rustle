@@ -8,6 +8,7 @@ mod contacts;
 mod drafts;
 pub mod encrypt;
 mod invites;
+mod listing;
 mod migrations;
 mod outbox;
 pub mod paths;
@@ -24,6 +25,8 @@ use rustle_domain::{
     MessageId, MessageLocation, MessageSummary, Provider, Security, ServerConfig,
 };
 use tracing::{debug, info, instrument};
+
+pub use listing::{ListOrder, QuickFilter, SortBy};
 
 pub use calendars::DavEndpoint;
 pub use contacts::Person;
@@ -496,32 +499,7 @@ impl Store {
 
     /// Newest first.
     pub fn list_messages(&self, folder: FolderId, limit: u32, offset: u32) -> Result<Vec<MessageSummary>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header,
-                    has_attachments, thread
-             FROM messages WHERE folder_id = ?1
-             ORDER BY date DESC, uid DESC LIMIT ?2 OFFSET ?3",
-        )?;
-        let rows = stmt.query_map(params![folder.0, limit, offset], |r| {
-            let from_email: Option<String> = r.get(4)?;
-            let to_json: String = r.get(5)?;
-            Ok(MessageSummary {
-                id: MessageId(r.get(0)?),
-                folder_id: folder,
-                uid: r.get::<_, i64>(1)? as u32,
-                subject: r.get(2)?,
-                from: from_email.map(|email| Address { name: r.get(3).ok().flatten(), email }),
-                to: serde_json::from_str(&to_json).unwrap_or_default(),
-                date: r.get(6)?,
-                flags: Flags::from_bits(r.get(7)?),
-                size: r.get::<_, i64>(8)? as u32,
-                message_id_header: r.get(9)?,
-                has_attachments: r.get(10)?,
-                thread: r.get(11)?,
-            })
-        })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        self.list_messages_filtered(folder, &QuickFilter::default(), ListOrder::default(), limit, offset)
     }
 
     /// One message as a list row shows it, or `None` when it is gone (deleted or moved away).
