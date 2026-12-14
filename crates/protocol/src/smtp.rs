@@ -174,7 +174,7 @@ fn transport(
         .build())
 }
 
-#[instrument(skip(creds, message), fields(host = %server.host, port = server.port))]
+#[instrument(skip(server, username, creds, message), fields(host = %server.host, port = server.port))]
 pub async fn send(
     server: &ServerConfig,
     username: &str,
