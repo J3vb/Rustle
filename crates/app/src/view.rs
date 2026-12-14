@@ -1123,7 +1123,7 @@ impl MailView {
                 f.set_signature(signature, cx);
                 match calendar {
                     Ok(url) => f.set_calendar_address(url.unwrap_or_default(), cx),
-                    Err(e) => f.calendar_address_result(Err(format!("Could not read the calendar address: {e}")), cx),
+                    Err(e) => f.calendar_address_unreadable(format!("Could not read the calendar address: {e}"), cx),
                 }
             });
         }

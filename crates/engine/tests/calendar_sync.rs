@@ -415,3 +415,22 @@ async fn a_typed_calendar_address_is_used_and_its_domain_trusted() {
     assert_eq!(s.server.calendar_starts().last().map(String::as_str), Some("https://example.org/.well-known/caldav"));
     assert!(!s.server.calendar_trusted().contains(&"icloud.com".to_string()));
 }
+
+/// Review: a sync that was running when the user saved another address
+/// stored the old server again, and the new address was never used.
+#[tokio::test]
+async fn a_calendar_address_saved_during_a_sync_wins() {
+    use rustle_engine::calendar::{calendar_address, set_calendar_address};
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let (store, account) = (s.store.clone(), s.account.id);
+    s.server.during_calendar_list(move || {
+        set_calendar_address(&store, account, "caldav.icloud.com").unwrap();
+    });
+    s.sync_at(1000).await.expect("synced from the new address");
+    assert_eq!(calendar_address(&s.store, account).unwrap().as_deref(), Some("https://caldav.icloud.com/"));
+    assert_eq!(s.server.calendar_starts().last().map(String::as_str), Some("https://caldav.icloud.com/"));
+    assert!(s.server.calendar_trusted().contains(&"icloud.com".to_string()));
+    assert_eq!(s.store.list_calendars(account).unwrap().len(), 1, "the calendars of the round that counted");
+}

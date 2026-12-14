@@ -184,6 +184,8 @@ pub struct AccountForm {
     pub calendar_saved: bool,
     /// Why the typed calendar address was refused.
     pub calendar_error: Option<String>,
+    /// The stored address could not be read: no Save, so it is not wiped by mistake.
+    pub calendar_unreadable: bool,
     /// The text last put in the calendar address field by Rustle itself.
     calendar_stored: String,
     pub busy: bool,
@@ -264,6 +266,7 @@ impl AccountForm {
             calendar_address,
             calendar_saved: false,
             calendar_error: None,
+            calendar_unreadable: false,
             calendar_stored: String::new(),
             busy: false,
             error: None,
@@ -393,8 +396,19 @@ impl AccountForm {
         self.calendar_error = None;
     }
 
+    /// Reading the stored address failed: say so and offer no Save.
+    pub fn calendar_address_unreadable(&mut self, error: String, cx: &mut Context<Self>) {
+        self.calendar_unreadable = true;
+        self.calendar_saved = false;
+        self.calendar_error = Some(error);
+        cx.notify();
+    }
+
     fn save_calendar_address(&mut self, cx: &mut Context<Self>) {
         let Mode::Existing { account, .. } = self.mode else { return };
+        if self.calendar_unreadable {
+            return;
+        }
         let text = self.calendar_address.read(cx).text().to_string();
         cx.emit(FormEvent::SaveCalendarAddress { account, text });
     }
@@ -855,11 +869,13 @@ impl Render for AccountForm {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(
-                                    button("form-save-calendar", "Save calendar address", false)
-                                        .debug_selector(|| "form-save-calendar".into())
-                                        .on_click(cx.listener(|t, _, _, cx| t.save_calendar_address(cx))),
-                                )
+                                .when(!self.calendar_unreadable, |d| {
+                                    d.child(
+                                        button("form-save-calendar", "Save calendar address", false)
+                                            .debug_selector(|| "form-save-calendar".into())
+                                            .on_click(cx.listener(|t, _, _, cx| t.save_calendar_address(cx))),
+                                    )
+                                })
                                 .when(self.calendar_saved, |d| {
                                     d.child(
                                         div()

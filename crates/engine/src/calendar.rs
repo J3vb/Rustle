@@ -335,15 +335,38 @@ pub async fn sync_calendars_at(
     account: &Account,
     now: i64,
 ) -> Result<Option<CalendarReport>, EngineError> {
+    // The user saved another calendar address while this round ran: start
+    // over from the new one (a few times at most).
+    for _ in 0..3 {
+        match sync_calendars_round(store, backend, credentials, account, now).await? {
+            Round::Done(report) => return Ok(report),
+            Round::AddressChanged => info!("calendar address changed during sync; starting over"),
+        }
+    }
+    Ok(None)
+}
+
+enum Round {
+    Done(Option<CalendarReport>),
+    AddressChanged,
+}
+
+async fn sync_calendars_round(
+    store: &Store,
+    backend: &dyn MailBackend,
+    credentials: &dyn CredentialSource,
+    account: &Account,
+    now: i64,
+) -> Result<Round, EngineError> {
+    let manual = calendar_address(store, account.id)?;
     let known = store.dav_endpoint(account.id, CALDAV)?;
     if let Some(e) = &known
         && e.url.is_none()
         && now - e.checked_at < RETRY_MISSING_SECS
     {
-        return Ok(None);
+        return Ok(Round::Done(None));
     }
-    let manual = calendar_address(store, account.id)?;
-    let Some(start) = start_url_with(account, manual.as_deref()) else { return Ok(None) };
+    let Some(start) = start_url_with(account, manual.as_deref()) else { return Ok(Round::Done(None)) };
     let manual = manual.filter(|_| takes_calendar_address(account));
     // The user may save another address while this sync waits on the network:
     // then nothing this sync found may be stored.
@@ -362,7 +385,7 @@ pub async fn sync_calendars_at(
     let home = match known.and_then(|e| e.url) {
         Some(url) => url,
         None => match dav.find_calendar_home(&start).await {
-            _ if address_changed()? => return Ok(None),
+            _ if address_changed()? => return Ok(Round::AddressChanged),
             Ok(Some(home)) => {
                 info!("calendar server found");
                 store.set_dav_endpoint(account.id, CALDAV, Some(&home), now)?;
@@ -382,19 +405,22 @@ pub async fn sync_calendars_at(
                     debug!("no calendar server");
                 }
                 store.set_dav_endpoint(account.id, CALDAV, None, now)?;
-                return Ok(None);
+                return Ok(Round::Done(None));
             }
         },
     };
 
     let remote = dav.list_calendars(&home).await?;
     if address_changed()? {
-        return Ok(None);
+        return Ok(Round::AddressChanged);
     }
     let keep: Vec<&str> = remote.iter().map(|c| c.url.as_str()).collect();
     store.remove_calendars_except(account.id, &keep)?;
     let mut report = CalendarReport { calendars: remote.len(), ..Default::default() };
     for cal in &remote {
+        if address_changed()? {
+            return Ok(Round::AddressChanged);
+        }
         match sync_one_calendar(store, dav.as_ref(), account.id, cal).await {
             Ok((fetched, removed)) => {
                 report.fetched += fetched;
@@ -416,7 +442,7 @@ pub async fn sync_calendars_at(
         failed = report.failed,
         "calendars synced"
     );
-    Ok(Some(report))
+    Ok(Round::Done(Some(report)))
 }
 
 /// Bring one calendar up to date. Returns (downloaded, removed). The ctag is

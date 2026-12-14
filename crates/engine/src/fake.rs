@@ -96,10 +96,15 @@ struct FakeDav {
     trusted: Vec<String>,
 }
 
+type Hook = Box<dyn FnOnce() + Send>;
+
 /// Clone it freely; clones share the same mailbox.
 #[derive(Clone, Default)]
 pub struct FakeBackend {
     state: Arc<Mutex<State>>,
+    /// Runs once, while the calendar list is being asked for (as if the user
+    /// did something during that network wait).
+    during_calendar_list: Arc<Mutex<Option<Hook>>>,
 }
 
 impl FakeBackend {
@@ -158,6 +163,11 @@ impl FakeBackend {
 
     pub fn serve_calendars(&self, home: &str) {
         self.state.lock().unwrap().dav.home = Some(home.into());
+    }
+
+    /// Run `f` once, the next time the calendar list is asked for.
+    pub fn during_calendar_list(&self, f: impl FnOnce() + Send + 'static) {
+        *self.during_calendar_list.lock().unwrap() = Some(Box::new(f));
     }
 
     /// No calendar server any more: discovery finds nothing.
@@ -610,6 +620,10 @@ impl DavSession for FakeBackend {
     }
 
     async fn list_calendars(&self, _home: &str) -> Result<Vec<RemoteCalendar>, EngineError> {
+        let hook = self.during_calendar_list.lock().unwrap().take();
+        if let Some(f) = hook {
+            f();
+        }
         self.dav_state(|d| {
             Ok(d.calendars
                 .iter()
