@@ -1063,6 +1063,25 @@ async fn a_flag_change_that_had_to_wait_is_written_again_when_the_server_has_it(
     assert!(s.store.message_flags(m.id).unwrap().seen, "read here too, not only on the server");
 }
 
+/// Review: read and star, one right after the other. The first change to finish last
+/// wrote its own picture of the flags and the star was gone on screen.
+#[tokio::test]
+async fn two_quick_flag_changes_on_one_mail_both_stay() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    let pool = s.pool();
+    s.server.slow_open(Some(Duration::from_millis(20)));
+    let read = rustle_engine::FlagChange { seen: Some(true), ..Default::default() };
+    let star = rustle_engine::FlagChange { flagged: Some(true), ..Default::default() };
+    let (a, b) = tokio::join!(pool.set_flags(m.id, read), pool.set_flags(m.id, star));
+    a.unwrap();
+    b.unwrap();
+    let flags = s.store.message_flags(m.id).unwrap();
+    assert!(flags.seen && flags.flagged, "{flags:?}");
+}
+
 /// Review: a folder delete that lost its connection halfway and was done again on a new
 /// one said "0 messages", because the mail had been moved on the first try.
 #[tokio::test]
@@ -2442,10 +2461,10 @@ mod relocate {
         handle.shutdown();
     }
 
-    /// Review: several deletes can count on one look at Trash. When that look fails for
-    /// good, a sync of the account makes up for it.
+    /// Review: several deletes can count on one look at Trash. When that look loses its
+    /// connection for good, it is tried once more a little later.
     #[test]
-    fn a_look_at_trash_that_fails_is_made_up_for_by_a_sync() {
+    fn a_look_at_trash_that_lost_its_connection_is_tried_once_more() {
         let s = with_trash();
         s.server.deliver("INBOX", "Gone", "x@y.be", 1);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -2463,17 +2482,18 @@ mod relocate {
             outbox: Default::default(),
             watch: None,
         });
-        // Both tries of the look lose their connection; the sync after it gets through.
+        // Both tries of the first look lose their connection; the look after it gets through.
         s.server.lose_connection_on("Trash", 2);
         handle.send(Command::Delete(vec![m.id]));
-        let mut events = Vec::new();
-        rt.block_on(async {
-            while !matches!(events.last(), Some(Event::SyncFinished { .. })) {
-                events.push(tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap());
+        let events: Vec<Event> = rt.block_on(async {
+            let mut events = Vec::new();
+            while events.len() < 3 {
+                events.push(tokio::time::timeout(Duration::from_secs(8), handle.events.recv()).await.unwrap().unwrap());
             }
+            events
         });
-        assert!(matches!(events[0], Event::Relocated { count: 1, .. }), "{events:?}");
-        assert!(events.iter().any(|e| matches!(e, Event::SyncStarted { .. })), "{events:?}");
+        let looked = Event::FoldersRefreshed { account: s.account.id };
+        assert_eq!(events, [Event::Relocated { account: s.account.id, count: 1 }, looked.clone(), looked]);
         assert_eq!(folder(&s, "Trash").total, 1, "Trash shows the mail after all");
         handle.shutdown();
     }

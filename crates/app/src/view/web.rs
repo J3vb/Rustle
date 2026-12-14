@@ -56,7 +56,10 @@ impl MailView {
     /// May the window close now? `false`: its web view is being made at this moment. The
     /// window then closes by itself as soon as that is done (a fraction of a second).
     pub fn ready_to_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if matches!(self.web, Web::Starting | Web::Closing) {
+        if matches!(self.web, Web::Closing) {
+            return false;
+        }
+        if matches!(self.web, Web::Starting) {
             tracing::debug!("the window waits for its web view before it closes");
             self.web = Web::Closing;
             self.web_shows = None;

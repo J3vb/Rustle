@@ -340,8 +340,10 @@ impl SessionPool {
             .await;
         match result {
             Ok(()) => {
-                // A sync that ran while this waited for a connection wrote the server's old
-                // flags over the change. The server has the new ones now: write them again.
+                // A sync that ran while this waited for a connection may have written the
+                // server's old flags over the change, and another change may have come in
+                // between. The server has this change now: put it on what is stored now.
+                let after = change.apply(self.store.message_flags(message)?);
                 self.store.set_message_flags(message, after)?;
                 let gmail_like = self.store.list_folders(loc.account)?.iter().any(|f| f.role == Some(FolderRole::All));
                 let copies = if gmail_like { self.store.copy_flags_to_label_copies(message)? } else { 0 };
@@ -424,6 +426,12 @@ impl SessionPool {
                 match result {
                     Ok(()) => {
                         report.changed += list.len();
+                        // As for one mail: the change goes on what is stored now.
+                        for (id, _, _) in &list {
+                            if let Ok(now) = self.store.message_flags(*id) {
+                                let _ = self.store.set_message_flags(*id, change.apply(now));
+                            }
+                        }
                         let gmail_like = self
                             .store
                             .list_folders(loc.account)

@@ -50,7 +50,7 @@ impl From<rustle_protocol::ProtocolError> for EngineError {
             e if e.is_auth() => EngineError::Auth(e.to_string()),
             // Trying again will not help: the user has to change the message.
             rustle_protocol::ProtocolError::Rejected(_) => EngineError::Invalid(e.to_string()),
-            e if e.connection_lost() => EngineError::Lost(e.to_string()),
+            e if e.connection_lost() || e.half_read() => EngineError::Lost(e.to_string()),
             e => EngineError::Server(e.to_string()),
         }
     }

@@ -142,11 +142,7 @@ impl MailSession for ImapConnection {
         Ok(ImapConnection::fetch_flags(self, uids).await?)
     }
     async fn fetch_flags_changed_since(&mut self, modseq: u64) -> Result<Vec<(u32, Flags)>, EngineError> {
-        // An answer that cannot be read may be half on the line still: this connection is
-        // not used again. (A BAD is a plain refusal; the caller then reads the folder in full.)
-        ImapConnection::fetch_flags_changed_since(self, modseq)
-            .await
-            .map_err(|e| if e.half_read() { EngineError::Lost(e.to_string()) } else { e.into() })
+        Ok(ImapConnection::fetch_flags_changed_since(self, modseq).await?)
     }
     async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
         Ok(ImapConnection::select(self, path).await?)

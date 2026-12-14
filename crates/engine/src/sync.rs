@@ -251,7 +251,8 @@ async fn sync_folders(
         let span = info_span!("folder", path = %rf.path);
         match sync_folder(store, session, local.id, &rf.path, opts).instrument(span).await {
             Ok(r) => report.add_folder(local, r),
-            Err(e) if e.is_auth() => return Err(e),
+            // Without a connection the other folders cannot be read either.
+            Err(e) if e.is_auth() || e.connection_lost() => return Err(e),
             Err(e) => {
                 warn!(folder = %rf.path, error = %e, "folder sync failed, skipping");
                 report.folder_errors.push((rf.path.clone(), e.to_string()));

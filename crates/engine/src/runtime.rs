@@ -362,6 +362,9 @@ impl Drop for EngineHandle {
     }
 }
 
+/// A look at a folder that lost its connection is tried again after this long.
+const REFRESH_AGAIN_AFTER: Duration = Duration::from_secs(2);
+
 pub struct Engine {
     pub(crate) cfg: EngineConfig,
     running: Mutex<HashSet<AccountId>>,
@@ -813,6 +816,10 @@ impl Engine {
 
     /// Sync just these folders in the background, then tell the UI to reload.
     pub(crate) fn spawn_refresh(self: Arc<Self>, account: AccountId, folders: Vec<FolderId>) {
+        self.spawn_refresh_try(account, folders, true);
+    }
+
+    fn spawn_refresh_try(self: Arc<Self>, account: AccountId, folders: Vec<FolderId>, first_try: bool) {
         // A folder that already waits for its look will show this change too.
         let folders: Vec<FolderId> = {
             let mut waiting = self.refresh_waiting.lock().unwrap();
@@ -822,8 +829,11 @@ impl Engine {
             return;
         }
         tokio::spawn(async move {
+            if !first_try {
+                tokio::time::sleep(REFRESH_AGAIN_AFTER).await;
+            }
             let turn = self.refresh_turn.lock().unwrap().entry(account).or_default().clone();
-            let _turn = turn.lock().await;
+            let turn = turn.lock().await;
             // From here on a new change to these folders needs a look of its own.
             {
                 let mut waiting = self.refresh_waiting.lock().unwrap();
@@ -833,13 +843,17 @@ impl Engine {
             }
             // A single folder that failed is logged where it happened.
             let failed = self.pool.refresh_folders(account, &folders, &self.cfg.sync_options).await.err();
+            drop(turn);
             let _ = self.events.send(Event::FoldersRefreshed { account }).await;
-            if let Some(e) = failed {
-                // Several deletes may count on this one look. A sync of the account makes up for it.
-                warn!(%account, error = %e, "folder refresh failed, syncing the account instead");
-                if !e.needs_sign_in() {
-                    self.spawn_sync(account);
+            match failed {
+                // Several deletes may count on this one look: with the connection gone, it
+                // is tried once more a little later. Quietly; the next sync shows it anyway.
+                Some(e) if first_try && e.connection_lost() => {
+                    warn!(%account, error = %e, "folder refresh failed, trying once more");
+                    self.spawn_refresh_try(account, folders, false);
                 }
+                Some(e) => warn!(%account, error = %e, "folder refresh failed, the next sync will show it"),
+                None => {}
             }
         });
     }
