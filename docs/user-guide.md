@@ -172,6 +172,7 @@ Open it with the **Settings** button at the top, or Ctrl+,. Every choice applies
 The settings are on one page, in five groups: **Reading**, **Mail**, **Calendar**, **Privacy and security**, **Accounts and folders**. In a wide window two groups stand next to each other. Type in **Search settings** to keep only the settings that fit (a word from the name, the help line or the group); the round chips after **Jump to** bring a group into view. Esc or **Close** closes the page.
 
 - **Text size**: Small, Normal, Large or Extra large, for everything in the window. Rows and buttons grow with the text.
+- **Colours**: Dark, Light, or Like Windows (follows the light or dark mode of Windows, also when it changes).
 - **Line spacing**: more room between the lines of a message you read or write.
 - **Font**: the standard font, or one that is made to be easy to read. OpenDyslexic and Atkinson Hyperlegible come with Rustle; Verdana, Tahoma, Calibri, Comic Sans and Lexend are offered when your computer has them.
 - **Check all folders**: every 1, 5, 15 or 30 minutes, or only when you press F5.

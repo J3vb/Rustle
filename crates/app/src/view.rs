@@ -395,6 +395,8 @@ pub struct MailView {
     settings_file: SettingsFile,
     settings_view: Option<Entity<SettingsView>>,
     _settings_sub: Option<Subscription>,
+    /// Redraws when Windows switches between light and dark mode.
+    _appearance_sub: Option<Subscription>,
     /// The right-click menu that is open.
     menu: Option<ContextMenu>,
     /// The list of recent problems, opened from the status bar.
@@ -542,6 +544,7 @@ impl MailView {
             settings_file: SettingsFile::default(),
             settings_view: None,
             _settings_sub: None,
+            _appearance_sub: None,
             menu: None,
             notices_open: false,
             keys_open: false,
@@ -999,6 +1002,17 @@ impl MailView {
     /// The font for the whole window.
     fn font_family(&self) -> SharedString {
         if self.settings.font.is_empty() { Theme::font_family().into() } else { self.settings.font.clone().into() }
+    }
+
+    /// Dark or light, as chosen (or as Windows is). A change redraws every window of Rustle.
+    fn use_colours(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self._appearance_sub.is_none() {
+            self._appearance_sub = Some(cx.observe_window_appearance(window, |_, _, cx| cx.notify()));
+        }
+        if crate::theme::use_appearance(self.settings.appearance, window.appearance()) {
+            tracing::info!(light = crate::theme::is_light(), "colours changed");
+            cx.defer(|cx| cx.refresh_windows());
+        }
     }
 
     /// How much bigger (or smaller) than Normal everything is drawn.
@@ -2318,8 +2332,8 @@ impl MailView {
                             .justify_center()
                             .size(scaled(32.))
                             .rounded(px(4.))
-                            .bg(gpui::rgb(0x3a3550))
-                            .text_color(gpui::rgb(0xc9b8ff))
+                            .bg(Theme::initials_bg())
+                            .text_color(Theme::initials_text())
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(initials(&name)),
@@ -3426,6 +3440,7 @@ impl Render for MailView {
         if let Some(handle) = self.pending_focus.take() {
             window.focus(&handle, cx);
         }
+        self.use_colours(window, cx);
         self.sync_web(window, cx);
         self.sync_pictures();
         self.sync_pdfs(cx);
@@ -7731,6 +7746,28 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(writing(&view, cx), 20.);
+    }
+
+    /// Settings > Colours: dark, light or like Windows; the window redraws at once.
+    #[gpui::test]
+    fn the_colours_follow_the_choice_and_windows(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        cx.run_until_parked();
+        assert!(!crate::theme::is_light(), "dark unless chosen");
+        let dark_bg = Theme::bg();
+        open_settings_dialog(&view, cx);
+        pick(cx, "colours-Light");
+        assert!(crate::theme::is_light());
+        assert_ne!(Theme::bg(), dark_bg);
+        view.read_with(cx, |v, _| assert_eq!(v.settings.appearance, crate::settings::Appearance::Light));
+
+        pick(cx, "colours-FollowWindows");
+        let windows_light = cx.update(|window, _| {
+            matches!(window.appearance(), gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight)
+        });
+        assert_eq!(crate::theme::is_light(), windows_light);
+        pick(cx, "colours-Dark");
+        assert!(!crate::theme::is_light());
     }
 
     /// Ctrl and + / - / 0 (or Ctrl and the wheel over the text) zoom the open mail only.
