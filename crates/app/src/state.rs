@@ -330,7 +330,10 @@ impl MailState {
         // The open message stays on screen: when newer mail of its conversation
         // came in and would fold it away, the conversation is shown opened.
         if let Some(open) = selected_uid.and_then(|id| found.iter().find(|m| m.id == id))
-            && found.iter().find(|m| thread_key(m) == thread_key(open)).is_some_and(|newest| newest.id != open.id)
+            && found
+                .iter()
+                .find(|m| thread_key(m) == thread_key(open) && !self.lives_elsewhere(m))
+                .is_some_and(|newest| newest.id != open.id)
         {
             self.opened.insert(thread_key(open));
         }
@@ -464,8 +467,8 @@ impl MailState {
                 count: rest.len() + 1,
                 unread,
                 open: false,
-                flagged: m.flags.flagged || rest.iter().any(|m| m.flags.flagged),
-                files: m.has_attachments || rest.iter().any(|m| m.has_attachments),
+                flagged: m.flags.flagged || rest.iter().any(|m| m.flags.flagged && !self.lives_elsewhere(m)),
+                files: m.has_attachments || rest.iter().any(|m| m.has_attachments && !self.lives_elsewhere(m)),
             };
         }
         if index > 0 && thread_key(&self.messages[index - 1]) == key {
@@ -681,7 +684,7 @@ impl MailState {
             .unwrap_or(index);
         self.anchor = Some(self.messages[anchor].id);
         let (from, to) = (anchor.min(index), anchor.max(index));
-        self.marked = self.messages[from..=to].iter().map(|m| m.id).collect();
+        self.marked = self.messages[from..=to].iter().filter(|m| !self.lives_elsewhere(m)).map(|m| m.id).collect();
         self.selected_message = Some(index);
         if self.marked.len() < 2 {
             self.marked.clear();
@@ -1121,7 +1124,8 @@ impl MailState {
     /// Mark every message of the open folder as read, also the ones the list has not loaded.
     pub fn mark_all_read(&mut self) -> Vec<Command> {
         let Some(folder) = self.open_folder().filter(|f| f.unread > 0).map(|f| f.id) else { return Vec::new() };
-        for m in self.loaded_mut() {
+        // Sent answers shown inside conversations live in another folder and stay as they are.
+        for m in self.loaded_mut().filter(|m| m.folder_id == folder) {
             m.flags.seen = true;
         }
         if let Some(f) = self.accounts.iter_mut().flat_map(|t| t.folders.iter_mut()).find(|f| f.id == folder) {
@@ -3377,6 +3381,20 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         assert!(picked.iter().all(|id| s.loaded().any(|m| m.id == *id && m.folder_id == inbox)));
         s.select_all();
         assert!(s.selection().iter().all(|id| s.loaded().any(|m| m.id == *id && m.folder_id == inbox)));
+
+        // A shift-click range over the opened conversation leaves my answer out too.
+        s.set_thread_open(0, true);
+        s.select_message(0);
+        s.select_range_to(3);
+        assert_eq!(s.marked.len(), 3);
+        assert!(s.marked.iter().all(|id| s.loaded().any(|m| m.id == *id && m.folder_id == inbox)));
+        s.set_thread_open(0, false);
+
+        // With the Inbox lead open, a newer answer of mine does not force the conversation open.
+        s.select_message(0);
+        s.reload();
+        assert!(matches!(s.thread_row(0), ThreadRow::Lead { open: false, .. }));
+        assert_eq!(s.selected_message, Some(0));
 
         // When the Inbox mail is gone, the answer alone is not shown.
         s.take_out(&picked);

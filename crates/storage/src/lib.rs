@@ -839,8 +839,6 @@ pub fn sort_as_tree(folders: &mut [Folder]) {
     folders.sort_by_cached_key(key);
 }
 
-/// Folders with their unread and total counts. Answered from the
-/// `messages_folder_flags` index alone, without reading the mail rows.
 /// The columns `summary_row` reads, in its order.
 pub(crate) const SUMMARY_COLUMNS: &str = "id, uid, subject, from_name, from_email, to_json, date, flags, size, \
      message_id_header, has_attachments, thread, folder_id";
@@ -865,6 +863,8 @@ pub(crate) fn summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSumm
     })
 }
 
+/// Folders with their unread and total counts. Answered from the
+/// `messages_folder_flags` index alone, without reading the mail rows.
 const LIST_FOLDERS_SQL: &str = "SELECT f.id, f.path, f.delimiter, f.role, f.uid_validity,
         COALESCE(SUM(CASE WHEN (m.flags & 1) = 0 THEN 1 ELSE 0 END), 0),
         COUNT(m.id), f.selectable

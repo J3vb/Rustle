@@ -120,7 +120,9 @@ impl Store {
     /// The account's own sent mail in these conversations, newest first, so a
     /// conversation in another folder can show the answers that were sent.
     pub fn sent_in_threads(&self, account: AccountId, threads: &[i64]) -> Result<Vec<MessageSummary>> {
-        let threads: Vec<i64> = threads.iter().copied().filter(|t| *t != 0).collect();
+        let mut threads: Vec<i64> = threads.iter().copied().filter(|t| *t != 0).collect();
+        threads.sort_unstable();
+        threads.dedup();
         if threads.is_empty() {
             return Ok(Vec::new());
         }
