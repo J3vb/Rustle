@@ -76,8 +76,9 @@ impl Store {
         encrypt::prepare(path, key)?;
         let conn = Self::open_raw(path, key)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        // With WAL this is still safe from corruption; a power cut can only lose the
-        // last moments of writes, which the next sync fetches again. Saves a disk flush per write.
+        // With WAL this is still safe from corruption, and saves a disk flush per write.
+        // A power cut can lose the last moments of writes: fine for what the next sync
+        // fetches again. Mail only kept here (outbox, drafts) is written with `durable`.
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         Self::init(conn)
     }
@@ -123,6 +124,17 @@ impl Store {
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Run `f` with writes flushed to disk at once (`synchronous=FULL`), for data that
+    /// only exists here and that no sync can bring back. The normal mode returns after.
+    pub(crate) fn durable<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = self.conn();
+        let before: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        let result = f(&conn);
+        conn.pragma_update(None, "synchronous", before)?;
+        result
     }
 
     pub fn schema_version(&self) -> Result<u32> {
