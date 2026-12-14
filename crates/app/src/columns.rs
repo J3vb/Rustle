@@ -184,10 +184,16 @@ impl ListColumns {
 
     /// The widest a name column can be made (at Normal text size) in a list `list_w`
     /// wide that draws `fit` now, so the other columns and the subject keep their room.
+    /// For names that are not shrunk: the width a column has now always fits.
     pub fn widest(&self, column: Column, fit: &Fit, list_w: f32, scale: f32) -> f32 {
+        let chosen = match column {
+            Column::From => self.from_w,
+            Column::To => self.to_w,
+            _ => 0.,
+        };
         let drawn = fit.width(column).unwrap_or(0.);
         let spare = (list_w - fit.needs(scale)).max(0.);
-        ((drawn + spare) / scale).floor().clamp(MIN_NAME, MAX_NAME)
+        ((drawn + spare) / scale).floor().max(chosen).clamp(MIN_NAME, MAX_NAME)
     }
 }
 
@@ -323,6 +329,20 @@ mod tests {
         let fit = columns.fit(470., 1.);
         assert_eq!(columns.widest(Column::From, &fit, 470., 1.), 276.);
         assert_eq!(columns.widest(Column::From, &fit, 2000., 1.), MAX_NAME);
+    }
+
+    /// Review: in a list with no room to spare, rounding could make "the widest" one
+    /// less than the width the column has, so a drag to the right made it narrower.
+    #[test]
+    fn the_widest_is_never_less_than_the_width_a_column_has() {
+        for scale in [0.9, 1., 1.1, 1.3] {
+            for chosen in 60..=360 {
+                let columns = ListColumns { from_w: chosen as f32, ..ListColumns::default() };
+                let exact = Fit { from: Some(chosen as f32 * scale), to: None, size: None, date: Some(64. * scale) };
+                let widest = columns.widest(Column::From, &exact, exact.needs(scale), scale);
+                assert_eq!(widest, chosen as f32, "{chosen} at {scale}");
+            }
+        }
     }
 
     #[test]
