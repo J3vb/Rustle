@@ -969,19 +969,22 @@ impl MailState {
     /// Move to the folder above (-1) or below (+1) in the sidebar.
     pub fn move_folder(&mut self, delta: isize) {
         let order = self.folder_order();
-        if order.is_empty() {
-            return;
-        }
         // "All inboxes" is the place above the first folder (-1) when it is there.
         let top = if self.has_all_inboxes() { -1 } else { 0 };
+        let last = order.len() as isize - 1;
+        if last < top {
+            return;
+        }
         let current = if self.all_inboxes {
             Some(-1)
         } else {
             self.selected_folder.and_then(|id| order.iter().position(|f| *f == id)).map(|i| i as isize)
         };
         let next = match current {
-            Some(i) => (i + delta).clamp(top, order.len() as isize - 1),
-            None => 0,
+            Some(i) => (i + delta).clamp(top, last),
+            // The open folder is hidden (its account is closed): up goes to the top.
+            None if delta < 0 => top,
+            None => 0.min(last),
         };
         match usize::try_from(next) {
             Ok(next) => self.select_folder(order[next]),
@@ -1246,9 +1249,34 @@ impl MailState {
 
     pub fn archive_selected(&mut self) -> Vec<Command> {
         match self.archive_target() {
-            Some(to) => self.move_selected(to),
+            Some(_) => self.move_selected_by_role(&[FolderRole::Archive, FolderRole::All]),
             None => Vec::new(),
         }
+    }
+
+    /// Move each selected message to the folder with one of these roles in its own account
+    /// (first role wins). A selection can hold mail of several accounts (All inboxes, search).
+    fn move_selected_by_role(&mut self, roles: &[FolderRole]) -> Vec<Command> {
+        let ids = self.selection();
+        let picked: Vec<(MessageId, FolderId)> =
+            self.loaded().filter(|m| ids.contains(&m.id)).map(|m| (m.id, m.folder_id)).collect();
+        let mut per_target: Vec<(FolderId, Vec<MessageId>)> = Vec::new();
+        for (id, from) in picked {
+            let Some(tree) = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == from)) else { continue };
+            let Some(to) =
+                roles.iter().find_map(|role| tree.folders.iter().find(|f| f.role == Some(*role) && f.selectable))
+            else {
+                continue;
+            };
+            if to.id == from {
+                continue;
+            }
+            match per_target.iter_mut().find(|(t, _)| *t == to.id) {
+                Some((_, list)) => list.push(id),
+                None => per_target.push((to.id, vec![id])),
+            }
+        }
+        per_target.into_iter().flat_map(|(to, ids)| self.move_messages(&ids, to)).collect()
     }
 
     fn selection_in(&self, role: FolderRole) -> bool {
@@ -1268,7 +1296,8 @@ impl MailState {
     /// Move the selection to Junk, or from Junk back to the Inbox.
     pub fn toggle_spam(&mut self) -> Vec<Command> {
         match self.spam_action() {
-            Some(SpamAction::Spam(to) | SpamAction::NotSpam(to)) => self.move_selected(to),
+            Some(SpamAction::Spam(_)) => self.move_selected_by_role(&[FolderRole::Junk]),
+            Some(SpamAction::NotSpam(_)) => self.move_selected_by_role(&[FolderRole::Inbox]),
             None => Vec::new(),
         }
     }
@@ -1550,12 +1579,14 @@ impl MailState {
             .map(|t| t.account.id)
     }
 
-    /// The name of the account a folder belongs to, as the folder list shows it.
+    /// The name of the account a folder belongs to, as the folder list shows it. When
+    /// another account has the same name (it is the sender name), the mail address tells them apart.
     pub fn account_name_of(&self, folder: FolderId) -> Option<String> {
-        self.accounts
-            .iter()
-            .find(|t| t.folders.iter().any(|f| f.id == folder))
-            .map(|t| t.account.config.display_name.clone())
+        let tree = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder))?;
+        let name = &tree.account.config.display_name;
+        let shared =
+            self.accounts.iter().any(|t| t.account.id != tree.account.id && t.account.config.display_name == *name);
+        Some(if shared || name.trim().is_empty() { tree.account.config.email.clone() } else { name.clone() })
     }
 
     pub fn total_unread(&self) -> u32 {
@@ -1569,10 +1600,19 @@ impl MailState {
 
     /// Show one message: open its folder and select it. False when it is not there (any more).
     pub fn show_message(&mut self, folder: FolderId, message: MessageId) -> bool {
+        // Mail of an Inbox opens in "All inboxes" when that is on screen.
+        if self.all_inboxes && self.search.is_none() && self.inbox_ids().contains(&folder) && self.open_row(message) {
+            return true;
+        }
         self.select_folder(folder);
         if self.selected_folder != Some(folder) {
             return false;
         }
+        self.open_row(message)
+    }
+
+    /// Select the row of `message`, opening its conversation when it is folded away.
+    fn open_row(&mut self, message: MessageId) -> bool {
         if let Some(key) = self.folded.values().flatten().find(|m| m.id == message).map(thread_key) {
             // It sits folded inside a conversation: open that up.
             self.opened.insert(key);
@@ -1887,7 +1927,7 @@ mod tests {
     /// Jeroen's design (Night refined): one "All inboxes" row with the Inbox of every account.
     #[test]
     fn all_inboxes_shows_every_inbox_together() {
-        let (store, _, inbox, sent) = store_with_mail();
+        let (store, acc, inbox, sent) = store_with_mail();
         let mut s = MailState::new(store.clone());
         assert!(!s.has_all_inboxes(), "one account: its Inbox is enough");
         s.select_all_inboxes();
@@ -1937,6 +1977,36 @@ mod tests {
         assert_eq!(s.sender_account(None), Some(s.accounts[0].account.id));
         s.select_folder(inbox);
 
+        // A notice for Inbox mail opens it right here.
+        s.select_all_inboxes();
+        let newest = s.messages[2].clone();
+        assert!(s.show_message(newest.folder_id, newest.id));
+        assert!(s.all_inboxes);
+        assert_eq!(s.selected().map(|m| m.id), Some(newest.id));
+
+        // Archive and Spam of mail from both accounts: each to its own account's folder.
+        let home_junk = store.upsert_folder(acc, "Spam", Some("/"), Some(FolderRole::Junk)).unwrap();
+        let work_junk = store.upsert_folder(other, "Spam", Some("/"), Some(FolderRole::Junk)).unwrap();
+        s.reload();
+        s.select_all_inboxes();
+        s.select_message(1);
+        s.select_range_to(2);
+        let picked: Vec<(MessageId, FolderId)> = s.messages[1..3].iter().map(|m| (m.id, m.folder_id)).collect();
+        assert_ne!(picked[0].1, picked[1].1, "one of each account");
+        let sent_to = |c: &Command| match c {
+            Command::Move { messages, to } => (messages.clone(), *to),
+            other => panic!("{other:?}"),
+        };
+        let mut moves: Vec<_> = s.toggle_spam().iter().map(sent_to).collect();
+        moves.sort_by_key(|(_, to)| to.0);
+        let junk_of = |folder: FolderId| if folder == inbox { home_junk } else { work_junk };
+        let mut wanted: Vec<_> = picked.iter().map(|(id, f)| (vec![*id], junk_of(*f))).collect();
+        wanted.sort_by_key(|(_, to)| to.0);
+        assert_eq!(moves, wanted);
+        assert!(matches!(s.status, Status::Idle | Status::Ok(_)), "no error");
+        s.reload();
+        s.select_folder(inbox);
+
         // Alt+Up from the first folder reaches the row, Alt+Down leaves it.
         s.move_folder(-1);
         assert!(s.all_inboxes);
@@ -1944,6 +2014,15 @@ mod tests {
         assert!(s.all_inboxes, "nothing above it");
         s.move_folder(1);
         assert!(!s.all_inboxes);
+        // Both accounts closed: the row is still reachable, and Alt+Down has nowhere to go.
+        let ids: Vec<AccountId> = s.accounts.iter().map(|t| t.account.id).collect();
+        ids.iter().for_each(|id| s.toggle_account(*id));
+        s.move_folder(-1);
+        assert!(s.all_inboxes, "up from a hidden folder");
+        s.move_folder(1);
+        assert!(s.all_inboxes);
+        ids.iter().for_each(|id| s.toggle_account(*id));
+        s.select_folder(inbox);
 
         // The open mail stays open when the folder from before is gone.
         s.select_folder(sent);
@@ -1964,6 +2043,17 @@ mod tests {
         assert!(!s.all_inboxes);
         assert_eq!(s.selected_folder, Some(inbox));
         assert_eq!(s.messages.len(), 2);
+    }
+
+    /// Two accounts with the same sender name: All inboxes tells them apart by address.
+    #[test]
+    fn accounts_with_the_same_name_are_told_apart_by_address() {
+        let (store, _, inbox, _) = store_with_mail();
+        let other = store.insert_account(&preset(Provider::Telenet, "work@telenet.be", "Me")).unwrap();
+        let work = store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let s = MailState::new(store);
+        assert_eq!(s.account_name_of(inbox).as_deref(), Some("me@telenet.be"));
+        assert_eq!(s.account_name_of(work).as_deref(), Some("work@telenet.be"));
     }
 
     fn store_with_many(count: u32) -> (Store, FolderId, FolderId) {
