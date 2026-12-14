@@ -20,7 +20,7 @@ use crate::EngineError;
 use crate::actions::{FlagChange, FolderEdit, SessionPool};
 use crate::backend::MailBackend;
 use crate::setup::AccountSetup;
-use crate::sync::{SyncOptions, SyncReport, sync_account, sync_some_folders};
+use crate::sync::{SyncOptions, SyncReport, sync_account_kept, sync_some_folders};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -972,15 +972,20 @@ impl Engine {
         let mut new_mail = Vec::new();
         let event = match self.cfg.store.get_account(account) {
             Ok(acc) => {
-                match sync_account(
+                let kept = self.pool.take_for_sync(account).await;
+                let (result, session) = sync_account_kept(
                     &self.cfg.store,
                     self.cfg.backend.as_ref(),
                     self.cfg.credentials.as_ref(),
                     &acc,
                     &self.cfg.sync_options,
+                    kept,
                 )
-                .await
-                {
+                .await;
+                if let Some(s) = session {
+                    self.pool.keep_for_sync(account, s).await;
+                }
+                match result {
                     Ok(mut report) => {
                         new_mail = std::mem::take(&mut report.new_mail);
                         Event::SyncFinished { account, report }

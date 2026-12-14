@@ -938,6 +938,13 @@ impl MailSession for FakeSession {
         Ok(!self.state.lock().unwrap().no_idle)
     }
 
+    async fn noop(&mut self) -> Result<(), EngineError> {
+        if self.state.lock().unwrap().generation != self.generation {
+            return Err(EngineError::Server("connection closed by server".into()));
+        }
+        Ok(())
+    }
+
     async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, bool), EngineError> {
         let before = self.with_selected(|f| (f.uid_validity, fingerprint(f)))?;
         self.state.lock().unwrap().idles += 1;

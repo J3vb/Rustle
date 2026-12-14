@@ -22,6 +22,9 @@ pub struct SessionPool {
     backend: Arc<dyn MailBackend>,
     credentials: Arc<dyn CredentialSource>,
     idle: Mutex<HashMap<AccountId, Box<dyn MailSession>>>,
+    /// The connection of each account's last timed sync, kept for the next one.
+    /// Separate from `idle`, so a long sync never holds up a click.
+    sync_kept: Mutex<HashMap<AccountId, Box<dyn MailSession>>>,
 }
 
 /// Which flags to change. `None` leaves a flag as it is.
@@ -61,7 +64,7 @@ impl FlagChange {
 
 impl SessionPool {
     pub fn new(store: Store, backend: Arc<dyn MailBackend>, credentials: Arc<dyn CredentialSource>) -> Self {
-        Self { store, backend, credentials, idle: Mutex::new(HashMap::new()) }
+        Self { store, backend, credentials, idle: Mutex::new(HashMap::new()), sync_kept: Mutex::new(HashMap::new()) }
     }
 
     async fn checkout(&self, account: AccountId) -> Result<(Box<dyn MailSession>, bool), EngineError> {
@@ -113,18 +116,38 @@ impl SessionPool {
         }
     }
 
-    /// Drop the pooled connection of one account (after sign-in or removal).
+    /// Drop the pooled connections of one account (after sign-in or removal).
     pub async fn forget(&self, account: AccountId) {
-        if let Some(s) = self.idle.lock().await.remove(&account) {
+        let pooled = self.idle.lock().await.remove(&account);
+        let kept = self.sync_kept.lock().await.remove(&account);
+        for s in pooled.into_iter().chain(kept) {
             s.logout().await;
         }
     }
 
     /// Close every pooled connection.
     pub async fn close_all(&self) {
-        let sessions: Vec<_> = self.idle.lock().await.drain().map(|(_, s)| s).collect();
+        let mut sessions: Vec<_> = self.idle.lock().await.drain().map(|(_, s)| s).collect();
+        sessions.extend(self.sync_kept.lock().await.drain().map(|(_, s)| s));
         for s in sessions {
             s.logout().await;
+        }
+    }
+
+    /// The connection the account's last sync left, if any.
+    pub(crate) async fn take_for_sync(&self, account: AccountId) -> Option<Box<dyn MailSession>> {
+        self.sync_kept.lock().await.remove(&account)
+    }
+
+    /// Keep a sync's connection for the account's next sync.
+    pub(crate) async fn keep_for_sync(&self, account: AccountId, session: Box<dyn MailSession>) {
+        // The account may have been removed while it synced.
+        if self.store.get_account(account).is_err() {
+            session.logout().await;
+            return;
+        }
+        if let Some(old) = self.sync_kept.lock().await.insert(account, session) {
+            old.logout().await;
         }
     }
 
