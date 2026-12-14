@@ -58,5 +58,6 @@ fn a_mail_file_opens_as_text_and_other_files_are_left_alone(cx: &mut TestAppCont
 
     // A file that is gone says so.
     view.update(cx, |v, cx| v.open_mail_files(vec![dir.path().join("gone.eml")], cx));
+    cx.run_until_parked();
     view.read_with(cx, |v, _| assert!(matches!(&v.state.status, Status::Error(m) if m.contains("gone.eml"))));
 }

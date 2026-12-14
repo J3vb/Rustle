@@ -77,6 +77,30 @@ pub fn source_text(raw: &[u8]) -> String {
     text
 }
 
+/// An `.eml` file as text to read. At most `MAX_MAIL_FILE` is read, and the text shown is cut like a source.
+pub fn read_mail_file(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    std::fs::File::open(path)?.take(MAX_MAIL_FILE + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_MAIL_FILE {
+        return Err(std::io::Error::other("it is bigger than 100 MB"));
+    }
+    Ok(cut_text(rustle_protocol::mime::eml_as_text(&raw)))
+}
+
+/// Text cut at `MAX_SOURCE` bytes, on a character edge, saying so.
+fn cut_text(mut text: String) -> String {
+    if text.len() > MAX_SOURCE {
+        let mut end = MAX_SOURCE;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str("\n\n[Cut off here: the text is too long to show.]");
+    }
+    text
+}
+
 /// A file name for a mail: its subject, made safe, with `.eml`.
 pub fn eml_name(subject: &str) -> String {
     let subject = subject.trim();
@@ -169,28 +193,29 @@ impl MailView {
     pub(super) fn open_mail_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> bool {
         let mails: Vec<PathBuf> =
             paths.into_iter().filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("eml"))).collect();
-        for path in &mails {
+        let any = !mails.is_empty();
+        for path in mails {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let read = std::fs::metadata(path).and_then(|m| {
-                if m.len() > MAX_MAIL_FILE {
-                    Err(std::io::Error::other("it is bigger than 100 MB"))
-                } else {
-                    std::fs::read(path)
-                }
-            });
-            match read {
-                Ok(raw) => {
-                    tracing::info!("mail file opened");
-                    self.open_text_window(format!("{name} - Rustle"), rustle_protocol::mime::eml_as_text(&raw), cx);
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "could not open a mail file");
-                    self.state.status = Status::Error(format!("Could not open {name}: {e}"));
-                }
-            }
+            // Reading and parsing a big file takes a while: not on the window's thread.
+            let read = cx.background_spawn(async move { read_mail_file(&path) });
+            cx.spawn(async move |this, cx| {
+                let read = read.await;
+                let _ = this.update(cx, |view, cx| match read {
+                    Ok(text) => {
+                        tracing::info!("mail file opened");
+                        view.open_text_window(format!("{name} - Rustle"), text, cx);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not open a mail file");
+                        view.state.status = Status::Error(format!("Could not open {name}: {e}"));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
         cx.notify();
-        !mails.is_empty()
+        any
     }
 
     fn open_text_window(&mut self, title: String, text: String, cx: &mut Context<Self>) {
@@ -211,7 +236,11 @@ impl MailView {
             );
             match opened.await {
                 Ok(window) => {
-                    let _ = this.update(cx, |view, _| view.text_windows.push(window));
+                    let _ = this.update(cx, |view, cx| {
+                        // Windows the user closed are let go.
+                        view.text_windows.retain(|w| w.is_active(cx).is_some());
+                        view.text_windows.push(window);
+                    });
                 }
                 Err(e) => {
                     let _ = this.update(cx, |view, cx| {
@@ -237,5 +266,8 @@ mod tests {
         assert!(source_text(&big).ends_with("[Cut off here: the mail is 2 MB.]"));
         assert_eq!(eml_name("Re: plan / budget?"), "Re_ plan _ budget_.eml");
         assert_eq!(eml_name("  "), "mail.eml");
+        let long = cut_text("é".repeat(MAX_SOURCE));
+        assert!(long.ends_with("[Cut off here: the text is too long to show.]"));
+        assert!(long.len() < MAX_SOURCE + 100);
     }
 }

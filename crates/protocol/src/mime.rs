@@ -604,6 +604,16 @@ pub fn thread_info(raw: &[u8]) -> ThreadInfo {
     }
 }
 
+/// A file name as it may be shown: no control characters and no marks that turn the
+/// writing direction, so `invoice\u{202E}fdp.exe` cannot pass for a PDF.
+fn shown_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
+}
+
 /// A mail file (`.eml`) as plain text to read: who, when, what, its attachments and its text.
 /// Nothing in it is run or loaded: HTML is turned into text.
 pub fn eml_as_text(raw: &[u8]) -> String {
@@ -639,7 +649,7 @@ pub fn eml_as_text(raw: &[u8]) -> String {
     }
     let body = body_of(&msg);
     if !body.attachments.is_empty() {
-        let names: Vec<&str> = body.attachments.iter().map(|a| a.filename.as_str()).collect();
+        let names: Vec<String> = body.attachments.iter().map(|a| shown_name(&a.filename)).collect();
         out.push_str(&format!("Attachments: {}\n", names.join(", ")));
     }
     out.push('\n');
@@ -657,6 +667,7 @@ mod tests {
         assert!(text.starts_with("From: a@b.c\nSubject: pics\nAttachments: dragon.jpg\n\n"), "{text}");
         assert!(text.ends_with("HTML version"), "{text}");
         assert_eq!(eml_as_text(b""), "This file is not a mail Rustle can read.");
+        assert_eq!(shown_name("invoice\u{202E}fdp.exe\r\n"), "invoicefdp.exe");
     }
 
     const PLAIN: &[u8] = b"From: a@b.c\r\nSubject: hi\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHallo,\r\n\r\n\r\n\r\nTot zaterdag!\r\n";
