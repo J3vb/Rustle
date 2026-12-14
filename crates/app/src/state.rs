@@ -106,8 +106,9 @@ pub struct MailState {
     pub selected_folder: Option<FolderId>,
     /// The list shows the Inbox of every account together ("All inboxes").
     pub all_inboxes: bool,
-    /// A move that went out in parts or left mail behind: the status waits for all parts.
-    move_report: Option<MoveReport>,
+    /// What the engine moved since the last move, delete, archive or spam of the user,
+    /// and what did not move (stayed behind or failed). The status line says both.
+    move_report: MoveReport,
     pub messages: Vec<MessageSummary>,
     pub selected_message: Option<usize>,
     pub status: Status,
@@ -162,13 +163,23 @@ pub struct MailState {
     folded: HashMap<MessageId, Vec<MessageSummary>>,
 }
 
-/// One move of the user that went out as several moves, or left mail where it was.
+/// One move of the user can go out as several moves (one per account) and leave mail behind.
+#[derive(Default)]
 struct MoveReport {
-    /// Moves the engine has not confirmed yet.
-    waiting: usize,
     moved: usize,
-    /// What stayed behind, said after the count.
+    /// What did not move, said after the count until the user moves or deletes again.
     note: Option<String>,
+}
+
+impl MoveReport {
+    fn status(&self) -> Status {
+        let text = moved_text(self.moved);
+        match &self.note {
+            Some(note) if self.moved > 0 => Status::Error(format!("{text}. {note}")),
+            Some(note) => Status::Error(note.clone()),
+            None => Status::Ok(text),
+        }
+    }
 }
 
 fn moved_text(count: usize) -> String {
@@ -245,7 +256,7 @@ impl MailState {
             single: None,
             selected_folder: None,
             all_inboxes: false,
-            move_report: None,
+            move_report: MoveReport::default(),
             messages: Vec::new(),
             selected_message: None,
             status: Status::Idle,
@@ -1127,7 +1138,7 @@ impl MailState {
 
     /// Delete the selected message: it leaves the list now and the next one is selected.
     pub fn delete_selected(&mut self) -> Vec<Command> {
-        self.move_report = None;
+        self.move_report = MoveReport::default();
         let ids = self.selection();
         if ids.is_empty() {
             return Vec::new();
@@ -1249,12 +1260,11 @@ impl MailState {
             self.status = Status::Error("Messages can only move between folders of the same account".into());
             return Vec::new();
         }
-        self.move_report = None;
+        self.move_report = MoveReport::default();
         if left > 0 {
             info!(left, %to, "mail of another account stays where it is");
-            let note = format!("{}: it is mail of another account", stayed(left));
-            self.status = Status::Error(note.clone());
-            self.move_report = Some(MoveReport { waiting: 1, moved: 0, note: Some(note) });
+            self.move_report.note = Some(format!("{}: it is mail of another account", stayed(left)));
+            self.status = self.move_report.status();
         }
         let ids = &ids[..];
         self.take_out(ids);
@@ -1326,15 +1336,11 @@ impl MailState {
         let (per_target, left) = self.role_moves(roles);
         let commands: Vec<Command> =
             per_target.into_iter().flat_map(|(to, ids)| self.move_messages(&ids, to)).collect();
-        let note = (left > 0 && !commands.is_empty()).then(|| {
+        if left > 0 && !commands.is_empty() {
             info!(left, "mail stays: its account has no such folder");
-            format!("{}: its account has no such folder", stayed(left))
-        });
-        if let Some(note) = &note {
-            self.status = Status::Error(note.clone());
+            self.move_report.note = Some(format!("{}: its account has no such folder", stayed(left)));
+            self.status = self.move_report.status();
         }
-        self.move_report =
-            (commands.len() > 1 || note.is_some()).then_some(MoveReport { waiting: commands.len(), moved: 0, note });
         commands
     }
 
@@ -1667,7 +1673,8 @@ impl MailState {
                 self.clear_marks();
                 self.reload_messages();
             }
-            // An older mail may not be on the list yet: load a few more pages.
+            // An older mail may not be on the list yet: load a few more pages. Mail older than
+            // that opens in its own Inbox instead, so the list does not grow without end.
             for _ in 0..10 {
                 if self.open_row(message) {
                     return true;
@@ -1898,22 +1905,8 @@ impl MailState {
                 self.reload();
             }
             Event::Relocated { count, .. } => {
-                self.status = match self.move_report.as_mut() {
-                    Some(report) if report.waiting > 1 => {
-                        report.waiting -= 1;
-                        report.moved += *count;
-                        Status::Ok(moved_text(report.moved))
-                    }
-                    Some(_) => {
-                        let report = self.move_report.take().expect("checked above");
-                        let text = moved_text(report.moved + *count);
-                        match report.note {
-                            Some(note) => Status::Error(format!("{text}. {note}")),
-                            None => Status::Ok(text),
-                        }
-                    }
-                    None => Status::Ok(moved_text(*count)),
-                };
+                self.move_report.moved += *count;
+                self.status = self.move_report.status();
                 self.refresh_counts();
             }
             Event::ImagesReady { message } => {
@@ -1922,8 +1915,13 @@ impl MailState {
                 }
             }
             Event::RelocateFailed { error } => {
-                self.move_report = None;
-                self.status = Status::Error(format!("Could not move or delete: {error}"));
+                // Kept for the rest of this move: a later part that works does not hide it.
+                let failed = format!("Could not move or delete: {error}");
+                self.move_report.note = Some(match self.move_report.note.take() {
+                    Some(before) => format!("{before}. {failed}"),
+                    None => failed,
+                });
+                self.status = self.move_report.status();
                 self.reload();
             }
             Event::FolderEdited { edit, .. } => {
@@ -2096,6 +2094,15 @@ mod tests {
         s.apply_event(&Event::Relocated { account: other, count: 1 });
         s.apply_event(&Event::Relocated { account: acc, count: 1 });
         assert_eq!(s.status, Status::Ok("Moved 2 messages".into()));
+        // One part fails, the other works: the failure stays on the status line.
+        s.reload();
+        s.select_all_inboxes();
+        s.select_message(1);
+        s.select_range_to(2);
+        assert_eq!(s.toggle_spam().len(), 2);
+        s.apply_event(&Event::RelocateFailed { error: "offline".into() });
+        s.apply_event(&Event::Relocated { account: other, count: 1 });
+        assert_eq!(s.status, Status::Error("Moved 1 message. Could not move or delete: offline".into()));
 
         // Only Home has an Archive: Work's mail picked first still offers Archive; it stays and says so.
         let archive = store.upsert_folder(acc, "Archive", Some("/"), Some(FolderRole::Archive)).unwrap();

@@ -87,7 +87,7 @@ Right-click: a message (or a selection of several) gives a menu with reply, forw
 
 The folder list on the left starts with the orange **New mail** button. Under it every account has a line with an arrow, an envelope and its name in the account's own colour. A click on that line closes the account: its folders are hidden and the line shows the unread mail (orange) and all mail (grey) of the account, without Spam, Trash, Drafts and Sent. Click again to open it.
 
-With two or more accounts, **All inboxes** sits right under New mail: it shows the Inbox of every account in one list, newest first, with the unread mail of all of them in its pill. Each row says which account it came from. Click any folder to leave it.
+With two or more accounts, **All inboxes** sits right under New mail: it shows the Inbox of every account in one list, newest first, with the unread mail of all of them in its pill. Each row says which account it came from. Archive, Spam and Move work on mail of several accounts at once: each mail goes to the folder of its own account, and the status line says what stayed. Older mail that is only on the server is loaded from each account's own Inbox. Click any folder to leave it.
 
 Every folder has an icon in the colour of its kind (Inbox blue, Drafts purple, Sent green, Spam orange, Trash grey, Archive yellow, your own folders gold). Behind the name stand the unread mail in an orange pill and all mail in grey; a folder with unread mail has its name in bold. A folder with subfolders has a small arrow: click it to hide or show the subfolders. A closed folder also counts the unread mail of the folders inside it, so you do not miss anything. Alt+↑ / Alt+↓ skip what is hidden. Rustle remembers what you closed, also after a restart.
 
