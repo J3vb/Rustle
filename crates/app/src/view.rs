@@ -2956,6 +2956,11 @@ impl MailView {
     }
 
     fn open_web_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        let Some(url) = rustle_protocol::safelink::clean_web_address(url) else {
+            tracing::info!("a web link that is no clean address was not opened");
+            return;
+        };
+        let url = url.as_str();
         tracing::info!("web link opened in browser");
         #[cfg(test)]
         if let Some(opened) = &mut self.opened_links {

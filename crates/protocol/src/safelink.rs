@@ -82,6 +82,14 @@ pub fn check(url: &str, shown: &[String]) -> LinkCheck {
     LinkCheck { site, concerns }
 }
 
+/// The address to hand to the system's browser: read as a browser reads it and written
+/// out again, so only a clean `http`/`https` address reaches the shell. `None` for
+/// anything else.
+pub fn clean_web_address(url: &str) -> Option<String> {
+    let parsed = Url::parse(url.trim()).ok()?;
+    (matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some()).then(|| parsed.to_string())
+}
+
 /// Endings that are common enough that a text like "shop.be" is surely a web address
 /// and not a file name like "invoice.pdf".
 const KNOWN_ENDINGS: &[&str] = &[
@@ -229,6 +237,17 @@ mod tests {
         // And the text that shows the real paypal.com is a mismatch too.
         let c = check("https://pаypal.com/", &shown(&["paypal.com"]));
         assert!(c.concerns.contains(&Concern::Mismatch { shown: "paypal.com".into() }));
+    }
+
+    #[test]
+    fn only_clean_web_addresses_go_to_the_browser() {
+        assert_eq!(
+            clean_web_address(" https://Bank.be/a b?c=\"d\" ").as_deref(),
+            Some("https://bank.be/a%20b?c=%22d%22")
+        );
+        for no in ["javascript:alert(1)", "file:///c:/x", "https://", "\\\\host\\share", "ms-settings:", ""] {
+            assert_eq!(clean_web_address(no), None, "{no}");
+        }
     }
 
     #[test]
