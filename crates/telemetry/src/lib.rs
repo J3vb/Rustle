@@ -5,6 +5,8 @@
 //! - a daily rotating JSON log file (for digging into problems afterwards)
 //! - an in-memory ring buffer the app shows in its Activity panel
 //!
+//! Mail addresses never go out in full: every output shows `j***@example.com` (see [`mask_addresses`]).
+//!
 //! Filter with `RUSTLE_LOG`, same syntax as `RUST_LOG`, e.g.
 //! `RUSTLE_LOG=debug` or `RUSTLE_LOG=info,rustle_protocol=trace`.
 
@@ -24,6 +26,82 @@ use tracing_subscriber::{EnvFilter, Layer, fmt};
 
 pub const ENV_VAR: &str = "RUSTLE_LOG";
 pub const DEFAULT_FILTER: &str = "info,rustle_engine=debug,rustle_protocol=debug,rustle_accounts=debug,rustle_storage=debug,rustle_app=debug,rustle_cli=debug";
+
+fn local_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-')
+}
+
+fn domain_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '.' | '-')
+}
+
+/// Hide who a mail address belongs to: `jan.peeters@example.com` becomes `j***@example.com`.
+/// The first letter and the domain stay, so two accounts can still be told apart in a log.
+/// Text without an address comes back as it was, without a copy.
+pub fn mask_addresses(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('@') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut rest = text;
+    while let Some(at) = rest.find('@') {
+        let before = &rest[..at];
+        let after = &rest[at + 1..];
+        let local_start = before.char_indices().rev().take_while(|(_, c)| local_char(*c)).last().map(|(i, _)| i);
+        let domain_len: usize = after.chars().take_while(|c| domain_char(*c)).map(char::len_utf8).sum();
+        let domain = after[..domain_len].trim_end_matches(['.', '-']);
+        match local_start {
+            Some(start) if domain.contains('.') && !domain.starts_with('.') => {
+                out.push_str(&before[..start]);
+                out.extend(before[start..].chars().next());
+                out.push_str("***@");
+                out.push_str(domain);
+                rest = &after[domain.len()..];
+                changed = true;
+            }
+            _ => {
+                out.push_str(before);
+                out.push('@');
+                rest = after;
+            }
+        }
+    }
+    if !changed {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Wraps where log lines go (the console, the log file) and masks the addresses in each line.
+#[derive(Clone)]
+pub struct Masked<M>(pub M);
+
+pub struct MaskedWriter<W>(W);
+
+impl<W: std::io::Write> std::io::Write for MaskedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // A log line arrives whole, in one call. Bytes that are not text pass as they are.
+        match std::str::from_utf8(buf) {
+            Ok(text) => self.0.write_all(mask_addresses(text).as_bytes())?,
+            Err(_) => self.0.write_all(buf)?,
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl<'a, M: fmt::MakeWriter<'a>> fmt::MakeWriter<'a> for Masked<M> {
+    type Writer = MaskedWriter<M::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        MaskedWriter(self.0.make_writer())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
@@ -56,6 +134,11 @@ impl LogBuffer {
     }
 
     pub fn push(&self, mut entry: LogEntry) {
+        for text in [&mut entry.spans, &mut entry.message, &mut entry.fields] {
+            if let std::borrow::Cow::Owned(masked) = mask_addresses(text) {
+                *text = masked;
+            }
+        }
         entry.seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() == self.capacity {
@@ -198,7 +281,7 @@ pub fn init(opts: TelemetryOptions) -> Telemetry {
     let (file_layer, guard) = match &opts.log_dir {
         Some(dir) => match file_writer(dir, &opts.file_prefix) {
             Ok((writer, guard)) => (
-                Some(fmt::layer().json().with_current_span(true).with_span_list(true).with_writer(writer)),
+                Some(fmt::layer().json().with_current_span(true).with_span_list(true).with_writer(Masked(writer))),
                 Some(guard),
             ),
             Err(e) => {
@@ -209,7 +292,8 @@ pub fn init(opts: TelemetryOptions) -> Telemetry {
         None => (None, None),
     };
 
-    let console_layer = opts.console.then(|| fmt::layer().with_target(true).compact().with_writer(std::io::stderr));
+    let console_layer =
+        opts.console.then(|| fmt::layer().with_target(true).compact().with_writer(Masked(std::io::stderr)));
 
     let result = tracing_subscriber::registry()
         .with(filter())
@@ -267,6 +351,62 @@ fn install_panic_hook() {
 mod tests {
     use super::*;
     use tracing::subscriber::with_default;
+
+    #[test]
+    fn addresses_are_masked_and_everything_else_is_left_alone() {
+        assert_eq!(mask_addresses("jan.peeters@example.com"), "j***@example.com");
+        assert_eq!(
+            mask_addresses("sync email=jan@mail.example.be username=\"an+shop@example.org\" done"),
+            "sync email=j***@mail.example.be username=\"a***@example.org\" done"
+        );
+        assert_eq!(
+            mask_addresses("mail to <x@example.com>, y_z@example.co.uk."),
+            "mail to <x***@example.com>, y***@example.co.uk."
+        );
+        assert_eq!(mask_addresses("élise@example.com"), "é***@example.com");
+        // Not addresses: nothing in front, nothing behind, or no dot in what follows.
+        for plain in
+            ["no address here", "@home", "a @ b", "user@localhost", "price@", "x@.com", "folder=[Gmail]/Alle e-mail"]
+        {
+            assert!(matches!(mask_addresses(plain), std::borrow::Cow::Borrowed(_)), "{plain} must stay as it is");
+        }
+        assert_eq!(mask_addresses("a@b.c@d.e"), "a***@b.c@d.e", "odd text does not panic");
+    }
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// First real test: the log file showed every account's full address on each sync line.
+    #[test]
+    fn the_log_file_the_console_and_the_activity_panel_never_show_a_full_address() {
+        let lines = Lines::default();
+        let out = lines.clone();
+        let buffer = LogBuffer::new(10);
+        let subscriber = tracing_subscriber::registry()
+            .with(fmt::layer().json().with_span_list(true).with_writer(Masked(move || out.clone())))
+            .with(BufferLayer::new(buffer.clone()));
+        with_default(subscriber, || {
+            let span = tracing::info_span!("sync", account = 1, email = %"jan.peeters@example.com");
+            let _in = span.enter();
+            tracing::info!(username = "jan.peeters@example.com", "logged in as jan.peeters@example.com");
+        });
+        let written = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        assert!(written.contains("j***@example.com"), "{written}");
+        assert!(!written.contains("peeters"), "the file has no full address: {written}");
+        let entry = &buffer.snapshot()[0];
+        let shown = format!("{} {} {}", entry.spans, entry.message, entry.fields);
+        assert!(shown.contains("j***@example.com") && !shown.contains("peeters"), "{shown}");
+    }
 
     #[test]
     fn buffer_drops_oldest_when_full() {
