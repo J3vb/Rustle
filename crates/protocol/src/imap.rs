@@ -80,6 +80,9 @@ impl RemoteFolderStatus {
     }
 }
 
+/// How long the server gets to answer "are you there".
+const ALIVE_WAIT: Duration = Duration::from_secs(5);
+
 pub struct ImapConnection {
     session: async_imap::Session<IdleTimeout<MaybeTls>>,
     host: String,
@@ -292,9 +295,11 @@ impl ImapConnection {
         let fetches = match asked.await {
             Ok(fetches) => fetches,
             Err(e) => {
-                // A plain no is remembered, so a sync of many folders asks it once.
-                self.changed_since_refused =
-                    matches!(e, async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_));
+                // "I do not know that question" (BAD), or an answer that cannot be read, is
+                // remembered, so a sync of many folders asks it once. A NO can be about
+                // this one folder.
+                use async_imap::error::Error as Imap;
+                self.changed_since_refused = matches!(e, Imap::Bad(_) | Imap::Parse(_));
                 return Err(e.into());
             }
         };
@@ -353,7 +358,7 @@ impl ImapConnection {
 
     /// Is the connection still there? Asks the server for nothing (NOOP).
     pub async fn is_alive(&mut self) -> bool {
-        self.session.noop().await.is_ok()
+        matches!(tokio::time::timeout(ALIVE_WAIT, self.session.noop()).await, Ok(Ok(_)))
     }
 
     /// Can this server tell us about new mail by itself (IMAP IDLE)?

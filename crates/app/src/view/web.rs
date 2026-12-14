@@ -161,6 +161,10 @@ impl MailView {
             // Making the web view lets window messages through while it waits. That must
             // not happen in the middle of a GPUI update, so first step out of this one.
             cx.background_executor().spawn(async {}).await;
+            // Closed in that short moment: its window may be gone, make nothing for it.
+            if !this.read_with(cx, |view, _| matches!(view.web, Web::Starting)).unwrap_or(false) {
+                return;
+            }
             let started = std::time::Instant::now();
             let made = maker(parent, links);
             let ms = started.elapsed().as_millis() as u64;

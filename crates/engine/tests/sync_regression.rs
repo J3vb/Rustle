@@ -960,6 +960,68 @@ async fn a_change_counter_that_went_down_gets_a_full_look() {
     assert!(m.flags.flagged && !m.flags.seen);
 }
 
+/// Review: with two connections in the pool, both closed by the server after a quiet
+/// spell, the second try took the other dead one and the action failed.
+#[tokio::test]
+async fn when_every_pooled_connection_is_dead_one_new_login_does_the_job() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.server.deliver("INBOX", "C", "a@example.com", 300);
+    s.sync().await;
+    let msgs = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+    let pool = s.pool();
+    s.server.slow_open(Some(Duration::from_millis(15)));
+    let (a, b) = tokio::join!(pool.fetch_body(msgs[0].id), pool.fetch_body(msgs[1].id));
+    a.unwrap();
+    b.unwrap();
+    s.server.slow_open(None);
+    let before = s.server.connect_count();
+    s.server.drop_connections();
+    pool.fetch_body(msgs[2].id).await.unwrap();
+    assert!(s.store.get_body(msgs[2].id).unwrap().is_some());
+    assert_eq!(s.server.connect_count(), before + 1);
+}
+
+/// Review: a connection that was in use while the account signed in again went back
+/// into the pool with its old sign-in.
+#[tokio::test]
+async fn a_connection_in_use_during_a_new_sign_in_is_not_kept() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    let msgs = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+    let pool = s.pool();
+    s.server.slow_open(Some(Duration::from_millis(30)));
+    let forget = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        pool.forget(s.account.id).await;
+    };
+    let (fetched, ()) = tokio::join!(pool.fetch_body(msgs[0].id), forget);
+    fetched.unwrap();
+    s.server.slow_open(None);
+    let before = s.server.connect_count();
+    pool.fetch_body(msgs[1].id).await.unwrap();
+    assert_eq!(s.server.connect_count(), before + 1, "the old connection was not used again");
+}
+
+/// Review: an empty folder was asked "which flags changed" too. Some servers say no to
+/// that, and there is nothing to ask.
+#[tokio::test]
+async fn an_empty_folder_is_not_asked_which_flags_changed() {
+    let s = setup();
+    s.server.with_account_wide_modseq(true);
+    s.server.add_folder("Empty", None);
+    let uid = s.server.deliver("INBOX", "one", "x@y.be", 1);
+    s.sync().await;
+    s.server.set_flags("INBOX", uid, Flags { seen: true, ..Default::default() });
+    s.server.take_changed_since_asks();
+    let report = s.sync().await;
+    assert_eq!(report.flag_changes, 1);
+    assert_eq!(s.server.take_changed_since_asks(), 1, "only the folder that holds mail is asked");
+}
+
 /// Review of the fix above: a Trash folder that is gone on the server made every delete
 /// log in once more, and two folders on a dead connection were not tried again.
 #[tokio::test]

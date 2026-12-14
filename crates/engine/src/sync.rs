@@ -143,7 +143,7 @@ pub async fn sync_folders_on(
             Err(e) => {
                 warn!(folder = %folder.path, error = %e, "folder sync failed");
                 // The server said no. Should the connection be gone all the same, say so.
-                if !session.is_alive().await {
+                if matches!(e, EngineError::Server(_)) && !session.is_alive().await {
                     return Err(EngineError::Lost(e.to_string()));
                 }
                 report.folder_errors.push((folder.path.clone(), e.to_string()));
@@ -333,6 +333,14 @@ pub(crate) async fn sync_folder(
         (Some(old), Some(new)) if !renumbered => RemoteFolderStatus::only_flags_since(old, new),
         _ => None,
     };
+    if let Some(since) = since.filter(|_| status.exists == 0) {
+        // No mail in the folder, so no flags either: nothing to ask.
+        store.set_sync_mark(folder, mark.as_deref())?;
+        store.mark_folder_synced(folder)?;
+        report.unchanged_folders = 1;
+        debug!(since, "empty folder, only the change counter moved");
+        return Ok(report);
+    }
     if let Some(since) = since {
         match session.fetch_flags_changed_since(since).await {
             Ok(flags) => {
