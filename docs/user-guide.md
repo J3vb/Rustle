@@ -158,6 +158,10 @@ The first sync brings in the newest 2000 messages of each folder. The list shows
 
 Rustle keeps a connection open on each Inbox, so new mail shows up within seconds (on servers that support IMAP IDLE; most do). Windows shows a notification with the sender and subject; click it to open the mail. The window title shows how many unread messages your inboxes hold, like `(3) Rustle`. All folders are still checked every 5 minutes, and F5 checks right away.
 
+## Problems
+
+When something goes wrong (a server says no, a sign-in ran out, a file would not save), the status bar at the bottom says so in red. It stays there while other accounts keep syncing. Every problem is also kept in a list: click **⚠** in the status bar to see the recent ones with their time, and **Clear** to empty it.
+
 ## Settings
 
 Open it with the **Settings** button at the top, or Ctrl+,. Every choice applies right away and is remembered.

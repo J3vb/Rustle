@@ -25,6 +25,7 @@ mod invite;
 mod layout;
 mod link;
 mod lock;
+mod notices;
 mod notify;
 mod pdf;
 mod reminders;

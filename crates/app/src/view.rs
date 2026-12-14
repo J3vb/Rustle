@@ -382,6 +382,8 @@ pub struct MailView {
     _settings_sub: Option<Subscription>,
     /// The right-click menu that is open.
     menu: Option<ContextMenu>,
+    /// The list of recent problems, opened from the status bar.
+    notices_open: bool,
     folder_dialog: Option<Entity<FolderDialog>>,
     _folder_dialog_sub: Option<Subscription>,
     /// The database key and where it is kept; `None` in the demo.
@@ -522,6 +524,7 @@ impl MailView {
             settings_view: None,
             _settings_sub: None,
             menu: None,
+            notices_open: false,
             folder_dialog: None,
             _folder_dialog_sub: None,
             security: None,
@@ -2938,6 +2941,84 @@ impl MailView {
         cx.notify();
     }
 
+    /// "⚠ 3" in the status bar when problems were noted; a click opens the list above it.
+    fn render_notices_chip(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let notices = &self.state.notices;
+        if notices.is_empty() {
+            return None;
+        }
+        let unseen = notices.unseen();
+        let label = if unseen > 0 { format!("⚠ {unseen} new") } else { format!("⚠ {}", notices.len()) };
+        let chip = div()
+            .id("notices")
+            .debug_selector(|| "notices".into())
+            .relative()
+            .px_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|s| s.bg(Theme::selected()))
+            .text_color(if unseen > 0 { Theme::error() } else { Theme::muted() })
+            .child(label)
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.notices_open = !view.notices_open;
+                view.state.notices.mark_seen();
+                cx.notify();
+            }));
+        Some(chip.when(self.notices_open, |chip| chip.child(gpui::deferred(self.render_notices_list(cx)))))
+    }
+
+    fn render_notices_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.state.notices.iter().map(|n| {
+            div()
+                .flex()
+                .gap_2()
+                .py_1()
+                .child(div().flex_none().text_color(Theme::muted()).child(n.at.format("%H:%M").to_string()))
+                .child(div().text_color(Theme::text()).child(n.text.clone()))
+        });
+        div()
+            .id("notices-list")
+            .debug_selector(|| "notices-list".into())
+            .absolute()
+            .bottom(scaled(STATUS_BAR_H))
+            .left_0()
+            .w(px(460.))
+            .max_h(px(320.))
+            .overflow_y_scroll()
+            .p_2()
+            .bg(Theme::bar())
+            .border_1()
+            .border_color(Theme::border())
+            .rounded_md()
+            .shadow_lg()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .pb_1()
+                    .child(div().flex_1().text_color(Theme::bright()).child("Recent problems"))
+                    .child(
+                        div()
+                            .id("notices-clear")
+                            .debug_selector(|| "notices-clear".into())
+                            .px_1()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Theme::selected()))
+                            .child("Clear")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.state.notices.clear();
+                                if matches!(view.state.status, Status::Error(_)) {
+                                    view.state.status = Status::Ok("Problems cleared".into());
+                                }
+                                view.notices_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .children(rows)
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (dot, text): (Hsla, String) = match &self.state.status {
             Status::Idle => (Theme::muted(), "Starting".into()),
@@ -2973,6 +3054,10 @@ impl MailView {
             .text_xs()
             .text_color(Theme::muted())
             .child(div().flex().gap_1().child(div().text_color(dot).child("●")).child(div().truncate().child(text)))
+            .when(matches!(self.state.status, Status::Error(_)) && self.state.syncing_accounts() > 0, |bar| {
+                bar.child(format!("syncing {} account(s)", self.state.syncing_accounts()))
+            })
+            .children(self.render_notices_chip(cx))
             .child(last)
             .child(div().flex_1())
             .children(self.render_update(cx))
@@ -3278,6 +3363,9 @@ impl Focusable for MailView {
 impl Render for MailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.body_layouts.borrow_mut().clear();
+        // Problems the view itself put on the status line (an attachment that would
+        // not save, a link that would not open) go in the notice list too.
+        self.state.note_problem();
         // Another message starts at its top, not where the last one was scrolled to.
         let shown = match &self.state.body {
             BodyView::Ready(id, _) | BodyView::Loading(id) | BodyView::Failed(id, _) => Some(*id),
@@ -5104,6 +5192,38 @@ mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.state.footer(), ListFooter::LoadingOlder));
         cx.simulate_click(footer, Modifiers::none());
         assert!(!rec.take().contains(&Command::LoadOlder(inbox)), "one request at a time");
+    }
+
+    /// Architecture review: problems that a running sync hid are kept in a list
+    /// that opens from the status bar.
+    #[gpui::test]
+    fn problems_are_listed_from_the_status_bar(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("notices").is_none(), "nothing to show yet");
+        view.update(cx, |v, cx| {
+            let account = v.state.accounts[0].account.id;
+            v.state.apply_event(&Event::SyncStarted { account });
+            v.state.apply_event(&Event::SyncFailed { account, error: "server said no".into(), needs_sign_in: false });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("notices-list").is_none());
+        click(cx, "notices");
+        assert!(cx.debug_bounds("notices-list").is_some(), "the list opens");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.notices.unseen(), 0, "opening it marks them seen");
+            assert!(v.state.notices.iter().next().unwrap().text.ends_with("server said no"));
+        });
+        click(cx, "notices-clear");
+        assert!(cx.debug_bounds("notices").is_none() && cx.debug_bounds("notices-list").is_none());
+
+        view.update(cx, |v, cx| {
+            v.state.status = Status::Error("Could not open the link".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert_eq!(v.state.notices.len(), 1, "the view's own problems are listed too"));
     }
 
     #[gpui::test]

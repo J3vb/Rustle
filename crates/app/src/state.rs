@@ -141,6 +141,8 @@ pub struct MailState {
     /// Commands that came out of handling an engine event; the view sends them.
     pending: Vec<Command>,
     syncing: HashSet<AccountId>,
+    /// Recent problems, so one is not lost when the status line moves on.
+    pub notices: crate::notices::Notices,
     /// How many messages the list may hold right now. Grows a page at a time.
     limit: u32,
     /// The store holds more messages for this list than `limit` let in.
@@ -243,6 +245,7 @@ impl MailState {
             update: Update::None,
             pending: Vec::new(),
             syncing: HashSet::new(),
+            notices: Default::default(),
             limit: MESSAGE_PAGE,
             has_more: false,
             older_on_server: 0,
@@ -1732,9 +1735,24 @@ impl MailState {
                 self.reload();
             }
         }
-        if !self.syncing.is_empty() {
+        self.note_problem();
+        // A sync that is still running must not hide a problem: the status bar
+        // shows that it is syncing next to the message (`syncing_accounts`).
+        if !self.syncing.is_empty() && !matches!(self.status, Status::Error(_)) {
             self.status = Status::Syncing(self.syncing.len());
         }
+    }
+
+    /// Put the problem on the status line, if there is one, in the notice list.
+    pub fn note_problem(&mut self) {
+        if let Status::Error(text) = &self.status {
+            self.notices.note(text, chrono::Local::now());
+        }
+    }
+
+    /// How many accounts are syncing right now.
+    pub fn syncing_accounts(&self) -> usize {
+        self.syncing.len()
     }
 
     /// Re-read unread/total counts for the sidebar without touching the list.
@@ -2243,6 +2261,26 @@ mod tests {
         assert!(matches!(&s.status, Status::Error(m) if m.contains("bad password")));
         s.apply_event(&Event::SyncFinished { account: acc, report: SyncReport::default() });
         assert!(!s.accounts[0].needs_sign_in);
+    }
+
+    /// Architecture review: an error that came while another account was still
+    /// syncing was replaced by "Syncing 1 account(s)" in the same call, unseen.
+    #[test]
+    fn a_problem_stays_visible_while_another_account_syncs_and_is_kept_in_the_list() {
+        let (store, acc, _, _) = store_with_mail();
+        let other = store.insert_account(&preset(Provider::Custom, "two@example.com", "Two")).unwrap();
+        let mut s = MailState::new(store);
+        s.apply_event(&Event::SyncStarted { account: acc });
+        s.apply_event(&Event::SyncStarted { account: other });
+        s.apply_event(&Event::SyncFailed { account: other, error: "server said no".into(), needs_sign_in: false });
+        assert!(matches!(&s.status, Status::Error(m) if m.contains("server said no")), "{:?}", s.status);
+        assert_eq!(s.syncing_accounts(), 1, "the bar still says one account syncs");
+        assert_eq!(s.notices.len(), 1);
+        s.apply_event(&Event::SyncStarted { account: other });
+        assert!(matches!(&s.status, Status::Error(_)), "a sync starting does not hide it");
+        s.apply_event(&Event::SyncFinished { account: acc, report: SyncReport::default() });
+        assert_eq!(s.notices.iter().next().unwrap().text, "two@example.com: server said no");
+        assert_eq!(s.notices.len(), 1, "noted once");
     }
 
     #[test]
