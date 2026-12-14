@@ -821,6 +821,29 @@ async fn body_is_fetched_once_then_cached() {
     assert!(String::from_utf8_lossy(&raw).contains("Body of Hello"));
 }
 
+/// First real test: 12 deletes made 12 extra logins, because the look at Trash after each
+/// delete opened a connection of its own.
+#[tokio::test]
+async fn a_run_of_deletes_and_the_look_at_trash_after_each_use_one_connection() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    for (date, subject) in ["one", "two", "three"].into_iter().enumerate() {
+        s.server.deliver("INBOX", subject, "x@y.be", date as i64 + 1);
+    }
+    s.sync().await;
+    let pool = s.pool();
+    let trash = folder_id(&s, "Trash");
+    let before = s.server.connect_count();
+    let opts = SyncOptions::default();
+    for m in s.store.list_messages(s.inbox().id, 10, 0).unwrap() {
+        pool.delete_messages(&[m.id]).await.unwrap();
+        let report = pool.refresh_folders(s.account.id, &[trash], &opts).await.unwrap();
+        assert_eq!(report.new_messages, 1, "the deleted mail shows up in Trash");
+    }
+    assert_eq!(s.server.connect_count(), before + 1, "one login for all of it");
+    assert_eq!(s.store.list_messages(trash, 10, 0).unwrap().len(), 3);
+}
+
 #[tokio::test]
 async fn pool_reuses_one_connection() {
     let s = setup();

@@ -113,6 +113,26 @@ impl SessionPool {
         }
     }
 
+    /// Sync just these folders over the pooled connection. After a delete or move this
+    /// looks at the folder the mail landed in; a login of its own for each one made a
+    /// run of deletes look like an attack to the mail server.
+    pub async fn refresh_folders(
+        &self,
+        account: AccountId,
+        folders: &[rustle_domain::FolderId],
+        opts: &crate::sync::SyncOptions,
+    ) -> Result<crate::sync::SyncReport, EngineError> {
+        let span = tracing::info_span!("refresh_folders", %account, count = folders.len());
+        tracing::Instrument::instrument(
+            self.run(account, |session| {
+                let (store, folders, opts) = (self.store.clone(), folders.to_vec(), opts.clone());
+                Box::pin(async move { crate::sync::sync_folders_on(&store, session, &folders, &opts).await })
+            }),
+            span,
+        )
+        .await
+    }
+
     /// Drop the pooled connection of one account (after sign-in or removal).
     pub async fn forget(&self, account: AccountId) {
         if let Some(s) = self.idle.lock().await.remove(&account) {

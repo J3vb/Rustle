@@ -20,7 +20,7 @@ use crate::EngineError;
 use crate::actions::{FlagChange, FolderEdit, SessionPool};
 use crate::backend::MailBackend;
 use crate::setup::AccountSetup;
-use crate::sync::{SyncOptions, SyncReport, sync_account, sync_some_folders};
+use crate::sync::{SyncOptions, SyncReport, sync_account};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -810,19 +810,7 @@ impl Engine {
             return;
         }
         tokio::spawn(async move {
-            let result = match self.cfg.store.get_account(account) {
-                Ok(acc) => sync_some_folders(
-                    &self.cfg.store,
-                    self.cfg.backend.as_ref(),
-                    self.cfg.credentials.as_ref(),
-                    &acc,
-                    &folders,
-                    &self.cfg.sync_options,
-                )
-                .await
-                .map(|_| ()),
-                Err(e) => Err(e.into()),
-            };
+            let result = self.pool.refresh_folders(account, &folders, &self.cfg.sync_options).await.map(|_| ());
             if let Err(e) = result {
                 warn!(%account, error = %e, "folder refresh failed");
             }

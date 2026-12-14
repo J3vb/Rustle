@@ -126,24 +126,37 @@ pub async fn sync_some_folders(
     async move {
         let credentials = creds.credentials(account).await?;
         let mut session = backend.connect(account, &credentials).await?;
-        let mut report = SyncReport::default();
-        for id in folders {
-            let folder = store.folder(*id)?;
-            let span = info_span!("folder", path = %folder.path);
-            match sync_folder(store, session.as_mut(), folder.id, &folder.path, opts).instrument(span).await {
-                Ok(r) => report.add_folder(&folder, r),
-                Err(e) => {
-                    warn!(folder = %folder.path, error = %e, "folder sync failed");
-                    report.folder_errors.push((folder.path.clone(), e.to_string()));
-                }
-            }
-        }
+        let report = sync_folders_on(store, session.as_mut(), folders, opts).await?;
         session.logout().await;
-        debug!(folders = report.folders, new = report.new_messages, "folder sync finished");
         Ok(report)
     }
     .instrument(span)
     .await
+}
+
+/// Sync the given folders over a connection that is already open (it stays open).
+pub async fn sync_folders_on(
+    store: &Store,
+    session: &mut dyn MailSession,
+    folders: &[rustle_domain::FolderId],
+    opts: &SyncOptions,
+) -> Result<SyncReport, EngineError> {
+    let mut report = SyncReport::default();
+    for id in folders {
+        let folder = store.folder(*id)?;
+        let span = info_span!("folder", path = %folder.path);
+        match sync_folder(store, session, folder.id, &folder.path, opts).instrument(span).await {
+            Ok(r) => report.add_folder(&folder, r),
+            // A dead connection fails every folder: hand it back so the caller can take a fresh one.
+            Err(e) if folders.len() == 1 => return Err(e),
+            Err(e) => {
+                warn!(folder = %folder.path, error = %e, "folder sync failed");
+                report.folder_errors.push((folder.path.clone(), e.to_string()));
+            }
+        }
+    }
+    debug!(folders = report.folders, new = report.new_messages, "folder sync finished");
+    Ok(report)
 }
 
 /// What one "load older mail" request did.
