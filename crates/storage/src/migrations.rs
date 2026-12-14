@@ -297,4 +297,12 @@ pub const MIGRATIONS: &[&str] = &[
         updated_at INTEGER NOT NULL DEFAULT (unixepoch())
     );
     "#,
+    // 20: snoozed mail, hidden from its folder until `until` (Unix seconds).
+    r#"
+    CREATE TABLE snoozed (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        until      INTEGER NOT NULL
+    );
+    CREATE INDEX snoozed_until ON snoozed(until);
+    "#,
 ];

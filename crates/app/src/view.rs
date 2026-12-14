@@ -48,6 +48,7 @@ mod outbox;
 mod reader;
 mod reminders;
 mod sidebar;
+mod snooze;
 mod web;
 
 pub use web::WebMaker;
@@ -80,6 +81,7 @@ actions!(
         DeleteMessage,
         ArchiveMessage,
         OpenMoveMenu,
+        OpenSnoozeMenu,
         CloseMenu,
         CopyText,
         FocusSearch,
@@ -117,6 +119,7 @@ enum MenuItem {
     ToggleFlag,
     Archive,
     Spam,
+    Snooze,
     Move,
     Delete,
     OpenWindow,
@@ -178,6 +181,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-d", DeleteMessage, letters),
         KeyBinding::new("a", ArchiveMessage, letters),
         KeyBinding::new("m", OpenMoveMenu, letters),
+        KeyBinding::new("b", OpenSnoozeMenu, letters),
         KeyBinding::new("escape", CloseMenu, letters),
         KeyBinding::new("ctrl-c", CopyText, letters),
         KeyBinding::new("ctrl-e", FocusSearch, ctx),
@@ -331,6 +335,12 @@ pub struct MailView {
     action_tip: Option<&'static str>,
     /// The rest of the mouse on a button that ends with its tip. Dropping it ends the wait.
     action_tip_wait: Option<gpui::Task<()>>,
+    /// The Snooze button's list of return times is open.
+    snooze_menu: bool,
+    /// Snoozed mail and when each comes back (Unix seconds), soonest first.
+    snoozed: Vec<(MessageSummary, i64)>,
+    /// The reading pane shows the snoozed mail.
+    show_snoozed: bool,
     /// The next page of the list is asked for and not shown yet.
     more_scheduled: bool,
     /// Messages started and not sent, newest first.
@@ -488,6 +498,9 @@ impl MailView {
             action_hover: None,
             action_tip: None,
             action_tip_wait: None,
+            snooze_menu: false,
+            snoozed: store.snoozed().unwrap_or_default(),
+            show_snoozed: false,
             more_scheduled: false,
             drafts: store.list_drafts().unwrap_or_default(),
             show_drafts: false,
@@ -599,7 +612,11 @@ impl MailView {
             loop {
                 cx.background_executor().timer(wait).await;
                 wait = REMINDER_CHECK;
-                if this.update(cx, |view, cx| view.reminder_beat(cx)).is_err() {
+                let beat = this.update(cx, |view, cx| {
+                    view.reminder_beat(cx);
+                    view.wake_snoozed(cx);
+                });
+                if beat.is_err() {
                     break;
                 }
             }
@@ -1191,6 +1208,7 @@ impl MailView {
     fn open_move_menu(&mut self, _: &OpenMoveMenu, _: &mut Window, cx: &mut Context<Self>) {
         if self.state.selection_len() > 0 {
             self.move_menu = !self.move_menu;
+            self.snooze_menu = false;
             cx.notify();
         }
     }
@@ -1241,6 +1259,7 @@ impl MailView {
                     Some(SpamAction::NotSpam(_)) => items.push((MenuItem::Spam, "menu-spam", "Not spam")),
                     None => {}
                 }
+                items.push((MenuItem::Snooze, "menu-snooze", "Snooze…"));
                 items.push((MenuItem::Move, "menu-move", "Move to…"));
                 items.push((MenuItem::Delete, "menu-delete", "Delete"));
             }
@@ -1287,6 +1306,7 @@ impl MailView {
             MenuItem::ToggleFlag => self.toggle_flag(&ToggleFlag, window, cx),
             MenuItem::Archive => self.archive_message(&ArchiveMessage, window, cx),
             MenuItem::Spam => self.toggle_spam(cx),
+            MenuItem::Snooze => self.snooze_menu = true,
             MenuItem::Move => self.move_menu = true,
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
             MenuItem::OpenWindow => self.pop_out_selected(cx),
@@ -1429,8 +1449,9 @@ impl MailView {
     fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
         if self.menu.take().is_some() {
             cx.notify();
-        } else if self.move_menu {
+        } else if self.move_menu || self.snooze_menu {
             self.move_menu = false;
+            self.snooze_menu = false;
             cx.notify();
         } else if self.text_sel.take().is_some() {
             cx.notify();
@@ -1889,6 +1910,7 @@ impl MailView {
                         .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::New, cx))),
                 )
             })
+            .children(self.snoozed_button(cx))
             .when(!self.drafts.is_empty(), |d| {
                 d.child(
                     hint_button("drafts-button", "Drafts", "")
@@ -2103,6 +2125,7 @@ impl MailView {
             Some(c) => div().flex().flex_col().flex_1().min_w_0().h_full().child(c.clone()).into_any_element(),
             None if self.show_drafts => self.render_drafts(cx).into_any_element(),
             None if self.show_outbox => self.render_outbox(cx).into_any_element(),
+            None if self.show_snoozed => self.render_snoozed(cx).into_any_element(),
             None => self.render_message_pane(cx).into_any_element(),
         }
     }
@@ -2212,6 +2235,7 @@ impl MailView {
                 )
                 .child(self.render_actions("selection-actions", cx))
                 .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
+                .when(self.snooze_menu, |d| d.child(self.render_snooze_menu(cx)))
                 .child(
                     div()
                         .text_xs()
@@ -2300,6 +2324,7 @@ impl MailView {
             )
             .child(self.render_actions("message-actions", cx))
             .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
+            .when(self.snooze_menu, |d| d.child(self.render_snooze_menu(cx)))
             .children(self.render_thread_note(cx))
             .child(self.render_body(m.id, cx));
         if !self.shows_page(m.id) {
@@ -3320,6 +3345,7 @@ impl Render for MailView {
             .on_action(cx.listener(Self::delete_message))
             .on_action(cx.listener(Self::archive_message))
             .on_action(cx.listener(Self::open_move_menu))
+            .on_action(cx.listener(Self::open_snooze_menu))
             .on_action(cx.listener(Self::close_menu))
             .on_action(cx.listener(Self::copy_text))
             .on_action(cx.listener(Self::focus_search))
@@ -8087,6 +8113,7 @@ mod tests {
     }
 
     mod actions;
+    mod snooze;
     mod templates;
     mod web;
 }
