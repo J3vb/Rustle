@@ -8080,5 +8080,6 @@ mod tests {
     }
 
     mod actions;
+    mod templates;
     mod web;
 }
