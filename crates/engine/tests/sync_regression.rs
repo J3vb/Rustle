@@ -1846,6 +1846,30 @@ mod sending {
         handle.shutdown();
     }
 
+    /// Review: mail that waits (send later, undo send) must not go out as an alias
+    /// that was taken off the account while it waited.
+    #[test]
+    fn waiting_mail_does_not_go_out_as_an_address_taken_off_the_account() {
+        use rustle_domain::{Address, OutboxState};
+        use rustle_engine::Kept;
+        let s = synced();
+        let handle = outbox_engine(&s, 40);
+        let alias = Address { name: None, email: "info@example.be".into() };
+        s.store.set_aliases(s.account.id, std::slice::from_ref(&alias)).unwrap();
+        let mut later = draft("anna@example.be");
+        later.from = Some(alias);
+        later.send_at = Some(chrono::Utc::now().timestamp_millis() + 300);
+        handle.send(Command::Send { account: s.account.id, draft: later, source: None });
+        wait_for(&handle, |e| matches!(e, Event::SendQueued { .. }));
+        s.store.set_aliases(s.account.id, &[]).unwrap();
+        let events = wait_for(&handle, |e| matches!(e, Event::SendFailed { .. } | Event::MessageSent { .. }));
+        assert!(matches!(events.last(), Some(Event::SendFailed { kept: Kept::Stopped, .. })), "{events:?}");
+        assert!(s.server.sent().is_empty());
+        let parked = s.store.outbox_list().unwrap();
+        assert_eq!(parked[0].state, OutboxState::Stopped);
+        handle.shutdown();
+    }
+
     #[test]
     fn a_refused_sign_in_parks_the_mail_until_send_now_is_pressed() {
         use rustle_domain::OutboxState;

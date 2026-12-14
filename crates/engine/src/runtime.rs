@@ -809,7 +809,7 @@ impl Engine {
     }
 
     /// A message sent as another address must use one the user set up for this account.
-    fn check_sender(&self, account: AccountId, draft: &OutgoingDraft) -> Result<(), crate::EngineError> {
+    pub(crate) fn check_sender(&self, account: AccountId, draft: &OutgoingDraft) -> Result<(), crate::EngineError> {
         let Some(from) = &draft.from else { return Ok(()) };
         let known = self.cfg.store.aliases(account)?;
         if known.iter().any(|a| a.email.eq_ignore_ascii_case(from.email.trim())) {

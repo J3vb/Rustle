@@ -100,7 +100,17 @@ impl Engine {
         }
         let _ = self.events.send(Event::OutboxChanged).await;
         debug!(%account, outbox = id.0, attempt = item.attempts + 1, "sending from the outbox");
-        match self.pool.send(account, item.draft).await {
+        // Mail that waited (sent for later, or for Undo) is checked again: the address
+        // it goes out from may have been taken off the account in the meantime.
+        let checked = self.check_sender(account, &item.draft);
+        let sent = match checked {
+            Ok(()) => self.pool.send(account, item.draft).await,
+            Err(e) => {
+                warn!(%account, outbox = id.0, "sender address is no longer one of the account's");
+                Err(e)
+            }
+        };
+        match sent {
             Ok(report) => {
                 if let Err(e) = store.outbox_sent(id) {
                     error!(error = %e, "sent, but the message could not be taken out of the outbox");
