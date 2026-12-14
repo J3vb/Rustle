@@ -406,6 +406,11 @@ impl ComposeView {
 
     fn touched(&mut self, cx: &mut Context<Self>) {
         self.confirm_discard = false;
+        // After a change the check runs again at the next Send.
+        self.warned_attachment = false;
+        if self.error.as_deref() == Some(FORGOT_ATTACHMENT) {
+            self.error = None;
+        }
         self.save_soon(cx);
         cx.notify();
     }
@@ -533,9 +538,6 @@ impl ComposeView {
             }
         }
         debug!(files = self.files.len(), "attachments changed");
-        if self.error.as_deref() == Some(FORGOT_ATTACHMENT) && !self.files.is_empty() {
-            self.error = None;
-        }
         self.touched(cx);
     }
 
@@ -649,7 +651,12 @@ impl ComposeView {
         !self.warned_attachment
             && self.files.is_empty()
             && self.seed.attachment_names.is_empty()
-            && mentions_attachment(&typed.subject, &typed.body, &self.tail)
+            // A subject that came with a reply or forward ("Re: invoice attached") is not the user's words.
+            && mentions_attachment(
+                if typed.subject.trim() == self.seed.subject.trim() && self.kind != ComposeKind::New { "" } else { &typed.subject },
+                &typed.body,
+                &self.tail,
+            )
     }
 
     /// Esc: close the screen. What was typed is kept as a draft.

@@ -153,7 +153,7 @@ fn forward_block(m: &MessageSummary, original_text: &str) -> String {
         .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_default();
     format!(
-        "\n\n---------- Forwarded message ----------\nFrom: {from}\nDate: {date}\nSubject: {}\nTo: {to}\n\n{}\n",
+        "\n\n{FORWARD_LINE}\nFrom: {from}\nDate: {date}\nSubject: {}\nTo: {to}\n\n{}\n",
         m.subject,
         original_text.trim_end()
     )
@@ -293,10 +293,12 @@ pub fn to_draft(seed: &Seed, typed: &Typed) -> Result<OutgoingDraft, String> {
     })
 }
 
+/// The line a forwarded mail starts with.
+const FORWARD_LINE: &str = "---------- Forwarded message ----------";
+
 /// Words that say a file comes with the mail, in English, Dutch, French and German.
 const ATTACHMENT_WORDS: &[&str] = &[
     "attach",
-    "enclosed",
     "bijlage",
     "bijgevoegd",
     "bijgevoegde",
@@ -313,11 +315,20 @@ const ATTACHMENT_WORDS: &[&str] = &[
 /// Whether the text the user wrote speaks of an attachment. The quoted or
 /// forwarded mail (`tail`), quote lines and the signature don't count.
 pub fn mentions_attachment(subject: &str, body: &str, tail: &str) -> bool {
-    let own = match body.find(tail).filter(|_| !tail.trim().is_empty()) {
+    let mut own = match body.find(tail).filter(|_| !tail.trim().is_empty()) {
         Some(at) => &body[..at],
         None => body,
     };
-    let own = own.split("\n-- \n").next().unwrap_or(own);
+    // Also when the quoted part was changed: cut at where it starts.
+    for start in [FORWARD_LINE, "\n-- \n"] {
+        if let Some(at) = own.find(start) {
+            own = &own[..at];
+        }
+    }
+    if own.starts_with("-- \n") {
+        own = "";
+    }
+
     let text: String = std::iter::once(subject)
         .chain(own.lines().filter(|l| !l.trim_start().starts_with('>')))
         .collect::<Vec<_>>()
@@ -594,5 +605,9 @@ mod tests {
         assert!(!mentions_attachment("", "Fine.\n> the attached plan", ""));
         assert!(!mentions_attachment("", "Fine.\n\n-- \nAttached Ltd.", ""));
         assert!(mentions_attachment("", &format!("New version attached.{tail}"), tail));
+        // A forward or signature that was changed still doesn't count.
+        let fwd = format!("FYI\n\n{FORWARD_LINE}\nSubject: plan\n\nThe plan is attached.");
+        assert!(!mentions_attachment("Fwd: plan", &fwd, "something else"));
+        assert!(!mentions_attachment("", "-- \nAttached Ltd.", ""));
     }
 }
