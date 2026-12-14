@@ -2041,8 +2041,87 @@ mod relocate {
         handle.shutdown();
     }
 
-    /// A server that takes a while to answer a login.
-    struct SlowLogin(FakeBackend);
+    /// A server that takes a while to answer a login, and (with `hang_logout`) never answers a goodbye.
+    struct SlowLogin(FakeBackend, bool);
+
+    /// A session of the fake server whose LOGOUT never answers, like a connection that died in sleep.
+    struct HangingLogout(Box<dyn rustle_engine::MailSession>);
+
+    #[async_trait::async_trait]
+    impl rustle_engine::MailSession for HangingLogout {
+        async fn list_folders(&mut self) -> Result<Vec<rustle_protocol::RemoteFolder>, rustle_engine::EngineError> {
+            self.0.list_folders().await
+        }
+        async fn examine(
+            &mut self,
+            path: &str,
+        ) -> Result<rustle_protocol::RemoteFolderStatus, rustle_engine::EngineError> {
+            self.0.examine(path).await
+        }
+        async fn all_uids(&mut self) -> Result<Vec<u32>, rustle_engine::EngineError> {
+            self.0.all_uids().await
+        }
+        async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, rustle_engine::EngineError> {
+            self.0.search_uids(key).await
+        }
+        async fn fetch_headers(
+            &mut self,
+            uids: &[u32],
+        ) -> Result<Vec<rustle_domain::MessageHeaders>, rustle_engine::EngineError> {
+            self.0.fetch_headers(uids).await
+        }
+        async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, rustle_engine::EngineError> {
+            self.0.fetch_flags(uids).await
+        }
+        async fn select(
+            &mut self,
+            path: &str,
+        ) -> Result<rustle_protocol::RemoteFolderStatus, rustle_engine::EngineError> {
+            self.0.select(path).await
+        }
+        async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, rustle_engine::EngineError> {
+            self.0.fetch_raw(uid).await
+        }
+        async fn store_flags(
+            &mut self,
+            uids: &[u32],
+            add: &[&str],
+            remove: &[&str],
+        ) -> Result<(), rustle_engine::EngineError> {
+            self.0.store_flags(uids, add, remove).await
+        }
+        async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), rustle_engine::EngineError> {
+            self.0.append(path, raw, flags).await
+        }
+        async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), rustle_engine::EngineError> {
+            self.0.move_messages(uids, dest).await
+        }
+        async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), rustle_engine::EngineError> {
+            self.0.expunge_messages(uids).await
+        }
+        async fn create_folder(&mut self, path: &str) -> Result<(), rustle_engine::EngineError> {
+            self.0.create_folder(path).await
+        }
+        async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), rustle_engine::EngineError> {
+            self.0.rename_folder(from, to).await
+        }
+        async fn delete_folder(&mut self, path: &str) -> Result<(), rustle_engine::EngineError> {
+            self.0.delete_folder(path).await
+        }
+        async fn can_idle(&mut self) -> Result<bool, rustle_engine::EngineError> {
+            self.0.can_idle().await
+        }
+        async fn idle(
+            self: Box<Self>,
+            max: Duration,
+        ) -> Result<(Box<dyn rustle_engine::MailSession>, bool), rustle_engine::EngineError> {
+            let (inner, changed) = self.0.idle(max).await?;
+            Ok((Box::new(HangingLogout(inner)), changed))
+        }
+        async fn logout(self: Box<Self>) {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+        }
+    }
 
     #[async_trait::async_trait]
     impl rustle_engine::MailBackend for SlowLogin {
@@ -2052,7 +2131,8 @@ mod relocate {
             creds: &rustle_accounts::Credentials,
         ) -> Result<Box<dyn rustle_engine::MailSession>, rustle_engine::EngineError> {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            self.0.connect(account, creds).await
+            let session = self.0.connect(account, creds).await?;
+            Ok(if self.1 { Box::new(HangingLogout(session)) } else { session })
         }
         async fn send(
             &self,
@@ -2093,7 +2173,7 @@ mod relocate {
         let m = s.first_inbox_message();
         let handle = Engine::start(EngineConfig {
             store: s.store.clone(),
-            backend: Arc::new(SlowLogin(s.server.clone())),
+            backend: Arc::new(SlowLogin(s.server.clone(), false)),
             credentials: s.creds.clone(),
             secrets: Arc::new(MemorySecrets::default()),
             authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
@@ -2108,6 +2188,40 @@ mod relocate {
         handle.shutdown();
         assert!(s.server.uids("INBOX").is_empty(), "the delete was done on the server");
         assert_eq!(s.server.uids("Trash").len(), 1);
+    }
+
+    /// Review finding (lock when away): after sleep the servers are gone, and closing waited
+    /// for each goodbye until the network timeout, so unlocking hung for minutes.
+    #[test]
+    fn closing_does_not_wait_long_for_a_server_that_never_says_goodbye() {
+        let s = with_trash();
+        s.server.deliver("INBOX", "Gone", "x@y.be", 1);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(s.sync());
+        let m = s.first_inbox_message();
+        let handle = Engine::start(EngineConfig {
+            store: s.store.clone(),
+            backend: Arc::new(SlowLogin(s.server.clone(), true)),
+            credentials: s.creds.clone(),
+            secrets: Arc::new(MemorySecrets::default()),
+            authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+            sync_interval: None,
+            sync_options: SyncOptions::default(),
+            updates: None,
+            outbox: Default::default(),
+            watch: None,
+        });
+        // The delete leaves its session in the pool, to be said goodbye to at closing.
+        handle.send(Command::Delete(vec![m.id]));
+        rt.block_on(async {
+            while !matches!(
+                tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap(),
+                Event::Relocated { .. }
+            ) {}
+        });
+        let started = std::time::Instant::now();
+        handle.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(8), "closed in {:?}", started.elapsed());
     }
 }
 
@@ -2137,9 +2251,23 @@ mod search {
         s.sync().await;
         let m = s.first_inbox_message();
         s.store.save_body(m.id, b"Subject: Old\r\n\r\nremember the zebra\r\n").unwrap();
-        assert_eq!(rustle_engine::search::index_pending(&s.store).unwrap(), 1);
+        assert_eq!(rustle_engine::search::index_pending(&s.store, &Default::default()).unwrap(), 1);
         assert_eq!(s.store.search("zebra", 10).unwrap().len(), 1);
-        assert_eq!(rustle_engine::search::index_pending(&s.store).unwrap(), 0, "only once");
+        assert_eq!(rustle_engine::search::index_pending(&s.store, &Default::default()).unwrap(), 0, "only once");
+    }
+
+    /// Review finding (lock when away): indexing kept the database (and its key) open after the
+    /// engine stopped. Once stopping is set it indexes nothing more.
+    #[tokio::test]
+    async fn indexing_stops_when_the_engine_closes() {
+        let s = setup();
+        s.server.deliver("INBOX", "Old", "x@y.be", 1);
+        s.sync().await;
+        let m = s.first_inbox_message();
+        s.store.save_body(m.id, b"Subject: Old\r\n\r\nremember the zebra\r\n").unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(rustle_engine::search::index_pending(&s.store, &stop).unwrap(), 0);
+        assert_eq!(s.store.unindexed_bodies(10).unwrap().len(), 1, "left for the next start");
     }
 
     #[test]

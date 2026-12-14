@@ -424,9 +424,10 @@ impl Engine {
 
     async fn run(self: Arc<Self>, commands: Receiver<Command>) {
         info!(interval = ?self.cfg.sync_interval, "engine started");
-        let store = self.cfg.store.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Err(e) = crate::search::index_pending(&store) {
+        let me = self.clone();
+        // Holds a database connection: stopping waits for it, so the key never outlives the engine.
+        let indexing = tokio::task::spawn_blocking(move || {
+            if let Err(e) = crate::search::index_pending(&me.cfg.store, &me.stopping) {
                 warn!(error = %e, "search indexing stopped");
             }
         });
@@ -453,8 +454,9 @@ impl Engine {
             t
         };
         let mut ticker = self.cfg.sync_interval.map(timer);
-        // What the user asked for (send, move, delete, flags, folders...). On stop these get
-        // time to finish: cut off, the change would quietly come undone at the next sync.
+        // Changes the user asked for (send, move, delete, flags, folders, events). On stop these
+        // get time to finish: cut off, the change would quietly come undone at the next sync.
+        // Reading (bodies, pictures, older mail), sign-ins and updates are simply cut off.
         let mut busy = tokio::task::JoinSet::new();
         loop {
             while busy.try_join_next().is_some() {}
@@ -486,6 +488,10 @@ impl Engine {
                     for (_, watch) in self.watchers.lock().unwrap().drain() {
                         watch.abort();
                     }
+                    // Indexing sees `stopping` between two mails.
+                    if indexing.await.is_err() {
+                        warn!("search indexing ended with a panic");
+                    }
                     // Saying goodbye to a server that is gone (after sleep) would wait for the network timeout.
                     if tokio::time::timeout(CLOSE_TIMEOUT, self.pool.close_all()).await.is_err() {
                         warn!("servers did not answer the goodbye in time; closing anyway");
@@ -507,7 +513,7 @@ impl Engine {
                 }
                 Command::DownloadUpdate => {
                     let me = self.clone();
-                    busy.spawn(async move {
+                    tokio::spawn(async move {
                         let ev = match &me.cfg.updates {
                             None => Event::UpdateFailed { error: "updates are off in this build".into() },
                             Some(cfg) => match crate::update::download(&crate::update::WebGet, cfg).await {
@@ -524,7 +530,7 @@ impl Engine {
                 Command::AddAccount { config, password } => {
                     let me = self.clone();
                     let attempt = self.next_setup_attempt();
-                    busy.spawn(async move {
+                    tokio::spawn(async move {
                         let result = me.setup().add(config, password).await;
                         match result {
                             Ok(account) => {
@@ -547,7 +553,7 @@ impl Engine {
                 Command::SignIn { account, password } => {
                     let me = self.clone();
                     let attempt = self.next_setup_attempt();
-                    busy.spawn(async move {
+                    tokio::spawn(async move {
                         let result = me.setup().sign_in(account, password).await;
                         match result {
                             Ok(()) => {
@@ -654,14 +660,14 @@ impl Engine {
                 }
                 Command::FetchImages { message, urls } => {
                     let me = self.clone();
-                    busy.spawn(async move {
+                    tokio::spawn(async move {
                         crate::images::fetch_all(&me.cfg.store, me.cfg.backend.as_ref(), &urls).await;
                         let _ = me.events.send(Event::ImagesReady { message }).await;
                     });
                 }
                 Command::LoadOlder(folder) => {
                     let me = self.clone();
-                    busy.spawn(async move {
+                    tokio::spawn(async move {
                         let cfg = &me.cfg;
                         let result = match cfg.store.folder(folder).and_then(|f| cfg.store.get_account(f.account_id)) {
                             Ok(acc) => {
@@ -689,7 +695,7 @@ impl Engine {
                 }
                 Command::FetchBody(message) => {
                     let me = self.clone();
-                    busy.spawn(async move {
+                    tokio::spawn(async move {
                         let ev = match me.pool.fetch_body(message).await {
                             Ok(()) => Event::BodyReady { message },
                             Err(e) => {

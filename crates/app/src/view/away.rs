@@ -27,8 +27,31 @@ pub struct AwayWatch {
     waiting: Option<(Why, std::time::Instant)>,
 }
 
-/// How long a lock waits for a mail that is being sent before it locks anyway (the mail is then kept as a draft).
+/// How long a lock waits for a mail that is being handed to the engine before it locks anyway.
+/// The engine then still gets time to queue it (see the engine's Shutdown); no draft is saved,
+/// as that would leave the sent mail in Drafts too.
 pub const SEND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Close the window that shows `view`, keeping a reply being written as a draft.
+fn close_window_of(view: &gpui::WeakEntity<MailView>, cx: &mut gpui::App) {
+    let Some(entity) = view.upgrade() else { return };
+    entity.update(cx, |v, cx| {
+        if let Some(compose) = v.compose.clone() {
+            compose.update(cx, |c, cx| {
+                if !c.busy {
+                    c.save_draft(cx);
+                }
+            });
+        }
+    });
+    for window in cx.windows() {
+        let Some(handle) = window.downcast::<MailView>() else { continue };
+        if handle.entity(cx).is_ok_and(|e| e == entity) {
+            tracing::info!("one-mail window closed by the lock");
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+}
 
 impl MailView {
     /// Start watching, in the main window of an encrypted store (not the demo, not a one-mail window).
@@ -65,8 +88,33 @@ impl MailView {
 
     /// The mouse moved over the window: where Windows cannot say how long the user was away,
     /// this counts as being here, like a key press.
-    pub(super) fn mouse_seen(&mut self) {
-        self.away.away.last_key = std::time::Instant::now();
+    pub(super) fn mouse_seen(&mut self, cx: &mut Context<Self>) {
+        match &self.main {
+            Some(main) if self.reader => {
+                let _ = main.update(cx, |main, _| main.away.away.last_key = std::time::Instant::now());
+            }
+            _ => self.away.away.last_key = std::time::Instant::now(),
+        }
+    }
+
+    /// In a one-mail window: close it when the main window has locked (or is gone). A window
+    /// that was still opening when the lock came is not in the main window's list to close.
+    pub(super) fn follow_main_lock(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CHECK_EVERY).await;
+                let Ok(close) = this.update(cx, |view, cx| {
+                    view.main.as_ref().is_some_and(|main| main.upgrade().is_none_or(|m| m.read(cx).away.away.locking))
+                }) else {
+                    break;
+                };
+                if close {
+                    cx.update(|cx| close_window_of(&this, cx));
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// The unlock password was set, changed or removed in Settings.
@@ -97,14 +145,16 @@ impl MailView {
                 tracing::info!(?why, "lock waits for the mail being sent");
                 return;
             }
-            tracing::warn!("locking while a mail is still being sent; it is kept as a draft");
+            tracing::warn!("locking while a mail is still being handed to the engine");
         }
         self.away.waiting = None;
         self.away.away.locking = true;
         tracing::info!(?why, "locking Rustle");
         if let Some(compose) = self.compose.clone() {
             compose.update(cx, |c, cx| {
-                c.save_draft(cx);
+                if !c.busy {
+                    c.save_draft(cx);
+                }
             });
         }
         self.close_readers(cx);

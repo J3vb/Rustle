@@ -224,3 +224,22 @@ fn the_mouse_counts_as_being_here(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(locked.borrow().is_empty());
 }
+
+/// Review finding: a one-mail window still opening when the lock came was not in the list to
+/// close, and stayed on screen with the mail. Every one-mail window now follows the lock itself.
+#[gpui::test]
+fn a_mail_window_the_lock_missed_closes_itself(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail_and_trash());
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    view.read_with(cx, |v, _| v.state.store().save_body(first, RAW_WITH_ATTACHMENT).unwrap());
+    double_click(cx, "message-0");
+    assert_eq!(cx.windows().len(), 2);
+    // As if the window opened just after the lock took the list.
+    view.update(cx, |v, _| {
+        v.readers.clear();
+        v.away.away.locking = true;
+    });
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1, "the one-mail window closed itself");
+}

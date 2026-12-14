@@ -137,7 +137,7 @@ mod tests {
         assert!(!main.has_engine());
         reader.send(Command::SyncAll);
         wait_for_stopping_engines();
-        assert!(stopped.is_closed() || stopped.try_recv().is_err(), "the channel says it stopped");
+        assert!(stopped.is_closed(), "the channel says it stopped");
         assert!(STOPPING.lock().unwrap().is_empty());
         assert!(main.stop_in_background().is_none(), "stopping twice does nothing");
     }

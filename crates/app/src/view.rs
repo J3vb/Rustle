@@ -428,6 +428,8 @@ impl MailView {
     ) -> Self {
         if only.is_none() {
             Self::start_background_work(&engine, cx);
+        } else {
+            Self::follow_main_lock(cx);
         }
         let layout = layout_file.0.as_deref().map(Layout::load).unwrap_or_default();
         let search = cx.new(|cx| TextInput::new("Search all mail   Ctrl E", 0, cx));
@@ -3399,7 +3401,7 @@ impl Render for MailView {
         let main = div()
             .key_context("MailView")
             .track_focus(&self.focus)
-            .on_mouse_move(cx.listener(|view, _, _, _| view.mouse_seen()))
+            .on_mouse_move(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
             .on_action(cx.listener(Self::sync_all))
             .on_action(cx.listener(Self::toggle_activity))
             .on_action(cx.listener(Self::open_settings))
