@@ -216,13 +216,16 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-n", NewMessage, ctx),
         KeyBinding::new("ctrl-o", OpenMailFile, ctx),
         KeyBinding::new("ctrl-u", ViewSource, ctx),
+        KeyBinding::new("c", NewMessage, letters),
         KeyBinding::new("ctrl-r", Reply, ctx),
+        KeyBinding::new("r", Reply, letters),
         KeyBinding::new("ctrl-shift-r", ReplyAll, ctx),
         KeyBinding::new("ctrl-f", Forward, ctx),
         KeyBinding::new("ctrl-z", UndoDelete, letters),
         KeyBinding::new("delete", DeleteMessage, letters),
         KeyBinding::new("ctrl-d", DeleteMessage, letters),
         KeyBinding::new("a", ArchiveMessage, letters),
+        KeyBinding::new("e", ArchiveMessage, letters),
         KeyBinding::new("m", OpenMoveMenu, letters),
         KeyBinding::new("escape", CloseMenu, letters),
         KeyBinding::new("ctrl-c", CopyText, letters),
@@ -6759,6 +6762,34 @@ mod tests {
         assert!(cx.debug_bounds("undo-delete").is_none());
         cx.simulate_keystrokes("ctrl-z");
         view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 28));
+    }
+
+    /// Jeroen asked for the keys he knows from Gmail: j/k were there; r, e and c are new.
+    #[gpui::test]
+    fn gmail_style_letters_reply_archive_and_start_a_new_mail_but_not_while_typing(cx: &mut TestAppContext) {
+        let (store, _, _, _) = store_with_archive_and_junk();
+        let (view, rec, cx) = open_with(cx, store);
+        cx.simulate_keystrokes("down");
+        let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+        rec.take();
+
+        cx.simulate_keystrokes("r");
+        assert!(view.read_with(cx, |v, _| v.compose.is_some()), "r opens a reply");
+        // In the reply, the same letters are just text.
+        cx.simulate_keystrokes("e c r");
+        assert!(view.read_with(cx, |v, _| v.compose.is_some()));
+        assert_eq!(moves_and_deletes(&rec), vec![], "typing e in a reply archives nothing");
+        view.update(cx, |v, cx| v.close_compose(cx));
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("c");
+        assert!(view.read_with(cx, |v, _| v.compose.is_some()), "c starts a new mail");
+        view.update(cx, |v, cx| v.close_compose(cx));
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("e");
+        let moved = moves_and_deletes(&rec);
+        assert!(matches!(&moved[..], [Command::Move { messages, .. }] if messages == &vec![first]), "{moved:?}");
     }
 
     #[gpui::test]

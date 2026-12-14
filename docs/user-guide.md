@@ -27,7 +27,9 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Alt+↑ / Alt+↓ | previous / next folder |
 | F5 | sync now |
 | Ctrl+N | new message |
-| Ctrl+R / Ctrl+Shift+R | reply / reply all |
+| Ctrl+R or R / Ctrl+Shift+R | reply / reply all |
+| C | new message (same as Ctrl+N) |
+| Ctrl+Z | undo the last delete (for five seconds) |
 | Ctrl+F | forward (attachments go along) |
 | Ctrl+U | view the source of the open mail (while reading) |
 | Ctrl+O | open an .eml mail file |
@@ -46,7 +48,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+C | copy text from the open message: drag with the mouse to mark text first (double-click marks a word, triple-click a line, Shift+click extends). With nothing marked it copies the whole message. |
 | Ctrl and + / - (or Ctrl + mouse wheel over the text) | make the open mail bigger or smaller. It stays for the next mail until you close Rustle. Ctrl+0 sets it back. |
 | Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good (asks first) |
-| A | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
+| A or E | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
 | Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Filters: `has:attachment`, `is:unread`, `is:read`, `is:flagged` (or `is:starred`), `after:2026-12-01` and `before:2026-12-31` (also `1-12-2026`). A filter works on its own too: `has:attachment is:unread`. Results come a moment after you stop typing. Enter or ↓ goes to the results at once, Esc clears. |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 | the Mail, Calendar and Contacts screen |
