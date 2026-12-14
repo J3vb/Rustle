@@ -137,6 +137,9 @@ pub struct MailState {
     /// The rows picked with Ctrl or Shift, when there is more than one.
     /// Empty means: only the open row (`selected_message`) is selected.
     marked: HashSet<MessageId>,
+    /// Mail the user just deleted. The delete is held back for a few seconds so it can be
+    /// undone; meanwhile these stay out of the list, whatever a reload reads from the store.
+    held: HashSet<MessageId>,
     /// The row a Shift selection stretches from.
     anchor: Option<MessageId>,
     /// Emptying Trash or Junk is for good, so the first click only asks.
@@ -242,6 +245,7 @@ impl MailState {
             ask_before_web_pictures: true,
             confirm_delete: None,
             marked: HashSet::new(),
+            held: HashSet::new(),
             anchor: None,
             confirm_empty: None,
             read_later: None,
@@ -329,6 +333,9 @@ impl MailState {
 
     /// Put a freshly read list on screen: at most `limit` messages, one more tells there are more.
     fn show_messages(&mut self, mut found: Vec<MessageSummary>) {
+        if !self.held.is_empty() {
+            found.retain(|m| !self.held.contains(&m.id));
+        }
         let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
         self.has_more = found.len() > self.limit as usize;
         found.truncate(self.limit as usize);
@@ -1092,6 +1099,28 @@ impl MailState {
             message: m.id,
             change: FlagChange { seen: None, flagged: Some(m.flags.flagged), answered: None },
         }]
+    }
+
+    /// Keep these out of the list: their delete is on its way or waits for a possible undo.
+    pub fn hold_back(&mut self, ids: &[MessageId]) {
+        self.held.extend(ids.iter().copied());
+    }
+
+    /// The delete of these was called off: they are back in the list.
+    pub fn bring_back(&mut self, ids: &[MessageId]) {
+        self.held.retain(|id| !ids.contains(id));
+        info!(count = ids.len(), "delete undone");
+        self.reload();
+        if let Some(ix) = ids.first().and_then(|id| self.messages.iter().position(|m| m.id == *id)) {
+            self.selected_message = Some(ix);
+        }
+        let noun = if ids.len() == 1 { "message is" } else { "messages are" };
+        self.status = Status::Ok(format!("{} {noun} back", ids.len()));
+    }
+
+    /// A delete or move failed: everything shows again, except mail whose delete still waits.
+    pub fn stop_holding_except(&mut self, waiting: &[MessageId]) {
+        self.held.retain(|id| waiting.contains(id));
     }
 
     /// Delete the selected message: it leaves the list now and the next one is selected.

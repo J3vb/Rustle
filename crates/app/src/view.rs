@@ -92,6 +92,7 @@ actions!(
         ReplyAll,
         Forward,
         DeleteMessage,
+        UndoDelete,
         ArchiveMessage,
         OpenMoveMenu,
         CloseMenu,
@@ -164,6 +165,16 @@ pub fn window_title(unread: u32) -> String {
 
 /// How long an unread message must stay open before it counts as read.
 const READ_DELAY: Duration = Duration::from_millis(1500);
+/// A delete waits this long before it goes to the mail server, so it can be undone.
+pub(crate) const UNDO_TIME: Duration = Duration::from_secs(5);
+
+/// A delete that has not gone to the mail server yet.
+struct HeldDelete {
+    cmds: Vec<Command>,
+    ids: Vec<MessageId>,
+    /// Sends it when the time is up. Dropped (and so stopped) when it is undone or sent earlier.
+    _timer: gpui::Task<()>,
+}
 /// A search starts this long after the last key, so typing a word is one search and not one per letter.
 pub const SEARCH_DELAY: Duration = Duration::from_millis(150);
 /// How often the clock is compared with the calendar's reminders.
@@ -208,6 +219,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-r", Reply, ctx),
         KeyBinding::new("ctrl-shift-r", ReplyAll, ctx),
         KeyBinding::new("ctrl-f", Forward, ctx),
+        KeyBinding::new("ctrl-z", UndoDelete, letters),
         KeyBinding::new("delete", DeleteMessage, letters),
         KeyBinding::new("ctrl-d", DeleteMessage, letters),
         KeyBinding::new("a", ArchiveMessage, letters),
@@ -480,6 +492,7 @@ pub struct MailView {
     /// Makes the web view that shows HTML mail in its original look. `None`: clean view only.
     web_maker: Option<WebMaker>,
     web: web::Web,
+    held_delete: Option<HeldDelete>,
     /// The mail the web view shows in this frame (the reading pane then draws no text for it).
     web_shows: Option<MessageId>,
     /// The look the user picked on the open mail itself; it counts for that mail only.
@@ -632,6 +645,7 @@ impl MailView {
             told_main: false,
             web_maker: None,
             web: web::Web::default(),
+            held_delete: None,
             web_shows: None,
             look_choice: None,
         }
@@ -643,6 +657,11 @@ impl MailView {
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 let alive = this.update(cx, |view, cx| {
+                    if matches!(event, rustle_engine::Event::RelocateFailed { .. }) {
+                        // The mail is still on the server: show it again (not what still waits for an undo).
+                        let waiting = view.held_delete.as_ref().map(|h| h.ids.clone()).unwrap_or_default();
+                        view.state.stop_holding_except(&waiting);
+                    }
                     view.state.apply_event(&event);
                     let cmds = view.state.take_pending();
                     view.send_all(cmds);
@@ -1306,7 +1325,45 @@ impl MailView {
     fn delete_message(&mut self, _: &DeleteMessage, _: &mut Window, cx: &mut Context<Self>) {
         self.move_menu = false;
         let cmds = self.state.delete_selected();
-        self.send_all(cmds);
+        if self.state.single_id().is_some() || cmds.is_empty() {
+            // A one-mail window closes with its mail: nothing to undo from. (Or nothing was deleted yet.)
+            self.send_all(cmds);
+        } else {
+            self.hold_delete(cmds, cx);
+        }
+        self.after_selection(self.state.selected_message, cx);
+    }
+
+    /// Keep a delete back for [`UNDO_TIME`]. The mail is out of the list already; Undo brings it
+    /// back without the mail server ever hearing of it. A delete that was still waiting goes out now.
+    fn hold_delete(&mut self, cmds: Vec<Command>, cx: &mut Context<Self>) {
+        self.send_held_delete();
+        let ids: Vec<MessageId> =
+            cmds.iter().flat_map(|c| if let Command::Delete(ids) = c { ids.clone() } else { Vec::new() }).collect();
+        self.state.hold_back(&ids);
+        let noun = if ids.len() == 1 { "message" } else { "messages" };
+        self.state.status = Status::Ok(format!("Deleted {} {noun}", ids.len()));
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UNDO_TIME).await;
+            let _ = this.update(cx, |view, cx| {
+                view.send_held_delete();
+                cx.notify();
+            });
+        });
+        self.held_delete = Some(HeldDelete { cmds, ids, _timer: timer });
+    }
+
+    /// Send the delete that waits for a possible undo, if there is one. Also called when the window closes.
+    pub fn send_held_delete(&mut self) {
+        if let Some(held) = self.held_delete.take() {
+            tracing::debug!(count = held.ids.len(), "held delete sent");
+            self.send_all(held.cmds);
+        }
+    }
+
+    fn undo_delete(&mut self, _: &UndoDelete, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(held) = self.held_delete.take() else { return };
+        self.state.bring_back(&held.ids);
         self.after_selection(self.state.selected_message, cx);
     }
 
@@ -3286,6 +3343,27 @@ impl MailView {
                 bar.child(format!("syncing {} account(s)", self.state.syncing_accounts()))
             })
             .children(self.render_notices_chip(cx))
+            .when(self.held_delete.is_some(), |d| {
+                d.child(
+                    div()
+                        .id("undo-delete")
+                        .debug_selector(|| "undo-delete".into())
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(Theme::accent())
+                        .text_color(Theme::bright())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(Theme::hover()))
+                        .child("Undo")
+                        .child(div().text_color(Theme::muted()).child("Ctrl+Z"))
+                        .on_click(cx.listener(|this, _, w, cx| this.undo_delete(&UndoDelete, w, cx))),
+                )
+            })
             .child(last)
             .child(div().flex_1())
             .children(self.render_update(cx))
@@ -3557,6 +3635,7 @@ impl Render for MailView {
             .on_action(cx.listener(Self::reply_all))
             .on_action(cx.listener(Self::forward))
             .on_action(cx.listener(Self::delete_message))
+            .on_action(cx.listener(Self::undo_delete))
             .on_action(cx.listener(Self::archive_message))
             .on_action(cx.listener(Self::open_move_menu))
             .on_action(cx.listener(Self::close_menu))
@@ -6217,6 +6296,7 @@ mod tests {
         double_click(cx, "message-0");
         assert_eq!(cx.windows().len(), 2);
         cx.simulate_keystrokes("delete");
+        undo_time_passes(cx);
         assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![first])]);
         // The engine does the work and says so; until then the window stays.
         assert_eq!(cx.windows().len(), 2);
@@ -6318,6 +6398,12 @@ mod tests {
         assert_eq!(cx.windows().len(), 1, "they close together with the main window");
     }
 
+    /// A delete waits for a possible undo before it goes to the engine: let that time pass.
+    fn undo_time_passes(cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(UNDO_TIME + Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+
     fn moves_and_deletes(rec: &crate::link::Recorder) -> Vec<Command> {
         rec.take().into_iter().filter(|c| matches!(c, Command::Move { .. } | Command::Delete(_))).collect()
     }
@@ -6354,6 +6440,7 @@ mod tests {
         cx.simulate_keystrokes("down");
         let (first, second) = view.read_with(cx, |v, _| (v.state.messages[0].id, v.state.messages[1].id));
         cx.simulate_keystrokes("delete");
+        undo_time_passes(cx);
         assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![first])]);
         view.read_with(cx, |v, _| {
             assert_eq!(v.state.messages.len(), 29);
@@ -6361,8 +6448,10 @@ mod tests {
         });
         let button = center(cx, "delete");
         cx.simulate_click(button, Modifiers::none());
+        undo_time_passes(cx);
         assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![second])]);
         cx.simulate_keystrokes("ctrl-d");
+        undo_time_passes(cx);
         assert_eq!(moves_and_deletes(&rec).len(), 1);
         view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 27));
     }
@@ -6410,6 +6499,7 @@ mod tests {
         assert!(rec.take().iter().any(|c| matches!(c, Command::SetFlagsMany { messages, change }
             if *messages == chosen && change.seen == Some(true))));
         cx.simulate_keystrokes("delete");
+        undo_time_passes(cx);
         assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(chosen)]);
         view.read_with(cx, |v, _| {
             assert_eq!(v.state.messages.len(), 27);
@@ -6612,12 +6702,86 @@ mod tests {
         });
     }
 
+    /// First real test: Jeroen deletes fast and often. A delete waits five seconds before
+    /// it goes to the mail server; Undo in that time brings the mail back.
+    #[gpui::test]
+    fn a_delete_can_be_undone_for_a_few_seconds_with_ctrl_z_or_the_button(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+        cx.simulate_keystrokes("down");
+        let (first, second, third) =
+            view.read_with(cx, |v, _| (v.state.messages[0].id, v.state.messages[1].id, v.state.messages[2].id));
+        rec.take();
+        assert!(cx.debug_bounds("undo-delete").is_none());
+
+        // Delete, then Ctrl+Z: the mail is back and selected, and the engine never heard of it.
+        cx.simulate_keystrokes("delete");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.messages.len(), 29, "out of the list at once");
+            assert_eq!(v.state.status, Status::Ok("Deleted 1 message".into()));
+        });
+        assert!(cx.debug_bounds("undo-delete").is_some(), "the status bar offers Undo");
+        // A sync that reloads the list meanwhile does not bring it back.
+        view.update(cx, |v, _| v.state.reload());
+        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 29));
+        cx.simulate_keystrokes("ctrl-z");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.messages.len(), 30);
+            assert_eq!(v.state.selected().unwrap().id, first);
+            assert_eq!(v.state.status, Status::Ok("1 message is back".into()));
+        });
+        assert!(cx.debug_bounds("undo-delete").is_none());
+        undo_time_passes(cx);
+        assert_eq!(moves_and_deletes(&rec), vec![], "an undone delete never reaches the mail server");
+
+        // The button does the same.
+        cx.simulate_keystrokes("delete");
+        click(cx, "undo-delete");
+        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 30));
+        undo_time_passes(cx);
+        assert_eq!(moves_and_deletes(&rec), vec![]);
+
+        // Two deletes in a row: the first goes out when the second starts; only the second can be undone.
+        cx.simulate_keystrokes("delete");
+        assert_eq!(moves_and_deletes(&rec), vec![], "still waiting");
+        cx.simulate_keystrokes("delete");
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![first])]);
+        cx.simulate_keystrokes("ctrl-z");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.messages.len(), 29, "the second is back, the first stays gone");
+            assert_eq!(v.state.messages[0].id, second);
+            assert_eq!(v.state.messages[1].id, third);
+        });
+
+        // Not undone in time: it goes out, and Ctrl+Z does nothing any more.
+        cx.simulate_keystrokes("delete");
+        undo_time_passes(cx);
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![second])]);
+        assert!(cx.debug_bounds("undo-delete").is_none());
+        cx.simulate_keystrokes("ctrl-z");
+        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 28));
+    }
+
+    #[gpui::test]
+    fn a_delete_that_waits_for_an_undo_is_sent_when_the_window_closes(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+        cx.simulate_keystrokes("down");
+        let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+        rec.take();
+        cx.simulate_keystrokes("delete");
+        assert_eq!(moves_and_deletes(&rec), vec![]);
+        view.update(cx, |v, _| v.send_held_delete());
+        assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![first])]);
+        undo_time_passes(cx);
+        assert_eq!(moves_and_deletes(&rec), vec![], "and it is not sent a second time");
+    }
+
     #[gpui::test]
     fn search_results_can_be_deleted(cx: &mut TestAppContext) {
         let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
         cx.simulate_keystrokes("ctrl-e");
         cx.simulate_input("Subject 30");
         cx.simulate_keystrokes("enter delete");
+        undo_time_passes(cx);
         assert!(matches!(moves_and_deletes(&rec)[..], [Command::Delete(_)]));
         view.read_with(cx, |v, _| assert!(v.state.messages.is_empty()));
     }
@@ -8070,6 +8234,7 @@ mod tests {
 
         rec.take();
         cx.simulate_keystrokes("delete");
+        undo_time_passes(cx);
         let deleted: Vec<Command> = moves_and_deletes(&rec);
         assert!(matches!(&deleted[..], [Command::Delete(ids)] if ids.len() == 3), "{deleted:?}");
         assert_eq!(row_subjects(&view, cx, 2), ["Subject 30", "Subject 29"]);
