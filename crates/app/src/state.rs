@@ -283,13 +283,19 @@ impl MailState {
 
         let still_exists =
             self.selected_folder.is_some_and(|sel| self.accounts.iter().any(|t| t.folders.iter().any(|f| f.id == sel)));
-        if !still_exists {
-            self.selected_folder = self.default_folder();
-            self.selected_message = None;
-        }
         if self.all_inboxes && !self.has_all_inboxes() {
             // Down to one account: the row is gone, so its Inbox shows on its own.
             self.all_inboxes = false;
+            self.selected_folder = self.default_folder();
+            self.selected_message = None;
+            self.opened.clear();
+            self.limit = MESSAGE_PAGE;
+        } else if !still_exists {
+            self.selected_folder = self.default_folder();
+            // The list of All inboxes does not depend on that folder: its open mail stays open.
+            if !self.all_inboxes {
+                self.selected_message = None;
+            }
         }
         self.reload_messages();
     }
@@ -417,7 +423,7 @@ impl MailState {
     fn rearrange(&mut self, keep_selected: Option<MessageId>) {
         let mut all: Vec<MessageSummary> = std::mem::take(&mut self.messages);
         all.extend(std::mem::take(&mut self.folded).into_values().flatten());
-        all.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid)));
+        all.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid, m.id.0)));
         self.arrange(all);
         self.selected_message = keep_selected.and_then(|id| self.messages.iter().position(|m| m.id == id));
     }
@@ -578,22 +584,21 @@ impl MailState {
         self.accounts.len() > 1
     }
 
-    fn inbox_ids(&self) -> Vec<FolderId> {
+    /// The folders "All inboxes" shows.
+    fn inboxes(&self) -> impl Iterator<Item = &Folder> {
         self.accounts
             .iter()
             .flat_map(|t| t.folders.iter())
             .filter(|f| f.role == Some(FolderRole::Inbox) && f.selectable)
-            .map(|f| f.id)
-            .collect()
+    }
+
+    fn inbox_ids(&self) -> Vec<FolderId> {
+        self.inboxes().map(|f| f.id).collect()
     }
 
     /// Unread and all mail of every Inbox, for the "All inboxes" row.
     pub fn all_inbox_counts(&self) -> (u32, u32) {
-        self.accounts
-            .iter()
-            .flat_map(|t| t.folders.iter())
-            .filter(|f| f.role == Some(FolderRole::Inbox))
-            .fold((0, 0), |(unread, total), f| (unread + f.unread, total + f.total))
+        self.inboxes().fold((0, 0), |(unread, total), f| (unread + f.unread, total + f.total))
     }
 
     /// Show the Inbox of every account together, newest first.
@@ -967,13 +972,21 @@ impl MailState {
         if order.is_empty() {
             return;
         }
-        let current =
-            self.selected_folder.filter(|_| !self.all_inboxes).and_then(|id| order.iter().position(|f| *f == id));
+        // "All inboxes" is the place above the first folder (-1) when it is there.
+        let top = if self.has_all_inboxes() { -1 } else { 0 };
+        let current = if self.all_inboxes {
+            Some(-1)
+        } else {
+            self.selected_folder.and_then(|id| order.iter().position(|f| *f == id)).map(|i| i as isize)
+        };
         let next = match current {
-            Some(i) => (i as isize + delta).clamp(0, order.len() as isize - 1) as usize,
+            Some(i) => (i + delta).clamp(top, order.len() as isize - 1),
             None => 0,
         };
-        self.select_folder(order[next]);
+        match usize::try_from(next) {
+            Ok(next) => self.select_folder(order[next]),
+            Err(_) => self.select_all_inboxes(),
+        }
     }
 
     pub fn store(&self) -> &Store {
@@ -1526,6 +1539,17 @@ impl MailState {
         self.accounts.iter().flat_map(|t| t.folders.iter()).find(|f| f.id == id)
     }
 
+    /// The account a new mail, reply or forward goes out from: the one of `message`, else the
+    /// one of the open folder, else the account on top. "All inboxes" is no folder of one account.
+    pub fn sender_account(&self, message: Option<&MessageSummary>) -> Option<AccountId> {
+        let owner = |folder| self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder));
+        message
+            .and_then(|m| owner(m.folder_id))
+            .or_else(|| self.selected_folder.filter(|_| !self.all_inboxes).and_then(owner))
+            .or(self.accounts.first())
+            .map(|t| t.account.id)
+    }
+
     /// The name of the account a folder belongs to, as the folder list shows it.
     pub fn account_name_of(&self, folder: FolderId) -> Option<String> {
         self.accounts
@@ -1906,11 +1930,39 @@ mod tests {
         s.select_folder(inbox);
         assert_eq!(s.messages.len(), 2, "also when that folder was open before");
 
-        // Down to one account again: the row goes, the list is one Inbox.
+        // New mail from All inboxes, nothing open: the account on top, not the folder from before.
+        s.select_folder(other_sent);
+        assert_eq!(s.sender_account(None), Some(other));
+        s.select_all_inboxes();
+        assert_eq!(s.sender_account(None), Some(s.accounts[0].account.id));
+        s.select_folder(inbox);
+
+        // Alt+Up from the first folder reaches the row, Alt+Down leaves it.
+        s.move_folder(-1);
+        assert!(s.all_inboxes);
+        s.move_folder(-1);
+        assert!(s.all_inboxes, "nothing above it");
+        s.move_folder(1);
+        assert!(!s.all_inboxes);
+
+        // The open mail stays open when the folder from before is gone.
+        s.select_folder(sent);
+        s.select_all_inboxes();
+        s.select_message(1);
+        let open = s.selected().map(|m| m.id);
+        store.remove_folder(sent).unwrap();
+        s.reload();
+        assert!(s.all_inboxes);
+        assert_eq!(s.selected().map(|m| m.id), open);
+
+        // Down to one account again: the row goes, the list is that account's Inbox,
+        // also when another folder was open before.
+        s.select_folder(other_sent);
         s.select_all_inboxes();
         store.delete_account(other).unwrap();
         s.reload();
         assert!(!s.all_inboxes);
+        assert_eq!(s.selected_folder, Some(inbox));
         assert_eq!(s.messages.len(), 2);
     }
 

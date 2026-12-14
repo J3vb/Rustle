@@ -531,7 +531,8 @@ impl Store {
         for folder in folders {
             all.extend(self.list_messages(*folder, limit, 0)?);
         }
-        all.sort_by(|a, b| b.date.cmp(&a.date).then(b.id.0.cmp(&a.id.0)));
+        // Same order as one folder (date, then uid); the row id keeps it the same every time.
+        all.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid, m.id.0)));
         all.truncate(limit as usize);
         Ok(all)
     }
