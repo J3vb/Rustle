@@ -226,6 +226,11 @@ impl MailView {
                     col = col.child(preview);
                 }
             }
+            for att in body.attachments.iter().filter(|a| office::is_office(a)) {
+                if let Some(preview) = self.render_office_preview(id, att, cx) {
+                    col = col.child(preview);
+                }
+            }
             for att in &body.attachments {
                 let Some((img, (w, h))) = self.pictures.get(&crate::state::attachment_key(att.index)) else { continue };
                 // Fit inside 680 x 360 without stretching.

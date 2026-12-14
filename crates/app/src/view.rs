@@ -59,6 +59,7 @@ mod keys;
 mod mail_file;
 mod message_row;
 mod notice_buttons;
+mod office;
 mod open_view;
 mod outbox;
 mod pdf_big;
@@ -329,6 +330,8 @@ pub struct MailView {
     web_pictures: Vec<String>,
     /// PDF previews of the open message, by attachment index.
     pdfs: HashMap<(MessageId, usize), PdfView>,
+    /// Previews of Word and Excel attachments of the open message.
+    office: HashMap<(MessageId, usize), office::OfficeView>,
     /// The PDF page that is shown big, over the window.
     pdf_big: Option<pdf_big::PdfBig>,
     /// Holds the keyboard while a PDF page is shown big.
@@ -541,6 +544,7 @@ impl MailView {
             forward_checks: HashMap::new(),
             web_pictures: Vec::new(),
             pdfs: HashMap::new(),
+            office: HashMap::new(),
             pdf_big: None,
             pdf_big_focus: cx.focus_handle(),
             saved_searches: Self::load_saved_searches(&store),
@@ -732,6 +736,7 @@ impl Render for MailView {
         self.sync_pictures(cx);
         self.sync_web(window, cx);
         self.sync_pdfs(cx);
+        self.sync_office(cx);
         self.fitted = self.layout.fit(f32::from(window.viewport_size().width));
         let base = px(self.settings.text_size.base_px());
         if window.rem_size() != base {
