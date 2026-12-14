@@ -21,6 +21,8 @@ pub struct InviteCard {
     pub guests: usize,
     /// The user can answer: it is an invitation and somebody else sent it.
     pub can_answer: bool,
+    /// Who the answer goes to, with the address: "Ann Peeters <ann@example.org>".
+    pub organizer: Option<String>,
     pub event: VEvent,
 }
 
@@ -106,8 +108,26 @@ pub fn card(ics: &str, zone: &DisplayZone, my_email: &str) -> Option<InviteCard>
         place: event.location.trim().to_string(),
         guests: event.attendees.len(),
         can_answer: invite.method == Method::Request && organizer.is_some_and(|o| o.email != me),
+        organizer: organizer.map(|o| {
+            let name = o.name.trim();
+            if name.is_empty() || name.eq_ignore_ascii_case(&o.email) {
+                o.email.clone()
+            } else {
+                format!("{name} <{}>", o.email)
+            }
+        }),
         event,
     })
+}
+
+/// The sender's address when the answer would go somewhere else: the
+/// organizer in the calendar text is not who sent the mail. Anyone can write
+/// any organizer there, so the user is asked before an answer goes out.
+/// `None`: the organizer sent it (or there is nobody to answer).
+pub fn sender_differs(card: &InviteCard, sender: Option<&str>) -> Option<String> {
+    let organizer = card.event.organizer.as_ref()?.email.trim().to_ascii_lowercase();
+    let sender = sender.map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+    (organizer != sender).then(|| if sender.is_empty() { "(unknown)".to_string() } else { sender })
 }
 
 /// The answer that still counts for this version of the meeting, and whether
@@ -184,6 +204,19 @@ pub(crate) mod tests {
              ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=Jo:mailto:jo@example.org\r\n\
              ATTENDEE;PARTSTAT=ACCEPTED:mailto:bea@example.org\r\n{extra}END:VEVENT\r\nEND:VCALENDAR\r\n"
         )
+    }
+
+    /// Security review, finding 11: the answer goes to the ORGANIZER in the
+    /// calendar text, which the sender can set to any address.
+    #[test]
+    fn the_card_names_where_the_answer_goes_and_spots_a_different_sender() {
+        let c = card(&invite_ics("REQUEST", ""), &BRUSSELS, "jo@example.org").unwrap();
+        assert_eq!(c.organizer.as_deref(), Some("Ann Peeters <ann@example.org>"));
+        assert_eq!(sender_differs(&c, Some("Ann@Example.org")), None, "the organizer sent it herself");
+        assert_eq!(sender_differs(&c, Some("ann@evil.example")).as_deref(), Some("ann@evil.example"));
+        assert_eq!(sender_differs(&c, None).as_deref(), Some("(unknown)"));
+        let bare = invite_ics("REQUEST", "").replace("ORGANIZER;CN=Ann Peeters:", "ORGANIZER:");
+        assert_eq!(card(&bare, &BRUSSELS, "jo@example.org").unwrap().organizer.as_deref(), Some("ann@example.org"));
     }
 
     /// Review: "Meeting invites: the .ics in a mail is only an attachment."
