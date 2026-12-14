@@ -6,6 +6,7 @@ impl MailView {
     /// Use the settings stored in this file, and save later changes there.
     pub fn use_settings(&mut self, file: SettingsFile, cx: &mut Context<Self>) {
         self.settings = file.load();
+        crate::spellcheck::use_language(&self.settings.spell_language);
         self.settings_file = file;
         let cmds = self.state.set_ask_before_web_pictures(self.settings.ask_before_web_pictures);
         self.send_all(cmds);
@@ -98,6 +99,7 @@ impl MailView {
         self.state.set_conversations(new.conversations);
         self.state.set_list_order(new.list_order);
         self.settings_file.save(&new);
+        crate::spellcheck::use_language(&new.spell_language);
         let reminders_on = new.calendar_reminders && !self.settings.calendar_reminders;
         let week_numbers = new.calendar_week_numbers;
         self.calendar.update(cx, |c, cx| c.set_week_numbers(week_numbers, cx));

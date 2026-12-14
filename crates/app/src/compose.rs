@@ -210,7 +210,7 @@ impl ComposeView {
         let cc = cx.new(|cx| TextInput::new("", 2, cx).named("Cc"));
         let bcc = cx.new(|cx| TextInput::new("Hidden from the other recipients", 3, cx).named("Bcc"));
         let subject = cx.new(|cx| TextInput::new("Subject", 4, cx));
-        let body = cx.new(|cx| TextArea::new("Write your message", 5, cx).named("Message"));
+        let body = cx.new(TextArea::message);
         to.update(cx, |i, cx| i.set_text(seed.to.clone(), cx));
         cc.update(cx, |i, cx| i.set_text(seed.cc.clone(), cx));
         bcc.update(cx, |i, cx| i.set_text(seed.bcc.clone(), cx));

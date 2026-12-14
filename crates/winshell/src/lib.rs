@@ -6,4 +6,5 @@ pub mod autostart;
 pub mod badge;
 pub mod single;
 pub mod speech;
+pub mod spell;
 pub mod tray;
