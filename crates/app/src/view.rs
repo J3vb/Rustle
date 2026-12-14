@@ -47,6 +47,7 @@ mod outbox;
 mod reader;
 mod reminders;
 mod sidebar;
+mod unsubscribe;
 mod web;
 
 pub use web::WebMaker;
@@ -371,6 +372,8 @@ pub struct MailView {
     /// The right-click menu that is open.
     menu: Option<ContextMenu>,
     folder_dialog: Option<Entity<FolderDialog>>,
+    /// The Unsubscribe card: for which mail, and how.
+    unsubscribe_ask: Option<(MessageId, unsubscribe::Way)>,
     _folder_dialog_sub: Option<Subscription>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
@@ -506,6 +509,7 @@ impl MailView {
             _settings_sub: None,
             menu: None,
             folder_dialog: None,
+            unsubscribe_ask: None,
             _folder_dialog_sub: None,
             security: None,
             password_dialog: None,
@@ -1432,7 +1436,9 @@ impl MailView {
     }
 
     fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.take().is_some() {
+        if self.unsubscribe_ask.is_some() {
+            self.close_unsubscribe(false, cx);
+        } else if self.menu.take().is_some() {
             cx.notify();
         } else if self.move_menu {
             self.move_menu = false;
@@ -2647,6 +2653,7 @@ impl MailView {
                     }),
             );
         }
+        col = col.children(self.render_unsubscribe_bar(id, body, cx));
         col = col.children(self.render_look_switch(id, cx));
         if self.shows_page(id) {
             // The web view draws the mail itself, under this.
@@ -3525,6 +3532,7 @@ impl Render for MailView {
                         .child(form),
                 )
             })
+            .children(self.render_unsubscribe_card(cx))
             .into_any_element()
     }
 }
@@ -8171,5 +8179,6 @@ mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
     }
 
+    mod unsubscribe;
     mod web;
 }

@@ -18,6 +18,8 @@ pub trait MailBackend: Send + Sync {
     async fn send(&self, account: &Account, creds: &Credentials, message: OutgoingMessage) -> Result<(), EngineError>;
     /// Download a picture a message shows from the web. Returns (mime type, bytes).
     async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), EngineError>;
+    /// Leave a mailing list with one POST (see [`crate::unsubscribe`]).
+    async fn unsubscribe_one_click(&self, url: &str) -> Result<(), EngineError>;
     /// A client for the account's calendar server.
     async fn dav(&self, account: &Account, creds: Credentials) -> Result<Box<dyn DavSession>, EngineError>;
     /// A client for the account's address book.
@@ -77,6 +79,10 @@ impl MailBackend for ImapBackend {
 
     async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), EngineError> {
         crate::images::download(url).await
+    }
+
+    async fn unsubscribe_one_click(&self, url: &str) -> Result<(), EngineError> {
+        crate::unsubscribe::post_one_click(url).await
     }
 
     async fn dav(&self, account: &Account, creds: Credentials) -> Result<Box<dyn DavSession>, EngineError> {

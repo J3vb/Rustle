@@ -1699,6 +1699,14 @@ impl MailState {
                 self.status = Status::Ok(format!("Moved {count} {noun}"));
                 self.refresh_counts();
             }
+            Event::Unsubscribed { error, .. } => {
+                self.status = match error {
+                    None => Status::Ok("Unsubscribed. Some lists take a few days to stop.".into()),
+                    Some(e) => {
+                        Status::Error(format!("Could not unsubscribe ({e}). The list's own page may still work."))
+                    }
+                };
+            }
             Event::ImagesReady { message } => {
                 if matches!(&self.body, BodyView::Ready(id, _) if id == message) {
                     self.load_pictures(false);

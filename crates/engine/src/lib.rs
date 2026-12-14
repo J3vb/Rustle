@@ -14,6 +14,7 @@ mod runtime;
 pub mod search;
 pub mod setup;
 pub mod sync;
+pub mod unsubscribe;
 pub mod update;
 pub mod watch;
 

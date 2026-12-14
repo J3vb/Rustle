@@ -13,6 +13,7 @@ pub mod smtp;
 mod timeout;
 mod tls;
 pub mod uidset;
+pub mod unsubscribe;
 
 pub use imap::{IdleEnd, ImapConnection, RemoteFolder, RemoteFolderStatus};
 

@@ -1,0 +1,117 @@
+//! One-click unsubscribe (RFC 8058): one POST to the address the mail names.
+//!
+//! The mail chooses the address, so it is checked hard: `https` only, a real public
+//! name (see `rustle_protocol::unsubscribe::one_click_target`), every address the name
+//! resolves to must be on the public internet, and the request goes to the address that
+//! was checked. No redirects, no cookies, no referrer.
+
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use rustle_protocol::unsubscribe::{ONE_CLICK_BODY, one_click_target};
+
+use crate::EngineError;
+
+pub async fn post_one_click(url: &str) -> Result<(), EngineError> {
+    let host = one_click_target(url).ok_or_else(|| EngineError::Server("not an address Rustle may contact".into()))?;
+    let found: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 443))
+        .await
+        .map_err(|e| EngineError::Server(format!("could not find the site: {e}")))?
+        .collect();
+    if found.is_empty() || !found.iter().all(|a| is_public(a.ip())) {
+        return Err(EngineError::Server("the site is not on the public internet".into()));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("Mozilla/5.0 (compatible; Rustle mail client)")
+        .resolve(&host, found[0])
+        .build()
+        .map_err(|e| EngineError::Server(e.to_string()))?;
+    let resp = client
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(ONE_CLICK_BODY)
+        .send()
+        .await
+        .map_err(|e| EngineError::Server(e.without_url().to_string()))?;
+    let status = resp.status();
+    if status.is_client_error() || status.is_server_error() {
+        return Err(EngineError::Server(format!("the list answered HTTP {}", status.as_u16())));
+    }
+    Ok(())
+}
+
+/// An address on the public internet: not this computer, not the home or office
+/// network, not link-local, multicast or reserved.
+pub fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 198 && (18..20).contains(&b)))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public(IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+                || first == 0x2001 && v6.segments()[1] == 0x0db8
+                || first == 0x0064 && v6.segments()[1] == 0xff9b)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_public_addresses_count() {
+        for no in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "198.18.0.1",
+            "::1",
+            "::",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:192.168.1.1",
+            "2001:db8::1",
+            "64:ff9b::a00:1",
+        ] {
+            assert!(!is_public(no.parse().unwrap()), "{no}");
+        }
+        for yes in ["93.184.216.34", "1.1.1.1", "2606:4700:4700::1111", "::ffff:8.8.8.8"] {
+            assert!(is_public(yes.parse().unwrap()), "{yes}");
+        }
+    }
+
+    #[tokio::test]
+    async fn addresses_into_your_own_network_are_refused_before_any_request() {
+        for no in ["https://localhost/u", "https://127.0.0.1/u", "http://shop.example/u", "https://router.lan/u"] {
+            assert!(post_one_click(no).await.is_err(), "{no}");
+        }
+    }
+}

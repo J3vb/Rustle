@@ -1,0 +1,110 @@
+//! Unsubscribe: the bar on list mail, the card, and what each way sends.
+
+use super::*;
+
+fn list_mail(headers: &str) -> String {
+    format!(
+        "From: News <news@shop.example>\r\nSubject: Subject 30\r\n{headers}Content-Type: text/plain\r\n\r\nSale today.\r\n"
+    )
+}
+
+const ONE_CLICK: &str = "List-Unsubscribe: <mailto:leave@shop.example>, <https://list.shop.example/u/9>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n";
+
+fn unsubscribes(rec: &crate::link::Recorder) -> Vec<Command> {
+    rec.take().into_iter().filter(|c| matches!(c, Command::Unsubscribe { .. } | Command::Send { .. })).collect()
+}
+
+#[gpui::test]
+fn one_click_asks_first_then_sends_one_request(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let id = open_first_with_body(&view, cx, list_mail(ONE_CLICK).as_bytes());
+    assert!(cx.debug_bounds("unsubscribe-bar").is_some(), "list mail gets the bar");
+
+    let at = center(cx, "unsubscribe");
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("unsubscribe-card").is_some());
+    assert!(unsubscribes(&rec).is_empty(), "nothing before the user agrees");
+
+    let at = center(cx, "unsubscribe-go");
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    match &unsubscribes(&rec)[..] {
+        [Command::Unsubscribe { message, url }] => {
+            assert_eq!(*message, id);
+            assert_eq!(url, "https://list.shop.example/u/9");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(cx.debug_bounds("unsubscribe-card").is_none());
+
+    rec.events.try_send(rustle_engine::Event::Unsubscribed { message: id, error: None }).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(matches!(&v.state.status, Status::Ok(t) if t.starts_with("Unsubscribed"))));
+}
+
+#[gpui::test]
+fn cancel_and_escape_send_nothing(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    open_first_with_body(&view, cx, list_mail(ONE_CLICK).as_bytes());
+    let at = center(cx, "unsubscribe");
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    let at = center(cx, "unsubscribe-cancel");
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    let at = center(cx, "unsubscribe");
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.unsubscribe_ask.is_none()));
+    assert!(unsubscribes(&rec).is_empty());
+}
+
+#[gpui::test]
+fn a_mail_address_only_list_gets_a_short_mail_from_the_account(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    open_first_with_body(
+        &view,
+        cx,
+        list_mail("List-Unsubscribe: <mailto:leave@shop.example?subject=Stop%20please>\r\n").as_bytes(),
+    );
+    let at = center(cx, "unsubscribe");
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    let at = center(cx, "unsubscribe-go");
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    match &unsubscribes(&rec)[..] {
+        [Command::Send { draft, source: None, .. }] => {
+            assert_eq!(draft.to, vec!["leave@shop.example"]);
+            assert_eq!(draft.subject, "Stop please");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[gpui::test]
+fn mail_without_a_list_gets_no_bar(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    open_first_with_body(&view, cx, list_mail("").as_bytes());
+    assert!(cx.debug_bounds("unsubscribe-bar").is_none());
+}
+
+#[test]
+fn the_best_way_comes_first_and_unsafe_one_click_is_not_offered() {
+    use crate::view::unsubscribe::{Way, way_of};
+    let body = |u: rustle_domain::Unsubscribe| MessageBody { unsubscribe: Some(u), ..Default::default() };
+    let all = rustle_domain::Unsubscribe {
+        one_click: Some("https://list.shop.example/u".into()),
+        web: Some("https://list.shop.example/u".into()),
+        mail: Some("mailto:leave@shop.example".into()),
+    };
+    assert!(matches!(way_of(&body(all.clone())), Some(Way::OneClick { site, .. }) if site == "list.shop.example"));
+    let local = rustle_domain::Unsubscribe { one_click: Some("https://192.168.1.1/u".into()), ..all.clone() };
+    assert!(matches!(way_of(&body(local)), Some(Way::Mail(_))));
+    let web = rustle_domain::Unsubscribe { one_click: None, mail: None, ..all };
+    assert!(matches!(way_of(&body(web)), Some(Way::Web(_))));
+    assert_eq!(way_of(&MessageBody::default()), None);
+}
