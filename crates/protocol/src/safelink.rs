@@ -40,9 +40,9 @@ pub struct LinkCheck {
     /// The site the link really goes to, as the browser will see it (`xn--` form for
     /// names in other alphabets). Empty for links that are not web addresses.
     pub site: String,
-    /// The address to open. Differs from the link when the link only wraps another
-    /// address (Microsoft Safe Links, Google's redirect): then the wrapped one is checked
-    /// and opened.
+    /// The address to open: always the link itself. A wrapper link (Microsoft Safe Links,
+    /// Google's redirect) is checked by the address it wraps, but still opened through
+    /// the wrapper, so its own check at click time keeps working.
     pub open: String,
     pub concerns: Vec<Concern>,
 }
@@ -57,16 +57,14 @@ impl LinkCheck {
 /// (more than one when the same address is linked from several places). Links that are
 /// not `http`/`https` get no concerns here.
 pub fn check(url: &str, shown: &[String]) -> LinkCheck {
-    let Ok(mut parsed) = Url::parse(url.trim()) else {
-        return LinkCheck { open: url.to_string(), ..Default::default() };
-    };
+    let open = url.to_string();
+    let Ok(mut parsed) = Url::parse(url.trim()) else { return LinkCheck { open, ..Default::default() } };
     for _ in 0..3 {
         match unwrapped(&parsed) {
             Some(inner) => parsed = inner,
             None => break,
         }
     }
-    let open = parsed.to_string();
     if !matches!(parsed.scheme(), "http" | "https") {
         return LinkCheck { open, ..Default::default() };
     }
@@ -94,7 +92,7 @@ pub fn check(url: &str, shown: &[String]) -> LinkCheck {
     LinkCheck { site, open, concerns }
 }
 
-/// The address inside a wrapper link that only passes the click on: Microsoft 365's
+/// The address inside a wrapper link that passes the click on after its own check: Microsoft 365's
 /// Safe Links (`*.safelinks.protection.outlook.com/?url=…`) and Google's
 /// `www.google.com/url?q=…`. `None` for every other link.
 fn unwrapped(url: &Url) -> Option<Url> {
@@ -129,9 +127,14 @@ fn is_invisible(c: char) -> bool {
         | '\u{E0000}'..='\u{E007F}')
 }
 
-/// Endings of the suffix list that are file types far more often than sites
-/// ("invoice.zip", "clip.mov").
-const FILE_LIKE: &[&str] = &["zip", "mov", "pdf", "doc", "docx", "xls", "xlsx", "txt", "png", "jpg", "exe"];
+/// Endings that are common enough that a word like "shop.be" is surely a web address
+/// and not a file name like "invoice.pdf" or "README.md". Words with `www.` or
+/// `https://` count whatever their ending.
+const KNOWN_ENDINGS: &[&str] = &[
+    "com", "net", "org", "info", "biz", "io", "co", "app", "dev", "shop", "online", "store", "site", "xyz", "me", "tv",
+    "ai", "eu", "be", "nl", "de", "fr", "uk", "lu", "es", "it", "pt", "at", "ch", "dk", "se", "no", "fi", "pl", "cz",
+    "ie", "us", "ca", "au", "nz", "jp", "cn", "in", "br", "ru", "gov", "edu", "bank", "email", "link", "click",
+];
 
 /// Every site the text of a link shows: each word of it that is a web address.
 pub fn shown_sites(text: &str) -> Vec<String> {
@@ -170,8 +173,7 @@ pub fn shown_site(text: &str) -> Option<String> {
         return None;
     }
     let ending = labels[labels.len() - 1];
-    let known = psl::suffix(host.as_bytes()).is_some_and(|s| s.is_known()) && !FILE_LIKE.contains(&ending);
-    let sure = has_scheme || host.starts_with("www.") || known;
+    let sure = has_scheme || host.starts_with("www.") || KNOWN_ENDINGS.contains(&ending);
     sure.then_some(host)
 }
 
@@ -311,12 +313,19 @@ mod tests {
             "https://eur01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fwww.bank.be%2Fx&data=05&reserved=0";
         let c = check(wrapped, &shown(&["www.bank.be"]));
         assert!(c.is_fine(), "{c:?}");
-        assert_eq!(c.open, "https://www.bank.be/x");
+        assert_eq!(c.site, "www.bank.be");
+        assert_eq!(c.open, wrapped, "opened through the wrapper, so its own check still runs");
         let c = check("https://www.google.com/url?q=https://evil.net/&sa=D", &shown(&["www.bank.be"]));
         assert_eq!(c.site, "evil.net");
-        assert_eq!(c.open, "https://evil.net/");
         assert!(!c.is_fine());
         let c = check("https://eur01.safelinks.protection.outlook.com/?url=javascript%3Aalert(1)", &[]);
-        assert!(c.open.starts_with("https://eur01.safelinks"), "a wrapped non-web address is not unwrapped");
+        assert_eq!(c.site, "eur01.safelinks.protection.outlook.com", "a wrapped non-web address is not unwrapped");
+    }
+
+    #[test]
+    fn file_names_in_link_texts_are_not_sites() {
+        for text in ["README.md", "src/main.rs", "setup.py", "See build.sh for more", "notes.pdf"] {
+            assert!(check("https://github.com/x/y/blob/main/README.md", &shown(&[text])).is_fine(), "{text}");
+        }
     }
 }
