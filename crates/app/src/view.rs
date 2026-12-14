@@ -1829,6 +1829,9 @@ impl MailView {
         if self.state.search.is_some() {
             return "Search results".into();
         }
+        if self.state.all_inboxes {
+            return "All inboxes".into();
+        }
         self.state
             .selected_folder
             .and_then(|id| self.state.folder(id))
@@ -2051,12 +2054,13 @@ impl MailView {
                                         },
                                         ids,
                                     };
-                                    let folder = this
-                                        .state
-                                        .search
-                                        .as_ref()
-                                        .and_then(|_| this.state.folder(m.folder_id))
-                                        .map(|f| f.display_name());
+                                    let folder = if this.state.search.is_some() {
+                                        this.state.folder(m.folder_id).map(|f| f.display_name())
+                                    } else if this.state.all_inboxes {
+                                        this.state.account_name_of(m.folder_id)
+                                    } else {
+                                        None
+                                    };
                                     let thread = this.state.thread_row(ix);
                                     let arrow = matches!(thread, ThreadRow::Lead { .. }).then(|| {
                                         let open = matches!(thread, ThreadRow::Lead { open: true, .. });
@@ -8171,5 +8175,6 @@ mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
     }
 
+    mod sidebar;
     mod web;
 }

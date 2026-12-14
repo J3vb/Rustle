@@ -104,6 +104,8 @@ pub struct MailState {
     /// A window for one mail: the list holds only this message, whatever folder or search is open elsewhere.
     single: Option<MessageId>,
     pub selected_folder: Option<FolderId>,
+    /// The list shows the Inbox of every account together ("All inboxes").
+    pub all_inboxes: bool,
     pub messages: Vec<MessageSummary>,
     pub selected_message: Option<usize>,
     pub status: Status,
@@ -222,6 +224,7 @@ impl MailState {
             order,
             single: None,
             selected_folder: None,
+            all_inboxes: false,
             messages: Vec::new(),
             selected_message: None,
             status: Status::Idle,
@@ -284,6 +287,10 @@ impl MailState {
             self.selected_folder = self.default_folder();
             self.selected_message = None;
         }
+        if self.all_inboxes && !self.has_all_inboxes() {
+            // Down to one account: the row is gone, so its Inbox shows on its own.
+            self.all_inboxes = false;
+        }
         self.reload_messages();
     }
 
@@ -312,6 +319,10 @@ impl MailState {
                 error!(error = %e, "search failed");
                 Vec::new()
             }),
+            (None, _) if self.all_inboxes => self.store.list_messages_in(&self.inbox_ids(), ask).unwrap_or_else(|e| {
+                error!(error = %e, "could not load all inboxes");
+                Vec::new()
+            }),
             (None, Some(f)) => self.store.list_messages(f, ask, 0).unwrap_or_else(|e| {
                 error!(error = %e, "could not load messages");
                 Vec::new()
@@ -335,7 +346,7 @@ impl MailState {
         }
         self.arrange(found);
         self.older_on_server = match (&self.search, self.selected_folder) {
-            (None, Some(f)) => self.store.older_on_server(f).unwrap_or(0),
+            (None, Some(f)) if !self.all_inboxes => self.store.older_on_server(f).unwrap_or(0),
             _ => 0,
         };
         // Keep the same message selected after a refresh, even if its position moved.
@@ -548,7 +559,8 @@ impl MailState {
             return;
         }
         let was_searching = self.search.take().is_some();
-        if self.selected_folder == Some(folder) && !was_searching {
+        let was_all_inboxes = std::mem::take(&mut self.all_inboxes);
+        if self.selected_folder == Some(folder) && !was_searching && !was_all_inboxes {
             return;
         }
         debug!(%folder, "folder selected");
@@ -561,11 +573,53 @@ impl MailState {
         self.reload_messages();
     }
 
+    /// "All inboxes" is offered when there is more than one account; with one it is just the Inbox.
+    pub fn has_all_inboxes(&self) -> bool {
+        self.accounts.len() > 1
+    }
+
+    fn inbox_ids(&self) -> Vec<FolderId> {
+        self.accounts
+            .iter()
+            .flat_map(|t| t.folders.iter())
+            .filter(|f| f.role == Some(FolderRole::Inbox) && f.selectable)
+            .map(|f| f.id)
+            .collect()
+    }
+
+    /// Unread and all mail of every Inbox, for the "All inboxes" row.
+    pub fn all_inbox_counts(&self) -> (u32, u32) {
+        self.accounts
+            .iter()
+            .flat_map(|t| t.folders.iter())
+            .filter(|f| f.role == Some(FolderRole::Inbox))
+            .fold((0, 0), |(unread, total), f| (unread + f.unread, total + f.total))
+    }
+
+    /// Show the Inbox of every account together, newest first.
+    pub fn select_all_inboxes(&mut self) {
+        if !self.has_all_inboxes() {
+            return;
+        }
+        let was_searching = self.search.take().is_some();
+        if self.all_inboxes && !was_searching {
+            return;
+        }
+        debug!(inboxes = self.inbox_ids().len(), "all inboxes selected");
+        self.all_inboxes = true;
+        self.confirm_empty = None;
+        self.opened.clear();
+        self.selected_message = None;
+        self.clear_marks();
+        self.limit = MESSAGE_PAGE;
+        self.reload_messages();
+    }
+
     /// What the row under the last message should offer.
     pub fn footer(&self) -> ListFooter {
         if self.has_more {
             ListFooter::MoreHere
-        } else if self.search.is_some() {
+        } else if self.search.is_some() || self.all_inboxes {
             ListFooter::None
         } else if self.loading_older.is_some() && self.loading_older == self.selected_folder {
             ListFooter::LoadingOlder
@@ -913,7 +967,8 @@ impl MailState {
         if order.is_empty() {
             return;
         }
-        let current = self.selected_folder.and_then(|id| order.iter().position(|f| *f == id));
+        let current =
+            self.selected_folder.filter(|_| !self.all_inboxes).and_then(|id| order.iter().position(|f| *f == id));
         let next = match current {
             Some(i) => (i as isize + delta).clamp(0, order.len() as isize - 1) as usize,
             None => 0,
@@ -1065,6 +1120,9 @@ impl MailState {
 
     /// The open folder, when the list shows a folder and not search results.
     fn open_folder(&self) -> Option<&Folder> {
+        if self.all_inboxes {
+            return None;
+        }
         self.search.as_ref().map_or(self.selected_folder, |_| None).and_then(|id| self.folder(id))
     }
 
@@ -1468,6 +1526,14 @@ impl MailState {
         self.accounts.iter().flat_map(|t| t.folders.iter()).find(|f| f.id == id)
     }
 
+    /// The name of the account a folder belongs to, as the folder list shows it.
+    pub fn account_name_of(&self, folder: FolderId) -> Option<String> {
+        self.accounts
+            .iter()
+            .find(|t| t.folders.iter().any(|f| f.id == folder))
+            .map(|t| t.account.config.display_name.clone())
+    }
+
     pub fn total_unread(&self) -> u32 {
         self.accounts
             .iter()
@@ -1607,7 +1673,7 @@ impl MailState {
                     1 => "Loaded 1 older message".into(),
                     n => format!("Loaded {n} older messages"),
                 });
-                if self.selected_folder == Some(*folder) && self.search.is_none() {
+                if self.selected_folder == Some(*folder) && self.search.is_none() && !self.all_inboxes {
                     // Make room so the new rows show up right under the ones already there.
                     self.limit = self.limit.max(self.loaded_len() as u32).saturating_add(*loaded as u32);
                 }
@@ -1792,6 +1858,60 @@ mod tests {
         assert_eq!(s.messages.len(), 2);
         assert_eq!(s.messages[0].subject, "s2");
         assert_eq!(s.total_unread(), 2);
+    }
+
+    /// Jeroen's design (Night refined): one "All inboxes" row with the Inbox of every account.
+    #[test]
+    fn all_inboxes_shows_every_inbox_together() {
+        let (store, _, inbox, sent) = store_with_mail();
+        let mut s = MailState::new(store.clone());
+        assert!(!s.has_all_inboxes(), "one account: its Inbox is enough");
+        s.select_all_inboxes();
+        assert!(!s.all_inboxes);
+
+        let other = store.insert_account(&preset(Provider::Telenet, "you@telenet.be", "You")).unwrap();
+        let other_inbox = store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let other_sent = store.upsert_folder(other, "Sent", Some("/"), Some(FolderRole::Sent)).unwrap();
+        store.upsert_messages(other_inbox, &[headers(1, 15), headers(2, 25)]).unwrap();
+        store.upsert_messages(other_sent, &[headers(3, 99)]).unwrap();
+        store.upsert_messages(sent, &[headers(4, 98)]).unwrap();
+        s.reload();
+        assert!(s.has_all_inboxes());
+        assert_eq!(s.all_inbox_counts(), (4, 4));
+
+        s.select_all_inboxes();
+        assert!(s.all_inboxes);
+        let dates: Vec<i64> = s.messages.iter().map(|m| m.date).collect();
+        assert_eq!(dates, vec![25, 20, 15, 10], "newest first, no Sent mail");
+        assert_eq!(s.account_name_of(s.messages[0].folder_id).as_deref(), Some("You"));
+        assert_eq!(s.footer(), ListFooter::None);
+        assert!(!s.can_mark_all_read(), "not one folder");
+
+        // New mail in any inbox shows up after a reload.
+        store.upsert_messages(other_inbox, &[headers(5, 30)]).unwrap();
+        s.reload();
+        assert_eq!(s.messages[0].date, 30);
+
+        // A search and back: still all inboxes.
+        s.set_search("s1");
+        s.set_search("");
+        assert!(s.all_inboxes);
+        assert_eq!(s.messages.len(), 5);
+
+        // A folder click leaves it.
+        s.select_folder(inbox);
+        assert!(!s.all_inboxes);
+        assert_eq!(s.messages.len(), 2);
+        s.select_all_inboxes();
+        s.select_folder(inbox);
+        assert_eq!(s.messages.len(), 2, "also when that folder was open before");
+
+        // Down to one account again: the row goes, the list is one Inbox.
+        s.select_all_inboxes();
+        store.delete_account(other).unwrap();
+        s.reload();
+        assert!(!s.all_inboxes);
+        assert_eq!(s.messages.len(), 2);
     }
 
     fn store_with_many(count: u32) -> (Store, FolderId, FolderId) {

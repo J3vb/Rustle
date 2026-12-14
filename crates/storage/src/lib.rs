@@ -524,6 +524,18 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// The newest mail of several folders together, newest first: what "All inboxes" shows.
+    /// Each folder is read on its own (fast on the folder/date index) and the lists are merged.
+    pub fn list_messages_in(&self, folders: &[FolderId], limit: u32) -> Result<Vec<MessageSummary>> {
+        let mut all = Vec::new();
+        for folder in folders {
+            all.extend(self.list_messages(*folder, limit, 0)?);
+        }
+        all.sort_by(|a, b| b.date.cmp(&a.date).then(b.id.0.cmp(&a.id.0)));
+        all.truncate(limit as usize);
+        Ok(all)
+    }
+
     /// One message as a list row shows it, or `None` when it is gone (deleted or moved away).
     pub fn message_summary(&self, id: MessageId) -> Result<Option<MessageSummary>> {
         let found = self
