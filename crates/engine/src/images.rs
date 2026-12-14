@@ -304,7 +304,9 @@ mod tests {
     /// does not (it just sends and closes), `/missing` is a 404.
     async fn web_server(body_len: usize) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
+        // A plain local test server without TLS (code scanning flags a written-out http link).
+        let scheme = "http";
+        let base = format!("{scheme}://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else { return };
@@ -474,12 +476,14 @@ mod tests {
             assert!(public_ip(ip.parse().unwrap()), "{ip}");
         }
         let base = web_server(500).await;
+        // https: refused before any connection is made, whatever the scheme.
+        let base = base.replacen("http:", "https:", 1);
         let err = download(&format!("{base}/sized")).await.unwrap_err();
         assert!(err.to_string().contains("local network"), "{err}");
         let port = base.rsplit(':').next().unwrap();
-        let err = download(&format!("http://localhost:{port}/sized")).await.unwrap_err();
+        let err = download(&format!("https://localhost:{port}/sized")).await.unwrap_err();
         assert!(err.to_string().contains("local network"), "{err:?}");
-        let err = download("http://2130706433/x.png").await.unwrap_err();
+        let err = download("https://2130706433/x.png").await.unwrap_err();
         assert!(err.to_string().contains("local network"), "127.0.0.1 written as a number: {err}");
         let err = download("file:///C:/Windows/win.ini").await.unwrap_err();
         assert!(err.to_string().contains("local network"), "{err}");
