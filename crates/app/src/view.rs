@@ -361,6 +361,8 @@ pub struct MailView {
     pictures: HashMap<String, (Arc<gpui::Image>, (f32, f32))>,
     /// PDF previews of the open message, by attachment index.
     pdfs: HashMap<(MessageId, usize), PdfView>,
+    /// The PDF page that is shown big, over the window.
+    pdf_big: Option<PdfBig>,
     search: Entity<TextInput>,
     _search_sub: Subscription,
     /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
@@ -504,6 +506,7 @@ impl MailView {
             reading_shown: None,
             pictures: HashMap::new(),
             pdfs: HashMap::new(),
+            pdf_big: None,
             search,
             _search_sub: search_sub,
             search_round: 0,
@@ -1427,7 +1430,7 @@ impl MailView {
     }
 
     fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.take().is_some() {
+        if self.menu.take().is_some() || self.close_pdf_big() {
             cx.notify();
         } else if self.move_menu {
             self.move_menu = false;
@@ -2630,10 +2633,14 @@ impl MailView {
     fn sync_pdfs(&mut self, cx: &mut Context<Self>) {
         let BodyView::Ready(id, body) = &self.state.body else {
             self.pdfs.clear();
+            self.pdf_big = None;
             return;
         };
         let id = *id;
         self.pdfs.retain(|(m, _), _| *m == id);
+        if self.pdf_big.is_some_and(|big| big.message != id) {
+            self.pdf_big = None;
+        }
         let wanted: Vec<AttachmentInfo> = body
             .attachments
             .iter()
@@ -2693,13 +2700,16 @@ impl MailView {
             PdfView::Loading => "Drawing preview…".to_string(),
             PdfView::Failed(e) => format!("No preview: {e}"),
             PdfView::Ready { pages, total } if *total > pages.len() => {
-                format!("Pages 1–{} of {total}. Open it to see the rest.", pages.len())
+                format!(
+                    "Pages 1–{} of {total}. Click a page to see it bigger; open the file to see the rest.",
+                    pages.len()
+                )
             }
             PdfView::Ready { total, .. } => {
                 if *total == 1 {
-                    "1 page".into()
+                    "1 page. Click it to see it bigger.".into()
                 } else {
-                    format!("{total} pages")
+                    format!("{total} pages. Click a page to see it bigger.")
                 }
             }
         };
@@ -2725,19 +2735,146 @@ impl MailView {
             .pb_3()
             .child(bar);
         if let PdfView::Ready { pages, .. } = state {
+            let mut strip = div().flex().flex_wrap().gap_2();
             for (n, (img, (w, h))) in pages.iter().enumerate() {
-                col = col.child(
-                    div().flex().child(
-                        div()
-                            .debug_selector(move || format!("pdf-{ix}-page-{n}"))
-                            .border_1()
-                            .border_color(Theme::border())
-                            .child(gpui::img(img.clone()).w(px(*w)).h(px(*h)).object_fit(gpui::ObjectFit::Contain)),
-                    ),
+                let height = PDF_THUMB_W * h / w.max(1.);
+                strip = strip.child(
+                    div()
+                        .id(("pdf-page", ix * 100 + n))
+                        .debug_selector(move || format!("pdf-{ix}-page-{n}"))
+                        .flex_none()
+                        .border_1()
+                        .border_color(Theme::border())
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(Theme::accent()))
+                        .child(
+                            gpui::img(img.clone())
+                                .w(px(PDF_THUMB_W))
+                                .h(px(height))
+                                .object_fit(gpui::ObjectFit::Contain),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            tracing::debug!(message_id = id.0, attachment = ix, page = n, "PDF page shown big");
+                            this.pdf_big = Some(PdfBig { message: id, attachment: ix, page: n });
+                            cx.notify();
+                        })),
                 );
             }
+            col = col.child(strip);
         }
         Some(col.into_any_element())
+    }
+
+    /// The other page of the PDF that is shown big: `by` is -1 or +1.
+    fn step_pdf_big(&mut self, by: isize, cx: &mut Context<Self>) {
+        let Some(big) = &mut self.pdf_big else { return };
+        let Some(PdfView::Ready { pages, .. }) = self.pdfs.get(&(big.message, big.attachment)) else { return };
+        let next = big.page as isize + by;
+        if next >= 0 && (next as usize) < pages.len() {
+            big.page = next as usize;
+            cx.notify();
+        }
+    }
+
+    /// Close the big PDF page. Says whether one was open.
+    fn close_pdf_big(&mut self) -> bool {
+        self.pdf_big.take().is_some()
+    }
+
+    /// One page of a PDF at its full size, over the whole window. A click beside the
+    /// page or Esc closes it.
+    fn render_pdf_big(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let big = self.pdf_big?;
+        let PdfView::Ready { pages, total } = self.pdfs.get(&(big.message, big.attachment))? else { return None };
+        let (img, (w, h)) = pages.get(big.page)?;
+        let BodyView::Ready(id, body) = &self.state.body else { return None };
+        let att = body.attachments.iter().find(|a| a.index == big.attachment)?.clone();
+        let id = *id;
+        let place = if *total > pages.len() {
+            format!("Page {} of {total} (the first {} are shown here)", big.page + 1, pages.len())
+        } else {
+            format!("Page {} of {total}", big.page + 1)
+        };
+        let bar = div()
+            .id("pdf-big-bar")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .h(scaled(40.))
+            .px_3()
+            .bg(Theme::bar())
+            .border_b_1()
+            .border_color(Theme::border())
+            .text_xs()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(div().text_sm().text_color(Theme::bright()).truncate().child(att.filename.clone()))
+            .child(div().debug_selector(|| "pdf-big-place".into()).flex_none().text_color(Theme::muted()).child(place))
+            .child(div().flex_1())
+            .when(big.page > 0, |d| {
+                d.child(
+                    hint_button("pdf-big-previous", "‹ Previous", "")
+                        .debug_selector(|| "pdf-big-previous".into())
+                        .on_click(cx.listener(|this, _, _, cx| this.step_pdf_big(-1, cx))),
+                )
+            })
+            .when(big.page + 1 < pages.len(), |d| {
+                d.child(
+                    hint_button("pdf-big-next", "Next ›", "")
+                        .debug_selector(|| "pdf-big-next".into())
+                        .on_click(cx.listener(|this, _, _, cx| this.step_pdf_big(1, cx))),
+                )
+            })
+            .child(
+                hint_button("pdf-big-open", "Open in PDF app", "")
+                    .debug_selector(|| "pdf-big-open".into())
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_attachment(id, att.clone(), cx))),
+            )
+            .child(hint_button("pdf-big-close", "Close", "Esc").debug_selector(|| "pdf-big-close".into()).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.close_pdf_big();
+                    cx.notify();
+                }),
+            ));
+        Some(
+            div()
+                .id("pdf-big")
+                .debug_selector(|| "pdf-big".into())
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .flex_col()
+                .bg(gpui::hsla(0., 0., 0., 0.75))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_pdf_big();
+                    cx.notify();
+                }))
+                .child(bar)
+                .child(
+                    div()
+                        .id("pdf-big-scroll")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .items_center()
+                        .overflow_y_scroll()
+                        .py_4()
+                        .child(
+                            div()
+                                .id("pdf-big-page")
+                                .debug_selector(|| "pdf-big-page".into())
+                                .flex_none()
+                                .border_1()
+                                .border_color(Theme::border())
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(gpui::img(img.clone()).w(px(*w)).h(px(*h)).object_fit(gpui::ObjectFit::Contain)),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_body_line(
@@ -3190,8 +3327,18 @@ fn app_icon() -> Arc<gpui::Image> {
     .clone()
 }
 
-/// Width of a PDF page in the reading pane.
+/// Width a PDF page is drawn at: its size when it is shown big.
 const PDF_PAGE_W: f32 = 640.;
+/// Width of a PDF page in the reading pane: a small picture to click.
+const PDF_THUMB_W: f32 = 120.;
+
+/// Which PDF page is shown big.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PdfBig {
+    message: MessageId,
+    attachment: usize,
+    page: usize,
+}
 
 enum PdfView {
     Loading,
@@ -3359,6 +3506,7 @@ impl Render for MailView {
             .font_family(self.font_family())
             .text_color(Theme::text())
             .child(main)
+            .children(self.render_pdf_big(cx))
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
             .when_some(self.folder_dialog.clone(), |d, dialog| {
                 d.child(
@@ -5181,7 +5329,7 @@ mod tests {
         assert!(cx.debug_bounds("pdf-preview-0").is_some(), "preview block drawn");
         assert!(cx.debug_bounds("open-pdf-0").is_some(), "open-in-PDF-app button is there");
         let page = cx.debug_bounds("pdf-0-page-0").expect("first page drawn");
-        assert!((f32::from(page.size.width) - (PDF_PAGE_W + 2.)).abs() < 1., "{page:?}");
+        assert!((f32::from(page.size.width) - (PDF_THUMB_W + 2.)).abs() < 1., "a small picture: {page:?}");
         assert!(cx.debug_bounds("pdf-0-page-1").is_some(), "second page drawn");
         view.read_with(cx, |v, _| match v.pdfs.get(&(id, 0)) {
             Some(PdfView::Ready { total, .. }) => assert_eq!(*total, 2),
@@ -8080,5 +8228,6 @@ mod tests {
     }
 
     mod actions;
+    mod pdf;
     mod web;
 }

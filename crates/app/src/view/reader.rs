@@ -190,7 +190,11 @@ impl MailView {
 
     /// Esc: close what is open on top; with nothing open, close the window.
     fn reader_escape(&mut self, _: &CloseMenu, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.take().is_some() || std::mem::take(&mut self.move_menu) || self.text_sel.take().is_some() {
+        if self.menu.take().is_some()
+            || self.close_pdf_big()
+            || std::mem::take(&mut self.move_menu)
+            || self.text_sel.take().is_some()
+        {
             cx.notify();
         } else if self.compose.is_none() {
             window.remove_window();
@@ -250,6 +254,7 @@ impl MailView {
             .font_family(self.font_family())
             .text_color(Theme::text())
             .child(main)
+            .children(self.render_pdf_big(cx))
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
             .into_any_element()
     }
