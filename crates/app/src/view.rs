@@ -58,12 +58,14 @@ mod reminders;
 mod safe_link;
 mod sidebar;
 mod snooze;
+mod taskbar;
 mod unsubscribe;
 mod web;
 mod window_place;
 mod zoom;
 
 use message_row::{MEMBER_STEP, message_row};
+pub use taskbar::show_unread_on_taskbar;
 pub use web::WebMaker;
 
 actions!(
