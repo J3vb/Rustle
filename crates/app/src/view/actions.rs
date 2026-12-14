@@ -120,7 +120,7 @@ const MORE: &str = "more-actions";
 const TIP_AFTER: Duration = Duration::from_millis(500);
 
 /// The small box that names a button and its key.
-fn tip_box(label: &'static str, key: &'static str, font: SharedString) -> gpui::Div {
+pub(super) fn tip_box(label: &'static str, key: &'static str, font: SharedString) -> gpui::Div {
     div()
         .debug_selector(|| "action-tip".into())
         .flex()

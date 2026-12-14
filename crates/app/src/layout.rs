@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
+use crate::columns::ListColumns;
 use crate::sidebar::{Collapsed, Order};
 
 pub const HANDLE: f32 = 5.0;
@@ -26,6 +27,8 @@ pub struct Layout {
     pub collapsed: Collapsed,
     /// Your own order of the folder list.
     pub order: Order,
+    /// The columns of the mail list.
+    pub columns: ListColumns,
 }
 
 impl Default for Layout {
@@ -37,6 +40,7 @@ impl Default for Layout {
             show_activity: false,
             collapsed: Collapsed::default(),
             order: Order::default(),
+            columns: ListColumns::default(),
         }
     }
 }

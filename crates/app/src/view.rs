@@ -26,6 +26,7 @@ use tracing::Level;
 use crate::account_form::{AccountForm, FormEvent, Mode};
 use crate::body_window::Piece;
 use crate::calendar_view::{CalendarView, ModeChanged, OpenEventForm};
+use crate::columns::{self, Column};
 use crate::compose::{ComposeEvent, ComposeView, Sender};
 use crate::compose_logic::{ComposeKind, seed};
 use crate::contacts_view::{ContactsEvent, ContactsView};
@@ -43,6 +44,7 @@ use crate::state::{BodyView, ListFooter, MailState, SpamAction, Status, ThreadRo
 use crate::theme::{Theme, scaled};
 
 mod actions;
+mod columns_row;
 mod invite;
 mod outbox;
 mod pdf_big;
@@ -107,6 +109,8 @@ enum MenuAbout {
     Messages,
     Folder(FolderId),
     Account(AccountId),
+    /// The columns of the mail list.
+    Columns,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +126,7 @@ enum MenuItem {
     Delete,
     OpenWindow,
     CopyText,
+    ToggleColumn(Column),
     MarkFolderRead(FolderId),
     NewFolder(AccountId, Option<FolderId>),
     RenameFolder(FolderId),
@@ -210,6 +215,8 @@ pub enum ResizeHandle {
     Sidebar,
     List,
     Activity,
+    /// The right edge of a name column of the mail list.
+    Column(Column),
 }
 
 /// Where the text lines of the open message are on screen: (line number, layout).
@@ -317,6 +324,8 @@ pub struct MailView {
     layout: Layout,
     /// Sidebar and list widths that fit the current window (see `Layout::fit`).
     fitted: (f32, f32),
+    /// The columns of the mail list that fit the list as it is now.
+    list_fit: columns::Fit,
     layout_file: LayoutFile,
     layout_dirty: bool,
     list_scroll: UniformListScrollHandle,
@@ -483,6 +492,7 @@ impl MailView {
             fitted: (layout.sidebar_w, layout.list_w),
             layout,
             layout_file,
+            list_fit: columns::Fit::default(),
             layout_dirty: false,
             list_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -1272,6 +1282,12 @@ impl MailView {
                     items.push((MenuItem::StepFolder(id, 1), "menu-folder-down", "Move down"));
                 }
             }
+            MenuAbout::Columns => {
+                items.push((MenuItem::ToggleColumn(Column::From), "menu-column-from", "From"));
+                items.push((MenuItem::ToggleColumn(Column::To), "menu-column-to", "To"));
+                items.push((MenuItem::ToggleColumn(Column::Size), "menu-column-size", "Size"));
+                items.push((MenuItem::ToggleColumn(Column::Date), "menu-column-date", "Date"));
+            }
             MenuAbout::Account(id) => {
                 items.push((MenuItem::NewFolder(id, None), "menu-new-folder", "New folder…"));
                 items.push((MenuItem::SyncAccount(id), "menu-sync", "Sync now"));
@@ -1301,6 +1317,7 @@ impl MailView {
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
             MenuItem::OpenWindow => self.pop_out_selected(cx),
             MenuItem::CopyText => self.copy_text(&CopyText, window, cx),
+            MenuItem::ToggleColumn(column) => self.toggle_column(column),
             MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
             MenuItem::StepAccount(account, by) => self.step_account(account, by, cx),
@@ -1398,6 +1415,11 @@ impl MailView {
             .shadow_lg()
             .text_sm();
         for (item, name, text) in self.menu_items(menu.about) {
+            // A line that switches something on and off has a check mark in front.
+            let mark = match item {
+                MenuItem::ToggleColumn(column) => Some(self.layout.columns.shows(column)),
+                _ => None,
+            };
             list = list.child(
                 div()
                     .id(name)
@@ -1411,6 +1433,16 @@ impl MailView {
                     .cursor_pointer()
                     .text_color(Theme::text())
                     .hover(|s| s.bg(Theme::hover()))
+                    .when_some(mark, |d, on| {
+                        d.child(
+                            div()
+                                .debug_selector(move || format!("{name}-{}", if on { "on" } else { "off" }))
+                                .flex_none()
+                                .w(scaled(18.))
+                                .text_color(Theme::accent())
+                                .child(if on { "✓" } else { "" }),
+                        )
+                    })
                     .child(text)
                     .on_click(cx.listener(move |this, _, window, cx| this.run_menu_item(item, window, cx))),
             );
@@ -1823,6 +1855,7 @@ impl MailView {
                 let bottom: f32 = f32::from(size.height) - STATUS_BAR_H * k;
                 self.layout.drag_activity(pos.y.into(), bottom, TITLE_BAR_H * k)
             }
+            ResizeHandle::Column(column) => self.drag_column(*column, pos.x.into()),
         }
         if self.layout != before {
             self.layout_dirty = true;
@@ -2013,6 +2046,7 @@ impl MailView {
             .w(px(self.fitted.1))
             .h_full()
             .child(header)
+            .child(self.render_columns_row(cx))
             .when(rows == 0, |d| {
                 d.child(
                     div()
@@ -2083,7 +2117,12 @@ impl MailView {
                                             }))
                                             .into_any_element()
                                     });
-                                    message_row(m, ix, selected, folder, thread, arrow)
+                                    let columns = if thread == ThreadRow::Member {
+                                        this.list_fit.stepped(MEMBER_STEP * this.text_scale())
+                                    } else {
+                                        this.list_fit
+                                    };
+                                    message_row(m, ix, selected, folder, thread, arrow, columns)
                                         .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
                                         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                                             this.click_row(ix, ev.modifiers(), window, cx);
@@ -3016,6 +3055,10 @@ fn resize_handle(id: &'static str, handle: ResizeHandle) -> impl IntoElement {
         .on_drag(handle, |_, _, _, cx| cx.new(|_| DragGhost))
 }
 
+/// How much narrower the first name column of an older mail in an open conversation
+/// is: the row starts further right (see `Fit::stepped`).
+const MEMBER_STEP: f32 = 16.;
+
 fn message_row(
     m: &MessageSummary,
     ix: usize,
@@ -3023,6 +3066,7 @@ fn message_row(
     folder: Option<String>,
     thread: ThreadRow,
     arrow: Option<gpui::AnyElement>,
+    columns: columns::Fit,
 ) -> gpui::Stateful<gpui::Div> {
     // A closed conversation speaks for all its mail: unread, flag and paperclip of any of them.
     let (unread, flagged, files, count) = match thread {
@@ -3033,6 +3077,8 @@ fn message_row(
     let fg = if unread || selected { Theme::bright() } else { Theme::text_read() };
     let from = m.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default();
     let subject = if m.subject.is_empty() { "(no subject)".to_string() } else { m.subject.clone() };
+    let to = m.to.iter().map(|a| a.display().to_string()).collect::<Vec<_>>().join(", ");
+    let size = human_size(m.size as usize);
     div()
         .id(ix)
         .debug_selector(move || format!("message-{ix}"))
@@ -3069,16 +3115,29 @@ fn message_row(
                     None => d.child(div().size(px(6.)).rounded_full().when(unread, |d| d.bg(Theme::accent()))),
                 }),
         )
-        .child(
-            div()
-                .debug_selector(move || format!("from-{ix}"))
-                .flex_none()
-                .w(scaled(if member { 100. } else { 116. }))
-                .truncate()
-                .text_color(fg)
-                .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
-                .child(from),
-        )
+        .when_some(columns.from, |d, width| {
+            d.child(
+                div()
+                    .debug_selector(move || format!("from-{ix}"))
+                    .flex_none()
+                    .w(px(width))
+                    .truncate()
+                    .text_color(fg)
+                    .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .child(from),
+            )
+        })
+        .when_some(columns.to, |d, width| {
+            d.child(
+                div()
+                    .debug_selector(move || format!("to-{ix}"))
+                    .flex_none()
+                    .w(px(width))
+                    .truncate()
+                    .text_color(fg)
+                    .child(to),
+            )
+        })
         .child(div().flex_1().min_w_0().truncate().text_color(fg).child(subject))
         .when_some(count, |d, count| {
             d.child(
@@ -3108,18 +3167,34 @@ fn message_row(
             )
         })
         .when(flagged, |d| d.child(div().flex_none().text_xs().text_color(Theme::accent()).child("⚑")))
-        .child(
-            div()
-                .debug_selector(move || format!("date-{ix}"))
-                .flex_none()
-                .w(scaled(64.))
-                .flex()
-                .justify_end()
-                .font_family(Theme::mono_family())
-                .text_xs()
-                .text_color(Theme::muted())
-                .child(format_date(m.date)),
-        )
+        .when_some(columns.size, |d, width| {
+            d.child(
+                div()
+                    .debug_selector(move || format!("size-{ix}"))
+                    .flex_none()
+                    .w(px(width))
+                    .flex()
+                    .justify_end()
+                    .font_family(Theme::mono_family())
+                    .text_xs()
+                    .text_color(Theme::muted())
+                    .child(size),
+            )
+        })
+        .when_some(columns.date, |d, width| {
+            d.child(
+                div()
+                    .debug_selector(move || format!("date-{ix}"))
+                    .flex_none()
+                    .w(px(width))
+                    .flex()
+                    .justify_end()
+                    .font_family(Theme::mono_family())
+                    .text_xs()
+                    .text_color(Theme::muted())
+                    .child(format_date(m.date)),
+            )
+        })
 }
 
 /// The row under the last message: more mail here, or older mail on the server.
@@ -3321,6 +3396,7 @@ impl Render for MailView {
         if window.rem_size() != base {
             window.set_rem_size(base);
         }
+        self.list_fit = self.layout.columns.fit(self.fitted.1, self.text_scale());
         self.fit_actions(window);
         if self.reader {
             return self.render_reader(window, cx);
@@ -8118,6 +8194,7 @@ mod tests {
     }
 
     mod actions;
+    mod columns;
     mod pdf;
     mod web;
 }

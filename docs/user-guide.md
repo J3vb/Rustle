@@ -146,6 +146,12 @@ A message you are writing is saved by itself a moment after you stop typing, and
 
 Click the small wheel behind an account's name in the folder list, type the text under **Signature** and press **Save signature**. It is put under every new message, reply and forward from that account (above the quoted mail). Picking another sender while writing swaps in that account's signature.
 
+## Columns of the mail list
+
+Above the mail list is a row with the names of its columns: **From**, **Subject** and **Date**. Click the small button at the left of that row (or right-click the row) to choose the columns: **From**, **To**, **Size** and **Date** can be switched on and off; a check mark shows what is on. The subject is always there. **To** is handy in the Sent folder.
+
+Drag the line behind **From** or **To** to make that column wider or narrower. When the list is too narrow for everything, the name columns shrink first; after that Size, To and Date are left out, in that order, until there is room again. Your choice and the widths are remembered.
+
 ## Big folders
 
 The first sync brings in the newest 2000 messages of each folder. The list shows 500 at a time and loads more as you scroll. At the very end, the last row says how many older messages are still on the server; click it to load the next 2000.
