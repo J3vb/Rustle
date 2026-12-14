@@ -82,7 +82,7 @@ impl MailView {
         self.after_list_change(cx);
     }
 
-    fn clear_quick_filter(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn clear_quick_filter(&mut self, cx: &mut Context<Self>) {
         self.quick_text.update(cx, |input, cx| input.set_text("", cx));
         self.set_quick_filter(QuickFilter::default(), cx);
     }

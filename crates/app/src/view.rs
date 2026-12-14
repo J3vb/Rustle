@@ -1057,6 +1057,10 @@ impl MailView {
         if !self.search.read(cx).text().is_empty() {
             self.search.update(cx, |input, cx| input.set_text("", cx));
         }
+        if !self.state.quick_filter().is_empty() {
+            // The new mail may not pass the filter: show the whole folder.
+            self.clear_quick_filter(cx);
+        }
         self.state.reload();
         if self.state.show_message(mail.folder, mail.message) {
             let ix = self.state.selected_message;

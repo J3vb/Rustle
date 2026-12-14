@@ -415,7 +415,7 @@ impl MailState {
     fn rearrange(&mut self, keep_selected: Option<MessageId>) {
         let mut all: Vec<MessageSummary> = std::mem::take(&mut self.messages);
         all.extend(std::mem::take(&mut self.folded).into_values().flatten());
-        all.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid)));
+        self.sort_rows(&mut all);
         self.arrange(all);
         self.selected_message = keep_selected.and_then(|id| self.messages.iter().position(|m| m.id == id));
     }
@@ -1491,6 +1491,14 @@ impl MailState {
         self.select_folder(folder);
         if self.selected_folder != Some(folder) {
             return false;
+        }
+        // In another order than newest first it can lie past the first page.
+        while self.has_more
+            && self.limit < 20 * MESSAGE_PAGE
+            && !self.messages.iter().chain(self.folded.values().flatten()).any(|m| m.id == message)
+        {
+            self.limit += MESSAGE_PAGE;
+            self.reload_messages();
         }
         if let Some(key) = self.folded.values().flatten().find(|m| m.id == message).map(thread_key) {
             // It sits folded inside a conversation: open that up.

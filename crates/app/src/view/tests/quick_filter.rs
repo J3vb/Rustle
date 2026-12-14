@@ -18,7 +18,8 @@ fn unread_chip_shows_only_unread_mail_and_clear_brings_all_back(cx: &mut TestApp
     let (view, cx) = open(cx);
     assert_eq!(subjects(&view, cx).len(), 30);
     click(cx, "quick-unread");
-    let shown = view.read_with(cx, |v, _| v.state.messages.iter().all(|m| !m.flags.seen) && v.state.messages.len() == 15);
+    let shown =
+        view.read_with(cx, |v, _| v.state.messages.iter().all(|m| !m.flags.seen) && v.state.messages.len() == 15);
     assert!(shown, "{:?}", subjects(&view, cx));
     click(cx, "quick-clear");
     assert_eq!(subjects(&view, cx).len(), 30);
@@ -71,4 +72,40 @@ fn the_bar_is_not_there_for_search_results(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("quick-filter").is_none());
+}
+
+/// Review: rows arranged again without the store (a conversation opened, mail moved
+/// away) fell back to newest first while the bar still said Subject.
+#[gpui::test]
+fn the_order_holds_when_rows_are_arranged_again(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    click(cx, "sort-subject");
+    let sorted = subjects(&view, cx);
+    view.update(cx, |v, _| v.state.set_conversations(false));
+    assert_eq!(subjects(&view, cx), sorted);
+    view.update(cx, |v, _| v.state.set_conversations(true));
+    assert_eq!(subjects(&view, cx), sorted);
+}
+
+/// Review: a click on a new-mail notice did nothing while a filter hid that mail.
+#[gpui::test]
+fn a_new_mail_notice_opens_its_mail_through_a_filter(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    cx.update(crate::notify::identify);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.update(|window, cx| crate::notify::open_on_click(window, &view, cx));
+    click(cx, "quick-flagged");
+
+    let mail = deliver_new(&store, 31, "Bart", "Quote for the new shelves");
+    let id = mail.message;
+    rec.events.try_send(Event::NewMail { account, mail: vec![mail] }).unwrap();
+    cx.run_until_parked();
+    let tag = cx.shown_system_notifications()[0].tag.clone();
+    cx.simulate_system_notification_response(gpui::SystemNotificationResponse { tag, action_id: None });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.state.quick_filter().is_empty(), "the filter is cleared");
+        assert_eq!(v.state.selected().map(|m| m.id), Some(id));
+    });
 }
