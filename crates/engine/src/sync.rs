@@ -288,9 +288,10 @@ pub(crate) async fn sync_folder(
         if status.highest_modseq.is_none() {
             // No mail came or went, but this server cannot say whether flags
             // changed. Ask which mail is unread and which is flagged.
+            let read_at = unix_now();
             let unseen = session.search_uids("UNSEEN").await?;
             let flagged = session.search_uids("FLAGGED").await?;
-            report.flag_changes = store.apply_unseen_and_flagged(folder, &unseen, &flagged)?;
+            report.flag_changes = store.apply_unseen_and_flagged(folder, &unseen, &flagged, read_at)?;
             if report.flag_changes > 0 {
                 store.set_sync_mark(folder, mark.as_deref())?;
             }
@@ -352,8 +353,9 @@ pub(crate) async fn sync_folder(
 
     let existing: Vec<u32> = local_uids.iter().copied().filter(|u| server_set.contains(u)).collect();
     if !existing.is_empty() {
+        let read_at = unix_now();
         let flags = session.fetch_flags(&existing).await?;
-        report.flag_changes = store.update_flags(folder, &flags)?;
+        report.flag_changes = store.update_flags(folder, &flags, read_at)?;
     }
 
     // Written last: the mail rows changed above cleared the old mark.
@@ -367,4 +369,9 @@ pub(crate) async fn sync_folder(
         "folder synced"
     );
     Ok(report)
+}
+
+/// Now, in Unix seconds (what the store's `unixepoch()` gives).
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }

@@ -2136,7 +2136,7 @@ mod tests {
         s.apply_event(&Event::FlagsChanged { changed: 0, error: Some("offline".into()) });
         assert_eq!(s.total_unread(), 5);
         assert!(matches!(&s.status, Status::Error(m) if m.contains("offline")));
-        store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })]).unwrap();
+        store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })], i64::MAX).unwrap();
         s.apply_event(&Event::FlagsChanged { changed: 1, error: None });
         assert_eq!(s.total_unread(), 4);
         assert_eq!(s.status, Status::Ok("Changed 1 message".into()));

@@ -373,7 +373,14 @@ impl Store {
 
     /// Make "read" and "flagged" of the folder's mail match the server's lists of
     /// unread and flagged UIDs. Other flags stay. Returns how many messages changed.
-    pub fn apply_unseen_and_flagged(&self, folder: FolderId, unseen: &[u32], flagged: &[u32]) -> Result<usize> {
+    /// `read_at`: see [`Store::update_flags`].
+    pub fn apply_unseen_and_flagged(
+        &self,
+        folder: FolderId,
+        unseen: &[u32],
+        flagged: &[u32],
+        read_at: i64,
+    ) -> Result<usize> {
         let unseen: std::collections::HashSet<u32> = unseen.iter().copied().collect();
         let flagged: std::collections::HashSet<u32> = flagged.iter().copied().collect();
         let rows: Vec<(u32, i64)> = {
@@ -389,7 +396,7 @@ impl Store {
                 (new != old).then_some((uid, new))
             })
             .collect();
-        if changes.is_empty() { Ok(0) } else { self.update_flags(folder, &changes) }
+        if changes.is_empty() { Ok(0) } else { self.update_flags(folder, &changes, read_at) }
     }
 
     /// Has a sync of this folder ever finished? False while its first sync is still to come or running.
@@ -477,15 +484,20 @@ impl Store {
     }
 
     /// Update flags for existing messages. Unknown UIDs are ignored.
-    pub fn update_flags(&self, folder: FolderId, flags: &[(u32, Flags)]) -> Result<usize> {
+    /// Store the flags a sync read from the server. `read_at` is when the sync asked
+    /// (Unix seconds). A message changed here shortly before that keeps its flags:
+    /// the change may not have reached the server yet when it answered.
+    pub fn update_flags(&self, folder: FolderId, flags: &[(u32, Flags)], read_at: i64) -> Result<usize> {
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
         let mut changed = 0;
         {
-            let mut stmt =
-                tx.prepare("UPDATE messages SET flags = ?3 WHERE folder_id = ?1 AND uid = ?2 AND flags != ?3")?;
+            let mut stmt = tx.prepare(
+                "UPDATE messages SET flags = ?3
+                 WHERE folder_id = ?1 AND uid = ?2 AND flags != ?3 AND flags_changed_at < ?4 - ?5",
+            )?;
             for (uid, f) in flags {
-                changed += stmt.execute(params![folder.0, *uid as i64, f.to_bits()])?;
+                changed += stmt.execute(params![folder.0, *uid as i64, f.to_bits(), read_at, LOCAL_FLAGS_WIN])?;
             }
         }
         tx.commit()?;
@@ -614,7 +626,10 @@ impl Store {
     }
 
     pub fn set_message_flags(&self, id: MessageId, flags: Flags) -> Result<()> {
-        self.conn().execute("UPDATE messages SET flags = ?2 WHERE id = ?1", params![id.0, flags.to_bits()])?;
+        self.conn().execute(
+            "UPDATE messages SET flags = ?2, flags_changed_at = unixepoch() WHERE id = ?1",
+            params![id.0, flags.to_bits()],
+        )?;
         Ok(())
     }
 
@@ -903,8 +918,14 @@ const LIST_FOLDERS_SQL: &str = "SELECT f.id, f.path, f.delimiter, f.role, f.uid_
      WHERE f.account_id = ?1
      GROUP BY f.id";
 
+/// How long (seconds) a flag changed here wins over what a sync read from the
+/// server: long enough for the change to reach the server, short enough that a
+/// change made in another mail app still arrives with the next sync.
+pub const LOCAL_FLAGS_WIN: i64 = 60;
+
 /// Finds the other copies through the `messages_message_id` index.
-const COPY_FLAGS_SQL: &str = "UPDATE messages SET flags = (SELECT flags FROM messages WHERE id = ?1)
+const COPY_FLAGS_SQL: &str = "UPDATE messages SET flags = (SELECT flags FROM messages WHERE id = ?1),
+         flags_changed_at = unixepoch()
      WHERE id != ?1
        AND message_id_header IS NOT NULL
        AND message_id_header = (SELECT message_id_header FROM messages WHERE id = ?1)

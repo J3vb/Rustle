@@ -348,8 +348,25 @@ fn update_flags_counts_only_real_changes() {
     let (store, _, inbox) = setup();
     store.upsert_messages(inbox, &[msg(1, 1, false), msg(2, 2, true)]).unwrap();
     let seen = Flags { seen: true, ..Default::default() };
-    let changed = store.update_flags(inbox, &[(1, seen), (2, seen), (99, seen)]).unwrap();
+    let changed = store.update_flags(inbox, &[(1, seen), (2, seen), (99, seen)], i64::MAX).unwrap();
     assert_eq!(changed, 1);
+}
+
+/// A sync that read the server's flags shortly after a change here does not undo
+/// it; one that read them well after it does follow the server.
+#[test]
+fn flags_changed_here_win_over_a_sync_for_a_short_while() {
+    let (store, _, inbox) = setup();
+    store.upsert_messages(inbox, &[msg(1, 1, false)]).unwrap();
+    let id = store.list_messages(inbox, 1, 0).unwrap()[0].id;
+    store.set_message_flags(id, Flags { flagged: true, ..Default::default() }).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let server = Flags::default();
+    assert_eq!(store.update_flags(inbox, &[(1, server)], now).unwrap(), 0, "read just after the change");
+    assert_eq!(store.apply_unseen_and_flagged(inbox, &[1], &[], now).unwrap(), 0);
+    assert!(store.message_flags(id).unwrap().flagged);
+    assert_eq!(store.update_flags(inbox, &[(1, server)], now + LOCAL_FLAGS_WIN + 2).unwrap(), 1, "read later");
+    assert!(!store.message_flags(id).unwrap().flagged);
 }
 
 #[test]
@@ -715,7 +732,7 @@ fn folder_counts_are_still_right_with_the_index() {
     store.upsert_messages(inbox, &[msg(1, 10, false), msg(2, 20, true), msg(3, 30, false)]).unwrap();
     let f = store.list_folders(acc).unwrap().into_iter().find(|f| f.id == inbox).unwrap();
     assert_eq!((f.unread, f.total), (2, 3));
-    store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })]).unwrap();
+    store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })], i64::MAX).unwrap();
     let f = store.list_folders(acc).unwrap().into_iter().find(|f| f.id == inbox).unwrap();
     assert_eq!((f.unread, f.total), (1, 3));
 }
@@ -762,7 +779,7 @@ fn writes_from_two_connections_do_not_trip_over_each_other() {
     for round in 0..20u32 {
         a.upsert_messages(inbox, &[msg(round + 1, 10, false)]).unwrap();
         assert!(!b.set_uid_validity(inbox, 7).unwrap() || round == 0);
-        b.update_flags(inbox, &[(round + 1, Flags { seen: true, ..Default::default() })]).unwrap();
+        b.update_flags(inbox, &[(round + 1, Flags { seen: true, ..Default::default() })], i64::MAX).unwrap();
     }
     assert_eq!(a.count_messages(inbox).unwrap(), 20);
     let f = a.list_folders(acc).unwrap().into_iter().find(|f| f.id == inbox).unwrap();
@@ -844,11 +861,11 @@ fn sync_mark_is_cleared_by_any_change_to_the_folders_mail() {
     assert_eq!(mark(other).as_deref(), Some("1:1:0:3"), "other folders keep theirs");
 
     set();
-    assert_eq!(store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })]).unwrap(), 1);
+    assert_eq!(store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })], i64::MAX).unwrap(), 1);
     assert_eq!(mark(inbox), None, "flags from a sync");
 
     set();
-    assert_eq!(store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })]).unwrap(), 0);
+    assert_eq!(store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })], i64::MAX).unwrap(), 0);
     assert_eq!(mark(inbox).as_deref(), Some("1:5:2:77"), "nothing really changed");
     let id = store.list_messages(inbox, 10, 0).unwrap()[0].id;
     store.set_message_flags(id, Flags { flagged: true, ..Default::default() }).unwrap();
@@ -867,7 +884,7 @@ fn unread_and_flagged_lists_update_only_those_two_flags() {
     answered.flags.answered = true;
     store.upsert_messages(inbox, &[msg(1, 100, false), msg(2, 200, true), answered]).unwrap();
     // Server: 2 is unread now, 1 is read, 3 got flagged. UID 9 is not stored here.
-    assert_eq!(store.apply_unseen_and_flagged(inbox, &[2, 9], &[3, 9]).unwrap(), 3);
+    assert_eq!(store.apply_unseen_and_flagged(inbox, &[2, 9], &[3, 9], i64::MAX).unwrap(), 3);
     let flags = |uid: u32| {
         store
             .list_messages(inbox, 10, 0)
@@ -880,7 +897,7 @@ fn unread_and_flagged_lists_update_only_those_two_flags() {
     assert_eq!(flags(1), Flags { seen: true, ..Default::default() });
     assert_eq!(flags(2), Flags::default());
     assert_eq!(flags(3), Flags { seen: true, flagged: true, answered: true, ..Default::default() });
-    assert_eq!(store.apply_unseen_and_flagged(inbox, &[2], &[3]).unwrap(), 0, "already the same");
+    assert_eq!(store.apply_unseen_and_flagged(inbox, &[2], &[3], i64::MAX).unwrap(), 0, "already the same");
 }
 
 #[test]

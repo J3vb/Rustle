@@ -95,6 +95,26 @@ async fn flag_changes_on_server_reach_local_store() {
     assert_eq!(s.inbox().unread, 0);
 }
 
+/// Review finding (14 Dec 2026): a flag set here flipped back when a sync read
+/// the server's flags before the change had reached the server.
+#[tokio::test]
+async fn a_flag_set_here_is_not_flipped_back_by_a_sync_that_read_the_old_flags() {
+    let s = setup();
+    s.server.deliver("INBOX", "One", "a@example.com", 100);
+    s.sync().await;
+    let id = s.store.list_messages(s.inbox().id, 10, 0).unwrap()[0].id;
+    // Flagged here; the change is on its way to the server but not there yet.
+    s.store.set_message_flags(id, Flags { flagged: true, ..Default::default() }).unwrap();
+    s.server.deliver("INBOX", "Two", "b@example.com", 200);
+    let r = s.sync().await;
+    assert_eq!(r.new_messages, 1, "the sync did read the folder again");
+    assert!(s.store.message_flags(id).unwrap().flagged, "the user's flag stays");
+
+    s.server.without_modseq(true);
+    s.sync().await;
+    assert!(s.store.message_flags(id).unwrap().flagged, "also on servers without CONDSTORE");
+}
+
 #[tokio::test]
 async fn expunged_messages_are_removed_locally() {
     let s = setup();
@@ -776,8 +796,10 @@ async fn a_change_made_here_makes_the_next_sync_look_again() {
     let id = s.first_inbox_message().id;
     s.store.set_message_flags(id, Flags { seen: true, ..Default::default() }).unwrap();
     let r = s.sync().await;
-    assert_eq!(r.flag_changes, 1, "the server still says unread");
-    assert_eq!(s.inbox().unread, 1);
+    assert_eq!(r.unchanged_folders, 1, "INBOX is read again");
+    // For a short while a flag set here wins over the server: the change may still
+    // be on its way there (see a_flag_set_here_is_not_flipped_back_by_a_sync_that_read_the_old_flags).
+    assert_eq!((r.flag_changes, s.inbox().unread), (0, 0));
 }
 
 #[tokio::test]
