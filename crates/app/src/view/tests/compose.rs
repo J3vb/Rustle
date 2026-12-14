@@ -132,6 +132,49 @@ fn send_later_puts_a_time_on_the_message(cx: &mut TestAppContext) {
     }
 }
 
+/// Review: "Change" on a message set for later must not make Send send it at once.
+#[gpui::test]
+fn a_scheduled_message_taken_back_keeps_its_time(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    let store = view.read_with(cx, |v, _| v.state.store().clone());
+    let at = chrono::Utc::now().timestamp_millis() + 86_400_000;
+    let draft = rustle_domain::OutgoingDraft {
+        to: vec!["anna@example.be".into()],
+        subject: "Later".into(),
+        body: "See you.".into(),
+        send_at: Some(at),
+        ..Default::default()
+    };
+    let id = store.outbox_add(account, &draft, None).unwrap();
+    view.update(cx, |v, cx| {
+        v.refresh_outbox(cx);
+        v.outbox_edit(id, cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("compose-scheduled").is_some());
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => assert_eq!(draft.send_at, Some(at)),
+        other => panic!("{other:?}"),
+    }
+    view.update(cx, |v, cx| v.close_compose(cx));
+
+    // "Send now" sends it at once.
+    let id = store.outbox_add(account, &draft, None).unwrap();
+    view.update(cx, |v, cx| {
+        v.refresh_outbox(cx);
+        v.outbox_edit(id, cx)
+    });
+    cx.run_until_parked();
+    let now = center(cx, "compose-send-now");
+    cx.simulate_click(now, Modifiers::none());
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => assert_eq!(draft.send_at, None),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[gpui::test]
 fn a_typed_time_schedules_with_enter(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail());
@@ -208,6 +251,31 @@ fn undo_send_takes_the_message_back_into_the_compose_screen(cx: &mut TestAppCont
     assert_eq!(compose.read_with(cx, |c, cx| c.fields(cx).3), "Oops, wrong person.");
     assert_eq!(view.read_with(cx, |v, _| v.state.store().outbox_count().unwrap()), 0, "it left the outbox");
     assert!(cx.debug_bounds("undo-send").is_none());
+    assert!(cx.debug_bounds("compose-scheduled").is_none(), "the wait is not a time it was set for");
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => {
+            assert!(draft.send_at.unwrap() < chrono::Utc::now().timestamp_millis() + 11_000)
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Review: Undo while another message is open must not drop the bar and still send.
+#[gpui::test]
+fn undo_with_another_message_open_says_to_close_it_first(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    cx.simulate_keystrokes("ctrl-enter");
+    queue_sent(&view, &rec, cx);
+    cx.simulate_keystrokes("ctrl-n");
+    assert!(compose_of(&view, cx).is_some());
+    let undo = center(cx, "undo-send-button");
+    cx.simulate_click(undo, Modifiers::none());
+    assert!(cx.debug_bounds("undo-send").is_some(), "the bar stays");
+    assert_eq!(view.read_with(cx, |v, _| v.state.store().outbox_count().unwrap()), 1);
+    view.read_with(cx, |v, _| assert!(matches!(&v.state.status, Status::Error(m) if m.contains("Close"))));
 }
 
 #[gpui::test]

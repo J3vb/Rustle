@@ -44,6 +44,8 @@ pub struct DraftContent {
     pub marks: Vec<(usize, usize, u8)>,
     /// The address it is sent from when that is not the account's own (an alias).
     pub from: Option<Address>,
+    /// When it was set to go out (Unix milliseconds), for a message taken back from the outbox.
+    pub send_at: Option<i64>,
 }
 
 /// A draft as kept on this computer.

@@ -14,8 +14,8 @@ use tracing::{debug, warn};
 
 use crate::account_form::button;
 use crate::compose_logic::{
-    ComposeKind, Seed, Typed, complete, later_choices, mentions_attachment, parse_send_time, swap_signature, to_draft,
-    with_signature, worth_suggesting,
+    ComposeKind, Seed, Typed, complete, later_choices, local_time, mentions_attachment, parse_send_time,
+    swap_signature, to_draft, with_signature, worth_suggesting,
 };
 use crate::input::{Changed, TextInput};
 use crate::rich::{Mark, Spans};
@@ -99,6 +99,8 @@ pub struct ComposeView {
     confirm_discard: bool,
     /// "Send later": the time typed in its box, shown while the choices are open.
     later: Option<Entity<TextInput>>,
+    /// The time it was set to go out, when it was taken back from the outbox to change it.
+    scheduled: Option<i64>,
     /// Send was pressed once while the text speaks of a file that isn't attached.
     warned_attachment: bool,
     /// Where address suggestions come from and drafts go; none in some tests.
@@ -163,6 +165,7 @@ impl ComposeView {
         let marks = Spans::from_saved(&c.marks, &c.body);
         view.body.update(cx, |a, cx| a.set_spans(marks, cx));
         view.draft_id = Some(draft.id);
+        view.scheduled = c.send_at;
         for path in &c.files {
             match std::fs::metadata(path) {
                 Ok(meta) if meta.is_file() => view.files.push((path.clone(), meta.len())),
@@ -230,6 +233,7 @@ impl ComposeView {
             confirm_discard: false,
             warned_attachment: false,
             later: None,
+            scheduled: None,
             store: None,
             draft_id: None,
             save_round: 0,
@@ -272,6 +276,7 @@ impl ComposeView {
             files: self.files.iter().map(|(p, _)| p.clone()).collect(),
             marks: t.marks.to_saved(),
             from: self.sender().and_then(Sender::alias_address),
+            send_at: self.scheduled,
         }
     }
 
@@ -655,7 +660,20 @@ impl ComposeView {
         )
     }
 
+    /// Send: now, or at the time it was already set for when that is still ahead.
     pub fn send(&mut self, _: &SendMessage, _: &mut Window, cx: &mut Context<Self>) {
+        let now = chrono::Utc::now().timestamp_millis();
+        self.send_at(self.scheduled.filter(|at| *at > now), cx);
+    }
+
+    /// Forget the time it was set for: Send sends it now again.
+    pub fn forget_schedule(&mut self) {
+        self.scheduled = None;
+    }
+
+    /// "Send now" on a message that was set to go out later.
+    pub fn send_now(&mut self, cx: &mut Context<Self>) {
+        self.scheduled = None;
         self.send_at(None, cx);
     }
 
@@ -1037,18 +1055,39 @@ const LATER_IDS: [&str; 3] = ["compose-later-0", "compose-later-1", "compose-lat
 impl ComposeView {
     /// The "Send later" row: quick choices and a box for a time of your own.
     fn render_later(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let input = self.later.clone()?;
-        let mut row = div()
+        let row = || {
+            div()
+                .flex()
+                .flex_none()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .px(px(20.))
+                .py(px(8.))
+                .border_b_1()
+                .border_color(Theme::border())
+        };
+        let Some(input) = self.later.clone() else {
+            // Taken back from the outbox: Send keeps the time it was set for.
+            let at = self.scheduled.filter(|at| *at > chrono::Utc::now().timestamp_millis())?;
+            return Some(
+                row()
+                    .debug_selector(|| "compose-scheduled".into())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(Theme::muted())
+                            .child(SharedString::from(format!("Set to go out {}", local_time(at)))),
+                    )
+                    .child(
+                        button("compose-send-now", "Send now", false)
+                            .debug_selector(|| "compose-send-now".into())
+                            .on_click(cx.listener(|t, _, _, cx| t.send_now(cx))),
+                    ),
+            );
+        };
+        let mut row = row()
             .debug_selector(|| "compose-later-row".into())
-            .flex()
-            .flex_none()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .px(px(20.))
-            .py(px(8.))
-            .border_b_1()
-            .border_color(Theme::border())
             .child(div().text_xs().text_color(Theme::muted()).child("Send at"));
         for (id, (label, at)) in LATER_IDS.into_iter().zip(later_choices(&chrono::Local::now())) {
             let ms = at.timestamp_millis();
