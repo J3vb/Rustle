@@ -2854,9 +2854,9 @@ impl MailView {
             let address = rest.split('?').next().unwrap_or("").to_string();
             tracing::info!("mail link opened in compose");
             self.start_compose_to(ComposeKind::New, Some(address), cx);
-        } else if lower.starts_with("https://") || lower.starts_with("http://") {
+        } else if let Some(clean) = web_link(url) {
             tracing::info!("web link opened in browser");
-            if let Err(e) = open::that_detached(url) {
+            if let Err(e) = open::that_detached(clean) {
                 self.state.status = Status::Error(format!("Could not open the link: {e}"));
                 cx.notify();
             }
@@ -3209,6 +3209,13 @@ enum PdfView {
 
 fn is_pdf(att: &AttachmentInfo) -> bool {
     att.mime == "application/pdf" || att.filename.to_ascii_lowercase().ends_with(".pdf")
+}
+
+/// A link from a mail as a clean http(s) address, or None. Only what the URL
+/// parser wrote goes to the shell (spaces and quotes encoded), never the mail's raw text.
+fn web_link(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    (matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some()).then(|| parsed.to_string())
 }
 
 fn image_format(mime: &str) -> Option<gpui::ImageFormat> {
@@ -5113,6 +5120,21 @@ mod tests {
         });
         cx.run_until_parked();
         view.read_with(cx, |v, _| assert_eq!(v.state.selected().unwrap().subject, "Subject 27"));
+    }
+
+    /// Security review: the raw link text from the mail went to the shell.
+    #[test]
+    fn only_clean_web_links_are_opened() {
+        assert_eq!(
+            web_link(" https://example.org/a b?q=\"x\" ").as_deref(),
+            Some("https://example.org/a%20b?q=%22x%22")
+        );
+        assert_eq!(web_link("HTTP://Example.org").as_deref(), Some("http://example.org/"));
+        for bad in
+            ["javascript:alert(1)", "file:///C:/x.exe", "https://", "ms-settings:", "\\\\host\\share", "not a link"]
+        {
+            assert_eq!(web_link(bad), None, "{bad}");
+        }
     }
 
     #[test]

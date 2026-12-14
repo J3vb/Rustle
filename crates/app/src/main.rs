@@ -156,7 +156,7 @@ fn placed_window_options(title: &str, w: f32, h: f32, place: Option<WindowPlace>
 fn open_unlock(mode: UnlockMode, slot: Arc<dyn KeySlot>, paths: AppPaths, logs: LogBuffer, cx: &mut App) {
     cx.open_window(window_options("Rustle", 560., 420., cx), move |window, cx| {
         let db = paths.db_path();
-        let view = cx.new(|cx| UnlockView::new(mode, slot.clone(), db, cx));
+        let view = cx.new(|cx| UnlockView::new(mode, slot.clone(), Arc::new(KeyringSecrets), db, cx));
         let handle = window.window_handle();
         cx.subscribe(&view, move |view, ev: &UnlockEvent, cx| {
             let UnlockEvent::Unlocked(key) = ev;
