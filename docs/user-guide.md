@@ -27,6 +27,8 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+N | new message |
 | Ctrl+R / Ctrl+Shift+R | reply / reply all |
 | Ctrl+F | forward (attachments go along) |
+| Ctrl+U | view the source of the open mail (while reading) |
+| Ctrl+O | open an .eml mail file |
 | Ctrl+Enter | send (while writing) |
 | Ctrl+B / Ctrl+I / Ctrl+U | bold / italic / underline (while writing): for the marked text, or for what you type next |
 | Ctrl+Shift+L | bullet list on the marked lines, or off again (while writing) |
@@ -111,6 +113,10 @@ The **Spam** button moves the selected messages to the Junk folder. Inside Junk 
 ## Attachments
 
 A 📎 in the list marks mail with a file attached. Click a file in the open message to save it to Downloads and open it; **Save as…** next to the name lets you pick the place and the name, and does not open it.
+
+## Mail as a file
+
+Right-click a mail and pick **Save as .eml…** to keep it as one file that other mail programs open too. **View source** (or Ctrl+U) shows the mail exactly as it came from the server, in a window you can copy from. To read an `.eml` file, press Ctrl+O or drop the file on Rustle's window: it opens as plain text in its own window, with who sent it, when, its attachments and its text. Nothing in the file is run or loaded from the web, and it is not added to a folder. Esc closes these windows. The mail must have been opened once so Rustle has downloaded it.
 
 ## Original look and clean view
 

@@ -604,9 +604,60 @@ pub fn thread_info(raw: &[u8]) -> ThreadInfo {
     }
 }
 
+/// A mail file (`.eml`) as plain text to read: who, when, what, its attachments and its text.
+/// Nothing in it is run or loaded: HTML is turned into text.
+pub fn eml_as_text(raw: &[u8]) -> String {
+    let Some(msg) = MessageParser::default().parse(raw) else {
+        return "This file is not a mail Rustle can read.".into();
+    };
+    let people = |a: Option<mail_parser::AddressList<'_>>| -> String {
+        a.map(|a| {
+            a.mailboxes()
+                .map(|m| match (m.name(), m.address()) {
+                    (Some(n), Some(e)) if !n.trim().is_empty() => format!("{} <{e}>", n.trim()),
+                    (_, Some(e)) => e.to_string(),
+                    (Some(n), None) => n.to_string(),
+                    (None, None) => String::new(),
+                })
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+    };
+    let mut out = String::new();
+    for (label, value) in [
+        ("From", people(msg.from())),
+        ("To", people(msg.to())),
+        ("Cc", people(msg.cc())),
+        ("Date", msg.date().map(|d| d.to_rfc3339()).unwrap_or_default()),
+        ("Subject", msg.subject().unwrap_or_default().to_string()),
+    ] {
+        if !value.is_empty() {
+            out.push_str(&format!("{label}: {value}\n"));
+        }
+    }
+    let body = body_of(&msg);
+    if !body.attachments.is_empty() {
+        let names: Vec<&str> = body.attachments.iter().map(|a| a.filename.as_str()).collect();
+        out.push_str(&format!("Attachments: {}\n", names.join(", ")));
+    }
+    out.push('\n');
+    out.push_str(&body.text);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mail_file_reads_as_text() {
+        let text = eml_as_text(MULTI);
+        assert!(text.starts_with("From: a@b.c\nSubject: pics\nAttachments: dragon.jpg\n\n"), "{text}");
+        assert!(text.ends_with("HTML version"), "{text}");
+        assert_eq!(eml_as_text(b""), "This file is not a mail Rustle can read.");
+    }
 
     const PLAIN: &[u8] = b"From: a@b.c\r\nSubject: hi\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHallo,\r\n\r\n\r\n\r\nTot zaterdag!\r\n";
 
