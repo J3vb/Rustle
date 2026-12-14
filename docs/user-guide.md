@@ -38,7 +38,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good (asks first) |
 | A | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
-| Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Results come a moment after you stop typing. Enter or ↓ goes to the results at once, Esc clears. |
+| Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Filters: `has:attachment`, `is:unread`, `is:read`, `is:flagged` (or `is:starred`), `after:2026-12-01` and `before:2026-12-31` (also `1-12-2026`). A filter works on its own too: `has:attachment is:unread`. Results come a moment after you stop typing. Enter or ↓ goes to the results at once, Esc clears. |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 | the Mail, Calendar and Contacts screen |
 | Ctrl+, | settings |
 | Ctrl+` | show or hide the activity log |
