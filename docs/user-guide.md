@@ -147,6 +147,8 @@ Rustle keeps a connection open on each Inbox, so new mail shows up within second
 
 Open it with the **Settings** button at the top, or Ctrl+,. Every choice applies right away and is remembered.
 
+The settings are on one page, in five groups: **Reading**, **Mail**, **Calendar**, **Privacy and security**, **Accounts and folders**. In a wide window two groups stand next to each other. Type in **Search settings** to keep only the settings that fit (a word from the name, the help line or the group); the round chips after **Jump to** bring a group into view. Esc or **Close** closes the page.
+
 - **Text size**: Small, Normal, Large or Extra large, for everything in the window. Rows and buttons grow with the text.
 - **Line spacing**: more room between the lines of a message you read or write.
 - **Font**: the standard font, or one that is made to be easy to read. OpenDyslexic and Atkinson Hyperlegible come with Rustle; Verdana, Tahoma, Calibri, Comic Sans and Lexend are offered when your computer has them.
