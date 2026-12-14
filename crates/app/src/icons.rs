@@ -22,6 +22,16 @@ pub enum Icon {
     Person,
     Plus,
     Gear,
+    Reply,
+    ReplyAll,
+    Forward,
+    MailOpen,
+    MailUnread,
+    Flag,
+    Copy,
+    NotSpam,
+    MoveTo,
+    More,
 }
 
 macro_rules! drawing {
@@ -73,6 +83,34 @@ impl Icon {
                 "1.6",
                 r#"<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/>"#
             ),
+            Icon::Reply => drawing!("1.8", r#"<path d="M9 6l-6 6 6 6"/><path d="M3 12h10a8 8 0 0 1 8 8"/>"#),
+            Icon::ReplyAll => drawing!(
+                "1.8",
+                r#"<path d="M7 6l-6 6 6 6"/><path d="M13 6l-6 6 6 6"/><path d="M7 12h7a8 8 0 0 1 8 8"/>"#
+            ),
+            Icon::Forward => drawing!("1.8", r#"<path d="M15 6l6 6-6 6"/><path d="M21 12H11a8 8 0 0 0-8 8"/>"#),
+            Icon::MailOpen => drawing!(
+                "1.7",
+                r#"<path d="M3 10l9-6 9 6v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/><path d="M3.5 10.5l8.5 5.5 8.5-5.5"/>"#
+            ),
+            Icon::MailUnread => drawing!(
+                "1.7",
+                r#"<path d="M14 5H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/><path d="M3.5 7.5l8.5 6 3-2.1"/><circle cx="19.5" cy="5.5" r="2.5"/>"#
+            ),
+            Icon::Flag => drawing!("1.7", r#"<path d="M5 21V4"/><path d="M5 4h13l-3 4.5 3 4.5H5"/>"#),
+            Icon::Copy => drawing!(
+                "1.7",
+                r#"<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>"#
+            ),
+            Icon::NotSpam => drawing!(
+                "1.7",
+                r#"<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/>"#
+            ),
+            Icon::MoveTo => drawing!(
+                "1.7",
+                r#"<path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2.5h8.5A1.5 1.5 0 0 1 21 9v9.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z"/><path d="M8.5 14h7"/><path d="M13 11.5l2.5 2.5-2.5 2.5"/>"#
+            ),
+            Icon::More => drawing!("2.6", r#"<path d="M5 12h.01M12 12h.01M19 12h.01"/>"#),
         }
     }
 
@@ -120,7 +158,7 @@ pub fn chevron(open: bool, color: Hsla) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 13] = [
+    const ALL: [Icon; 23] = [
         Icon::Chevron,
         Icon::Envelope,
         Icon::Inbox,
@@ -134,6 +172,16 @@ mod tests {
         Icon::Person,
         Icon::Plus,
         Icon::Gear,
+        Icon::Reply,
+        Icon::ReplyAll,
+        Icon::Forward,
+        Icon::MailOpen,
+        Icon::MailUnread,
+        Icon::Flag,
+        Icon::Copy,
+        Icon::NotSpam,
+        Icon::MoveTo,
+        Icon::More,
     ];
 
     #[test]
