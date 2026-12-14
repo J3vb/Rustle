@@ -65,6 +65,9 @@ pub struct SettingsView {
 }
 
 /// The groups of settings, in the order they are shown.
+/// The choices of the "Undo send" setting, in seconds.
+pub const UNDO_SEND_CHOICES: [u32; 5] = [0, 5, 10, 20, 30];
+
 pub const GROUPS: [&str; 5] = ["Reading", "Mail", "Calendar", "Privacy and security", "Accounts and folders"];
 
 /// Does the setting `name` (with its line of `help`, in `group`) fit what was typed in the
@@ -321,6 +324,14 @@ impl Render for SettingsView {
         } else {
             chip("account-order-is-standard".into(), "Standard order", true)
         }];
+        let undo = UNDO_SEND_CHOICES
+            .into_iter()
+            .map(|secs| {
+                let label = if secs == 0 { "Off".to_string() } else { format!("{secs} seconds") };
+                chip(format!("undo-send-{secs}"), label, s.undo_send_seconds == secs)
+                    .on_click(cx.listener(move |t, _, _, cx| t.change(|s| s.undo_send_seconds = secs, cx)))
+            })
+            .collect();
         let conversations = vec![
             chip("conversations-on".into(), "One row per conversation", s.conversations)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.conversations = true, cx))),
@@ -412,6 +423,12 @@ impl Render for SettingsView {
                 intervals,
             ),
             entry(mail, "New mail", "What happens when new mail arrives in an Inbox.", notices),
+            entry(
+                mail,
+                "Undo send",
+                "After Send, a message waits this long with an Undo button before it goes out.",
+                undo,
+            ),
             entry(
                 mail,
                 "Message list",

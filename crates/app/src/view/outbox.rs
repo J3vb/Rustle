@@ -16,7 +16,7 @@ pub fn state_line(item: &OutboxItem) -> String {
     let later = item.send_at > chrono::Utc::now().timestamp_millis();
     match item.state {
         OutboxState::Sending => "Sending…".into(),
-        OutboxState::Waiting if later => format!("Sends {}", local_time(item.send_at)),
+        OutboxState::Waiting if later && item.attempts == 0 => format!("Sends {}", local_time(item.send_at)),
         OutboxState::Waiting if item.attempts == 0 => "Waiting to be sent".into(),
         OutboxState::Waiting => {
             let next = chrono::DateTime::from_timestamp_millis(item.next_try_at)
