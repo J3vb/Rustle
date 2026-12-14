@@ -23,6 +23,14 @@ struct Seen {
     zoom: f64,
     /// A click on a link in the page arrives here.
     links: Option<async_channel::Sender<String>>,
+    /// Web views that were let go.
+    dropped: usize,
+}
+
+impl Drop for FakePane {
+    fn drop(&mut self) {
+        self.seen.borrow_mut().dropped += 1;
+    }
 }
 
 struct FakePane {
@@ -150,6 +158,23 @@ fn an_html_mail_is_shown_in_its_original_look(cx: &mut TestAppContext) {
     assert_eq!(seen.loads.len(), 2, "loaded again now that a picture is there");
     assert_eq!(seen.loads[1], (first.0, vec!["/pic?src=https%3A%2F%2Fimg.soup.example%2Flogo.png".to_string()]));
     assert!(cx.debug_bounds("pictures-bar").is_none());
+}
+
+/// First real test: "Invalid window handle (0x80070578)" in the log at quit. The web view
+/// outlived the window it sits in.
+#[gpui::test]
+fn the_web_view_is_let_go_before_its_window_closes_and_none_is_made_after(cx: &mut TestAppContext) {
+    let (view, _rec, cx, seen, _, _) = open_shop_mail(cx);
+    assert_eq!((seen.borrow().asked, seen.borrow().dropped), (1, 0));
+
+    view.update(cx, |v, cx| v.let_go_of_web(cx));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().dropped, 1, "the web view is gone while the window is still there");
+    // The window draws once more on its way out: that must not start a new web view.
+    cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 1, "no second web view");
+    assert_eq!(drawn(cx, &["body-text", "page-slot"]), vec!["body-text"], "the mail is plain text meanwhile");
 }
 
 #[gpui::test]

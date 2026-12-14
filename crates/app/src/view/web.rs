@@ -27,6 +27,8 @@ pub(super) enum Web {
     Ready(Rc<RefCell<Box<dyn WebPane>>>),
     /// It could not be made on this computer; mail is shown in the clean view.
     Failed(String),
+    /// The window is closing: the web view is gone and no new one is made.
+    Closed,
 }
 
 impl MailView {
@@ -34,6 +36,17 @@ impl MailView {
     /// Without this (or when making one fails) every mail is shown in the clean view.
     pub fn use_web(&mut self, maker: WebMaker, cx: &mut Context<Self>) {
         self.web_maker = Some(maker);
+        cx.notify();
+    }
+
+    /// The window is about to close: let go of its web view first. The web view is a child
+    /// window of this one; closed after its parent, Windows reports "Invalid window handle".
+    pub fn let_go_of_web(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.web, Web::Ready(_) | Web::Starting) {
+            tracing::debug!("web view let go before its window closes");
+        }
+        self.web = Web::Closed;
+        self.web_shows = None;
         cx.notify();
     }
 
@@ -64,7 +77,7 @@ impl MailView {
 
     /// The open mail and its page, when it is to be shown in the original look.
     fn page_wanted(&self) -> Option<(MessageId, Arc<str>)> {
-        if self.web_maker.is_none() || matches!(self.web, Web::Failed(_)) {
+        if self.web_maker.is_none() || matches!(self.web, Web::Failed(_) | Web::Closed) {
             return None;
         }
         let (id, html) = self.state.original_page()?;

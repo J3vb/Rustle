@@ -76,7 +76,10 @@ impl MailView {
                     // Closed with the X in the middle of a reply: the reply is kept as a draft.
                     let closing = view.downgrade();
                     window.on_window_should_close(cx, move |_, cx| {
-                        let _ = closing.update(cx, |view, cx| view.keep_draft(cx));
+                        let _ = closing.update(cx, |view, cx| {
+                            view.keep_draft(cx);
+                            view.let_go_of_web(cx);
+                        });
                         true
                     });
                     view
@@ -132,6 +135,7 @@ impl MailView {
         for (_, w) in std::mem::take(&mut self.readers) {
             let _ = w.update(cx, |reader, window, cx| {
                 reader.keep_draft(cx);
+                reader.let_go_of_web(cx);
                 window.remove_window();
             });
         }
