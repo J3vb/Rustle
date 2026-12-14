@@ -326,6 +326,7 @@ impl MailState {
         let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
         self.has_more = found.len() > self.limit as usize;
         found.truncate(self.limit as usize);
+        self.add_own_replies(&mut found);
         // The open message stays on screen: when newer mail of its conversation
         // came in and would fold it away, the conversation is shown opened.
         if let Some(open) = selected_uid.and_then(|id| found.iter().find(|m| m.id == id))
@@ -350,6 +351,34 @@ impl MailState {
         }
     }
 
+    /// In a conversation, the answers the user sent are shown too, from the Sent folder,
+    /// like Outlook and Gmail do. Not when the open folder is Sent itself.
+    fn add_own_replies(&self, found: &mut Vec<MessageSummary>) {
+        if !self.grouping() || self.single.is_some() {
+            return;
+        }
+        let Some(folder) = self.selected_folder.and_then(|f| self.folder(f)) else { return };
+        if folder.role == Some(FolderRole::Sent) {
+            return;
+        }
+        let threads: Vec<i64> = found.iter().map(|m| m.thread).filter(|t| *t != 0).collect();
+        let sent = self.store.sent_in_threads(folder.account_id, &threads).unwrap_or_else(|e| {
+            error!(error = %e, "could not load sent answers");
+            Vec::new()
+        });
+        if sent.is_empty() {
+            return;
+        }
+        debug!(count = sent.len(), "sent answers shown in conversations");
+        found.extend(sent);
+        found.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid)));
+    }
+
+    /// A sent answer shown in a conversation of another folder: it doesn't live here.
+    pub fn lives_elsewhere(&self, m: &MessageSummary) -> bool {
+        self.grouping() && self.single.is_none() && self.selected_folder.is_some_and(|f| f != m.folder_id)
+    }
+
     /// Mail is grouped by conversation in a folder, not in search results.
     fn grouping(&self) -> bool {
         self.conversations && self.search.is_none()
@@ -365,14 +394,26 @@ impl MailState {
             return;
         }
         let mut order: Vec<i64> = Vec::new();
+        let mut placed: HashSet<i64> = HashSet::new();
         let mut groups: HashMap<i64, Vec<MessageSummary>> = HashMap::new();
         for m in found {
             let key = thread_key(&m);
-            let group = groups.entry(key).or_default();
-            if group.is_empty() {
+            // A conversation takes the place of its newest mail of this folder, so a sent
+            // answer doesn't move it up.
+            if !self.lives_elsewhere(&m) && placed.insert(key) {
                 order.push(key);
             }
-            group.push(m);
+            groups.entry(key).or_default().push(m);
+        }
+        // A conversation is led by its newest mail of this folder. Sent answers only
+        // come along with mail of this folder; on their own they are not shown.
+        for group in groups.values_mut() {
+            if let Some(lead) = group.iter().position(|m| !self.lives_elsewhere(m)) {
+                let lead = group.remove(lead);
+                group.insert(0, lead);
+            } else {
+                group.clear();
+            }
         }
         self.opened.retain(|key| groups.get(key).is_some_and(|g| g.len() > 1));
         let mut rows = Vec::new();
@@ -396,9 +437,10 @@ impl MailState {
         self.messages.iter_mut().chain(self.folded.values_mut().flatten())
     }
 
-    /// How many messages the list holds, folded ones included.
+    /// How many messages of this folder the list holds, folded ones included.
+    /// Sent answers from another folder are not counted.
     pub fn loaded_len(&self) -> usize {
-        self.messages.len() + self.folded.values().map(Vec::len).sum::<usize>()
+        self.loaded().filter(|m| !self.lives_elsewhere(m)).count()
     }
 
     /// Arrange the rows again after conversations were opened, closed or lost mail,
@@ -416,7 +458,8 @@ impl MailState {
         let Some(m) = self.messages.get(index).filter(|_| self.grouping()) else { return ThreadRow::Single };
         let key = thread_key(m);
         if let Some(rest) = self.folded.get(&m.id) {
-            let unread = usize::from(!m.flags.seen) + rest.iter().filter(|m| !m.flags.seen).count();
+            let unread =
+                usize::from(!m.flags.seen) + rest.iter().filter(|m| !m.flags.seen && !self.lives_elsewhere(m)).count();
             return ThreadRow::Lead {
                 count: rest.len() + 1,
                 unread,
@@ -671,7 +714,8 @@ impl MailState {
             self.selected_message = Some(0);
         }
         self.anchor = self.messages.first().map(|m| m.id);
-        self.marked = self.messages.iter().map(|m| m.id).collect();
+        // Everything of this folder: sent answers shown in a conversation stay out.
+        self.marked = self.messages.iter().filter(|m| !self.lives_elsewhere(m)).map(|m| m.id).collect();
         self.settle_marks();
     }
 
@@ -715,7 +759,8 @@ impl MailState {
         let mut ids = Vec::with_capacity(rows.len());
         for id in rows {
             ids.push(id);
-            ids.extend(self.folded.get(&id).into_iter().flatten().map(|m| m.id));
+            // A whole conversation is the mail of this folder; sent answers stay where they are.
+            ids.extend(self.folded.get(&id).into_iter().flatten().filter(|m| !self.lives_elsewhere(m)).map(|m| m.id));
         }
         ids
     }
@@ -3299,5 +3344,46 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         assert_eq!(s.loaded_len(), extra as usize + 5);
         assert!(matches!(s.thread_row(0), ThreadRow::Lead { count, .. } if count == extra as usize + 3));
         assert_eq!(s.footer(), ListFooter::None);
+    }
+
+    /// Feature list: "Own replies shown inside conversations".
+    #[test]
+    fn my_sent_answers_show_in_the_conversation_but_stay_where_they_are() {
+        let (store, inbox, sent) = store_with_conversation();
+        // My answer to "Re: Plan" (40) is the newest mail of the conversation.
+        store.upsert_messages(sent, &[talk(1, 60, "Re: Plan", "<me@x>", &["<a@x>", "<b@x>"])]).unwrap();
+        store.upsert_messages(sent, &[talk(2, 70, "Lonely", "<l@x>", &[])]).unwrap();
+        let mut s = MailState::new(store);
+        assert_eq!(s.selected_folder, Some(inbox));
+        // The conversation keeps its place and its newest Inbox mail leads; mail I sent
+        // that answers nothing here is not shown.
+        assert_eq!(subjects(&s), [("Re: Plan", 50), ("s2", 20), ("s1", 10)]);
+        assert!(matches!(s.thread_row(0), ThreadRow::Lead { count: 4, unread: 3, .. }));
+        assert_eq!(s.loaded_len(), 5, "sent answers are not counted as mail of the folder");
+
+        s.set_thread_open(0, true);
+        assert_eq!(
+            subjects(&s),
+            [("Re: Plan", 50), ("Re: Plan", 60), ("Re: Plan", 40), ("Plan", 30), ("s2", 20), ("s1", 10)]
+        );
+        assert!(s.lives_elsewhere(&s.messages[1]) && !s.lives_elsewhere(&s.messages[0]));
+        assert_eq!(s.messages[1].folder_id, sent);
+
+        // Acting on the whole conversation leaves my answer in Sent.
+        s.set_thread_open(0, false);
+        s.select_message(0);
+        let picked = s.selection();
+        assert_eq!(picked.len(), 3);
+        assert!(picked.iter().all(|id| s.loaded().any(|m| m.id == *id && m.folder_id == inbox)));
+        s.select_all();
+        assert!(s.selection().iter().all(|id| s.loaded().any(|m| m.id == *id && m.folder_id == inbox)));
+
+        // When the Inbox mail is gone, the answer alone is not shown.
+        s.take_out(&picked);
+        assert_eq!(subjects(&s), [("s2", 20), ("s1", 10)]);
+
+        // In Sent itself nothing is added.
+        s.select_folder(sent);
+        assert_eq!(s.messages.len(), 2);
     }
 }
