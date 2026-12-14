@@ -201,8 +201,7 @@ fn open_main(
         let main = view.downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             let _ = main.update(cx, |view, cx| {
-                view.close_readers(cx);
-                view.let_go_of_web(cx);
+                view.before_quit(cx);
             });
             true
         });

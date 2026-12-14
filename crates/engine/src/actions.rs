@@ -22,7 +22,14 @@ pub struct SessionPool {
     backend: Arc<dyn MailBackend>,
     credentials: Arc<dyn CredentialSource>,
     idle: Mutex<HashMap<AccountId, Box<dyn MailSession>>>,
+    /// One at a time per account: who comes second waits for the connection instead of
+    /// logging in again. A run of quick logins looks like an attack to a mail server.
+    turns: std::sync::Mutex<HashMap<AccountId, Arc<Mutex<()>>>>,
 }
+
+/// How long to wait for the account's connection before opening a second one. Long enough
+/// for a run of deletes, short enough that a big download does not hold up everything else.
+const WAIT_FOR_TURN: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// Which flags to change. `None` leaves a flag as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -61,7 +68,7 @@ impl FlagChange {
 
 impl SessionPool {
     pub fn new(store: Store, backend: Arc<dyn MailBackend>, credentials: Arc<dyn CredentialSource>) -> Self {
-        Self { store, backend, credentials, idle: Mutex::new(HashMap::new()) }
+        Self { store, backend, credentials, idle: Mutex::new(HashMap::new()), turns: Default::default() }
     }
 
     async fn checkout(&self, account: AccountId) -> Result<(Box<dyn MailSession>, bool), EngineError> {
@@ -96,6 +103,14 @@ impl SessionPool {
     where
         F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
     {
+        let turn = self.turns.lock().unwrap().entry(account).or_default().clone();
+        let _turn = match tokio::time::timeout(WAIT_FOR_TURN, turn.lock_owned()).await {
+            Ok(turn) => Some(turn),
+            Err(_) => {
+                debug!(%account, "the connection is busy for long, using one more");
+                None
+            }
+        };
         let (mut session, reused) = self.checkout(account).await?;
         match op(session.as_mut()).await {
             Ok(v) => {

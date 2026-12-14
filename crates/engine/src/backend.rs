@@ -54,6 +54,8 @@ pub trait MailSession: Send {
     async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), EngineError>;
     /// Delete a folder for good, with the mail still in it. It must not be the selected one.
     async fn delete_folder(&mut self, path: &str) -> Result<(), EngineError>;
+    /// Is the connection still there? A failed folder on a live connection needs no new login.
+    async fn is_alive(&mut self) -> bool;
     async fn can_idle(&mut self) -> Result<bool, EngineError>;
     /// Wait until something changes in the open folder, for at most `max`.
     /// Gives the session back with `true` when the server reported a change.
@@ -168,6 +170,9 @@ impl MailSession for ImapConnection {
     }
     async fn delete_folder(&mut self, path: &str) -> Result<(), EngineError> {
         Ok(ImapConnection::delete_folder(self, path).await?)
+    }
+    async fn is_alive(&mut self) -> bool {
+        ImapConnection::is_alive(self).await
     }
     async fn can_idle(&mut self) -> Result<bool, EngineError> {
         Ok(ImapConnection::can_idle(self).await?)

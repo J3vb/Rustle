@@ -905,6 +905,72 @@ async fn a_run_of_deletes_and_the_look_at_trash_after_each_use_one_connection() 
     assert_eq!(s.store.list_messages(trash, 10, 0).unwrap().len(), 3);
 }
 
+/// Review of the fix above: quick deletes overlap. The look at Trash still had the one
+/// connection when the next delete came, and that delete logged in again.
+#[tokio::test]
+async fn deletes_that_overlap_wait_for_the_connection_and_do_not_log_in_again() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    for (date, subject) in ["one", "two", "three", "four"].into_iter().enumerate() {
+        s.server.deliver("INBOX", subject, "x@y.be", date as i64 + 1);
+    }
+    s.sync().await;
+    let pool = s.pool();
+    let trash = folder_id(&s, "Trash");
+    let opts = SyncOptions::default();
+    s.server.slow_open(Some(Duration::from_millis(15)));
+    let before = s.server.connect_count();
+    let all = s.store.list_messages(s.inbox().id, 10, 0).unwrap().into_iter().map(|m| {
+        let (pool, opts) = (&pool, &opts);
+        let account = s.account.id;
+        async move {
+            let (ids, folders) = ([m.id], [trash]);
+            let delete = pool.delete_messages(&ids);
+            let look = pool.refresh_folders(account, &folders, opts);
+            let (deleted, looked) = tokio::join!(delete, look);
+            deleted.unwrap();
+            looked.unwrap();
+        }
+    });
+    futures::future::join_all(all).await;
+    assert_eq!(s.server.connect_count(), before + 1, "one login, however much overlaps");
+    pool.refresh_folders(s.account.id, &[trash], &opts).await.unwrap();
+    assert_eq!(s.store.list_messages(trash, 10, 0).unwrap().len(), 4);
+}
+
+/// Review of the fix above: a Trash folder that is gone on the server made every delete
+/// log in once more, and two folders on a dead connection were not tried again.
+#[tokio::test]
+async fn a_folder_the_server_refuses_costs_no_login_and_a_dead_connection_gets_a_new_one() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Archive", None);
+    s.server.deliver("INBOX", "one", "x@y.be", 1);
+    s.sync().await;
+    let pool = s.pool();
+    let (trash, archive) = (folder_id(&s, "Trash"), folder_id(&s, "Archive"));
+    let opts = SyncOptions::default();
+    pool.refresh_folders(s.account.id, &[trash], &opts).await.unwrap();
+    let before = s.server.connect_count();
+
+    // The server says no to Trash: that is in the report, on the same connection.
+    s.server.fail_folder(Some("Trash"));
+    let report = pool.refresh_folders(s.account.id, &[trash], &opts).await.unwrap();
+    assert_eq!(report.folder_errors.len(), 1);
+    assert_eq!(report.folder_errors[0].0, "Trash");
+    let report = pool.refresh_folders(s.account.id, &[trash, archive], &opts).await.unwrap();
+    assert_eq!((report.folders, report.folder_errors.len()), (1, 1), "the other folder is still read");
+    assert_eq!(s.server.connect_count(), before, "no new login for a folder that fails");
+
+    // The server closed the connection: both folders are read over a new one.
+    s.server.fail_folder(None);
+    s.server.drop_connections();
+    s.server.take_examined();
+    let report = pool.refresh_folders(s.account.id, &[trash, archive], &opts).await.unwrap();
+    assert_eq!((report.folders, report.folder_errors.len()), (2, 0));
+    assert_eq!(s.server.connect_count(), before + 1, "one new login");
+}
+
 #[tokio::test]
 async fn pool_reuses_one_connection() {
     let s = setup();

@@ -61,8 +61,6 @@ impl RemoteFolderStatus {
         }
     }
 
-    /// A short text that stays the same as long as no mail came or went. With
-    /// `highest_modseq` it also covers flags. `None`: this server gives too little to tell.
     /// Two marks that differ only in their change counter: no mail came or went since `old`,
     /// only flags can be different. Gives the counter of `old`, to ask what changed after it.
     pub fn only_flags_since(old: &str, new: &str) -> Option<u64> {
@@ -72,6 +70,8 @@ impl RemoteFolderStatus {
         (old_rest == new_rest && old_modseq != new_modseq).then(|| old_modseq.parse().ok()).flatten()
     }
 
+    /// A short text that stays the same as long as no mail came or went. With
+    /// `highest_modseq` it also covers flags. `None`: this server gives too little to tell.
     pub fn mark(&self) -> Option<String> {
         let next = self.uid_next?;
         let modseq = self.highest_modseq.map_or("-".to_string(), |m| m.to_string());
@@ -334,6 +334,11 @@ impl ImapConnection {
         debug!(r#move = c.0, uidplus = c.1, idle = c.2, "server capabilities");
         self.caps = Some(c);
         Ok(c)
+    }
+
+    /// Is the connection still there? Asks the server for nothing (NOOP).
+    pub async fn is_alive(&mut self) -> bool {
+        self.session.noop().await.is_ok()
     }
 
     /// Can this server tell us about new mail by itself (IMAP IDLE)?

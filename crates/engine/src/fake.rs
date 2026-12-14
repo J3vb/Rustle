@@ -42,6 +42,7 @@ struct State {
     fail_send: bool,
     /// Sending takes this long.
     slow_send: Option<std::time::Duration>,
+    slow_open: Option<std::time::Duration>,
     web: BTreeMap<String, (String, Vec<u8>)>,
     web_fetches: u32,
     examined: Vec<String>,
@@ -352,6 +353,11 @@ impl FakeBackend {
         self.state.lock().unwrap().fail_send = fail;
     }
 
+    /// Make opening a folder take a while, as on a real line: commands then overlap.
+    pub fn slow_open(&self, takes: Option<std::time::Duration>) {
+        self.state.lock().unwrap().slow_open = takes;
+    }
+
     /// Make sending take a while, like a big attachment on a slow line.
     pub fn slow_send(&self, takes: Option<std::time::Duration>) {
         self.state.lock().unwrap().slow_send = takes;
@@ -371,8 +377,6 @@ impl FakeBackend {
         self.state.lock().unwrap().no_modseq = off;
     }
 
-    /// How often a sync asked for (all UIDs of a folder, the flags of its mail, unread or flagged mail).
-    /// Taking the numbers sets them back to zero.
     /// Count changes for the whole account, as Gmail does.
     pub fn with_account_wide_modseq(&self, on: bool) {
         self.state.lock().unwrap().account_wide_modseq = on;
@@ -388,6 +392,8 @@ impl FakeBackend {
         std::mem::take(&mut self.state.lock().unwrap().changed_since_asks)
     }
 
+    /// How often a sync asked for (all UIDs of a folder, the flags of its mail, unread or flagged mail).
+    /// Taking the numbers sets them back to zero.
     pub fn take_sync_work(&self) -> (u32, u32, u32) {
         let mut st = self.state.lock().unwrap();
         let work = (st.uid_lists, st.flag_fetches, st.searches);
@@ -722,6 +728,10 @@ impl MailSession for FakeSession {
     }
 
     async fn examine(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
+        let slow = self.state.lock().unwrap().slow_open;
+        if let Some(takes) = slow {
+            tokio::time::sleep(takes).await;
+        }
         let mut st = self.state.lock().unwrap();
         st.examined.push(path.to_string());
         if st.generation != self.generation {
@@ -966,6 +976,10 @@ impl MailSession for FakeSession {
             return Err(EngineError::Server(format!("folder {path} has subfolders")));
         }
         st.folders.remove(path).map(|_| ()).ok_or_else(|| EngineError::Server(format!("no folder {path}")))
+    }
+
+    async fn is_alive(&mut self) -> bool {
+        self.state.lock().unwrap().generation == self.generation
     }
 
     async fn can_idle(&mut self) -> Result<bool, EngineError> {

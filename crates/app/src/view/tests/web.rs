@@ -25,6 +25,8 @@ struct Seen {
     links: Option<async_channel::Sender<String>>,
     /// Web views that were let go.
     dropped: usize,
+    /// Runs once while the next web view is being made, as a window message can on Windows.
+    while_making: Option<Box<dyn FnOnce()>>,
 }
 
 impl Drop for FakePane {
@@ -72,6 +74,10 @@ fn fake_web(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Rc<RefCell<S
     let seen = Rc::new(RefCell::new(Seen::default()));
     let for_maker = seen.clone();
     let maker: WebMaker = Rc::new(move |_: Option<RawWindowHandle>, links| {
+        let meanwhile = for_maker.borrow_mut().while_making.take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
         let mut seen = for_maker.borrow_mut();
         seen.asked += 1;
         if let Some(why) = &seen.fail {
@@ -175,6 +181,52 @@ fn the_web_view_is_let_go_before_its_window_closes_and_none_is_made_after(cx: &m
     cx.run_until_parked();
     assert_eq!(seen.borrow().asked, 1, "no second web view");
     assert_eq!(drawn(cx, &["body-text", "page-slot"]), vec!["body-text"], "the mail is plain text meanwhile");
+}
+
+/// Review of the fix above: a window closed while its web view was still being made got
+/// that web view anyway, after it was told to let go.
+#[gpui::test]
+fn a_web_view_that_is_ready_after_its_window_closed_is_dropped_at_once(cx: &mut TestAppContext) {
+    let store = store_with_mail_and_trash();
+    let (view, _rec, cx) = open_with(cx, store.clone());
+    let seen = fake_web(&view, cx);
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    store.save_body(first, SHOP_MAIL).unwrap();
+    let (closing, mut app) = (view.clone(), cx.cx.clone());
+    seen.borrow_mut().while_making = Some(Box::new(move || closing.update(&mut app, |v, cx| v.let_go_of_web(cx))));
+
+    click(cx, "message-0");
+    assert_eq!((seen.borrow().asked, seen.borrow().dropped), (1, 1), "made, and let go right away");
+    assert!(!seen.borrow().visible);
+    cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 1, "no second web view");
+    assert_eq!(drawn(cx, &["body-text", "page-slot"]), vec!["body-text"]);
+}
+
+/// Review of the fix above: Esc in a one-mail window, a mail that is deleted there, and
+/// Ctrl+Q closed windows with the web view still alive.
+#[gpui::test]
+fn quitting_and_a_one_mail_window_that_closes_itself_let_go_of_their_web_views(cx: &mut TestAppContext) {
+    let (view, _rec, cx, seen, _, _) = open_shop_mail(cx);
+    double_click(cx, "message-0");
+    let (_, reader) = view.read_with(cx, |v, _| v.reader_windows()[0]);
+    let mut own = VisualTestContext::from_window(reader.into(), cx);
+    own.run_until_parked();
+    assert_eq!((seen.borrow().asked, seen.borrow().dropped), (2, 0), "the main window and the one-mail window");
+
+    own.simulate_keystrokes("escape");
+    own.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    assert_eq!(seen.borrow().dropped, 1, "Esc lets go of the web view of the window it closes");
+
+    double_click(cx, "message-0");
+    cx.run_until_parked();
+    assert_eq!((seen.borrow().asked, cx.windows().len()), (3, 2));
+    view.update(cx, |v, cx| v.before_quit(cx));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().dropped, 3, "at quit every web view is gone before the windows are");
+    assert_eq!(cx.windows().len(), 1);
 }
 
 #[gpui::test]

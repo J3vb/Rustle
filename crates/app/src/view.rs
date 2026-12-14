@@ -352,6 +352,7 @@ pub struct MailView {
     pdfs: HashMap<(MessageId, usize), PdfView>,
     search: Entity<TextInput>,
     _search_sub: Subscription,
+    _quit_sub: Subscription,
     /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
     search_round: u64,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
@@ -432,6 +433,11 @@ impl MailView {
             this.move_menu = false;
             this.search_typed(query, cx);
         });
+        // Ctrl+Q and the restart after an update do not ask the windows whether they may close.
+        let quit_sub = cx.on_app_quit(|this: &mut Self, cx| {
+            this.before_quit(cx);
+            async {}
+        });
         let calendar = cx.new(|cx| CalendarView::new(store.clone(), cx));
         let calendar_sub = cx
             .subscribe(&calendar, |this: &mut Self, _, ev: &OpenEventForm, cx| this.open_event_form(ev.0.clone(), cx));
@@ -490,6 +496,7 @@ impl MailView {
             pdfs: HashMap::new(),
             search,
             _search_sub: search_sub,
+            _quit_sub: quit_sub,
             search_round: 0,
             pending_focus: None,
             screen: Screen::Mail,

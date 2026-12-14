@@ -141,6 +141,13 @@ impl MailView {
         }
     }
 
+    /// The app is about to stop, or this window is about to close: the one-mail windows
+    /// close first, and every web view is let go before the window it sits in.
+    pub fn before_quit(&mut self, cx: &mut Context<Self>) {
+        self.close_readers(cx);
+        self.let_go_of_web(cx);
+    }
+
     /// How many one-mail windows are open.
     #[cfg(test)]
     pub fn reader_windows(&self) -> Vec<(MessageId, gpui::WindowHandle<MailView>)> {
@@ -166,6 +173,7 @@ impl MailView {
         self.compose_sees(event, cx);
         self.invite_sees(event);
         if self.reader_is_done() {
+            self.let_go_of_web(cx);
             window.remove_window();
         }
         cx.notify();
@@ -197,12 +205,14 @@ impl MailView {
         if self.menu.take().is_some() || std::mem::take(&mut self.move_menu) || self.text_sel.take().is_some() {
             cx.notify();
         } else if self.compose.is_none() {
+            self.let_go_of_web(cx);
             window.remove_window();
         }
     }
 
     pub(super) fn render_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         if self.reader_is_done() {
+            self.let_go_of_web(cx);
             window.remove_window();
         }
         let trouble = match &self.state.status {

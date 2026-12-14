@@ -165,6 +165,12 @@ impl MailView {
             let made = maker(parent, links);
             let ms = started.elapsed().as_millis() as u64;
             let alive = this.update(cx, |view, cx| {
+                if !matches!(view.web, Web::Starting) {
+                    // The window was told to close while the web view was being made.
+                    tracing::debug!("the web view came too late, its window is closing");
+                    drop(made);
+                    return;
+                }
                 view.web = match made {
                     Ok(pane) => {
                         tracing::info!(ms, "web view for the original look is ready");

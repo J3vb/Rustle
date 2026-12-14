@@ -113,29 +113,12 @@ pub async fn sync_account(
     .await
 }
 
-/// Sync only the given folders, without listing folders first. Used after a
-/// move, delete or send, where only the folder that received mail changed.
-pub async fn sync_some_folders(
-    store: &Store,
-    backend: &dyn MailBackend,
-    creds: &dyn CredentialSource,
-    account: &Account,
-    folders: &[rustle_domain::FolderId],
-    opts: &SyncOptions,
-) -> Result<SyncReport, EngineError> {
-    let span = info_span!("sync_folders", account = account.id.0, count = folders.len());
-    async move {
-        let credentials = creds.credentials(account).await?;
-        let mut session = backend.connect(account, &credentials).await?;
-        let report = sync_folders_on(store, session.as_mut(), folders, opts).await?;
-        session.logout().await;
-        Ok(report)
-    }
-    .instrument(span)
-    .await
-}
-
-/// Sync the given folders over a connection that is already open (it stays open).
+/// Sync only the given folders, without listing folders first, over a connection that is
+/// already open (it stays open). Used after a move, delete or send, where only the folder
+/// that received mail changed.
+///
+/// A folder the server says no to goes in the report. An error is handed back only when
+/// a new connection could help (this one is gone) or the sign-in was refused.
 pub async fn sync_folders_on(
     store: &Store,
     session: &mut dyn MailSession,
@@ -148,15 +131,22 @@ pub async fn sync_folders_on(
         let span = info_span!("folder", path = %folder.path);
         match sync_folder(store, session, folder.id, &folder.path, opts).instrument(span).await {
             Ok(r) => report.add_folder(&folder, r),
-            // A dead connection fails every folder: hand it back so the caller can take a fresh one.
-            Err(e) if folders.len() == 1 => return Err(e),
+            Err(e) if e.is_auth() => return Err(e),
             Err(e) => {
                 warn!(folder = %folder.path, error = %e, "folder sync failed");
+                if !session.is_alive().await {
+                    return Err(e);
+                }
                 report.folder_errors.push((folder.path.clone(), e.to_string()));
             }
         }
     }
-    debug!(folders = report.folders, new = report.new_messages, "folder sync finished");
+    debug!(
+        folders = report.folders,
+        new = report.new_messages,
+        errors = report.folder_errors.len(),
+        "folder sync finished"
+    );
     Ok(report)
 }
 
