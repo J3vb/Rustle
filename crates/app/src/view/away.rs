@@ -7,8 +7,12 @@ use super::MailView;
 use crate::away::{Away, CHECK_EVERY, Why};
 
 /// The main window locked itself: close it and ask for the password again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Locked(pub Why);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Locked {
+    pub why: Why,
+    /// What was open and could not be kept, to tell the user on the unlock screen.
+    pub not_kept: Option<String>,
+}
 
 impl EventEmitter<Locked> for MailView {}
 
@@ -17,6 +21,8 @@ pub struct AwayWatch {
     pub away: Away,
     started: bool,
     _keys: Option<Subscription>,
+    /// The thread that stops the engine after a lock; `main.rs` waits for it before a new engine starts.
+    stopping: Option<std::thread::JoinHandle<()>>,
 }
 
 impl MailView {
@@ -80,7 +86,32 @@ impl MailView {
             });
         }
         self.close_readers(cx);
-        self.engine.stop_in_background();
-        cx.emit(Locked(why));
+        let not_kept = self.not_kept();
+        if let Some(what) = &not_kept {
+            tracing::info!(what = %what, "closed by the lock without being kept");
+        }
+        self.away.stopping = self.engine.stop_in_background();
+        cx.emit(Locked { why, not_kept });
+    }
+
+    /// The thread that stops the engine, once, for `main.rs` after `Locked`.
+    pub fn take_engine_stopper(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.away.stopping.take()
+    }
+
+    /// Open forms whose content a lock throws away. Security comes first, so they do not
+    /// hold the lock back, but the user is told. (A mail being written is kept as a draft.)
+    fn not_kept(&self) -> Option<String> {
+        let mut lost = Vec::new();
+        if self.event_form.is_some() {
+            lost.push("the calendar event you were making or changing");
+        }
+        if self.form.is_some() {
+            lost.push("the account you were adding or changing");
+        }
+        if self.folder_dialog.is_some() {
+            lost.push("the folder name you were typing");
+        }
+        (!lost.is_empty()).then(|| format!("Not kept: {}.", lost.join(", ")))
     }
 }

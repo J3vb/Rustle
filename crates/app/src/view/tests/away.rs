@@ -28,14 +28,17 @@ fn security_without_password() -> Security {
 fn locks(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Rc<RefCell<Vec<Why>>> {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let into = seen.clone();
-    cx.update(|_, cx| cx.subscribe(view, move |_, Locked(why), _| into.borrow_mut().push(*why)).detach());
+    cx.update(|_, cx| cx.subscribe(view, move |_, locked: &Locked, _| into.borrow_mut().push(locked.why)).detach());
     seen
 }
 
 #[gpui::test]
 fn lock_now_keeps_the_draft_closes_the_mail_windows_and_lets_go_of_the_view(cx: &mut TestAppContext) {
     let (view, _rec, cx) = open_with(cx, store_with_mail_and_trash());
-    view.update(cx, |v, cx| v.use_security(Some(security_with_password()), cx));
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
     let locked = locks(&view, cx);
 
     // A mail in its own window, and a mail being written.
@@ -79,6 +82,7 @@ fn locks_after_the_idle_time(cx: &mut TestAppContext) {
     let (view, _rec, cx) = open_with(cx, store_with_mail());
     view.update(cx, |v, cx| {
         v.settings.lock_after_minutes = 5;
+        v.away.away.probes = crate::away::Probes::NONE;
         v.use_security(Some(security_with_password()), cx);
     });
     let locked = locks(&view, cx);
@@ -99,6 +103,7 @@ fn without_a_password_nothing_locks_and_settings_does_not_offer_it(cx: &mut Test
     let (view, _rec, cx) = open_with(cx, store_with_mail());
     view.update(cx, |v, cx| {
         v.settings.lock_after_minutes = 5;
+        v.away.away.probes = crate::away::Probes::NONE;
         v.use_security(Some(security_without_password()), cx);
         v.away.away.last_key = Instant::now() - Duration::from_secs(3600);
     });
@@ -116,12 +121,38 @@ fn without_a_password_nothing_locks_and_settings_does_not_offer_it(cx: &mut Test
     assert!(cx.debug_bounds("lock-after-15").is_none());
 }
 
+/// An open folder dialog (like a calendar event form) cannot be kept; the lock still goes on, and says so.
+#[gpui::test]
+fn a_lock_says_what_it_could_not_keep(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let into = seen.clone();
+    cx.update(|_, cx| cx.subscribe(&view, move |_, l: &Locked, _| into.borrow_mut().push(l.clone())).detach());
+    view.update(cx, |v, cx| {
+        let account = v.state.accounts[0].account.id;
+        v.ask_folder(crate::folder_dialog::FolderAsk::New { account, parent: None }, cx);
+        v.lock_now(Why::WindowsLocked, cx);
+    });
+    cx.run_until_parked();
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].why, Why::WindowsLocked);
+    assert!(seen[0].not_kept.as_deref().unwrap().contains("folder name"));
+}
+
 /// Setting a password in Settings turns locking on at once, without a restart.
 #[gpui::test]
 fn a_password_set_later_turns_locking_on(cx: &mut TestAppContext) {
     let (view, _rec, cx) = open_with(cx, store_with_mail());
     let security = security_without_password();
-    view.update(cx, |v, cx| v.use_security(Some(security.clone()), cx));
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security.clone()), cx);
+    });
     let password = format!("{:?}", Instant::now()) + "-made-up";
     Vault::new(&*security.slot).set_password(&security.key, &password).unwrap();
     view.update(cx, |v, _| v.password_changed());
@@ -135,7 +166,10 @@ fn a_password_set_later_turns_locking_on(cx: &mut TestAppContext) {
 #[gpui::test]
 fn settings_change_the_lock_time_and_the_windows_switch(cx: &mut TestAppContext) {
     let (view, _rec, cx) = open_with(cx, store_with_mail());
-    view.update(cx, |v, cx| v.use_security(Some(security_with_password()), cx));
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
     cx.simulate_keystrokes("ctrl-,");
     cx.run_until_parked();
     pick(cx, "lock-after-60");

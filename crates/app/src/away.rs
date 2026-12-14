@@ -5,15 +5,16 @@
 //!
 //! This file decides *when* to lock. `view/away.rs` does the locking.
 
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use crate::settings::Settings;
 
 /// How often the main window looks whether the user is away.
 pub const CHECK_EVERY: Duration = Duration::from_secs(2);
 
-/// Two looks this far apart (by the wall clock) mean the PC was asleep: timers do not run then.
-pub const SLEEP_GAP: Duration = Duration::from_secs(30);
+/// More time asleep than this between two looks means the PC slept. Small, because the
+/// sleep counter only grows while the PC really sleeps (two clocks may differ by a few ms).
+pub const SLEEP_GAP: Duration = Duration::from_secs(5);
 
 /// Why Rustle locked itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,10 +32,26 @@ pub enum Why {
 /// What one look at the computer saw.
 #[derive(Debug, Clone, Copy)]
 pub struct Seen {
-    pub now: SystemTime,
     /// Time since the last key press or mouse move.
     pub idle: Duration,
     pub windows_locked: bool,
+    /// Total time this PC has been asleep since it started, where that is known.
+    pub slept: Option<Duration>,
+}
+
+/// Where a look gets its answers. Tests put in their own.
+#[derive(Debug, Clone, Copy)]
+pub struct Probes {
+    pub idle: fn() -> Option<Duration>,
+    pub windows_locked: fn() -> bool,
+    pub slept: fn() -> Option<Duration>,
+}
+
+impl Probes {
+    pub const SYSTEM: Probes = Probes { idle: system_idle, windows_locked, slept: time_asleep };
+    /// Nothing from the computer: idle time comes from key presses in Rustle only.
+    #[cfg(test)]
+    pub const NONE: Probes = Probes { idle: || None, windows_locked: || false, slept: || None };
 }
 
 /// The main window's watch.
@@ -44,22 +61,28 @@ pub struct Away {
     pub password_set: bool,
     /// Locking has started; no second lock.
     pub locking: bool,
-    last_look: Option<SystemTime>,
+    last_slept: Option<Duration>,
     /// Where `system_idle` is not known: the last key press in a Rustle window.
     pub last_key: Instant,
+    pub probes: Probes,
 }
 
 impl Default for Away {
     fn default() -> Self {
-        Self { password_set: false, locking: false, last_look: None, last_key: Instant::now() }
+        Self { password_set: false, locking: false, last_slept: None, last_key: Instant::now(), probes: Probes::SYSTEM }
     }
 }
 
 impl Away {
     /// Should Rustle lock now?
     pub fn check(&mut self, seen: Seen, settings: &Settings) -> Option<Why> {
-        let gap = self.last_look.and_then(|last| seen.now.duration_since(last).ok());
-        self.last_look = Some(seen.now);
+        let slept_since = match (self.last_slept, seen.slept) {
+            (Some(before), Some(now)) => now.checked_sub(before),
+            _ => None,
+        };
+        if seen.slept.is_some() {
+            self.last_slept = seen.slept;
+        }
         if !self.password_set || self.locking {
             return None;
         }
@@ -67,7 +90,7 @@ impl Away {
             if seen.windows_locked {
                 return Some(Why::WindowsLocked);
             }
-            if gap.is_some_and(|g| g >= SLEEP_GAP) {
+            if slept_since.is_some_and(|s| s >= SLEEP_GAP) {
                 return Some(Why::Slept);
             }
         }
@@ -77,11 +100,32 @@ impl Away {
     /// Look at the computer now.
     pub fn look(&self) -> Seen {
         Seen {
-            now: SystemTime::now(),
-            idle: system_idle().unwrap_or_else(|| self.last_key.elapsed()),
-            windows_locked: windows_locked(),
+            idle: (self.probes.idle)().unwrap_or_else(|| self.last_key.elapsed()),
+            windows_locked: (self.probes.windows_locked)(),
+            slept: (self.probes.slept)(),
         }
     }
+}
+
+/// Total time asleep since Windows started: the tick count runs on during sleep, the
+/// "unbiased" interrupt time does not. A clock change or a busy window changes neither.
+#[cfg(windows)]
+pub fn time_asleep() -> Option<Duration> {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+    use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
+    let mut awake_100ns = 0u64;
+    // SAFETY: an out-pointer to a local u64.
+    if unsafe { QueryUnbiasedInterruptTime(&mut awake_100ns) } == 0 {
+        return None;
+    }
+    // SAFETY: no arguments.
+    let total_ms = unsafe { GetTickCount64() };
+    Some(Duration::from_millis(total_ms.saturating_sub(awake_100ns / 10_000)))
+}
+
+#[cfg(not(windows))]
+pub fn time_asleep() -> Option<Duration> {
+    None
 }
 
 /// Time since the last key press or mouse move anywhere on this PC (Windows), or `None`
@@ -148,12 +192,8 @@ pub fn windows_locked() -> bool {
 mod tests {
     use super::*;
 
-    fn at(secs: u64) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs)
-    }
-
-    fn seen(secs: u64, idle_secs: u64, windows_locked: bool) -> Seen {
-        Seen { now: at(secs), idle: Duration::from_secs(idle_secs), windows_locked }
+    fn seen(idle_secs: u64, windows_locked: bool, slept_secs: u64) -> Seen {
+        Seen { idle: Duration::from_secs(idle_secs), windows_locked, slept: Some(Duration::from_secs(slept_secs)) }
     }
 
     fn with_password() -> Away {
@@ -164,35 +204,48 @@ mod tests {
     fn locks_after_the_idle_time_from_settings() {
         let settings = Settings { lock_after_minutes: 5, ..Default::default() };
         let mut away = with_password();
-        assert_eq!(away.check(seen(0, 299, false), &settings), None);
-        assert_eq!(away.check(seen(2, 300, false), &settings), Some(Why::Idle));
+        assert_eq!(away.check(seen(299, false, 0), &settings), None);
+        assert_eq!(away.check(seen(300, false, 0), &settings), Some(Why::Idle));
     }
 
     #[test]
     fn never_means_no_idle_lock() {
         let settings = Settings { lock_after_minutes: 0, ..Default::default() };
         let mut away = with_password();
-        assert_eq!(away.check(seen(0, 10 * 3600, false), &settings), None);
+        assert_eq!(away.check(seen(10 * 3600, false, 0), &settings), None);
     }
 
     #[test]
     fn locks_when_windows_locks_or_the_pc_slept() {
         let settings = Settings::default();
         let mut away = with_password();
-        assert_eq!(away.check(seen(0, 0, true), &settings), Some(Why::WindowsLocked));
+        assert_eq!(away.check(seen(0, true, 0), &settings), Some(Why::WindowsLocked));
 
         let mut away = with_password();
-        assert_eq!(away.check(seen(0, 0, false), &settings), None);
-        assert_eq!(away.check(seen(2, 0, false), &settings), None, "a normal look");
-        assert_eq!(away.check(seen(2 + 31, 0, false), &settings), Some(Why::Slept));
+        assert_eq!(away.check(seen(0, false, 100), &settings), None, "the first look only notes the count");
+        assert_eq!(away.check(seen(0, false, 100), &settings), None);
+        assert_eq!(away.check(seen(0, false, 100 + 3600), &settings), Some(Why::Slept));
+    }
+
+    /// Review finding: a clock moved forward or a busy window looked like sleep. Only the
+    /// sleep counter counts now, and it does not move for those.
+    #[test]
+    fn time_that_passed_awake_is_not_sleep() {
+        let settings = Settings { lock_after_minutes: 0, ..Default::default() };
+        let mut away = with_password();
+        for _ in 0..3 {
+            assert_eq!(away.check(seen(0, false, 42), &settings), None);
+        }
+        let unknown = Seen { idle: Duration::ZERO, windows_locked: false, slept: None };
+        assert_eq!(away.check(unknown, &settings), None, "no sleep counter: no sleep lock");
     }
 
     #[test]
     fn windows_lock_and_sleep_are_ignored_when_turned_off() {
         let settings = Settings { lock_with_windows: false, lock_after_minutes: 0, ..Default::default() };
         let mut away = with_password();
-        assert_eq!(away.check(seen(0, 0, true), &settings), None);
-        assert_eq!(away.check(seen(3600, 0, true), &settings), None);
+        assert_eq!(away.check(seen(0, true, 0), &settings), None);
+        assert_eq!(away.check(seen(0, true, 3600), &settings), None);
     }
 
     /// Without an unlock password the key opens by itself, so a lock would protect nothing.
@@ -200,18 +253,18 @@ mod tests {
     fn nothing_locks_without_a_password_or_twice() {
         let settings = Settings { lock_after_minutes: 5, ..Default::default() };
         let mut away = Away::default();
-        assert_eq!(away.check(seen(0, 3600, true), &settings), None);
+        assert_eq!(away.check(seen(3600, true, 0), &settings), None);
 
         let mut away = Away { locking: true, ..with_password() };
-        assert_eq!(away.check(seen(0, 3600, true), &settings), None);
+        assert_eq!(away.check(seen(3600, true, 0), &settings), None);
     }
 
-    /// A clock set back must not look like sleep (or panic).
     #[test]
-    fn a_clock_set_back_is_not_sleep() {
-        let settings = Settings::default();
-        let mut away = with_password();
-        away.check(seen(100, 0, false), &settings);
-        assert_eq!(away.check(seen(0, 0, false), &settings), None);
+    fn looks_use_the_probes_and_fall_back_to_key_presses() {
+        let away =
+            Away { probes: Probes::NONE, last_key: Instant::now() - Duration::from_secs(90), ..Default::default() };
+        let seen = away.look();
+        assert!(seen.idle >= Duration::from_secs(90));
+        assert!(!seen.windows_locked && seen.slept.is_none());
     }
 }

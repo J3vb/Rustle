@@ -38,12 +38,14 @@ mod textarea;
 mod theme;
 mod view;
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use gpui::prelude::*;
-use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{App, Bounds, Entity, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use rustle_accounts::{
     BrowserAuthorizer, FakeAuthorizer, KeyringKeySlot, KeyringSecrets, MemorySecrets, OAuthClients, SecretKind,
     SecretStore, StoredCredentials, preset,
@@ -96,7 +98,7 @@ fn main() -> Result<()> {
                 let (store, cfg) = *ready;
                 open_main(store, cfg, security, demo, &paths, logs, cx)
             }
-            Start::Locked(mode) => open_unlock(mode, slot, paths, logs, cx),
+            Start::Locked(mode) => open_unlock(mode, slot, paths, logs, AfterLock::default(), cx),
         }
         cx.activate(true);
     });
@@ -137,28 +139,63 @@ fn window_options(title: &str, w: f32, h: f32, cx: &App) -> WindowOptions {
     }
 }
 
+/// What a lock leaves for the unlock screen.
+#[derive(Default)]
+struct AfterLock {
+    /// What could not be kept, shown on the unlock screen.
+    not_kept: Option<String>,
+    /// The thread stopping the old engine. A new engine waits for it, so two never run at once.
+    stopping: Option<std::thread::JoinHandle<()>>,
+}
+
 /// The small window that asks for the unlock password; opens the mail window once it is right.
-fn open_unlock(mode: UnlockMode, slot: Arc<dyn KeySlot>, paths: AppPaths, logs: LogBuffer, cx: &mut App) {
+fn open_unlock(
+    mode: UnlockMode,
+    slot: Arc<dyn KeySlot>,
+    paths: AppPaths,
+    logs: LogBuffer,
+    after: AfterLock,
+    cx: &mut App,
+) {
     cx.open_window(window_options("Rustle", 560., 420., cx), move |window, cx| {
         let db = paths.db_path();
-        let view = cx.new(|cx| UnlockView::new(mode, slot.clone(), db, cx));
+        let view = cx.new(|cx| UnlockView::new(mode, slot.clone(), db, cx).with_note(after.not_kept));
         let handle = window.window_handle();
+        let stopping = Rc::new(RefCell::new(after.stopping));
         cx.subscribe(&view, move |view, ev: &UnlockEvent, cx| {
             let UnlockEvent::Unlocked(key) = ev;
-            match real_setup(&paths, key) {
+            let (key, slot, paths, logs) = (key.clone(), slot.clone(), paths.clone(), logs.clone());
+            let open = move |view: Entity<UnlockView>, cx: &mut App| match real_setup(&paths, &key) {
                 Ok(ready) => {
-                    let security = Security { slot: slot.clone(), key: key.clone() };
-                    open_main(ready.0, ready.1, Some(security), false, &paths, logs.clone(), cx);
+                    let security = Security { slot, key };
+                    open_main(ready.0, ready.1, Some(security), false, &paths, logs, cx);
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "could not open the mail after unlocking");
-                    let text = if is_wrong_key(&e) {
-                        "This key does not open the mail on this PC. You can start fresh.".to_string()
-                    } else {
-                        format!("Could not open the mail: {e}")
+                    let text = match (is_wrong_key(&e), mode) {
+                        (true, UnlockMode::Away) => {
+                            "This key does not open the mail on this PC. Close Rustle and open it again to start fresh."
+                                .to_string()
+                        }
+                        (true, _) => "This key does not open the mail on this PC. You can start fresh.".to_string(),
+                        (false, _) => format!("Could not open the mail: {e}"),
                     };
                     view.update(cx, |v, cx| v.fail(text, cx));
+                }
+            };
+            match stopping.borrow_mut().take().filter(|t| !t.is_finished()) {
+                None => open(view, cx),
+                Some(thread) => {
+                    tracing::info!("waiting for the old engine to stop before opening the mail");
+                    let waited = cx.background_spawn(async move { thread.join().is_ok() });
+                    cx.spawn(async move |cx| {
+                        if !waited.await {
+                            tracing::warn!("the old engine stopped with a panic");
+                        }
+                        cx.update(|cx| open(view, cx))
+                    })
+                    .detach();
                 }
             }
         })
@@ -209,10 +246,12 @@ fn open_main(
         });
         if let Some(slot) = slot {
             let handle = window.window_handle();
-            cx.subscribe(&view, move |_, Locked(why), cx| {
-                tracing::info!(?why, "locked; asking for the unlock password again");
+            cx.subscribe(&view, move |view, locked: &Locked, cx| {
+                tracing::info!(why = ?locked.why, "locked; asking for the unlock password again");
+                let stopping = view.update(cx, |v, _| v.take_engine_stopper());
+                let after = AfterLock { not_kept: locked.not_kept.clone(), stopping };
                 // The unlock window opens first, so the app is never without a window.
-                open_unlock(UnlockMode::Away, slot.clone(), paths.clone(), logs.clone(), cx);
+                open_unlock(UnlockMode::Away, slot.clone(), paths.clone(), logs.clone(), after, cx);
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             })
             .detach();

@@ -139,6 +139,8 @@ pub struct UnlockView {
     busy: bool,
     /// "Start fresh" was clicked once; the second click does it.
     confirm_fresh: bool,
+    /// A line under the text, such as what a lock could not keep.
+    note: Option<SharedString>,
 }
 
 impl EventEmitter<UnlockEvent> for UnlockView {}
@@ -146,7 +148,22 @@ impl EventEmitter<UnlockEvent> for UnlockView {}
 impl UnlockView {
     pub fn new(mode: UnlockMode, slot: Arc<dyn KeySlot>, db: PathBuf, cx: &mut Context<Self>) -> Self {
         let password = cx.new(|cx| TextInput::new("Unlock password", 1, cx).password());
-        Self { mode, slot, db, password, focus: cx.focus_handle(), problem: None, busy: false, confirm_fresh: false }
+        Self {
+            mode,
+            slot,
+            db,
+            password,
+            focus: cx.focus_handle(),
+            problem: None,
+            busy: false,
+            confirm_fresh: false,
+            note: None,
+        }
+    }
+
+    pub fn with_note(mut self, note: Option<String>) -> Self {
+        self.note = note.map(Into::into);
+        self
     }
 
     fn asks_password(&self) -> bool {
@@ -262,6 +279,9 @@ impl Render for UnlockView {
                     .text_sm()
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child(title))
                     .child(div().child(text))
+                    .when_some(self.note.clone(), |d, note| {
+                        d.child(div().debug_selector(|| "unlock-note".into()).text_color(Theme::muted()).child(note))
+                    })
                     .when(self.asks_password(), |d| d.child(self.password.clone()))
                     .when_some(self.problem.clone(), |d, p| {
                         d.child(div().debug_selector(|| "unlock-problem".into()).text_color(Theme::error()).child(p))
