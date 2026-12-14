@@ -63,19 +63,20 @@ impl MailState {
 
     /// Put loaded rows in the list's order, the same as the store's `ORDER BY`.
     pub(super) fn sort_rows(&self, rows: &mut [MessageSummary]) {
+        // ASCII only, like SQLite's lower(), so this matches a fresh load.
         // Search results come newest first, whatever the folder view's order.
         let order = if self.search.is_some() { ListOrder::default() } else { self.list_order };
         let sender = |m: &MessageSummary| {
             m.from
                 .as_ref()
-                .map(|a| a.name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&a.email).to_lowercase())
+                .map(|a| a.name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&a.email).to_ascii_lowercase())
                 .unwrap_or_default()
         };
         rows.sort_by(|a, b| {
             let first = match order.by {
                 SortBy::Date => a.date.cmp(&b.date),
                 SortBy::From => sender(a).cmp(&sender(b)),
-                SortBy::Subject => a.subject.to_lowercase().cmp(&b.subject.to_lowercase()),
+                SortBy::Subject => a.subject.to_ascii_lowercase().cmp(&b.subject.to_ascii_lowercase()),
                 SortBy::Size => a.size.cmp(&b.size),
             };
             let first = if order.ascending { first } else { first.reverse() };
