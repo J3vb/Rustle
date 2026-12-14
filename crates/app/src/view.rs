@@ -3055,9 +3055,10 @@ fn resize_handle(id: &'static str, handle: ResizeHandle) -> impl IntoElement {
         .on_drag(handle, |_, _, _, cx| cx.new(|_| DragGhost))
 }
 
-/// How much narrower the first name column of an older mail in an open conversation
-/// is: the row starts further right (see `Fit::stepped`).
-const MEMBER_STEP: f32 = 16.;
+/// How much further right an older mail of an open conversation starts. Its first
+/// name column is that much narrower (see `Fit::stepped`), so the columns after it
+/// stay in line with the other rows and with their names above the list.
+const MEMBER_STEP: f32 = 22.;
 
 fn message_row(
     m: &MessageSummary,
@@ -3073,12 +3074,16 @@ fn message_row(
         ThreadRow::Lead { count, unread, flagged, files, .. } => (unread > 0, flagged, files, Some(count)),
         _ => (!m.flags.seen, m.flags.flagged, m.has_attachments, None),
     };
+    let bytes = match thread {
+        ThreadRow::Lead { size, .. } => size,
+        _ => m.size as usize,
+    };
     let member = thread == ThreadRow::Member;
     let fg = if unread || selected { Theme::bright() } else { Theme::text_read() };
     let from = m.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default();
     let subject = if m.subject.is_empty() { "(no subject)".to_string() } else { m.subject.clone() };
     let to = m.to.iter().map(|a| a.display().to_string()).collect::<Vec<_>>().join(", ");
-    let size = human_size(m.size as usize);
+    let size = human_size(bytes);
     div()
         .id(ix)
         .debug_selector(move || format!("message-{ix}"))
@@ -3099,7 +3104,7 @@ fn message_row(
         })
         .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
         // An older mail of an opened conversation sits a step to the right.
-        .when(member, |d| d.pl(scaled(34.)))
+        .when(member, |d| d.pl(scaled(columns::ROW_PAD + MEMBER_STEP)))
         // The first column: the arrow of a conversation, or the dot of an unread mail.
         // An unread conversation has its arrow in the accent colour.
         .child(

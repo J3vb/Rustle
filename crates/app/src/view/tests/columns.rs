@@ -74,6 +74,9 @@ fn the_button_chooses_the_columns_and_the_choice_is_remembered(cx: &mut TestAppC
     assert_eq!(drawn(cx, &CELLS), ["to-0", "size-0"]);
     assert!(rec.take().is_empty(), "choosing columns asks nothing of the mail server");
 
+    // The choice is written by the same timer that saves the pane sizes.
+    cx.executor().advance_clock(Duration::from_millis(900));
+    cx.run_until_parked();
     let saved = Layout::load(&file).columns;
     assert_eq!(saved, ListColumns { from: false, to: true, size: true, date: false, ..ListColumns::default() });
     assert_eq!(view.read_with(cx, |v, _| v.layout.columns.clone()), saved);
@@ -195,4 +198,60 @@ fn the_columns_grow_with_the_text_size(cx: &mut TestAppContext) {
     assert!((width(cx, "from-0") - 116. * scale).abs() < 0.01);
     assert_eq!(left(cx, "column-from"), left(cx, "from-0"));
     assert_eq!(right(cx, "column-date"), right(cx, "date-0"));
+}
+
+/// Review: in a list too narrow for the chosen widths, a touch of the edge saved the
+/// narrow width for good.
+#[gpui::test]
+fn a_drag_in_a_list_too_narrow_for_the_names_keeps_the_chosen_widths(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    let chosen = ListColumns { from: true, to: true, size: false, date: true, from_w: 200., to_w: 200. };
+    view.update(cx, |v, cx| {
+        v.layout.columns = chosen.clone();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(width(cx, "from-0") < 200., "the list of 470 has no room for two names of 200");
+    drag_edge(cx, "column-edge-from", 2.);
+    drag_edge(cx, "column-edge-to", -30.);
+    assert_eq!(view.read_with(cx, |v, _| v.layout.columns.clone()), chosen);
+}
+
+/// Review: the older mails of an open conversation did not line up under the names.
+#[gpui::test]
+fn the_rows_of_an_open_conversation_stay_in_line(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_conversation());
+    cx.simulate_resize(gpui::size(px(1900.), px(700.)));
+    view.update(cx, |v, cx| {
+        v.layout.list_w = 800.;
+        v.layout.columns = ListColumns { to: true, size: true, ..ListColumns::default() };
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "thread-arrow-0");
+    assert_eq!(view.read_with(cx, |v, _| v.state.thread_row(1)), ThreadRow::Member);
+
+    assert!(left(cx, "from-1") > left(cx, "from-0"), "an older mail starts a step to the right");
+    assert_eq!(right(cx, "from-1"), right(cx, "from-0"), "and its name ends where the others end");
+    assert_eq!(left(cx, "to-1"), left(cx, "to-0"));
+    assert_eq!(left(cx, "to-1"), left(cx, "column-to"), "To stands under its name");
+    assert_eq!(right(cx, "size-1"), right(cx, "column-size"));
+    assert_eq!(right(cx, "date-1"), right(cx, "column-date"));
+
+    // Without From, the To column is the one that starts later.
+    click(cx, "choose-columns");
+    click(cx, "menu-column-from");
+    assert!(left(cx, "to-1") > left(cx, "to-0"));
+    assert_eq!(right(cx, "to-1"), right(cx, "to-0"));
+}
+
+/// Review: the tip of the columns button must not pass for the tip of a mail button.
+#[gpui::test]
+fn the_columns_button_has_its_own_tip(cx: &mut TestAppContext) {
+    let (_view, _rec, cx) = open_with(cx, store_with_mail());
+    let button = center(cx, "choose-columns");
+    cx.simulate_mouse_move(button, None, Modifiers::none());
+    cx.executor().advance_clock(Duration::from_millis(1200));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("action-tip").is_none());
 }

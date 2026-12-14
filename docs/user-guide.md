@@ -150,7 +150,9 @@ Click the small wheel behind an account's name in the folder list, type the text
 
 Above the mail list is a row with the names of its columns: **From**, **Subject** and **Date**. Click the small button at the left of that row (or right-click the row) to choose the columns: **From**, **To**, **Size** and **Date** can be switched on and off; a check mark shows what is on. The subject is always there. **To** is handy in the Sent folder.
 
-Drag the line behind **From** or **To** to make that column wider or narrower. When the list is too narrow for everything, the name columns shrink first; after that Size, To and Date are left out, in that order, until there is room again. Your choice and the widths are remembered.
+Drag the line behind **From** or **To** to make that column wider or narrower. When the list is too narrow for everything, the name columns shrink first; after that Size and then To are left out until there is room again. While the names are shrunk like that, their edges cannot be dragged. Your choice and the widths are remembered.
+
+A closed conversation shows the size of all its mails together.
 
 ## Big folders
 

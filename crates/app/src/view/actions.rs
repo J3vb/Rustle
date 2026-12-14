@@ -122,7 +122,6 @@ const TIP_AFTER: Duration = Duration::from_millis(500);
 /// The small box that names a button and its key.
 pub(super) fn tip_box(label: &'static str, key: &'static str, font: SharedString) -> gpui::Div {
     div()
-        .debug_selector(|| "action-tip".into())
         .flex()
         .flex_none()
         .items_center()
@@ -372,7 +371,7 @@ impl MailView {
                                     gpui::anchored()
                                         .anchor(gpui::Anchor::BottomLeft)
                                         .snap_to_window_with_margin(px(4.))
-                                        .child(tip_box(b.label, b.key, font)),
+                                        .child(tip_box(b.label, b.key, font).debug_selector(|| "action-tip".into())),
                                 )),
                             )
                         })

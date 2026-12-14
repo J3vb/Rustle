@@ -144,36 +144,39 @@ impl ListColumns {
     }
 
     /// What fits in a list `list_w` pixels wide. `scale` is the text size compared to
-    /// Normal. In a narrow list the name columns shrink first; when that is not
-    /// enough Size goes, then To, then Date. From and the subject always stay.
+    /// Normal. In a narrow list the name columns shrink first. When that is not enough
+    /// Size is left out, then To, and the names get back the room that gives. From,
+    /// the subject and Date always stay: in the narrowest list the subject gives way.
     pub fn fit(&self, list_w: f32, scale: f32) -> Fit {
         let name = |on: bool, width: f32| on.then(|| width.clamp(MIN_NAME, MAX_NAME) * scale);
-        let mut fit = Fit {
-            from: name(self.from, self.from_w),
-            to: name(self.to, self.to_w),
-            size: self.size.then_some(SIZE * scale),
-            date: self.date.then_some(DATE * scale),
-        };
         let least = MIN_NAME * scale;
-        let over = fit.needs(scale) - list_w;
-        let spare: f32 = [fit.from, fit.to].into_iter().flatten().map(|w| w - least).sum();
-        if over > 0. && spare > 0. {
-            let part = (over / spare).min(1.);
-            for width in [&mut fit.from, &mut fit.to].into_iter().flatten() {
-                *width -= (*width - least) * part;
+        let mut fit = Fit::default();
+        for (size, to) in [(self.size, self.to), (false, self.to), (false, false)] {
+            fit = Fit {
+                from: name(self.from, self.from_w),
+                to: name(to, self.to_w),
+                size: size.then_some(SIZE * scale),
+                date: self.date.then_some(DATE * scale),
+            };
+            let over = fit.needs(scale) - list_w;
+            let spare: f32 = [fit.from, fit.to].into_iter().flatten().map(|w| w - least).sum();
+            if over > 0. && spare > 0. {
+                let part = (over / spare).min(1.);
+                for width in [&mut fit.from, &mut fit.to].into_iter().flatten() {
+                    *width -= (*width - least) * part;
+                }
             }
-        }
-        for column in [Column::Size, Column::To, Column::Date] {
-            if fit.needs(scale) <= list_w {
+            if fit.needs(scale) <= list_w + 0.01 {
                 break;
-            }
-            match column {
-                Column::Size => fit.size = None,
-                Column::To => fit.to = None,
-                _ => fit.date = None,
             }
         }
         fit
+    }
+
+    /// Are the name columns drawn narrower than chosen, for lack of room?
+    pub fn names_are_shrunk(&self, fit: &Fit, scale: f32) -> bool {
+        let shrunk = |drawn: Option<f32>, chosen: f32| drawn.is_some_and(|w| w + 0.01 < chosen * scale);
+        shrunk(fit.from, self.from_w) || shrunk(fit.to, self.to_w)
     }
 }
 
@@ -226,14 +229,33 @@ mod tests {
         assert!(fit.from.unwrap() < 200. && fit.to.unwrap() < 100. && fit.to.unwrap() > MIN_NAME);
         assert_eq!((fit.size, fit.date), (Some(56.), Some(64.)));
 
-        // Names at their least and still too wide: Size goes, then To, then Date.
+        // Names at their least and still too wide: Size goes, and the names get its room.
         let least = Fit { from: Some(MIN_NAME), to: Some(MIN_NAME), size: Some(56.), date: Some(64.) };
         assert_eq!(all.fit(least.needs(1.), 1.), least);
         let fit = all.fit(least.needs(1.) - 1., 1.);
-        assert_eq!(fit, Fit { size: None, ..least });
-        let fit = all.fit(Fit { size: None, ..least }.needs(1.) - 1., 1.);
-        assert_eq!(fit, Fit { size: None, to: None, ..least });
-        assert_eq!(all.fit(100., 1.), Fit { from: Some(MIN_NAME), to: None, size: None, date: None });
+        assert_eq!(fit.size, None);
+        let room_given = 56. + GAP - 1.;
+        assert!((fit.from.unwrap() + fit.to.unwrap() - (2. * MIN_NAME + room_given)).abs() < 0.01, "{fit:?}");
+        assert!((fit.needs(1.) - (least.needs(1.) - 1.)).abs() < 0.01, "the list is used to the last pixel");
+
+        // Then To goes, and From gets its room.
+        let without_size = Fit { size: None, ..least };
+        let fit = all.fit(without_size.needs(1.) - 1., 1.);
+        assert_eq!((fit.size, fit.to), (None, None));
+        assert!((fit.from.unwrap() - (2. * MIN_NAME + GAP - 1.)).abs() < 0.01, "{fit:?}");
+
+        // From and Date never go: in the narrowest list the subject gives way.
+        assert_eq!(all.fit(100., 1.), Fit { from: Some(MIN_NAME), to: None, size: None, date: Some(64.) });
+    }
+
+    #[test]
+    fn names_are_shrunk_only_when_the_list_is_too_narrow() {
+        let columns = ListColumns { from_w: 200., ..ListColumns::default() };
+        assert!(!columns.names_are_shrunk(&columns.fit(1000., 1.), 1.));
+        assert!(!columns.names_are_shrunk(&columns.fit(1000., 1.25), 1.25));
+        assert!(columns.names_are_shrunk(&columns.fit(300., 1.), 1.));
+        let without_names = ListColumns { from: false, ..ListColumns::default() };
+        assert!(!without_names.names_are_shrunk(&without_names.fit(100., 1.), 1.));
     }
 
     #[test]
@@ -241,6 +263,16 @@ mod tests {
         let fit = ListColumns::default().fit(crate::layout::MIN_LIST, 1.);
         assert!(fit.from.is_some() && fit.date.is_some(), "{fit:?}");
         assert!(fit.needs(1.) <= crate::layout::MIN_LIST);
+    }
+
+    /// Review: with Large text the date vanished from the narrowest list.
+    #[test]
+    fn the_date_stays_at_every_text_size() {
+        for scale in [0.875, 1., 1.125, 1.25] {
+            let fit = ListColumns::default().fit(crate::layout::MIN_LIST, scale);
+            assert_eq!(fit.date, Some(64. * scale), "at {scale}");
+            assert!(fit.from.is_some_and(|w| w >= MIN_NAME * scale), "at {scale}: {fit:?}");
+        }
     }
 
     #[test]

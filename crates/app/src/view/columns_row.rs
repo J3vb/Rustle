@@ -14,16 +14,14 @@ struct Tip(SharedString);
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        tip_box("Choose columns", "", self.0.clone())
+        tip_box("Choose columns", "", self.0.clone()).debug_selector(|| "columns-tip".into())
     }
 }
 
 impl MailView {
     pub(super) fn toggle_column(&mut self, column: Column) {
         self.layout.columns.toggle(column);
-        if let Some(path) = &self.layout_file.0 {
-            self.layout.save(path);
-        }
+        self.layout_dirty = true;
         tracing::info!(column = column.name(), shown = self.layout.columns.shows(column), "mail list column switched");
     }
 
@@ -39,8 +37,13 @@ impl MailView {
         left
     }
 
-    /// The right edge of a name column is dragged to window x position `x`.
+    /// The right edge of a name column is dragged to window x position `x`. In a list
+    /// too narrow for the chosen widths the names are drawn narrower than chosen: a drag
+    /// there would save the narrow width for good, so it does nothing.
     pub(super) fn drag_column(&mut self, column: Column, x: f32) {
+        if self.layout.columns.names_are_shrunk(&self.list_fit, self.text_scale()) {
+            return;
+        }
         // The edge that is held sits in the middle of the gap after the column.
         let width = (x - GAP / 2. - self.column_left(column)) / self.text_scale();
         self.layout.columns.set_width(column, width);
