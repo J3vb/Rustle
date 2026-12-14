@@ -648,15 +648,13 @@ impl ComposeView {
 
     /// The text speaks of an attachment, nothing is attached and the user wasn't told yet.
     fn forgot_attachment(&self, typed: &Typed) -> bool {
+        // A subject that came with a reply or forward ("Re: invoice attached") is not the user's words.
+        let given = self.kind != ComposeKind::New && typed.subject.trim() == self.seed.subject.trim();
+        let subject = if given { "" } else { typed.subject.as_str() };
         !self.warned_attachment
             && self.files.is_empty()
             && self.seed.attachment_names.is_empty()
-            // A subject that came with a reply or forward ("Re: invoice attached") is not the user's words.
-            && mentions_attachment(
-                if typed.subject.trim() == self.seed.subject.trim() && self.kind != ComposeKind::New { "" } else { &typed.subject },
-                &typed.body,
-                &self.tail,
-            )
+            && mentions_attachment(subject, &typed.body, &self.tail)
     }
 
     /// Esc: close the screen. What was typed is kept as a draft.
