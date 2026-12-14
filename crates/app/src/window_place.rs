@@ -60,9 +60,11 @@ impl WindowPlace {
         Some((ix, if self.maximized { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) }))
     }
 
-    /// Windows parks a minimized window at -32000, -32000; that is not a place to remember.
+    /// Windows parks a minimized window at -32000, -32000 (screen pixels, frame corner); that
+    /// is not a place to remember. GPUI reports the client corner in logical pixels, so at 150 %
+    /// it reads about -21333. No real screen sits beyond -8000, also at 400 %.
     pub fn is_minimized_spot(bounds: Bounds<Pixels>) -> bool {
-        f32::from(bounds.origin.x) <= -32000.0 && f32::from(bounds.origin.y) <= -32000.0
+        f32::from(bounds.origin.x) <= -8000.0 && f32::from(bounds.origin.y) <= -8000.0
     }
 
     fn grip_on(&self, s: &Bounds<Pixels>) -> bool {
@@ -143,6 +145,9 @@ mod tests {
     #[test]
     fn the_minimized_spot_is_known() {
         assert!(WindowPlace::is_minimized_spot(screen(-32000.0, -32000.0, 160.0, 28.0)));
+        assert!(WindowPlace::is_minimized_spot(screen(-31992.0, -31969.0, 160.0, 28.0)), "client corner");
+        assert!(WindowPlace::is_minimized_spot(screen(-21333.0, -21333.0, 160.0, 28.0)), "150 % scaling");
+        assert!(WindowPlace::is_minimized_spot(screen(-8000.0, -8000.0, 160.0, 28.0)), "400 % scaling");
         assert!(!WindowPlace::is_minimized_spot(screen(-1920.0, 0.0, 1000.0, 700.0)), "a screen on the left");
     }
 
