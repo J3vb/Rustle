@@ -5,6 +5,7 @@
 //! time, and in the end the less used buttons move behind "More".
 
 use gpui::{Context, Pixels, Point, SharedString, TextRun, Window, div, px};
+use std::time::Duration;
 
 use super::*;
 
@@ -83,17 +84,20 @@ pub(super) enum Shape {
 /// The width of a row: per group its `keeps_words` and the width of each button's
 /// words. `scale` is the text size compared to Normal.
 fn row_width(groups: &[(usize, Vec<f32>)], worded: usize, scale: f32) -> f32 {
+    // Every part is counted in whole pixels, rounded up: a row that is drawn a
+    // fraction wider than the sum would lose the edge of its last button.
     let mut width = 0.;
     for (ix, (keeps_words, words)) in groups.iter().enumerate() {
         if ix > 0 {
-            width += BETWEEN * scale;
+            width += (BETWEEN * scale).ceil();
         }
         width += LINE * (words.len() as f32 + 1.);
         for word in words {
-            width += (2. * PAD + ICON) * scale;
+            let mut button = (2. * PAD + ICON) * scale;
             if *keeps_words < worded {
-                width += GAP * scale + word;
+                button += GAP * scale + word;
             }
+            width += button.ceil();
         }
     }
     width
@@ -109,33 +113,31 @@ pub(super) fn shape_for(groups: &[(usize, Vec<f32>)], room: f32, scale: f32) -> 
         .unwrap_or(Shape::Folded)
 }
 
-/// The small text under the mouse that names a button and its key.
-struct Tip {
-    pub(super) label: &'static str,
-    key: &'static str,
-    font: SharedString,
-}
+/// How long the mouse rests on a button before its tip shows.
+const TIP_AFTER: Duration = Duration::from_millis(500);
 
-impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .rounded(px(4.))
-            .border_1()
-            .border_color(Theme::input_border())
-            .bg(Theme::bar())
-            .text_xs()
-            .font_family(self.font.clone())
-            .text_color(Theme::bright())
-            .child(self.label)
-            .when(!self.key.is_empty(), |d| {
-                d.child(div().font_family(Theme::mono_family()).text_color(Theme::muted()).child(self.key))
-            })
-    }
+/// The small box that names a button and its key.
+fn tip_box(label: &'static str, key: &'static str, font: SharedString) -> gpui::Div {
+    div()
+        .debug_selector(|| "action-tip".into())
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(Theme::input_border())
+        .bg(Theme::bar())
+        .text_xs()
+        .font_family(font)
+        .text_color(Theme::bright())
+        .whitespace_nowrap()
+        .child(label)
+        .when(!key.is_empty(), |d| {
+            d.child(div().font_family(Theme::mono_family()).text_color(Theme::muted()).child(key))
+        })
 }
 
 impl MailView {
@@ -188,15 +190,22 @@ impl MailView {
         groups
     }
 
-    /// Once per frame, before drawing: see how much of the row fits in the reading pane.
+    /// Is the pane with the row of buttons on screen?
+    fn shows_actions(&self) -> bool {
+        self.reader || (self.screen == Screen::Mail && self.compose.is_none() && !self.show_drafts && !self.show_outbox)
+    }
+
+    /// Once per frame, before drawing: build the row and see how much of it fits in
+    /// the reading pane.
     pub(super) fn fit_actions(&mut self, window: &mut Window) {
+        self.action_row = if self.shows_actions() { self.action_groups() } else { Vec::new() };
         let window_w = f32::from(window.viewport_size().width);
         let pane = if self.reader { window_w } else { window_w - self.fitted.0 - self.fitted.1 - 2. * HANDLE };
         let size = window.rem_size() * 0.75;
         let scale = f32::from(window.rem_size()) / 16.;
         let font = gpui::font(self.font_family());
         let groups: Vec<(usize, Vec<f32>)> = self
-            .action_groups()
+            .action_row
             .iter()
             .map(|group| {
                 let words = group
@@ -221,7 +230,36 @@ impl MailView {
         self.action_shape = shape_for(&groups, pane - 2. * PANE_PAD, scale);
     }
 
+    /// The mouse came onto a button or left it. A tip shows after a short rest, above
+    /// the button: under it lies the mail, and the web view of an HTML mail is drawn
+    /// over everything else there.
+    fn hover_action(&mut self, name: &'static str, hovered: bool, cx: &mut Context<Self>) {
+        // Going from one button to the next, "on the new one" can arrive before "off the old one".
+        if self.action_tip.is_some_and(|shown| shown != name || !hovered) {
+            self.action_tip = None;
+            cx.notify();
+        }
+        if hovered {
+            self.action_hover = Some(name);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(TIP_AFTER).await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.action_hover == Some(name) && view.action_tip != Some(name) {
+                        view.action_tip = Some(name);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else if self.action_hover == Some(name) {
+            self.action_hover = None;
+        }
+    }
+
     fn run_act(&mut self, act: Act, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        // The tip is in the way of what the click opens; it comes back at the next visit.
+        self.action_hover = None;
+        self.action_tip = None;
         match act {
             Act::Reply => self.start_compose(ComposeKind::Reply, cx),
             Act::ReplyAll => self.start_compose(ComposeKind::ReplyAll, cx),
@@ -239,7 +277,7 @@ impl MailView {
 
     /// The row of buttons, in the shape that fits (see `fit_actions`).
     pub(super) fn render_actions(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let mut groups = self.action_groups();
+        let mut groups = self.action_row.clone();
         let worded = match self.action_shape {
             Shape::Words(worded) => worded,
             Shape::Folded => {
@@ -262,13 +300,16 @@ impl MailView {
             .flex_none()
             .items_center()
             .gap(scaled(BETWEEN))
-            .overflow_hidden()
-            .text_xs();
+            .text_xs()
+            // Words and icons are counted to fit. A pane too narrow even for the folded
+            // row (a very small window) may wrap, so that no button is out of reach.
+            .map(|d| if self.action_shape == Shape::Folded { d.flex_wrap() } else { d.overflow_hidden() });
         for group in groups {
             let last = group.buttons.len() - 1;
             let mut together = div()
                 .flex()
-                .flex_none()
+                // Only a folded row can be wider than its pane: there a group may break too.
+                .map(|d| if self.action_shape == Shape::Folded { d.flex_wrap().min_w_0() } else { d.flex_none() })
                 .rounded(px(5.))
                 .border(px(LINE))
                 .border_color(Theme::border())
@@ -280,6 +321,7 @@ impl MailView {
                     div()
                         .id(b.name)
                         .debug_selector(move || b.name.into())
+                        .relative()
                         .flex()
                         .flex_none()
                         .items_center()
@@ -303,10 +345,19 @@ impl MailView {
                                     .child(b.label),
                             )
                         })
-                        .tooltip(move |_, cx| {
-                            let font = font.clone();
-                            cx.new(|_| Tip { label: b.label, key: b.key, font }).into()
+                        .when(self.action_tip == Some(b.name), |d| {
+                            d.child(
+                                div().absolute().left_0().top(px(-5.)).child(gpui::deferred(
+                                    gpui::anchored()
+                                        .anchor(gpui::Anchor::BottomLeft)
+                                        .snap_to_window_with_margin(px(4.))
+                                        .child(tip_box(b.label, b.key, font)),
+                                )),
+                            )
                         })
+                        .on_hover(
+                            cx.listener(move |this, hovered: &bool, _, cx| this.hover_action(b.name, *hovered, cx)),
+                        )
                         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                             this.run_act(b.act, ev.position(), window, cx)
                         })),

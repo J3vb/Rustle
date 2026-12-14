@@ -324,6 +324,11 @@ pub struct MailView {
     move_menu: bool,
     /// How much of the row of buttons above a mail fits in the reading pane.
     action_shape: actions::Shape,
+    /// The row of buttons of this frame.
+    action_row: Vec<actions::Group>,
+    /// The button the mouse is on, and the button whose tip is showing.
+    action_hover: Option<&'static str>,
+    action_tip: Option<&'static str>,
     /// The next page of the list is asked for and not shown yet.
     more_scheduled: bool,
     /// Messages started and not sent, newest first.
@@ -477,6 +482,9 @@ impl MailView {
             _compose_sub: None,
             move_menu: false,
             action_shape: actions::Shape::default(),
+            action_row: Vec::new(),
+            action_hover: None,
+            action_tip: None,
             more_scheduled: false,
             drafts: store.list_drafts().unwrap_or_default(),
             show_drafts: false,
@@ -1177,7 +1185,6 @@ impl MailView {
         self.after_selection(self.state.selected_message, cx);
     }
 
-    /// The Archive and Spam buttons, each only when the account has a folder for it.
     fn open_move_menu(&mut self, _: &OpenMoveMenu, _: &mut Window, cx: &mut Context<Self>) {
         if self.state.selection_len() > 0 {
             self.move_menu = !self.move_menu;

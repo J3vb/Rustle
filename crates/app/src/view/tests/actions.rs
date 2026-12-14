@@ -223,3 +223,87 @@ fn bigger_text_folds_the_row_sooner(cx: &mut TestAppContext) {
     let large = width_where_words_end(cx);
     assert!(large > normal, "large text: {large}, normal: {normal}");
 }
+
+/// Review: in a window too narrow even for the folded row, Delete and More were cut off.
+#[gpui::test]
+fn in_a_tiny_window_the_folded_row_wraps_and_no_button_is_out_of_reach(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_at(cx, 540.);
+    view.read_with(cx, |v, _| assert_eq!(v.action_shape, Shape::Folded));
+    let pane = cx.debug_bounds("reading").expect("reading pane drawn");
+    let row = cx.debug_bounds("message-actions").expect("row drawn");
+    assert!(f32::from(row.size.width) < 179., "the pane is narrower than the folded row: {row:?}");
+    let mut tops = Vec::new();
+    for name in ["reply", "reply-all", "forward", "delete", "more-actions"] {
+        let b = cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} not drawn"));
+        assert!(b.left() >= row.left() && b.right() <= row.right(), "{name} is whole: {b:?} in {row:?}");
+        assert!(b.right() <= pane.right());
+        tops.push(b.top());
+    }
+    assert!(tops.iter().any(|top| *top > tops[0]), "the row took a second line");
+
+    let id = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
+    click(cx, "delete");
+    click(cx, "delete");
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![id])], "and the button on that line works");
+}
+
+/// Review: a tip under the mouse would lie on the mail, where the web view of an HTML
+/// mail is drawn over everything. The tip shows above its button.
+#[gpui::test]
+fn a_tip_names_the_button_after_a_short_rest_and_stands_above_it(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_at(cx, 1400.);
+    assert!(with_words(cx).len() < 10, "some buttons are icons only at this width");
+    let flag = cx.debug_bounds("toggle-flag").unwrap();
+    cx.simulate_mouse_move(flag.center(), None, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("action-tip").is_none(), "not at once");
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    let tip = cx.debug_bounds("action-tip").expect("the tip shows");
+    assert!(tip.bottom() <= flag.top(), "above the button, not on the mail: {tip:?} over {flag:?}");
+    assert!(tip.left() >= cx.debug_bounds("reading").unwrap().left());
+    assert_eq!(view.read_with(cx, |v, _| v.action_tip), Some("toggle-flag"));
+
+    // On to another button: the old tip goes, the new one needs its own rest.
+    let delete = cx.debug_bounds("delete").unwrap();
+    cx.simulate_mouse_move(delete.center(), None, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("action-tip").is_none());
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.action_tip), Some("delete"));
+
+    // Away from the row: no tip, also not later.
+    let elsewhere = cx.debug_bounds("reading").unwrap().center();
+    cx.simulate_mouse_move(elsewhere, None, Modifiers::none());
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("action-tip").is_none());
+    assert_eq!(view.read_with(cx, |v, _| (v.action_hover, v.action_tip)), (None, None));
+}
+
+#[gpui::test]
+fn a_click_takes_the_tip_away(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_at(cx, 1400.);
+    let flag = cx.debug_bounds("toggle-flag").unwrap();
+    cx.simulate_mouse_move(flag.center(), None, Modifiers::none());
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("action-tip").is_some());
+    click(cx, "toggle-flag");
+    assert!(cx.debug_bounds("action-tip").is_none());
+    assert!(view.read_with(cx, |v, _| v.state.selected().unwrap().flags.flagged), "and the click did its work");
+}
+
+/// Review: the row was built and measured on every frame, also when it is not on screen.
+#[gpui::test]
+fn the_row_is_not_built_when_it_is_not_on_screen(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_at(cx, 1400.);
+    assert_eq!(view.read_with(cx, |v, _| v.action_row.len()), 3);
+    cx.simulate_keystrokes("ctrl-2");
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.action_row.is_empty()), "nothing to build on the calendar screen");
+    cx.simulate_keystrokes("ctrl-1");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.action_row.len()), 3);
+}
