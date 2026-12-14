@@ -493,7 +493,11 @@ impl Engine {
                     }
                     Err(e) => error!(error = %e, "could not list accounts"),
                 },
-                Command::SyncAccount(id) => self.clone().spawn_sync(id),
+                Command::SyncAccount(id) => {
+                    // Asked for by the user: Outlook calendars are read too, however recent.
+                    self.outlook_calendar_at.lock().unwrap().remove(&id);
+                    self.clone().spawn_sync(id)
+                }
                 Command::SetSyncInterval(every) => {
                     info!(interval = ?every, "sync interval changed");
                     ticker = every.filter(|d| !d.is_zero()).map(timer);
@@ -544,7 +548,7 @@ impl Engine {
                         let result = me.setup().sign_in(account, password).await;
                         match result {
                             Ok(()) => {
-                                me.pool.forget(account).await;
+                                me.forget_connections(account).await;
                                 // The watch may have given up on the old sign-in; the sync below starts a new one.
                                 me.stop_watching(account);
                                 let _ = me.events.send(Event::SignedIn { account }).await;
@@ -566,7 +570,7 @@ impl Engine {
                 }
                 Command::RemoveAccount(account) => {
                     self.stop_watching(account);
-                    self.pool.forget(account).await;
+                    self.forget_connections(account).await;
                     let ev = match self.setup().remove(account) {
                         Ok(()) => Event::AccountRemoved { account },
                         Err(e) => Event::AccountSetupFailed { account: Some(account), error: e.to_string() },
@@ -946,6 +950,13 @@ impl Engine {
         }
     }
 
+    /// Close the account's connections and forget what the engine knew about its
+    /// last sign-in (after a new sign-in or removal).
+    async fn forget_connections(&self, account: AccountId) {
+        self.pool.forget(account).await;
+        self.outlook_calendar_at.lock().unwrap().remove(&account);
+    }
+
     fn spawn_sync(self: Arc<Self>, account: AccountId) {
         if !self.running.lock().unwrap().insert(account) {
             debug!(%account, "sync already running, skipped");
@@ -972,7 +983,8 @@ impl Engine {
         let mut new_mail = Vec::new();
         let event = match self.cfg.store.get_account(account) {
             Ok(acc) => {
-                let kept = self.pool.take_for_sync(account).await;
+                let mut ticket = self.pool.take_for_sync(account).await;
+                let kept = ticket.session.take();
                 let (result, session) = sync_account_kept(
                     &self.cfg.store,
                     self.cfg.backend.as_ref(),
@@ -983,7 +995,7 @@ impl Engine {
                 )
                 .await;
                 if let Some(s) = session {
-                    self.pool.keep_for_sync(account, s).await;
+                    self.pool.keep_for_sync(account, ticket, s).await;
                 }
                 match result {
                     Ok(mut report) => {
