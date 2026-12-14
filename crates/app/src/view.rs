@@ -44,6 +44,7 @@ use crate::theme::{Theme, scaled};
 
 mod actions;
 mod invite;
+mod keys;
 mod outbox;
 mod reader;
 mod reminders;
@@ -88,7 +89,9 @@ actions!(
         SearchToList,
         ShowMail,
         ShowCalendar,
-        ShowContacts
+        ShowContacts,
+        NextUnread,
+        ShowKeys
     ]
 );
 
@@ -171,6 +174,10 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("u", ToggleRead, letters),
         KeyBinding::new("shift-u", MarkAllRead, letters),
         KeyBinding::new("f", ToggleFlag, letters),
+        KeyBinding::new("n", NextUnread, letters),
+        KeyBinding::new("shift-/", ShowKeys, letters),
+        KeyBinding::new("?", ShowKeys, letters),
+        KeyBinding::new("f1", ShowKeys, ctx),
         KeyBinding::new("ctrl-n", NewMessage, ctx),
         KeyBinding::new("ctrl-r", Reply, ctx),
         KeyBinding::new("ctrl-shift-r", ReplyAll, ctx),
@@ -384,6 +391,8 @@ pub struct MailView {
     menu: Option<ContextMenu>,
     /// The list of recent problems, opened from the status bar.
     notices_open: bool,
+    /// The list of keys (`?`) is shown.
+    keys_open: bool,
     folder_dialog: Option<Entity<FolderDialog>>,
     _folder_dialog_sub: Option<Subscription>,
     /// The database key and where it is kept; `None` in the demo.
@@ -525,6 +534,7 @@ impl MailView {
             _settings_sub: None,
             menu: None,
             notices_open: false,
+            keys_open: false,
             folder_dialog: None,
             _folder_dialog_sub: None,
             security: None,
@@ -1437,7 +1447,10 @@ impl MailView {
     }
 
     fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.take().is_some() {
+        if self.keys_open {
+            self.keys_open = false;
+            cx.notify();
+        } else if self.menu.take().is_some() {
             cx.notify();
         } else if self.move_menu {
             self.move_menu = false;
@@ -1758,6 +1771,23 @@ impl MailView {
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
         let ix = self.state.move_selection(1);
         self.after_selection(ix, cx);
+    }
+
+    /// N: the next unread message, from the top again after the last one.
+    fn next_unread(&mut self, _: &NextUnread, _: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.state.select_next_unread();
+        if ix.is_none() {
+            self.state.status = Status::Ok("No unread mail in this list".into());
+            cx.notify();
+            return;
+        }
+        self.after_selection(ix, cx);
+    }
+
+    /// ? or F1: show or hide the list of keys.
+    fn show_keys(&mut self, _: &ShowKeys, _: &mut Window, cx: &mut Context<Self>) {
+        self.keys_open = !self.keys_open;
+        cx.notify();
     }
 
     fn select_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) {
@@ -3402,6 +3432,8 @@ impl Render for MailView {
             .on_action(cx.listener(Self::toggle_activity))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::next_unread))
+            .on_action(cx.listener(Self::show_keys))
             .on_action(cx.listener(Self::select_prev))
             .on_action(cx.listener(Self::open_thread))
             .on_action(cx.listener(Self::close_thread))
@@ -3462,6 +3494,7 @@ impl Render for MailView {
             .text_color(Theme::text())
             .child(main)
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
+            .when(self.keys_open, |d| d.child(self.render_key_list(cx)))
             .when_some(self.folder_dialog.clone(), |d, dialog| {
                 d.child(
                     div()
@@ -5224,6 +5257,41 @@ mod tests {
         });
         cx.run_until_parked();
         view.read_with(cx, |v, _| assert_eq!(v.state.notices.len(), 1, "the view's own problems are listed too"));
+    }
+
+    /// Thunderbird comparison: N goes to the next unread mail, ? lists the keys.
+    #[gpui::test]
+    fn n_goes_to_the_next_unread_mail_and_question_mark_lists_the_keys(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        cx.run_until_parked();
+        let unread: Vec<usize> = view
+            .read_with(cx, |v, _| (0..v.state.messages.len()).filter(|&i| !v.state.messages[i].flags.seen).collect());
+        assert!(unread.len() >= 2, "the sample has unread mail");
+        cx.simulate_keystrokes("n");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(unread[0])));
+        cx.simulate_keystrokes("n");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(unread[1])));
+
+        assert!(cx.debug_bounds("key-list").is_none());
+        cx.simulate_keystrokes("?");
+        assert!(cx.debug_bounds("key-list").is_some(), "? opens the key list");
+        cx.simulate_keystrokes("escape");
+        assert!(cx.debug_bounds("key-list").is_none(), "Esc closes it");
+        cx.simulate_keystrokes("f1");
+        assert!(cx.debug_bounds("key-list").is_some());
+    }
+
+    /// Every key of the main window says what it does in the key list.
+    #[test]
+    fn every_key_is_in_the_key_list() {
+        let names: Vec<&str> = keys::WHAT_KEYS_DO.iter().map(|(n, _)| *n).collect();
+        for b in key_bindings() {
+            let name = keys::short_name(b.action().name());
+            assert!(names.contains(&name), "{name} has no line in WHAT_KEYS_DO");
+        }
+        let lines = keys::key_lines(&key_bindings());
+        let next = lines.iter().find(|(_, what)| *what == "next message").unwrap();
+        assert!(next.0.contains('J') || next.0.contains('j'), "{next:?}");
     }
 
     #[gpui::test]

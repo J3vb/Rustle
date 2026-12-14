@@ -753,6 +753,18 @@ impl MailState {
         Some(next)
     }
 
+    /// The next unread message below the selected one; after the last row, the
+    /// first unread one from the top. None when nothing else in the list is unread.
+    pub fn select_next_unread(&mut self) -> Option<usize> {
+        let n = self.messages.len();
+        let start = self.selected_message.map_or(0, |i| i + 1).min(n);
+        let found =
+            (start..n).chain(0..start).find(|&i| !self.messages[i].flags.seen && Some(i) != self.selected_message)?;
+        self.clear_marks();
+        self.select_message(found);
+        Some(found)
+    }
+
     pub fn select_first(&mut self) -> Option<usize> {
         self.selected_message = None;
         self.clear_marks();

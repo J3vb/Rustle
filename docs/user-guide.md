@@ -17,6 +17,8 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Key | Does |
 |---|---|
 | ↑ / ↓ (or k / j) | previous / next message |
+| N | next unread message (from the top again after the last one) |
+| ? (or F1) | show all keys; Esc closes the list |
 | Home / End | first / last message |
 | Ctrl+click, Shift+click | select several messages: Ctrl adds or removes one, Shift selects a range |
 | Shift+↑ / Shift+↓ | grow or shrink the selection |
