@@ -810,13 +810,9 @@ impl Engine {
             return;
         }
         tokio::spawn(async move {
-            match self.pool.refresh_folders(account, &folders, &self.cfg.sync_options).await {
-                Ok(report) => {
-                    for (folder, error) in &report.folder_errors {
-                        warn!(%account, %folder, %error, "folder refresh failed");
-                    }
-                }
-                Err(e) => warn!(%account, error = %e, "folder refresh failed"),
+            // A single folder that failed is logged where it happened.
+            if let Err(e) = self.pool.refresh_folders(account, &folders, &self.cfg.sync_options).await {
+                warn!(%account, error = %e, "folder refresh failed");
             }
             let _ = self.events.send(Event::FoldersRefreshed { account }).await;
         });

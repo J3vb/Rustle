@@ -127,15 +127,24 @@ pub async fn sync_folders_on(
 ) -> Result<SyncReport, EngineError> {
     let mut report = SyncReport::default();
     for id in folders {
-        let folder = store.folder(*id)?;
+        let folder = match store.folder(*id) {
+            Ok(folder) => folder,
+            // Removed here in the meantime: nothing to read, and no reason for a new connection.
+            Err(e) => {
+                warn!(folder_id = id.0, error = %e, "folder to sync is not in the store");
+                report.folder_errors.push((format!("folder {}", id.0), e.to_string()));
+                continue;
+            }
+        };
         let span = info_span!("folder", path = %folder.path);
         match sync_folder(store, session, folder.id, &folder.path, opts).instrument(span).await {
             Ok(r) => report.add_folder(&folder, r),
-            Err(e) if e.is_auth() => return Err(e),
+            Err(e) if e.is_auth() || e.connection_lost() => return Err(e),
             Err(e) => {
                 warn!(folder = %folder.path, error = %e, "folder sync failed");
+                // The server said no. Should the connection be gone all the same, say so.
                 if !session.is_alive().await {
-                    return Err(e);
+                    return Err(EngineError::Lost(e.to_string()));
                 }
                 report.folder_errors.push((folder.path.clone(), e.to_string()));
             }
@@ -334,7 +343,7 @@ pub(crate) async fn sync_folder(
                 debug!(flags = report.flag_changes, "only flags could have changed, asked for those");
                 return Ok(report);
             }
-            Err(e) if e.is_auth() => return Err(e),
+            Err(e) if e.is_auth() || e.connection_lost() => return Err(e),
             Err(e) => debug!(error = %e, "server did not answer what changed; reading the whole folder"),
         }
     }

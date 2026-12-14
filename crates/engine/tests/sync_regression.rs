@@ -905,8 +905,9 @@ async fn a_run_of_deletes_and_the_look_at_trash_after_each_use_one_connection() 
     assert_eq!(s.store.list_messages(trash, 10, 0).unwrap().len(), 3);
 }
 
-/// Review of the fix above: quick deletes overlap. The look at Trash still had the one
-/// connection when the next delete came, and that delete logged in again.
+/// Review of the fix above: quick deletes overlap. The look at Trash still had the
+/// connection when the next delete came, and that delete logged in again. Now there are
+/// two connections for an account at most, and who comes third waits.
 #[tokio::test]
 async fn deletes_that_overlap_wait_for_the_connection_and_do_not_log_in_again() {
     let s = setup();
@@ -933,9 +934,30 @@ async fn deletes_that_overlap_wait_for_the_connection_and_do_not_log_in_again() 
         }
     });
     futures::future::join_all(all).await;
-    assert_eq!(s.server.connect_count(), before + 1, "one login, however much overlaps");
+    assert_eq!(s.server.connect_count(), before + 2, "two logins at most, however much overlaps");
     pool.refresh_folders(s.account.id, &[trash], &opts).await.unwrap();
     assert_eq!(s.store.list_messages(trash, 10, 0).unwrap().len(), 4);
+}
+
+/// Review: a change counter that went down (a mailbox that was restored) made "what
+/// changed since" answer nothing, and wrong flags stayed for good.
+#[tokio::test]
+async fn a_change_counter_that_went_down_gets_a_full_look() {
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "one", "x@y.be", 1);
+    s.sync().await;
+    for seen in [true, false, true] {
+        s.server.set_flags("INBOX", uid, Flags { seen, ..Default::default() });
+        s.sync().await;
+    }
+    s.server.reset_change_counter();
+    s.server.set_flags("INBOX", uid, Flags { flagged: true, ..Default::default() });
+    s.server.take_changed_since_asks();
+    let report = s.sync().await;
+    assert_eq!(s.server.take_changed_since_asks(), 0, "the old number means nothing now");
+    assert_eq!(report.flag_changes, 1);
+    let m = s.first_inbox_message();
+    assert!(m.flags.flagged && !m.flags.seen);
 }
 
 /// Review of the fix above: a Trash folder that is gone on the server made every delete
@@ -960,6 +982,10 @@ async fn a_folder_the_server_refuses_costs_no_login_and_a_dead_connection_gets_a
     assert_eq!(report.folder_errors[0].0, "Trash");
     let report = pool.refresh_folders(s.account.id, &[trash, archive], &opts).await.unwrap();
     assert_eq!((report.folders, report.folder_errors.len()), (1, 1), "the other folder is still read");
+    // A folder that was removed here in the meantime is skipped, the rest is read.
+    let gone = rustle_domain::FolderId(9_999);
+    let report = pool.refresh_folders(s.account.id, &[gone, archive], &opts).await.unwrap();
+    assert_eq!((report.folders, report.folder_errors.len()), (1, 1));
     assert_eq!(s.server.connect_count(), before, "no new login for a folder that fails");
 
     // The server closed the connection: both folders are read over a new one.

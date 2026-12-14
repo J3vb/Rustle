@@ -35,6 +35,9 @@ pub enum EngineError {
     Auth(String),
     #[error("server: {0}")]
     Server(String),
+    /// The connection is gone or out of step: the same thing on a new connection may work.
+    #[error("server: {0}")]
+    Lost(String),
     /// Something the user can correct in the form.
     #[error("{0}")]
     Invalid(String),
@@ -46,12 +49,18 @@ impl From<rustle_protocol::ProtocolError> for EngineError {
             e if e.is_auth() => EngineError::Auth(e.to_string()),
             // Trying again will not help: the user has to change the message.
             rustle_protocol::ProtocolError::Rejected(_) => EngineError::Invalid(e.to_string()),
+            e if e.connection_lost() => EngineError::Lost(e.to_string()),
             e => EngineError::Server(e.to_string()),
         }
     }
 }
 
 impl EngineError {
+    /// The connection is gone: a new one is needed, the server did not say no.
+    pub fn connection_lost(&self) -> bool {
+        matches!(self, EngineError::Lost(_))
+    }
+
     pub fn is_auth(&self) -> bool {
         matches!(self, EngineError::Auth(_))
     }

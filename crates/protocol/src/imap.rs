@@ -66,8 +66,9 @@ impl RemoteFolderStatus {
     pub fn only_flags_since(old: &str, new: &str) -> Option<u64> {
         let (old_rest, old_modseq) = old.rsplit_once(':')?;
         let (new_rest, new_modseq) = new.rsplit_once(':')?;
-        new_modseq.parse::<u64>().ok()?;
-        (old_rest == new_rest && old_modseq != new_modseq).then(|| old_modseq.parse().ok()).flatten()
+        let (old_modseq, new_modseq) = (old_modseq.parse::<u64>().ok()?, new_modseq.parse::<u64>().ok()?);
+        // A counter that went down (the mailbox was restored or moved) says nothing: read in full.
+        (old_rest == new_rest && new_modseq > old_modseq).then_some(old_modseq)
     }
 
     /// A short text that stays the same as long as no mail came or went. With
@@ -84,6 +85,8 @@ pub struct ImapConnection {
     host: String,
     /// (MOVE, UIDPLUS, IDLE) support, asked once per connection.
     caps: Option<(bool, bool, bool)>,
+    /// The server said no to "which flags changed since": not asked again on this connection.
+    changed_since_refused: bool,
 }
 
 /// How a wait for news ([`ImapConnection::idle`]) ended.
@@ -166,7 +169,7 @@ impl ImapConnection {
                 .map_err(|(e, _)| login_error(e))?,
         };
         info!("IMAP logged in");
-        Ok(Self { session, host: server.host.clone(), caps: None })
+        Ok(Self { session, host: server.host.clone(), caps: None, changed_since_refused: false })
     }
 
     #[instrument(skip(self), fields(host = %self.host))]
@@ -281,8 +284,20 @@ impl ImapConnection {
     /// empty for every folder the change was not in.
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn fetch_flags_changed_since(&mut self, modseq: u64) -> Result<Vec<(u32, Flags)>, ProtocolError> {
+        if self.changed_since_refused {
+            return Err(ProtocolError::Unsupported("flags changed since"));
+        }
         let query = format!("(UID FLAGS) (CHANGEDSINCE {modseq})");
-        let fetches: Vec<Fetch> = self.session.uid_fetch("1:*", query).await?.try_collect().await?;
+        let asked = async { self.session.uid_fetch("1:*", query).await?.try_collect::<Vec<Fetch>>().await };
+        let fetches = match asked.await {
+            Ok(fetches) => fetches,
+            Err(e) => {
+                // A plain no is remembered, so a sync of many folders asks it once.
+                self.changed_since_refused =
+                    matches!(e, async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_));
+                return Err(e.into());
+            }
+        };
         let out: Vec<(u32, Flags)> = fetches.iter().filter_map(|f| Some((f.uid?, flags_of(f)))).collect();
         debug!(changed = out.len(), "flags changed since the last look");
         Ok(out)
@@ -352,7 +367,7 @@ impl ImapConnection {
     /// it cannot be used again, which is why this takes the connection and hands it back.
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn idle(self, max: Duration) -> Result<(Self, IdleEnd), ProtocolError> {
-        let Self { session, host, caps } = self;
+        let Self { session, host, caps, changed_since_refused } = self;
         let mut handle = session.idle();
         handle.init().await?;
         // While waiting the server is meant to be silent, far longer than in a normal command.
@@ -371,7 +386,7 @@ impl ImapConnection {
         };
         let session = handle.done().await?;
         debug!(?end, "wait for news ended");
-        Ok((Self { session, host, caps }, end))
+        Ok((Self { session, host, caps, changed_since_refused }, end))
     }
 
     /// Move messages from the selected folder to `dest`. Uses MOVE when the
@@ -502,6 +517,7 @@ mod tests {
         let since = RemoteFolderStatus::only_flags_since;
         assert_eq!(since("7:120:13:500", "7:120:13:560"), Some(500), "same mail, counter moved");
         assert_eq!(since("7:120:13:500", "7:120:13:500"), None, "nothing moved");
+        assert_eq!(since("7:120:13:500", "7:120:13:40"), None, "counter went down: a full look");
         assert_eq!(since("7:120:13:500", "7:121:14:560"), None, "new mail: a full look");
         assert_eq!(since("7:120:13:500", "7:120:12:560"), None, "mail gone: a full look");
         assert_eq!(since("8:120:13:500", "7:120:13:560"), None, "other UID validity");

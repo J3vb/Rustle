@@ -43,6 +43,10 @@ struct State {
     /// Sending takes this long.
     slow_send: Option<std::time::Duration>,
     slow_open: Option<std::time::Duration>,
+    /// The change counter a real server keeps: it only goes up. Per folder (or "" for a
+    /// counter of the whole account): what the mail looked like, and the number given then.
+    modseq_clock: u64,
+    modseq_of: BTreeMap<String, (u64, u64)>,
     web: BTreeMap<String, (String, Vec<u8>)>,
     web_fetches: u32,
     examined: Vec<String>,
@@ -380,6 +384,14 @@ impl FakeBackend {
     /// Count changes for the whole account, as Gmail does.
     pub fn with_account_wide_modseq(&self, on: bool) {
         self.state.lock().unwrap().account_wide_modseq = on;
+    }
+
+    /// Start the change counter again from zero, as after a mailbox was restored or moved.
+    pub fn reset_change_counter(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.modseq_clock = 0;
+        st.modseq_of.clear();
+        st.flags_at.clear();
     }
 
     /// Refuse the question "which flags changed since".
@@ -735,16 +747,26 @@ impl MailSession for FakeSession {
         let mut st = self.state.lock().unwrap();
         st.examined.push(path.to_string());
         if st.generation != self.generation {
-            return Err(EngineError::Server("connection closed by server".into()));
+            return Err(EngineError::Lost("connection closed by server".into()));
         }
         if st.fail_folder.as_deref() == Some(path) {
             return Err(EngineError::Server(format!("simulated failure on {path}")));
         }
         let f = st.folders.get(path).ok_or_else(|| EngineError::Server(format!("no folder {path}")))?;
-        let fingerprint = if st.account_wide_modseq {
-            st.folders.values().fold(0u64, |all, f| all.rotate_left(7) ^ fingerprint(f)) >> 1
+        let (counted, looks) = if st.account_wide_modseq {
+            (String::new(), st.folders.values().fold(0u64, |all, f| all.rotate_left(7) ^ fingerprint(f)))
         } else {
-            fingerprint(f)
+            (path.to_string(), fingerprint(f))
+        };
+        let f = f.clone();
+        let fingerprint = match st.modseq_of.get(&counted) {
+            Some((seen, modseq)) if *seen == looks => *modseq,
+            _ => {
+                st.modseq_clock += 1;
+                let now = st.modseq_clock;
+                st.modseq_of.insert(counted, (looks, now));
+                now
+            }
         };
         let status = RemoteFolderStatus {
             uid_validity: f.uid_validity,
@@ -993,7 +1015,7 @@ impl MailSession for FakeSession {
         let give_up = tokio::time::Instant::now() + max;
         loop {
             if self.state.lock().unwrap().generation != self.generation {
-                return Err(EngineError::Server("connection closed by server".into()));
+                return Err(EngineError::Lost("connection closed by server".into()));
             }
             if self.with_selected(|f| (f.uid_validity, fingerprint(f)))? != before {
                 return Ok((self, true));

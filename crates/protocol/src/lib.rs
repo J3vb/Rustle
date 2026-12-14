@@ -65,6 +65,19 @@ pub(crate) fn forbidden(who: &str, body: &str) -> ProtocolError {
 }
 
 impl ProtocolError {
+    /// The connection itself is gone or out of step (cut off, timed out): only a new one helps.
+    /// A plain "no" from the server is not this.
+    pub fn connection_lost(&self) -> bool {
+        use async_imap::error::Error as Imap;
+        matches!(
+            self,
+            ProtocolError::Connect { .. }
+                | ProtocolError::Tls(_)
+                | ProtocolError::Timeout(_)
+                | ProtocolError::Imap(Imap::Io(_) | Imap::ConnectionLost | Imap::Parse(_))
+        )
+    }
+
     /// Auth failures are worth surfacing differently: the user has to act.
     pub fn is_auth(&self) -> bool {
         matches!(self, ProtocolError::Auth(_))

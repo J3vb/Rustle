@@ -21,15 +21,15 @@ pub struct SessionPool {
     store: Store,
     backend: Arc<dyn MailBackend>,
     credentials: Arc<dyn CredentialSource>,
-    idle: Mutex<HashMap<AccountId, Box<dyn MailSession>>>,
-    /// One at a time per account: who comes second waits for the connection instead of
-    /// logging in again. A run of quick logins looks like an attack to a mail server.
-    turns: std::sync::Mutex<HashMap<AccountId, Arc<Mutex<()>>>>,
+    idle: Mutex<HashMap<AccountId, Vec<Box<dyn MailSession>>>>,
+    /// Who may use a connection now. With both in use the next one waits its turn instead
+    /// of logging in again: a run of quick logins looks like an attack to a mail server.
+    turns: std::sync::Mutex<HashMap<AccountId, Arc<tokio::sync::Semaphore>>>,
 }
 
-/// How long to wait for the account's connection before opening a second one. Long enough
-/// for a run of deletes, short enough that a big download does not hold up everything else.
-const WAIT_FOR_TURN: std::time::Duration = std::time::Duration::from_secs(4);
+/// Connections the pool keeps per account. Two, so that a slow step (a big download, the
+/// look at Trash after a delete) does not hold up the next click.
+const CONNECTIONS_PER_ACCOUNT: usize = 2;
 
 /// Which flags to change. `None` leaves a flag as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -72,7 +72,7 @@ impl SessionPool {
     }
 
     async fn checkout(&self, account: AccountId) -> Result<(Box<dyn MailSession>, bool), EngineError> {
-        if let Some(s) = self.idle.lock().await.remove(&account) {
+        if let Some(s) = self.idle.lock().await.get_mut(&account).and_then(Vec::pop) {
             return Ok((s, true));
         }
         let acc = self.store.get_account(account)?;
@@ -92,9 +92,7 @@ impl SessionPool {
     }
 
     async fn checkin(&self, account: AccountId, session: Box<dyn MailSession>) {
-        if let Some(old) = self.idle.lock().await.insert(account, session) {
-            old.logout().await;
-        }
+        self.idle.lock().await.entry(account).or_default().push(session);
     }
 
     /// Run `op` on a pooled connection. A reused connection that fails (the
@@ -103,14 +101,15 @@ impl SessionPool {
     where
         F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
     {
-        let turn = self.turns.lock().unwrap().entry(account).or_default().clone();
-        let _turn = match tokio::time::timeout(WAIT_FOR_TURN, turn.lock_owned()).await {
-            Ok(turn) => Some(turn),
-            Err(_) => {
-                debug!(%account, "the connection is busy for long, using one more");
-                None
-            }
-        };
+        let turns = self
+            .turns
+            .lock()
+            .unwrap()
+            .entry(account)
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(CONNECTIONS_PER_ACCOUNT)))
+            .clone();
+        // Never closed, so this cannot fail; the turn is given back when this function ends.
+        let _turn = turns.acquire_owned().await.ok();
         let (mut session, reused) = self.checkout(account).await?;
         match op(session.as_mut()).await {
             Ok(v) => {
@@ -150,14 +149,15 @@ impl SessionPool {
 
     /// Drop the pooled connection of one account (after sign-in or removal).
     pub async fn forget(&self, account: AccountId) {
-        if let Some(s) = self.idle.lock().await.remove(&account) {
+        let sessions = self.idle.lock().await.remove(&account).unwrap_or_default();
+        for s in sessions {
             s.logout().await;
         }
     }
 
     /// Close every pooled connection.
     pub async fn close_all(&self) {
-        let sessions: Vec<_> = self.idle.lock().await.drain().map(|(_, s)| s).collect();
+        let sessions: Vec<_> = self.idle.lock().await.drain().flat_map(|(_, s)| s).collect();
         for s in sessions {
             s.logout().await;
         }
