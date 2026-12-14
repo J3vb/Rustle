@@ -36,6 +36,15 @@ self-replace.workspace = true
 
 zeroize.workspace = true
 
+# Lock when away: time since the last key press, and whether Windows is locked.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio.workspace = true

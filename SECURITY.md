@@ -22,7 +22,8 @@ Rustle is in early alpha. Only the latest `main` gets fixes.
 
 ## What the encryption protects, and what not
 
-- Protects: a stolen or lost PC, a copied Rustle folder, a backup of it, and (with an unlock password) someone who signs in to your Windows account while Rustle is closed.
+- Protects: a stolen or lost PC, a copied Rustle folder, a backup of it, and (with an unlock password) someone who signs in to your Windows account while Rustle is closed or locked.
+- Lock when away (with an unlock password): after a set time without keyboard or mouse (15 minutes unless changed), and when Windows locks or the PC sleeps, Rustle closes the mail window and stops syncing. The database connections close, the key is wiped from memory and the unlock screen asks for the password again. That unlock screen has no "Start fresh", so someone at an unattended PC cannot reset Rustle. Notifications Windows already shows are not taken back.
 - Does not protect: malware running as you while Rustle is open and unlocked. It can read the screen and the app's memory, like with any mail program.
 - Without an unlock password, anyone who can sign in to your Windows account can open Rustle and read the mail.
 - Account passwords and sign-in tokens are in Credential Manager, not behind the unlock password. Someone who can run programs as you can use them to fetch mail from the server.

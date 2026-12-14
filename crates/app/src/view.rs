@@ -42,6 +42,7 @@ use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::state::{BodyView, ListFooter, MailState, SpamAction, Status, ThreadRow};
 use crate::theme::{Theme, scaled};
 
+mod away;
 mod invite;
 mod outbox;
 mod reader;
@@ -49,6 +50,7 @@ mod reminders;
 mod sidebar;
 mod web;
 
+pub use away::Locked;
 pub use web::WebMaker;
 
 actions!(
@@ -374,6 +376,8 @@ pub struct MailView {
     _folder_dialog_sub: Option<Subscription>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
+    /// Lock when away (main window only).
+    away: away::AwayWatch,
     password_dialog: Option<Entity<PasswordDialog>>,
     _password_dialog_sub: Option<Subscription>,
     /// The newest mail of each "new mail" notice still worth a click, by the notice's tag.
@@ -508,6 +512,7 @@ impl MailView {
             folder_dialog: None,
             _folder_dialog_sub: None,
             security: None,
+            away: Default::default(),
             password_dialog: None,
             _password_dialog_sub: None,
             noticed: HashMap::new(),
@@ -907,6 +912,10 @@ impl MailView {
             SettingsEvent::Password(ask) => {
                 this.close_settings(cx);
                 this.ask_password(*ask, cx);
+            }
+            SettingsEvent::LockNow => {
+                this.close_settings(cx);
+                this.lock_now(crate::away::Why::Asked, cx);
             }
             SettingsEvent::Close => this.close_settings(cx),
         }));
@@ -1330,8 +1339,9 @@ impl MailView {
         })
     }
 
-    pub fn use_security(&mut self, security: Option<Security>) {
+    pub fn use_security(&mut self, security: Option<Security>, cx: &mut Context<Self>) {
         self.security = security;
+        self.watch_away(cx);
     }
 
     fn ask_password(&mut self, ask: PasswordAsk, cx: &mut Context<Self>) {
@@ -1343,6 +1353,7 @@ impl MailView {
         self._password_dialog_sub = Some(cx.subscribe(&dialog, |this: &mut Self, _, ev: &PasswordDialogEvent, cx| {
             if let PasswordDialogEvent::Done(line) = ev {
                 this.state.status = Status::Ok((*line).into());
+                this.password_changed();
             }
             this.password_dialog = None;
             this._password_dialog_sub = None;
@@ -8171,5 +8182,6 @@ mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
     }
 
+    mod away;
     mod web;
 }

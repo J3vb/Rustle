@@ -7,6 +7,7 @@
 
 mod account_form;
 mod attachments;
+mod away;
 mod body_window;
 mod calendar_state;
 mod calendar_view;
@@ -57,7 +58,7 @@ use rustle_telemetry::{LogBuffer, TelemetryOptions};
 use crate::layout::LayoutFile;
 use crate::lock::{Security, UnlockEvent, UnlockMode, UnlockView};
 use crate::settings::SettingsFile;
-use crate::view::{MailView, Quit, key_bindings};
+use crate::view::{Locked, MailView, Quit, key_bindings};
 
 fn main() -> Result<()> {
     let demo = std::env::args().any(|a| a == "--demo");
@@ -185,11 +186,14 @@ fn open_main(
     engine.send(Command::SyncAll);
     let layout_file = LayoutFile(Some(paths.config_dir.join("layout.json")));
     let web_maker = web_maker(paths.data_dir.join("webview"));
-    cx.open_window(window_options("Rustle", 1280., 800., cx), |window, cx| {
+    // Only where the key is kept, never the key itself: the lock handler outlives the window.
+    let slot = security.as_ref().map(|s| s.slot.clone());
+    let paths = paths.clone();
+    cx.open_window(window_options("Rustle", 1280., 800., cx), move |window, cx| {
         let view = cx.new(|cx| {
-            let mut view = MailView::new(store, link::EngineLink::new(engine), logs, layout_file, cx);
+            let mut view = MailView::new(store, link::EngineLink::new(engine), logs.clone(), layout_file, cx);
             view.use_settings(settings_file, cx);
-            view.use_security(security);
+            view.use_security(security, cx);
             if let Some(maker) = web_maker {
                 view.use_web(maker, cx);
             }
@@ -203,6 +207,16 @@ fn open_main(
             let _ = main.update(cx, |view, cx| view.close_readers(cx));
             true
         });
+        if let Some(slot) = slot {
+            let handle = window.window_handle();
+            cx.subscribe(&view, move |_, Locked(why), cx| {
+                tracing::info!(?why, "locked; asking for the unlock password again");
+                // The unlock window opens first, so the app is never without a window.
+                open_unlock(UnlockMode::Away, slot.clone(), paths.clone(), logs.clone(), cx);
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            })
+            .detach();
+        }
         view
     })
     .detach_and_log_err(cx);

@@ -1,0 +1,148 @@
+//! Lock when away (see `view/away.rs` and `crate::away`).
+
+use std::time::{Duration, Instant};
+
+use rustle_storage::{KeySlot, MemorySlot, Vault};
+
+use super::*;
+use crate::away::{CHECK_EVERY, Why};
+use crate::lock::Security;
+use crate::view::Locked;
+
+/// A key with an unlock password set (made up each run), as the app has after unlocking.
+fn security_with_password() -> Security {
+    let slot: Arc<dyn KeySlot> = Arc::new(MemorySlot::default());
+    let key = Vault::new(&*slot).open_without_password().unwrap().unwrap();
+    let password = format!("{:?}", Instant::now()) + "-made-up";
+    Vault::new(&*slot).set_password(&key, &password).unwrap();
+    Security { slot, key }
+}
+
+fn security_without_password() -> Security {
+    let slot: Arc<dyn KeySlot> = Arc::new(MemorySlot::default());
+    let key = Vault::new(&*slot).open_without_password().unwrap().unwrap();
+    Security { slot, key }
+}
+
+/// Every lock the main window asks for.
+fn locks(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Rc<RefCell<Vec<Why>>> {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let into = seen.clone();
+    cx.update(|_, cx| cx.subscribe(view, move |_, Locked(why), _| into.borrow_mut().push(*why)).detach());
+    seen
+}
+
+#[gpui::test]
+fn lock_now_keeps_the_draft_closes_the_mail_windows_and_lets_go_of_the_view(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail_and_trash());
+    view.update(cx, |v, cx| v.use_security(Some(security_with_password()), cx));
+    let locked = locks(&view, cx);
+
+    // A mail in its own window, and a mail being written.
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    view.read_with(cx, |v, _| v.state.store().save_body(first, RAW_WITH_ATTACHMENT).unwrap());
+    double_click(cx, "message-0");
+    assert_eq!(cx.windows().len(), 2);
+    let drafts_before = view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap().len());
+    cx.simulate_keystrokes("ctrl-n");
+    assert!(compose_of(&view, cx).is_some());
+    cx.simulate_input("someone@example.net");
+    cx.run_until_parked();
+
+    // Settings > Lock now.
+    cx.simulate_keystrokes("ctrl-,");
+    cx.run_until_parked();
+    pick(cx, "lock-now");
+    cx.run_until_parked();
+
+    assert_eq!(*locked.borrow(), vec![Why::Asked]);
+    let drafts = view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap().len());
+    assert_eq!(drafts, drafts_before + 1, "what was being written is kept as a draft");
+    assert!(view.read_with(cx, |v, _| v.reader_windows().is_empty()));
+    assert_eq!(cx.windows().len(), 1, "the one-mail window is closed");
+
+    // A second lock (a later timer tick) does nothing.
+    view.update(cx, |v, cx| v.lock_now(Why::Idle, cx));
+    cx.run_until_parked();
+    assert_eq!(locked.borrow().len(), 1);
+
+    // main.rs then closes the window. Nothing may keep the view (and its store and key) alive.
+    let weak = view.downgrade();
+    drop(view);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(weak.upgrade().is_none(), "the mail view, with the store and the key, is gone");
+}
+
+#[gpui::test]
+fn locks_after_the_idle_time(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.settings.lock_after_minutes = 5;
+        v.use_security(Some(security_with_password()), cx);
+    });
+    let locked = locks(&view, cx);
+
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+    assert!(locked.borrow().is_empty(), "just used");
+
+    view.update(cx, |v, _| v.away.away.last_key = Instant::now() - Duration::from_secs(5 * 60 + 1));
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+    assert_eq!(*locked.borrow(), vec![Why::Idle]);
+}
+
+/// Without an unlock password the key opens by itself: there is nothing to lock with.
+#[gpui::test]
+fn without_a_password_nothing_locks_and_settings_does_not_offer_it(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.settings.lock_after_minutes = 5;
+        v.use_security(Some(security_without_password()), cx);
+        v.away.away.last_key = Instant::now() - Duration::from_secs(3600);
+    });
+    let locked = locks(&view, cx);
+    cx.executor().advance_clock(CHECK_EVERY * 3);
+    cx.run_until_parked();
+    view.update(cx, |v, cx| v.lock_now(Why::Asked, cx));
+    cx.run_until_parked();
+    assert!(locked.borrow().is_empty());
+
+    cx.simulate_keystrokes("ctrl-,");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("password-set").is_some());
+    assert!(cx.debug_bounds("lock-now").is_none());
+    assert!(cx.debug_bounds("lock-after-15").is_none());
+}
+
+/// Setting a password in Settings turns locking on at once, without a restart.
+#[gpui::test]
+fn a_password_set_later_turns_locking_on(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    let security = security_without_password();
+    view.update(cx, |v, cx| v.use_security(Some(security.clone()), cx));
+    let password = format!("{:?}", Instant::now()) + "-made-up";
+    Vault::new(&*security.slot).set_password(&security.key, &password).unwrap();
+    view.update(cx, |v, _| v.password_changed());
+    let locked = locks(&view, cx);
+    view.update(cx, |v, cx| v.lock_now(Why::Asked, cx));
+    cx.run_until_parked();
+    assert_eq!(*locked.borrow(), vec![Why::Asked]);
+}
+
+/// The settings row: how long, Windows lock and sleep, and Lock now.
+#[gpui::test]
+fn settings_change_the_lock_time_and_the_windows_switch(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| v.use_security(Some(security_with_password()), cx));
+    cx.simulate_keystrokes("ctrl-,");
+    cx.run_until_parked();
+    pick(cx, "lock-after-60");
+    pick(cx, "lock-with-windows");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.settings.lock_after_minutes, 60);
+        assert!(!v.settings.lock_with_windows);
+    });
+}

@@ -32,6 +32,17 @@ impl EngineLink {
         }
     }
 
+    /// Let go of the engine and stop it on its own thread: stopping waits for a message that is
+    /// going out and for the servers to say goodbye, and the window must not wait for that.
+    /// The engine's database connection, and with it the key, closes when it has stopped.
+    pub fn stop_in_background(&mut self) {
+        let Some(handle) = self.handle.take() else { return };
+        let stopper = std::thread::Builder::new().name("engine-stop".into()).spawn(move || drop(handle));
+        if let Err(e) = stopper {
+            tracing::warn!(error = %e, "could not start a thread to stop the engine; stopping it here");
+        }
+    }
+
     pub fn events(&self) -> Receiver<Event> {
         self.events.clone()
     }

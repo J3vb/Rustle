@@ -5870,6 +5870,7 @@ dependencies = [
  "tracing",
  "unicode-segmentation",
  "usvg",
+ "windows-sys 0.61.2",
  "winresource",
  "zeroize",
 ]

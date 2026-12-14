@@ -116,6 +116,10 @@ pub fn start_fresh(db: &Path, slot: &dyn KeySlot) -> anyhow::Result<DbKey> {
 pub enum UnlockMode {
     /// A password is set: ask for it.
     Password,
+    /// Rustle locked itself while it was open (see `crate::away`). Asks for the password, and
+    /// offers no "Start fresh": someone at an unattended PC must not be able to reset Rustle.
+    /// Who forgot the password can still start fresh after closing and opening Rustle.
+    Away,
     /// The saved key does not open the database (Windows lost it, or it was copied
     /// from another PC). Only starting fresh helps.
     KeyLost,
@@ -145,9 +149,13 @@ impl UnlockView {
         Self { mode, slot, db, password, focus: cx.focus_handle(), problem: None, busy: false, confirm_fresh: false }
     }
 
+    fn asks_password(&self) -> bool {
+        self.mode != UnlockMode::KeyLost
+    }
+
     pub fn first_field(&self, cx: &App) -> FocusHandle {
         match self.mode {
-            UnlockMode::Password => self.password.read(cx).focus_handle(cx),
+            UnlockMode::Password | UnlockMode::Away => self.password.read(cx).focus_handle(cx),
             UnlockMode::KeyLost => self.focus.clone(),
         }
     }
@@ -189,6 +197,9 @@ impl UnlockView {
     }
 
     fn start_fresh(&mut self, cx: &mut Context<Self>) {
+        if self.mode == UnlockMode::Away {
+            return;
+        }
         if !self.confirm_fresh {
             self.confirm_fresh = true;
             cx.notify();
@@ -209,6 +220,9 @@ impl Render for UnlockView {
         let (title, text) = match self.mode {
             UnlockMode::Password => {
                 ("Rustle is locked", "Your mail on this PC is encrypted. Type your unlock password to open it.")
+            }
+            UnlockMode::Away => {
+                ("Rustle is locked", "Rustle locked itself while you were away. Type your unlock password to go on.")
             }
             UnlockMode::KeyLost => (
                 "Rustle cannot open your mail",
@@ -248,11 +262,11 @@ impl Render for UnlockView {
                     .text_sm()
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child(title))
                     .child(div().child(text))
-                    .when(self.mode == UnlockMode::Password, |d| d.child(self.password.clone()))
+                    .when(self.asks_password(), |d| d.child(self.password.clone()))
                     .when_some(self.problem.clone(), |d, p| {
                         d.child(div().debug_selector(|| "unlock-problem".into()).text_color(Theme::error()).child(p))
                     })
-                    .when(self.mode == UnlockMode::Password, |d| {
+                    .when(self.asks_password(), |d| {
                         d.child(
                             div().flex().justify_end().child(
                                 button("unlock-ok", if self.busy { "Unlocking…" } else { "Unlock" }, true)
@@ -260,23 +274,25 @@ impl Render for UnlockView {
                             ),
                         )
                     })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(Theme::border())
-                            .text_xs()
-                            .child(div().text_color(Theme::muted()).child(fresh_text))
-                            .child(
-                                div().flex().child(
-                                    button("unlock-fresh", "Start fresh", false)
-                                        .on_click(cx.listener(|t, _, _, cx| t.start_fresh(cx))),
+                    .when(self.mode != UnlockMode::Away, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(Theme::border())
+                                .text_xs()
+                                .child(div().text_color(Theme::muted()).child(fresh_text))
+                                .child(
+                                    div().flex().child(
+                                        button("unlock-fresh", "Start fresh", false)
+                                            .on_click(cx.listener(|t, _, _, cx| t.start_fresh(cx))),
+                                    ),
                                 ),
-                            ),
-                    ),
+                        )
+                    }),
             )
     }
 }
