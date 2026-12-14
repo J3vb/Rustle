@@ -1,0 +1,146 @@
+//! Where the main window was and how big it was, so it opens there again.
+//!
+//! Saved in `layout.json`. A place that no longer fits a screen (a monitor was
+//! unplugged, the resolution went down) is not used: the window then opens in
+//! the middle of the main screen.
+
+use gpui::{Bounds, Pixels, WindowBounds, point, px, size};
+use serde::{Deserialize, Serialize};
+
+pub const MIN_W: f32 = 640.0;
+pub const MIN_H: f32 = 420.0;
+/// This much of the window's top edge must be on a screen, so it can be dragged.
+const GRIP_W: f32 = 120.0;
+const GRIP_H: f32 = 32.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowPlace {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub maximized: bool,
+}
+
+impl WindowPlace {
+    /// Full screen is kept as maximized: opening in full screen surprises people.
+    pub fn from_bounds(bounds: WindowBounds) -> Option<Self> {
+        let (b, maximized) = match bounds {
+            WindowBounds::Windowed(b) => (b, false),
+            WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
+        };
+        let place = Self {
+            x: f32::from(b.origin.x),
+            y: f32::from(b.origin.y),
+            w: f32::from(b.size.width),
+            h: f32::from(b.size.height),
+            maximized,
+        };
+        place.is_sane().then_some(place)
+    }
+
+    fn is_sane(&self) -> bool {
+        [self.x, self.y, self.w, self.h].iter().all(|v| v.is_finite()) && self.w >= 1.0 && self.h >= 1.0
+    }
+
+    /// The bounds to open with on these screens, or `None` when the place is off every screen.
+    pub fn to_bounds(self, screens: &[Bounds<Pixels>]) -> Option<WindowBounds> {
+        if !self.is_sane() {
+            return None;
+        }
+        let screen = screens.iter().find(|s| self.grip_on(s))?;
+        let max_w = f32::from(screen.size.width).max(MIN_W);
+        let max_h = f32::from(screen.size.height).max(MIN_H);
+        let b = Bounds {
+            origin: point(px(self.x), px(self.y)),
+            size: size(px(self.w.clamp(MIN_W, max_w)), px(self.h.clamp(MIN_H, max_h))),
+        };
+        Some(if self.maximized { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) })
+    }
+
+    fn grip_on(&self, s: &Bounds<Pixels>) -> bool {
+        let (sx, sy) = (f32::from(s.origin.x), f32::from(s.origin.y));
+        let (sw, sh) = (f32::from(s.size.width), f32::from(s.size.height));
+        let left = self.x.max(sx);
+        let right = (self.x + self.w).min(sx + sw);
+        let top_ok = self.y >= sy && self.y + GRIP_H <= sy + sh;
+        top_ok && right - left >= GRIP_W.min(self.w)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn screen(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds { origin: point(px(x), px(y)), size: size(px(w), px(h)) }
+    }
+
+    fn place(x: f32, y: f32, w: f32, h: f32) -> WindowPlace {
+        WindowPlace { x, y, w, h, maximized: false }
+    }
+
+    #[test]
+    fn a_window_on_the_screen_opens_where_it_was() {
+        let p = place(100.0, 80.0, 1200.0, 760.0);
+        let WindowBounds::Windowed(b) = p.to_bounds(&[screen(0.0, 0.0, 1920.0, 1080.0)]).unwrap() else { panic!() };
+        assert_eq!((f32::from(b.origin.x), f32::from(b.origin.y)), (100.0, 80.0));
+        assert_eq!((f32::from(b.size.width), f32::from(b.size.height)), (1200.0, 760.0));
+    }
+
+    #[test]
+    fn maximized_stays_maximized_with_its_normal_size() {
+        let p = WindowPlace { maximized: true, ..place(10.0, 10.0, 1000.0, 700.0) };
+        let b = p.to_bounds(&[screen(0.0, 0.0, 1920.0, 1080.0)]).unwrap();
+        assert!(matches!(b, WindowBounds::Maximized(_)));
+        let again = WindowPlace::from_bounds(b).unwrap();
+        assert_eq!(again, p);
+    }
+
+    #[test]
+    fn full_screen_is_remembered_as_maximized() {
+        let b = WindowBounds::Fullscreen(screen(0.0, 0.0, 900.0, 600.0));
+        assert!(WindowPlace::from_bounds(b).unwrap().maximized);
+    }
+
+    /// A second monitor that is unplugged must not leave the window where nobody can see it.
+    #[test]
+    fn a_place_on_a_screen_that_is_gone_is_not_used() {
+        let on_second = place(2100.0, 100.0, 1000.0, 700.0);
+        let both = [screen(0.0, 0.0, 1920.0, 1080.0), screen(1920.0, 0.0, 1920.0, 1080.0)];
+        assert!(on_second.to_bounds(&both).is_some());
+        assert!(on_second.to_bounds(&both[..1]).is_none());
+        assert!(on_second.to_bounds(&[]).is_none());
+    }
+
+    #[test]
+    fn the_title_bar_must_be_on_a_screen() {
+        let s = [screen(0.0, 0.0, 1920.0, 1080.0)];
+        assert!(place(100.0, -200.0, 1000.0, 700.0).to_bounds(&s).is_none(), "title above the screen");
+        assert!(place(100.0, 1070.0, 1000.0, 700.0).to_bounds(&s).is_none(), "title below the screen");
+        assert!(place(1850.0, 100.0, 1000.0, 700.0).to_bounds(&s).is_none(), "only 70 px on the screen");
+        assert!(place(1700.0, 100.0, 1000.0, 700.0).to_bounds(&s).is_some(), "220 px is enough to drag it back");
+    }
+
+    #[test]
+    fn size_is_kept_between_the_minimum_and_the_screen() {
+        let s = [screen(0.0, 0.0, 1366.0, 768.0)];
+        let WindowBounds::Windowed(b) = place(0.0, 0.0, 3000.0, 2000.0).to_bounds(&s).unwrap() else { panic!() };
+        assert_eq!((f32::from(b.size.width), f32::from(b.size.height)), (1366.0, 768.0));
+        let WindowBounds::Windowed(b) = place(0.0, 0.0, 50.0, 20.0).to_bounds(&s).unwrap() else { panic!() };
+        assert_eq!((f32::from(b.size.width), f32::from(b.size.height)), (MIN_W, MIN_H));
+    }
+
+    #[test]
+    fn broken_numbers_are_not_used() {
+        assert!(place(f32::NAN, 0.0, 800.0, 600.0).to_bounds(&[screen(0.0, 0.0, 1920.0, 1080.0)]).is_none());
+        assert!(WindowPlace::from_bounds(WindowBounds::Windowed(screen(0.0, 0.0, 0.0, 0.0))).is_none());
+    }
+
+    #[test]
+    fn saves_and_reads_back_as_json() {
+        let p = WindowPlace { maximized: true, ..place(-1280.0, 40.0, 1100.0, 720.0) };
+        let text = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<WindowPlace>(&text).unwrap(), p);
+    }
+}

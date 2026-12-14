@@ -48,6 +48,7 @@ mod reader;
 mod reminders;
 mod sidebar;
 mod web;
+mod window_place;
 
 pub use web::WebMaker;
 
@@ -558,6 +559,7 @@ impl MailView {
             loop {
                 cx.background_executor().timer(Duration::from_millis(400)).await;
                 let alive = this.update(cx, |view, cx| {
+                    view.note_open_folder();
                     if view.layout_dirty {
                         view.layout_dirty = false;
                         if let Some(path) = &view.layout_file.0 {
@@ -8172,4 +8174,5 @@ mod tests {
     }
 
     mod web;
+    mod window_place;
 }

@@ -36,6 +36,7 @@ mod state;
 mod textarea;
 mod theme;
 mod view;
+mod window_place;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,10 +55,11 @@ use rustle_storage::paths::AppPaths;
 use rustle_storage::{DbKey, KeySlot, Store, StoreError, Vault};
 use rustle_telemetry::{LogBuffer, TelemetryOptions};
 
-use crate::layout::LayoutFile;
+use crate::layout::{Layout, LayoutFile};
 use crate::lock::{Security, UnlockEvent, UnlockMode, UnlockView};
 use crate::settings::SettingsFile;
 use crate::view::{MailView, Quit, key_bindings};
+use crate::window_place::WindowPlace;
 
 fn main() -> Result<()> {
     let demo = std::env::args().any(|a| a == "--demo");
@@ -129,8 +131,17 @@ fn is_wrong_key(e: &anyhow::Error) -> bool {
 }
 
 fn window_options(title: &str, w: f32, h: f32, cx: &App) -> WindowOptions {
+    placed_window_options(title, w, h, None, cx)
+}
+
+/// Opens at `place` when it is still on a screen, else in the middle of the main screen.
+fn placed_window_options(title: &str, w: f32, h: f32, place: Option<WindowPlace>, cx: &App) -> WindowOptions {
+    let screens: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
+    let bounds = place
+        .and_then(|p| p.to_bounds(&screens))
+        .unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx)));
     WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))),
+        window_bounds: Some(bounds),
         titlebar: Some(TitlebarOptions { title: Some(title.to_string().into()), ..Default::default() }),
         ..Default::default()
     }
@@ -185,7 +196,8 @@ fn open_main(
     engine.send(Command::SyncAll);
     let layout_file = LayoutFile(Some(paths.config_dir.join("layout.json")));
     let web_maker = web_maker(paths.data_dir.join("webview"));
-    cx.open_window(window_options("Rustle", 1280., 800., cx), |window, cx| {
+    let place = layout_file.0.as_deref().map(Layout::load).and_then(|l| l.window);
+    cx.open_window(placed_window_options("Rustle", 1280., 800., place, cx), |window, cx| {
         let view = cx.new(|cx| {
             let mut view = MailView::new(store, link::EngineLink::new(engine), logs, layout_file, cx);
             view.use_settings(settings_file, cx);
@@ -193,6 +205,8 @@ fn open_main(
             if let Some(maker) = web_maker {
                 view.use_web(maker, cx);
             }
+            view.open_last_folder();
+            view.remember_window_place(window, cx);
             view
         });
         window.focus(&view.read(cx).focus_handle_clone(), cx);

@@ -1,0 +1,73 @@
+//! The main window opens on the folder that was open, and its place is saved (see `view/window_place.rs`).
+
+use super::*;
+use crate::layout::FolderKey;
+use crate::window_place::WindowPlace;
+
+fn open_path(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Option<String> {
+    view.read_with(cx, |v, _| v.state.selected_folder.and_then(|id| v.state.folder(id)).map(|f| f.path.clone()))
+}
+
+fn saved_after_a_moment(file: &std::path::Path, cx: &mut VisualTestContext) -> Layout {
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    Layout::load(file)
+}
+
+/// Thunderbird comparison, Dec 2026: Rustle always started on the Inbox of the first account.
+#[gpui::test]
+fn the_folder_that_was_open_opens_again_after_a_restart(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("layout.json");
+    let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
+    click(cx, "folder-Sent");
+    assert_eq!(open_path(&view, cx).as_deref(), Some("Sent"));
+    let saved = saved_after_a_moment(&file, cx).last_folder;
+    assert_eq!(saved, Some(FolderKey { account: "me@example.com".into(), path: "Sent".into() }));
+
+    let store = store_with_folder_tree();
+    let (link, _rec) = EngineLink::recording();
+    let again = cx.update(|_, cx| {
+        cx.new(|cx| {
+            let mut v = MailView::new(store, link, LogBuffer::new(50), LayoutFile(Some(file.clone())), cx);
+            v.open_last_folder();
+            v
+        })
+    });
+    assert_eq!(open_path(&again, cx).as_deref(), Some("Sent"));
+}
+
+#[gpui::test]
+fn a_folder_that_is_gone_leaves_the_inbox_open(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("layout.json");
+    let layout = Layout {
+        last_folder: Some(FolderKey { account: "me@example.com".into(), path: "Old projects".into() }),
+        ..Layout::default()
+    };
+    layout.save(&file);
+    let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file)));
+    view.update(cx, |v, _| v.open_last_folder());
+    assert_eq!(open_path(&view, cx).as_deref(), Some("INBOX"));
+}
+
+#[gpui::test]
+fn a_moved_window_is_written_down(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("layout.json");
+    let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
+    let place = WindowPlace { x: 40.0, y: 30.0, w: 1100.0, h: 700.0, maximized: true };
+    view.update(cx, |v, _| {
+        v.window_moved(None);
+        v.window_moved(Some(place));
+    });
+    assert_eq!(saved_after_a_moment(&file, cx).window, Some(place));
+}
+
+#[gpui::test]
+fn without_a_layout_file_no_folder_is_written_down(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(None));
+    click(cx, "folder-Sent");
+    view.update(cx, |v, _| v.note_open_folder());
+    view.read_with(cx, |v, _| assert!(v.layout.last_folder.is_none()));
+}
