@@ -95,7 +95,9 @@ pub fn mailto(address: &str) -> Option<MailtoParts> {
     let plain = to.split('@').count() == 2
         && !to.starts_with('@')
         && !to.ends_with('@')
-        && !to.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, ',' | ';' | '<' | '>' | '"'));
+        && !to
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || hides(c) || matches!(c, ',' | ';' | '<' | '>' | '"'));
     if !plain {
         return None;
     }
@@ -104,7 +106,7 @@ pub fn mailto(address: &str) -> Option<MailtoParts> {
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         let value = decode(value).unwrap_or_default();
-        let value: String = value.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+        let value: String = value.chars().filter(|c| *c == '\n' || !(c.is_control() || hides(*c))).collect();
         if key.eq_ignore_ascii_case("subject") {
             subject = value.replace('\n', " ");
         } else if key.eq_ignore_ascii_case("body") {
@@ -115,6 +117,12 @@ pub fn mailto(address: &str) -> Option<MailtoParts> {
         subject = "unsubscribe".into();
     }
     Some(MailtoParts { to, subject, body })
+}
+
+/// Characters that change how text around them reads (direction marks, invisible
+/// spaces): with them a card could show another address or subject than is sent.
+fn hides(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
 }
 
 fn decode(text: &str) -> Option<String> {
@@ -230,6 +238,9 @@ mod tests {
         for no in ["mailto:", "mailto:a@b.example,c@d.example", "mailto:nobody", "mailto:%zz", "https://x.example"] {
             assert_eq!(mailto(no), None, "{no}");
         }
+        assert_eq!(mailto("mailto:moc.evil%E2%80%AE@shop.example"), None, "direction marks in the address");
+        let turned = mailto("mailto:a@b.example?subject=Stop%E2%80%AEtxt.exe").unwrap();
+        assert_eq!(turned.subject, "Stoptxt.exe");
         let odd = mailto("mailto:a@b.example?subject=x%0D%0ABcc:%20evil@x.example").unwrap();
         assert!(!odd.subject.contains('\r') && !odd.subject.contains('\n'), "{:?}", odd.subject);
     }
