@@ -43,6 +43,10 @@ struct State {
     /// Sending takes this long.
     slow_send: Option<std::time::Duration>,
     slow_open: Option<std::time::Duration>,
+    /// A closed connection answers with a plain error, as a broken line can.
+    quiet_death: bool,
+    open_connections: u32,
+    alive_asks: u32,
     /// The change counter a real server keeps: it only goes up. Per folder (or "" for a
     /// counter of the whole account): what the mail looked like, and the number given then.
     modseq_clock: u64,
@@ -438,6 +442,23 @@ impl FakeBackend {
         self.state.lock().unwrap().generation += 1;
     }
 
+    /// Like [`Self::drop_connections`], but what fails does not say the connection is gone.
+    pub fn drop_connections_quietly(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.generation += 1;
+        st.quiet_death = true;
+    }
+
+    /// Connections that were opened and not closed or dropped yet.
+    pub fn open_connections(&self) -> u32 {
+        self.state.lock().unwrap().open_connections
+    }
+
+    /// How often a connection was asked "are you there". Taking the number sets it to zero.
+    pub fn take_alive_asks(&self) -> u32 {
+        std::mem::take(&mut self.state.lock().unwrap().alive_asks)
+    }
+
     /// Every folder a sync looked at, in order. Taking it clears the list.
     pub fn take_examined(&self) -> Vec<String> {
         std::mem::take(&mut self.state.lock().unwrap().examined)
@@ -541,6 +562,7 @@ impl MailBackend for FakeBackend {
     async fn connect(&self, _account: &Account, _creds: &Credentials) -> Result<Box<dyn MailSession>, EngineError> {
         let mut st = self.state.lock().unwrap();
         st.connects += 1;
+        st.open_connections += 1;
         if st.panic_on_connect {
             drop(st);
             panic!("fake server: crash on connect");
@@ -747,7 +769,11 @@ impl MailSession for FakeSession {
         let mut st = self.state.lock().unwrap();
         st.examined.push(path.to_string());
         if st.generation != self.generation {
-            return Err(EngineError::Lost("connection closed by server".into()));
+            return Err(if st.quiet_death {
+                EngineError::Server("simulated broken line".into())
+            } else {
+                EngineError::Lost("connection closed by server".into())
+            });
         }
         if st.fail_folder.as_deref() == Some(path) {
             return Err(EngineError::Server(format!("simulated failure on {path}")));
@@ -1001,7 +1027,9 @@ impl MailSession for FakeSession {
     }
 
     async fn is_alive(&mut self) -> bool {
-        self.state.lock().unwrap().generation == self.generation
+        let mut st = self.state.lock().unwrap();
+        st.alive_asks += 1;
+        st.generation == self.generation
     }
 
     async fn can_idle(&mut self) -> Result<bool, EngineError> {
@@ -1028,6 +1056,13 @@ impl MailSession for FakeSession {
     }
 
     async fn logout(self: Box<Self>) {}
+}
+
+impl Drop for FakeSession {
+    fn drop(&mut self) {
+        let mut st = self.state.lock().unwrap();
+        st.open_connections = st.open_connections.saturating_sub(1);
+    }
 }
 
 /// Counts a wait for news as "going on" until it ends, also when its task is stopped halfway.

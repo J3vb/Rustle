@@ -21,17 +21,32 @@ pub struct SessionPool {
     store: Store,
     backend: Arc<dyn MailBackend>,
     credentials: Arc<dyn CredentialSource>,
-    idle: Mutex<HashMap<AccountId, Vec<Box<dyn MailSession>>>>,
+    waiting: Mutex<Waiting>,
     /// Who may use a connection now. With both in use the next one waits its turn instead
     /// of logging in again: a run of quick logins looks like an attack to a mail server.
     turns: std::sync::Mutex<HashMap<AccountId, Arc<tokio::sync::Semaphore>>>,
-    /// Counts [`Self::forget`] per account, so a connection that was in use then is not kept.
-    forgotten: std::sync::Mutex<HashMap<AccountId, u64>>,
+}
+
+/// The connections nobody uses right now.
+#[derive(Default)]
+struct Waiting {
+    idle: HashMap<AccountId, Vec<Pooled>>,
+    /// Counts [`SessionPool::forget`] per account, so a connection that was in use then is not kept.
+    forgotten: HashMap<AccountId, u64>,
+}
+
+struct Pooled {
+    session: Box<dyn MailSession>,
+    since: tokio::time::Instant,
 }
 
 /// Connections the pool keeps per account. Two, so that a slow step (a big download, the
 /// look at Trash after a delete) does not hold up the next click.
-const CONNECTIONS_PER_ACCOUNT: usize = 2;
+const CONNECTIONS_PER_ACCOUNT: u32 = 2;
+
+/// A connection that sat unused for longer is asked "are you there" before it is used.
+/// After the computer slept, a dead one would otherwise hold up a click until it times out.
+const QUIET_BEFORE_ASKING: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Which flags to change. `None` leaves a flag as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,21 +85,26 @@ impl FlagChange {
 
 impl SessionPool {
     pub fn new(store: Store, backend: Arc<dyn MailBackend>, credentials: Arc<dyn CredentialSource>) -> Self {
-        Self {
-            store,
-            backend,
-            credentials,
-            idle: Mutex::new(HashMap::new()),
-            turns: Default::default(),
-            forgotten: Default::default(),
-        }
+        Self { store, backend, credentials, waiting: Default::default(), turns: Default::default() }
     }
 
-    async fn checkout(&self, account: AccountId) -> Result<(Box<dyn MailSession>, bool), EngineError> {
-        if let Some(s) = self.idle.lock().await.get_mut(&account).and_then(Vec::pop) {
-            return Ok((s, true));
+    /// A connection for this account: one from the pool, or a new login. Also says whether
+    /// it was used before, and how often the account was forgotten when it was taken.
+    async fn checkout(&self, account: AccountId) -> Result<(Box<dyn MailSession>, bool, u64), EngineError> {
+        loop {
+            let (pooled, taken_at) = {
+                let mut waiting = self.waiting.lock().await;
+                let taken_at = waiting.forgotten.get(&account).copied().unwrap_or(0);
+                (waiting.idle.get_mut(&account).and_then(Vec::pop), taken_at)
+            };
+            let Some(Pooled { mut session, since }) = pooled else {
+                return Ok((self.connect_fresh(account).await?, false, taken_at));
+            };
+            if since.elapsed() < QUIET_BEFORE_ASKING || session.is_alive().await {
+                return Ok((session, true, taken_at));
+            }
+            debug!(%account, "a pooled connection was closed while it waited");
         }
-        Ok((self.connect_fresh(account).await?, false))
     }
 
     /// Log in anew, whatever is waiting in the pool.
@@ -105,24 +125,23 @@ impl SessionPool {
         }
     }
 
-    /// How often the account's connections were thrown away ([`Self::forget`]).
-    fn times_forgotten(&self, account: AccountId) -> u64 {
-        self.forgotten.lock().unwrap().get(&account).copied().unwrap_or(0)
-    }
-
     /// Put a connection back for the next user. One from before a `forget` (the account
     /// signed in again or was removed meanwhile) is logged out instead.
     async fn checkin(&self, account: AccountId, session: Box<dyn MailSession>, taken_at: u64) {
-        if self.times_forgotten(account) != taken_at {
-            debug!(%account, "connection from before a new sign-in, logged out");
-            session.logout().await;
-            return;
+        {
+            let mut waiting = self.waiting.lock().await;
+            if waiting.forgotten.get(&account).copied().unwrap_or(0) == taken_at {
+                let since = tokio::time::Instant::now();
+                waiting.idle.entry(account).or_default().push(Pooled { session, since });
+                return;
+            }
         }
-        self.idle.lock().await.entry(account).or_default().push(session);
+        debug!(%account, "connection from before a new sign-in, logged out");
+        session.logout().await;
     }
 
-    /// Run `op` on a pooled connection. A reused connection that fails (the
-    /// server may have closed it) is replaced once with a fresh one.
+    /// Run `op` on a pooled connection. A reused connection that turns out to be gone
+    /// (the server may have closed it) is replaced once with a fresh one.
     ///
     /// With both connections of the account in use this waits for one. That wait ends: a
     /// read or write that makes no progress fails after the connection's time limit
@@ -131,34 +150,70 @@ impl SessionPool {
     where
         F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
     {
+        self.run_with(account, 1, op).await
+    }
+
+    /// Like [`Self::run`], with no other connection of the account open meanwhile. For
+    /// removing or renaming a folder: a server can refuse that while another connection
+    /// still has the folder open.
+    async fn run_alone<T, F>(&self, account: AccountId, op: F) -> Result<T, EngineError>
+    where
+        F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
+    {
+        self.run_with(account, CONNECTIONS_PER_ACCOUNT, op).await
+    }
+
+    async fn run_with<T, F>(&self, account: AccountId, turns_needed: u32, op: F) -> Result<T, EngineError>
+    where
+        F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
+    {
         let turns = self
             .turns
             .lock()
             .unwrap()
             .entry(account)
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(CONNECTIONS_PER_ACCOUNT)))
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(CONNECTIONS_PER_ACCOUNT as usize)))
             .clone();
-        // Never closed, so this cannot fail; the turn is given back when this function ends.
-        let _turn = turns.acquire_owned().await.ok();
-        let taken_at = self.times_forgotten(account);
-        let (mut session, reused) = self.checkout(account).await?;
-        match op(session.as_mut()).await {
+        // Never closed, so this cannot fail; the turns are given back when this function ends.
+        let _turns = turns.acquire_many_owned(turns_needed).await.ok();
+        let (mut session, reused, taken_at) = self.checkout(account).await?;
+        if turns_needed == CONNECTIONS_PER_ACCOUNT {
+            // Every turn is ours, so what still waits in the pool is all there is: close it.
+            let others = self.waiting.lock().await.idle.remove(&account).unwrap_or_default();
+            for other in others {
+                other.session.logout().await;
+            }
+        }
+        let error = match op(session.as_mut()).await {
             Ok(v) => {
                 self.checkin(account, session, taken_at).await;
-                Ok(v)
+                return Ok(v);
             }
-            Err(e) if reused && !e.is_auth() => {
-                debug!(error = %e, "pooled connection failed, retrying on a fresh one");
-                // The others in the pool are as old as this one: after a sleep or a long
-                // quiet spell the server closed them all. They are dropped, not tried.
-                drop(session);
-                drop(self.idle.lock().await.remove(&account));
-                let mut fresh = self.connect_fresh(account).await?;
-                let v = op(fresh.as_mut()).await?;
+            Err(e) if e.is_auth() => return Err(e),
+            Err(e) => e,
+        };
+        // The server said no, or something went wrong here: the connection is still good.
+        if !error.connection_lost() && session.is_alive().await {
+            self.checkin(account, session, taken_at).await;
+            return Err(error);
+        }
+        drop(session);
+        if !reused {
+            return Err(error);
+        }
+        debug!(%error, "pooled connection was gone, retrying on a fresh one");
+        let mut fresh = self.connect_fresh(account).await?;
+        match op(fresh.as_mut()).await {
+            Ok(v) => {
                 self.checkin(account, fresh, taken_at).await;
                 Ok(v)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                if !e.is_auth() && !e.connection_lost() && fresh.is_alive().await {
+                    self.checkin(account, fresh, taken_at).await;
+                }
+                Err(e)
+            }
         }
     }
 
@@ -182,20 +237,24 @@ impl SessionPool {
         .await
     }
 
-    /// Drop the pooled connection of one account (after sign-in or removal).
+    /// Drop the pooled connections of one account (after sign-in or removal). One that is
+    /// in use right now is logged out when it comes back.
     pub async fn forget(&self, account: AccountId) {
-        *self.forgotten.lock().unwrap().entry(account).or_default() += 1;
-        let sessions = self.idle.lock().await.remove(&account).unwrap_or_default();
-        for s in sessions {
-            s.logout().await;
+        let sessions = {
+            let mut waiting = self.waiting.lock().await;
+            *waiting.forgotten.entry(account).or_default() += 1;
+            waiting.idle.remove(&account).unwrap_or_default()
+        };
+        for pooled in sessions {
+            pooled.session.logout().await;
         }
     }
 
     /// Close every pooled connection.
     pub async fn close_all(&self) {
-        let sessions: Vec<_> = self.idle.lock().await.drain().flat_map(|(_, s)| s).collect();
-        for s in sessions {
-            s.logout().await;
+        let sessions: Vec<_> = self.waiting.lock().await.idle.drain().flat_map(|(_, s)| s).collect();
+        for pooled in sessions {
+            pooled.session.logout().await;
         }
     }
 
@@ -527,7 +586,7 @@ impl SessionPool {
         }
         let span = info_span!("rename_folder", account = %f.account_id, %folder);
         async {
-            self.run(f.account_id, |s| {
+            self.run_alone(f.account_id, |s| {
                 let (from, to) = (f.path.clone(), path.clone());
                 Box::pin(async move { s.rename_folder(&from, &to).await })
             })
@@ -569,7 +628,7 @@ impl SessionPool {
         let span = info_span!("delete_folder", account = %f.account_id, %folder);
         async {
             let messages = self
-                .run(f.account_id, |s| {
+                .run_alone(f.account_id, |s| {
                     let (path, inbox) = (f.path.clone(), inbox.clone());
                     let trash = trash.map(|t| t.path.clone());
                     let selectable = f.selectable;

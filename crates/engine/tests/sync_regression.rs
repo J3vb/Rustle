@@ -983,6 +983,92 @@ async fn when_every_pooled_connection_is_dead_one_new_login_does_the_job() {
     assert_eq!(s.server.connect_count(), before + 1);
 }
 
+/// Review: a line that broke without saying so (the error looks like a plain no). The
+/// connection is asked whether it is still there, and a new one does the work.
+#[tokio::test]
+async fn a_connection_that_died_without_saying_so_is_found_out_and_replaced() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Archive", None);
+    s.server.deliver("INBOX", "one", "x@y.be", 1);
+    s.sync().await;
+    let pool = s.pool();
+    let (trash, archive) = (folder_id(&s, "Trash"), folder_id(&s, "Archive"));
+    let opts = SyncOptions::default();
+    pool.refresh_folders(s.account.id, &[trash], &opts).await.unwrap();
+    let before = s.server.connect_count();
+    s.server.drop_connections_quietly();
+    let report = pool.refresh_folders(s.account.id, &[trash, archive], &opts).await.unwrap();
+    assert_eq!((report.folders, report.folder_errors.len()), (2, 0));
+    assert_eq!(s.server.connect_count(), before + 1);
+}
+
+/// Review: a server "no" on a pooled connection threw the good connection away and
+/// logged in again, only to hear the same no.
+#[tokio::test]
+async fn a_no_from_the_server_keeps_the_connection_and_costs_no_login() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    let msgs = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+    let pool = s.pool();
+    pool.fetch_body(msgs[0].id).await.unwrap();
+    let before = s.server.connect_count();
+    s.server.fail_actions(true);
+    assert!(pool.fetch_body(msgs[1].id).await.is_err());
+    s.server.fail_actions(false);
+    pool.fetch_body(msgs[1].id).await.unwrap();
+    assert_eq!(s.server.connect_count(), before, "the same connection all along");
+}
+
+/// Review: after the computer slept, a dead pooled connection held up a click until it
+/// timed out. One that sat unused for a while is asked "are you there" first.
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_sat_unused_is_asked_whether_it_is_still_there() {
+    let s = setup();
+    for (date, subject) in ["A", "B", "C", "D"].into_iter().enumerate() {
+        s.server.deliver("INBOX", subject, "a@example.com", date as i64);
+    }
+    s.sync().await;
+    let msgs = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+    let pool = s.pool();
+    pool.fetch_body(msgs[0].id).await.unwrap();
+    pool.fetch_body(msgs[1].id).await.unwrap();
+    assert_eq!(s.server.take_alive_asks(), 0, "used a moment ago: not asked");
+
+    tokio::time::advance(Duration::from_secs(120)).await;
+    let before = s.server.connect_count();
+    pool.fetch_body(msgs[2].id).await.unwrap();
+    assert_eq!((s.server.take_alive_asks(), s.server.connect_count()), (1, before), "asked, and still there");
+
+    tokio::time::advance(Duration::from_secs(120)).await;
+    s.server.drop_connections();
+    pool.fetch_body(msgs[3].id).await.unwrap();
+    assert_eq!((s.server.take_alive_asks(), s.server.connect_count()), (1, before + 1), "gone: one new login");
+}
+
+/// Review: with two connections, the other one could still have a folder open while
+/// it was removed. Removing or renaming a folder closes the other connection first.
+#[tokio::test]
+async fn a_folder_is_removed_with_no_other_connection_open() {
+    let s = setup();
+    s.server.add_folder("Old", None);
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    let msgs = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+    let pool = s.pool();
+    s.server.slow_open(Some(Duration::from_millis(15)));
+    let (a, b) = tokio::join!(pool.fetch_body(msgs[0].id), pool.fetch_body(msgs[1].id));
+    a.unwrap();
+    b.unwrap();
+    s.server.slow_open(None);
+    assert_eq!(s.server.open_connections(), 2);
+    pool.delete_folder(folder_id(&s, "Old")).await.unwrap();
+    assert_eq!(s.server.open_connections(), 1);
+}
+
 /// Review: a connection that was in use while the account signed in again went back
 /// into the pool with its old sign-in.
 #[tokio::test]

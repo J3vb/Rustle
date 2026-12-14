@@ -67,8 +67,9 @@ impl RemoteFolderStatus {
         let (old_rest, old_modseq) = old.rsplit_once(':')?;
         let (new_rest, new_modseq) = new.rsplit_once(':')?;
         let (old_modseq, new_modseq) = (old_modseq.parse::<u64>().ok()?, new_modseq.parse::<u64>().ok()?);
-        // A counter that went down (the mailbox was restored or moved) says nothing: read in full.
-        (old_rest == new_rest && new_modseq > old_modseq).then_some(old_modseq)
+        // A counter that went down (the mailbox was restored or moved) says nothing: read in
+        // full. So does zero: "changed since 0" is not a question IMAP allows.
+        (old_rest == new_rest && old_modseq > 0 && new_modseq > old_modseq).then_some(old_modseq)
     }
 
     /// A short text that stays the same as long as no mail came or went. With
@@ -523,6 +524,7 @@ mod tests {
         assert_eq!(since("7:120:13:500", "7:120:13:560"), Some(500), "same mail, counter moved");
         assert_eq!(since("7:120:13:500", "7:120:13:500"), None, "nothing moved");
         assert_eq!(since("7:120:13:500", "7:120:13:40"), None, "counter went down: a full look");
+        assert_eq!(since("7:120:13:0", "7:120:13:40"), None, "zero cannot be asked about");
         assert_eq!(since("7:120:13:500", "7:121:14:560"), None, "new mail: a full look");
         assert_eq!(since("7:120:13:500", "7:120:12:560"), None, "mail gone: a full look");
         assert_eq!(since("8:120:13:500", "7:120:13:560"), None, "other UID validity");
