@@ -98,16 +98,24 @@ fn public_ip(ip: IpAddr) -> bool {
                 || a >= 240)
         }
         IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            let embedded =
+                |hi: u16, lo: u16| IpAddr::V4(std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)));
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return public_ip(IpAddr::V4(v4));
             }
-            let first = v6.segments()[0];
-            !(v6.is_loopback()
-                || v6.is_unspecified()
+            // NAT64 (64:ff9b::/96) and 6to4 (2002::/16) carry an IPv4 address inside.
+            if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return public_ip(embedded(seg[6], seg[7]));
+            }
+            if seg[0] == 0x2002 {
+                return public_ip(embedded(seg[1], seg[2]));
+            }
+            !(seg[..6] == [0; 6]
                 || v6.is_multicast()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80
-                || first == 0x2001 && v6.segments()[1] == 0x0db8)
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8))
         }
     }
 }
@@ -443,7 +451,7 @@ mod tests {
         ] {
             assert!(!public_ip(ip.parse().unwrap()), "{ip}");
         }
-        for ip in ["1.1.1.1", "8.8.8.8", "2a00:1450:4001::1"] {
+        for ip in ["1.1.1.1", "8.8.8.8", "2a00:1450:4001::1", "64:ff9b::808:808", "2002:0808:0808::1"] {
             assert!(public_ip(ip.parse().unwrap()), "{ip}");
         }
         let base = web_server(500).await;
@@ -452,6 +460,8 @@ mod tests {
         let port = base.rsplit(':').next().unwrap();
         let err = download(&format!("http://localhost:{port}/sized")).await.unwrap_err();
         assert!(err.to_string().contains("local network"), "{err:?}");
+        let err = download("http://2130706433/x.png").await.unwrap_err();
+        assert!(err.to_string().contains("local network"), "127.0.0.1 written as a number: {err}");
         let err = download("file:///C:/Windows/win.ini").await.unwrap_err();
         assert!(err.to_string().contains("local network"), "{err}");
     }
