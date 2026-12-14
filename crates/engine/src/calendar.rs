@@ -213,6 +213,8 @@ pub struct CalendarReport {
     /// Event files downloaded because they were new or changed.
     pub fetched: usize,
     pub removed: usize,
+    /// Calendars that could not be synced this round (logged, tried again next time).
+    pub failed: usize,
 }
 
 impl CalendarReport {
@@ -288,32 +290,65 @@ pub async fn sync_calendars_at(
     store.remove_calendars_except(account.id, &keep)?;
     let mut report = CalendarReport { calendars: remote.len(), ..Default::default() };
     for cal in &remote {
-        let id = store.upsert_calendar(account.id, &cal.url, &cal.name, cal.color.as_deref())?;
-        if cal.ctag.is_some() && store.calendar_ctag(id)? == cal.ctag {
-            continue;
-        }
-        let local = store.calendar_etags(id)?;
-        let listed = dav.list_events(&cal.url).await?;
-        let changed: Vec<String> =
-            listed.iter().filter(|o| local.get(&o.url) != Some(&o.etag)).map(|o| o.url.clone()).collect();
-        let gone: Vec<String> = local.keys().filter(|url| !listed.iter().any(|o| &o.url == *url)).cloned().collect();
-        if !changed.is_empty() {
-            for obj in dav.fetch_events(&cal.url, &changed).await? {
-                match &obj.ics {
-                    Some(ics) => {
-                        store.upsert_calendar_object(id, &obj.url, &obj.etag, ics)?;
-                        report.fetched += 1;
-                    }
-                    None => warn!("server sent an event without content"),
-                }
+        match sync_one_calendar(store, dav.as_ref(), account.id, cal).await {
+            Ok((fetched, removed)) => {
+                report.fetched += fetched;
+                report.removed += removed;
+            }
+            // The login is the same for every calendar: stop and ask to sign in again.
+            Err(e) if e.is_auth() => return Err(e),
+            // One broken calendar must not stop the others; it is tried again next round.
+            Err(e) => {
+                report.failed += 1;
+                warn!(calendar = %cal.name, error = %e, "calendar skipped");
             }
         }
-        report.removed += store.delete_calendar_objects(id, &gone)?;
-        store.set_calendar_ctag(id, cal.ctag.as_deref())?;
-        debug!(fetched = changed.len(), removed = gone.len(), "calendar synced");
     }
-    info!(calendars = report.calendars, fetched = report.fetched, removed = report.removed, "calendars synced");
+    info!(
+        calendars = report.calendars,
+        fetched = report.fetched,
+        removed = report.removed,
+        failed = report.failed,
+        "calendars synced"
+    );
     Ok(Some(report))
+}
+
+/// Bring one calendar up to date. Returns (downloaded, removed). The ctag is
+/// only stored when everything worked, so a calendar cut off halfway is
+/// looked at again in full next time.
+#[instrument(skip_all, fields(calendar = %cal.name))]
+async fn sync_one_calendar(
+    store: &Store,
+    dav: &dyn DavSession,
+    account: AccountId,
+    cal: &RemoteCalendar,
+) -> Result<(usize, usize), EngineError> {
+    let id = store.upsert_calendar(account, &cal.url, &cal.name, cal.color.as_deref())?;
+    if cal.ctag.is_some() && store.calendar_ctag(id)? == cal.ctag {
+        return Ok((0, 0));
+    }
+    let local = store.calendar_etags(id)?;
+    let listed = dav.list_events(&cal.url).await?;
+    let changed: Vec<String> =
+        listed.iter().filter(|o| local.get(&o.url) != Some(&o.etag)).map(|o| o.url.clone()).collect();
+    let gone: Vec<String> = local.keys().filter(|url| !listed.iter().any(|o| &o.url == *url)).cloned().collect();
+    let mut fetched = 0;
+    if !changed.is_empty() {
+        for obj in dav.fetch_events(&cal.url, &changed).await? {
+            match &obj.ics {
+                Some(ics) => {
+                    store.upsert_calendar_object(id, &obj.url, &obj.etag, ics)?;
+                    fetched += 1;
+                }
+                None => warn!("server sent an event without content"),
+            }
+        }
+    }
+    let removed = store.delete_calendar_objects(id, &gone)?;
+    store.set_calendar_ctag(id, cal.ctag.as_deref())?;
+    debug!(fetched = changed.len(), removed = gone.len(), "calendar synced");
+    Ok((fetched, removed))
 }
 
 /// A new or changed event, as the event form sends it.

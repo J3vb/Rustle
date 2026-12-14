@@ -42,6 +42,7 @@ use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::state::{BodyView, ListFooter, MailState, SpamAction, Status, ThreadRow};
 use crate::theme::{Theme, scaled};
 
+mod actions;
 mod invite;
 mod outbox;
 mod reader;
@@ -119,6 +120,7 @@ enum MenuItem {
     Move,
     Delete,
     OpenWindow,
+    CopyText,
     MarkFolderRead(FolderId),
     NewFolder(AccountId, Option<FolderId>),
     RenameFolder(FolderId),
@@ -320,6 +322,15 @@ pub struct MailView {
     compose: Option<Entity<ComposeView>>,
     _compose_sub: Option<Subscription>,
     move_menu: bool,
+    /// How much of the row of buttons above a mail fits in the reading pane.
+    action_shape: actions::Shape,
+    /// The row of buttons of this frame.
+    action_row: Vec<actions::Group>,
+    /// The button the mouse is on, and the button whose tip is showing.
+    action_hover: Option<&'static str>,
+    action_tip: Option<&'static str>,
+    /// The rest of the mouse on a button that ends with its tip. Dropping it ends the wait.
+    action_tip_wait: Option<gpui::Task<()>>,
     /// The next page of the list is asked for and not shown yet.
     more_scheduled: bool,
     /// Messages started and not sent, newest first.
@@ -472,6 +483,11 @@ impl MailView {
             compose: None,
             _compose_sub: None,
             move_menu: false,
+            action_shape: actions::Shape::default(),
+            action_row: Vec::new(),
+            action_hover: None,
+            action_tip: None,
+            action_tip_wait: None,
             more_scheduled: false,
             drafts: store.list_drafts().unwrap_or_default(),
             show_drafts: false,
@@ -1166,31 +1182,6 @@ impl MailView {
         self.after_selection(self.state.selected_message, cx);
     }
 
-    /// The Archive and Spam buttons, each only when the account has a folder for it.
-    fn render_filing_buttons(&self, cx: &mut Context<Self>) -> Vec<gpui::Stateful<gpui::Div>> {
-        let mut buttons = Vec::new();
-        if self.state.archive_target().is_some() {
-            buttons.push(
-                hint_button("archive", "Archive", "A")
-                    .debug_selector(|| "archive".into())
-                    .on_click(cx.listener(|this, _, w, cx| this.archive_message(&ArchiveMessage, w, cx))),
-            );
-        }
-        let spam = match self.state.spam_action() {
-            Some(SpamAction::Spam(_)) => Some("Spam"),
-            Some(SpamAction::NotSpam(_)) => Some("Not spam"),
-            None => None,
-        };
-        if let Some(label) = spam {
-            buttons.push(
-                hint_button("spam", label, "")
-                    .debug_selector(|| "spam".into())
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_spam(cx))),
-            );
-        }
-        buttons
-    }
-
     fn open_move_menu(&mut self, _: &OpenMoveMenu, _: &mut Window, cx: &mut Context<Self>) {
         if self.state.selection_len() > 0 {
             self.move_menu = !self.move_menu;
@@ -1233,6 +1224,9 @@ impl MailView {
                 let all_flagged = self.state.selection_all(|m| m.flags.flagged);
                 items.push((MenuItem::ToggleRead, "menu-read", if all_read { "Mark unread" } else { "Mark read" }));
                 items.push((MenuItem::ToggleFlag, "menu-flag", if all_flagged { "Unflag" } else { "Flag" }));
+                if self.state.selection_len() == 1 && matches!(self.state.body, BodyView::Ready(..)) {
+                    items.push((MenuItem::CopyText, "menu-copy-text", "Copy text"));
+                }
                 if self.state.archive_target().is_some() {
                     items.push((MenuItem::Archive, "menu-archive", "Archive"));
                 }
@@ -1290,6 +1284,7 @@ impl MailView {
             MenuItem::Move => self.move_menu = true,
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
             MenuItem::OpenWindow => self.pop_out_selected(cx),
+            MenuItem::CopyText => self.copy_text(&CopyText, window, cx),
             MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
             MenuItem::StepAccount(account, by) => self.step_account(account, by, cx),
@@ -2213,7 +2208,7 @@ impl MailView {
                         .text_color(Theme::bright())
                         .child(format!("{} messages selected", self.state.selection().len())),
                 )
-                .child(self.render_selection_actions(cx))
+                .child(self.render_actions("selection-actions", cx))
                 .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
                 .child(
                     div()
@@ -2301,7 +2296,7 @@ impl MailView {
                             ),
                     ),
             )
-            .child(self.render_message_actions(m, cx))
+            .child(self.render_actions("message-actions", cx))
             .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
             .children(self.render_thread_note(cx))
             .child(self.render_body(m.id, cx));
@@ -2356,94 +2351,6 @@ impl MailView {
                         .on_click(cx.listener(move |this, _, _, cx| this.set_thread_open(Some(row), true, cx))),
                 ),
         )
-    }
-
-    fn render_message_actions(&self, m: &MessageSummary, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("message-actions")
-            .debug_selector(|| "message-actions".into())
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .text_xs()
-            .child(
-                hint_button("reply", "Reply", "Ctrl R")
-                    .debug_selector(|| "reply".into())
-                    .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::Reply, cx))),
-            )
-            .child(
-                hint_button("reply-all", "Reply all", "")
-                    .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::ReplyAll, cx))),
-            )
-            .child(
-                hint_button("forward", "Forward", "Ctrl F")
-                    .debug_selector(|| "forward".into())
-                    .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::Forward, cx))),
-            )
-            .child(
-                hint_button("copy-text", "Copy text", "Ctrl C")
-                    .debug_selector(|| "copy-text".into())
-                    .on_click(cx.listener(|this, _, w, cx| this.copy_text(&CopyText, w, cx))),
-            )
-            .child(div().w(px(10.)))
-            .child(
-                hint_button("toggle-read", if m.flags.seen { "Mark unread" } else { "Mark read" }, "U")
-                    .debug_selector(|| "toggle-read".into())
-                    .on_click(cx.listener(|this, _, w, cx| this.toggle_read(&ToggleRead, w, cx))),
-            )
-            .child(
-                hint_button("toggle-flag", if m.flags.flagged { "Unflag" } else { "Flag" }, "F")
-                    .debug_selector(|| "toggle-flag".into())
-                    .on_click(cx.listener(|this, _, w, cx| this.toggle_flag(&ToggleFlag, w, cx))),
-            )
-            .child(div().w(px(10.)))
-            .children(self.render_filing_buttons(cx))
-            .child(
-                hint_button("move", "Move to…", "M")
-                    .debug_selector(|| "move".into())
-                    .when(self.move_menu, |d| d.bg(Theme::selected()))
-                    .on_click(cx.listener(|this, _, w, cx| this.open_move_menu(&OpenMoveMenu, w, cx))),
-            )
-            .child(
-                hint_button("delete", "Delete", "Del")
-                    .debug_selector(|| "delete".into())
-                    .on_click(cx.listener(|this, _, w, cx| this.delete_message(&DeleteMessage, w, cx))),
-            )
-    }
-
-    /// The buttons shown when several messages are selected.
-    fn render_selection_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let all_read = self.state.selection_all(|m| m.flags.seen);
-        let all_flagged = self.state.selection_all(|m| m.flags.flagged);
-        div()
-            .id("selection-actions")
-            .flex()
-            .flex_wrap()
-            .justify_center()
-            .gap_2()
-            .text_xs()
-            .child(
-                hint_button("toggle-read", if all_read { "Mark unread" } else { "Mark read" }, "U")
-                    .debug_selector(|| "toggle-read".into())
-                    .on_click(cx.listener(|this, _, w, cx| this.toggle_read(&ToggleRead, w, cx))),
-            )
-            .child(
-                hint_button("toggle-flag", if all_flagged { "Unflag" } else { "Flag" }, "F")
-                    .debug_selector(|| "toggle-flag".into())
-                    .on_click(cx.listener(|this, _, w, cx| this.toggle_flag(&ToggleFlag, w, cx))),
-            )
-            .children(self.render_filing_buttons(cx))
-            .child(
-                hint_button("move", "Move to…", "M")
-                    .debug_selector(|| "move".into())
-                    .when(self.move_menu, |d| d.bg(Theme::selected()))
-                    .on_click(cx.listener(|this, _, w, cx| this.open_move_menu(&OpenMoveMenu, w, cx))),
-            )
-            .child(
-                hint_button("delete", "Delete", "Del")
-                    .debug_selector(|| "delete".into())
-                    .on_click(cx.listener(|this, _, w, cx| this.delete_message(&DeleteMessage, w, cx))),
-            )
     }
 
     /// The folder list under "Move to…".
@@ -3375,6 +3282,7 @@ impl Render for MailView {
         if window.rem_size() != base {
             window.set_rem_size(base);
         }
+        self.fit_actions(window);
         if self.reader {
             return self.render_reader(window, cx);
         }
@@ -8169,6 +8077,7 @@ mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
     }
 
+    mod actions;
     mod sidebar;
     mod web;
 }
