@@ -132,6 +132,49 @@ fn send_later_puts_a_time_on_the_message(cx: &mut TestAppContext) {
     }
 }
 
+/// Review: "Change" on a message set for later must not make Send send it at once.
+#[gpui::test]
+fn a_scheduled_message_taken_back_keeps_its_time(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    let store = view.read_with(cx, |v, _| v.state.store().clone());
+    let at = chrono::Utc::now().timestamp_millis() + 86_400_000;
+    let draft = rustle_domain::OutgoingDraft {
+        to: vec!["anna@example.be".into()],
+        subject: "Later".into(),
+        body: "See you.".into(),
+        send_at: Some(at),
+        ..Default::default()
+    };
+    let id = store.outbox_add(account, &draft, None).unwrap();
+    view.update(cx, |v, cx| {
+        v.refresh_outbox(cx);
+        v.outbox_edit(id, cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("compose-scheduled").is_some());
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => assert_eq!(draft.send_at, Some(at)),
+        other => panic!("{other:?}"),
+    }
+    view.update(cx, |v, cx| v.close_compose(cx));
+
+    // "Send now" sends it at once.
+    let id = store.outbox_add(account, &draft, None).unwrap();
+    view.update(cx, |v, cx| {
+        v.refresh_outbox(cx);
+        v.outbox_edit(id, cx)
+    });
+    cx.run_until_parked();
+    let now = center(cx, "compose-send-now");
+    cx.simulate_click(now, Modifiers::none());
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => assert_eq!(draft.send_at, None),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[gpui::test]
 fn a_typed_time_schedules_with_enter(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail());

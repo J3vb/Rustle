@@ -31,8 +31,9 @@ pub fn state_line(item: &OutboxItem) -> String {
 
 /// The compose screen for a message taken back out of the outbox.
 pub fn as_draft(item: &OutboxItem) -> DraftContent {
+    let send_at = (item.send_at > 0).then_some(item.send_at);
     if let Some(source) = &item.source {
-        return source.clone();
+        return DraftContent { send_at, ..source.clone() };
     }
     let d = &item.draft;
     DraftContent {
@@ -47,6 +48,7 @@ pub fn as_draft(item: &OutboxItem) -> DraftContent {
         replying_to: d.replying_to,
         attachments_from: d.attachments_from,
         files: d.files.clone(),
+        send_at,
         ..Default::default()
     }
 }

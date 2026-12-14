@@ -397,7 +397,9 @@ pub fn parse_send_time<Tz: chrono::TimeZone>(
             date.and_time(time)
         }
     };
-    let when = when.and_local_timezone(tz).earliest().ok_or_else(bad)?;
+    let when = when.and_local_timezone(tz).earliest().ok_or_else(|| {
+        format!("\"{text}\" does not exist on that day: the clocks move forward then. Pick another time.")
+    })?;
     if when <= *now {
         return Err("That time has passed. Pick a time later than now.".into());
     }
@@ -709,5 +711,9 @@ mod tests {
         // On a Monday, "Monday" is next week's.
         let monday = Utc.with_ymd_and_hms(2026, 12, 21, 9, 0, 0).unwrap();
         assert_eq!(later_choices(&monday)[2].1, at(2026, 12, 28, 8, 0));
+        // 02:30 on the day the clocks move forward does not exist in Brussels.
+        let brussels = chrono_tz::Europe::Brussels.with_ymd_and_hms(2027, 3, 1, 12, 0, 0).unwrap();
+        assert!(parse_send_time("2027-03-28 02:30", &brussels).unwrap_err().contains("clocks move forward"));
+        assert!(parse_send_time("2027-03-28 03:30", &brussels).is_ok());
     }
 }

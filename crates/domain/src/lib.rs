@@ -42,6 +42,8 @@ pub struct DraftContent {
     /// Bold, italic and underlined parts of the body: (start, end, marks) in
     /// bytes, marks 1 bold + 2 italic + 4 underline.
     pub marks: Vec<(usize, usize, u8)>,
+    /// When it was set to go out (Unix milliseconds), for a message taken back from the outbox.
+    pub send_at: Option<i64>,
 }
 
 /// A draft as kept on this computer.
