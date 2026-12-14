@@ -381,3 +381,28 @@ fn engine_saves_an_event_then_syncs_the_calendar() {
     assert_eq!(s.work_events().len(), 1, "still there after a failed delete");
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn a_typed_calendar_address_is_used_and_its_domain_trusted() {
+    use rustle_engine::calendar::{calendar_address, set_calendar_address};
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.sync_at(1000).await;
+    assert_eq!(s.server.calendar_starts(), vec!["https://example.org/.well-known/caldav"]);
+    assert_eq!(s.server.calendar_trusted(), vec![rustle_engine::calendar::trusted_hosts(&s.account)[0].clone()]);
+
+    assert!(set_calendar_address(&s.store, s.account.id, "http://caldav.icloud.com").is_err());
+    assert_eq!(calendar_address(&s.store, s.account.id).unwrap(), None, "a refused address is not kept");
+
+    let saved = set_calendar_address(&s.store, s.account.id, "caldav.icloud.com").unwrap();
+    assert_eq!(saved.as_deref(), Some("https://caldav.icloud.com/"));
+    s.sync_at(1100).await.expect("found again from the typed address");
+    assert_eq!(s.server.calendar_starts().last().map(String::as_str), Some("https://caldav.icloud.com/"));
+    assert!(s.server.calendar_trusted().contains(&"icloud.com".to_string()));
+
+    set_calendar_address(&s.store, s.account.id, "").unwrap();
+    s.sync_at(1200).await;
+    assert_eq!(s.server.calendar_starts().last().map(String::as_str), Some("https://example.org/.well-known/caldav"));
+    assert!(!s.server.calendar_trusted().contains(&"icloud.com".to_string()));
+}

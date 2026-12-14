@@ -156,6 +156,11 @@ pub enum FormEvent {
         account: AccountId,
         text: String,
     },
+    /// Keep this calendar address (empty: let Rustle find it).
+    SaveCalendarAddress {
+        account: AccountId,
+        text: String,
+    },
     Close,
 }
 
@@ -173,6 +178,14 @@ pub struct AccountForm {
     signature: Entity<TextArea>,
     /// The signature shown is the one that is stored.
     pub signature_saved: bool,
+    /// Existing account: a calendar address on another domain (iCloud style).
+    calendar_address: Entity<TextInput>,
+    /// The calendar address shown is the one that is stored.
+    pub calendar_saved: bool,
+    /// Why the typed calendar address was refused.
+    pub calendar_error: Option<String>,
+    /// The text last put in the calendar address field by Rustle itself.
+    calendar_stored: String,
     pub busy: bool,
     /// What went wrong, in plain words.
     pub error: Option<String>,
@@ -205,6 +218,7 @@ impl AccountForm {
         let smtp_host = cx.new(|cx| TextInput::new("smtp.example.com", 6, cx));
         let smtp_port = cx.new(|cx| TextInput::new("587", 7, cx));
         let signature = cx.new(|cx| TextArea::new("For example your name and phone number", 8, cx));
+        let calendar_address = cx.new(|cx| TextInput::new("Empty: Rustle finds it. iCloud: caldav.icloud.com", 9, cx));
         imap_port.update(cx, |i, cx| i.set_text("993", cx));
         smtp_port.update(cx, |i, cx| i.set_text("587", cx));
 
@@ -219,6 +233,14 @@ impl AccountForm {
         for field in [&name, &password, &imap_port, &smtp_port] {
             subs.push(cx.subscribe(field, |_: &mut Self, _, _: &Changed, cx| cx.notify()));
         }
+        subs.push(cx.subscribe(&calendar_address, |this: &mut Self, field, _: &Changed, cx| {
+            // Setting the stored text also says "changed": only typing counts.
+            if field.read(cx).text() != this.calendar_stored {
+                this.calendar_saved = false;
+                this.calendar_error = None;
+            }
+            cx.notify();
+        }));
         subs.push(cx.subscribe(&signature, |this: &mut Self, _, _: &Changed, cx| {
             this.signature_saved = false;
             cx.notify();
@@ -239,6 +261,10 @@ impl AccountForm {
             smtp_port,
             signature,
             signature_saved: false,
+            calendar_address,
+            calendar_saved: false,
+            calendar_error: None,
+            calendar_stored: String::new(),
             busy: false,
             error: None,
             error_steps: Vec::new(),
@@ -356,6 +382,35 @@ impl AccountForm {
     /// The view stored the signature.
     pub fn signature_was_saved(&mut self, cx: &mut Context<Self>) {
         self.signature_saved = true;
+        cx.notify();
+    }
+
+    /// Show the calendar address that is stored for this account.
+    pub fn set_calendar_address(&mut self, text: String, cx: &mut Context<Self>) {
+        self.calendar_stored = text.clone();
+        self.calendar_address.update(cx, |i, cx| i.set_text(text, cx));
+        self.calendar_saved = false;
+        self.calendar_error = None;
+    }
+
+    fn save_calendar_address(&mut self, cx: &mut Context<Self>) {
+        let Mode::Existing { account, .. } = self.mode else { return };
+        let text = self.calendar_address.read(cx).text().to_string();
+        cx.emit(FormEvent::SaveCalendarAddress { account, text });
+    }
+
+    /// The view stored the address (as cleaned up) or refused it.
+    pub fn calendar_address_result(&mut self, result: Result<Option<String>, String>, cx: &mut Context<Self>) {
+        match result {
+            Ok(url) => {
+                self.set_calendar_address(url.unwrap_or_default(), cx);
+                self.calendar_saved = true;
+            }
+            Err(e) => {
+                self.calendar_saved = false;
+                self.calendar_error = Some(e);
+            }
+        }
         cx.notify();
     }
 
@@ -788,6 +843,43 @@ impl Render for AccountForm {
                                 )
                             }),
                     );
+                // Outlook calendars always come from Microsoft.
+                if !matches!(self.mode, Mode::Existing { provider: Provider::Microsoft, .. }) {
+                    body = body
+                        .child(label(
+                            "Calendar address: only when your calendars live elsewhere than your mail",
+                            self.calendar_address.clone(),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    button("form-save-calendar", "Save calendar address", false)
+                                        .debug_selector(|| "form-save-calendar".into())
+                                        .on_click(cx.listener(|t, _, _, cx| t.save_calendar_address(cx))),
+                                )
+                                .when(self.calendar_saved, |d| {
+                                    d.child(
+                                        div()
+                                            .debug_selector(|| "form-calendar-saved".into())
+                                            .text_xs()
+                                            .text_color(Theme::ok())
+                                            .child("Saved. Calendars sync again now."),
+                                    )
+                                })
+                                .when_some(self.calendar_error.clone(), |d, e| {
+                                    d.child(
+                                        div()
+                                            .debug_selector(|| "form-calendar-error".into())
+                                            .text_xs()
+                                            .text_color(Theme::error())
+                                            .child(e),
+                                    )
+                                }),
+                        );
+                }
             }
         }
 

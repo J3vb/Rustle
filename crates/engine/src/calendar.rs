@@ -17,6 +17,9 @@ use crate::backend::MailBackend;
 
 /// Key for the calendar server in the store's endpoint table.
 pub const CALDAV: &str = "caldav";
+/// Key for a calendar address the user typed (iCloud and other servers on
+/// another domain than the mail).
+pub const CALDAV_MANUAL: &str = "caldav-manual";
 /// After finding no calendar server, look again after this long.
 pub const RETRY_MISSING_SECS: i64 = 7 * 24 * 60 * 60;
 
@@ -96,10 +99,64 @@ impl DavSession for DavClient {
     }
 }
 
+/// Check a calendar address the user typed. Empty means "find it myself".
+/// Only https: the address gets the account's password.
+pub fn check_calendar_address(text: &str) -> Result<Option<String>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let with_scheme = if text.contains("://") { text.to_string() } else { format!("https://{text}") };
+    let url = reqwest::Url::parse(&with_scheme).map_err(|_| "That is not a web address.".to_string())?;
+    if url.scheme() != "https" {
+        return Err("The address must start with https:// so your password stays private.".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Leave the user name and password out of the address.".into());
+    }
+    match url.host_str() {
+        Some(h) if h.contains('.') || h == "localhost" => {}
+        _ => return Err("The address needs a server name, like caldav.icloud.com.".into()),
+    }
+    Ok(Some(url.to_string()))
+}
+
+/// The calendar address the user typed for this account, if any.
+pub fn calendar_address(store: &Store, account: AccountId) -> Result<Option<String>, EngineError> {
+    Ok(store.dav_endpoint(account, CALDAV_MANUAL)?.and_then(|e| e.url))
+}
+
+/// Keep (or clear, with empty text) the calendar address the user typed. The
+/// next sync looks for the calendars again from there. Returns what was stored.
+#[instrument(skip_all, fields(account = %account))]
+pub fn set_calendar_address(store: &Store, account: AccountId, text: &str) -> Result<Option<String>, String> {
+    let url = check_calendar_address(text)?;
+    let save = || -> Result<(), EngineError> {
+        store.set_dav_endpoint(account, CALDAV_MANUAL, url.as_deref(), now_secs())?;
+        // Forget what discovery found, so the next sync starts from the new address.
+        store.forget_dav_endpoint(account, CALDAV)?;
+        Ok(())
+    };
+    save().map_err(|e| format!("Could not save the calendar address: {e}"))?;
+    info!(manual = url.is_some(), "calendar address saved");
+    Ok(url)
+}
+
 /// Where to start looking for the account's calendars. `None`: this account
 /// has no calendar Rustle can reach this way.
 pub fn start_url(account: &Account) -> Option<String> {
+    start_url_with(account, None)
+}
+
+/// Like `start_url`, with the address the user typed taking the lead
+/// (Outlook calendars always come from Microsoft Graph).
+pub fn start_url_with(account: &Account, manual: Option<&str>) -> Option<String> {
     let cfg = &account.config;
+    if let Some(m) = manual
+        && !(cfg.provider == Provider::Microsoft && cfg.auth == AuthKind::OAuth2)
+    {
+        return Some(m.to_string());
+    }
     let domain = cfg.email.rsplit_once('@').map(|(_, d)| d.trim().to_ascii_lowercase())?;
     match (cfg.provider, cfg.auth) {
         // Google's CalDAV only accepts browser sign-in, never app passwords.
@@ -126,6 +183,19 @@ pub fn trusted_hosts(account: &Account) -> Vec<String> {
         Provider::Gmail => vec!["apidata.googleusercontent.com".into()],
         _ => vec![base_domain(&account.config.imap.host)],
     }
+}
+
+/// `trusted_hosts`, plus the domain of a calendar address the user typed
+/// (only an https address is ever stored).
+pub fn trusted_hosts_with(account: &Account, manual: Option<&str>) -> Vec<String> {
+    let mut hosts = trusted_hosts(account);
+    if let Some(host) = manual.and_then(|m| reqwest::Url::parse(m).ok()).and_then(|u| u.host_str().map(base_domain))
+        && !host.is_empty()
+        && !hosts.contains(&host)
+    {
+        hosts.push(host);
+    }
+    hosts
 }
 
 /// `imap.mail.example.org` → `example.org`; `mail.example.co.uk` → `example.co.uk`.
@@ -253,7 +323,8 @@ pub async fn sync_calendars_at(
     {
         return Ok(None);
     }
-    let Some(start) = start_url(account) else { return Ok(None) };
+    let manual = calendar_address(store, account.id)?;
+    let Some(start) = start_url_with(account, manual.as_deref()) else { return Ok(None) };
     let oauth = account.config.auth == AuthKind::OAuth2;
     let creds = match credentials.calendar_credentials(account).await {
         Ok(c) => c,
@@ -261,7 +332,7 @@ pub async fn sync_calendars_at(
         Err(e) if oauth => return Err(EngineError::Auth(format!("no calendar access: {e}"))),
         Err(e) => return Err(e.into()),
     };
-    let dav = backend.dav(account, creds).await?;
+    let dav = backend.dav(account, creds, trusted_hosts_with(account, manual.as_deref())).await?;
 
     let home = match known.and_then(|e| e.url) {
         Some(url) => url,
@@ -377,7 +448,8 @@ async fn open_calendar(
         }
         Err(e) => return Err(e.into()),
     };
-    let dav = backend.dav(&account, creds).await?;
+    let manual = calendar_address(store, account.id)?;
+    let dav = backend.dav(&account, creds, trusted_hosts_with(&account, manual.as_deref())).await?;
     Ok((cal, dav))
 }
 
@@ -438,6 +510,41 @@ mod tests {
         assert_eq!(base_domain("example.org"), "example.org");
         assert_eq!(base_domain("127.0.0.1"), "127.0.0.1");
         assert_eq!(base_domain(""), "");
+    }
+
+    #[test]
+    fn typed_calendar_addresses_are_checked() {
+        assert_eq!(check_calendar_address("  "), Ok(None));
+        assert_eq!(check_calendar_address("caldav.icloud.com").unwrap().as_deref(), Some("https://caldav.icloud.com/"));
+        assert_eq!(
+            check_calendar_address("https://dav.example.org/cal/me/").unwrap().as_deref(),
+            Some("https://dav.example.org/cal/me/")
+        );
+        assert!(check_calendar_address("http://caldav.icloud.com/").is_err(), "no password over plain http");
+        assert!(check_calendar_address("https://me:pw@caldav.icloud.com/").is_err());
+        assert!(check_calendar_address("https://intranet/").is_err());
+        assert!(check_calendar_address("not an address at all").is_err());
+    }
+
+    #[test]
+    fn a_typed_calendar_address_is_trusted_by_its_domain_only() {
+        let account =
+            Account { id: AccountId(1), config: rustle_accounts::preset(Provider::Custom, "me@me.com", "Me") };
+        let mut account = account;
+        account.config.imap.host = "imap.mail.me.com".into();
+        assert_eq!(trusted_hosts_with(&account, None), vec!["me.com"]);
+        assert_eq!(trusted_hosts_with(&account, Some("https://caldav.icloud.com/")), vec!["me.com", "icloud.com"]);
+        assert_eq!(
+            start_url_with(&account, Some("https://caldav.icloud.com/")).as_deref(),
+            Some("https://caldav.icloud.com/")
+        );
+        let mut outlook = account.clone();
+        outlook.config.provider = Provider::Microsoft;
+        outlook.config.auth = AuthKind::OAuth2;
+        assert!(
+            start_url_with(&outlook, Some("https://x.example/")).unwrap().starts_with(GRAPH_BASE),
+            "Outlook uses Graph"
+        );
     }
 
     #[test]

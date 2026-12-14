@@ -92,6 +92,8 @@ struct FakeDav {
     fetched: u32,
     starts: Vec<String>,
     broken: std::collections::BTreeSet<String>,
+    /// The hosts the last calendar client was allowed to send the login to.
+    trusted: Vec<String>,
 }
 
 /// Clone it freely; clones share the same mailbox.
@@ -230,6 +232,11 @@ impl FakeBackend {
     /// The addresses calendar discovery started from.
     pub fn calendar_starts(&self) -> Vec<String> {
         self.state.lock().unwrap().dav.starts.clone()
+    }
+
+    /// The hosts the last calendar client may send the login to.
+    pub fn calendar_trusted(&self) -> Vec<String> {
+        self.state.lock().unwrap().dav.trusted.clone()
     }
 
     pub fn web_fetch_count(&self) -> u32 {
@@ -550,7 +557,13 @@ impl MailBackend for FakeBackend {
         st.web.get(url).cloned().ok_or_else(|| EngineError::Server(format!("404 for {url}")))
     }
 
-    async fn dav(&self, _account: &Account, _creds: Credentials) -> Result<Box<dyn DavSession>, EngineError> {
+    async fn dav(
+        &self,
+        _account: &Account,
+        _creds: Credentials,
+        trusted: Vec<String>,
+    ) -> Result<Box<dyn DavSession>, EngineError> {
+        self.state.lock().unwrap().dav.trusted = trusted;
         Ok(Box::new(self.clone()))
     }
 

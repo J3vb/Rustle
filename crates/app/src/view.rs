@@ -612,6 +612,15 @@ impl MailView {
         self._form_sub = Some(cx.subscribe(&form, |this: &mut Self, _, ev: &FormEvent, cx| match ev {
             FormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
             FormEvent::SaveSignature { account, text } => this.save_signature(*account, text, cx),
+            FormEvent::SaveCalendarAddress { account, text } => {
+                let result = rustle_engine::calendar::set_calendar_address(this.state.store(), *account, text);
+                if result.is_ok() {
+                    this.engine.send(Command::SyncAccount(*account));
+                }
+                if let Some(form) = &this.form {
+                    form.update(cx, |f, cx| f.calendar_address_result(result, cx));
+                }
+            }
             FormEvent::Close => this.close_form(cx),
         }));
         self.pending_focus = Some(form.read(cx).first_field(cx));
@@ -1105,8 +1114,12 @@ impl MailView {
         };
         self.open_form(mode, cx);
         let signature = self.state.store().signature(account).unwrap_or_default();
+        let calendar = rustle_engine::calendar::calendar_address(self.state.store(), account).ok().flatten();
         if let Some(form) = &self.form {
-            form.update(cx, |f, cx| f.set_signature(signature, cx));
+            form.update(cx, |f, cx| {
+                f.set_signature(signature, cx);
+                f.set_calendar_address(calendar.unwrap_or_default(), cx);
+            });
         }
     }
 
@@ -8171,5 +8184,6 @@ mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
     }
 
+    mod calendar_address;
     mod web;
 }
