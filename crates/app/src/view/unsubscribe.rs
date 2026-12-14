@@ -1,7 +1,7 @@
 //! Unsubscribe: a mail from a mailing list gets a small bar with an Unsubscribe button.
 //! A card says what will happen, and only then Rustle acts: a one-click request
 //! (RFC 8058) through the engine, a short mail through the outbox, or the list's web
-//! page in the browser (with the safe-links check). Not offered for mail in Junk:
+//! page in the browser (through `open_link`, with its link checks). Not offered for mail in Junk:
 //! answering spam tells the sender the address is read.
 
 use gpui::prelude::*;
@@ -22,9 +22,15 @@ pub(crate) enum Way {
     OneClick { url: String, site: String },
     /// A short mail to the list.
     Mail(MailtoParts),
-    /// The list's own page, opened in the browser.
-    Web(String),
+    /// The list's own page, opened in the browser. The name is its site.
+    Web { url: String, site: String },
 }
+
+/// The longest subject of an unsubscribe mail: the mail chooses it, the user sees it.
+const MAX_SUBJECT: usize = 120;
+/// The text of every unsubscribe mail. The mail's own `body=` is not used: it could
+/// make the user's account send words the user never read.
+const MAIL_TEXT: &str = "unsubscribe";
 
 /// The best way a mail offers, if any.
 pub(crate) fn way_of(body: &MessageBody) -> Option<Way> {
@@ -34,10 +40,14 @@ pub(crate) fn way_of(body: &MessageBody) -> Option<Way> {
     {
         return Some(Way::OneClick { url: url.clone(), site });
     }
-    if let Some(parts) = u.mail.as_deref().and_then(mailto) {
+    if let Some(mut parts) = u.mail.as_deref().and_then(mailto) {
+        parts.subject = parts.subject.chars().take(MAX_SUBJECT).collect();
+        parts.body = MAIL_TEXT.into();
         return Some(Way::Mail(parts));
     }
-    u.web.clone().map(Way::Web)
+    let url = u.web.clone()?;
+    let site = url::Url::parse(&url).ok()?.host_str()?.to_string();
+    Some(Way::Web { url, site })
 }
 
 impl Way {
@@ -46,10 +56,11 @@ impl Way {
             Way::OneClick { site, .. } => {
                 format!("Rustle tells {site} that you want no more mail from this list. Nothing else is sent.")
             }
-            Way::Mail(parts) => {
-                format!("Rustle sends a short mail to {} from your account. The list then stops.", parts.to)
-            }
-            Way::Web(_) => "The list's own page opens in your browser. Finish there.".into(),
+            Way::Mail(parts) => format!(
+                "Rustle sends a short mail from your account to {}, with the subject \"{}\" and the text \"{}\".",
+                parts.to, parts.subject, parts.body
+            ),
+            Way::Web { site, .. } => format!("The list's page on {site} opens in your browser. Finish there."),
         }
     }
 
@@ -57,7 +68,7 @@ impl Way {
         match self {
             Way::OneClick { .. } => "one_click",
             Way::Mail(_) => "mail",
-            Way::Web(_) => "web",
+            Way::Web { .. } => "web",
         }
     }
 }
@@ -127,13 +138,13 @@ impl MailView {
                 self.send_all(vec![Command::Send { account, draft, source: None }]);
                 self.state.status = Status::Ok("Unsubscribe mail is in the outbox.".into());
             }
-            Way::Web(url) => self.open_link(&url, cx),
+            Way::Web { url, .. } => self.open_link(&url, cx),
         }
     }
 
     pub(super) fn render_unsubscribe_card(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let (_, way) = self.unsubscribe_ask.as_ref()?;
-        let go_label = if matches!(way, Way::Web(_)) { "Open the page" } else { "Unsubscribe" };
+        let go_label = if matches!(way, Way::Web { .. }) { "Open the page" } else { "Unsubscribe" };
         let card = div()
             .id("unsubscribe-card")
             .debug_selector(|| "unsubscribe-card".into())

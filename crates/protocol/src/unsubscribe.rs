@@ -144,7 +144,12 @@ pub fn one_click_target(address: &str) -> Option<String> {
         return None;
     }
     let Some(Host::Domain(name)) = url.host() else { return None };
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    // A name with a dot at the end is the same site, but the request would look it up
+    // again by that other spelling: refused, so the checked address is the one used.
+    if name.ends_with('.') {
+        return None;
+    }
+    let name = name.to_ascii_lowercase();
     let local = !name.contains('.')
         || [".localhost", ".local", ".lan", ".home", ".internal", ".intranet", ".corp", ".home.arpa"]
             .iter()
@@ -199,6 +204,7 @@ mod tests {
             "https://user@shop.example/u",
             "https://shop.example:8443/u",
             "https://intranet/u",
+            "https://shop.example./u",
         ] {
             assert_eq!(one_click_target(no), None, "{no}");
         }
@@ -207,7 +213,11 @@ mod tests {
             mail("List-Unsubscribe: <https://192.168.1.1/u>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n");
         let u = from_raw(&raw).unwrap();
         assert_eq!(u.one_click, None);
-        assert_eq!(u.web.as_deref(), Some("https://192.168.1.1/u"), "still a page to open (with the safe-links check)");
+        assert_eq!(
+            u.web.as_deref(),
+            Some("https://192.168.1.1/u"),
+            "still a page to open, after a card that names its site"
+        );
     }
 
     #[test]

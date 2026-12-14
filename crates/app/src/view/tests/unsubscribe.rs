@@ -68,11 +68,17 @@ fn a_mail_address_only_list_gets_a_short_mail_from_the_account(cx: &mut TestAppC
     open_first_with_body(
         &view,
         cx,
-        list_mail("List-Unsubscribe: <mailto:leave@shop.example?subject=Stop%20please>\r\n").as_bytes(),
+        list_mail("List-Unsubscribe: <mailto:leave@shop.example?subject=Stop%20please&body=Pay%20bill%2042>\r\n")
+            .as_bytes(),
     );
     let at = center(cx, "unsubscribe");
     cx.simulate_click(at, Modifiers::none());
     cx.run_until_parked();
+    let shown = view.read_with(cx, |v, _| v.unsubscribe_ask.as_ref().map(|(_, w)| format!("{w:?}")));
+    assert!(
+        shown.is_some_and(|w| w.contains("Stop please") && !w.contains("Pay bill")),
+        "the mail's own text is not used"
+    );
     let at = center(cx, "unsubscribe-go");
     cx.simulate_click(at, Modifiers::none());
     cx.run_until_parked();
@@ -80,6 +86,7 @@ fn a_mail_address_only_list_gets_a_short_mail_from_the_account(cx: &mut TestAppC
         [Command::Send { draft, source: None, .. }] => {
             assert_eq!(draft.to, vec!["leave@shop.example"]);
             assert_eq!(draft.subject, "Stop please");
+            assert_eq!(draft.body, "unsubscribe", "never the text the mail asked for");
         }
         other => panic!("{other:?}"),
     }
@@ -105,6 +112,6 @@ fn the_best_way_comes_first_and_unsafe_one_click_is_not_offered() {
     let local = rustle_domain::Unsubscribe { one_click: Some("https://192.168.1.1/u".into()), ..all.clone() };
     assert!(matches!(way_of(&body(local)), Some(Way::Mail(_))));
     let web = rustle_domain::Unsubscribe { one_click: None, mail: None, ..all };
-    assert!(matches!(way_of(&body(web)), Some(Way::Web(_))));
+    assert!(matches!(way_of(&body(web)), Some(Way::Web { site, .. }) if site == "list.shop.example"));
     assert_eq!(way_of(&MessageBody::default()), None);
 }

@@ -24,6 +24,8 @@ pub async fn post_one_click(url: &str) -> Result<(), EngineError> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
+        // A proxy would look the name up again itself, past the check above.
+        .no_proxy()
         .user_agent("Mozilla/5.0 (compatible; Rustle mail client)")
         .resolve(&host, found[0])
         .build()
@@ -35,11 +37,17 @@ pub async fn post_one_click(url: &str) -> Result<(), EngineError> {
         .send()
         .await
         .map_err(|e| EngineError::Server(e.without_url().to_string()))?;
-    let status = resp.status();
-    if status.is_client_error() || status.is_server_error() {
-        return Err(EngineError::Server(format!("the list answered HTTP {}", status.as_u16())));
+    answer(resp.status().as_u16())
+}
+
+/// Only a 2xx answer means the list took it. Redirects are not followed, so a 3xx
+/// means nothing happened yet.
+fn answer(status: u16) -> Result<(), EngineError> {
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(EngineError::Server(format!("the list answered HTTP {status}")))
     }
-    Ok(())
 }
 
 /// An address on the public internet: not this computer, not the home or office
@@ -64,12 +72,20 @@ pub fn is_public(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_public(IpAddr::V4(v4));
             }
-            let first = v6.segments()[0];
+            let seg = v6.segments();
+            if seg[..6].iter().all(|s| *s == 0) && (seg[6] != 0 || seg[7] > 1) {
+                // "::a.b.c.d", the old IPv4-compatible form.
+                let [a, b] = seg[6].to_be_bytes();
+                let [c, d] = seg[7].to_be_bytes();
+                return is_public(IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d)));
+            }
+            let first = seg[0];
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (first & 0xfe00) == 0xfc00
                 || (first & 0xffc0) == 0xfe80
+                || (first & 0xffc0) == 0xfec0
                 || first == 0x2001 && v6.segments()[1] == 0x0db8
                 || first == 0x0064 && v6.segments()[1] == 0xff9b)
         }
@@ -100,6 +116,9 @@ mod tests {
             "::ffff:192.168.1.1",
             "2001:db8::1",
             "64:ff9b::a00:1",
+            "fec0::1",
+            "::192.168.1.1",
+            "::127.0.0.1",
         ] {
             assert!(!is_public(no.parse().unwrap()), "{no}");
         }
@@ -108,9 +127,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_a_2xx_answer_counts() {
+        assert!(answer(200).is_ok() && answer(204).is_ok());
+        for no in [301, 302, 303, 307, 400, 404, 500] {
+            assert!(answer(no).is_err(), "{no}");
+        }
+    }
+
     #[tokio::test]
     async fn addresses_into_your_own_network_are_refused_before_any_request() {
-        for no in ["https://localhost/u", "https://127.0.0.1/u", "http://shop.example/u", "https://router.lan/u"] {
+        for no in [
+            "https://localhost/u",
+            "https://127.0.0.1/u",
+            "http://shop.example/u",
+            "https://router.lan/u",
+            "https://shop.example./u",
+        ] {
             assert!(post_one_click(no).await.is_err(), "{no}");
         }
     }
