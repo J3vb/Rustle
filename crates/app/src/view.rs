@@ -46,6 +46,7 @@ mod invite;
 mod outbox;
 mod reader;
 mod reminders;
+mod safe_link;
 mod sidebar;
 mod web;
 
@@ -371,6 +372,11 @@ pub struct MailView {
     /// The right-click menu that is open.
     menu: Option<ContextMenu>,
     folder_dialog: Option<Entity<FolderDialog>>,
+    /// A web link held back by the safe-links check, waiting for the user's choice.
+    link_warning: Option<safe_link::LinkWarning>,
+    /// Tests: web links land here instead of in the browser.
+    #[cfg(test)]
+    opened_links: Option<Vec<String>>,
     _folder_dialog_sub: Option<Subscription>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
@@ -506,6 +512,9 @@ impl MailView {
             _settings_sub: None,
             menu: None,
             folder_dialog: None,
+            link_warning: None,
+            #[cfg(test)]
+            opened_links: Some(Vec::new()),
             _folder_dialog_sub: None,
             security: None,
             password_dialog: None,
@@ -1432,7 +1441,9 @@ impl MailView {
     }
 
     fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.take().is_some() {
+        if self.link_warning.is_some() {
+            self.close_link_warning(false, cx);
+        } else if self.menu.take().is_some() {
             cx.notify();
         } else if self.move_menu {
             self.move_menu = false;
@@ -2939,12 +2950,21 @@ impl MailView {
             let address = rest.split('?').next().unwrap_or("").to_string();
             tracing::info!("mail link opened in compose");
             self.start_compose_to(ComposeKind::New, Some(address), cx);
-        } else if lower.starts_with("https://") || lower.starts_with("http://") {
-            tracing::info!("web link opened in browser");
-            if let Err(e) = open::that_detached(url) {
-                self.state.status = Status::Error(format!("Could not open the link: {e}"));
-                cx.notify();
-            }
+        } else if (lower.starts_with("https://") || lower.starts_with("http://")) && self.link_is_safe(url, cx) {
+            self.open_web_link(url, cx);
+        }
+    }
+
+    fn open_web_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        tracing::info!("web link opened in browser");
+        #[cfg(test)]
+        if let Some(opened) = &mut self.opened_links {
+            opened.push(url.to_string());
+            return;
+        }
+        if let Err(e) = open::that_detached(url) {
+            self.state.status = Status::Error(format!("Could not open the link: {e}"));
+            cx.notify();
         }
     }
 
@@ -3525,6 +3545,7 @@ impl Render for MailView {
                         .child(form),
                 )
             })
+            .children(self.render_link_warning(cx))
             .into_any_element()
     }
 }
@@ -8171,5 +8192,6 @@ mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
     }
 
+    mod safe_link;
     mod web;
 }
