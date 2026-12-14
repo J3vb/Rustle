@@ -112,6 +112,7 @@ fn public_ip(ip: IpAddr) -> bool {
                 return public_ip(embedded(seg[1], seg[2]));
             }
             !(seg[..6] == [0; 6]
+                || (seg[0] == 0x2001 && seg[1] == 0)
                 || v6.is_multicast()
                 || (seg[0] & 0xfe00) == 0xfc00
                 || (seg[0] & 0xffc0) == 0xfe80
@@ -251,7 +252,7 @@ fn webp_frames(data: &[u8]) -> Option<u64> {
         if &data[at..at + 4] == b"ANMF" {
             frames += 1;
         }
-        at = at.checked_add(8 + len + (len & 1))?;
+        at = at.checked_add(len)?.checked_add(8 + (len & 1))?;
     }
     Some(frames.max(1))
 }
@@ -430,6 +431,24 @@ mod tests {
         }
         assert_eq!(webp_frames(&w), Some(30));
         assert_eq!(drawable(&w), None, "30 frames of 3000x3000");
+    }
+
+    /// The redirect rule and the first request use this: only http(s), and no
+    /// local IP address written in the link.
+    #[test]
+    fn links_to_local_addresses_are_refused_before_and_after_a_redirect() {
+        let ok = |u: &str| public_url(&reqwest::Url::parse(u).unwrap());
+        assert!(ok("https://example.org/a.png") && ok("http://8.8.8.8/a.png"));
+        for u in [
+            "http://127.0.0.1/",
+            "http://[::1]/",
+            "http://10.0.0.1:8080/",
+            "http://0x7f.1/",
+            "ftp://example.org/",
+            "file:///etc/passwd",
+        ] {
+            assert!(!ok(u), "{u}");
+        }
     }
 
     /// Security review finding 9: a mail could make Rustle send requests to the
