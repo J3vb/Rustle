@@ -1577,3 +1577,14 @@ fn speed_check() {
     drop(Store::open(dir.path().join("enc.db"), &test_key()).unwrap());
     println!("open encrypted database: {} ms", t.elapsed().as_millis());
 }
+
+#[test]
+fn file_database_uses_wal_with_normal_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("mail.db"), &test_key()).unwrap();
+    let conn = store.conn();
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+    let sync: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, "wal");
+    assert_eq!(sync, 1, "1 = NORMAL");
+}

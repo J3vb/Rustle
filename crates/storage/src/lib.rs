@@ -76,6 +76,9 @@ impl Store {
         encrypt::prepare(path, key)?;
         let conn = Self::open_raw(path, key)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // With WAL this is still safe from corruption; a power cut can only lose the
+        // last moments of writes, which the next sync fetches again. Saves a disk flush per write.
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         Self::init(conn)
     }
 
