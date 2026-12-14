@@ -21,6 +21,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use rustle_accounts::CredentialSource;
+use rustle_domain::folder_label;
 use rustle_domain::{Account, NewMail};
 use rustle_storage::Store;
 use tracing::{Instrument, debug, info, info_span, warn};
@@ -129,11 +130,11 @@ pub async fn sync_some_folders(
         let mut report = SyncReport::default();
         for id in folders {
             let folder = store.folder(*id)?;
-            let span = info_span!("folder", path = %folder.path);
+            let span = info_span!("folder", path = %folder_label(&folder.path));
             match sync_folder(store, session.as_mut(), folder.id, &folder.path, opts).instrument(span).await {
                 Ok(r) => report.add_folder(&folder, r),
                 Err(e) => {
-                    warn!(folder = %folder.path, error = %e, "folder sync failed");
+                    warn!(folder = %folder_label(&folder.path), error = %e, "folder sync failed");
                     report.folder_errors.push((folder.path.clone(), e.to_string()));
                 }
             }
@@ -165,7 +166,7 @@ pub async fn load_older(
     opts: &SyncOptions,
 ) -> Result<OlderReport, EngineError> {
     let folder = store.folder(folder)?;
-    let span = info_span!("load_older", account = account.id.0, path = %folder.path);
+    let span = info_span!("load_older", account = account.id.0, path = %folder_label(&folder.path));
     async move {
         let credentials = creds.credentials(account).await?;
         let mut session = backend.connect(account, &credentials).await?;
@@ -235,12 +236,12 @@ async fn sync_folders(
     let local_folders = store.list_folders(account.id)?;
     for rf in remote.iter().filter(|f| f.selectable) {
         let Some(local) = local_folders.iter().find(|f| f.path == rf.path) else { continue };
-        let span = info_span!("folder", path = %rf.path);
+        let span = info_span!("folder", path = %folder_label(&rf.path));
         match sync_folder(store, session, local.id, &rf.path, opts).instrument(span).await {
             Ok(r) => report.add_folder(local, r),
             Err(e) if e.is_auth() => return Err(e),
             Err(e) => {
-                warn!(folder = %rf.path, error = %e, "folder sync failed, skipping");
+                warn!(folder = %folder_label(&rf.path), error = %e, "folder sync failed, skipping");
                 report.folder_errors.push((rf.path.clone(), e.to_string()));
             }
         }

@@ -6,6 +6,7 @@ use async_imap::types::{Fetch, Flag, NameAttribute};
 use futures::TryStreamExt;
 use rustle_accounts::Credentials;
 use rustle_accounts::oauth::xoauth2_string;
+use rustle_domain::folder_label;
 use rustle_domain::{Flags, FolderRole, MessageHeaders, Security, ServerConfig};
 use tokio::net::TcpStream;
 use tracing::{debug, info, instrument, warn};
@@ -199,7 +200,7 @@ impl ImapConnection {
     }
 
     /// Open a folder read-only.
-    #[instrument(skip(self), fields(host = %self.host))]
+    #[instrument(skip(self, path), fields(host = %self.host, path = %folder_label(path)))]
     pub async fn examine(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
         self.open = None;
         let mb = self.session.examine(path).await?;
@@ -241,7 +242,7 @@ impl ImapConnection {
     }
 
     /// Make a new folder and subscribe to it, so other mail programs show it too.
-    #[instrument(skip(self), fields(host = %self.host))]
+    #[instrument(skip(self, path), fields(host = %self.host, path = %folder_label(path)))]
     pub async fn create_folder(&mut self, path: &str) -> Result<(), ProtocolError> {
         self.session.create(path).await?;
         if let Err(e) = self.session.subscribe(path).await {
@@ -252,7 +253,7 @@ impl ImapConnection {
     }
 
     /// Give a folder another name or place. The server moves its subfolders along.
-    #[instrument(skip(self), fields(host = %self.host))]
+    #[instrument(skip(self, from, to), fields(host = %self.host, from = %folder_label(from), to = %folder_label(to)))]
     pub async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), ProtocolError> {
         self.open = None;
         self.session.rename(from, to).await?;
@@ -265,7 +266,7 @@ impl ImapConnection {
     }
 
     /// Delete a folder and the mail in it for good.
-    #[instrument(skip(self), fields(host = %self.host))]
+    #[instrument(skip(self, path), fields(host = %self.host, path = %folder_label(path)))]
     pub async fn delete_folder(&mut self, path: &str) -> Result<(), ProtocolError> {
         self.open = None;
         self.session.delete(path).await?;
@@ -311,7 +312,7 @@ impl ImapConnection {
     }
 
     /// Open a folder read-write (needed to change flags).
-    #[instrument(skip(self), fields(host = %self.host))]
+    #[instrument(skip(self, path), fields(host = %self.host, path = %folder_label(path)))]
     pub async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
         self.open = None;
         let mb = self.session.select(path).await?;
@@ -396,7 +397,7 @@ impl ImapConnection {
 
     /// Move messages from the selected folder to `dest`. Uses MOVE when the
     /// server has it, otherwise copy, mark deleted and expunge.
-    #[instrument(skip(self, uids), fields(host = %self.host, count = uids.len()))]
+    #[instrument(skip(self, uids, dest), fields(host = %self.host, count = uids.len(), dest = %folder_label(dest)))]
     pub async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), ProtocolError> {
         if uids.is_empty() {
             return Ok(());
@@ -434,7 +435,7 @@ impl ImapConnection {
     }
 
     /// Store a message in a folder, e.g. a copy of sent mail in Sent.
-    #[instrument(skip(self, raw), fields(host = %self.host, bytes = raw.len()))]
+    #[instrument(skip(self, path, raw), fields(host = %self.host, path = %folder_label(path), bytes = raw.len()))]
     pub async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), ProtocolError> {
         let flags = (!flags.is_empty()).then(|| format!("({})", flags.join(" ")));
         self.session.append(path, flags.as_deref(), None, raw).await?;

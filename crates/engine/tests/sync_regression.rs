@@ -1285,6 +1285,21 @@ async fn failed_body_fetch_caches_nothing() {
     assert!(s.store.get_body(m.id).unwrap().is_none());
 }
 
+/// A server that says a mail is bigger than Rustle opens: nothing is downloaded, and
+/// the error says why in plain words.
+#[tokio::test]
+async fn a_mail_bigger_than_the_limit_is_not_downloaded() {
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "Huge", "a@example.com", 100);
+    s.server.set_size("INBOX", uid, rustle_engine::actions::MAX_MESSAGE + 1);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    let err = s.pool().fetch_body(m.id).await.unwrap_err();
+    assert!(err.to_string().contains("101 MB"), "{err}");
+    assert_eq!(s.server.raw_fetch_count(), 0);
+    assert!(s.store.get_body(m.id).unwrap().is_none());
+}
+
 #[tokio::test]
 async fn body_fetch_refuses_after_uid_validity_change() {
     let s = setup();

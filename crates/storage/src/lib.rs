@@ -271,7 +271,7 @@ impl Store {
         let mut removed = 0;
         for f in existing.iter().filter(|f| !keep.contains(&f.path.as_str())) {
             conn.execute("DELETE FROM folders WHERE id = ?1", [f.id.0])?;
-            debug!(path = %f.path, "folder removed locally (gone on server)");
+            debug!(path = %rustle_domain::folder_label(&f.path), "folder removed locally (gone on server)");
             removed += 1;
         }
         Ok(removed)
@@ -593,6 +593,15 @@ impl Store {
                 },
             )
             .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("message#{}", id.0)))
+    }
+
+    /// The size the server gave for a message, in bytes.
+    pub fn message_size(&self, id: MessageId) -> Result<u32> {
+        self.conn()
+            .query_row("SELECT size FROM messages WHERE id = ?1", [id.0], |r| r.get::<_, i64>(0))
+            .optional()?
+            .map(|n| n.clamp(0, i64::from(u32::MAX)) as u32)
             .ok_or_else(|| StoreError::NotFound(format!("message#{}", id.0)))
     }
 

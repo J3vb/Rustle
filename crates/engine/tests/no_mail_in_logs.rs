@@ -1,5 +1,5 @@
 //! The log files must never hold what is in someone's mail: not the subject,
-//! not the text, not who wrote it. Logs are plain files next to the encrypted
+//! not the text, not who wrote it, not the names of folders the user made. Logs are plain files next to the encrypted
 //! database, so anything in them would undo the encryption.
 //!
 //! This walks a message through sync, opening, search, and sending, with every
@@ -23,6 +23,8 @@ const SENDER: &str = "hiddenperson@example.org";
 const REPLY_SUBJECT: &str = "Replysubject3390";
 const REPLY_TEXT: &str = "Replytextmarker4417";
 const RECIPIENT: &str = "otherperson@example.net";
+/// A folder the user made: its name can be as private as a subject.
+const OWN_FOLDER: &str = "Lawyerfolder6203";
 
 fn wait_for(handle: &EngineHandle, what: &str, mut found: impl FnMut(&Event) -> bool) {
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
@@ -54,6 +56,8 @@ fn mail_content_never_reaches_the_logs() {
     let server = FakeBackend::new();
     server.add_folder("INBOX", Some(FolderRole::Inbox));
     server.add_folder("Sent", Some(FolderRole::Sent));
+    server.add_folder(OWN_FOLDER, None);
+    server.deliver(OWN_FOLDER, "Other", "x@example.com", 1_700_000_000);
     let raw = format!(
         "From: Hidden Person <{SENDER}>\r\nTo: me@example.com\r\nSubject: {SUBJECT}\r\n\
          Message-ID: <abc@example.org>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{TEXT}\r\n"
@@ -105,6 +109,7 @@ fn mail_content_never_reaches_the_logs() {
             ("reply subject", REPLY_SUBJECT),
             ("reply text", REPLY_TEXT),
             ("recipient", RECIPIENT),
+            ("own folder name", OWN_FOLDER),
         ] {
             assert!(!line.contains(marker), "a {} line from {} holds the mail's {name}", entry.level, entry.target);
         }
