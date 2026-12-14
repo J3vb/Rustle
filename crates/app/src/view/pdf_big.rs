@@ -57,13 +57,11 @@ impl MailView {
         }
     }
 
-    /// Close the big PDF page and give the keyboard back to the mail. Says whether one was open.
-    pub(super) fn close_pdf_big(&mut self) -> bool {
-        if self.pdf_big.take().is_none() {
-            return false;
+    /// Close the big PDF page and give the keyboard back to the mail.
+    fn close_pdf_big(&mut self) {
+        if self.pdf_big.take().is_some() {
+            self.pending_focus = Some(self.focus.clone());
         }
-        self.pending_focus = Some(self.focus.clone());
-        true
     }
 
     fn click_closes_pdf_big(&mut self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -72,7 +70,9 @@ impl MailView {
     }
 
     /// Before a frame is drawn: a big page whose mail is not what the window shows
-    /// any more (another mail, the calendar, a reply being written) is closed.
+    /// any more (another mail, the calendar, a reply being written) is closed. The
+    /// keyboard goes to what took the mail's place when that asked for it, else to
+    /// the mail. While the page stays, the keyboard stays with it.
     pub(super) fn check_pdf_big(&mut self) {
         let Some(big) = self.pdf_big else { return };
         let mail_is_open = matches!(&self.state.body, BodyView::Ready(id, _) if *id == big.message);
@@ -81,7 +81,14 @@ impl MailView {
             Some(PdfView::Ready { pages, .. }) if big.page < pages.len()
         );
         if !mail_is_open || !page_is_there || !self.shows_actions() {
-            self.close_pdf_big();
+            self.pdf_big = None;
+            if self.pending_focus.as_ref().is_none_or(|asked| *asked == self.pdf_big_focus) {
+                self.pending_focus = Some(self.focus.clone());
+            }
+        } else if self.pending_focus.as_ref() == Some(&self.focus) {
+            // Something gave the keyboard back to the mail (a dialog that closed),
+            // but the page still lies over it.
+            self.pending_focus = Some(self.pdf_big_focus.clone());
         }
     }
 

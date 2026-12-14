@@ -145,13 +145,14 @@ impl ListColumns {
 
     /// What fits in a list `list_w` pixels wide. `scale` is the text size compared to
     /// Normal. In a narrow list the name columns shrink first. When that is not enough
-    /// Size is left out, then To, and the names get back the room that gives. From,
-    /// the subject and Date always stay: in the narrowest list the subject gives way.
+    /// Size is left out, then To when From is shown too, and the names get back the
+    /// room that gives. One name column, the subject and Date always stay: in the
+    /// narrowest list the subject gives way.
     pub fn fit(&self, list_w: f32, scale: f32) -> Fit {
         let name = |on: bool, width: f32| on.then(|| width.clamp(MIN_NAME, MAX_NAME) * scale);
         let least = MIN_NAME * scale;
         let mut fit = Fit::default();
-        for (size, to) in [(self.size, self.to), (false, self.to), (false, false)] {
+        for (size, to) in [(self.size, self.to), (false, self.to), (false, self.to && !self.from)] {
             fit = Fit {
                 from: name(self.from, self.from_w),
                 to: name(to, self.to_w),
@@ -175,8 +176,18 @@ impl ListColumns {
 
     /// Are the name columns drawn narrower than chosen, for lack of room?
     pub fn names_are_shrunk(&self, fit: &Fit, scale: f32) -> bool {
-        let shrunk = |drawn: Option<f32>, chosen: f32| drawn.is_some_and(|w| w + 0.01 < chosen * scale);
+        let shrunk = |drawn: Option<f32>, chosen: f32| {
+            drawn.is_some_and(|w| w + 0.01 < chosen.clamp(MIN_NAME, MAX_NAME) * scale)
+        };
         shrunk(fit.from, self.from_w) || shrunk(fit.to, self.to_w)
+    }
+
+    /// The widest a name column can be made (at Normal text size) in a list `list_w`
+    /// wide that draws `fit` now, so the other columns and the subject keep their room.
+    pub fn widest(&self, column: Column, fit: &Fit, list_w: f32, scale: f32) -> f32 {
+        let drawn = fit.width(column).unwrap_or(0.);
+        let spare = (list_w - fit.needs(scale)).max(0.);
+        ((drawn + spare) / scale).floor().clamp(MIN_NAME, MAX_NAME)
     }
 }
 
@@ -256,6 +267,62 @@ mod tests {
         assert!(columns.names_are_shrunk(&columns.fit(300., 1.), 1.));
         let without_names = ListColumns { from: false, ..ListColumns::default() };
         assert!(!without_names.names_are_shrunk(&without_names.fit(100., 1.), 1.));
+    }
+
+    /// Review: with From switched off, a narrow list dropped To as well and the rows
+    /// showed no person at all.
+    #[test]
+    fn to_stays_when_it_is_the_only_name_column() {
+        let sent = ListColumns { from: false, to: true, size: true, date: true, ..ListColumns::default() };
+        for scale in [1., 1.25] {
+            for list_w in [100., 260., 300.] {
+                let fit = sent.fit(list_w, scale);
+                assert_eq!(fit.from, None);
+                assert!(fit.to.is_some_and(|w| w >= MIN_NAME * scale), "{list_w} at {scale}: {fit:?}");
+                assert_eq!(fit.date, Some(64. * scale));
+            }
+        }
+        assert_eq!(sent.fit(100., 1.), Fit { from: None, to: Some(MIN_NAME), size: None, date: Some(64.) });
+    }
+
+    /// Review: a width from the file that is out of range counted as "shrunk" for
+    /// good, and the edges could not be dragged any more.
+    #[test]
+    fn a_width_out_of_range_in_the_file_is_not_shrunk() {
+        let columns: ListColumns = serde_json::from_str(r#"{"to":true,"from_w":500.0,"to_w":5.0}"#).unwrap();
+        let fit = columns.fit(2000., 1.);
+        assert_eq!((fit.from, fit.to), (Some(MAX_NAME), Some(MIN_NAME)));
+        assert!(!columns.names_are_shrunk(&fit, 1.));
+        assert!(columns.names_are_shrunk(&columns.fit(300., 1.), 1.), "a narrow list still shrinks them");
+    }
+
+    /// Review: an edge dragged past the room of the list made the names shrink, and
+    /// from then on the edge did nothing.
+    #[test]
+    fn the_widest_name_column_still_fits_the_list() {
+        for scale in [0.875, 1., 1.125, 1.25] {
+            for list_w in [330., 470., 800.] {
+                let mut columns = ListColumns { to: true, ..ListColumns::default() };
+                let fit = columns.fit(list_w, scale);
+                if columns.names_are_shrunk(&fit, scale) {
+                    continue;
+                }
+                let widest = columns.widest(Column::From, &fit, list_w, scale);
+                assert!(widest >= columns.from_w, "{list_w} at {scale}");
+                columns.set_width(Column::From, widest);
+                let fit = columns.fit(list_w, scale);
+                assert!(!columns.names_are_shrunk(&fit, scale), "{list_w} at {scale}: {widest} {fit:?}");
+                if widest < MAX_NAME {
+                    columns.set_width(Column::From, widest + 1.);
+                    assert!(columns.names_are_shrunk(&columns.fit(list_w, scale), scale), "one more does not fit");
+                }
+            }
+        }
+        // 470 wide with From and Date: the subject keeps its 60.
+        let columns = ListColumns::default();
+        let fit = columns.fit(470., 1.);
+        assert_eq!(columns.widest(Column::From, &fit, 470., 1.), 276.);
+        assert_eq!(columns.widest(Column::From, &fit, 2000., 1.), MAX_NAME);
     }
 
     #[test]

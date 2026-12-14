@@ -146,6 +146,73 @@ fn the_big_page_closes_when_the_window_shows_something_else(cx: &mut TestAppCont
     assert!(cx.debug_bounds("pdf-big").is_none(), "nothing lies over the reply");
 }
 
+/// Review: when the calendar or a reply took the place of the mail, the keyboard went
+/// to the mail list hidden behind it, and typing there ran mail keys.
+#[gpui::test]
+fn when_the_big_page_gives_way_the_keyboard_goes_to_what_is_shown(cx: &mut TestAppContext) {
+    let (view, cx, id) = open_pdf_mail(cx);
+    let mails = view.read_with(cx, |v, _| v.state.messages.len());
+    let mail_keys = view.read_with(cx, |v, _| v.focus.clone());
+
+    click(cx, "pdf-0-page-0");
+    view.update(cx, |v, cx| v.show_screen(Screen::Calendar, cx));
+    cx.run_until_parked();
+    let calendar = view.read_with(cx, |v, cx| v.calendar.read(cx).focus_handle(cx));
+    assert!(cx.update(|window, _| calendar.is_focused(window)), "the calendar has the keyboard");
+    assert!(!cx.update(|window, _| mail_keys.is_focused(window)));
+
+    view.update(cx, |v, cx| v.show_screen(Screen::Mail, cx));
+    cx.run_until_parked();
+    click(cx, "pdf-0-page-0");
+    view.update(cx, |v, cx| v.start_compose(ComposeKind::Reply, cx));
+    cx.run_until_parked();
+    assert!(!cx.update(|window, _| mail_keys.is_focused(window)), "the reply has the keyboard");
+    cx.simulate_keystrokes("delete a f");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.messages.len(), mails, "typing in the reply deletes no mail");
+        assert!(v.compose.is_some());
+        assert!(!v.state.messages.iter().find(|m| m.id == id).unwrap().flags.flagged);
+    });
+}
+
+/// When the mail itself goes away under the big page, the keyboard is back with the list.
+#[gpui::test]
+fn when_the_mail_of_the_big_page_goes_the_keyboard_is_back_with_the_list(cx: &mut TestAppContext) {
+    let (view, cx, _) = open_pdf_mail(cx);
+    let mail_keys = view.read_with(cx, |v, _| v.focus.clone());
+    click(cx, "pdf-0-page-0");
+    assert!(!cx.update(|window, _| mail_keys.is_focused(window)), "the page has the keyboard");
+    view.update(cx, |v, cx| {
+        v.state.body = BodyView::Nothing;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), None);
+    assert!(cx.update(|window, _| mail_keys.is_focused(window)));
+}
+
+/// Review: if something hands the keyboard back to the mail while the page is still
+/// big (a dialog that closes), the mail keys must not work under the page.
+#[gpui::test]
+fn the_keyboard_stays_with_the_big_page_when_a_dialog_closes(cx: &mut TestAppContext) {
+    let (view, cx, id) = open_pdf_mail(cx);
+    let mails = view.read_with(cx, |v, _| v.state.messages.len());
+    click(cx, "pdf-0-page-0");
+    view.update(cx, |v, cx| v.close_folder_dialog(cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("delete a f");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.messages.len(), mails, "no mail was deleted");
+        assert_eq!(v.state.selected().unwrap().id, id);
+        assert!(v.pdf_big.is_some(), "the page is still shown");
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), None, "and Esc still closes it");
+}
+
 /// Review: in a narrow window the edges of the page fell outside it.
 #[gpui::test]
 fn in_a_narrow_window_the_big_page_is_made_to_fit(cx: &mut TestAppContext) {

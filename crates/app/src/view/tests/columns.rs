@@ -217,6 +217,62 @@ fn a_drag_in_a_list_too_narrow_for_the_names_keeps_the_chosen_widths(cx: &mut Te
     assert_eq!(view.read_with(cx, |v, _| v.layout.columns.clone()), chosen);
 }
 
+/// Review: an edge dragged too far right made the names shrink; after that the edge
+/// did nothing any more, also on the way back, and the too-wide width was saved.
+#[gpui::test]
+fn an_edge_dragged_too_far_stops_where_the_list_ends_and_can_go_back(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    let list_w = view.read_with(cx, |v, _| v.fitted.1);
+    let subject_before = width(cx, "column-subject");
+    assert!(subject_before > 100., "{subject_before}");
+
+    // One drag: far to the right, then back to 30 more than at the start.
+    let start = center(cx, "column-edge-from");
+    let at = |by: f32| gpui::point(start.x + px(by), start.y);
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(at(6.), MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(at(300.), MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let widest = width(cx, "from-0");
+    assert!(widest > 116. && widest < 116. + 300., "From stops before the list ends: {widest}");
+    assert!(width(cx, "column-subject") >= 59., "the subject keeps its room");
+    assert_eq!(width(cx, "column-date"), 64.);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.layout.columns.from_w, widest, "what is saved is what is drawn");
+        assert!(!v.layout.columns.names_are_shrunk(&v.layout.columns.fit(list_w, 1.), 1.));
+    });
+
+    cx.simulate_mouse_move(at(30.), MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(at(30.), MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!((width(cx, "from-0") - 146.).abs() <= 1., "the edge follows the mouse back: {}", width(cx, "from-0"));
+
+    // And a new drag still works.
+    drag_edge(cx, "column-edge-from", -20.);
+    assert!((width(cx, "from-0") - 126.).abs() <= 1.);
+}
+
+/// Review: with From switched off, a narrow list with Large text showed no person at all.
+#[gpui::test]
+fn with_only_to_chosen_a_narrow_list_keeps_it(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        let mut settings = v.settings.clone();
+        settings.text_size = crate::settings::TextSize::Large;
+        v.apply_settings(settings, cx);
+        v.layout.columns = ListColumns { from: false, to: true, size: true, date: true, ..ListColumns::default() };
+        v.layout.list_w = crate::layout::MIN_LIST;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let scale = view.read_with(cx, |v, _| v.text_scale());
+    assert!(cx.debug_bounds("column-from").is_none());
+    assert!(cx.debug_bounds("column-to").is_some(), "To stays");
+    assert!(width(cx, "column-to") >= MIN_NAME * scale - 0.01);
+    assert_eq!(width(cx, "to-0"), width(cx, "column-to"));
+    assert!((width(cx, "column-date") - 64. * scale).abs() < 0.01);
+}
+
 /// Review: the older mails of an open conversation did not line up under the names.
 #[gpui::test]
 fn the_rows_of_an_open_conversation_stay_in_line(cx: &mut TestAppContext) {

@@ -1469,7 +1469,7 @@ impl MailView {
     }
 
     fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.take().is_some() || self.close_pdf_big() {
+        if self.menu.take().is_some() {
             cx.notify();
         } else if self.move_menu {
             self.move_menu = false;

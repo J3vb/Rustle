@@ -39,14 +39,18 @@ impl MailView {
 
     /// The right edge of a name column is dragged to window x position `x`. In a list
     /// too narrow for the chosen widths the names are drawn narrower than chosen: a drag
-    /// there would save the narrow width for good, so it does nothing.
+    /// there would save the narrow width for good, so it does nothing. A drag never
+    /// makes a column wider than the list has room for, so it cannot bring that about.
     pub(super) fn drag_column(&mut self, column: Column, x: f32) {
-        if self.layout.columns.names_are_shrunk(&self.list_fit, self.text_scale()) {
+        let scale = self.text_scale();
+        let columns = &self.layout.columns;
+        if columns.names_are_shrunk(&self.list_fit, scale) {
             return;
         }
         // The edge that is held sits in the middle of the gap after the column.
-        let width = (x - GAP / 2. - self.column_left(column)) / self.text_scale();
-        self.layout.columns.set_width(column, width);
+        let asked = (x - GAP / 2. - self.column_left(column)) / scale;
+        let widest = columns.widest(column, &self.list_fit, self.fitted.1, scale);
+        self.layout.columns.set_width(column, asked.min(widest));
     }
 
     pub(super) fn render_columns_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
