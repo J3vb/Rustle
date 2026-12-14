@@ -1467,14 +1467,43 @@ mod account_setup {
         assert!(
             matches!(w.creds.credentials(&acc).await.unwrap(), rustle_accounts::Credentials::Password(p) if p == "old")
         );
-        w.setup().sign_in(id, Some(Secret::new("new"))).await.unwrap();
+        w.setup().sign_in(id, Some(Secret::new("new")), None).await.unwrap();
         assert!(
             matches!(w.creds.credentials(&acc).await.unwrap(), rustle_accounts::Credentials::Password(p) if p == "new")
         );
         // A rejected new password keeps the old one.
         w.server.reject_login(true);
-        assert!(w.setup().sign_in(id, Some(Secret::new("bad"))).await.is_err());
+        assert!(w.setup().sign_in(id, Some(Secret::new("bad")), None).await.is_err());
         assert_eq!(w.secrets.get(id, SecretKind::Password).unwrap().as_deref(), Some("new"));
+    }
+
+    /// Feature list: "Edit account settings". New servers are kept only when signing in there works.
+    #[tokio::test]
+    async fn an_account_with_its_own_servers_can_move_to_new_ones() {
+        use rustle_domain::{Security, ServerConfig};
+        let w = world();
+        let mut own = preset(Provider::Custom, "me@example.org", "Me");
+        own.imap = ServerConfig { host: "imap.example.org".into(), port: 993, security: Security::Tls };
+        own.smtp = ServerConfig { host: "smtp.example.org".into(), port: 587, security: Security::StartTls };
+        let id = w.setup().add(own, Some(Secret::new("pw"))).await.unwrap();
+        let imap = ServerConfig { host: "mail.example.org".into(), port: 993, security: Security::Tls };
+        let smtp = ServerConfig { host: "mail.example.org".into(), port: 465, security: Security::Tls };
+
+        w.server.reject_login(true);
+        assert!(w.setup().sign_in(id, Some(Secret::new("pw")), Some((imap.clone(), smtp.clone()))).await.is_err());
+        assert_eq!(w.store.get_account(id).unwrap().config.imap.host, "imap.example.org", "unchanged");
+        w.server.reject_login(false);
+        w.setup().sign_in(id, Some(Secret::new("pw")), Some((imap.clone(), smtp.clone()))).await.unwrap();
+        let cfg = w.store.get_account(id).unwrap().config;
+        assert_eq!((cfg.imap, cfg.smtp), (imap.clone(), smtp.clone()));
+
+        // A provider's account keeps the provider's servers.
+        let telenet_id = w.setup().add(telenet(), Some(Secret::new("pw"))).await.unwrap();
+        let refused = w.setup().sign_in(telenet_id, Some(Secret::new("pw")), Some((imap, smtp))).await;
+        assert!(refused.unwrap_err().to_string().contains("set by its provider"));
+        // An empty server name is caught before anything goes out.
+        let empty = ServerConfig { host: " ".into(), port: 993, security: Security::Tls };
+        assert!(w.setup().sign_in(id, Some(Secret::new("pw")), Some((empty.clone(), empty))).await.is_err());
     }
 
     #[tokio::test]
@@ -1853,7 +1882,8 @@ mod sending {
         assert!(matches!(events.last(), Some(Event::SendFailed { kept: Kept::Stopped, .. })), "{events:?}");
 
         s.server.reject_login(false);
-        let again = Command::SignIn { account: s.account.id, password: Some(rustle_domain::Secret::new("pw")) };
+        let again =
+            Command::SignIn { account: s.account.id, password: Some(rustle_domain::Secret::new("pw")), servers: None };
         handle.send(again);
         let events = wait_for(&handle, |e| matches!(e, Event::MessageSent { .. }));
         assert!(events.contains(&Event::SignedIn { account: s.account.id }), "{events:?}");

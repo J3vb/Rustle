@@ -86,6 +86,21 @@ fn parse_port(text: &str, what: &str) -> Result<u16, String> {
     }
 }
 
+/// The incoming and outgoing server typed in the form. IMAP always goes over SSL;
+/// SMTP over SSL on port 465 and with STARTTLS on the others.
+pub fn custom_servers(v: &Values) -> Result<(ServerConfig, ServerConfig), String> {
+    let imap_port = parse_port(&v.imap_port, "IMAP")?;
+    let smtp_port = parse_port(&v.smtp_port, "SMTP")?;
+    if imap_port == 143 {
+        return Err("Rustle needs IMAP over SSL. Use port 993.".into());
+    }
+    let smtp_security = if smtp_port == 465 { Security::Tls } else { Security::StartTls };
+    Ok((
+        ServerConfig { host: v.imap_host.trim().to_string(), port: imap_port, security: Security::Tls },
+        ServerConfig { host: v.smtp_host.trim().to_string(), port: smtp_port, security: smtp_security },
+    ))
+}
+
 /// Turn the form into an account config, or say what to fix.
 pub fn build_config(kind: Kind, v: &Values) -> Result<AccountConfig, String> {
     let email = v.email.trim();
@@ -108,22 +123,10 @@ pub fn build_config(kind: Kind, v: &Values) -> Result<AccountConfig, String> {
                 c
             }
             None => {
-                let imap_port = parse_port(&v.imap_port, "IMAP")?;
-                let smtp_port = parse_port(&v.smtp_port, "SMTP")?;
-                let imap_security = match imap_port {
-                    993 => Security::Tls,
-                    143 => return Err("Rustle needs IMAP over SSL. Use port 993.".into()),
-                    _ => Security::Tls,
-                };
-                let smtp_security = match smtp_port {
-                    465 => Security::Tls,
-                    _ => Security::StartTls,
-                };
+                let (imap, smtp) = custom_servers(v)?;
                 let mut c = preset(Provider::Custom, email, &name);
-                c.imap =
-                    ServerConfig { host: v.imap_host.trim().to_string(), port: imap_port, security: imap_security };
-                c.smtp =
-                    ServerConfig { host: v.smtp_host.trim().to_string(), port: smtp_port, security: smtp_security };
+                c.imap = imap;
+                c.smtp = smtp;
                 c
             }
         },
@@ -155,6 +158,11 @@ pub enum FormEvent {
     SaveSignature {
         account: AccountId,
         text: String,
+    },
+    /// Keep this as the name in front of the account's address.
+    SaveName {
+        account: AccountId,
+        name: String,
     },
     /// Keep these as the other addresses the account sends as.
     SaveAliases {
@@ -196,6 +204,9 @@ pub struct AccountForm {
     confirm_remove: bool,
     /// Server fields the user edited; those are no longer filled in automatically.
     servers_touched: bool,
+    /// The account as it is stored, for an existing one: what the fields started with.
+    current: Option<AccountConfig>,
+    pub name_saved: bool,
     suggested: (String, String),
     focus: FocusHandle,
     _subs: Vec<Subscription>,
@@ -263,6 +274,8 @@ impl AccountForm {
             app_password: false,
             confirm_remove: false,
             servers_touched: false,
+            current: None,
+            name_saved: false,
             suggested: Default::default(),
             focus: cx.focus_handle(),
             _subs: subs,
@@ -368,6 +381,63 @@ impl AccountForm {
         cx.emit(FormEvent::SaveSignature { account, text });
     }
 
+    /// Fill the fields of an existing account with how it is set up now.
+    pub fn set_current(&mut self, cfg: &AccountConfig, cx: &mut Context<Self>) {
+        self.name.update(cx, |i, cx| i.set_text(cfg.display_name.clone(), cx));
+        self.imap_host.update(cx, |i, cx| i.set_text(cfg.imap.host.clone(), cx));
+        self.imap_port.update(cx, |i, cx| i.set_text(cfg.imap.port.to_string(), cx));
+        self.smtp_host.update(cx, |i, cx| i.set_text(cfg.smtp.host.clone(), cx));
+        self.smtp_port.update(cx, |i, cx| i.set_text(cfg.smtp.port.to_string(), cx));
+        self.current = Some(cfg.clone());
+        self.name_saved = false;
+    }
+
+    /// Servers can be changed for accounts with their own servers and a password.
+    fn servers_editable(&self) -> bool {
+        self.current.as_ref().is_some_and(|c| c.provider == Provider::Custom && c.auth == AuthKind::Password)
+    }
+
+    fn save_name(&mut self, cx: &mut Context<Self>) {
+        let Mode::Existing { account, .. } = self.mode else { return };
+        let name = self.name.read(cx).text().trim().to_string();
+        cx.emit(FormEvent::SaveName { account, name });
+    }
+
+    #[cfg(test)]
+    pub fn set_name_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.name.update(cx, |i, cx| i.set_text(text.to_string(), cx));
+    }
+
+    #[cfg(test)]
+    pub fn set_password_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.password.update(cx, |i, cx| i.set_text(text.to_string(), cx));
+    }
+
+    #[cfg(test)]
+    pub fn set_servers_for_test(
+        &mut self,
+        imap: &str,
+        imap_port: &str,
+        smtp: &str,
+        smtp_port: &str,
+        cx: &mut Context<Self>,
+    ) {
+        for (field, text) in [
+            (&self.imap_host, imap),
+            (&self.imap_port, imap_port),
+            (&self.smtp_host, smtp),
+            (&self.smtp_port, smtp_port),
+        ] {
+            field.update(cx, |i, cx| i.set_text(text.to_string(), cx));
+        }
+    }
+
+    /// The view stored the name.
+    pub fn name_was_saved(&mut self, cx: &mut Context<Self>) {
+        self.name_saved = true;
+        cx.notify();
+    }
+
     /// Show the send-as addresses that are stored for this account.
     pub fn set_aliases(&mut self, list: &[rustle_domain::Address], cx: &mut Context<Self>) {
         let text = list.iter().map(crate::compose_logic::fmt).collect::<Vec<_>>().join("\n");
@@ -455,7 +525,16 @@ impl AccountForm {
                 if password.as_ref().is_some_and(|p| p.expose().is_empty()) {
                     return self.set_error("Enter your password.".into(), cx);
                 }
-                Command::SignIn { account: *account, password }
+                // Changed servers are tried with this sign-in and only kept when it works.
+                let servers = match self.current.as_ref().filter(|_| self.servers_editable()) {
+                    Some(cur) => match custom_servers(&v) {
+                        Ok(new) if (&new.0, &new.1) != (&cur.imap, &cur.smtp) => Some(new),
+                        Ok(_) => None,
+                        Err(e) => return self.set_error(e, cx),
+                    },
+                    None => None,
+                };
+                Command::SignIn { account: *account, password, servers }
             }
         };
         self.busy = true;
@@ -792,6 +871,48 @@ impl Render for AccountForm {
                 ));
                 if *auth == AuthKind::Password {
                     body = body.child(label("Password", self.password.clone()));
+                }
+                body = body.child(label(
+                    "Your name: shown in front of your address in mail you send",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(self.name.clone()))
+                        .child(
+                            button("form-save-name", "Save name", false)
+                                .on_click(cx.listener(|t, _, _, cx| t.save_name(cx))),
+                        )
+                        .when(self.name_saved, |d| {
+                            d.child(
+                                div()
+                                    .debug_selector(|| "form-name-saved".into())
+                                    .text_xs()
+                                    .text_color(Theme::ok())
+                                    .child("Saved"),
+                            )
+                        }),
+                ));
+                if self.servers_editable() {
+                    body = body
+                        .child(div().text_xs().text_color(Theme::muted()).child(
+                            "Servers: change them and press Sign in again. They are only kept when the sign-in works.",
+                        ))
+                        .child(
+                            div()
+                                .debug_selector(|| "form-servers".into())
+                                .flex()
+                                .gap_2()
+                                .child(div().flex_1().child(label("Incoming server (IMAP)", self.imap_host.clone())))
+                                .child(div().w(scaled(80.)).child(label("Port", self.imap_port.clone()))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(div().flex_1().child(label("Outgoing server (SMTP)", self.smtp_host.clone())))
+                                .child(div().w(scaled(80.)).child(label("Port", self.smtp_port.clone()))),
+                        );
                 }
                 body = body
                     .child(label(

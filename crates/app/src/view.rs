@@ -633,10 +633,28 @@ impl MailView {
             FormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
             FormEvent::SaveSignature { account, text } => this.save_signature(*account, text, cx),
             FormEvent::SaveAliases { account, aliases } => this.save_aliases(*account, aliases, cx),
+            FormEvent::SaveName { account, name } => this.save_account_name(*account, name, cx),
             FormEvent::Close => this.close_form(cx),
         }));
         self.pending_focus = Some(form.read(cx).first_field(cx));
         self.form = Some(form);
+        cx.notify();
+    }
+
+    fn save_account_name(&mut self, account: rustle_domain::AccountId, name: &str, cx: &mut Context<Self>) {
+        match self.state.store().set_display_name(account, name) {
+            Ok(()) => {
+                self.state.status = Status::Ok("Name saved".into());
+                self.state.reload();
+                if let Some(form) = &self.form {
+                    form.update(cx, |f, cx| f.name_was_saved(cx));
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "could not save the account name");
+                self.state.status = Status::Error(format!("Could not save the name: {e}"));
+            }
+        }
         cx.notify();
     }
 
@@ -1181,6 +1199,7 @@ impl MailView {
             auth: t.account.config.auth,
             provider: t.account.config.provider,
         };
+        let config = t.account.config.clone();
         self.open_form(mode, cx);
         let signature = self.state.store().signature(account).unwrap_or_default();
         let aliases = self.state.store().aliases(account).unwrap_or_else(|e| {
@@ -1189,6 +1208,7 @@ impl MailView {
         });
         if let Some(form) = &self.form {
             form.update(cx, |f, cx| {
+                f.set_current(&config, cx);
                 f.set_signature(signature, cx);
                 f.set_aliases(&aliases, cx);
             });
@@ -5606,7 +5626,9 @@ mod tests {
         cx.simulate_input("newpass");
         cx.simulate_keystrokes("enter");
         match &rec.take()[..] {
-            [Command::SignIn { account, password: Some(p) }] => assert!(*account == id && p.expose() == "newpass"),
+            [Command::SignIn { account, password: Some(p), servers: None }] => {
+                assert!(*account == id && p.expose() == "newpass")
+            }
             other => panic!("{other:?}"),
         }
         view.update(cx, |v, cx| v.close_form(cx));
@@ -8149,6 +8171,7 @@ mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
     }
 
+    mod accounts;
     mod actions;
     mod compose;
     mod web;

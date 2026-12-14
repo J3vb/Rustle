@@ -4,7 +4,7 @@
 //! in the password never leaves a broken account behind.
 
 use rustle_accounts::{Authorizer, CredentialSource, Credentials, SecretKind, SecretStore};
-use rustle_domain::{Account, AccountConfig, AccountId, AuthKind, Secret};
+use rustle_domain::{Account, AccountConfig, AccountId, AuthKind, Provider, Secret, ServerConfig};
 use rustle_storage::Store;
 use tracing::{Instrument, info, info_span, warn};
 
@@ -74,16 +74,34 @@ impl AccountSetup<'_> {
         .await
     }
 
-    /// Replace the stored password or token of an existing account.
-    pub async fn sign_in(&self, account: AccountId, password: Option<Secret>) -> Result<(), EngineError> {
-        let span = info_span!("sign_in", %account);
+    /// Replace the stored password or token of an existing account. With `servers`, an
+    /// account with its own servers moves to them; they are only kept once the sign-in works there.
+    pub async fn sign_in(
+        &self,
+        account: AccountId,
+        password: Option<Secret>,
+        servers: Option<(ServerConfig, ServerConfig)>,
+    ) -> Result<(), EngineError> {
+        let span = info_span!("sign_in", %account, new_servers = servers.is_some());
         async {
-            let acc = self.store.get_account(account)?;
-            if acc.config.auth == AuthKind::Password && password.as_ref().is_none_or(|p| p.expose().is_empty()) {
+            let mut cfg = self.store.get_account(account)?.config;
+            if cfg.auth == AuthKind::Password && password.as_ref().is_none_or(|p| p.expose().is_empty()) {
                 return Err(EngineError::Invalid("Enter your password.".into()));
             }
-            let (creds, kind, secret) = self.obtain(&acc.config, password).await?;
-            self.verify(&acc.config, &creds).await?;
+            if let Some((imap, smtp)) = &servers {
+                if cfg.provider != Provider::Custom || cfg.auth != AuthKind::Password {
+                    return Err(EngineError::Invalid("The servers of this account are set by its provider.".into()));
+                }
+                cfg.imap = imap.clone();
+                cfg.smtp = smtp.clone();
+                validate(&cfg, password.as_ref()).map_err(EngineError::Invalid)?;
+            }
+            let (creds, kind, secret) = self.obtain(&cfg, password).await?;
+            self.verify(&cfg, &creds).await?;
+            if servers.is_some() {
+                self.store.set_servers(account, &cfg.imap, &cfg.smtp)?;
+                info!("servers changed");
+            }
             self.secrets.set(account, kind, secret.expose())?;
             self.credentials.invalidate(account);
             info!("signed in");
