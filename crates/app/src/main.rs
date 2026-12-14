@@ -59,7 +59,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use gpui::prelude::*;
-use gpui::{App, Bounds, Entity, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{AnyWindowHandle, App, Bounds, Entity, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use rustle_accounts::{
     BrowserAuthorizer, FakeAuthorizer, KeyringKeySlot, KeyringSecrets, MemorySecrets, OAuthClients, SecretKind,
     SecretStore, StoredCredentials, preset,
@@ -76,6 +76,19 @@ use crate::lock::{Security, UnlockEvent, UnlockMode, UnlockView};
 use crate::settings::SettingsFile;
 use crate::view::{Locked, MailView, Quit, key_bindings};
 use crate::window_place::WindowPlace;
+
+thread_local! {
+    /// The window a second start brings to the front: the unlock window, then the mail window.
+    static FRONT: std::cell::Cell<Option<AnyWindowHandle>> = const { std::cell::Cell::new(None) };
+}
+
+/// Bring Rustle's window to the front, also when it is minimized.
+fn show_front_window(cx: &mut App) {
+    cx.activate(true);
+    if let Some(handle) = FRONT.get() {
+        let _ = handle.update(cx, |_, window, _| window.activate_window());
+    }
+}
 
 /// Started by Windows at sign-in: the first window opens minimized and does not take the focus.
 /// Cleared once the user has typed the unlock password, because then they are here.
@@ -102,6 +115,18 @@ fn main() -> Result<()> {
     tracing::info!(demo, db = %paths.db_path().display(), "starting Rustle");
 
     let slot: Arc<dyn KeySlot> = Arc::new(KeyringKeySlot);
+    // Two copies would fight over the database: a second start shows the first copy and stops.
+    let second_starts = if demo {
+        None
+    } else {
+        match rustle_winshell::single::claim(!autostart::started_in_background()) {
+            rustle_winshell::single::Claim::Second => {
+                tracing::info!("Rustle already runs: asked it to show itself");
+                return Ok(());
+            }
+            rustle_winshell::single::Claim::First { asks } => Some(asks),
+        }
+    };
     let start = if demo { Start::Ready(Box::new(demo_setup()?), None) } else { first_start(&paths, &slot)? };
     let logs = telemetry.buffer.clone();
 
@@ -120,6 +145,17 @@ fn main() -> Result<()> {
         cx.bind_keys(lock::key_bindings());
         cx.on_action(|_: &Quit, cx| view::quit_from_anywhere(cx));
         theme::add_bundled_fonts(cx);
+        if let Some(asks) = second_starts {
+            cx.spawn(async move |cx| {
+                while asks.recv().await.is_ok() {
+                    cx.update(|cx| {
+                        START_HIDDEN.store(false, Ordering::Relaxed);
+                        show_front_window(cx);
+                    });
+                }
+            })
+            .detach();
+        }
         notify::identify(cx);
 
         match start {
@@ -224,6 +260,7 @@ fn open_unlock(
         let view = cx
             .new(|cx| UnlockView::new(mode, slot.clone(), Arc::new(KeyringSecrets), db, cx).with_note(after.not_kept));
         let handle = window.window_handle();
+        FRONT.set(Some(handle));
         let stopping = Rc::new(RefCell::new(after.stopping));
         let back = after.back;
         cx.subscribe(&view, move |view, ev: &UnlockEvent, cx| {
@@ -335,6 +372,7 @@ fn open_main(
             window.minimize_window();
         }
         window.focus(&view.read(cx).focus_handle_clone(), cx);
+        FRONT.set(Some(window.window_handle()));
         notify::open_on_click(window, &view, cx);
         view::set_main_window(&view, cx);
         view::show_unread_on_taskbar(window, &view, cx);

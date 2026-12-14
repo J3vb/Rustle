@@ -6079,6 +6079,7 @@ dependencies = [
 name = "rustle-winshell"
 version = "0.1.0"
 dependencies = [
+ "async-channel 2.5.0",
  "raw-window-handle",
  "tracing",
  "windows 0.62.2",
