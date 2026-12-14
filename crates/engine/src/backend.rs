@@ -37,6 +37,8 @@ pub trait MailSession: Send {
     async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, EngineError>;
     async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<MessageHeaders>, EngineError>;
     async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, EngineError>;
+    /// Flags of the mail in the open folder that changed after the change counter `modseq`.
+    async fn fetch_flags_changed_since(&mut self, modseq: u64) -> Result<Vec<(u32, Flags)>, EngineError>;
     /// Open a folder read-write.
     async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError>;
     async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, EngineError>;
@@ -136,6 +138,9 @@ impl MailSession for ImapConnection {
     }
     async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, EngineError> {
         Ok(ImapConnection::fetch_flags(self, uids).await?)
+    }
+    async fn fetch_flags_changed_since(&mut self, modseq: u64) -> Result<Vec<(u32, Flags)>, EngineError> {
+        Ok(ImapConnection::fetch_flags_changed_since(self, modseq).await?)
     }
     async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
         Ok(ImapConnection::select(self, path).await?)

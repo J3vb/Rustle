@@ -745,7 +745,7 @@ async fn without_modseq_read_and_flagged_follow_the_server_cheaply() {
     s.server.set_flags("INBOX", b, Flags { flagged: true, ..Default::default() });
     let r = s.sync().await;
     assert_eq!((r.unchanged_folders, r.flag_changes), (2, 2));
-    assert_eq!(s.server.take_sync_work(), (0, 0, 4), "two short searches per folder, nothing else");
+    assert_eq!(s.server.take_sync_work(), (0, 1, 0), "one flags question for INBOX, nothing for the empty Sent");
     let msgs = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
     let flags = |subject: &str| msgs.iter().find(|m| m.subject == subject).unwrap().flags;
     assert!(flags("A").seen && !flags("A").flagged);
@@ -757,6 +757,67 @@ async fn without_modseq_read_and_flagged_follow_the_server_cheaply() {
     assert_eq!(s.inbox().unread, 2);
     // Nothing changed: nothing is written.
     assert_eq!(s.sync().await.flag_changes, 0);
+}
+
+/// First real test: Gmail counts changes for the whole account, so one mail read in the
+/// Inbox made the next sync read every folder in full (15 folders, about 8 seconds).
+#[tokio::test]
+async fn a_change_counter_for_the_whole_account_does_not_make_every_folder_be_read_in_full() {
+    let s = setup();
+    s.server.with_account_wide_modseq(true);
+    let uid = s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    s.server.deliver("Sent", "Sent one", "me@example.com", 50);
+    s.sync().await;
+    s.server.take_sync_work();
+    assert_eq!(s.sync().await.unchanged_folders, 2);
+    assert_eq!(s.server.take_changed_since_asks(), 0, "nothing moved: nothing is asked");
+
+    s.server.set_flags("INBOX", uid, Flags { seen: true, ..Default::default() });
+    let r = s.sync().await;
+    assert_eq!((r.flag_changes, r.unchanged_folders), (1, 1), "the read mail is seen, Sent had nothing");
+    assert_eq!(s.inbox().unread, 0);
+    assert_eq!(s.server.take_sync_work(), (0, 0, 0), "no UID list, no fetch of all flags, no searches");
+    assert_eq!(s.server.take_changed_since_asks(), 2, "one short question for each folder");
+    assert_eq!(s.sync().await.unchanged_folders, 2, "and the next sync skips both again");
+
+    // New mail is still a full look at that folder, and only a short question for the other.
+    s.server.deliver("INBOX", "New", "a@example.com", 500);
+    let r = s.sync().await;
+    assert_eq!((r.new_messages, r.unchanged_folders), (1, 1));
+    assert_eq!(s.server.take_sync_work(), (1, 1, 0));
+    assert_eq!(s.server.take_changed_since_asks(), 1);
+}
+
+#[tokio::test]
+async fn a_server_that_cannot_say_what_changed_gets_the_full_look_as_before() {
+    let s = setup();
+    s.server.without_changed_since(true);
+    let uid = s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    s.sync().await;
+    s.server.take_sync_work();
+    s.server.set_flags("INBOX", uid, Flags { flagged: true, ..Default::default() });
+    let r = s.sync().await;
+    assert_eq!(r.flag_changes, 1);
+    assert_eq!(s.server.take_sync_work(), (1, 1, 0), "UID list and flags of INBOX, as before");
+    assert!(s.first_inbox_message().flags.flagged);
+}
+
+/// First real test: Outlook has no change counter. 25 folders took 5.5 seconds with nothing
+/// changed: three questions a folder, also for the ten empty ones.
+#[tokio::test]
+async fn without_a_change_counter_a_big_folder_gets_two_searches_and_an_empty_one_nothing() {
+    let s = setup();
+    s.server.without_modseq(true);
+    for i in 0..501 {
+        s.server.deliver("INBOX", "Bulk", "a@example.com", 100 + i);
+    }
+    s.sync().await;
+    s.server.take_sync_work();
+    let first = s.server.uids("INBOX")[0];
+    s.server.set_flags("INBOX", first, Flags { seen: true, ..Default::default() });
+    let r = s.sync().await;
+    assert_eq!((r.unchanged_folders, r.flag_changes), (2, 1));
+    assert_eq!(s.server.take_sync_work(), (0, 0, 2), "above 500 mails: unread and flagged searches only");
 }
 
 /// The mark only holds while this computer's copy is untouched. A change made

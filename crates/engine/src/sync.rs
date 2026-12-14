@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use rustle_accounts::CredentialSource;
 use rustle_domain::{Account, NewMail};
+use rustle_protocol::RemoteFolderStatus;
 use rustle_storage::Store;
 use tracing::{Instrument, debug, info, info_span, warn};
 
@@ -261,6 +262,10 @@ async fn sync_folders(
     Ok(report)
 }
 
+/// Up to this many stored messages, a server without a change counter is asked for all their
+/// flags in one go; above it, for the unread and the flagged ones only.
+const FLAGS_IN_ONE_QUESTION: usize = 500;
+
 pub(crate) async fn sync_folder(
     store: &Store,
     session: &mut dyn MailSession,
@@ -296,13 +301,22 @@ pub(crate) async fn sync_folder(
     }
 
     let mark = status.mark().filter(|_| opts.skip_unchanged);
-    if !renumbered && mark.is_some() && store.sync_mark(folder)? == mark {
-        if status.highest_modseq.is_none() {
-            // No mail came or went, but this server cannot say whether flags
-            // changed. Ask which mail is unread and which is flagged.
-            let unseen = session.search_uids("UNSEEN").await?;
-            let flagged = session.search_uids("FLAGGED").await?;
-            report.flag_changes = store.apply_unseen_and_flagged(folder, &unseen, &flagged)?;
+    let stored_mark = store.sync_mark(folder)?;
+    if !renumbered && mark.is_some() && stored_mark == mark {
+        if status.highest_modseq.is_none() && status.exists > 0 {
+            // No mail came or went, but this server cannot say whether flags changed.
+            // (An empty folder has no flags to ask for.)
+            let local = store.list_uids(folder)?;
+            report.flag_changes = if local.len() <= FLAGS_IN_ONE_QUESTION {
+                // One question instead of two: the flags of the mail stored here.
+                let flags = session.fetch_flags(&local).await?;
+                store.update_flags(folder, &flags)?
+            } else {
+                // A big folder: ask only which mail is unread and which is flagged.
+                let unseen = session.search_uids("UNSEEN").await?;
+                let flagged = session.search_uids("FLAGGED").await?;
+                store.apply_unseen_and_flagged(folder, &unseen, &flagged)?
+            };
             if report.flag_changes > 0 {
                 store.set_sync_mark(folder, mark.as_deref())?;
             }
@@ -311,6 +325,28 @@ pub(crate) async fn sync_folder(
         report.unchanged_folders = 1;
         debug!(flags = report.flag_changes, "folder unchanged on the server, skipped");
         return Ok(report);
+    }
+
+    // Same mail as last time, only the server's change counter moved: flags are all that can
+    // differ. Gmail counts changes for the whole account, so one mail read anywhere moves the
+    // counter of every folder; asking "what changed since" is then one short question a folder.
+    let since = match (&stored_mark, &mark) {
+        (Some(old), Some(new)) if !renumbered => RemoteFolderStatus::only_flags_since(old, new),
+        _ => None,
+    };
+    if let Some(since) = since {
+        match session.fetch_flags_changed_since(since).await {
+            Ok(flags) => {
+                report.flag_changes = store.update_flags(folder, &flags)?;
+                store.set_sync_mark(folder, mark.as_deref())?;
+                store.mark_folder_synced(folder)?;
+                report.unchanged_folders = usize::from(report.flag_changes == 0);
+                debug!(flags = report.flag_changes, "only flags could have changed, asked for those");
+                return Ok(report);
+            }
+            Err(e) if e.is_auth() => return Err(e),
+            Err(e) => debug!(error = %e, "server did not answer what changed; reading the whole folder"),
+        }
     }
 
     let server_uids = session.all_uids().await?;

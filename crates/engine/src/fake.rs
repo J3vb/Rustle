@@ -47,6 +47,13 @@ struct State {
     examined: Vec<String>,
     /// The server does not tell whether flags changed (no CONDSTORE).
     no_modseq: bool,
+    /// One change counter for the whole account, like Gmail: a change in any folder moves it for all.
+    account_wide_modseq: bool,
+    /// The server refuses the question "what changed since".
+    no_changed_since: bool,
+    /// The flags each folder had at a change counter it reported.
+    flags_at: BTreeMap<(String, u64), BTreeMap<u32, Flags>>,
+    changed_since_asks: u32,
     uid_lists: u32,
     flag_fetches: u32,
     headers_fetched: u32,
@@ -366,6 +373,21 @@ impl FakeBackend {
 
     /// How often a sync asked for (all UIDs of a folder, the flags of its mail, unread or flagged mail).
     /// Taking the numbers sets them back to zero.
+    /// Count changes for the whole account, as Gmail does.
+    pub fn with_account_wide_modseq(&self, on: bool) {
+        self.state.lock().unwrap().account_wide_modseq = on;
+    }
+
+    /// Refuse the question "which flags changed since".
+    pub fn without_changed_since(&self, off: bool) {
+        self.state.lock().unwrap().no_changed_since = off;
+    }
+
+    /// How often "which flags changed since" was asked, since the last call.
+    pub fn take_changed_since_asks(&self) -> u32 {
+        std::mem::take(&mut self.state.lock().unwrap().changed_since_asks)
+    }
+
     pub fn take_sync_work(&self) -> (u32, u32, u32) {
         let mut st = self.state.lock().unwrap();
         let work = (st.uid_lists, st.flag_fetches, st.searches);
@@ -709,13 +731,19 @@ impl MailSession for FakeSession {
             return Err(EngineError::Server(format!("simulated failure on {path}")));
         }
         let f = st.folders.get(path).ok_or_else(|| EngineError::Server(format!("no folder {path}")))?;
-        let fingerprint = fingerprint(f);
+        let fingerprint = if st.account_wide_modseq {
+            st.folders.values().fold(0u64, |all, f| all.rotate_left(7) ^ fingerprint(f)) >> 1
+        } else {
+            fingerprint(f)
+        };
         let status = RemoteFolderStatus {
             uid_validity: f.uid_validity,
             uid_next: Some(f.next_uid),
             exists: f.messages.len() as u32,
             highest_modseq: (!st.no_modseq).then_some(fingerprint),
         };
+        let flags_now = f.messages.iter().map(|(uid, m)| (*uid, m.flags)).collect();
+        st.flags_at.insert((path.to_string(), fingerprint), flags_now);
         drop(st);
         self.selected = Some(path.to_string());
         Ok(status)
@@ -744,6 +772,26 @@ impl MailSession for FakeSession {
     async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, EngineError> {
         self.state.lock().unwrap().flag_fetches += 1;
         self.with_selected(|f| uids.iter().filter_map(|u| f.messages.get(u).map(|m| (*u, m.flags))).collect())
+    }
+
+    async fn fetch_flags_changed_since(&mut self, modseq: u64) -> Result<Vec<(u32, Flags)>, EngineError> {
+        let mut st = self.state.lock().unwrap();
+        st.changed_since_asks += 1;
+        if st.no_changed_since {
+            return Err(EngineError::Server("fake server: BAD unknown modifier CHANGEDSINCE".into()));
+        }
+        let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
+        let then =
+            st.flags_at.get(&(path.clone(), modseq)).cloned().ok_or_else(|| {
+                EngineError::Server(format!("fake server: never reported counter {modseq} for {path}"))
+            })?;
+        let folder = st.folders.get(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
+        Ok(folder
+            .messages
+            .iter()
+            .filter(|(uid, m)| then.get(uid) != Some(&m.flags))
+            .map(|(uid, m)| (*uid, m.flags))
+            .collect())
     }
 
     async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {

@@ -63,6 +63,15 @@ impl RemoteFolderStatus {
 
     /// A short text that stays the same as long as no mail came or went. With
     /// `highest_modseq` it also covers flags. `None`: this server gives too little to tell.
+    /// Two marks that differ only in their change counter: no mail came or went since `old`,
+    /// only flags can be different. Gives the counter of `old`, to ask what changed after it.
+    pub fn only_flags_since(old: &str, new: &str) -> Option<u64> {
+        let (old_rest, old_modseq) = old.rsplit_once(':')?;
+        let (new_rest, new_modseq) = new.rsplit_once(':')?;
+        new_modseq.parse::<u64>().ok()?;
+        (old_rest == new_rest && old_modseq != new_modseq).then(|| old_modseq.parse().ok()).flatten()
+    }
+
     pub fn mark(&self) -> Option<String> {
         let next = self.uid_next?;
         let modseq = self.highest_modseq.map_or("-".to_string(), |m| m.to_string());
@@ -264,6 +273,18 @@ impl ImapConnection {
                 self.session.uid_fetch(uidset::format(batch), "(UID FLAGS)").await?.try_collect().await?;
             out.extend(fetches.iter().filter_map(|f| Some((f.uid?, flags_of(f)))));
         }
+        Ok(out)
+    }
+
+    /// Flags of the mail in the selected folder that changed after `modseq` (CONDSTORE's
+    /// CHANGEDSINCE). On a server that counts changes for the whole account (Gmail) this is
+    /// empty for every folder the change was not in.
+    #[instrument(skip(self), fields(host = %self.host))]
+    pub async fn fetch_flags_changed_since(&mut self, modseq: u64) -> Result<Vec<(u32, Flags)>, ProtocolError> {
+        let query = format!("(UID FLAGS) (CHANGEDSINCE {modseq})");
+        let fetches: Vec<Fetch> = self.session.uid_fetch("1:*", query).await?.try_collect().await?;
+        let out: Vec<(u32, Flags)> = fetches.iter().filter_map(|f| Some((f.uid?, flags_of(f)))).collect();
+        debug!(changed = out.len(), "flags changed since the last look");
         Ok(out)
     }
 
@@ -470,6 +491,20 @@ pub fn role_from_name(path: &str) -> Option<FolderRole> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marks_that_differ_only_in_the_change_counter_are_told_apart() {
+        let since = RemoteFolderStatus::only_flags_since;
+        assert_eq!(since("7:120:13:500", "7:120:13:560"), Some(500), "same mail, counter moved");
+        assert_eq!(since("7:120:13:500", "7:120:13:500"), None, "nothing moved");
+        assert_eq!(since("7:120:13:500", "7:121:14:560"), None, "new mail: a full look");
+        assert_eq!(since("7:120:13:500", "7:120:12:560"), None, "mail gone: a full look");
+        assert_eq!(since("8:120:13:500", "7:120:13:560"), None, "other UID validity");
+        assert_eq!(since("7:120:13:-", "7:120:13:-"), None, "no counter on this server");
+        assert_eq!(since("7:120:13:-", "7:120:13:560"), None);
+        assert_eq!(since("7:120:13:500", "7:120:13:-"), None);
+        assert_eq!(since("", "x"), None);
+    }
 
     #[test]
     fn roles_from_names() {
