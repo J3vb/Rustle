@@ -3,7 +3,7 @@
 //! The operating system shows them (on Windows as a toast, bottom right), so
 //! they are seen while Rustle is behind other windows or minimized.
 
-use gpui::{App, Entity, SystemNotification, Window};
+use gpui::{App, Entity, SystemNotification, SystemNotificationAction, Window};
 use rustle_domain::{AccountId, NewMail};
 
 use crate::view::MailView;
@@ -84,6 +84,35 @@ pub fn private_notice(account: AccountId, count: usize) -> Option<SystemNotifica
     })
 }
 
+/// Button ids on a new-mail notice.
+pub const ACTION_READ: &str = "mail-read";
+pub const ACTION_DELETE: &str = "mail-delete";
+
+/// "Mark as read" on every new-mail notice; "Delete" only for one mail whose sender and
+/// subject are on the notice, so nothing is deleted that the user did not see.
+///
+/// A newer notice of the same account replaces an older one under the same tag, so each
+/// button carries the notice's own `serial` (`mail-read:7`): a press on a notice that was
+/// already replaced is recognised and ignored, and never acts on the newer mail.
+pub fn with_buttons(mut notice: SystemNotification, serial: u64, can_delete: bool) -> SystemNotification {
+    let button = |action: &str, label: &str| SystemNotificationAction {
+        id: format!("{action}:{serial}").into(),
+        label: label.to_string().into(),
+    };
+    notice.actions.push(button(ACTION_READ, "Mark as read"));
+    if can_delete {
+        notice.actions.push(button(ACTION_DELETE, "Delete"));
+    }
+    notice
+}
+
+/// A pressed button of a new-mail notice: which one, and the serial of its notice.
+pub fn mail_button(action: &str) -> Option<(&str, u64)> {
+    let (name, serial) = action.split_once(':')?;
+    let name = [ACTION_READ, ACTION_DELETE].into_iter().find(|a| *a == name)?;
+    Some((name, serial.parse().ok()?))
+}
+
 /// Tell the system who we are. Without this Windows shows no notices. Call once at startup.
 pub fn identify(cx: &mut App) {
     cx.set_app_identity(APP_ID, APP_NAME);
@@ -125,6 +154,23 @@ mod tests {
 
     fn mail(n: i64, from: &str, subject: &str) -> NewMail {
         NewMail { message: MessageId(n), folder: FolderId(1), from: from.into(), subject: subject.into() }
+    }
+
+    #[test]
+    fn delete_is_only_offered_when_asked() {
+        let n = notice(AccountId(1), None, &[mail(1, "Anna", "Hi")]).unwrap();
+        let ids = |n: &SystemNotification| n.actions.iter().map(|a| a.id.to_string()).collect::<Vec<_>>();
+        assert_eq!(ids(&with_buttons(n.clone(), 4, false)), ["mail-read:4"]);
+        assert_eq!(ids(&with_buttons(n, 5, true)), ["mail-read:5", "mail-delete:5"]);
+    }
+
+    #[test]
+    fn a_pressed_button_is_read_back_strictly() {
+        assert_eq!(mail_button("mail-read:12"), Some((ACTION_READ, 12)));
+        assert_eq!(mail_button("mail-delete:3"), Some((ACTION_DELETE, 3)));
+        for odd in ["mail-delete", "mail-delete:", "mail-delete:x", "snooze:1", "mail-read:1:2", ""] {
+            assert_eq!(mail_button(odd), None, "{odd}");
+        }
     }
 
     #[test]
