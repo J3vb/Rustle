@@ -29,7 +29,7 @@ fn pdf_pages_are_small_and_side_by_side(cx: &mut TestAppContext) {
 fn a_click_on_a_page_shows_it_big_and_esc_closes_it(cx: &mut TestAppContext) {
     let (view, cx, id) = open_pdf_mail(cx);
     click(cx, "pdf-0-page-1");
-    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), Some(PdfBig { message: id, attachment: 0, page: 1 }));
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), Some(pdf_big::PdfBig { message: id, attachment: 0, page: 1 }));
     let page = cx.debug_bounds("pdf-big-page").expect("the page is drawn big");
     assert_eq!(f32::from(page.size.width), PDF_PAGE_W + 2.);
     assert!(page.size.height > page.size.width, "an upright page at its full size: {page:?}");
@@ -89,4 +89,79 @@ fn a_big_page_covers_the_mail(cx: &mut TestAppContext) {
     assert!(!view.read_with(cx, |v, _| v.page_is_covered(id)));
     click(cx, "pdf-0-page-0");
     assert!(view.read_with(cx, |v, _| v.page_is_covered(id)));
+}
+
+/// Review: with a page shown big, the keys still worked on the mail hidden under it.
+#[gpui::test]
+fn while_a_page_is_big_the_keys_are_for_the_page_only(cx: &mut TestAppContext) {
+    let (view, cx, id) = open_pdf_mail(cx);
+    let rec_before = view.read_with(cx, |v, _| v.state.messages.len());
+    click(cx, "pdf-0-page-0");
+
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big.unwrap().page), 1, "→ is the next page");
+    cx.simulate_keystrokes("right");
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big.unwrap().page), 1, "the last page stays");
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big.unwrap().page), 0, "← is the page before");
+
+    // Delete, archive, flag, read, reply, another mail, another screen: nothing happens.
+    cx.simulate_keystrokes("delete a f u ctrl-r down ctrl-2 m");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.messages.len(), rec_before, "no mail was deleted");
+        let open = v.state.selected().unwrap();
+        assert_eq!(open.id, id, "the same mail is open");
+        assert!(!open.flags.flagged && v.compose.is_none() && !v.move_menu && v.screen == Screen::Mail);
+        assert_eq!(v.pdf_big.map(|big| big.page), Some(0), "and the page is still shown");
+    });
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), None);
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_ne!(view.read_with(cx, |v, _| v.state.selected().unwrap().id), id, "the keys are back with the mail list");
+}
+
+/// Review: the big page stayed on top of the calendar or of a reply being written.
+#[gpui::test]
+fn the_big_page_closes_when_the_window_shows_something_else(cx: &mut TestAppContext) {
+    let (view, cx, _) = open_pdf_mail(cx);
+    click(cx, "pdf-0-page-0");
+    view.update(cx, |v, cx| v.show_screen(Screen::Calendar, cx));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), None);
+    assert!(cx.debug_bounds("pdf-big").is_none());
+
+    view.update(cx, |v, cx| v.show_screen(Screen::Mail, cx));
+    cx.run_until_parked();
+    click(cx, "pdf-0-page-0");
+    view.update(cx, |v, cx| v.start_compose(ComposeKind::Reply, cx));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), None);
+    assert!(view.read_with(cx, |v, _| v.compose.is_some()));
+    assert!(cx.debug_bounds("pdf-big").is_none(), "nothing lies over the reply");
+}
+
+/// Review: in a narrow window the edges of the page fell outside it.
+#[gpui::test]
+fn in_a_narrow_window_the_big_page_is_made_to_fit(cx: &mut TestAppContext) {
+    let (_view, cx, _) = open_pdf_mail(cx);
+    click(cx, "pdf-0-page-0");
+    let full = cx.debug_bounds("pdf-big-page").unwrap();
+    cx.simulate_resize(gpui::size(px(420.), px(600.)));
+    cx.run_until_parked();
+    let all = cx.debug_bounds("pdf-big").unwrap();
+    let page = cx.debug_bounds("pdf-big-page").expect("still shown");
+    assert!(page.left() >= all.left() && page.right() <= all.right(), "{page:?} in {all:?}");
+    assert!(page.size.width < full.size.width);
+    let ratio = |b: gpui::Bounds<gpui::Pixels>| f32::from(b.size.height) / f32::from(b.size.width);
+    assert!((ratio(page) - ratio(full)).abs() < 0.02, "the page keeps its shape");
+    for name in ["pdf-big-open", "pdf-big-close"] {
+        let b = cx.debug_bounds(name).unwrap();
+        assert!(b.right() <= all.right(), "{name} stays in the window");
+    }
 }
