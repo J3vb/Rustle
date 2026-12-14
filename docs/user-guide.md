@@ -49,6 +49,10 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+` | show or hide the activity log |
 | Ctrl+Q | quit |
 
+## The buttons above a mail
+
+Above an open mail sits one row of buttons, each with an icon, in three groups: answer (**Reply**, **Reply all**, **Forward**), mark (**Mark read**, **Flag**, **Copy text**) and file (**Archive**, **Spam**, **Move to…**, **Delete**). The row always stays on one line. When the reading pane gets narrow the words go and the icons stay, first in the mark group, then in the file group, then in the answer group. In a very narrow pane only Reply, Reply all, Forward and Delete stay, and **⋯** (More) opens a menu with all the rest. Hold the mouse over a button to see its name and its key. The flag is orange on a flagged mail. With several mails selected the row has the buttons that work on all of them.
+
 ## Empty Trash and Junk
 
 In Trash and Junk, the **Empty** button above the list deletes everything in the folder for good. It asks first.
