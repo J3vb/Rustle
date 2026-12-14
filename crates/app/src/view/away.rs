@@ -24,7 +24,7 @@ pub struct AwayWatch {
     /// Closes when the engine stopped after a lock; `main.rs` waits for it before a new engine starts.
     stopping: Option<async_channel::Receiver<()>>,
     /// A lock that waits for a mail being handed to the engine, and since when.
-    waiting: Option<(Why, std::time::Instant)>,
+    pub waiting: Option<(Why, std::time::Instant)>,
 }
 
 /// How long a lock waits for a mail that is being handed to the engine before it locks anyway.
@@ -73,7 +73,13 @@ impl MailView {
                 cx.background_executor().timer(CHECK_EVERY).await;
                 let alive = this.update(cx, |view, cx| {
                     let seen = view.away.away.look();
-                    let why = view.away.away.check(seen, &view.settings).or(view.away.waiting.map(|(why, _)| why));
+                    // A waiting lock goes on only while its reason holds: Idle and Windows lock are
+                    // seen again by `check`; Lock now and sleep happened once and stay.
+                    let once = view.away.waiting.filter(|(why, _)| matches!(why, Why::Asked | Why::Slept));
+                    let why = view.away.away.check(seen, &view.settings).or(once.map(|(why, _)| why));
+                    if why.is_none() {
+                        view.away.waiting = None;
+                    }
                     if let Some(why) = why {
                         view.lock_now(why, cx);
                     }
@@ -122,6 +128,9 @@ impl MailView {
         if let Some(security) = &self.security {
             self.away.away.password_set = security.password_set();
         }
+        if !self.away.away.password_set {
+            self.away.waiting = None;
+        }
     }
 
     /// Can this window lock (is an unlock password set)?
@@ -149,20 +158,30 @@ impl MailView {
                 tracing::info!(?why, "lock waits for the mail being sent");
                 return;
             }
-            tracing::warn!("locking while a mail is still being handed to the engine");
+            tracing::warn!("locking while a mail is still being handed to the engine; it is kept in Drafts too");
         }
         self.away.waiting = None;
         self.away.away.locking = true;
         tracing::info!(?why, "locking Rustle");
-        if let Some(compose) = self.compose.clone() {
+        // A mail still being sent after the wait is kept as a draft too: a copy in Drafts is
+        // better than a mail that is lost. The unlock screen says so.
+        let mut composes: Vec<_> = self.compose.clone().into_iter().collect();
+        for (_, w) in &self.readers {
+            if let Ok(Some(c)) = w.read(cx).map(|r| r.compose.clone()) {
+                composes.push(c);
+            }
+        }
+        for compose in composes {
             compose.update(cx, |c, cx| {
-                if !c.busy {
-                    c.save_draft(cx);
-                }
+                c.save_draft(cx);
             });
         }
         self.close_readers(cx);
-        let not_kept = self.not_kept();
+        let mut not_kept = self.not_kept();
+        if sending {
+            let note = "A mail you were sending is also in Drafts: look in Sent before you send it again.";
+            not_kept = Some(not_kept.map_or(note.to_string(), |n| format!("{n} {note}")));
+        }
         if let Some(what) = &not_kept {
             tracing::info!(what = %what, "closed by the lock without being kept");
         }
@@ -170,12 +189,12 @@ impl MailView {
         cx.emit(Locked { why, not_kept });
     }
 
-    /// The thread that stops the engine, once, for `main.rs` after `Locked`.
     /// The main window closes (quit): stop the engine without making the window wait.
     pub fn stop_engine_in_background(&mut self) {
         self.engine.stop_in_background();
     }
 
+    /// The thread that stops the engine, once, for `main.rs` after `Locked`.
     pub fn take_engine_stopper(&mut self) -> Option<async_channel::Receiver<()>> {
         self.away.stopping.take()
     }

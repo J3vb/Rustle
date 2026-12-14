@@ -196,7 +196,7 @@ fn a_lock_waits_for_a_mail_being_sent(cx: &mut TestAppContext) {
     let compose = compose_of(&view, cx).unwrap();
     compose.update(cx, |c, _| c.busy = true);
 
-    view.update(cx, |v, cx| v.lock_now(Why::WindowsLocked, cx));
+    view.update(cx, |v, cx| v.lock_now(Why::Asked, cx));
     cx.executor().advance_clock(CHECK_EVERY);
     cx.run_until_parked();
     assert!(locked.borrow().is_empty(), "waits while the mail is being sent");
@@ -204,7 +204,7 @@ fn a_lock_waits_for_a_mail_being_sent(cx: &mut TestAppContext) {
     compose.update(cx, |c, _| c.busy = false);
     cx.executor().advance_clock(CHECK_EVERY);
     cx.run_until_parked();
-    assert_eq!(*locked.borrow(), vec![Why::WindowsLocked], "locks on the next check");
+    assert_eq!(*locked.borrow(), vec![Why::Asked], "locks on the next check");
 }
 
 /// Review finding: where Windows cannot say how long the user was away, only key presses
@@ -262,12 +262,59 @@ fn a_lock_waits_for_a_reply_being_sent_from_a_mail_window(cx: &mut TestAppContex
     let compose = reader.read_with(&own, |r, _| r.compose.clone()).expect("a reply");
     compose.update(&mut own, |c, _| c.busy = true);
 
-    view.update(cx, |v, cx| v.lock_now(Why::Idle, cx));
+    view.update(cx, |v, cx| v.lock_now(Why::Asked, cx));
     cx.run_until_parked();
     assert!(locked.borrow().is_empty(), "waits for the reply being sent");
 
     compose.update(&mut own, |c, _| c.busy = false);
     cx.executor().advance_clock(CHECK_EVERY);
     cx.run_until_parked();
-    assert_eq!(*locked.borrow(), vec![Why::Idle]);
+    assert_eq!(*locked.borrow(), vec![Why::Asked]);
+}
+
+/// Review finding: after the wait, a mail still being sent was neither kept nor mentioned.
+/// It is now kept in Drafts too, and the unlock screen says so.
+#[gpui::test]
+fn a_mail_still_sending_after_the_wait_is_kept_and_mentioned(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let into = seen.clone();
+    cx.update(|_, cx| cx.subscribe(&view, move |_, l: &Locked, _| into.borrow_mut().push(l.clone())).detach());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("someone@example.net");
+    let compose = compose_of(&view, cx).unwrap();
+    compose.update(cx, |c, _| c.busy = true);
+    let drafts_before = view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap().len());
+
+    view.update(cx, |v, cx| {
+        v.away.waiting = Some((Why::Slept, Instant::now() - crate::view::away::SEND_WAIT));
+        v.lock_now(Why::Slept, cx);
+    });
+    cx.run_until_parked();
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].not_kept.as_deref().unwrap().contains("Drafts"));
+    let drafts = view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap().len());
+    assert_eq!(drafts, drafts_before + 1);
+}
+
+/// Review finding: an idle lock that waited for a send still fired after the user came back.
+#[gpui::test]
+fn a_waiting_idle_lock_is_dropped_when_the_user_is_back(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.settings.lock_after_minutes = 5;
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+        v.away.waiting = Some((Why::Idle, Instant::now()));
+    });
+    let locked = locks(&view, cx);
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+    assert!(locked.borrow().is_empty());
+    assert!(view.read_with(cx, |v, _| v.away.waiting.is_none()));
 }
