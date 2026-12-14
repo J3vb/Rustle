@@ -150,6 +150,10 @@ A message you are writing is saved by itself a moment after you stop typing, and
 
 Click the small wheel behind an account's name in the folder list, type the text under **Signature** and press **Save signature**. It is put under every new message, reply and forward from that account (above the quoted mail). Picking another sender while writing swaps in that account's signature.
 
+## Send as another address
+
+Do you also send as `info@yourshop.be` through the same account? Click the small wheel behind the account's name, type the addresses under **Send as** (one per line, like `Shop <info@yourshop.be>`) and press **Save addresses**. While writing, click **From** to switch between the account's own address and these. A reply to mail that was sent to one of them goes out from that address by itself, and a draft remembers which one you picked. The mail server must allow sending as that address (Gmail: add it under *Send mail as* in Gmail's settings first).
+
 ## Big folders
 
 The first sync brings in the newest 2000 messages of each folder. The list shows 500 at a time and loads more as you scroll. At the very end, the last row says how many older messages are still on the server; click it to load the next 2000.

@@ -1606,3 +1606,16 @@ fn mail_sent_for_later_waits_for_its_time_and_send_now_cancels_the_wait() {
     assert!(store.outbox_retry_now(id).unwrap());
     assert_eq!(store.outbox_due(0).unwrap().len(), 1);
 }
+
+/// Feature list: "Aliases (send-as addresses)".
+#[test]
+fn send_as_addresses_are_kept_per_account() {
+    let (store, acc, _) = setup();
+    assert!(store.aliases(acc).unwrap().is_empty());
+    let info = Address { name: Some("Shop".into()), email: "info@example.be".into() };
+    store.set_aliases(acc, std::slice::from_ref(&info)).unwrap();
+    assert_eq!(store.aliases(acc).unwrap(), [info]);
+    store.set_aliases(acc, &[]).unwrap();
+    assert!(store.aliases(acc).unwrap().is_empty());
+    assert!(store.set_aliases(AccountId(999), &[]).is_err());
+}

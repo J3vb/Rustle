@@ -632,10 +632,32 @@ impl MailView {
         self._form_sub = Some(cx.subscribe(&form, |this: &mut Self, _, ev: &FormEvent, cx| match ev {
             FormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
             FormEvent::SaveSignature { account, text } => this.save_signature(*account, text, cx),
+            FormEvent::SaveAliases { account, aliases } => this.save_aliases(*account, aliases, cx),
             FormEvent::Close => this.close_form(cx),
         }));
         self.pending_focus = Some(form.read(cx).first_field(cx));
         self.form = Some(form);
+        cx.notify();
+    }
+
+    fn save_aliases(
+        &mut self,
+        account: rustle_domain::AccountId,
+        list: &[rustle_domain::Address],
+        cx: &mut Context<Self>,
+    ) {
+        match self.state.store().set_aliases(account, list) {
+            Ok(()) => {
+                self.state.status = Status::Ok("Send-as addresses saved".into());
+                if let Some(form) = &self.form {
+                    form.update(cx, |f, cx| f.aliases_were_saved(cx));
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "could not save the send-as addresses");
+                self.state.status = Status::Error(format!("Could not save the addresses: {e}"));
+            }
+        }
         cx.notify();
     }
 
@@ -789,20 +811,39 @@ impl MailView {
     }
 
     /// The accounts a message can be sent from.
+    /// Every address mail can go out as: each account, followed by its send-as addresses.
     fn senders(&self) -> Vec<Sender> {
-        self.state
-            .accounts
-            .iter()
-            .map(|t| Sender {
+        let store = self.state.store();
+        let mut out = Vec::new();
+        for t in &self.state.accounts {
+            let signature = store.signature(t.account.id).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "could not read the signature");
+                String::new()
+            });
+            let own = Sender {
                 account: t.account.id,
                 name: t.account.config.display_name.clone(),
                 email: t.account.config.email.clone(),
-                signature: self.state.store().signature(t.account.id).unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "could not read the signature");
-                    String::new()
-                }),
-            })
-            .collect()
+                signature,
+                alias: false,
+            };
+            let aliases = store.aliases(t.account.id).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "could not read the send-as addresses");
+                Vec::new()
+            });
+            let aliases: Vec<Sender> = aliases
+                .into_iter()
+                .map(|a| Sender {
+                    name: a.name.unwrap_or_else(|| own.name.clone()),
+                    email: a.email,
+                    alias: true,
+                    ..own.clone()
+                })
+                .collect();
+            out.push(own);
+            out.extend(aliases);
+        }
+        out
     }
 
     /// Read the saved drafts again after one was added, changed or removed.
@@ -1015,7 +1056,19 @@ impl MailView {
             cx.notify();
             return;
         };
-        let me = senders.iter().find(|s| s.account == account).map(|s| s.email.clone()).unwrap_or_default();
+        // Mail sent to one of the account's other addresses is answered from that address.
+        let to_alias = message.as_ref().and_then(|m| {
+            senders
+                .iter()
+                .find(|s| {
+                    s.account == account && s.alias && m.to.iter().any(|a| a.email.eq_ignore_ascii_case(&s.email))
+                })
+                .map(|s| s.email.clone())
+        });
+        let me = to_alias
+            .clone()
+            .or_else(|| senders.iter().find(|s| s.account == account).map(|s| s.email.clone()))
+            .unwrap_or_default();
         let raw = message.as_ref().and_then(|m| self.state.store().get_body(m.id).ok().flatten());
         let (text, names) = match &raw {
             Some(r) => {
@@ -1031,7 +1084,9 @@ impl MailView {
         }
         tracing::info!(?kind, %account, "compose opened");
         let store = self.state.store().clone();
-        let view = cx.new(|cx| ComposeView::new(kind, seed, senders, account, cx).with_store(store));
+        let view = cx.new(|cx| {
+            ComposeView::new(kind, seed, senders, account, cx).with_store(store).prefer_sender(to_alias.as_deref())
+        });
         self.show_drafts = false;
         self.show_outbox = false;
         self.show_compose(view, cx);
@@ -1128,8 +1183,15 @@ impl MailView {
         };
         self.open_form(mode, cx);
         let signature = self.state.store().signature(account).unwrap_or_default();
+        let aliases = self.state.store().aliases(account).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not read the send-as addresses");
+            Vec::new()
+        });
         if let Some(form) = &self.form {
-            form.update(cx, |f, cx| f.set_signature(signature, cx));
+            form.update(cx, |f, cx| {
+                f.set_signature(signature, cx);
+                f.set_aliases(&aliases, cx);
+            });
         }
     }
 

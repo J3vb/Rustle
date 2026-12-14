@@ -88,6 +88,26 @@ pub fn email_of(entry: &str) -> String {
     }
 }
 
+/// The send-as addresses typed in the account settings, one per line or separated by commas:
+/// "Shop <info@example.be>" or "info@example.be". The account's own address is left out.
+pub fn parse_aliases(text: &str, own: &str) -> Result<Vec<Address>, String> {
+    let mut out: Vec<Address> = Vec::new();
+    for entry in text.lines().flat_map(split_recipients) {
+        let email = email_of(&entry);
+        let ok = matches!(email.split_once('@'), Some((u, d)) if !u.is_empty() && d.contains('.') && !d.starts_with('.'))
+            && !email.chars().any(|c| c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';' | '"'));
+        if !ok {
+            return Err(format!("\"{entry}\" is not an email address."));
+        }
+        if email == own.trim().to_lowercase() || out.iter().any(|a| a.email == email) {
+            continue;
+        }
+        let name = entry.rfind('<').map(|at| entry[..at].trim().trim_matches('"').trim().to_string());
+        out.push(Address { name: name.filter(|n| !n.is_empty()), email });
+    }
+    Ok(out)
+}
+
 /// Split what the user typed in To/Cc into separate addresses. Commas inside quotes are kept.
 pub fn split_recipients(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -291,6 +311,7 @@ pub fn to_draft(seed: &Seed, typed: &Typed) -> Result<OutgoingDraft, String> {
         files: Vec::new(),
         calendar: None,
         send_at: None,
+        from: None,
     })
 }
 
@@ -709,5 +730,24 @@ mod tests {
         // On a Monday, "Monday" is next week's.
         let monday = Utc.with_ymd_and_hms(2026, 12, 21, 9, 0, 0).unwrap();
         assert_eq!(later_choices(&monday)[2].1, at(2026, 12, 28, 8, 0));
+    }
+
+    #[test]
+    fn send_as_addresses_are_read_one_per_line() {
+        let got = parse_aliases(
+            "Shop <Info@Example.be>\n\n sales@example.be, me@telenet.be\ninfo@example.be",
+            "ME@telenet.be",
+        );
+        assert_eq!(
+            got.unwrap(),
+            vec![
+                Address { name: Some("Shop".into()), email: "info@example.be".into() },
+                Address { name: None, email: "sales@example.be".into() },
+            ],
+            "own address and doubles left out"
+        );
+        assert_eq!(parse_aliases("", "me@x.be").unwrap(), vec![]);
+        assert!(parse_aliases("not an address", "me@x.be").unwrap_err().contains("not an email address"));
+        assert!(parse_aliases("a@localhost", "me@x.be").is_err());
     }
 }

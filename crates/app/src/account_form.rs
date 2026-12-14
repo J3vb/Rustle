@@ -156,6 +156,11 @@ pub enum FormEvent {
         account: AccountId,
         text: String,
     },
+    /// Keep these as the other addresses the account sends as.
+    SaveAliases {
+        account: AccountId,
+        aliases: Vec<rustle_domain::Address>,
+    },
     Close,
 }
 
@@ -173,6 +178,9 @@ pub struct AccountForm {
     signature: Entity<TextArea>,
     /// The signature shown is the one that is stored.
     pub signature_saved: bool,
+    /// Send-as addresses, one per line.
+    aliases: Entity<TextArea>,
+    pub aliases_saved: bool,
     pub busy: bool,
     /// What went wrong, in plain words.
     pub error: Option<String>,
@@ -205,6 +213,7 @@ impl AccountForm {
         let smtp_host = cx.new(|cx| TextInput::new("smtp.example.com", 6, cx));
         let smtp_port = cx.new(|cx| TextInput::new("587", 7, cx));
         let signature = cx.new(|cx| TextArea::new("For example your name and phone number", 8, cx));
+        let aliases = cx.new(|cx| TextArea::new("Shop <info@example.be>, one per line", 9, cx));
         imap_port.update(cx, |i, cx| i.set_text("993", cx));
         smtp_port.update(cx, |i, cx| i.set_text("587", cx));
 
@@ -223,6 +232,10 @@ impl AccountForm {
             this.signature_saved = false;
             cx.notify();
         }));
+        subs.push(cx.subscribe(&aliases, |this: &mut Self, _, _: &Changed, cx| {
+            this.aliases_saved = false;
+            cx.notify();
+        }));
         let kind = match &mode {
             Mode::Existing { auth: AuthKind::OAuth2, email, .. } => kind_for(email),
             _ => Kind::Imap,
@@ -239,6 +252,8 @@ impl AccountForm {
             smtp_port,
             signature,
             signature_saved: false,
+            aliases,
+            aliases_saved: false,
             busy: false,
             error: None,
             error_steps: Vec::new(),
@@ -351,6 +366,34 @@ impl AccountForm {
         let Mode::Existing { account, .. } = self.mode else { return };
         let text = self.signature_text(cx).trim().to_string();
         cx.emit(FormEvent::SaveSignature { account, text });
+    }
+
+    /// Show the send-as addresses that are stored for this account.
+    pub fn set_aliases(&mut self, list: &[rustle_domain::Address], cx: &mut Context<Self>) {
+        let text = list.iter().map(crate::compose_logic::fmt).collect::<Vec<_>>().join("\n");
+        self.aliases.update(cx, |a, cx| a.set_text(text, 0, cx));
+        self.aliases_saved = false;
+    }
+
+    fn save_aliases(&mut self, cx: &mut Context<Self>) {
+        let Mode::Existing { account, email, .. } = &self.mode else { return };
+        let text = self.aliases.read(cx).text().to_string();
+        match crate::compose_logic::parse_aliases(&text, email) {
+            Ok(aliases) => {
+                self.error = None;
+                cx.emit(FormEvent::SaveAliases { account: *account, aliases });
+            }
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+            }
+        }
+    }
+
+    /// The view stored the send-as addresses.
+    pub fn aliases_were_saved(&mut self, cx: &mut Context<Self>) {
+        self.aliases_saved = true;
+        cx.notify();
     }
 
     /// The view stored the signature.
@@ -782,6 +825,43 @@ impl Render for AccountForm {
                                 d.child(
                                     div()
                                         .debug_selector(|| "form-signature-saved".into())
+                                        .text_xs()
+                                        .text_color(Theme::ok())
+                                        .child("Saved"),
+                                )
+                            }),
+                    )
+                    .child(label(
+                        "Send as: other addresses of this account (the server must allow them)",
+                        div()
+                            .id("form-aliases")
+                            .debug_selector(|| "form-aliases".into())
+                            .h(scaled(64.))
+                            .overflow_y_scroll()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(Theme::input_border())
+                            .bg(Theme::bg())
+                            .text_sm()
+                            .text_color(Theme::text())
+                            .child(self.aliases.clone()),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                button("form-save-aliases", "Save addresses", false)
+                                    .debug_selector(|| "form-save-aliases".into())
+                                    .on_click(cx.listener(|t, _, _, cx| t.save_aliases(cx))),
+                            )
+                            .when(self.aliases_saved, |d| {
+                                d.child(
+                                    div()
+                                        .debug_selector(|| "form-aliases-saved".into())
                                         .text_xs()
                                         .text_color(Theme::ok())
                                         .child("Saved"),

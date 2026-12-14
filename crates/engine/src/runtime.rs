@@ -22,6 +22,8 @@ use crate::backend::MailBackend;
 use crate::setup::AccountSetup;
 use crate::sync::{SyncOptions, SyncReport, sync_account, sync_some_folders};
 
+// A command is sent once over a channel; the size of the biggest one (Send) costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     SyncAll,
@@ -565,7 +567,11 @@ impl Engine {
                 Command::Send { account, draft, source } => {
                     let me = self.clone();
                     tokio::spawn(async move {
-                        let queued = match me.pool.check_outgoing(account, &draft).await {
+                        let queued = match me.check_sender(account, &draft) {
+                            Err(e) => Err(e),
+                            Ok(()) => me.pool.check_outgoing(account, &draft).await,
+                        };
+                        let queued = match queued {
                             Ok(()) => me.cfg.store.outbox_add(account, &draft, source.as_deref()).map_err(Into::into),
                             Err(e) => Err(e),
                         };
@@ -797,6 +803,19 @@ impl Engine {
                     self.spawn_sync(account);
                 }
             }
+        }
+    }
+
+    /// A message sent as another address must use one the user set up for this account.
+    fn check_sender(&self, account: AccountId, draft: &OutgoingDraft) -> Result<(), crate::EngineError> {
+        let Some(from) = &draft.from else { return Ok(()) };
+        let known = self.cfg.store.aliases(account)?;
+        if known.iter().any(|a| a.email.eq_ignore_ascii_case(from.email.trim())) {
+            Ok(())
+        } else {
+            Err(crate::EngineError::Invalid(
+                "That sender address is not one of this account's addresses. Add it in the account's settings.".into(),
+            ))
         }
     }
 
