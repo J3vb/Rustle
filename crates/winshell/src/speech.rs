@@ -1,0 +1,117 @@
+//! Read a mail aloud with the voice Windows has (SAPI). The text is always spoken
+//! as plain text: markup in a mail can't change the voice, its speed or its volume.
+
+/// True where [`Voice::new`] can work.
+pub const AVAILABLE: bool = cfg!(windows);
+
+pub struct Voice {
+    #[cfg(windows)]
+    voice: windows::Win32::Media::Speech::ISpVoice,
+}
+
+#[cfg_attr(windows, expect(unsafe_code, reason = "SAPI calls into Windows; each block says why it is safe"))]
+impl Voice {
+    /// `None` where there is no voice.
+    pub fn new() -> Option<Self> {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Media::Speech::{ISpVoice, SpVoice};
+            use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+            // SAFETY: makes a fresh COM object on the UI thread, where GPUI has set up COM.
+            match unsafe { CoCreateInstance::<_, ISpVoice>(&SpVoice, None, CLSCTX_ALL) } {
+                Ok(voice) => Some(Self { voice }),
+                Err(e) => {
+                    tracing::warn!(error = %e, "Windows has no voice to read aloud");
+                    None
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        None
+    }
+
+    /// Start reading `text`; whatever was being read stops. Returns at once.
+    pub fn speak(&self, text: &str) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Media::Speech::{SPF_ASYNC, SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK};
+            let text = windows::core::HSTRING::from(text);
+            let flags = (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0 | SPF_IS_NOT_XML.0) as u32;
+            // SAFETY: `text` is a valid wide string for the call; SAPI copies it before it returns,
+            // also with SPF_ASYNC.
+            unsafe { self.voice.Speak(&text, flags, None) }.map_err(|e| e.to_string())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = text;
+            Err("reading aloud needs Windows".into())
+        }
+    }
+
+    pub fn stop(&self) {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Media::Speech::{SPF_ASYNC, SPF_PURGEBEFORESPEAK};
+            let flags = (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0) as u32;
+            // SAFETY: a null text with SPF_PURGEBEFORESPEAK is SAPI's documented way to stop.
+            let _ = unsafe { self.voice.Speak(windows::core::PCWSTR::null(), flags, None) };
+        }
+    }
+
+    /// Still reading (or about to start) what [`Voice::speak`] was given.
+    pub fn is_speaking(&self) -> bool {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Media::Speech::{SPRS_DONE, SPVOICESTATUS};
+            let mut status = SPVOICESTATUS::default();
+            // SAFETY: `status` lives on the stack for the call; a null bookmark pointer is allowed.
+            let ok = unsafe { self.voice.GetStatus(&mut status, std::ptr::null_mut()) }.is_ok();
+            // "Not done" counts: the first time, the voice takes a moment before it speaks.
+            ok && status.dwRunningState & SPRS_DONE.0 as u32 == 0
+        }
+        #[cfg(not(windows))]
+        false
+    }
+}
+
+/// What is read for a mail: who sent it, the subject, then the text without quoted
+/// lines (the earlier mails a reply carries along).
+pub fn mail_text(from: &str, subject: &str, body: &str) -> String {
+    let mut out = String::new();
+    if !from.trim().is_empty() {
+        out.push_str(&format!("From {}.\n", from.trim()));
+    }
+    let subject = subject.trim();
+    if !subject.is_empty() {
+        let stop = if subject.ends_with(['.', '?', '!']) { "" } else { "." };
+        out.push_str(&format!("{subject}{stop}\n"));
+    }
+    for line in body.lines() {
+        let line = line.trim_end();
+        if line.trim_start().starts_with('>') {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoted_lines_are_skipped_and_sender_and_subject_come_first() {
+        let text = mail_text("Anna", "Lunch?", "Friday at noon?\n\n> On Monday you wrote:\n>> old\nSee you");
+        assert_eq!(text, "From Anna.\nLunch?\nFriday at noon?\n\nSee you");
+        assert_eq!(mail_text(" ", "", "Hi"), "Hi");
+        assert!(mail_text("", "Offer", "").starts_with("Offer."));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn elsewhere_there_is_no_voice() {
+        assert!(Voice::new().is_none());
+    }
+}
