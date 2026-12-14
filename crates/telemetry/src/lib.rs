@@ -270,8 +270,43 @@ pub struct Telemetry {
     _file_guard: Option<WorkerGuard>,
 }
 
+/// Crates that log what goes over the wire: IMAP commands (with the password or
+/// the sign-in token), SMTP commands and whole mails. Their logs are capped here,
+/// whatever `RUSTLE_LOG` asks for.
+const WIRE_LOGGERS: &[(&str, &str)] = &[
+    ("async_imap", "off"),
+    ("imap_proto", "off"),
+    ("lettre", "info"),
+    ("hyper", "info"),
+    ("hyper_util", "info"),
+    ("h2", "info"),
+    ("reqwest", "info"),
+    ("rustls", "info"),
+];
+
 fn filter() -> EnvFilter {
-    EnvFilter::try_from_env(ENV_VAR).unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER))
+    let wanted = std::env::var(ENV_VAR).ok();
+    EnvFilter::try_new(filter_spec(wanted.as_deref())).unwrap_or_else(|_| EnvFilter::new(filter_spec(None)))
+}
+
+/// `RUSTLE_LOG` (or the default) without its directives for [`WIRE_LOGGERS`],
+/// then the caps for those crates.
+fn filter_spec(wanted: Option<&str>) -> String {
+    let wanted = wanted.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_FILTER);
+    let is_wire = |directive: &str| {
+        let target = directive.split(['=', '[']).next().unwrap_or("").trim();
+        WIRE_LOGGERS
+            .iter()
+            .any(|(name, _)| target == *name || target.strip_prefix(name).is_some_and(|rest| rest.starts_with("::")))
+    };
+    wanted
+        .split(',')
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && !is_wire(d))
+        .map(str::to_string)
+        .chain(WIRE_LOGGERS.iter().map(|(name, level)| format!("{name}={level}")))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Install the global subscriber. Call once at startup.
@@ -349,6 +384,28 @@ fn install_panic_hook() {
 
 #[cfg(test)]
 mod tests {
+
+    /// Security review finding 7: `RUSTLE_LOG=trace` wrote the IMAP password, the
+    /// sign-in token and whole mails into the plain-text log through async-imap.
+    #[test]
+    fn wire_logs_stay_off_whatever_rustle_log_says() {
+        let caps =
+            "async_imap=off,imap_proto=off,lettre=info,hyper=info,hyper_util=info,h2=info,reqwest=info,rustls=info";
+        assert_eq!(filter_spec(Some("trace")), format!("trace,{caps}"));
+        assert_eq!(
+            filter_spec(Some(
+                "info, async_imap::imap_stream=trace,async_imap=trace,lettre[x]=debug,rustle_protocol=trace"
+            )),
+            format!("info,rustle_protocol=trace,{caps}")
+        );
+        assert_eq!(filter_spec(Some("async_imapx=trace")), format!("async_imapx=trace,{caps}"), "another crate");
+        assert_eq!(filter_spec(None), format!("{DEFAULT_FILTER},{caps}"));
+        assert_eq!(filter_spec(Some("  ")), format!("{DEFAULT_FILTER},{caps}"));
+        for spec in [None, Some("trace"), Some("debug,async_imap=trace")] {
+            assert!(EnvFilter::try_new(filter_spec(spec)).is_ok(), "{spec:?}");
+        }
+    }
+
     use super::*;
     use tracing::subscriber::with_default;
 

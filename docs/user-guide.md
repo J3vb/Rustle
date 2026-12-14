@@ -106,7 +106,9 @@ The **Spam** button moves the selected messages to the Junk folder. Inside Junk 
 
 ## Attachments
 
-A 📎 in the list marks mail with a file attached. Click a file in the open message to save it to Downloads and open it; **Save as…** next to the name lets you pick the place and the name, and does not open it.
+A 📎 in the list marks mail with a file attached. Click a file in the open message to save it to the **Rustle** folder in Downloads and open it; **Save as…** next to the name lets you pick the place and the name, and does not open it.
+
+For your safety a click only opens PDFs, pictures, text, calendar and contact files, Office files without macros, zip files, music and video. Anything else (programs, scripts, web pages, Office files with macros, other archives) is saved but not opened: open it yourself only when you trust it. Pictures in SVG format are not shown, and neither are pictures so big they would slow Rustle down.
 
 ## Original look and clean view
 

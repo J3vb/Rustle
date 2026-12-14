@@ -16,6 +16,7 @@ async-trait.workspace = true
 chrono.workspace = true
 futures.workspace = true
 imagesize.workspace = true
+psl.workspace = true
 reqwest.workspace = true
 semver.workspace = true
 serde.workspace = true
