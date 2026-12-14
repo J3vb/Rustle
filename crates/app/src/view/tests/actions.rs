@@ -307,3 +307,53 @@ fn the_row_is_not_built_when_it_is_not_on_screen(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(view.read_with(cx, |v, _| v.action_row.len()), 3);
 }
+
+/// Review: a button that went away under the mouse kept its tip for when it came back.
+#[gpui::test]
+fn the_tip_goes_with_its_button(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_at(cx, 1400.);
+    let flag = cx.debug_bounds("toggle-flag").unwrap();
+    cx.simulate_mouse_move(flag.center(), None, Modifiers::none());
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("action-tip").is_some());
+
+    // A key opens the writing window: the row is gone, and no "mouse left" was told.
+    cx.simulate_keystrokes("ctrl-r");
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.compose.is_some()));
+    assert_eq!(view.read_with(cx, |v, _| (v.action_hover, v.action_tip)), (None, None));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("toggle-flag").is_some(), "the row is back");
+    assert!(cx.debug_bounds("action-tip").is_none(), "without a tip nobody asked for");
+
+    // The same when the row folds and the button moves behind More.
+    let flag = cx.debug_bounds("toggle-flag").unwrap();
+    cx.simulate_mouse_move(flag.center(), None, Modifiers::none());
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.action_tip), Some("toggle-flag"));
+    cx.simulate_resize(gpui::size(px(700.), px(700.)));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| (v.action_shape, v.action_tip)), (Shape::Folded, None));
+}
+
+/// Review: leaving a button and coming back within the wait showed the tip too soon.
+#[gpui::test]
+fn coming_back_to_a_button_starts_the_wait_again(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_at(cx, 1400.);
+    let flag = cx.debug_bounds("toggle-flag").unwrap().center();
+    let elsewhere = cx.debug_bounds("reading").unwrap().center();
+    cx.simulate_mouse_move(flag, None, Modifiers::none());
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.simulate_mouse_move(elsewhere, None, Modifiers::none());
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.simulate_mouse_move(flag, None, Modifiers::none());
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.action_tip), None, "700 ms after the first visit, 300 after the second");
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.action_tip), Some("toggle-flag"));
+}

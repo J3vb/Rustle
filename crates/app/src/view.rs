@@ -329,6 +329,8 @@ pub struct MailView {
     /// The button the mouse is on, and the button whose tip is showing.
     action_hover: Option<&'static str>,
     action_tip: Option<&'static str>,
+    /// The rest of the mouse on a button that ends with its tip. Dropping it ends the wait.
+    action_tip_wait: Option<gpui::Task<()>>,
     /// The next page of the list is asked for and not shown yet.
     more_scheduled: bool,
     /// Messages started and not sent, newest first.
@@ -485,6 +487,7 @@ impl MailView {
             action_row: Vec::new(),
             action_hover: None,
             action_tip: None,
+            action_tip_wait: None,
             more_scheduled: false,
             drafts: store.list_drafts().unwrap_or_default(),
             show_drafts: false,

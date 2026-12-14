@@ -113,6 +113,9 @@ pub(super) fn shape_for(groups: &[(usize, Vec<f32>)], room: f32, scale: f32) -> 
         .unwrap_or(Shape::Folded)
 }
 
+/// The name of the button that opens the menu with everything.
+const MORE: &str = "more-actions";
+
 /// How long the mouse rests on a button before its tip shows.
 const TIP_AFTER: Duration = Duration::from_millis(500);
 
@@ -228,6 +231,16 @@ impl MailView {
             })
             .collect();
         self.action_shape = shape_for(&groups, pane - 2. * PANE_PAD, scale);
+        // A button can go away under the mouse (a key opens the writing window, the row
+        // folds): no "mouse left" arrives then, so its tip is taken away here.
+        let folded = self.action_shape == Shape::Folded;
+        let drawn = |name: &'static str| {
+            (folded && name == MORE)
+                || self.action_row.iter().flat_map(|g| &g.buttons).any(|b| b.name == name && (b.main || !folded))
+        };
+        if self.action_hover.is_some_and(|name| !drawn(name)) || self.action_tip.is_some_and(|name| !drawn(name)) {
+            self.forget_tip();
+        }
     }
 
     /// The mouse came onto a button or left it. A tip shows after a short rest, above
@@ -241,7 +254,8 @@ impl MailView {
         }
         if hovered {
             self.action_hover = Some(name);
-            cx.spawn(async move |this, cx| {
+            // A new wait replaces the one before it: leaving and coming back starts again.
+            self.action_tip_wait = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(TIP_AFTER).await;
                 let _ = this.update(cx, |view, cx| {
                     if view.action_hover == Some(name) && view.action_tip != Some(name) {
@@ -249,17 +263,23 @@ impl MailView {
                         cx.notify();
                     }
                 });
-            })
-            .detach();
+            }));
         } else if self.action_hover == Some(name) {
             self.action_hover = None;
+            self.action_tip_wait = None;
         }
+    }
+
+    /// No tip, and none on its way.
+    fn forget_tip(&mut self) {
+        self.action_hover = None;
+        self.action_tip = None;
+        self.action_tip_wait = None;
     }
 
     fn run_act(&mut self, act: Act, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         // The tip is in the way of what the click opens; it comes back at the next visit.
-        self.action_hover = None;
-        self.action_tip = None;
+        self.forget_tip();
         match act {
             Act::Reply => self.start_compose(ComposeKind::Reply, cx),
             Act::ReplyAll => self.start_compose(ComposeKind::ReplyAll, cx),
@@ -277,7 +297,8 @@ impl MailView {
 
     /// The row of buttons, in the shape that fits (see `fit_actions`).
     pub(super) fn render_actions(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let mut groups = self.action_row.clone();
+        // `fit_actions` built the row for this frame; without it the row is built here.
+        let mut groups = if self.action_row.is_empty() { self.action_groups() } else { self.action_row.clone() };
         let worded = match self.action_shape {
             Shape::Words(worded) => worded,
             Shape::Folded => {
@@ -287,7 +308,7 @@ impl MailView {
                 groups.retain(|group| !group.buttons.is_empty());
                 groups.push(Group {
                     keeps_words: 0,
-                    buttons: vec![Button::new(Act::More, "more-actions", Icon::More, "More", "")],
+                    buttons: vec![Button::new(Act::More, MORE, Icon::More, "More", "")],
                 });
                 0
             }
