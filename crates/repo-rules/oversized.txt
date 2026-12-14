@@ -1,0 +1,11 @@
+# Rust files allowed past the 1000-line limit, with the most lines each may have.
+# A file may shrink without changing this list. A PR that splits one of these
+# files lowers its number by hand, and removes the line once the file is at 1000
+# lines or less. Never raise a number to make room: move code out instead.
+9000 crates/app/src/view.rs
+3700 crates/app/src/state.rs
+2700 crates/engine/tests/sync_regression.rs
+1600 crates/storage/src/tests.rs
+1500 crates/app/src/textarea.rs
+1100 crates/engine/src/fake.rs
+1200 crates/engine/src/runtime.rs

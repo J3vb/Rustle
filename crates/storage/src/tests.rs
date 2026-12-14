@@ -1,3 +1,5 @@
+//! Tests for the store: accounts, folders, messages, search, encryption and migrations.
+
 use super::*;
 
 fn test_key() -> DbKey {
