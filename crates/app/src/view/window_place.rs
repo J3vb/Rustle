@@ -22,6 +22,17 @@ impl MailView {
         }
     }
 
+    /// Write the layout now when something changed since the last save.
+    pub fn save_layout_now(&mut self) {
+        self.note_open_folder();
+        if self.layout_dirty {
+            self.layout_dirty = false;
+            if let Some(path) = &self.layout_file.0 {
+                self.layout.save(path);
+            }
+        }
+    }
+
     /// The open folder, by account address and path.
     fn open_folder_key(&self) -> Option<FolderKey> {
         let id = self.state.selected_folder?;

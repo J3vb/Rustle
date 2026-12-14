@@ -136,12 +136,15 @@ fn window_options(title: &str, w: f32, h: f32, cx: &App) -> WindowOptions {
 
 /// Opens at `place` when it is still on a screen, else in the middle of the main screen.
 fn placed_window_options(title: &str, w: f32, h: f32, place: Option<WindowPlace>, cx: &App) -> WindowOptions {
-    let screens: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
-    let bounds = place
-        .and_then(|p| p.to_bounds(&screens))
-        .unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx)));
+    let displays = cx.displays();
+    let screens: Vec<_> = displays.iter().map(|d| d.bounds()).collect();
+    let (display_id, bounds) = match place.and_then(|p| p.to_bounds(&screens)) {
+        Some((ix, bounds)) => (Some(displays[ix].id()), bounds),
+        None => (None, WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))),
+    };
     WindowOptions {
         window_bounds: Some(bounds),
+        display_id,
         titlebar: Some(TitlebarOptions { title: Some(title.to_string().into()), ..Default::default() }),
         ..Default::default()
     }
@@ -214,7 +217,10 @@ fn open_main(
         // The windows that show one mail close together with the main window.
         let main = view.downgrade();
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = main.update(cx, |view, cx| view.close_readers(cx));
+            let _ = main.update(cx, |view, cx| {
+                view.save_layout_now();
+                view.close_readers(cx)
+            });
             true
         });
         view

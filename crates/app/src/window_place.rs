@@ -43,19 +43,26 @@ impl WindowPlace {
         [self.x, self.y, self.w, self.h].iter().all(|v| v.is_finite()) && self.w >= 1.0 && self.h >= 1.0
     }
 
-    /// The bounds to open with on these screens, or `None` when the place is off every screen.
-    pub fn to_bounds(self, screens: &[Bounds<Pixels>]) -> Option<WindowBounds> {
+    /// The screen to open on (its place in `screens`) and the bounds to open with, or
+    /// `None` when the place is off every screen. The screen must be passed on to the
+    /// window: GPUI on Windows puts a window without one on the main screen.
+    pub fn to_bounds(self, screens: &[Bounds<Pixels>]) -> Option<(usize, WindowBounds)> {
         if !self.is_sane() {
             return None;
         }
-        let screen = screens.iter().find(|s| self.grip_on(s))?;
+        let (ix, screen) = screens.iter().enumerate().find(|(_, s)| self.grip_on(s))?;
         let max_w = f32::from(screen.size.width).max(MIN_W);
         let max_h = f32::from(screen.size.height).max(MIN_H);
         let b = Bounds {
             origin: point(px(self.x), px(self.y)),
             size: size(px(self.w.clamp(MIN_W, max_w)), px(self.h.clamp(MIN_H, max_h))),
         };
-        Some(if self.maximized { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) })
+        Some((ix, if self.maximized { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) }))
+    }
+
+    /// Windows parks a minimized window at -32000, -32000; that is not a place to remember.
+    pub fn is_minimized_spot(bounds: Bounds<Pixels>) -> bool {
+        f32::from(bounds.origin.x) <= -32000.0 && f32::from(bounds.origin.y) <= -32000.0
     }
 
     fn grip_on(&self, s: &Bounds<Pixels>) -> bool {
@@ -83,7 +90,9 @@ mod tests {
     #[test]
     fn a_window_on_the_screen_opens_where_it_was() {
         let p = place(100.0, 80.0, 1200.0, 760.0);
-        let WindowBounds::Windowed(b) = p.to_bounds(&[screen(0.0, 0.0, 1920.0, 1080.0)]).unwrap() else { panic!() };
+        let (0, WindowBounds::Windowed(b)) = p.to_bounds(&[screen(0.0, 0.0, 1920.0, 1080.0)]).unwrap() else {
+            panic!()
+        };
         assert_eq!((f32::from(b.origin.x), f32::from(b.origin.y)), (100.0, 80.0));
         assert_eq!((f32::from(b.size.width), f32::from(b.size.height)), (1200.0, 760.0));
     }
@@ -91,7 +100,7 @@ mod tests {
     #[test]
     fn maximized_stays_maximized_with_its_normal_size() {
         let p = WindowPlace { maximized: true, ..place(10.0, 10.0, 1000.0, 700.0) };
-        let b = p.to_bounds(&[screen(0.0, 0.0, 1920.0, 1080.0)]).unwrap();
+        let (_, b) = p.to_bounds(&[screen(0.0, 0.0, 1920.0, 1080.0)]).unwrap();
         assert!(matches!(b, WindowBounds::Maximized(_)));
         let again = WindowPlace::from_bounds(b).unwrap();
         assert_eq!(again, p);
@@ -108,7 +117,7 @@ mod tests {
     fn a_place_on_a_screen_that_is_gone_is_not_used() {
         let on_second = place(2100.0, 100.0, 1000.0, 700.0);
         let both = [screen(0.0, 0.0, 1920.0, 1080.0), screen(1920.0, 0.0, 1920.0, 1080.0)];
-        assert!(on_second.to_bounds(&both).is_some());
+        assert_eq!(on_second.to_bounds(&both).unwrap().0, 1, "it opens on the second screen");
         assert!(on_second.to_bounds(&both[..1]).is_none());
         assert!(on_second.to_bounds(&[]).is_none());
     }
@@ -125,10 +134,16 @@ mod tests {
     #[test]
     fn size_is_kept_between_the_minimum_and_the_screen() {
         let s = [screen(0.0, 0.0, 1366.0, 768.0)];
-        let WindowBounds::Windowed(b) = place(0.0, 0.0, 3000.0, 2000.0).to_bounds(&s).unwrap() else { panic!() };
+        let (_, WindowBounds::Windowed(b)) = place(0.0, 0.0, 3000.0, 2000.0).to_bounds(&s).unwrap() else { panic!() };
         assert_eq!((f32::from(b.size.width), f32::from(b.size.height)), (1366.0, 768.0));
-        let WindowBounds::Windowed(b) = place(0.0, 0.0, 50.0, 20.0).to_bounds(&s).unwrap() else { panic!() };
+        let (_, WindowBounds::Windowed(b)) = place(0.0, 0.0, 50.0, 20.0).to_bounds(&s).unwrap() else { panic!() };
         assert_eq!((f32::from(b.size.width), f32::from(b.size.height)), (MIN_W, MIN_H));
+    }
+
+    #[test]
+    fn the_minimized_spot_is_known() {
+        assert!(WindowPlace::is_minimized_spot(screen(-32000.0, -32000.0, 160.0, 28.0)));
+        assert!(!WindowPlace::is_minimized_spot(screen(-1920.0, 0.0, 1000.0, 700.0)), "a screen on the left");
     }
 
     #[test]

@@ -71,3 +71,13 @@ fn without_a_layout_file_no_folder_is_written_down(cx: &mut TestAppContext) {
     view.update(cx, |v, _| v.note_open_folder());
     view.read_with(cx, |v, _| assert!(v.layout.last_folder.is_none()));
 }
+
+#[gpui::test]
+fn closing_writes_down_a_change_the_timer_has_not_saved_yet(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("layout.json");
+    let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
+    click(cx, "folder-Sent");
+    view.update(cx, |v, _| v.save_layout_now());
+    assert_eq!(Layout::load(&file).last_folder.map(|k| k.path).as_deref(), Some("Sent"));
+}
