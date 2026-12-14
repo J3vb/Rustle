@@ -397,9 +397,18 @@ async fn a_typed_calendar_address_is_used_and_its_domain_trusted() {
 
     let saved = set_calendar_address(&s.store, s.account.id, "caldav.icloud.com").unwrap();
     assert_eq!(saved.as_deref(), Some("https://caldav.icloud.com/"));
+    assert!(s.store.list_calendars(s.account.id).unwrap().is_empty(), "the old server's calendars are gone");
     s.sync_at(1100).await.expect("found again from the typed address");
     assert_eq!(s.server.calendar_starts().last().map(String::as_str), Some("https://caldav.icloud.com/"));
     assert!(s.server.calendar_trusted().contains(&"icloud.com".to_string()));
+
+    // Nothing found at a typed address is an error the user sees, and no week-long wait.
+    set_calendar_address(&s.store, s.account.id, "https://dav.wrong.example/").unwrap();
+    s.server.stop_serving_calendars();
+    let err = sync_calendars_at(&s.store, &s.server, s.creds.as_ref(), &s.account, 1150).await.unwrap_err();
+    assert!(err.to_string().contains("calendar address"), "{err}");
+    assert_eq!(s.store.dav_endpoint(s.account.id, CALDAV).unwrap(), None, "not remembered as 'no calendar'");
+    s.server.serve_calendars(HOME);
 
     set_calendar_address(&s.store, s.account.id, "").unwrap();
     s.sync_at(1200).await;

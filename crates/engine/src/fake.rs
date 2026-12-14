@@ -160,6 +160,11 @@ impl FakeBackend {
         self.state.lock().unwrap().dav.home = Some(home.into());
     }
 
+    /// No calendar server any more: discovery finds nothing.
+    pub fn stop_serving_calendars(&self) {
+        self.state.lock().unwrap().dav.home = None;
+    }
+
     /// The calendar server refuses the login (like Google without calendar access).
     pub fn reject_calendar_login(&self, reject: bool) {
         self.state.lock().unwrap().dav.reject = reject;

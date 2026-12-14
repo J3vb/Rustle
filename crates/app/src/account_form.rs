@@ -843,8 +843,8 @@ impl Render for AccountForm {
                                 )
                             }),
                     );
-                // Outlook calendars always come from Microsoft.
-                if !matches!(self.mode, Mode::Existing { provider: Provider::Microsoft, .. }) {
+                // Gmail and Outlook calendars always come from Google and Microsoft.
+                if !matches!(self.mode, Mode::Existing { provider: Provider::Microsoft | Provider::Gmail, .. }) {
                     body = body
                         .child(label(
                             "Calendar address: only when your calendars live elsewhere than your mail",
@@ -866,7 +866,7 @@ impl Render for AccountForm {
                                             .debug_selector(|| "form-calendar-saved".into())
                                             .text_xs()
                                             .text_color(Theme::ok())
-                                            .child("Saved. Calendars sync again now."),
+                                            .child("Saved. Calendars are looked up again."),
                                     )
                                 })
                                 .when_some(self.calendar_error.clone(), |d, e| {

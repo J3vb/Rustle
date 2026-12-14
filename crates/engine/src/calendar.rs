@@ -132,9 +132,14 @@ pub fn calendar_address(store: &Store, account: AccountId) -> Result<Option<Stri
 pub fn set_calendar_address(store: &Store, account: AccountId, text: &str) -> Result<Option<String>, String> {
     let url = check_calendar_address(text)?;
     let save = || -> Result<(), EngineError> {
+        if calendar_address(store, account)? == url {
+            return Ok(());
+        }
         store.set_dav_endpoint(account, CALDAV_MANUAL, url.as_deref(), now_secs())?;
-        // Forget what discovery found, so the next sync starts from the new address.
+        // Forget what discovery found and the calendars of the old server, so
+        // the next sync starts from the new address.
         store.forget_dav_endpoint(account, CALDAV)?;
+        store.remove_calendars_except(account, &[])?;
         Ok(())
     };
     save().map_err(|e| format!("Could not save the calendar address: {e}"))?;
@@ -148,12 +153,18 @@ pub fn start_url(account: &Account) -> Option<String> {
     start_url_with(account, None)
 }
 
-/// Like `start_url`, with the address the user typed taking the lead
-/// (Outlook calendars always come from Microsoft Graph).
+/// Can this account use a calendar address the user typed? Not Gmail and
+/// Outlook: their calendars always come from Google and Microsoft, and their
+/// sign-in token must never go to another server.
+pub fn takes_calendar_address(account: &Account) -> bool {
+    !matches!(account.config.provider, Provider::Gmail | Provider::Microsoft)
+}
+
+/// Like `start_url`, with the address the user typed taking the lead.
 pub fn start_url_with(account: &Account, manual: Option<&str>) -> Option<String> {
     let cfg = &account.config;
     if let Some(m) = manual
-        && !(cfg.provider == Provider::Microsoft && cfg.auth == AuthKind::OAuth2)
+        && takes_calendar_address(account)
     {
         return Some(m.to_string());
     }
@@ -185,15 +196,23 @@ pub fn trusted_hosts(account: &Account) -> Vec<String> {
     }
 }
 
-/// `trusted_hosts`, plus the domain of a calendar address the user typed
-/// (only an https address is ever stored).
+/// `trusted_hosts`, plus the host of a calendar address the user typed (only
+/// an https address is ever stored) and its subdomains. Not its whole domain:
+/// on shared hosting (`me.duckdns.org`) that would trust other people's
+/// servers. iCloud is the one known exception: it sends each user on to
+/// `pNN-caldav.icloud.com`.
 pub fn trusted_hosts_with(account: &Account, manual: Option<&str>) -> Vec<String> {
     let mut hosts = trusted_hosts(account);
-    if let Some(host) = manual.and_then(|m| reqwest::Url::parse(m).ok()).and_then(|u| u.host_str().map(base_domain))
-        && !host.is_empty()
-        && !hosts.contains(&host)
-    {
-        hosts.push(host);
+    if !takes_calendar_address(account) {
+        return hosts;
+    }
+    let typed =
+        manual.and_then(|m| reqwest::Url::parse(m).ok()).and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    if let Some(host) = typed {
+        let host = if host == "icloud.com" || host.ends_with(".icloud.com") { "icloud.com".to_string() } else { host };
+        if !host.is_empty() && !hosts.contains(&host) {
+            hosts.push(host);
+        }
     }
     hosts
 }
@@ -325,6 +344,12 @@ pub async fn sync_calendars_at(
     }
     let manual = calendar_address(store, account.id)?;
     let Some(start) = start_url_with(account, manual.as_deref()) else { return Ok(None) };
+    let manual = manual.filter(|_| takes_calendar_address(account));
+    // The user may save another address while this sync waits on the network:
+    // then nothing this sync found may be stored.
+    let address_changed = || -> Result<bool, EngineError> {
+        Ok(takes_calendar_address(account) && calendar_address(store, account.id)? != manual)
+    };
     let oauth = account.config.auth == AuthKind::OAuth2;
     let creds = match credentials.calendar_credentials(account).await {
         Ok(c) => c,
@@ -337,6 +362,7 @@ pub async fn sync_calendars_at(
     let home = match known.and_then(|e| e.url) {
         Some(url) => url,
         None => match dav.find_calendar_home(&start).await {
+            _ if address_changed()? => return Ok(None),
             Ok(Some(home)) => {
                 info!("calendar server found");
                 store.set_dav_endpoint(account.id, CALDAV, Some(&home), now)?;
@@ -344,6 +370,11 @@ pub async fn sync_calendars_at(
             }
             // Gmail and Outlook always have a calendar: a refusal means the sign-in lacks calendar access.
             Err(e) if e.is_auth() && oauth => return Err(e),
+            // The user named this server: say what went wrong, and look again next round.
+            Err(e) if manual.is_some() => return Err(e),
+            Ok(None) if manual.is_some() => {
+                return Err(EngineError::Server("no calendars found at the calendar address you typed".into()));
+            }
             other => {
                 if let Err(e) = &other {
                     debug!(error = %e, "no calendar server");
@@ -357,6 +388,9 @@ pub async fn sync_calendars_at(
     };
 
     let remote = dav.list_calendars(&home).await?;
+    if address_changed()? {
+        return Ok(None);
+    }
     let keep: Vec<&str> = remote.iter().map(|c| c.url.as_str()).collect();
     store.remove_calendars_except(account.id, &keep)?;
     let mut report = CalendarReport { calendars: remote.len(), ..Default::default() };

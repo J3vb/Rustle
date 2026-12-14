@@ -1114,11 +1114,17 @@ impl MailView {
         };
         self.open_form(mode, cx);
         let signature = self.state.store().signature(account).unwrap_or_default();
-        let calendar = rustle_engine::calendar::calendar_address(self.state.store(), account).ok().flatten();
+        let calendar = rustle_engine::calendar::calendar_address(self.state.store(), account);
+        if let Err(e) = &calendar {
+            tracing::warn!(error = %e, "could not read the calendar address");
+        }
         if let Some(form) = &self.form {
             form.update(cx, |f, cx| {
                 f.set_signature(signature, cx);
-                f.set_calendar_address(calendar.unwrap_or_default(), cx);
+                match calendar {
+                    Ok(url) => f.set_calendar_address(url.unwrap_or_default(), cx),
+                    Err(e) => f.calendar_address_result(Err(format!("Could not read the calendar address: {e}")), cx),
+                }
             });
         }
     }
