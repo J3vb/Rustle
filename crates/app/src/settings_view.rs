@@ -350,6 +350,12 @@ impl Render for SettingsView {
             details("notice-details-show", "Always show", NoticeDetails::Show),
             details("notice-details-hide", "Always hide", NoticeDetails::Hide),
         ];
+        let dark_mail = vec![
+            chip("dark-mail-on".into(), "Dark", s.dark_mail)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.dark_mail = true, cx))),
+            chip("dark-mail-off".into(), "As the sender made it", !s.dark_mail)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.dark_mail = false, cx))),
+        ];
         let mut pictures = vec![
             chip("pictures-ask".into(), "Ask first", s.ask_before_web_pictures)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.ask_before_web_pictures = true, cx))),
@@ -427,6 +433,13 @@ impl Render for SettingsView {
                 "Original look shows a mail the way its sender made it, with its layout, colours and tables. \
                  Clean view shows only the text, in your own font and size. Every mail has a switch as well.",
                 looks,
+            ),
+            entry(
+                reading,
+                "Mail colours",
+                "Dark turns the original look of a mail dark, like the rest of Rustle (dark mode). \
+                 Pictures keep their own colours. The clean view is always dark.",
+                dark_mail,
             ),
             entry(
                 mail,

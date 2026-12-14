@@ -119,6 +119,21 @@ pub fn safe_page(html: &str) -> (String, Vec<String>) {
     (format!("<!DOCTYPE html>{page}"), pictures)
 }
 
+/// Turns the whole page around (white becomes near black, dark text light) with the hue kept, and
+/// pictures are turned back so photos and logos look as they should.
+const DARK_STYLE: &str = "<style id=\"rustle-dark\">html{filter:invert(1) hue-rotate(180deg)!important;\
+background:#fff!important}img,video,picture,canvas,svg image,[background],\
+[style*=\"background-image\"],[style*=\"background:url\"],[style*=\"background: url\"]\
+{filter:invert(1) hue-rotate(180deg)!important}</style>";
+
+/// The same safe page with dark colours, for the "Dark mail" setting. Only adds a style:
+/// the page stays as safe as [`safe_page`] made it.
+/// It goes right after our base style, the first thing in the page, so no text of the
+/// mail can stand before it; `!important` makes it win over the mail's own styles.
+pub fn darkened(page: &str) -> String {
+    page.replacen(STYLE, &format!("{STYLE}{DARK_STYLE}"), 1)
+}
+
 /// A tracking pixel or a hidden picture: at most 3 pixels wide or high, or hidden by its
 /// own style. Its place in the page stays, but it is never downloaded (as in the clean view).
 fn is_not_meant_to_be_seen(attrs: &[html5ever::Attribute]) -> bool {
@@ -386,5 +401,17 @@ mod tests {
         assert_eq!(link_texts(&page, "https://bank.be.evil.net/"), vec!["www.bank.be", "Log in"]);
         assert!(link_texts(&page, "https://nowhere.example/").is_empty());
         assert!(link_texts(&page, "not an address").is_empty());
+    }
+
+    #[test]
+    fn a_darkened_page_gets_one_style_before_anything_of_the_mail() {
+        let mail = "<html><head><style>/*</head><style>*/ body{background:#fff}</style></head><body>Hi</body></html>";
+        let (page, _) = safe_page(mail);
+        let dark = darkened(&page);
+        assert_eq!(dark.matches("rustle-dark").count(), 1);
+        let ours = dark.find("rustle-dark").unwrap();
+        assert!(ours < dark.find("/*").unwrap(), "the mail's text cannot come before it");
+        assert!(dark.ends_with("<body>Hi</body></html>"), "{dark}");
+        assert_eq!(dark.replace(DARK_STYLE, ""), page, "nothing else changes");
     }
 }
