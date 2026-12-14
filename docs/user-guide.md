@@ -30,6 +30,11 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+Enter | send (while writing) |
 | Ctrl+B / Ctrl+I / Ctrl+U | bold / italic / underline (while writing): for the marked text, or for what you type next |
 | Ctrl+Shift+L | bullet list on the marked lines, or off again (while writing) |
+| Ctrl+Z / Ctrl+Y | undo / redo in any text field. Typing goes back a word at a time; bold and lists go back too. Ctrl+Shift+Z also redoes |
+| Ctrl+← / Ctrl+→ | jump a word back / forward in any text field; with Shift it selects |
+| Ctrl+Backspace / Ctrl+Delete | delete the word before / after the cursor |
+| Shift+Home / Shift+End | select to the start / end of the line. Ctrl+Home / Ctrl+End go to the start / end of the whole text (with Shift: select) |
+| Double-click / triple-click | select a word / a whole line in a text field |
 | Esc | close the message you are writing. What you typed is kept as a draft. |
 | U | mark read / unread (all selected messages) |
 | Shift+U | mark every message in the folder as read (also the **Mark all read** button above the list) |
@@ -43,6 +48,10 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+, | settings |
 | Ctrl+` | show or hide the activity log |
 | Ctrl+Q | quit |
+
+## The buttons above a mail
+
+Above an open mail sits one row of buttons, each with an icon, in three groups: answer (**Reply**, **Reply all**, **Forward**), mark (**Mark read**, **Flag**, **Copy text**) and file (**Archive**, **Spam**, **Move to…**, **Delete**). The row always stays on one line. When the reading pane gets narrow the words go and the icons stay, first in the mark group, then in the file group, then in the answer group. In a very narrow pane only Reply, Reply all, Forward and Delete stay, and **⋯** (More) opens a menu with all the rest. Hold the mouse over a button to see its name and its key. The flag is orange on a flagged mail. With several mails selected the row has the buttons that work on all of them.
 
 ## Empty Trash and Junk
 
