@@ -33,6 +33,8 @@ struct Waiting {
     idle: HashMap<AccountId, Vec<Pooled>>,
     /// Counts [`SessionPool::forget`] per account, so a connection that was in use then is not kept.
     forgotten: HashMap<AccountId, u64>,
+    /// The program is closing: a connection that comes back now is logged out.
+    closed: bool,
 }
 
 struct Pooled {
@@ -130,13 +132,13 @@ impl SessionPool {
     async fn checkin(&self, account: AccountId, session: Box<dyn MailSession>, taken_at: u64) {
         {
             let mut waiting = self.waiting.lock().await;
-            if waiting.forgotten.get(&account).copied().unwrap_or(0) == taken_at {
+            if !waiting.closed && waiting.forgotten.get(&account).copied().unwrap_or(0) == taken_at {
                 let since = tokio::time::Instant::now();
                 waiting.idle.entry(account).or_default().push(Pooled { session, since });
                 return;
             }
         }
-        debug!(%account, "connection from before a new sign-in, logged out");
+        debug!(%account, "connection from before a new sign-in or the close, logged out");
         session.logout().await;
     }
 
@@ -202,6 +204,8 @@ impl SessionPool {
             return Err(error);
         }
         debug!(%error, "pooled connection was gone, retrying on a fresh one");
+        // The account may have signed in again meanwhile: the new connection is of now.
+        let taken_at = self.waiting.lock().await.forgotten.get(&account).copied().unwrap_or(0);
         let mut fresh = self.connect_fresh(account).await?;
         match op(fresh.as_mut()).await {
             Ok(v) => {
@@ -250,9 +254,13 @@ impl SessionPool {
         }
     }
 
-    /// Close every pooled connection.
+    /// Close every pooled connection. One that is in use right now is logged out when it comes back.
     pub async fn close_all(&self) {
-        let sessions: Vec<_> = self.waiting.lock().await.idle.drain().flat_map(|(_, s)| s).collect();
+        let sessions: Vec<_> = {
+            let mut waiting = self.waiting.lock().await;
+            waiting.closed = true;
+            waiting.idle.drain().flat_map(|(_, s)| s).collect()
+        };
         for pooled in sessions {
             pooled.session.logout().await;
         }
@@ -586,9 +594,19 @@ impl SessionPool {
         }
         let span = info_span!("rename_folder", account = %f.account_id, %folder);
         async {
+            let inbox = self
+                .store
+                .list_folders(f.account_id)?
+                .iter()
+                .find(|i| i.role == Some(FolderRole::Inbox))
+                .map_or_else(|| "INBOX".to_string(), |i| i.path.clone());
             self.run_alone(f.account_id, |s| {
-                let (from, to) = (f.path.clone(), path.clone());
-                Box::pin(async move { s.rename_folder(&from, &to).await })
+                let (from, to, inbox) = (f.path.clone(), path.clone(), inbox.clone());
+                Box::pin(async move {
+                    // Servers refuse to rename the folder a connection has open.
+                    s.examine(&inbox).await?;
+                    s.rename_folder(&from, &to).await
+                })
             })
             .await?;
             let moved = self.store.rename_folder(f.account_id, &f.path, &path, &delimiter)?;

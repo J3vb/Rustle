@@ -296,11 +296,9 @@ impl ImapConnection {
         let fetches = match asked.await {
             Ok(fetches) => fetches,
             Err(e) => {
-                // "I do not know that question" (BAD), or an answer that cannot be read, is
-                // remembered, so a sync of many folders asks it once. A NO can be about
-                // this one folder.
-                use async_imap::error::Error as Imap;
-                self.changed_since_refused = matches!(e, Imap::Bad(_) | Imap::Parse(_));
+                // "I do not know that question" (BAD) is remembered, so a sync of many
+                // folders asks it once. A NO or an odd answer can be about this one folder.
+                self.changed_since_refused = matches!(e, async_imap::error::Error::Bad(_));
                 return Err(e.into());
             }
         };

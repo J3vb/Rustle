@@ -375,6 +375,11 @@ pub struct Engine {
     pub(crate) stopping: std::sync::atomic::AtomicBool,
     /// One inbox watch per account, see [`crate::watch`].
     watchers: Mutex<HashMap<AccountId, tokio::task::JoinHandle<()>>>,
+    /// Folders waiting for a look after a delete, move or send. A folder that waits already
+    /// is not queued again: ten quick deletes are one look at Trash, not ten.
+    refresh_waiting: Mutex<HashSet<(AccountId, FolderId)>>,
+    /// One look at a time per account, so a connection stays free for what the user clicks.
+    refresh_turn: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
     /// Counts sign-in attempts. A browser sign-in can wait five minutes; when
     /// the user has started a newer attempt, the old one's failure is not news.
     setup_attempt: std::sync::atomic::AtomicU64,
@@ -409,6 +414,8 @@ impl Engine {
                     outbox_busy: tokio::sync::Mutex::new(()),
                     stopping: std::sync::atomic::AtomicBool::new(false),
                     watchers: Mutex::new(HashMap::new()),
+                    refresh_waiting: Mutex::new(HashSet::new()),
+                    refresh_turn: Mutex::new(HashMap::new()),
                     setup_attempt: std::sync::atomic::AtomicU64::new(0),
                 });
                 rt.block_on(engine.run(cmd_rx));
@@ -806,10 +813,24 @@ impl Engine {
 
     /// Sync just these folders in the background, then tell the UI to reload.
     pub(crate) fn spawn_refresh(self: Arc<Self>, account: AccountId, folders: Vec<FolderId>) {
+        // A folder that already waits for its look will show this change too.
+        let folders: Vec<FolderId> = {
+            let mut waiting = self.refresh_waiting.lock().unwrap();
+            folders.into_iter().filter(|f| waiting.insert((account, *f))).collect()
+        };
         if folders.is_empty() {
             return;
         }
         tokio::spawn(async move {
+            let turn = self.refresh_turn.lock().unwrap().entry(account).or_default().clone();
+            let _turn = turn.lock().await;
+            // From here on a new change to these folders needs a look of its own.
+            {
+                let mut waiting = self.refresh_waiting.lock().unwrap();
+                for folder in &folders {
+                    waiting.remove(&(account, *folder));
+                }
+            }
             // A single folder that failed is logged where it happened.
             if let Err(e) = self.pool.refresh_folders(account, &folders, &self.cfg.sync_options).await {
                 warn!(%account, error = %e, "folder refresh failed");

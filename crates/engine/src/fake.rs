@@ -562,7 +562,6 @@ impl MailBackend for FakeBackend {
     async fn connect(&self, _account: &Account, _creds: &Credentials) -> Result<Box<dyn MailSession>, EngineError> {
         let mut st = self.state.lock().unwrap();
         st.connects += 1;
-        st.open_connections += 1;
         if st.panic_on_connect {
             drop(st);
             panic!("fake server: crash on connect");
@@ -570,6 +569,7 @@ impl MailBackend for FakeBackend {
         if st.reject_login {
             return Err(EngineError::Auth("fake server rejected login".into()));
         }
+        st.open_connections += 1;
         Ok(Box::new(FakeSession { state: self.state.clone(), selected: None, generation: st.generation }))
     }
 
@@ -998,6 +998,9 @@ impl MailSession for FakeSession {
         }
         if !st.folders.contains_key(from) {
             return Err(EngineError::Server(format!("no folder {from}")));
+        }
+        if self.selected.as_deref() == Some(from) {
+            return Err(EngineError::Server(format!("folder {from} is open on this connection")));
         }
         if st.folders.contains_key(to) {
             return Err(EngineError::Server(format!("folder {to} already exists")));

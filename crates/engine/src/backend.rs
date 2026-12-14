@@ -142,7 +142,11 @@ impl MailSession for ImapConnection {
         Ok(ImapConnection::fetch_flags(self, uids).await?)
     }
     async fn fetch_flags_changed_since(&mut self, modseq: u64) -> Result<Vec<(u32, Flags)>, EngineError> {
-        Ok(ImapConnection::fetch_flags_changed_since(self, modseq).await?)
+        // A server that does not know this question (or answers it oddly) is no broken
+        // connection: the caller reads the folder in full instead.
+        ImapConnection::fetch_flags_changed_since(self, modseq)
+            .await
+            .map_err(|e| if e.out_of_step() { EngineError::Server(e.to_string()) } else { e.into() })
     }
     async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
         Ok(ImapConnection::select(self, path).await?)

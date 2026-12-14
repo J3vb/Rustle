@@ -1048,6 +1048,22 @@ async fn a_connection_that_sat_unused_is_asked_whether_it_is_still_there() {
     assert_eq!((s.server.take_alive_asks(), s.server.connect_count()), (1, before + 1), "gone: one new login");
 }
 
+/// Review: the connection that renames a folder could itself still have it open (a mail
+/// in it was read a moment ago). It opens the inbox first.
+#[tokio::test]
+async fn a_folder_that_was_just_read_can_be_renamed() {
+    let s = setup();
+    s.server.add_folder("Projects", None);
+    s.server.deliver("Projects", "A", "a@example.com", 100);
+    s.sync().await;
+    let projects = folder_id(&s, "Projects");
+    let mail = s.store.list_messages(projects, 10, 0).unwrap().remove(0);
+    let pool = s.pool();
+    pool.fetch_body(mail.id).await.unwrap();
+    pool.rename_folder(projects, "Work").await.unwrap();
+    assert!(s.store.list_folders(s.account.id).unwrap().iter().any(|f| f.path == "Work"));
+}
+
 /// Review: with two connections, the other one could still have a folder open while
 /// it was removed. Removing or renaming a folder closes the other connection first.
 #[tokio::test]
@@ -2362,6 +2378,49 @@ mod relocate {
         assert_eq!(folder(&s, "Trash").total, 1, "Trash shows the mail right away");
         // INBOX is opened for the move itself; Sent is never looked at.
         assert_eq!(s.server.take_examined(), ["INBOX", "Trash"]);
+        handle.shutdown();
+    }
+
+    /// Review: every delete queued its own look at Trash on the connections that clicks
+    /// use too. A folder that already waits for its look is not queued again.
+    #[test]
+    fn many_quick_deletes_are_a_few_looks_at_trash_not_one_each() {
+        let s = with_trash();
+        for date in 1..=8 {
+            s.server.deliver("INBOX", &format!("mail {date}"), "x@y.be", date);
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(s.sync());
+        let ids: Vec<_> = s.store.list_messages(s.inbox().id, 10, 0).unwrap().iter().map(|m| m.id).collect();
+        let handle = Engine::start(EngineConfig {
+            store: s.store.clone(),
+            backend: Arc::new(s.server.clone()),
+            credentials: s.creds.clone(),
+            secrets: Arc::new(MemorySecrets::default()),
+            authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+            sync_interval: None,
+            sync_options: SyncOptions::default(),
+            updates: None,
+            outbox: Default::default(),
+            watch: None,
+        });
+        s.server.slow_open(Some(Duration::from_millis(20)));
+        s.server.take_examined();
+        for id in &ids {
+            handle.send(Command::Delete(vec![*id]));
+        }
+        rt.block_on(async {
+            let mut deleted = 0;
+            while deleted < ids.len() {
+                let event = tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap();
+                deleted += usize::from(matches!(event, Event::Relocated { .. }));
+            }
+            // The last look at Trash ends with this event; then it stays quiet.
+            while tokio::time::timeout(Duration::from_millis(400), handle.events.recv()).await.is_ok() {}
+        });
+        let looks = s.server.take_examined().iter().filter(|path| *path == "Trash").count();
+        assert!((1..=4).contains(&looks), "{looks} looks at Trash for {} deletes", ids.len());
+        assert_eq!(folder(&s, "Trash").total, 8, "and Trash still shows every mail");
         handle.shutdown();
     }
 }
