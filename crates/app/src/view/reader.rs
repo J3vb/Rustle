@@ -131,13 +131,58 @@ impl MailView {
     }
 
     /// The main window closes: the one-mail windows go with it. A reply being written there is kept as a draft.
+    /// One whose web view is being made at this moment stays on the list: it closes by itself
+    /// right after and then says so ([`Self::a_reader_closed`]).
     pub fn close_readers(&mut self, cx: &mut Context<Self>) {
-        for (_, w) in std::mem::take(&mut self.readers) {
-            let _ = w.update(cx, |reader, window, cx| {
+        self.readers.retain(|(_, w)| {
+            let waits = w.update(cx, |reader, window, cx| {
                 reader.keep_draft(cx);
-                if reader.ready_to_close(cx) {
+                let ready = reader.ready_to_close(cx);
+                if ready {
                     window.remove_window();
                 }
+                !ready
+            });
+            waits.unwrap_or(false)
+        });
+    }
+
+    /// Stop the app (Ctrl+Q, the restart after an update). Every web view goes before its
+    /// window; one that is being made at this moment is waited for, a fraction of a second.
+    pub fn quit_app(&mut self, cx: &mut Context<Self>) {
+        self.quit_wanted = true;
+        self.quit_if_ready(cx);
+    }
+
+    fn quit_if_ready(&mut self, cx: &mut Context<Self>) {
+        if !self.quit_wanted {
+            return;
+        }
+        self.close_readers(cx);
+        if self.readers.is_empty() && self.ready_to_close(cx) {
+            self.has_quit = true;
+            cx.quit();
+        }
+    }
+
+    /// A one-mail window that waited for its web view has closed now.
+    pub(super) fn a_reader_closed(&mut self, cx: &mut Context<Self>) {
+        self.readers.retain(|(_, w)| w.update(cx, |_, _, _| ()).is_ok());
+        self.quit_if_ready(cx);
+    }
+
+    /// The web view this window waited for is there (and dropped): now the window closes,
+    /// or the whole app when that was asked.
+    pub(super) fn close_after_web(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quit_wanted {
+            self.quit_if_ready(cx);
+            return;
+        }
+        self.close_readers(cx);
+        window.remove_window();
+        if let Some(main) = self.main.clone() {
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |main, cx| main.a_reader_closed(cx));
             });
         }
     }

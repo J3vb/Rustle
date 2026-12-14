@@ -1063,6 +1063,57 @@ async fn a_flag_change_that_had_to_wait_is_written_again_when_the_server_has_it(
     assert!(s.store.message_flags(m.id).unwrap().seen, "read here too, not only on the server");
 }
 
+/// Review: a flag change that failed put back its whole old picture of the flags and so
+/// took away a star that was set in the meantime.
+#[tokio::test]
+async fn a_failed_flag_change_takes_back_only_its_own_flag() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    let pool = s.pool();
+    s.server.slow_open(Some(Duration::from_millis(30)));
+    s.server.fail_actions(true);
+    let read = rustle_engine::FlagChange { seen: Some(true), ..Default::default() };
+    let star_arrives = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let now = s.store.message_flags(m.id).unwrap();
+        s.store.set_message_flags(m.id, Flags { flagged: true, ..now }).unwrap();
+    };
+    let (failed, ()) = tokio::join!(pool.set_flags(m.id, read), star_arrives);
+    assert!(failed.is_err());
+    let flags = s.store.message_flags(m.id).unwrap();
+    assert!(!flags.seen && flags.flagged, "unread again, the star stays: {flags:?}");
+}
+
+/// Review: a connection lost halfway through a sync threw away the whole round, and new
+/// mail that was already stored was never announced. One folder whose answer cannot be
+/// read must not stop the others either.
+#[tokio::test]
+async fn a_sync_that_loses_its_connection_keeps_what_it_read_and_goes_on() {
+    let s = setup();
+    s.server.add_folder("Archive", None);
+    s.server.add_folder("Zebra", None);
+    s.sync().await;
+    s.server.deliver("INBOX", "new", "a@example.com", 100);
+    s.server.deliver("Zebra", "also new", "a@example.com", 200);
+
+    // Once: the other folders are read over a new connection.
+    let before = s.server.connect_count();
+    s.server.lose_connection_on("Archive", 1);
+    let report = s.sync().await;
+    assert_eq!((report.new_messages, report.folder_errors.len()), (2, 1), "{:?}", report.folder_errors);
+    assert_eq!(s.server.connect_count(), before + 2, "the sync's own login and one more");
+
+    // Again and again: the round ends, with the new mail it had read.
+    s.server.deliver("INBOX", "newer", "a@example.com", 300);
+    s.server.lose_connection_on("Archive", 5);
+    s.server.lose_connection_on("Zebra", 5);
+    let report = s.sync().await;
+    assert_eq!(report.new_messages, 1, "the inbox mail is in the report");
+    assert_eq!(report.new_mail.len(), 1, "and is announced");
+}
+
 /// Review: read and star, one right after the other. The first change to finish last
 /// wrote its own picture of the flags and the star was gone on screen.
 #[tokio::test]

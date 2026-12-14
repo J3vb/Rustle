@@ -70,13 +70,6 @@ impl MailView {
         true
     }
 
-    /// The web view this window waited for is there (and dropped): now it closes.
-    fn close_after_web(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.web = Web::Closed;
-        self.close_readers(cx);
-        window.remove_window();
-    }
-
     pub(super) fn web_maker(&self) -> Option<WebMaker> {
         self.web_maker.clone()
     }
@@ -192,6 +185,7 @@ impl MailView {
             let go_on = this.update_in(cx, |view, window, cx| match view.web {
                 Web::Starting => true,
                 Web::Closing => {
+                    view.web = Web::Closed;
                     view.close_after_web(window, cx);
                     false
                 }
@@ -211,6 +205,7 @@ impl MailView {
                     Web::Closing => {
                         tracing::debug!("the web view came while its window wanted to close");
                         drop(made);
+                        view.web = Web::Closed;
                         view.close_after_web(window, cx);
                         return;
                     }

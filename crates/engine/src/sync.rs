@@ -93,7 +93,7 @@ pub async fn sync_account(
             }
         };
 
-        let result = sync_folders(store, session.as_mut(), account, opts).await;
+        let result = sync_folders(store, &mut session, backend, &credentials, account, opts).await;
         session.logout().await;
         let mut report = result?;
         report.duration = started.elapsed();
@@ -227,7 +227,9 @@ async fn older_batch(
 
 async fn sync_folders(
     store: &Store,
-    session: &mut dyn MailSession,
+    session: &mut Box<dyn MailSession>,
+    backend: &dyn MailBackend,
+    credentials: &rustle_accounts::Credentials,
     account: &Account,
     opts: &SyncOptions,
 ) -> Result<SyncReport, EngineError> {
@@ -246,16 +248,37 @@ async fn sync_folders(
     }
 
     let local_folders = store.list_folders(account.id)?;
+    let mut connected_again = false;
     for rf in remote.iter().filter(|f| f.selectable) {
         let Some(local) = local_folders.iter().find(|f| f.path == rf.path) else { continue };
         let span = info_span!("folder", path = %rf.path);
-        match sync_folder(store, session, local.id, &rf.path, opts).instrument(span).await {
+        match sync_folder(store, session.as_mut(), local.id, &rf.path, opts).instrument(span).await {
             Ok(r) => report.add_folder(local, r),
-            // Without a connection the other folders cannot be read either.
-            Err(e) if e.is_auth() || e.connection_lost() => return Err(e),
+            Err(e) if e.is_auth() => return Err(e),
             Err(e) => {
                 warn!(folder = %rf.path, error = %e, "folder sync failed, skipping");
                 report.folder_errors.push((rf.path.clone(), e.to_string()));
+                if !e.connection_lost() {
+                    continue;
+                }
+                // This connection is of no use any more. The other folders get one new
+                // connection; if that goes too, the round ends with what was read so far
+                // (the caller still hears about the new mail in it).
+                if connected_again {
+                    warn!("the connection was lost a second time, the rest waits for the next sync");
+                    break;
+                }
+                match backend.connect(account, credentials).await {
+                    Ok(fresh) => {
+                        debug!("connected again for the other folders");
+                        *session = fresh;
+                        connected_again = true;
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "could not connect again, the rest waits for the next sync");
+                        break;
+                    }
+                }
             }
         }
     }

@@ -88,6 +88,21 @@ impl FlagChange {
         f
     }
 
+    /// Take this change back: the flags it touched go back to what they were in `before`,
+    /// the others stay as they are in `now` (another change may have set them since).
+    pub fn undo(&self, before: Flags, mut now: Flags) -> Flags {
+        if self.seen.is_some() {
+            now.seen = before.seen;
+        }
+        if self.flagged.is_some() {
+            now.flagged = before.flagged;
+        }
+        if self.answered.is_some() {
+            now.answered = before.answered;
+        }
+        now
+    }
+
     fn imap_lists(&self) -> (Vec<&'static str>, Vec<&'static str>) {
         let (mut add, mut remove) = (Vec::new(), Vec::new());
         for (change, name) in [(self.seen, "\\Seen"), (self.flagged, "\\Flagged"), (self.answered, "\\Answered")] {
@@ -343,8 +358,15 @@ impl SessionPool {
                 // A sync that ran while this waited for a connection may have written the
                 // server's old flags over the change, and another change may have come in
                 // between. The server has this change now: put it on what is stored now.
-                let after = change.apply(self.store.message_flags(message)?);
-                self.store.set_message_flags(message, after)?;
+                // (A mail that is gone here by now needs no flags: the change still worked.)
+                let after = match self.store.message_flags(message) {
+                    Ok(now) => {
+                        let now = change.apply(now);
+                        self.store.set_message_flags(message, now)?;
+                        now
+                    }
+                    Err(_) => after,
+                };
                 let gmail_like = self.store.list_folders(loc.account)?.iter().any(|f| f.role == Some(FolderRole::All));
                 let copies = if gmail_like { self.store.copy_flags_to_label_copies(message)? } else { 0 };
                 debug!(message_id = message.0, ?after, copies, "flags updated");
@@ -352,7 +374,9 @@ impl SessionPool {
             }
             Err(e) => {
                 warn!(message_id = message.0, error = %e, "flag change failed, undone locally");
-                self.store.set_message_flags(message, before)?;
+                if let Ok(now) = self.store.message_flags(message) {
+                    self.store.set_message_flags(message, change.undo(before, now))?;
+                }
                 Err(e)
             }
         }
@@ -446,7 +470,9 @@ impl SessionPool {
                     Err(e) => {
                         warn!(folder = %loc.folder_path, error = %e, "flag change failed, undone locally");
                         for (id, _, before) in &list {
-                            let _ = self.store.set_message_flags(*id, *before);
+                            if let Ok(now) = self.store.message_flags(*id) {
+                                let _ = self.store.set_message_flags(*id, change.undo(*before, now));
+                            }
                         }
                         report.error.get_or_insert(e);
                     }

@@ -46,7 +46,7 @@ struct State {
     /// A closed connection answers with a plain error, as a broken line can.
     quiet_death: bool,
     /// Opening this folder loses the connection, this many times more.
-    lose_on: Option<(String, u32)>,
+    lose_on: Vec<(String, u32)>,
     open_connections: u32,
     alive_asks: u32,
     /// The change counter a real server keeps: it only goes up. Per folder (or "" for a
@@ -446,7 +446,7 @@ impl FakeBackend {
 
     /// The next `times` tries to open this folder lose the connection.
     pub fn lose_connection_on(&self, path: &str, times: u32) {
-        self.state.lock().unwrap().lose_on = Some((path.to_string(), times));
+        self.state.lock().unwrap().lose_on.push((path.to_string(), times));
     }
 
     /// Like [`Self::drop_connections`], but what fails does not say the connection is gone.
@@ -782,10 +782,7 @@ impl MailSession for FakeSession {
                 EngineError::Lost("connection closed by server".into())
             });
         }
-        if let Some((on, left)) = &mut st.lose_on
-            && on == path
-            && *left > 0
-        {
+        if let Some((_, left)) = st.lose_on.iter_mut().find(|(on, left)| on == path && *left > 0) {
             *left -= 1;
             return Err(EngineError::Lost("simulated: connection cut off".into()));
         }

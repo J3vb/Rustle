@@ -353,6 +353,10 @@ pub struct MailView {
     search: Entity<TextInput>,
     _search_sub: Subscription,
     _quit_sub: Subscription,
+    /// Quit was asked for while a web view was still being made: the app stops right after.
+    quit_wanted: bool,
+    /// The app was told to stop from here (tests look at this).
+    pub(crate) has_quit: bool,
     /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
     search_round: u64,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
@@ -497,6 +501,8 @@ impl MailView {
             search,
             _search_sub: search_sub,
             _quit_sub: quit_sub,
+            quit_wanted: false,
+            has_quit: false,
             search_round: 0,
             pending_focus: None,
             screen: Screen::Mail,
@@ -3017,7 +3023,7 @@ impl MailView {
                     tracing::info!("update install skipped in tests");
                 } else {
                     match crate::installer::install_and_restart(&path) {
-                        Ok(()) => cx.quit(),
+                        Ok(()) => self.quit_app(cx),
                         Err(e) => {
                             tracing::error!(error = %e, "update install failed");
                             self.state.status = Status::Error(format!("Update: {e}"));

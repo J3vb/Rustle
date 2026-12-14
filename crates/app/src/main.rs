@@ -86,7 +86,14 @@ fn main() -> Result<()> {
         cx.bind_keys(settings_view::key_bindings());
         cx.bind_keys(folder_dialog::key_bindings());
         cx.bind_keys(lock::key_bindings());
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        // The main window stops the app, so that every web view is let go before its window.
+        cx.on_action(|_: &Quit, cx| {
+            let main = cx.try_global::<MainWindow>().and_then(|main| main.0.upgrade());
+            match main {
+                Some(main) => main.update(cx, |view, cx| view.quit_app(cx)),
+                None => cx.quit(),
+            }
+        });
         theme::add_bundled_fonts(cx);
         notify::identify(cx);
 
@@ -168,6 +175,11 @@ fn open_unlock(mode: UnlockMode, slot: Arc<dyn KeySlot>, paths: AppPaths, logs: 
     .detach_and_log_err(cx);
 }
 
+/// The main window's view, for what has to reach it from anywhere (Quit).
+struct MainWindow(gpui::WeakEntity<MailView>);
+
+impl gpui::Global for MainWindow {}
+
 fn open_main(
     store: Store,
     mut engine_cfg: EngineConfig,
@@ -197,6 +209,7 @@ fn open_main(
         });
         window.focus(&view.read(cx).focus_handle_clone(), cx);
         notify::open_on_click(window, &view, cx);
+        cx.set_global(MainWindow(view.downgrade()));
         // The windows that show one mail close together with the main window.
         let main = view.downgrade();
         window.on_window_should_close(cx, move |_, cx| {

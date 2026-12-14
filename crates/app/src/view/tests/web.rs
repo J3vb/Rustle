@@ -205,7 +205,40 @@ fn a_window_that_closes_while_its_web_view_is_made_waits_for_it(cx: &mut TestApp
     assert!(cx.windows().is_empty(), "then the window closed by itself");
 }
 
-/// The app stops (Ctrl+Q) while a web view is being made: nothing waits, it is dropped.
+/// Review: Ctrl+Q while a web view is being made. The app waits that fraction of a second,
+/// in the main window and in a one-mail window, and stops when every web view is gone.
+#[gpui::test]
+fn quit_waits_for_a_web_view_that_is_being_made(cx: &mut TestAppContext) {
+    let store = store_with_mail_and_trash();
+    let (view, _rec, cx) = open_with(cx, store.clone());
+    let seen = fake_web(&view, cx);
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    store.save_body(first, SHOP_MAIL).unwrap();
+    let (quitting, mut app) = (view.clone(), cx.cx.clone());
+    seen.borrow_mut().while_making = Some(Box::new(move || {
+        quitting.update(&mut app, |v, cx| v.quit_app(cx));
+        assert!(!quitting.read_with(&app, |v, _| v.has_quit), "not yet: the web view is still being made");
+    }));
+    click(cx, "message-0");
+    assert_eq!((seen.borrow().asked, seen.borrow().dropped), (1, 1));
+    assert!(view.read_with(cx, |v, _| v.has_quit), "stopped once the web view was gone");
+}
+
+#[gpui::test]
+fn quit_waits_for_the_web_view_of_a_one_mail_window_too(cx: &mut TestAppContext) {
+    let (view, _rec, cx, seen, _, _) = open_shop_mail(cx);
+    let (quitting, mut app) = (view.clone(), cx.cx.clone());
+    seen.borrow_mut().while_making = Some(Box::new(move || {
+        quitting.update(&mut app, |v, cx| v.quit_app(cx));
+        assert!(!quitting.read_with(&app, |v, _| v.has_quit), "the one-mail window is not ready");
+    }));
+    double_click(cx, "message-0");
+    cx.run_until_parked();
+    assert_eq!((seen.borrow().asked, seen.borrow().dropped), (2, 2), "both web views are gone");
+    assert!(view.read_with(cx, |v, _| v.has_quit));
+}
+
+/// The app is stopped from outside while a web view is being made: nothing can wait, it is dropped.
 #[gpui::test]
 fn a_web_view_that_is_ready_after_the_app_was_told_to_stop_is_dropped(cx: &mut TestAppContext) {
     let store = store_with_mail_and_trash();
