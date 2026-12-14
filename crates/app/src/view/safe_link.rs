@@ -42,17 +42,18 @@ impl MailView {
         texts
     }
 
-    /// Check a web link before it opens. True: it may open now. False: a card asks first.
-    pub(super) fn link_is_safe(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
+    /// Check a web link before it opens. `Some`: the address to open now (the wrapped
+    /// one for a wrapper link). `None`: a card asks first.
+    pub(super) fn checked_link(&mut self, url: &str, cx: &mut Context<Self>) -> Option<String> {
         let check = safelink::check(url, &self.shown_texts(url));
         if check.is_fine() {
-            return true;
+            return Some(check.open);
         }
         // The concern kinds only: no address, it can carry personal tokens.
         tracing::info!(concerns = ?check.concerns.iter().map(concern_name).collect::<Vec<_>>(), "link held back for a check");
-        self.link_warning = Some(LinkWarning { url: url.to_string(), check });
+        self.link_warning = Some(LinkWarning { url: check.open.clone(), check });
         cx.notify();
-        false
+        None
     }
 
     pub(super) fn close_link_warning(&mut self, open: bool, cx: &mut Context<Self>) {

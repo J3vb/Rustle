@@ -40,6 +40,10 @@ pub struct LinkCheck {
     /// The site the link really goes to, as the browser will see it (`xn--` form for
     /// names in other alphabets). Empty for links that are not web addresses.
     pub site: String,
+    /// The address to open. Differs from the link when the link only wraps another
+    /// address (Microsoft Safe Links, Google's redirect): then the wrapped one is checked
+    /// and opened.
+    pub open: String,
     pub concerns: Vec<Concern>,
 }
 
@@ -53,16 +57,24 @@ impl LinkCheck {
 /// (more than one when the same address is linked from several places). Links that are
 /// not `http`/`https` get no concerns here.
 pub fn check(url: &str, shown: &[String]) -> LinkCheck {
-    let Ok(parsed) = Url::parse(url.trim()) else { return LinkCheck::default() };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return LinkCheck::default();
+    let Ok(mut parsed) = Url::parse(url.trim()) else {
+        return LinkCheck { open: url.to_string(), ..Default::default() };
+    };
+    for _ in 0..3 {
+        match unwrapped(&parsed) {
+            Some(inner) => parsed = inner,
+            None => break,
+        }
     }
-    let Some(host) = parsed.host() else { return LinkCheck::default() };
+    let open = parsed.to_string();
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return LinkCheck { open, ..Default::default() };
+    }
+    let Some(host) = parsed.host() else { return LinkCheck { open, ..Default::default() } };
     let site = host.to_string().to_ascii_lowercase();
     let mut concerns = Vec::new();
-    for text in shown {
-        if let Some(shown_site) = shown_site(text)
-            && !same_site(&shown_site, &site)
+    for shown_site in shown.iter().flat_map(|text| shown_sites(text)) {
+        if !same_site(&shown_site, &site)
             && !concerns.iter().any(|c| matches!(c, Concern::Mismatch { shown } if *shown == shown_site))
         {
             concerns.push(Concern::Mismatch { shown: shown_site });
@@ -79,7 +91,24 @@ pub fn check(url: &str, shown: &[String]) -> LinkCheck {
             }
         }
     }
-    LinkCheck { site, concerns }
+    LinkCheck { site, open, concerns }
+}
+
+/// The address inside a wrapper link that only passes the click on: Microsoft 365's
+/// Safe Links (`*.safelinks.protection.outlook.com/?url=…`) and Google's
+/// `www.google.com/url?q=…`. `None` for every other link.
+fn unwrapped(url: &Url) -> Option<Url> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    let key = if host.ends_with(".safelinks.protection.outlook.com") {
+        "url"
+    } else if matches!(host.as_str(), "www.google.com" | "google.com") && url.path() == "/url" {
+        "q"
+    } else {
+        return None;
+    };
+    let inner = url.query_pairs().find(|(k, _)| k == key)?.1.into_owned();
+    let inner = Url::parse(&inner).ok()?;
+    matches!(inner.scheme(), "http" | "https").then_some(inner)
 }
 
 /// The address to hand to the system's browser: read as a browser reads it and written
@@ -90,18 +119,39 @@ pub fn clean_web_address(url: &str) -> Option<String> {
     (matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some()).then(|| parsed.to_string())
 }
 
-/// Endings that are common enough that a text like "shop.be" is surely a web address
-/// and not a file name like "invoice.pdf".
-const KNOWN_ENDINGS: &[&str] = &[
-    "com", "net", "org", "info", "biz", "io", "co", "app", "dev", "shop", "online", "store", "site", "xyz", "me", "tv",
-    "eu", "be", "nl", "de", "fr", "uk", "lu", "es", "it", "pt", "at", "ch", "dk", "se", "no", "fi", "pl", "cz", "ie",
-    "us", "ca", "au", "nz", "jp", "cn", "in", "br", "ru", "gov", "edu",
-];
+/// Invisible characters (Unicode "format" characters) that can hide inside a link's
+/// text to make "paypal.com" fail to read as an address.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180E}'
+        | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}'
+        | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{E0000}'..='\u{E007F}')
+}
 
-/// The site a link's text shows, when the text is a web address ("www.bank.be",
-/// "https://bank.be/login", "bank.com"). `None` for ordinary words like "Click here".
+/// Endings of the suffix list that are file types far more often than sites
+/// ("invoice.zip", "clip.mov").
+const FILE_LIKE: &[&str] = &["zip", "mov", "pdf", "doc", "docx", "xls", "xlsx", "txt", "png", "jpg", "exe"];
+
+/// Every site the text of a link shows: each word of it that is a web address.
+pub fn shown_sites(text: &str) -> Vec<String> {
+    let clean: String = text.chars().filter(|c| !is_invisible(*c)).collect();
+    let mut out: Vec<String> = Vec::new();
+    for word in clean.split_whitespace() {
+        if let Some(site) = shown_site(word)
+            && !out.contains(&site)
+        {
+            out.push(site);
+        }
+    }
+    out
+}
+
+/// The site one word of a link's text shows, when it is a web address ("www.bank.be",
+/// "https://bank.be/login", "bank.com"). `None` for ordinary words like "Click".
 pub fn shown_site(text: &str) -> Option<String> {
-    let t = text.trim().trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '>']).trim_start_matches(['(', '<']);
+    let clean: String = text.chars().filter(|c| !is_invisible(*c)).collect();
+    let t = clean.trim().trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '>']).trim_start_matches(['(', '<']);
     if t.is_empty() || t.chars().any(char::is_whitespace) || t.contains('@') {
         return None;
     }
@@ -120,44 +170,26 @@ pub fn shown_site(text: &str) -> Option<String> {
         return None;
     }
     let ending = labels[labels.len() - 1];
-    let ending_ok = ending.len() >= 2 && ending.chars().all(|c| c.is_ascii_alphabetic()) || ending.starts_with("xn--");
-    if !ending_ok {
-        return None;
-    }
-    let sure = has_scheme || host.starts_with("www.") || KNOWN_ENDINGS.contains(&ending);
+    let known = psl::suffix(host.as_bytes()).is_some_and(|s| s.is_known()) && !FILE_LIKE.contains(&ending);
+    let sure = has_scheme || host.starts_with("www.") || known;
     sure.then_some(host)
 }
 
 /// True when both names belong to the same site: "www.bank.be" and "login.bank.be" do,
-/// "bank.be" and "bank.be.evil.net" do not.
+/// "bank.be" and "bank.be.evil.net" do not, and neither do two names on a shared host
+/// where anyone can get one ("good.github.io", "evil.github.io").
 pub fn same_site(a: &str, b: &str) -> bool {
     let (a, b) = (a.trim_end_matches('.').to_ascii_lowercase(), b.trim_end_matches('.').to_ascii_lowercase());
     a == b || base_name(&a) == base_name(&b)
 }
 
-/// The name a site is registered under: the last two parts ("bank.be"), or three where
-/// the country uses a second level ("bank.co.uk").
+/// The name a site is registered under, from the public suffix list ("bank.be",
+/// "bank.co.uk", "good.github.io").
 fn base_name(host: &str) -> &str {
     if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
         return host;
     }
-    let labels: Vec<&str> = host.split('.').collect();
-    let n = labels.len();
-    if n <= 2 {
-        return host;
-    }
-    let second = labels[n - 2];
-    let country = labels[n - 1].len() == 2;
-    let keep = if country && matches!(second, "co" | "com" | "org" | "net" | "gov" | "ac" | "edu" | "ltd" | "plc") {
-        3
-    } else {
-        2
-    };
-    if n <= keep {
-        return host;
-    }
-    let skip: usize = labels[..n - keep].iter().map(|l| l.len() + 1).sum();
-    &host[skip..]
+    psl::domain_str(host).unwrap_or(host)
 }
 
 #[cfg(test)]
@@ -255,5 +287,36 @@ mod tests {
         assert!(check("mailto:a@evil.net", &shown(&["bank.be"])).is_fine());
         assert!(check("not a url", &[]).is_fine());
         assert!(check("ftp://192.168.0.1/", &[]).is_fine());
+    }
+
+    #[test]
+    fn invisible_characters_do_not_hide_a_mismatch() {
+        for text in ["paypal.com\u{200E}", "www.bank.be \u{200B}", "pay\u{00AD}pal.com", "Log in at paypal.com now"] {
+            let c = check("https://evil.net/", &shown(&[text]));
+            assert!(matches!(c.concerns[..], [Concern::Mismatch { .. }]), "{text:?}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn shared_hosts_are_different_sites() {
+        assert!(!same_site("good.github.io", "evil.github.io"));
+        assert!(!same_site("bank.web.app", "evil.web.app"));
+        assert!(same_site("www.bank.be", "bank.be"));
+        assert_eq!(shown_site("paypal.ai").as_deref(), Some("paypal.ai"));
+    }
+
+    #[test]
+    fn wrapper_links_are_checked_and_opened_by_what_they_wrap() {
+        let wrapped =
+            "https://eur01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fwww.bank.be%2Fx&data=05&reserved=0";
+        let c = check(wrapped, &shown(&["www.bank.be"]));
+        assert!(c.is_fine(), "{c:?}");
+        assert_eq!(c.open, "https://www.bank.be/x");
+        let c = check("https://www.google.com/url?q=https://evil.net/&sa=D", &shown(&["www.bank.be"]));
+        assert_eq!(c.site, "evil.net");
+        assert_eq!(c.open, "https://evil.net/");
+        assert!(!c.is_fine());
+        let c = check("https://eur01.safelinks.protection.outlook.com/?url=javascript%3Aalert(1)", &[]);
+        assert!(c.open.starts_with("https://eur01.safelinks"), "a wrapped non-web address is not unwrapped");
     }
 }

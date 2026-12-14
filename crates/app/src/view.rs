@@ -2950,8 +2950,10 @@ impl MailView {
             let address = rest.split('?').next().unwrap_or("").to_string();
             tracing::info!("mail link opened in compose");
             self.start_compose_to(ComposeKind::New, Some(address), cx);
-        } else if (lower.starts_with("https://") || lower.starts_with("http://")) && self.link_is_safe(url, cx) {
-            self.open_web_link(url, cx);
+        } else if (lower.starts_with("https://") || lower.starts_with("http://"))
+            && let Some(open) = self.checked_link(url, cx)
+        {
+            self.open_web_link(&open, cx);
         }
     }
 
