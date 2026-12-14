@@ -35,8 +35,8 @@ pub enum EngineError {
     Auth(String),
     #[error("server: {0}")]
     Server(String),
-    /// The connection is gone, or out of step (a BAD or an answer that cannot be read): it is
-    /// not used again, and the same thing on a new connection may work.
+    /// The connection is gone (or half read): it is not used again, and the same thing on a
+    /// new connection may work.
     #[error("server: {0}")]
     Lost(String),
     /// Something the user can correct in the form.
@@ -50,7 +50,7 @@ impl From<rustle_protocol::ProtocolError> for EngineError {
             e if e.is_auth() => EngineError::Auth(e.to_string()),
             // Trying again will not help: the user has to change the message.
             rustle_protocol::ProtocolError::Rejected(_) => EngineError::Invalid(e.to_string()),
-            e if e.connection_lost() || e.out_of_step() => EngineError::Lost(e.to_string()),
+            e if e.connection_lost() => EngineError::Lost(e.to_string()),
             e => EngineError::Server(e.to_string()),
         }
     }

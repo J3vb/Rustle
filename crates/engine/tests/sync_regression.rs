@@ -1022,6 +1022,67 @@ async fn a_no_from_the_server_keeps_the_connection_and_costs_no_login() {
     assert_eq!(s.server.connect_count(), before, "the same connection all along");
 }
 
+/// Review: a session can stay half alive on the server: it answers "are you there" but
+/// fails every real command. After two failures in a row it is replaced.
+#[tokio::test]
+async fn a_connection_that_keeps_failing_is_replaced_after_two_in_a_row() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    let msgs = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+    let pool = s.pool();
+    pool.fetch_body(msgs[0].id).await.unwrap();
+    let before = s.server.connect_count();
+    s.server.fail_actions(true);
+    assert!(pool.fetch_body(msgs[1].id).await.is_err());
+    assert!(pool.fetch_body(msgs[1].id).await.is_err());
+    assert_eq!(s.server.connect_count(), before, "no login while it fails");
+    s.server.fail_actions(false);
+    pool.fetch_body(msgs[1].id).await.unwrap();
+    assert_eq!(s.server.connect_count(), before + 1, "the connection that failed twice was not kept");
+}
+
+/// Review: a mail marked read flipped back to unread when a sync wrote the server's old
+/// flags while the change still waited for a connection.
+#[tokio::test]
+async fn a_flag_change_that_had_to_wait_is_written_again_when_the_server_has_it() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    let pool = s.pool();
+    s.server.slow_open(Some(Duration::from_millis(30)));
+    let change = rustle_engine::FlagChange { seen: Some(true), ..Default::default() };
+    let old_flags_arrive = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        s.store.set_message_flags(m.id, Flags::default()).unwrap();
+    };
+    let (after, ()) = tokio::join!(pool.set_flags(m.id, change), old_flags_arrive);
+    assert!(after.unwrap().seen);
+    assert!(s.store.message_flags(m.id).unwrap().seen, "read here too, not only on the server");
+}
+
+/// Review: a folder delete that lost its connection halfway and was done again on a new
+/// one said "0 messages", because the mail had been moved on the first try.
+#[tokio::test]
+async fn a_folder_delete_that_needs_a_second_connection_still_counts_its_mail() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Old", None);
+    for date in 1..=3 {
+        s.server.deliver("Old", &format!("mail {date}"), "a@example.com", date);
+    }
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let pool = s.pool();
+    pool.fetch_body(s.first_inbox_message().id).await.unwrap();
+    s.server.lose_connection_on("INBOX", 1);
+    let (_, edit, trash) = pool.delete_folder(folder_id(&s, "Old")).await.unwrap();
+    assert!(matches!(edit, rustle_engine::FolderEdit::Deleted { messages: 3, .. }), "{edit:?}");
+    assert_eq!(trash, Some(folder_id(&s, "Trash")), "Trash is looked at afterwards");
+}
+
 /// Review: after the computer slept, a dead pooled connection held up a click until it
 /// timed out. One that sat unused for a while is asked "are you there" first.
 #[tokio::test(start_paused = true)]
@@ -2378,6 +2439,42 @@ mod relocate {
         assert_eq!(folder(&s, "Trash").total, 1, "Trash shows the mail right away");
         // INBOX is opened for the move itself; Sent is never looked at.
         assert_eq!(s.server.take_examined(), ["INBOX", "Trash"]);
+        handle.shutdown();
+    }
+
+    /// Review: several deletes can count on one look at Trash. When that look fails for
+    /// good, a sync of the account makes up for it.
+    #[test]
+    fn a_look_at_trash_that_fails_is_made_up_for_by_a_sync() {
+        let s = with_trash();
+        s.server.deliver("INBOX", "Gone", "x@y.be", 1);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(s.sync());
+        let m = s.first_inbox_message();
+        let handle = Engine::start(EngineConfig {
+            store: s.store.clone(),
+            backend: Arc::new(s.server.clone()),
+            credentials: s.creds.clone(),
+            secrets: Arc::new(MemorySecrets::default()),
+            authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+            sync_interval: None,
+            sync_options: SyncOptions::default(),
+            updates: None,
+            outbox: Default::default(),
+            watch: None,
+        });
+        // Both tries of the look lose their connection; the sync after it gets through.
+        s.server.lose_connection_on("Trash", 2);
+        handle.send(Command::Delete(vec![m.id]));
+        let mut events = Vec::new();
+        rt.block_on(async {
+            while !matches!(events.last(), Some(Event::SyncFinished { .. })) {
+                events.push(tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap());
+            }
+        });
+        assert!(matches!(events[0], Event::Relocated { count: 1, .. }), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, Event::SyncStarted { .. })), "{events:?}");
+        assert_eq!(folder(&s, "Trash").total, 1, "Trash shows the mail after all");
         handle.shutdown();
     }
 

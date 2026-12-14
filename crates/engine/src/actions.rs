@@ -40,6 +40,22 @@ struct Waiting {
 struct Pooled {
     session: Box<dyn MailSession>,
     since: tokio::time::Instant,
+    /// Uses in a row that ended in an error although the connection still answered.
+    strikes: u8,
+}
+
+/// A connection that keeps answering "are you there" but fails this many uses in a row
+/// is not kept: some servers leave a session half alive.
+const STRIKES_BEFORE_DROP: u8 = 2;
+
+/// A connection taken from the pool, or made for it.
+struct Taken {
+    session: Box<dyn MailSession>,
+    /// It was used before, so the server may have closed it since.
+    reused: bool,
+    /// How often the account was forgotten when it was taken.
+    taken_at: u64,
+    strikes: u8,
 }
 
 /// Connections the pool keeps per account. Two, so that a slow step (a big download, the
@@ -90,20 +106,20 @@ impl SessionPool {
         Self { store, backend, credentials, waiting: Default::default(), turns: Default::default() }
     }
 
-    /// A connection for this account: one from the pool, or a new login. Also says whether
-    /// it was used before, and how often the account was forgotten when it was taken.
-    async fn checkout(&self, account: AccountId) -> Result<(Box<dyn MailSession>, bool, u64), EngineError> {
+    /// A connection for this account: one from the pool, or a new login.
+    async fn checkout(&self, account: AccountId) -> Result<Taken, EngineError> {
         loop {
             let (pooled, taken_at) = {
                 let mut waiting = self.waiting.lock().await;
                 let taken_at = waiting.forgotten.get(&account).copied().unwrap_or(0);
                 (waiting.idle.get_mut(&account).and_then(Vec::pop), taken_at)
             };
-            let Some(Pooled { mut session, since }) = pooled else {
-                return Ok((self.connect_fresh(account).await?, false, taken_at));
+            let Some(Pooled { mut session, since, strikes }) = pooled else {
+                let session = self.connect_fresh(account).await?;
+                return Ok(Taken { session, reused: false, taken_at, strikes: 0 });
             };
             if since.elapsed() < QUIET_BEFORE_ASKING || session.is_alive().await {
-                return Ok((session, true, taken_at));
+                return Ok(Taken { session, reused: true, taken_at, strikes });
             }
             debug!(%account, "a pooled connection was closed while it waited");
         }
@@ -128,17 +144,18 @@ impl SessionPool {
     }
 
     /// Put a connection back for the next user. One from before a `forget` (the account
-    /// signed in again or was removed meanwhile) is logged out instead.
-    async fn checkin(&self, account: AccountId, session: Box<dyn MailSession>, taken_at: u64) {
-        {
+    /// signed in again or was removed meanwhile) or the close is logged out instead, and
+    /// so is one that failed too often in a row.
+    async fn checkin(&self, account: AccountId, session: Box<dyn MailSession>, taken_at: u64, strikes: u8) {
+        if strikes < STRIKES_BEFORE_DROP {
             let mut waiting = self.waiting.lock().await;
             if !waiting.closed && waiting.forgotten.get(&account).copied().unwrap_or(0) == taken_at {
                 let since = tokio::time::Instant::now();
-                waiting.idle.entry(account).or_default().push(Pooled { session, since });
+                waiting.idle.entry(account).or_default().push(Pooled { session, since, strikes });
                 return;
             }
         }
-        debug!(%account, "connection from before a new sign-in or the close, logged out");
+        debug!(%account, strikes, "connection not kept, logged out");
         session.logout().await;
     }
 
@@ -155,9 +172,10 @@ impl SessionPool {
         self.run_with(account, 1, op).await
     }
 
-    /// Like [`Self::run`], with no other connection of the account open meanwhile. For
-    /// removing or renaming a folder: a server can refuse that while another connection
-    /// still has the folder open.
+    /// Like [`Self::run`], with no other connection of this pool open for the account
+    /// meanwhile. For removing or renaming a folder: a server can refuse that while another
+    /// connection still has the folder open. (A sync or the inbox watch has a connection of
+    /// its own; this does not wait for those.)
     async fn run_alone<T, F>(&self, account: AccountId, op: F) -> Result<T, EngineError>
     where
         F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
@@ -178,7 +196,7 @@ impl SessionPool {
             .clone();
         // Never closed, so this cannot fail; the turns are given back when this function ends.
         let _turns = turns.acquire_many_owned(turns_needed).await.ok();
-        let (mut session, reused, taken_at) = self.checkout(account).await?;
+        let Taken { mut session, reused, taken_at, strikes } = self.checkout(account).await?;
         if turns_needed == CONNECTIONS_PER_ACCOUNT {
             // Every turn is ours, so what still waits in the pool is all there is: close it.
             let others = self.waiting.lock().await.idle.remove(&account).unwrap_or_default();
@@ -188,7 +206,7 @@ impl SessionPool {
         }
         let error = match op(session.as_mut()).await {
             Ok(v) => {
-                self.checkin(account, session, taken_at).await;
+                self.checkin(account, session, taken_at, 0).await;
                 return Ok(v);
             }
             Err(e) if e.is_auth() => return Err(e),
@@ -196,7 +214,7 @@ impl SessionPool {
         };
         // The server said no, or something went wrong here: the connection is still good.
         if !error.connection_lost() && session.is_alive().await {
-            self.checkin(account, session, taken_at).await;
+            self.checkin(account, session, taken_at, strikes + 1).await;
             return Err(error);
         }
         drop(session);
@@ -209,12 +227,12 @@ impl SessionPool {
         let mut fresh = self.connect_fresh(account).await?;
         match op(fresh.as_mut()).await {
             Ok(v) => {
-                self.checkin(account, fresh, taken_at).await;
+                self.checkin(account, fresh, taken_at, 0).await;
                 Ok(v)
             }
             Err(e) => {
                 if !e.is_auth() && !e.connection_lost() && fresh.is_alive().await {
-                    self.checkin(account, fresh, taken_at).await;
+                    self.checkin(account, fresh, taken_at, 1).await;
                 }
                 Err(e)
             }
@@ -322,6 +340,9 @@ impl SessionPool {
             .await;
         match result {
             Ok(()) => {
+                // A sync that ran while this waited for a connection wrote the server's old
+                // flags over the change. The server has the new ones now: write them again.
+                self.store.set_message_flags(message, after)?;
                 let gmail_like = self.store.list_folders(loc.account)?.iter().any(|f| f.role == Some(FolderRole::All));
                 let copies = if gmail_like { self.store.copy_flags_to_label_copies(message)? } else { 0 };
                 debug!(message_id = message.0, ?after, copies, "flags updated");
@@ -645,9 +666,11 @@ impl SessionPool {
             .map_or_else(|| "INBOX".to_string(), |i| i.path.clone());
         let span = info_span!("delete_folder", account = %f.account_id, %folder);
         async {
+            // A second try on a new connection finds the mail already moved: the first count stands.
+            let moved = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let messages = self
                 .run_alone(f.account_id, |s| {
-                    let (path, inbox) = (f.path.clone(), inbox.clone());
+                    let (path, inbox, moved) = (f.path.clone(), inbox.clone(), moved.clone());
                     let trash = trash.map(|t| t.path.clone());
                     let selectable = f.selectable;
                     Box::pin(async move {
@@ -655,11 +678,14 @@ impl SessionPool {
                         if selectable {
                             s.select(&path).await?;
                             let uids = s.all_uids().await?;
-                            count = uids.len();
                             if let Some(trash) = &trash {
                                 for chunk in uids.chunks(UIDS_PER_COMMAND) {
                                     s.move_messages(chunk, trash).await?;
+                                    moved.fetch_add(chunk.len(), std::sync::atomic::Ordering::SeqCst);
                                 }
+                                count = moved.load(std::sync::atomic::Ordering::SeqCst);
+                            } else {
+                                count = uids.len();
                             }
                             // Servers refuse to delete the folder a connection has open.
                             s.examine(&inbox).await?;

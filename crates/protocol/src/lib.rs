@@ -78,12 +78,10 @@ impl ProtocolError {
         )
     }
 
-    /// The server did not understand us, or we did not understand the server (BAD, an answer
-    /// that cannot be read). The connection may be out of step: better not used again.
-    /// A plain NO to a request is not this.
-    pub fn out_of_step(&self) -> bool {
-        use async_imap::error::Error as Imap;
-        matches!(self, ProtocolError::Imap(Imap::Bad(_) | Imap::Parse(_)))
+    /// An answer that could not be read. Part of it may still be on the line, so the
+    /// connection is out of step and should not be used again.
+    pub fn half_read(&self) -> bool {
+        matches!(self, ProtocolError::Imap(async_imap::error::Error::Parse(_)))
     }
 
     /// Auth failures are worth surfacing differently: the user has to act.
@@ -96,17 +94,16 @@ impl ProtocolError {
 mod tests {
     use super::*;
 
-    /// Review: a connection that got a BAD kept being used although it could be out of
-    /// step, while a plain NO threw a good connection away.
+    /// Review: which errors mean "take a new connection".
     #[test]
-    fn a_no_keeps_the_connection_a_bad_or_a_broken_line_does_not() {
+    fn a_no_or_a_bad_keeps_the_connection_a_broken_line_does_not() {
         use async_imap::error::Error as Imap;
         let no = ProtocolError::Imap(Imap::No("no such folder".into()));
-        assert!(!no.connection_lost() && !no.out_of_step());
-        let bad = ProtocolError::Imap(Imap::Bad("User is authenticated but not connected".into()));
-        assert!(!bad.connection_lost() && bad.out_of_step());
+        assert!(!no.connection_lost() && !no.half_read());
+        let bad = ProtocolError::Imap(Imap::Bad("unknown command".into()));
+        assert!(!bad.connection_lost() && !bad.half_read());
         let cut = ProtocolError::Imap(Imap::ConnectionLost);
-        assert!(cut.connection_lost() && !cut.out_of_step());
+        assert!(cut.connection_lost() && !cut.half_read());
         let slow = ProtocolError::Imap(Imap::Io(std::io::Error::from(std::io::ErrorKind::TimedOut)));
         assert!(slow.connection_lost());
     }

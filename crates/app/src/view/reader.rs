@@ -76,11 +76,11 @@ impl MailView {
                     // Closed with the X in the middle of a reply: the reply is kept as a draft.
                     let closing = view.downgrade();
                     window.on_window_should_close(cx, move |_, cx| {
-                        let _ = closing.update(cx, |view, cx| {
+                        let closing = closing.update(cx, |view, cx| {
                             view.keep_draft(cx);
-                            view.let_go_of_web(cx);
+                            view.ready_to_close(cx)
                         });
-                        true
+                        closing.unwrap_or(true)
                     });
                     view
                 },
@@ -135,8 +135,9 @@ impl MailView {
         for (_, w) in std::mem::take(&mut self.readers) {
             let _ = w.update(cx, |reader, window, cx| {
                 reader.keep_draft(cx);
-                reader.let_go_of_web(cx);
-                window.remove_window();
+                if reader.ready_to_close(cx) {
+                    window.remove_window();
+                }
             });
         }
     }
@@ -172,8 +173,7 @@ impl MailView {
         self.send_all(cmds);
         self.compose_sees(event, cx);
         self.invite_sees(event);
-        if self.reader_is_done() {
-            self.let_go_of_web(cx);
+        if self.reader_is_done() && self.ready_to_close(cx) {
             window.remove_window();
         }
         cx.notify();
@@ -204,15 +204,13 @@ impl MailView {
     fn reader_escape(&mut self, _: &CloseMenu, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu.take().is_some() || std::mem::take(&mut self.move_menu) || self.text_sel.take().is_some() {
             cx.notify();
-        } else if self.compose.is_none() {
-            self.let_go_of_web(cx);
+        } else if self.compose.is_none() && self.ready_to_close(cx) {
             window.remove_window();
         }
     }
 
     pub(super) fn render_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        if self.reader_is_done() {
-            self.let_go_of_web(cx);
+        if self.reader_is_done() && self.ready_to_close(cx) {
             window.remove_window();
         }
         let trouble = match &self.state.status {

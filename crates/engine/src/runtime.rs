@@ -832,10 +832,15 @@ impl Engine {
                 }
             }
             // A single folder that failed is logged where it happened.
-            if let Err(e) = self.pool.refresh_folders(account, &folders, &self.cfg.sync_options).await {
-                warn!(%account, error = %e, "folder refresh failed");
-            }
+            let failed = self.pool.refresh_folders(account, &folders, &self.cfg.sync_options).await.err();
             let _ = self.events.send(Event::FoldersRefreshed { account }).await;
+            if let Some(e) = failed {
+                // Several deletes may count on this one look. A sync of the account makes up for it.
+                warn!(%account, error = %e, "folder refresh failed, syncing the account instead");
+                if !e.needs_sign_in() {
+                    self.spawn_sync(account);
+                }
+            }
         });
     }
 

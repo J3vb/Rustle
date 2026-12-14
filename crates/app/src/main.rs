@@ -200,10 +200,12 @@ fn open_main(
         // The windows that show one mail close together with the main window.
         let main = view.downgrade();
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = main.update(cx, |view, cx| {
-                view.before_quit(cx);
-            });
-            true
+            // Not while a web view is being made: then the window closes right after.
+            main.update(cx, |view, cx| {
+                view.close_readers(cx);
+                view.ready_to_close(cx)
+            })
+            .unwrap_or(true)
         });
         view
     })

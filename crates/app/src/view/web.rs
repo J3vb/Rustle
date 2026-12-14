@@ -27,6 +27,9 @@ pub(super) enum Web {
     Ready(Rc<RefCell<Box<dyn WebPane>>>),
     /// It could not be made on this computer; mail is shown in the clean view.
     Failed(String),
+    /// The window wants to close while its web view is still being made. It waits for
+    /// that, so the web view is never left without the window it sits in.
+    Closing,
     /// The window is closing: the web view is gone and no new one is made.
     Closed,
 }
@@ -48,6 +51,27 @@ impl MailView {
         self.web = Web::Closed;
         self.web_shows = None;
         cx.notify();
+    }
+
+    /// May the window close now? `false`: its web view is being made at this moment. The
+    /// window then closes by itself as soon as that is done (a fraction of a second).
+    pub fn ready_to_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if matches!(self.web, Web::Starting | Web::Closing) {
+            tracing::debug!("the window waits for its web view before it closes");
+            self.web = Web::Closing;
+            self.web_shows = None;
+            cx.notify();
+            return false;
+        }
+        self.let_go_of_web(cx);
+        true
+    }
+
+    /// The web view this window waited for is there (and dropped): now it closes.
+    fn close_after_web(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.web = Web::Closed;
+        self.close_readers(cx);
+        window.remove_window();
     }
 
     pub(super) fn web_maker(&self) -> Option<WebMaker> {
@@ -77,7 +101,7 @@ impl MailView {
 
     /// The open mail and its page, when it is to be shown in the original look.
     fn page_wanted(&self) -> Option<(MessageId, Arc<str>)> {
-        if self.web_maker.is_none() || matches!(self.web, Web::Failed(_) | Web::Closed) {
+        if self.web_maker.is_none() || matches!(self.web, Web::Failed(_) | Web::Closing | Web::Closed) {
             return None;
         }
         let (id, html) = self.state.original_page()?;
@@ -157,23 +181,41 @@ impl MailView {
         let parent = HasWindowHandle::window_handle(window).ok().map(|handle| handle.as_raw());
         self.web = Web::Starting;
         let (links, clicked) = async_channel::unbounded::<String>();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             // Making the web view lets window messages through while it waits. That must
             // not happen in the middle of a GPUI update, so first step out of this one.
             cx.background_executor().spawn(async {}).await;
-            // Closed in that short moment: its window may be gone, make nothing for it.
-            if !this.read_with(cx, |view, _| matches!(view.web, Web::Starting)).unwrap_or(false) {
+            // Closed in that short moment: make nothing for a window on its way out.
+            let go_on = this.update_in(cx, |view, window, cx| match view.web {
+                Web::Starting => true,
+                Web::Closing => {
+                    view.close_after_web(window, cx);
+                    false
+                }
+                _ => false,
+            });
+            if !go_on.unwrap_or(false) {
                 return;
             }
             let started = std::time::Instant::now();
             let made = maker(parent, links);
             let ms = started.elapsed().as_millis() as u64;
-            let alive = this.update(cx, |view, cx| {
-                if !matches!(view.web, Web::Starting) {
-                    // The window was told to close while the web view was being made.
-                    tracing::debug!("the web view came too late, its window is closing");
-                    drop(made);
-                    return;
+            let alive = this.update_in(cx, |view, window, cx| {
+                match view.web {
+                    Web::Starting => {}
+                    // The window was told to close while the web view was being made. It
+                    // waited: the web view goes first, then the window.
+                    Web::Closing => {
+                        tracing::debug!("the web view came while its window wanted to close");
+                        drop(made);
+                        view.close_after_web(window, cx);
+                        return;
+                    }
+                    // The whole app is stopping.
+                    _ => {
+                        drop(made);
+                        return;
+                    }
                 }
                 view.web = match made {
                     Ok(pane) => {

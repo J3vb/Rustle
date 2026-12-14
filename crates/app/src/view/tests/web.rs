@@ -184,20 +184,40 @@ fn the_web_view_is_let_go_before_its_window_closes_and_none_is_made_after(cx: &m
 }
 
 /// Review of the fix above: a window closed while its web view was still being made got
-/// that web view anyway, after it was told to let go.
+/// that web view anyway, on a window that was gone. Now the window waits that fraction of
+/// a second: the web view goes first, then the window.
 #[gpui::test]
-fn a_web_view_that_is_ready_after_its_window_closed_is_dropped_at_once(cx: &mut TestAppContext) {
+fn a_window_that_closes_while_its_web_view_is_made_waits_for_it(cx: &mut TestAppContext) {
+    let store = store_with_mail_and_trash();
+    let (view, _rec, cx) = open_with(cx, store.clone());
+    let seen = fake_web(&view, cx);
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    store.save_body(first, SHOP_MAIL).unwrap();
+    let may_close = Rc::new(RefCell::new(None));
+    let (closing, mut app, answer) = (view.clone(), cx.cx.clone(), may_close.clone());
+    seen.borrow_mut().while_making = Some(Box::new(move || {
+        *answer.borrow_mut() = Some(closing.update(&mut app, |v, cx| v.ready_to_close(cx)));
+    }));
+
+    click(cx, "message-0");
+    assert_eq!(*may_close.borrow(), Some(false), "not while the web view is being made");
+    assert_eq!((seen.borrow().asked, seen.borrow().dropped), (1, 1), "made, and let go right away");
+    assert!(cx.windows().is_empty(), "then the window closed by itself");
+}
+
+/// The app stops (Ctrl+Q) while a web view is being made: nothing waits, it is dropped.
+#[gpui::test]
+fn a_web_view_that_is_ready_after_the_app_was_told_to_stop_is_dropped(cx: &mut TestAppContext) {
     let store = store_with_mail_and_trash();
     let (view, _rec, cx) = open_with(cx, store.clone());
     let seen = fake_web(&view, cx);
     let first = view.read_with(cx, |v, _| v.state.messages[0].id);
     store.save_body(first, SHOP_MAIL).unwrap();
     let (closing, mut app) = (view.clone(), cx.cx.clone());
-    seen.borrow_mut().while_making = Some(Box::new(move || closing.update(&mut app, |v, cx| v.let_go_of_web(cx))));
+    seen.borrow_mut().while_making = Some(Box::new(move || closing.update(&mut app, |v, cx| v.before_quit(cx))));
 
     click(cx, "message-0");
-    assert_eq!((seen.borrow().asked, seen.borrow().dropped), (1, 1), "made, and let go right away");
-    assert!(!seen.borrow().visible);
+    assert_eq!((seen.borrow().asked, seen.borrow().dropped), (1, 1));
     cx.simulate_resize(gpui::size(px(1000.), px(700.)));
     cx.run_until_parked();
     assert_eq!(seen.borrow().asked, 1, "no second web view");

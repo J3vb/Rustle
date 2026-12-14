@@ -351,7 +351,13 @@ pub(crate) async fn sync_folder(
                 debug!(flags = report.flag_changes, "only flags could have changed, asked for those");
                 return Ok(report);
             }
-            Err(e) if e.is_auth() || e.connection_lost() => return Err(e),
+            Err(e) if e.is_auth() => return Err(e),
+            Err(e) if e.connection_lost() => {
+                // Should the question itself be what breaks the connection, it is not asked
+                // again: without a mark the next look reads the folder in full.
+                store.set_sync_mark(folder, None)?;
+                return Err(e);
+            }
             Err(e) => debug!(error = %e, "server did not answer what changed; reading the whole folder"),
         }
     }
