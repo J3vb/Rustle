@@ -313,6 +313,9 @@ pub enum Kept {
     Stopped,
 }
 
+/// Pictures from the web in mail are kept this long, then downloaded again when needed.
+const WEB_IMAGE_KEEP_DAYS: i64 = 30;
+
 pub struct EngineConfig {
     pub store: Store,
     pub backend: Arc<dyn MailBackend>,
@@ -373,6 +376,8 @@ pub struct Engine {
     pub(crate) outbox_busy: tokio::sync::Mutex<()>,
     /// The engine is closing: the outbox starts nothing new.
     pub(crate) stopping: std::sync::atomic::AtomicBool,
+    /// When each Outlook account's calendars were last read in full, see [`outlook_calendar_due`].
+    outlook_calendar_at: Mutex<HashMap<AccountId, std::time::Instant>>,
     /// One inbox watch per account, see [`crate::watch`].
     watchers: Mutex<HashMap<AccountId, tokio::task::JoinHandle<()>>>,
     /// Counts sign-in attempts. A browser sign-in can wait five minutes; when
@@ -408,6 +413,7 @@ impl Engine {
                     outbox_wake: tokio::sync::Notify::new(),
                     outbox_busy: tokio::sync::Mutex::new(()),
                     stopping: std::sync::atomic::AtomicBool::new(false),
+                    outlook_calendar_at: Mutex::new(HashMap::new()),
                     watchers: Mutex::new(HashMap::new()),
                     setup_attempt: std::sync::atomic::AtomicU64::new(0),
                 });
@@ -425,6 +431,11 @@ impl Engine {
         tokio::task::spawn_blocking(move || {
             if let Err(e) = crate::search::index_pending(&store) {
                 warn!(error = %e, "search indexing stopped");
+            }
+            let before = chrono::Utc::now().timestamp() - WEB_IMAGE_KEEP_DAYS * 86_400;
+            match store.web_images_forget_before(before) {
+                Ok(n) => debug!(removed = n, "old web pictures forgotten"),
+                Err(e) => warn!(error = %e, "could not forget old web pictures"),
             }
         });
         if let Some(updates) = self.cfg.updates.clone() {
@@ -992,14 +1003,38 @@ impl Engine {
             // The server can be reached: mail that waited for a connection goes out now.
             self.hurry_outbox(account, false);
             self.ensure_watching(account);
-            if let Some(ev) = self.sync_calendars(account).await {
-                let _ = self.events.send(ev).await;
+            let outlook = self
+                .cfg
+                .store
+                .get_account(account)
+                .is_ok_and(|a| a.config.provider == rustle_domain::Provider::Microsoft);
+            let last = self.outlook_calendar_at.lock().unwrap().get(&account).copied();
+            if outlook_calendar_due(outlook, last, std::time::Instant::now()) {
+                if let Some(ev) = self.sync_calendars(account).await {
+                    if outlook && matches!(ev, Event::CalendarSynced { .. }) {
+                        self.outlook_calendar_at.lock().unwrap().insert(account, std::time::Instant::now());
+                    }
+                    let _ = self.events.send(ev).await;
+                }
+            } else {
+                debug!(%account, "outlook calendars read recently, skipped");
             }
             if let Some(ev) = self.sync_contacts(account).await {
                 let _ = self.events.send(ev).await;
             }
         }
     }
+}
+
+/// Outlook calendars have no cheap "anything changed?" mark, so each look downloads
+/// every event of 545 days. The timed sync does that at most this often; a change
+/// made in Rustle still reads the calendar at once.
+const OUTLOOK_CALENDAR_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// Should this mail sync also read the account's calendars? CalDAV servers say
+/// cheaply whether anything changed, so they are always asked.
+fn outlook_calendar_due(outlook: bool, last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    !outlook || last.is_none_or(|t| now.saturating_duration_since(t) >= OUTLOOK_CALENDAR_EVERY)
 }
 
 /// Marks an account as "sync running" until dropped.
@@ -1011,5 +1046,22 @@ struct SyncSlot<'a> {
 impl Drop for SyncSlot<'_> {
     fn drop(&mut self) {
         self.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.account);
+    }
+}
+
+#[cfg(test)]
+mod calendar_pace_tests {
+    use super::*;
+
+    /// Speed: Outlook calendars were downloaded in full (545 days) every 5 minutes.
+    #[test]
+    fn outlook_calendars_are_read_at_most_every_half_hour() {
+        let start = std::time::Instant::now();
+        let minutes = |m: u64| start + Duration::from_secs(m * 60);
+        assert!(outlook_calendar_due(true, None, start), "the first sync reads them");
+        assert!(!outlook_calendar_due(true, Some(start), minutes(5)));
+        assert!(!outlook_calendar_due(true, Some(start), minutes(29)));
+        assert!(outlook_calendar_due(true, Some(start), minutes(30)));
+        assert!(outlook_calendar_due(false, Some(start), minutes(5)), "CalDAV is cheap to ask");
     }
 }
