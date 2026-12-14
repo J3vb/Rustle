@@ -68,10 +68,19 @@ impl MailView {
 
     /// The Undo button: the message leaves the Outbox and opens again to change it.
     pub(super) fn undo_send(&mut self, cx: &mut Context<Self>) {
+        if self.compose.is_some() {
+            // Only one message can be open to write: the bar stays until the time is up.
+            self.state.status =
+                crate::state::Status::Error("Close the message you are writing first, then press Undo.".into());
+            cx.notify();
+            return;
+        }
         let Some(id) = self.undo_send.take().and_then(|u| u.id) else { return };
         tracing::info!(outbox = id.0, "send undone");
         self.outbox_edit(id, cx);
-        if self.compose.is_some() {
+        if let Some(compose) = self.compose.clone() {
+            // The wait was only there to undo it: sending again starts a new one.
+            compose.update(cx, |c, _| c.forget_schedule());
             self.state.status = crate::state::Status::Ok("Not sent. You can change it and send it again.".into());
         }
         cx.notify();

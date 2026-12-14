@@ -251,6 +251,31 @@ fn undo_send_takes_the_message_back_into_the_compose_screen(cx: &mut TestAppCont
     assert_eq!(compose.read_with(cx, |c, cx| c.fields(cx).3), "Oops, wrong person.");
     assert_eq!(view.read_with(cx, |v, _| v.state.store().outbox_count().unwrap()), 0, "it left the outbox");
     assert!(cx.debug_bounds("undo-send").is_none());
+    assert!(cx.debug_bounds("compose-scheduled").is_none(), "the wait is not a time it was set for");
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => {
+            assert!(draft.send_at.unwrap() < chrono::Utc::now().timestamp_millis() + 11_000)
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Review: Undo while another message is open must not drop the bar and still send.
+#[gpui::test]
+fn undo_with_another_message_open_says_to_close_it_first(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    cx.simulate_keystrokes("ctrl-enter");
+    queue_sent(&view, &rec, cx);
+    cx.simulate_keystrokes("ctrl-n");
+    assert!(compose_of(&view, cx).is_some());
+    let undo = center(cx, "undo-send-button");
+    cx.simulate_click(undo, Modifiers::none());
+    assert!(cx.debug_bounds("undo-send").is_some(), "the bar stays");
+    assert_eq!(view.read_with(cx, |v, _| v.state.store().outbox_count().unwrap()), 1);
+    view.read_with(cx, |v, _| assert!(matches!(&v.state.status, Status::Error(m) if m.contains("Close"))));
 }
 
 #[gpui::test]
