@@ -3,7 +3,7 @@
 use gpui::{Context, Window};
 
 use super::MailView;
-use crate::layout::FolderKey;
+use crate::folder_prefs::FolderKey;
 use crate::window_place::WindowPlace;
 
 impl MailView {
@@ -18,10 +18,16 @@ impl MailView {
         .detach();
         // A move or a folder change just before quitting is not lost to the save timer.
         cx.on_app_quit(|view, _| {
-            view.save_layout_now();
+            view.save_before_closing();
             async {}
         })
         .detach();
+    }
+
+    /// Save everything, and try once more a folder list save that failed.
+    pub fn save_before_closing(&mut self) {
+        self.save_layout_now();
+        self.save_folder_list();
     }
 
     pub(super) fn window_moved(&mut self, place: Option<WindowPlace>) {
@@ -33,7 +39,10 @@ impl MailView {
 
     /// Write the layout now when something changed since the last save.
     pub fn save_layout_now(&mut self) {
-        self.note_open_folder();
+        if self.note_open_folder() {
+            self.folder_list_changed();
+            self.save_folder_list();
+        }
         if self.layout_dirty {
             self.layout_dirty = false;
             if let Some(path) = &self.layout_file.0 {
@@ -51,9 +60,10 @@ impl MailView {
     }
 
     /// Called with the layout's save timer: remember a newly opened folder.
-    pub(super) fn note_open_folder(&mut self) {
+    /// True when it is a different folder than the one written down.
+    pub(super) fn note_open_folder(&mut self) -> bool {
         if self.layout_file.0.is_none() {
-            return;
+            return false;
         }
         // Mirrors what is open. A start before the second Inbox is known opens the last folder
         // instead, and that is what is remembered from then on.
@@ -62,10 +72,11 @@ impl MailView {
             self.layout_dirty = true;
         }
         let key = self.open_folder_key();
-        if !self.state.all_inboxes && key.is_some() && key != self.layout.last_folder {
-            self.layout.last_folder = key;
-            self.layout_dirty = true;
+        if !self.state.all_inboxes && key.is_some() && key != self.last_folder {
+            self.last_folder = key;
+            return true;
         }
+        false
     }
 
     /// Open the folder that was open last time, when it is still there.
@@ -75,7 +86,7 @@ impl MailView {
             self.state.select_all_inboxes();
             return;
         }
-        let Some(key) = self.layout.last_folder.clone() else { return };
+        let Some(key) = self.last_folder.clone() else { return };
         let found = self
             .state
             .accounts
