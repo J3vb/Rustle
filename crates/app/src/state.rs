@@ -1634,7 +1634,7 @@ impl MailState {
                 return false;
             }
             Err(e) => {
-                error!(error = %e, message = message.0, %folder, "could not look up the mail of a notice");
+                error!(error = %e, message_id = message.0, %folder, "could not look up the mail of a notice");
                 folder
             }
         };
@@ -1692,7 +1692,7 @@ impl MailState {
             return true;
         }
         debug!(
-            message = message.0,
+            message_id = message.0,
             folder = ?self.selected_folder,
             all_inboxes = self.all_inboxes,
             "mail not on the list, also not ten pages further"
