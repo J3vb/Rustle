@@ -82,6 +82,27 @@ pub enum MailLook {
     Clean,
 }
 
+/// What a notice (new mail, calendar reminder) may say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeDetails {
+    /// Hidden while an unlock password is set: whoever may not open the mail may not read it in a notice either.
+    #[default]
+    HideWhenLocked,
+    Show,
+    Hide,
+}
+
+impl NoticeDetails {
+    pub fn hide(self, password_set: bool) -> bool {
+        match self {
+            NoticeDetails::HideWhenLocked => password_set,
+            NoticeDetails::Show => false,
+            NoticeDetails::Hide => true,
+        }
+    }
+}
+
 /// Fonts that come with Rustle. Both are made to be easy to read.
 pub const BUNDLED_FONTS: [&str; 2] = ["OpenDyslexic", "Atkinson Hyperlegible"];
 /// Fonts offered when the computer has them.
@@ -122,6 +143,9 @@ pub struct Settings {
     pub calendar_week_numbers: bool,
     /// How HTML mail is shown. Each mail also has a switch.
     pub mail_look: MailLook,
+    /// Whether notices show who wrote and what about. Windows keeps notices and can
+    /// show them on the lock screen.
+    pub notice_details: NoticeDetails,
 }
 
 impl Default for Settings {
@@ -138,6 +162,7 @@ impl Default for Settings {
             calendar_reminders: true,
             calendar_week_numbers: true,
             mail_look: MailLook::default(),
+            notice_details: NoticeDetails::default(),
         }
     }
 }
@@ -191,6 +216,19 @@ impl SettingsFile {
 mod tests {
     use super::*;
 
+    /// Security review, Dec 2026 (finding 12): Windows keeps the text of notices and can show
+    /// it on the lock screen, also when Rustle itself is locked with a password.
+    #[test]
+    fn notices_hide_details_when_an_unlock_password_is_set() {
+        let standard = Settings::default().notice_details;
+        assert!(standard.hide(true));
+        assert!(!standard.hide(false));
+        assert!(NoticeDetails::Hide.hide(false));
+        assert!(!NoticeDetails::Show.hide(true));
+        let old: Settings = serde_json::from_str(r#"{"sync_minutes": 5}"#).unwrap();
+        assert_eq!(old.notice_details, NoticeDetails::HideWhenLocked, "older settings files get the safe choice");
+    }
+
     #[test]
     fn defaults_match_how_rustle_looked_before_settings_existed() {
         let s = Settings::default();
@@ -236,6 +274,7 @@ mod tests {
             calendar_reminders: false,
             calendar_week_numbers: false,
             mail_look: MailLook::Clean,
+            notice_details: NoticeDetails::Show,
         };
         file.save(&s);
         assert_eq!(file.load(), s);
