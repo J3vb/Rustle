@@ -13,7 +13,8 @@ use rustle_protocol::unsubscribe::{ONE_CLICK_BODY, one_click_target};
 use crate::EngineError;
 
 pub async fn post_one_click(url: &str) -> Result<(), EngineError> {
-    let host = one_click_target(url).ok_or_else(|| EngineError::Server("not an address Rustle may contact".into()))?;
+    let (host, target) =
+        request_address(url).ok_or_else(|| EngineError::Server("not an address Rustle may contact".into()))?;
     let found: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 443))
         .await
         .map_err(|e| EngineError::Server(format!("could not find the site: {e}")))?
@@ -31,13 +32,23 @@ pub async fn post_one_click(url: &str) -> Result<(), EngineError> {
         .build()
         .map_err(|e| EngineError::Server(e.to_string()))?;
     let resp = client
-        .post(url)
+        .post(&target)
         .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(ONE_CLICK_BODY)
         .send()
         .await
         .map_err(|e| EngineError::Server(e.without_url().to_string()))?;
     answer(resp.status().as_u16())
+}
+
+/// The checked name, and the address the request goes to. That address is built here:
+/// always `https`, the checked name, then the mail's path and query. Nothing else of
+/// the mail's text decides where the request goes.
+fn request_address(url: &str) -> Option<(String, String)> {
+    let host = one_click_target(url)?;
+    let parsed = url::Url::parse(url).ok()?;
+    let target = format!("https://{host}{}", &parsed[url::Position::BeforePath..]);
+    Some((host, target))
 }
 
 /// Only a 2xx answer means the list took it. Redirects are not followed, so a 3xx
@@ -95,6 +106,18 @@ pub fn is_public(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_request_goes_to_an_https_address_built_from_the_checked_name() {
+        assert_eq!(
+            request_address("https://List.Example.com/u/abc?id=1&x=%20"),
+            Some(("list.example.com".into(), "https://list.example.com/u/abc?id=1&x=%20".into()))
+        );
+        assert_eq!(request_address("https://list.example.com").unwrap().1, "https://list.example.com/");
+        for bad in ["http://list.example.com/u", "https://user@list.example.com/u", "https://list.example.com:8443/u"] {
+            assert_eq!(request_address(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn only_public_addresses_count() {
