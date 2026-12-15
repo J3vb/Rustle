@@ -51,12 +51,13 @@ impl Store {
         let json = |e: serde_json::Error| StoreError::Corrupt { column: "outbox.draft", value: e.to_string() };
         let draft = serde_json::to_string(draft).map_err(json)?;
         let source = source.map(serde_json::to_string).transpose().map_err(json)?;
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO outbox (account_id, draft, source) VALUES (?1, ?2, ?3)",
-            params![account.0, draft, source],
-        )?;
-        let id = OutboxId(conn.last_insert_rowid());
+        let id = self.durable(|conn| {
+            conn.execute(
+                "INSERT INTO outbox (account_id, draft, source) VALUES (?1, ?2, ?3)",
+                params![account.0, draft, source],
+            )?;
+            Ok(OutboxId(conn.last_insert_rowid()))
+        })?;
         debug!(outbox = id.0, "message put in the outbox");
         Ok(id)
     }
