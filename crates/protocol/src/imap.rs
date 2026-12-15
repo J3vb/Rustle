@@ -75,7 +75,22 @@ pub struct ImapConnection {
     host: String,
     /// (MOVE, UIDPLUS, IDLE) support, asked once per connection.
     caps: Option<(bool, bool, bool)>,
+    /// The folder this connection has open, so opening it again can be skipped.
+    open: Option<OpenFolder>,
 }
+
+/// A folder opened by `examine` (read-only) or `select` (read-write).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenFolder {
+    path: String,
+    writable: bool,
+    status: RemoteFolderStatus,
+}
+
+/// The header lines the message list needs. Asking for these alone instead of the
+/// whole header (often 5-20 KB of Received and DKIM lines) makes a sync much smaller.
+pub const LIST_HEADER_FIELDS: &str =
+    "BODY.PEEK[HEADER.FIELDS (DATE FROM TO SUBJECT MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)]";
 
 /// How a wait for news ([`ImapConnection::idle`]) ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,7 +172,7 @@ impl ImapConnection {
                 .map_err(|(e, _)| login_error(e))?,
         };
         info!("IMAP logged in");
-        Ok(Self { session, host: server.host.clone(), caps: None })
+        Ok(Self { session, host: server.host.clone(), caps: None, open: None })
     }
 
     #[instrument(skip(self), fields(host = %self.host))]
@@ -186,10 +201,36 @@ impl ImapConnection {
     /// Open a folder read-only.
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn examine(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
+        self.open = None;
         let mb = self.session.examine(path).await?;
         let status = RemoteFolderStatus::of(&mb);
         debug!(?status, "examined");
+        self.open = Some(OpenFolder { path: path.to_string(), writable: false, status });
         Ok(status)
+    }
+
+    /// Make `path` the open folder for reading, unless it already is (read-only or
+    /// read-write). The status is from when it was opened: only `uid_validity` is
+    /// sure to be current, as the server may not renumber an open folder.
+    pub async fn open_read(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
+        match &self.open {
+            Some(o) if o.path == path => {
+                debug!("folder already open");
+                Ok(o.status)
+            }
+            _ => self.examine(path).await,
+        }
+    }
+
+    /// Like [`Self::open_read`], for changes: a folder open read-only is opened again read-write.
+    pub async fn open_write(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
+        match &self.open {
+            Some(o) if o.path == path && o.writable => {
+                debug!("folder already open for changes");
+                Ok(o.status)
+            }
+            _ => self.select(path).await,
+        }
     }
 
     /// All UIDs in the selected folder, sorted.
@@ -213,6 +254,7 @@ impl ImapConnection {
     /// Give a folder another name or place. The server moves its subfolders along.
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), ProtocolError> {
+        self.open = None;
         self.session.rename(from, to).await?;
         let _ = self.session.unsubscribe(from).await;
         if let Err(e) = self.session.subscribe(to).await {
@@ -225,6 +267,7 @@ impl ImapConnection {
     /// Delete a folder and the mail in it for good.
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn delete_folder(&mut self, path: &str) -> Result<(), ProtocolError> {
+        self.open = None;
         self.session.delete(path).await?;
         let _ = self.session.unsubscribe(path).await;
         debug!("folder deleted");
@@ -245,7 +288,7 @@ impl ImapConnection {
         for batch in uidset::chunks(uids, FETCH_BATCH) {
             let fetches: Vec<Fetch> = self
                 .session
-                .uid_fetch(uidset::format(batch), "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])")
+                .uid_fetch(uidset::format(batch), format!("(UID FLAGS INTERNALDATE RFC822.SIZE {LIST_HEADER_FIELDS})"))
                 .await?
                 .try_collect()
                 .await?;
@@ -270,8 +313,11 @@ impl ImapConnection {
     /// Open a folder read-write (needed to change flags).
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
+        self.open = None;
         let mb = self.session.select(path).await?;
-        Ok(RemoteFolderStatus::of(&mb))
+        let status = RemoteFolderStatus::of(&mb);
+        self.open = Some(OpenFolder { path: path.to_string(), writable: true, status });
+        Ok(status)
     }
 
     /// The full source of one message in the selected folder, without marking it read.
@@ -326,7 +372,7 @@ impl ImapConnection {
     /// it cannot be used again, which is why this takes the connection and hands it back.
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn idle(self, max: Duration) -> Result<(Self, IdleEnd), ProtocolError> {
-        let Self { session, host, caps } = self;
+        let Self { session, host, caps, open } = self;
         let mut handle = session.idle();
         handle.init().await?;
         // While waiting the server is meant to be silent, far longer than in a normal command.
@@ -345,7 +391,7 @@ impl ImapConnection {
         };
         let session = handle.done().await?;
         debug!(?end, "wait for news ended");
-        Ok((Self { session, host, caps }, end))
+        Ok((Self { session, host, caps, open }, end))
     }
 
     /// Move messages from the selected folder to `dest`. Uses MOVE when the
@@ -639,6 +685,88 @@ mod tests {
             Ok(Ok(_)) => panic!("a dead line cannot end the wait cleanly"),
             Err(_) => panic!("waiting on a dead line hung"),
         }
+    }
+
+    /// A fake server that logs in, opens any folder and answers a header fetch.
+    /// Every command it gets is written to the returned list.
+    async fn recording_server() -> (ServerConfig, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut lines = BufReader::new(read).lines();
+            write.write_all(b"* OK ready\r\n").await.unwrap();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let (tag, rest) = line.split_once(' ').unwrap_or((&line, ""));
+                log.lock().unwrap().push(rest.to_string());
+                let verb = rest.split(' ').next().unwrap_or_default().to_ascii_uppercase();
+                let opened = "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 2] ok\r\n";
+                let reply = match verb.as_str() {
+                    "LOGIN" => format!("{tag} OK logged in\r\n"),
+                    "EXAMINE" => format!("{opened}{tag} OK [READ-ONLY] done\r\n"),
+                    "SELECT" => format!("{opened}{tag} OK [READ-WRITE] done\r\n"),
+                    "UID" => {
+                        let head = "Subject: Hello\r\nFrom: Ann <ann@example.org>\r\n\r\n";
+                        format!(
+                            "* 1 FETCH (UID 1 FLAGS (\\Seen) RFC822.SIZE 900 BODY[HEADER.FIELDS (DATE FROM TO SUBJECT MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)] {{{}}}\r\n{head})\r\n{tag} OK done\r\n",
+                            head.len()
+                        )
+                    }
+                    other => format!("{tag} BAD unknown command {other}\r\n"),
+                };
+                write.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        (ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain }, seen)
+    }
+
+    async fn recorded(seen: &std::sync::Mutex<Vec<String>>, verb: &str) -> usize {
+        seen.lock().unwrap().iter().filter(|c| c.to_ascii_uppercase().starts_with(verb)).count()
+    }
+
+    /// Speed: opening a mail asked EXAMINE every time, also when the folder was open already.
+    #[tokio::test]
+    async fn an_open_folder_is_not_opened_again() {
+        let (server, seen) = recording_server().await;
+        let creds = Credentials::Password("pw".into());
+        let mut conn = ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(conn.open_read("INBOX").await.unwrap().uid_validity, 7);
+        conn.open_read("INBOX").await.unwrap();
+        assert_eq!(recorded(&seen, "EXAMINE").await, 1);
+        // Read-only is not enough for changes; read-write is enough for both.
+        conn.open_write("INBOX").await.unwrap();
+        conn.open_write("INBOX").await.unwrap();
+        conn.open_read("INBOX").await.unwrap();
+        assert_eq!(recorded(&seen, "SELECT").await, 1);
+        assert_eq!(recorded(&seen, "EXAMINE").await, 1);
+        // Another folder, or a plain examine (the sync needs fresh numbers), always asks.
+        conn.open_read("Sent").await.unwrap();
+        conn.examine("Sent").await.unwrap();
+        assert_eq!(recorded(&seen, "EXAMINE").await, 3);
+    }
+
+    /// Speed: the list asked for the whole header block of each mail.
+    #[tokio::test]
+    async fn the_list_asks_only_for_the_header_lines_it_shows() {
+        let (server, seen) = recording_server().await;
+        let creds = Credentials::Password("pw".into());
+        let mut conn = ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5))
+            .await
+            .unwrap();
+        conn.examine("INBOX").await.unwrap();
+        let heads = conn.fetch_headers(&[1]).await.unwrap();
+        assert_eq!(heads.len(), 1);
+        assert_eq!(heads[0].subject, "Hello");
+        assert_eq!(heads[0].from.as_ref().unwrap().email, "ann@example.org");
+        let fetch = seen.lock().unwrap().iter().find(|c| c.starts_with("UID FETCH")).cloned().unwrap();
+        assert!(fetch.contains("HEADER.FIELDS ("), "{fetch}");
+        assert!(!fetch.contains("BODY.PEEK[HEADER]"), "{fetch}");
     }
 
     fn remote(path: &str, role: Option<FolderRole>, special_use: bool) -> RemoteFolder {

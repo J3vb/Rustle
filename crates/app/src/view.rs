@@ -42,13 +42,16 @@ use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::state::{BodyView, ListFooter, MailState, SpamAction, Status, ThreadRow};
 use crate::theme::{Theme, scaled};
 
+mod actions;
 mod invite;
 mod outbox;
 mod reader;
 mod reminders;
+mod safe_link;
 mod sidebar;
 mod unsubscribe;
 mod web;
+mod window_place;
 
 pub use web::WebMaker;
 
@@ -120,6 +123,7 @@ enum MenuItem {
     Move,
     Delete,
     OpenWindow,
+    CopyText,
     MarkFolderRead(FolderId),
     NewFolder(AccountId, Option<FolderId>),
     RenameFolder(FolderId),
@@ -321,6 +325,15 @@ pub struct MailView {
     compose: Option<Entity<ComposeView>>,
     _compose_sub: Option<Subscription>,
     move_menu: bool,
+    /// How much of the row of buttons above a mail fits in the reading pane.
+    action_shape: actions::Shape,
+    /// The row of buttons of this frame.
+    action_row: Vec<actions::Group>,
+    /// The button the mouse is on, and the button whose tip is showing.
+    action_hover: Option<&'static str>,
+    action_tip: Option<&'static str>,
+    /// The rest of the mouse on a button that ends with its tip. Dropping it ends the wait.
+    action_tip_wait: Option<gpui::Task<()>>,
     /// The next page of the list is asked for and not shown yet.
     more_scheduled: bool,
     /// Messages started and not sent, newest first.
@@ -372,6 +385,11 @@ pub struct MailView {
     /// The right-click menu that is open.
     menu: Option<ContextMenu>,
     folder_dialog: Option<Entity<FolderDialog>>,
+    /// A web link held back by the safe-links check, waiting for the user's choice.
+    link_warning: Option<safe_link::LinkWarning>,
+    /// Tests: web links land here instead of in the browser.
+    #[cfg(test)]
+    opened_links: Option<Vec<String>>,
     /// The Unsubscribe card: for which mail, and how.
     unsubscribe_ask: Option<(MessageId, unsubscribe::Way)>,
     _folder_dialog_sub: Option<Subscription>,
@@ -475,6 +493,11 @@ impl MailView {
             compose: None,
             _compose_sub: None,
             move_menu: false,
+            action_shape: actions::Shape::default(),
+            action_row: Vec::new(),
+            action_hover: None,
+            action_tip: None,
+            action_tip_wait: None,
             more_scheduled: false,
             drafts: store.list_drafts().unwrap_or_default(),
             show_drafts: false,
@@ -509,6 +532,9 @@ impl MailView {
             _settings_sub: None,
             menu: None,
             folder_dialog: None,
+            link_warning: None,
+            #[cfg(test)]
+            opened_links: Some(Vec::new()),
             unsubscribe_ask: None,
             _folder_dialog_sub: None,
             security: None,
@@ -562,12 +588,7 @@ impl MailView {
             loop {
                 cx.background_executor().timer(Duration::from_millis(400)).await;
                 let alive = this.update(cx, |view, cx| {
-                    if view.layout_dirty {
-                        view.layout_dirty = false;
-                        if let Some(path) = &view.layout_file.0 {
-                            view.layout.save(path);
-                        }
-                    }
+                    view.save_layout_now();
                     let latest = view.logs.latest_seq();
                     if view.layout.show_activity && latest != view.log_seen {
                         view.log_seen = latest;
@@ -1031,13 +1052,24 @@ impl MailView {
         if !self.settings.notify_new_mail {
             return;
         }
-        let label = (self.state.accounts.len() > 1).then(|| self.state.account_email(*account));
-        let Some(notice) = crate::notify::notice(*account, label.as_deref(), mail) else { return };
+        let notice = if self.hide_notice_details() {
+            crate::notify::private_notice(*account, mail.len())
+        } else {
+            let label = (self.state.accounts.len() > 1).then(|| self.state.account_email(*account));
+            crate::notify::notice(*account, label.as_deref(), mail)
+        };
+        let Some(notice) = notice else { return };
         if let Some(newest) = mail.last() {
             self.noticed.insert(notice.tag.to_string(), newest.clone());
         }
         tracing::info!(account = account.0, count = mail.len(), "new mail notice shown");
         cx.show_system_notification(notice);
+    }
+
+    /// Sender, subject and event titles stay out of notices (see `NoticeDetails`).
+    fn hide_notice_details(&self) -> bool {
+        let password_set = self.security.as_ref().is_some_and(Security::password_set);
+        self.settings.notice_details.hide(password_set)
     }
 
     /// The user clicked a "new mail" notice: show that mail.
@@ -1176,31 +1208,6 @@ impl MailView {
         self.after_selection(self.state.selected_message, cx);
     }
 
-    /// The Archive and Spam buttons, each only when the account has a folder for it.
-    fn render_filing_buttons(&self, cx: &mut Context<Self>) -> Vec<gpui::Stateful<gpui::Div>> {
-        let mut buttons = Vec::new();
-        if self.state.archive_target().is_some() {
-            buttons.push(
-                hint_button("archive", "Archive", "A")
-                    .debug_selector(|| "archive".into())
-                    .on_click(cx.listener(|this, _, w, cx| this.archive_message(&ArchiveMessage, w, cx))),
-            );
-        }
-        let spam = match self.state.spam_action() {
-            Some(SpamAction::Spam(_)) => Some("Spam"),
-            Some(SpamAction::NotSpam(_)) => Some("Not spam"),
-            None => None,
-        };
-        if let Some(label) = spam {
-            buttons.push(
-                hint_button("spam", label, "")
-                    .debug_selector(|| "spam".into())
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_spam(cx))),
-            );
-        }
-        buttons
-    }
-
     fn open_move_menu(&mut self, _: &OpenMoveMenu, _: &mut Window, cx: &mut Context<Self>) {
         if self.state.selection_len() > 0 {
             self.move_menu = !self.move_menu;
@@ -1243,6 +1250,9 @@ impl MailView {
                 let all_flagged = self.state.selection_all(|m| m.flags.flagged);
                 items.push((MenuItem::ToggleRead, "menu-read", if all_read { "Mark unread" } else { "Mark read" }));
                 items.push((MenuItem::ToggleFlag, "menu-flag", if all_flagged { "Unflag" } else { "Flag" }));
+                if self.state.selection_len() == 1 && matches!(self.state.body, BodyView::Ready(..)) {
+                    items.push((MenuItem::CopyText, "menu-copy-text", "Copy text"));
+                }
                 if self.state.archive_target().is_some() {
                     items.push((MenuItem::Archive, "menu-archive", "Archive"));
                 }
@@ -1300,6 +1310,7 @@ impl MailView {
             MenuItem::Move => self.move_menu = true,
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
             MenuItem::OpenWindow => self.pop_out_selected(cx),
+            MenuItem::CopyText => self.copy_text(&CopyText, window, cx),
             MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
             MenuItem::StepAccount(account, by) => self.step_account(account, by, cx),
@@ -1436,7 +1447,9 @@ impl MailView {
     }
 
     fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
-        if self.unsubscribe_ask.is_some() {
+        if self.link_warning.is_some() {
+            self.close_link_warning(false, cx);
+        } else if self.unsubscribe_ask.is_some() {
             self.close_unsubscribe(false, cx);
         } else if self.menu.take().is_some() {
             cx.notify();
@@ -2221,7 +2234,7 @@ impl MailView {
                         .text_color(Theme::bright())
                         .child(format!("{} messages selected", self.state.selection().len())),
                 )
-                .child(self.render_selection_actions(cx))
+                .child(self.render_actions("selection-actions", cx))
                 .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
                 .child(
                     div()
@@ -2309,7 +2322,7 @@ impl MailView {
                             ),
                     ),
             )
-            .child(self.render_message_actions(m, cx))
+            .child(self.render_actions("message-actions", cx))
             .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
             .children(self.render_thread_note(cx))
             .child(self.render_body(m.id, cx));
@@ -2364,94 +2377,6 @@ impl MailView {
                         .on_click(cx.listener(move |this, _, _, cx| this.set_thread_open(Some(row), true, cx))),
                 ),
         )
-    }
-
-    fn render_message_actions(&self, m: &MessageSummary, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("message-actions")
-            .debug_selector(|| "message-actions".into())
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .text_xs()
-            .child(
-                hint_button("reply", "Reply", "Ctrl R")
-                    .debug_selector(|| "reply".into())
-                    .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::Reply, cx))),
-            )
-            .child(
-                hint_button("reply-all", "Reply all", "")
-                    .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::ReplyAll, cx))),
-            )
-            .child(
-                hint_button("forward", "Forward", "Ctrl F")
-                    .debug_selector(|| "forward".into())
-                    .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::Forward, cx))),
-            )
-            .child(
-                hint_button("copy-text", "Copy text", "Ctrl C")
-                    .debug_selector(|| "copy-text".into())
-                    .on_click(cx.listener(|this, _, w, cx| this.copy_text(&CopyText, w, cx))),
-            )
-            .child(div().w(px(10.)))
-            .child(
-                hint_button("toggle-read", if m.flags.seen { "Mark unread" } else { "Mark read" }, "U")
-                    .debug_selector(|| "toggle-read".into())
-                    .on_click(cx.listener(|this, _, w, cx| this.toggle_read(&ToggleRead, w, cx))),
-            )
-            .child(
-                hint_button("toggle-flag", if m.flags.flagged { "Unflag" } else { "Flag" }, "F")
-                    .debug_selector(|| "toggle-flag".into())
-                    .on_click(cx.listener(|this, _, w, cx| this.toggle_flag(&ToggleFlag, w, cx))),
-            )
-            .child(div().w(px(10.)))
-            .children(self.render_filing_buttons(cx))
-            .child(
-                hint_button("move", "Move to…", "M")
-                    .debug_selector(|| "move".into())
-                    .when(self.move_menu, |d| d.bg(Theme::selected()))
-                    .on_click(cx.listener(|this, _, w, cx| this.open_move_menu(&OpenMoveMenu, w, cx))),
-            )
-            .child(
-                hint_button("delete", "Delete", "Del")
-                    .debug_selector(|| "delete".into())
-                    .on_click(cx.listener(|this, _, w, cx| this.delete_message(&DeleteMessage, w, cx))),
-            )
-    }
-
-    /// The buttons shown when several messages are selected.
-    fn render_selection_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let all_read = self.state.selection_all(|m| m.flags.seen);
-        let all_flagged = self.state.selection_all(|m| m.flags.flagged);
-        div()
-            .id("selection-actions")
-            .flex()
-            .flex_wrap()
-            .justify_center()
-            .gap_2()
-            .text_xs()
-            .child(
-                hint_button("toggle-read", if all_read { "Mark unread" } else { "Mark read" }, "U")
-                    .debug_selector(|| "toggle-read".into())
-                    .on_click(cx.listener(|this, _, w, cx| this.toggle_read(&ToggleRead, w, cx))),
-            )
-            .child(
-                hint_button("toggle-flag", if all_flagged { "Unflag" } else { "Flag" }, "F")
-                    .debug_selector(|| "toggle-flag".into())
-                    .on_click(cx.listener(|this, _, w, cx| this.toggle_flag(&ToggleFlag, w, cx))),
-            )
-            .children(self.render_filing_buttons(cx))
-            .child(
-                hint_button("move", "Move to…", "M")
-                    .debug_selector(|| "move".into())
-                    .when(self.move_menu, |d| d.bg(Theme::selected()))
-                    .on_click(cx.listener(|this, _, w, cx| this.open_move_menu(&OpenMoveMenu, w, cx))),
-            )
-            .child(
-                hint_button("delete", "Delete", "Del")
-                    .debug_selector(|| "delete".into())
-                    .on_click(cx.listener(|this, _, w, cx| this.delete_message(&DeleteMessage, w, cx))),
-            )
     }
 
     /// The folder list under "Move to…".
@@ -2946,12 +2871,28 @@ impl MailView {
             let address = rest.split('?').next().unwrap_or("").to_string();
             tracing::info!("mail link opened in compose");
             self.start_compose_to(ComposeKind::New, Some(address), cx);
-        } else if lower.starts_with("https://") || lower.starts_with("http://") {
-            tracing::info!("web link opened in browser");
-            if let Err(e) = open::that_detached(url) {
-                self.state.status = Status::Error(format!("Could not open the link: {e}"));
-                cx.notify();
-            }
+        } else if (lower.starts_with("https://") || lower.starts_with("http://"))
+            && let Some(open) = self.checked_link(url, cx)
+        {
+            self.open_web_link(&open, cx);
+        }
+    }
+
+    fn open_web_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        let Some(url) = rustle_protocol::safelink::clean_web_address(url) else {
+            tracing::info!("a web link that is no clean address was not opened");
+            return;
+        };
+        let url = url.as_str();
+        tracing::info!("web link opened in browser");
+        #[cfg(test)]
+        if let Some(opened) = &mut self.opened_links {
+            opened.push(url.to_string());
+            return;
+        }
+        if let Err(e) = open::that_detached(url) {
+            self.state.status = Status::Error(format!("Could not open the link: {e}"));
+            cx.notify();
         }
     }
 
@@ -3384,6 +3325,7 @@ impl Render for MailView {
         if window.rem_size() != base {
             window.set_rem_size(base);
         }
+        self.fit_actions(window);
         if self.reader {
             return self.render_reader(window, cx);
         }
@@ -3532,6 +3474,7 @@ impl Render for MailView {
                         .child(form),
                 )
             })
+            .children(self.render_link_warning(cx))
             .children(self.render_unsubscribe_card(cx))
             .into_any_element()
     }
@@ -4798,8 +4741,15 @@ mod tests {
                 assert_eq!(d.url, None);
                 assert!(d.change_times);
                 assert_eq!(d.fields.reminder, rustle_calendar::ReminderChoice::Off, "none chosen, none asked");
-                let nine = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap().and_hms_opt(9, 0, 0).unwrap();
-                let start = rustle_calendar::DisplayZone::Local.to_utc(nine).unwrap();
+                // On the 15th itself the form starts at the next full hour, other days at 9:00.
+                let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+                let now = crate::event_draft::now_in(&rustle_calendar::DisplayZone::Local);
+                let hour = if now.date() == day && chrono::Timelike::hour(&now) < 23 {
+                    chrono::Timelike::hour(&now) + 1
+                } else {
+                    9
+                };
+                let start = rustle_calendar::DisplayZone::Local.to_utc(day.and_hms_opt(hour, 0, 0).unwrap()).unwrap();
                 assert_eq!(
                     d.fields.when,
                     rustle_calendar::When::Timed { start, end: start + chrono::Duration::hours(1) }
@@ -8179,6 +8129,11 @@ mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
     }
 
+    mod actions;
+    mod notice_privacy;
+    mod safe_link;
+    mod templates;
     mod unsubscribe;
     mod web;
+    mod window_place;
 }

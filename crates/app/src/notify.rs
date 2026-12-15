@@ -67,6 +67,23 @@ pub fn notice(account: AccountId, account_label: Option<&str>, mail: &[NewMail])
     })
 }
 
+/// The notice without sender, subject or account, for when details are hidden.
+/// Text goes into the toast through the XML DOM (`SetInnerText`/`SetAttribute` in
+/// gpui_platform_windows), so a subject can never add markup or buttons to it.
+pub fn private_notice(account: AccountId, count: usize) -> Option<SystemNotification> {
+    let title = match count {
+        0 => return None,
+        1 => "New mail".to_string(),
+        n => format!("{n} new messages"),
+    };
+    Some(SystemNotification {
+        tag: tag(account).into(),
+        title: title.into(),
+        body: "Open Rustle to read it.".into(),
+        actions: Vec::new(),
+    })
+}
+
 /// Tell the system who we are. Without this Windows shows no notices. Call once at startup.
 pub fn identify(cx: &mut App) {
     cx.set_app_identity(APP_ID, APP_NAME);
@@ -108,6 +125,16 @@ mod tests {
 
     fn mail(n: i64, from: &str, subject: &str) -> NewMail {
         NewMail { message: MessageId(n), folder: FolderId(1), from: from.into(), subject: subject.into() }
+    }
+
+    #[test]
+    fn a_private_notice_names_nobody_and_nothing() {
+        let n = private_notice(AccountId(7), 1).unwrap();
+        assert_eq!((n.title.as_ref(), n.tag.as_ref()), ("New mail", "new-mail-7"));
+        let n = private_notice(AccountId(7), 3).unwrap();
+        assert_eq!(n.title.as_ref(), "3 new messages");
+        assert!(!n.body.contains('@'));
+        assert!(private_notice(AccountId(7), 0).is_none());
     }
 
     #[test]

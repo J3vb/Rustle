@@ -5200,6 +5200,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "psl"
+version = "2.1.279"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88286b9288524f2cdb712ba7ad86955745bab536a600e93adde907f7a2abcc22"
+dependencies = [
+ "psl-types",
+]
+
+[[package]]
+name = "psl-types"
+version = "2.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
+
+[[package]]
 name = "pxfm"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5950,6 +5965,7 @@ dependencies = [
  "lettre",
  "mail-parser",
  "markup5ever_rcdom",
+ "psl",
  "reqwest",
  "roxmltree",
  "rustle-accounts",
@@ -5972,6 +5988,7 @@ dependencies = [
  "argon2",
  "aws-lc-rs",
  "aws-lc-sqlcipher",
+ "chrono",
  "directories",
  "hex",
  "rusqlite",

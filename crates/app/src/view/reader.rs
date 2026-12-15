@@ -190,7 +190,9 @@ impl MailView {
 
     /// Esc: close what is open on top; with nothing open, close the window.
     fn reader_escape(&mut self, _: &CloseMenu, window: &mut Window, cx: &mut Context<Self>) {
-        if self.unsubscribe_ask.is_some() {
+        if self.link_warning.is_some() {
+            self.close_link_warning(false, cx);
+        } else if self.unsubscribe_ask.is_some() {
             self.close_unsubscribe(false, cx);
         } else if self.menu.take().is_some() || std::mem::take(&mut self.move_menu) || self.text_sel.take().is_some() {
             cx.notify();
@@ -253,6 +255,7 @@ impl MailView {
             .text_color(Theme::text())
             .child(main)
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
+            .children(self.render_link_warning(cx))
             .children(self.render_unsubscribe_card(cx))
             .into_any_element()
     }
