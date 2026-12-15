@@ -1671,6 +1671,25 @@ fn send_as_addresses_are_kept_per_account() {
     assert!(store.set_aliases(AccountId(999), &[]).is_err());
 }
 
+/// Feature list: "Own replies shown inside conversations".
+#[test]
+fn sent_answers_of_conversations_are_found() {
+    let (store, acc, inbox) = setup();
+    let sent = store.upsert_folder(acc, "Sent", Some("/"), Some(FolderRole::Sent)).unwrap();
+    let other = store.upsert_folder(acc, "Archive", Some("/"), None).unwrap();
+    store.upsert_messages(inbox, &[linked(1, "Offerte", "<a@x>", &[]), linked(2, "Lunch", "<l@x>", &[])]).unwrap();
+    store
+        .upsert_messages(sent, &[linked(1, "Re: Offerte", "<b@me>", &["<a@x>"]), linked(2, "Elders", "<e@me>", &[])])
+        .unwrap();
+    store.upsert_messages(other, &[linked(1, "Re: Offerte", "<c@x>", &["<a@x>"])]).unwrap();
+    let offerte = threads(&store, inbox)[0].1;
+    let found = store.sent_in_threads(acc, &[offerte, 0]).unwrap();
+    assert_eq!(found.len(), 1, "only mail in Sent, only of this conversation");
+    assert_eq!((found[0].subject.as_str(), found[0].folder_id), ("Re: Offerte", sent));
+    assert!(store.sent_in_threads(acc, &[]).unwrap().is_empty());
+    assert!(store.sent_in_threads(AccountId(999), &[offerte]).unwrap().is_empty(), "other accounts are left out");
+}
+
 #[test]
 fn file_database_uses_wal_with_normal_sync() {
     let dir = tempfile::tempdir().unwrap();
@@ -1686,4 +1705,15 @@ fn file_database_uses_wal_with_normal_sync() {
     assert_eq!(seen, 2, "2 = FULL while writing outbox or drafts");
     let after: i64 = store.conn().query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
     assert_eq!(after, 1, "and back to NORMAL");
+}
+
+#[test]
+fn old_web_pictures_are_forgotten() {
+    let store = Store::open_in_memory().unwrap();
+    store.save_web_image("https://a.example/old.png", "image/png", b"old").unwrap();
+    store.save_web_image("https://a.example/new.png", "image/png", b"new").unwrap();
+    store.conn().execute("UPDATE web_images SET fetched_at = 100 WHERE url LIKE '%old%'", []).unwrap();
+    assert_eq!(store.web_images_forget_before(1_000).unwrap(), 1);
+    assert!(store.web_image("https://a.example/old.png").unwrap().is_none());
+    assert!(store.web_image("https://a.example/new.png").unwrap().is_some());
 }

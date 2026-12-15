@@ -74,6 +74,8 @@ pub trait MailSession: Send {
     /// Delete a folder for good, with the mail still in it. It must not be the selected one.
     async fn delete_folder(&mut self, path: &str) -> Result<(), EngineError>;
     async fn can_idle(&mut self) -> Result<bool, EngineError>;
+    /// Is the connection still there? (IMAP NOOP.) Used before reusing a kept connection.
+    async fn noop(&mut self) -> Result<(), EngineError>;
     /// Wait until something changes in the open folder, for at most `max`.
     /// Gives the session back with `true` when the server reported a change.
     /// An error means the connection is gone.
@@ -156,6 +158,9 @@ impl MailSession for ImapConnection {
     }
     async fn open_read(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
         Ok(ImapConnection::open_read(self, path).await?)
+    }
+    async fn noop(&mut self) -> Result<(), EngineError> {
+        Ok(ImapConnection::noop(self).await?)
     }
     async fn open_write(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
         Ok(ImapConnection::open_write(self, path).await?)

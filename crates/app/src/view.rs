@@ -2182,11 +2182,10 @@ impl MailView {
                                         },
                                         ids,
                                     };
-                                    let folder = this
-                                        .state
-                                        .search
-                                        .as_ref()
-                                        .and_then(|_| this.state.folder(m.folder_id))
+                                    // Search results and sent answers in a conversation say where they live.
+                                    let folder = (this.state.search.is_some() || this.state.lives_elsewhere(m))
+                                        .then(|| this.state.folder(m.folder_id))
+                                        .flatten()
                                         .map(|f| f.display_name());
                                     let thread = this.state.thread_row(ix);
                                     let arrow = matches!(thread, ThreadRow::Lead { .. }).then(|| {
