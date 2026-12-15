@@ -1,7 +1,7 @@
 //! Own replies in conversations: answers the user sent, shown from the Sent
 //! folder inside the conversations of the open folder.
 
-use rustle_domain::{FolderRole, MessageSummary};
+use rustle_domain::{AccountId, FolderId, FolderRole, MessageSummary};
 use tracing::{debug, error};
 
 use super::MailState;
@@ -13,15 +13,28 @@ impl MailState {
         if !self.grouping() || self.single.is_some() {
             return;
         }
-        let Some(folder) = self.selected_folder.and_then(|f| self.folder(f)) else { return };
-        if folder.role == Some(FolderRole::Sent) {
-            return;
+        // All inboxes: each account's answers, for the conversations of its own Inbox.
+        let open: Vec<(AccountId, FolderId)> = if self.all_inboxes && self.search.is_none() {
+            self.inboxes().map(|f| (f.account_id, f.id)).collect()
+        } else {
+            let Some(folder) = self.selected_folder.and_then(|f| self.folder(f)) else { return };
+            if folder.role == Some(FolderRole::Sent) {
+                return;
+            }
+            vec![(folder.account_id, folder.id)]
+        };
+        let mut sent = Vec::new();
+        for (account, folder) in open {
+            let threads: Vec<i64> =
+                found.iter().filter(|m| m.folder_id == folder).map(|m| m.thread).filter(|t| *t != 0).collect();
+            if threads.is_empty() {
+                continue;
+            }
+            sent.extend(self.store.sent_in_threads(account, &threads).unwrap_or_else(|e| {
+                error!(error = %e, "could not load sent answers");
+                Vec::new()
+            }));
         }
-        let threads: Vec<i64> = found.iter().map(|m| m.thread).filter(|t| *t != 0).collect();
-        let sent = self.store.sent_in_threads(folder.account_id, &threads).unwrap_or_else(|e| {
-            error!(error = %e, "could not load sent answers");
-            Vec::new()
-        });
         if sent.is_empty() {
             return;
         }
@@ -32,7 +45,13 @@ impl MailState {
 
     /// A sent answer shown in a conversation of another folder: it doesn't live here.
     pub fn lives_elsewhere(&self, m: &MessageSummary) -> bool {
-        self.grouping() && self.single.is_none() && self.selected_folder.is_some_and(|f| f != m.folder_id)
+        if !self.grouping() || self.single.is_some() {
+            return false;
+        }
+        if self.all_inboxes && self.search.is_none() {
+            return self.inboxes().all(|f| f.id != m.folder_id);
+        }
+        self.selected_folder.is_some_and(|f| f != m.folder_id)
     }
 
     /// How many messages of this folder the list holds, folded ones included.
