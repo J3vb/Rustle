@@ -46,6 +46,7 @@ use crate::theme::{Theme, scaled};
 mod actions;
 mod columns_row;
 mod invite;
+mod keys;
 mod outbox;
 mod pdf_big;
 mod reader;
@@ -53,6 +54,7 @@ mod reminders;
 mod sidebar;
 mod web;
 mod window_place;
+mod zoom;
 
 pub use web::WebMaker;
 
@@ -91,7 +93,12 @@ actions!(
         SearchToList,
         ShowMail,
         ShowCalendar,
-        ShowContacts
+        ShowContacts,
+        NextUnread,
+        ShowKeys,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset
     ]
 );
 
@@ -177,6 +184,14 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("u", ToggleRead, letters),
         KeyBinding::new("shift-u", MarkAllRead, letters),
         KeyBinding::new("f", ToggleFlag, letters),
+        KeyBinding::new("n", NextUnread, letters),
+        KeyBinding::new("shift-/", ShowKeys, letters),
+        KeyBinding::new("?", ShowKeys, letters),
+        KeyBinding::new("f1", ShowKeys, ctx),
+        KeyBinding::new("ctrl-=", ZoomIn, ctx),
+        KeyBinding::new("ctrl-+", ZoomIn, ctx),
+        KeyBinding::new("ctrl--", ZoomOut, ctx),
+        KeyBinding::new("ctrl-0", ZoomReset, ctx),
         KeyBinding::new("ctrl-n", NewMessage, ctx),
         KeyBinding::new("ctrl-r", Reply, ctx),
         KeyBinding::new("ctrl-shift-r", ReplyAll, ctx),
@@ -397,8 +412,16 @@ pub struct MailView {
     settings_file: SettingsFile,
     settings_view: Option<Entity<SettingsView>>,
     _settings_sub: Option<Subscription>,
+    /// Redraws when Windows switches between light and dark mode.
+    _appearance_sub: Option<Subscription>,
     /// The right-click menu that is open.
     menu: Option<ContextMenu>,
+    /// The list of recent problems, opened from the status bar.
+    notices_open: bool,
+    /// The list of keys (`?`) is shown.
+    keys_open: bool,
+    /// How big the open mail is drawn (Ctrl and + / -).
+    zoom: zoom::MailZoom,
     folder_dialog: Option<Entity<FolderDialog>>,
     _folder_dialog_sub: Option<Subscription>,
     /// The database key and where it is kept; `None` in the demo.
@@ -541,7 +564,11 @@ impl MailView {
             settings_file: SettingsFile::default(),
             settings_view: None,
             _settings_sub: None,
+            _appearance_sub: None,
             menu: None,
+            notices_open: false,
+            keys_open: false,
+            zoom: zoom::MailZoom::default(),
             folder_dialog: None,
             _folder_dialog_sub: None,
             security: None,
@@ -995,6 +1022,17 @@ impl MailView {
     /// The font for the whole window.
     fn font_family(&self) -> SharedString {
         if self.settings.font.is_empty() { Theme::font_family().into() } else { self.settings.font.clone().into() }
+    }
+
+    /// Dark or light, as chosen (or as Windows is). A change redraws every window of Rustle.
+    fn use_colours(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self._appearance_sub.is_none() {
+            self._appearance_sub = Some(cx.observe_window_appearance(window, |_, _, cx| cx.notify()));
+        }
+        if crate::theme::use_appearance(self.settings.appearance, window.appearance()) {
+            tracing::info!(light = crate::theme::is_light(), "colours changed");
+            cx.defer(|cx| cx.refresh_windows());
+        }
     }
 
     /// How much bigger (or smaller) than Normal everything is drawn.
@@ -1476,7 +1514,10 @@ impl MailView {
     }
 
     fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.take().is_some() {
+        if self.keys_open {
+            self.keys_open = false;
+            cx.notify();
+        } else if self.menu.take().is_some() {
             cx.notify();
         } else if self.move_menu {
             self.move_menu = false;
@@ -1797,6 +1838,23 @@ impl MailView {
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
         let ix = self.state.move_selection(1);
         self.after_selection(ix, cx);
+    }
+
+    /// N: the next unread message, from the top again after the last one.
+    fn next_unread(&mut self, _: &NextUnread, _: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.state.select_next_unread();
+        if ix.is_none() {
+            self.state.status = Status::Ok("No unread mail in this list".into());
+            cx.notify();
+            return;
+        }
+        self.after_selection(ix, cx);
+    }
+
+    /// ? or F1: show or hide the list of keys.
+    fn show_keys(&mut self, _: &ShowKeys, _: &mut Window, cx: &mut Context<Self>) {
+        self.keys_open = !self.keys_open;
+        cx.notify();
     }
 
     fn select_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) {
@@ -2323,8 +2381,8 @@ impl MailView {
                             .justify_center()
                             .size(scaled(32.))
                             .rounded(px(4.))
-                            .bg(gpui::rgb(0x3a3550))
-                            .text_color(gpui::rgb(0xc9b8ff))
+                            .bg(Theme::initials_bg())
+                            .text_color(Theme::initials_text())
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(initials(&name)),
@@ -2473,13 +2531,15 @@ impl MailView {
     }
 
     fn render_body_text(&self, id: MessageId, body: &MessageBody, cx: &mut Context<Self>) -> impl IntoElement {
+        let z = self.zoom.factor();
         let mut col = div()
             .flex()
             .flex_col()
-            .max_w(scaled(760.))
-            .text_sm()
+            .max_w(scaled(760. * z))
+            .text_size(zoom::mail_text(z))
             .text_color(Theme::text())
             .debug_selector(|| "body".into())
+            .on_scroll(cx.listener(Self::zoom_by_wheel))
             .children(self.render_invite(id, body, cx));
         if !body.attachments.is_empty() {
             let mut chips = div().flex().flex_wrap().gap_2().pb_3();
@@ -2506,7 +2566,7 @@ impl MailView {
                         .cursor_pointer()
                         .hover(|s| s.bg(Theme::hover()))
                         .text_xs()
-                        .child(div().text_color(Theme::bright()).child(att.filename.clone()))
+                        .child(div().text_color(Theme::bright()).child(crate::attachments::display_name(&att.filename)))
                         .child(
                             div()
                                 .font_family(Theme::mono_family())
@@ -2669,14 +2729,15 @@ impl MailView {
         col.child(text.child(lines))
     }
 
-    /// Turn stored picture bytes into drawable images, once per picture.
+    /// Turn stored picture bytes into drawable images, once per picture. The bytes
+    /// decide the type; SVG and pictures too big to decode are never drawn.
     fn sync_pictures(&mut self) {
         self.pictures.retain(|src, _| self.state.pictures.contains_key(src));
         for (src, pic) in &self.state.pictures {
             if self.pictures.contains_key(src) {
                 continue;
             }
-            let Some(format) = image_format(&pic.mime) else { continue };
+            let Some(format) = rustle_engine::images::drawable(&pic.data).and_then(image_format) else { continue };
             let size = imagesize::blob_size(&pic.data).map(|s| (s.width as f32, s.height as f32)).unwrap_or((0., 0.));
             self.pictures.insert(src.clone(), (Arc::new(gpui::Image::from_bytes(format, pic.data.to_vec())), size));
         }
@@ -2767,7 +2828,7 @@ impl MailView {
             .items_center()
             .gap_2()
             .text_xs()
-            .child(div().text_color(Theme::bright()).child(att.filename.clone()))
+            .child(div().text_color(Theme::bright()).child(crate::attachments::display_name(&att.filename)))
             .child(div().flex_1().min_w_0().truncate().text_color(Theme::muted()).child(note))
             .child(
                 hint_button(("open-pdf", ix), "Open in PDF app", "")
@@ -2820,7 +2881,7 @@ impl MailView {
         let content: gpui::AnyElement = if let Some(image) = &line.image {
             self.render_picture(ix, image, cx)
         } else if line.is_blank() {
-            div().h(px(10.)).into_any_element()
+            div().h(zoom::blank_line(self.zoom.factor())).into_any_element()
         } else {
             let marked = sel.and_then(|s| s.in_line(ix, line.spans.iter().map(|s| s.text.len()).sum()));
             let mut text = String::new();
@@ -2864,11 +2925,16 @@ impl MailView {
                 }
             });
             let tracked = TrackedText { inner: interactive, line: ix, layout, seen: self.body_layouts.clone() };
-            let line_px = self.settings.line_spacing.line_px();
+            let z = self.zoom.factor();
+            let line_px = self.settings.line_spacing.line_px() * z;
             let row = div().min_h(scaled(line_px)).line_height(scaled(line_px)).child(tracked);
             if line.heading {
                 // Padding, not a margin: line heights must add up (see `body_window`).
-                row.text_base().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).pt_1().into_any_element()
+                row.text_size(gpui::rems(z))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Theme::bright())
+                    .pt_1()
+                    .into_any_element()
             } else {
                 row.into_any_element()
             }
@@ -2916,9 +2982,9 @@ impl MailView {
             let address = rest.split('?').next().unwrap_or("").to_string();
             tracing::info!("mail link opened in compose");
             self.start_compose_to(ComposeKind::New, Some(address), cx);
-        } else if lower.starts_with("https://") || lower.starts_with("http://") {
+        } else if let Some(clean) = web_link(url) {
             tracing::info!("web link opened in browser");
-            if let Err(e) = open::that_detached(url) {
+            if let Err(e) = open::that_detached(clean) {
                 self.state.status = Status::Error(format!("Could not open the link: {e}"));
                 cx.notify();
             }
@@ -3000,6 +3066,84 @@ impl MailView {
         cx.notify();
     }
 
+    /// "⚠ 3" in the status bar when problems were noted; a click opens the list above it.
+    fn render_notices_chip(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let notices = &self.state.notices;
+        if notices.is_empty() {
+            return None;
+        }
+        let unseen = notices.unseen();
+        let label = if unseen > 0 { format!("⚠ {unseen} new") } else { format!("⚠ {}", notices.len()) };
+        let chip = div()
+            .id("notices")
+            .debug_selector(|| "notices".into())
+            .relative()
+            .px_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|s| s.bg(Theme::selected()))
+            .text_color(if unseen > 0 { Theme::error() } else { Theme::muted() })
+            .child(label)
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.notices_open = !view.notices_open;
+                view.state.notices.mark_seen();
+                cx.notify();
+            }));
+        Some(chip.when(self.notices_open, |chip| chip.child(gpui::deferred(self.render_notices_list(cx)))))
+    }
+
+    fn render_notices_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.state.notices.iter().map(|n| {
+            div()
+                .flex()
+                .gap_2()
+                .py_1()
+                .child(div().flex_none().text_color(Theme::muted()).child(n.at.format("%H:%M").to_string()))
+                .child(div().text_color(Theme::text()).child(n.text.clone()))
+        });
+        div()
+            .id("notices-list")
+            .debug_selector(|| "notices-list".into())
+            .absolute()
+            .bottom(scaled(STATUS_BAR_H))
+            .left_0()
+            .w(px(460.))
+            .max_h(px(320.))
+            .overflow_y_scroll()
+            .p_2()
+            .bg(Theme::bar())
+            .border_1()
+            .border_color(Theme::border())
+            .rounded_md()
+            .shadow_lg()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .pb_1()
+                    .child(div().flex_1().text_color(Theme::bright()).child("Recent problems"))
+                    .child(
+                        div()
+                            .id("notices-clear")
+                            .debug_selector(|| "notices-clear".into())
+                            .px_1()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Theme::selected()))
+                            .child("Clear")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.state.notices.clear();
+                                if matches!(view.state.status, Status::Error(_)) {
+                                    view.state.status = Status::Ok("Problems cleared".into());
+                                }
+                                view.notices_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .children(rows)
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (dot, text): (Hsla, String) = match &self.state.status {
             Status::Idle => (Theme::muted(), "Starting".into()),
@@ -3035,6 +3179,10 @@ impl MailView {
             .text_xs()
             .text_color(Theme::muted())
             .child(div().flex().gap_1().child(div().text_color(dot).child("●")).child(div().truncate().child(text)))
+            .when(matches!(self.state.status, Status::Error(_)) && self.state.syncing_accounts() > 0, |bar| {
+                bar.child(format!("syncing {} account(s)", self.state.syncing_accounts()))
+            })
+            .children(self.render_notices_chip(cx))
             .child(last)
             .child(div().flex_1())
             .children(self.render_update(cx))
@@ -3326,6 +3474,13 @@ fn is_pdf(att: &AttachmentInfo) -> bool {
     att.mime == "application/pdf" || att.filename.to_ascii_lowercase().ends_with(".pdf")
 }
 
+/// A link from a mail as a clean http(s) address, or None. Only what the URL
+/// parser wrote goes to the shell (spaces and quotes encoded), never the mail's raw text.
+fn web_link(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    (matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some()).then(|| parsed.to_string())
+}
+
 fn image_format(mime: &str) -> Option<gpui::ImageFormat> {
     use gpui::ImageFormat::*;
     Some(match mime {
@@ -3333,7 +3488,6 @@ fn image_format(mime: &str) -> Option<gpui::ImageFormat> {
         "image/jpeg" | "image/jpg" | "image/pjpeg" => Jpeg,
         "image/gif" => Gif,
         "image/webp" => Webp,
-        "image/svg+xml" => Svg,
         "image/bmp" => Bmp,
         "image/tiff" => Tiff,
         "image/x-icon" | "image/vnd.microsoft.icon" => Ico,
@@ -3388,6 +3542,9 @@ impl Render for MailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_pdf_big();
         self.body_layouts.borrow_mut().clear();
+        // Problems the view itself put on the status line (an attachment that would
+        // not save, a link that would not open) go in the notice list too.
+        self.state.note_problem();
         // Another message starts at its top, not where the last one was scrolled to.
         let shown = match &self.state.body {
             BodyView::Ready(id, _) | BodyView::Loading(id) | BodyView::Failed(id, _) => Some(*id),
@@ -3400,6 +3557,7 @@ impl Render for MailView {
         if let Some(handle) = self.pending_focus.take() {
             window.focus(&handle, cx);
         }
+        self.use_colours(window, cx);
         self.sync_web(window, cx);
         self.sync_pictures();
         self.sync_pdfs(cx);
@@ -3425,6 +3583,11 @@ impl Render for MailView {
             .on_action(cx.listener(Self::toggle_activity))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::next_unread))
+            .on_action(cx.listener(Self::show_keys))
+            .on_action(cx.listener(Self::zoom_in))
+            .on_action(cx.listener(Self::zoom_out))
+            .on_action(cx.listener(Self::zoom_reset))
             .on_action(cx.listener(Self::select_prev))
             .on_action(cx.listener(Self::open_thread))
             .on_action(cx.listener(Self::close_thread))
@@ -3486,6 +3649,7 @@ impl Render for MailView {
             .child(main)
             .children(self.render_pdf_big(f32::from(window.viewport_size().width), cx))
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
+            .when(self.keys_open, |d| d.child(self.render_key_list(cx)))
             .when_some(self.folder_dialog.clone(), |d, dialog| {
                 d.child(
                     div()
@@ -4824,15 +4988,10 @@ mod tests {
                 assert_eq!(d.url, None);
                 assert!(d.change_times);
                 assert_eq!(d.fields.reminder, rustle_calendar::ReminderChoice::Off, "none chosen, none asked");
-                // On the 15th itself the form starts at the next full hour, other days at 9:00.
-                let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
-                let now = crate::event_draft::now_in(&rustle_calendar::DisplayZone::Local);
-                let hour = if now.date() == day && chrono::Timelike::hour(&now) < 23 {
-                    chrono::Timelike::hour(&now) + 1
-                } else {
-                    9
-                };
-                let start = rustle_calendar::DisplayZone::Local.to_utc(day.and_hms_opt(hour, 0, 0).unwrap()).unwrap();
+                // The calendar's today is the 12th (see `open_calendar`), so the 15th starts at
+                // 9:00, whatever the real date is.
+                let nine = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap().and_hms_opt(9, 0, 0).unwrap();
+                let start = rustle_calendar::DisplayZone::Local.to_utc(nine).unwrap();
                 assert_eq!(
                     d.fields.when,
                     rustle_calendar::When::Timed { start, end: start + chrono::Duration::hours(1) }
@@ -5223,6 +5382,73 @@ mod tests {
         assert!(!rec.take().contains(&Command::LoadOlder(inbox)), "one request at a time");
     }
 
+    /// Architecture review: problems that a running sync hid are kept in a list
+    /// that opens from the status bar.
+    #[gpui::test]
+    fn problems_are_listed_from_the_status_bar(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("notices").is_none(), "nothing to show yet");
+        view.update(cx, |v, cx| {
+            let account = v.state.accounts[0].account.id;
+            v.state.apply_event(&Event::SyncStarted { account });
+            v.state.apply_event(&Event::SyncFailed { account, error: "server said no".into(), needs_sign_in: false });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("notices-list").is_none());
+        click(cx, "notices");
+        assert!(cx.debug_bounds("notices-list").is_some(), "the list opens");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.notices.unseen(), 0, "opening it marks them seen");
+            assert!(v.state.notices.iter().next().unwrap().text.ends_with("server said no"));
+        });
+        click(cx, "notices-clear");
+        assert!(cx.debug_bounds("notices").is_none() && cx.debug_bounds("notices-list").is_none());
+
+        view.update(cx, |v, cx| {
+            v.state.status = Status::Error("Could not open the link".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert_eq!(v.state.notices.len(), 1, "the view's own problems are listed too"));
+    }
+
+    /// Thunderbird comparison: N goes to the next unread mail, ? lists the keys.
+    #[gpui::test]
+    fn n_goes_to_the_next_unread_mail_and_question_mark_lists_the_keys(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        cx.run_until_parked();
+        let unread: Vec<usize> = view
+            .read_with(cx, |v, _| (0..v.state.messages.len()).filter(|&i| !v.state.messages[i].flags.seen).collect());
+        assert!(unread.len() >= 2, "the sample has unread mail");
+        cx.simulate_keystrokes("n");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(unread[0])));
+        cx.simulate_keystrokes("n");
+        view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(unread[1])));
+
+        assert!(cx.debug_bounds("key-list").is_none());
+        cx.simulate_keystrokes("?");
+        assert!(cx.debug_bounds("key-list").is_some(), "? opens the key list");
+        cx.simulate_keystrokes("escape");
+        assert!(cx.debug_bounds("key-list").is_none(), "Esc closes it");
+        cx.simulate_keystrokes("f1");
+        assert!(cx.debug_bounds("key-list").is_some());
+    }
+
+    /// Every key of the main window says what it does in the key list.
+    #[test]
+    fn every_key_is_in_the_key_list() {
+        let names: Vec<&str> = keys::WHAT_KEYS_DO.iter().map(|(n, _)| *n).collect();
+        for b in key_bindings() {
+            let name = keys::short_name(b.action().name());
+            assert!(names.contains(&name), "{name} has no line in WHAT_KEYS_DO");
+        }
+        let lines = keys::key_lines(&key_bindings());
+        let next = lines.iter().find(|(_, what)| *what == "next message").unwrap();
+        assert!(next.0.contains('J') || next.0.contains('j'), "{next:?}");
+    }
+
     #[gpui::test]
     fn window_renders_with_mail_and_selection(cx: &mut TestAppContext) {
         let (view, cx) = open(cx);
@@ -5237,6 +5463,21 @@ mod tests {
         });
         cx.run_until_parked();
         view.read_with(cx, |v, _| assert_eq!(v.state.selected().unwrap().subject, "Subject 27"));
+    }
+
+    /// Security review: the raw link text from the mail went to the shell.
+    #[test]
+    fn only_clean_web_links_are_opened() {
+        assert_eq!(
+            web_link(" https://example.org/a b?q=\"x\" ").as_deref(),
+            Some("https://example.org/a%20b?q=%22x%22")
+        );
+        assert_eq!(web_link("HTTP://Example.org").as_deref(), Some("http://example.org/"));
+        for bad in
+            ["javascript:alert(1)", "file:///C:/x.exe", "https://", "ms-settings:", "\\\\host\\share", "not a link"]
+        {
+            assert_eq!(web_link(bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -7624,6 +7865,71 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(writing(&view, cx), 20.);
+    }
+
+    /// Settings > Colours: dark, light or like Windows; the window redraws at once.
+    #[gpui::test]
+    fn the_colours_follow_the_choice_and_windows(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        cx.run_until_parked();
+        assert!(!crate::theme::is_light(), "dark unless chosen");
+        let dark_bg = Theme::bg();
+        open_settings_dialog(&view, cx);
+        pick(cx, "colours-Light");
+        assert!(crate::theme::is_light());
+        assert_ne!(Theme::bg(), dark_bg);
+        view.read_with(cx, |v, _| assert_eq!(v.settings.appearance, crate::settings::Appearance::Light));
+
+        pick(cx, "colours-FollowWindows");
+        let windows_light = cx.update(|window, _| {
+            matches!(window.appearance(), gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight)
+        });
+        assert_eq!(crate::theme::is_light(), windows_light);
+        pick(cx, "colours-Dark");
+        assert!(!crate::theme::is_light());
+    }
+
+    /// Ctrl and + / - / 0 (or Ctrl and the wheel over the text) zoom the open mail only.
+    #[gpui::test]
+    fn zoom_keys_and_ctrl_wheel_make_only_the_mail_bigger(cx: &mut TestAppContext) {
+        let (view, _rec, cx) = open_with(cx, store_with_mail());
+        open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
+        let line_height = |view: &gpui::Entity<MailView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, _| f32::from(v.body_layouts.borrow()[0].1.line_height()))
+        };
+        let row = height(cx, "message-0");
+        assert_eq!(line_height(&view, cx), 20.);
+
+        cx.simulate_keystrokes("ctrl-=");
+        assert_eq!(line_height(&view, cx), 22.);
+        cx.simulate_keystrokes("ctrl-+");
+        assert_eq!(line_height(&view, cx), 24.);
+        assert_eq!(height(cx, "message-0"), row, "the list stays as it was");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.status, Status::Ok("Mail zoom 120%. Ctrl+0 sets it back.".into()))
+        });
+        cx.simulate_keystrokes("ctrl-- ctrl-- ctrl--");
+        assert_eq!(line_height(&view, cx), 18.);
+        cx.simulate_keystrokes("ctrl-0");
+        assert_eq!(line_height(&view, cx), 20.);
+
+        let body = cx.debug_bounds("body").expect("mail text drawn");
+        let wheel = |cx: &mut VisualTestContext, control: bool| {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: body.center(),
+                delta: gpui::ScrollDelta::Lines(gpui::point(0., 1.)),
+                modifiers: gpui::Modifiers { control, ..Default::default() },
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        };
+        wheel(cx, false);
+        assert_eq!(line_height(&view, cx), 20., "the wheel alone only scrolls");
+        wheel(cx, true);
+        assert_eq!(line_height(&view, cx), 22.);
+        // The zoom stays for the next mail.
+        cx.simulate_keystrokes("j");
+        view.read_with(cx, |v, _| assert_eq!(v.zoom.percent(), 110));
     }
 
     #[gpui::test]

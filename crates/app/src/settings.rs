@@ -71,6 +71,37 @@ impl LineSpacing {
     }
 }
 
+/// Dark or light colours for the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Appearance {
+    #[default]
+    Dark,
+    Light,
+    /// Light or dark, as Windows is set (Settings > Personalization > Colors).
+    FollowWindows,
+}
+
+impl Appearance {
+    pub const ALL: [Appearance; 3] = [Appearance::Dark, Appearance::Light, Appearance::FollowWindows];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Appearance::Dark => "Dark",
+            Appearance::Light => "Light",
+            Appearance::FollowWindows => "Like Windows",
+        }
+    }
+
+    pub fn is_light(self, windows_is_light: bool) -> bool {
+        match self {
+            Appearance::Dark => false,
+            Appearance::Light => true,
+            Appearance::FollowWindows => windows_is_light,
+        }
+    }
+}
+
 /// How a mail that was made as a web page (HTML) is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -146,6 +177,8 @@ pub struct Settings {
     /// Whether notices show who wrote and what about. Windows keeps notices and can
     /// show them on the lock screen.
     pub notice_details: NoticeDetails,
+    /// Dark or light colours.
+    pub appearance: Appearance,
 }
 
 impl Default for Settings {
@@ -163,6 +196,7 @@ impl Default for Settings {
             calendar_week_numbers: true,
             mail_look: MailLook::default(),
             notice_details: NoticeDetails::default(),
+            appearance: Appearance::default(),
         }
     }
 }
@@ -275,6 +309,7 @@ mod tests {
             calendar_week_numbers: false,
             mail_look: MailLook::Clean,
             notice_details: NoticeDetails::Show,
+            appearance: Appearance::FollowWindows,
         };
         file.save(&s);
         assert_eq!(file.load(), s);
