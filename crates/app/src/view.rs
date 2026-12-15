@@ -47,6 +47,7 @@ mod actions;
 mod columns_row;
 mod invite;
 mod keys;
+mod mail_file;
 mod message_row;
 mod outbox;
 mod pdf_big;
@@ -64,6 +65,8 @@ pub use web::WebMaker;
 actions!(
     rustle,
     [
+        OpenMailFile,
+        ViewSource,
         SyncAll,
         ToggleActivity,
         OpenSettings,
@@ -137,6 +140,8 @@ enum MenuItem {
     Delete,
     OpenWindow,
     CopyText,
+    SaveEml,
+    ViewSource,
     ToggleColumn(Column),
     MarkFolderRead(FolderId),
     NewFolder(AccountId, Option<FolderId>),
@@ -196,6 +201,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl--", ZoomOut, ctx),
         KeyBinding::new("ctrl-0", ZoomReset, ctx),
         KeyBinding::new("ctrl-n", NewMessage, ctx),
+        KeyBinding::new("ctrl-o", OpenMailFile, ctx),
+        KeyBinding::new("ctrl-u", ViewSource, ctx),
         KeyBinding::new("ctrl-r", Reply, ctx),
         KeyBinding::new("ctrl-shift-r", ReplyAll, ctx),
         KeyBinding::new("ctrl-f", Forward, ctx),
@@ -452,6 +459,8 @@ pub struct MailView {
     reader: bool,
     /// The one-mail windows that are open. The main window passes engine events on to them.
     readers: Vec<(MessageId, gpui::WindowHandle<MailView>)>,
+    /// Windows that show a mail's source or an opened mail file.
+    text_windows: Vec<gpui::WindowHandle<mail_file::TextWindow>>,
     /// In a one-mail window: the main window, to tell it when the mail was deleted or moved here.
     main: Option<gpui::WeakEntity<MailView>>,
     /// Makes the web view that shows HTML mail in its original look. `None`: clean view only.
@@ -593,6 +602,7 @@ impl MailView {
             invite_shown: RefCell::new(None),
             reader: only.is_some(),
             readers: Vec::new(),
+            text_windows: Vec::new(),
             main: None,
             web_maker: None,
             web: web::Web::default(),
@@ -1320,6 +1330,8 @@ impl MailView {
                     if !self.reader {
                         items.push((MenuItem::OpenWindow, "menu-open-window", "Open in its own window"));
                     }
+                    items.push((MenuItem::SaveEml, "menu-save-eml", "Save as .eml…"));
+                    items.push((MenuItem::ViewSource, "menu-view-source", "View source"));
                 }
                 let all_read = self.state.selection_all(|m| m.flags.seen);
                 let all_flagged = self.state.selection_all(|m| m.flags.flagged);
@@ -1392,6 +1404,11 @@ impl MailView {
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
             MenuItem::OpenWindow => self.pop_out_selected(cx),
             MenuItem::CopyText => self.copy_text(&CopyText, window, cx),
+            MenuItem::SaveEml | MenuItem::ViewSource => {
+                if let Some(id) = self.state.selected().map(|m| m.id).filter(|_| self.state.selection_len() == 1) {
+                    if item == MenuItem::SaveEml { self.save_eml(id, cx) } else { self.view_source_of(id, cx) }
+                }
+            }
             MenuItem::ToggleColumn(column) => self.toggle_column(column),
             MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
@@ -3509,6 +3526,8 @@ impl Render for MailView {
             .on_action(cx.listener(Self::show_mail))
             .on_action(cx.listener(Self::show_calendar))
             .on_action(cx.listener(Self::show_contacts))
+            .on_action(cx.listener(Self::view_source))
+            .on_action(cx.listener(Self::pick_mail_file))
             .on_drag_move(cx.listener(Self::on_resize))
             .flex()
             .flex_col()
@@ -3542,6 +3561,12 @@ impl Render for MailView {
             .font_family(self.font_family())
             .text_color(Theme::text())
             .child(main)
+            // A mail file dropped on the window opens; other files only count in a message being written.
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                if this.compose.is_none() {
+                    this.open_mail_files(paths.paths().to_vec(), cx);
+                }
+            }))
             .children(self.render_pdf_big(f32::from(window.viewport_size().width), cx))
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
             .when(self.keys_open, |d| d.child(self.render_key_list(cx)))
@@ -8421,6 +8446,7 @@ mod tests {
     mod calendar_address;
     mod columns;
     mod compose;
+    mod mail_file;
     mod notice_privacy;
     mod pdf;
     mod safe_link;

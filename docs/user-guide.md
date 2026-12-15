@@ -29,6 +29,8 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+N | new message |
 | Ctrl+R / Ctrl+Shift+R | reply / reply all |
 | Ctrl+F | forward (attachments go along) |
+| Ctrl+U | view the source of the open mail (while reading) |
+| Ctrl+O | open an .eml mail file |
 | Ctrl+Enter | send (while writing) |
 | Ctrl+B / Ctrl+I / Ctrl+U | bold / italic / underline (while writing): for the marked text, or for what you type next |
 | Ctrl+Shift+L | bullet list on the marked lines, or off again (while writing) |
@@ -122,6 +124,10 @@ For your safety a click only opens PDFs, pictures, text, calendar and contact fi
 A PDF shows its first pages as small pictures under the file names. Click a page to see it big over the window; **Previous** and **Next** (or ← and →) go through the pages, and Esc, **Close** or a click beside the page closes it. While a page is big, the other keys do nothing, so you cannot delete the mail under it by accident. **Open in PDF app** opens the file in your own PDF program.
 
 Forgot to attach? When your text says "attached", "bijlage", "pièce jointe" or similar and nothing is attached, the first **Send** stops and says so. Press **Send** again to send it anyway. Words in the quoted mail and in your signature don't count.
+
+## Mail as a file
+
+Right-click a mail and pick **Save as .eml…** to keep it as one file that other mail programs open too. **View source** (or Ctrl+U) shows the mail exactly as it came from the server, in a window you can copy from. To read an `.eml` file, press Ctrl+O or drop the file on Rustle's window: it opens as plain text in its own window, with who sent it, when, its attachments and its text. Nothing in the file is run or loaded from the web, and it is not added to a folder. Esc closes these windows. The mail must have been opened once so Rustle has downloaded it.
 
 ## Original look and clean view
 
