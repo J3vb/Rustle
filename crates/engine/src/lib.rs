@@ -15,6 +15,7 @@ pub mod search;
 pub mod server_drafts;
 pub mod setup;
 pub mod sync;
+pub mod unsubscribe;
 pub mod update;
 pub mod watch;
 

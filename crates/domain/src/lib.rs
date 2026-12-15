@@ -562,6 +562,20 @@ pub struct MessageBody {
     pub attachments: Vec<AttachmentInfo>,
     /// The calendar text (`.ics`) of a meeting invitation in this mail, if it has one.
     pub invite: Option<String>,
+    /// How to leave the mailing list this mail came from, if it says.
+    pub unsubscribe: Option<Unsubscribe>,
+}
+
+/// The ways a mail offers to leave its mailing list (`List-Unsubscribe`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Unsubscribe {
+    /// An `https` address that unsubscribes with one POST, without a web page
+    /// (`List-Unsubscribe-Post: List-Unsubscribe=One-Click`, RFC 8058).
+    pub one_click: Option<String>,
+    /// A web page (`http`/`https`) where you unsubscribe yourself.
+    pub web: Option<String>,
+    /// A `mailto:` address: a mail to it unsubscribes.
+    pub mail: Option<String>,
 }
 
 /// Where a message lives on the server.

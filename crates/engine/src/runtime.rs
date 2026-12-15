@@ -106,6 +106,12 @@ pub enum Command {
         message: MessageId,
         urls: Vec<String>,
     },
+    /// Leave the mailing list of this message with a one-click POST to `url`
+    /// (the mail's `List-Unsubscribe` address).
+    Unsubscribe {
+        message: MessageId,
+        url: String,
+    },
     /// Create or change a calendar event.
     SaveEvent(crate::calendar::EventDraft),
     DeleteEvent {
@@ -153,6 +159,7 @@ impl Command {
             Command::Move { messages, to } => format!("Move count={} to={to}", messages.len()),
             Command::Delete(messages) => format!("Delete count={}", messages.len()),
             Command::FetchImages { message, urls } => format!("FetchImages message={} count={}", message.0, urls.len()),
+            Command::Unsubscribe { message, .. } => format!("Unsubscribe message={}", message.0),
             Command::SaveEvent(d) => format!("SaveEvent calendar={} new={}", d.calendar.0, d.url.is_none()),
             Command::DeleteEvent { calendar, .. } => format!("DeleteEvent calendar={}", calendar.0),
             Command::Shutdown => "Shutdown".into(),
@@ -286,6 +293,11 @@ pub enum Event {
     /// The pictures asked for with `FetchImages` are stored (or known not to load).
     ImagesReady {
         message: MessageId,
+    },
+    /// The answer to `Command::Unsubscribe`. `error`: why it did not work.
+    Unsubscribed {
+        message: MessageId,
+        error: Option<String>,
     },
     /// The account's calendars were synced. `changed`: events were added, changed or removed.
     CalendarSynced {
@@ -698,6 +710,22 @@ impl Engine {
                         )
                         .await;
                         me.after_event_write(result, true).await;
+                    });
+                }
+                Command::Unsubscribe { message, url } => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let error = match me.cfg.backend.unsubscribe_one_click(&url).await {
+                            Ok(()) => {
+                                info!(message_id = message.0, "one-click unsubscribe sent");
+                                None
+                            }
+                            Err(e) => {
+                                warn!(message_id = message.0, error = %e, "one-click unsubscribe failed");
+                                Some(e.to_string())
+                            }
+                        };
+                        let _ = me.events.send(Event::Unsubscribed { message, error }).await;
                     });
                 }
                 Command::FetchImages { message, urls } => {

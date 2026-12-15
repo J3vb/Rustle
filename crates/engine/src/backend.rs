@@ -23,6 +23,8 @@ pub trait MailBackend: Send + Sync {
     }
     /// Download a picture a message shows from the web. Returns (mime type, bytes).
     async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), EngineError>;
+    /// Leave a mailing list with one POST (see [`crate::unsubscribe`]).
+    async fn unsubscribe_one_click(&self, url: &str) -> Result<(), EngineError>;
     /// A client for the account's calendar server. Only `trusted` hosts (and
     /// their subdomains) get the login.
     async fn dav(
@@ -108,6 +110,10 @@ impl MailBackend for ImapBackend {
 
     async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), EngineError> {
         crate::images::download(url).await
+    }
+
+    async fn unsubscribe_one_click(&self, url: &str) -> Result<(), EngineError> {
+        crate::unsubscribe::post_one_click(url).await
     }
 
     async fn dav(
