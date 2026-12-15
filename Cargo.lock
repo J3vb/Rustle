@@ -6069,6 +6069,9 @@ dependencies = [
 name = "rustle-winshell"
 version = "0.1.0"
 dependencies = [
+ "raw-window-handle",
+ "tracing",
+ "windows 0.61.3",
  "windows-registry",
 ]
 

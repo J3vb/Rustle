@@ -16,6 +16,7 @@ use crate::backend::{MailBackend, MailSession};
 use crate::calendar::DavSession;
 use rustle_protocol::contacts::RemoteContact;
 
+mod abilities;
 mod dav;
 mod line;
 
@@ -86,6 +87,8 @@ struct State {
     searches: u32,
     /// The server cannot report changes by itself (no IDLE).
     no_idle: bool,
+    /// The server cannot expunge just some messages (no UIDPLUS).
+    no_uidplus: bool,
     /// Waits for news started so far, and how many are going on right now.
     idles: u32,
     idling: u32,
@@ -523,11 +526,6 @@ impl FakeBackend {
         std::mem::take(&mut self.state.lock().unwrap().headers_fetched)
     }
 
-    /// Behave like a server without IDLE: it never reports new mail by itself.
-    pub fn without_idle(&self, off: bool) {
-        self.state.lock().unwrap().no_idle = off;
-    }
-
     /// (waits for news started so far, waits going on right now)
     pub fn idle_counts(&self) -> (u32, u32) {
         let st = self.state.lock().unwrap();
@@ -677,6 +675,12 @@ impl MailBackend for FakeBackend {
         st.sent_to.push(message.envelope().to().iter().map(|a| a.to_string()).collect());
         st.sent.push(message.formatted());
         Ok(())
+    }
+
+    async fn fetch_feed(&self, url: &str) -> Result<Vec<u8>, EngineError> {
+        let mut st = self.state.lock().unwrap();
+        st.web_fetches += 1;
+        st.web.get(url).map(|(_, data)| data.clone()).ok_or_else(|| EngineError::Server(format!("404 for {url}")))
     }
 
     async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), EngineError> {
@@ -1054,6 +1058,10 @@ impl MailSession for FakeSession {
 
     async fn can_idle(&mut self) -> Result<bool, EngineError> {
         Ok(!self.state.lock().unwrap().no_idle)
+    }
+
+    async fn can_expunge_some(&mut self) -> Result<bool, EngineError> {
+        Ok(!self.state.lock().unwrap().no_uidplus)
     }
 
     async fn noop(&mut self) -> Result<(), EngineError> {

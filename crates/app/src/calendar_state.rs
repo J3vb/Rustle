@@ -192,6 +192,7 @@ impl CalendarState {
                 by_calendar.entry(*cal).or_default().push(ev.clone());
             }
         }
+        let web: HashSet<CalendarId> = self.calendars.iter().filter(|c| c.web).map(|c| c.id).collect();
         for (cal, events) in by_calendar {
             for occ in rustle_calendar::expand(&events, from, to, &self.zone) {
                 // An event shows on every day it covers. One that ends at midnight
@@ -199,7 +200,8 @@ impl CalendarState {
                 let last_moment = if occ.end > occ.start { occ.end - Duration::seconds(1) } else { occ.start };
                 let mut day = occ.start.date().max(first);
                 while day <= last_moment.date().min(last) {
-                    let source = self.sources.get(&(cal, occ.uid.clone()));
+                    // Web calendars are read-only: no file to open in the form.
+                    let source = self.sources.get(&(cal, occ.uid.clone())).filter(|_| !web.contains(&cal));
                     self.by_day.entry(day).or_default().push(DayEvent {
                         calendar: cal,
                         occurrence: occ.clone(),

@@ -130,6 +130,9 @@ impl rustle_engine::MailBackend for RefusingSmtp<'_> {
     async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), rustle_engine::EngineError> {
         self.0.fetch_web(url).await
     }
+    async fn fetch_feed(&self, url: &str) -> Result<Vec<u8>, rustle_engine::EngineError> {
+        self.0.fetch_feed(url).await
+    }
     async fn unsubscribe_one_click(&self, url: &str) -> Result<(), rustle_engine::EngineError> {
         self.0.unsubscribe_one_click(url).await
     }
@@ -148,4 +151,54 @@ impl rustle_engine::MailBackend for RefusingSmtp<'_> {
     ) -> Result<Box<dyn rustle_engine::contacts::ContactSession>, rustle_engine::EngineError> {
         self.0.contacts(account, creds).await
     }
+}
+
+/// A secret store that will not take a new password.
+struct LockedSecrets<'a>(&'a MemorySecrets);
+
+impl rustle_accounts::SecretStore for LockedSecrets<'_> {
+    fn get(
+        &self,
+        account: rustle_domain::AccountId,
+        kind: rustle_accounts::SecretKind,
+    ) -> Result<Option<String>, rustle_accounts::AccountsError> {
+        self.0.get(account, kind)
+    }
+    fn set(
+        &self,
+        _: rustle_domain::AccountId,
+        _: rustle_accounts::SecretKind,
+        _: &str,
+    ) -> Result<(), rustle_accounts::AccountsError> {
+        Err(rustle_accounts::AccountsError::Secret("locked".into()))
+    }
+    fn delete(
+        &self,
+        account: rustle_domain::AccountId,
+        kind: rustle_accounts::SecretKind,
+    ) -> Result<(), rustle_accounts::AccountsError> {
+        self.0.delete(account, kind)
+    }
+}
+
+/// Review finding: the new password was stored before the new servers. When one of the
+/// two cannot be saved, the account keeps its old servers and its old password.
+#[tokio::test]
+async fn servers_and_password_change_together_or_not_at_all() {
+    use rustle_accounts::{SecretKind, SecretStore};
+    use rustle_domain::{Security, ServerConfig};
+    let w = world();
+    let mut own = preset(Provider::Custom, "me@example.org", "Me");
+    own.imap = ServerConfig { host: "imap.example.org".into(), port: 993, security: Security::Tls };
+    own.smtp = ServerConfig { host: "smtp.example.org".into(), port: 587, security: Security::StartTls };
+    let id = w.setup().add(own.clone(), Some(Secret::new("old-pw"))).await.unwrap();
+    let imap = ServerConfig { host: "mail.example.org".into(), port: 993, security: Security::Tls };
+    let smtp = ServerConfig { host: "mail.example.org".into(), port: 465, security: Security::Tls };
+
+    let locked = LockedSecrets(&w.secrets);
+    let setup = AccountSetup { secrets: &locked, ..w.setup() };
+    assert!(setup.sign_in(id, Some(Secret::new("new-pw")), Some((imap, smtp))).await.is_err());
+    let cfg = w.store.get_account(id).unwrap().config;
+    assert_eq!((cfg.imap, cfg.smtp), (own.imap, own.smtp), "the old servers stay");
+    assert_eq!(w.secrets.get(id, SecretKind::Password).unwrap().as_deref(), Some("old-pw"));
 }

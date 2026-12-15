@@ -518,6 +518,11 @@ async fn open_calendar(
     calendar: CalendarId,
 ) -> Result<(rustle_domain::Calendar, Box<dyn DavSession>), EngineError> {
     let cal = store.calendar(calendar)?.ok_or_else(|| EngineError::Server("that calendar is gone".into()))?;
+    // A web calendar lives on someone else's web server: never send it a
+    // change, and never the account's login.
+    if cal.web {
+        return Err(EngineError::Server("a web calendar is read-only".into()));
+    }
     let account = store.get_account(cal.account_id)?;
     let creds = match credentials.calendar_credentials(&account).await {
         Ok(c) => c,

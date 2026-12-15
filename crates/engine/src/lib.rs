@@ -11,6 +11,7 @@ pub mod fake;
 pub mod images;
 pub mod leaving;
 pub mod outbox;
+pub mod rules;
 mod runtime;
 pub mod search;
 pub mod server_drafts;
@@ -19,6 +20,7 @@ pub mod sync;
 pub mod unsubscribe;
 pub mod update;
 pub mod watch;
+pub mod webcal;
 
 pub use actions::{
     BulkFlagReport, FlagChange, FolderEdit, MAX_ATTACHMENTS, SessionPool, StartedBulkFlags, StartedFlags,
