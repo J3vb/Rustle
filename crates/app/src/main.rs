@@ -25,6 +25,7 @@ mod invite;
 mod layout;
 mod link;
 mod lock;
+mod notices;
 mod notify;
 mod pdf;
 mod reminders;
@@ -64,6 +65,7 @@ use crate::view::{MailView, Quit, key_bindings};
 use crate::window_place::WindowPlace;
 
 fn main() -> Result<()> {
+    rustle_webpane::load_system_dlls_only();
     let demo = std::env::args().any(|a| a == "--demo");
     let paths = AppPaths::resolve();
     let telemetry = rustle_telemetry::init(TelemetryOptions {
@@ -154,9 +156,11 @@ fn placed_window_options(title: &str, w: f32, h: f32, place: Option<WindowPlace>
 
 /// The small window that asks for the unlock password; opens the mail window once it is right.
 fn open_unlock(mode: UnlockMode, slot: Arc<dyn KeySlot>, paths: AppPaths, logs: LogBuffer, cx: &mut App) {
+    let appearance = SettingsFile(Some(paths.config_dir.join("settings.json"))).load().appearance;
+    theme::use_appearance(appearance, cx.window_appearance());
     cx.open_window(window_options("Rustle", 560., 420., cx), move |window, cx| {
         let db = paths.db_path();
-        let view = cx.new(|cx| UnlockView::new(mode, slot.clone(), db, cx));
+        let view = cx.new(|cx| UnlockView::new(mode, slot.clone(), Arc::new(KeyringSecrets), db, cx));
         let handle = window.window_handle();
         cx.subscribe(&view, move |view, ev: &UnlockEvent, cx| {
             let UnlockEvent::Unlocked(key) = ev;

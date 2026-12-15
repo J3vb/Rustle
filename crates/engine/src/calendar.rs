@@ -115,34 +115,42 @@ pub fn start_url(account: &Account) -> Option<String> {
     }
 }
 
-/// The hosts allowed to see the account's login during calendar sync.
+/// The hosts allowed to see the account's login during calendar and contacts sync:
+/// the IMAP and SMTP servers themselves, and the hosts under the IMAP server's
+/// domain (`imap.example.org` trusts `dav.example.org`).
 ///
-/// Not the email domain's own web server: that is often run by someone else
-/// than the mail provider. Instead the mail server's domain: `imap.example.org`
-/// trusts `example.org` and its subdomains (like `dav.example.org`).
-/// Discovery that starts elsewhere follows redirects without the login.
+/// Never the email domain's own website (`example.org`, `www.example.org`), where
+/// discovery starts: that is often run by a web agency or a site builder, not by
+/// the mail provider. Discovery asks there without the login and follows the redirect.
 pub fn trusted_hosts(account: &Account) -> Vec<String> {
     match account.config.provider {
         Provider::Gmail => vec!["apidata.googleusercontent.com".into()],
-        _ => vec![base_domain(&account.config.imap.host)],
+        _ => {
+            let imap = host_name(&account.config.imap.host);
+            let mut hosts = vec![imap.clone(), host_name(&account.config.smtp.host)];
+            if let Some(base) = registrable_domain(&imap) {
+                hosts.push(format!("*.{base}"));
+            }
+            hosts.retain(|h| !h.is_empty());
+            hosts.dedup();
+            hosts
+        }
     }
 }
 
-/// `imap.mail.example.org` → `example.org`; `mail.example.co.uk` → `example.co.uk`.
-fn base_domain(host: &str) -> String {
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+fn host_name(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// `imap.mail.example.org` → `example.org`; `mail.example.co.uk` → `example.co.uk`;
+/// `mail.jan.me.uk` → `jan.me.uk`. Uses the public suffix list, so a domain that
+/// anyone can register under (like `me.uk`) is never returned. None for an IP address.
+fn registrable_domain(host: &str) -> Option<String> {
     if host.parse::<std::net::IpAddr>().is_ok() {
-        return host;
+        return None;
     }
-    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
-    if labels.len() <= 2 {
-        return labels.join(".");
-    }
-    // Two-part public suffixes like co.uk, com.au, ac.be.
-    let second = labels[labels.len() - 2];
-    let short_tld = labels[labels.len() - 1].len() == 2;
-    let keep = if short_tld && matches!(second, "co" | "com" | "org" | "net" | "ac" | "gov" | "edu") { 3 } else { 2 };
-    labels[labels.len() - keep..].join(".")
+    let domain = psl::domain_str(host)?;
+    Some(domain.to_string())
 }
 
 /// Outlook events are fetched this far back and ahead (repeats come expanded).
@@ -431,13 +439,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn base_domains() {
-        assert_eq!(base_domain("imap.telenet.be"), "telenet.be");
-        assert_eq!(base_domain("imap.mail.example.org"), "example.org");
-        assert_eq!(base_domain("mail.example.co.uk"), "example.co.uk");
-        assert_eq!(base_domain("example.org"), "example.org");
-        assert_eq!(base_domain("127.0.0.1"), "127.0.0.1");
-        assert_eq!(base_domain(""), "");
+    fn registrable_domains() {
+        assert_eq!(registrable_domain("imap.telenet.be").as_deref(), Some("telenet.be"));
+        assert_eq!(registrable_domain("imap.mail.example.org").as_deref(), Some("example.org"));
+        assert_eq!(registrable_domain("mail.example.co.uk").as_deref(), Some("example.co.uk"));
+        assert_eq!(registrable_domain("mail.jan.me.uk").as_deref(), Some("jan.me.uk"));
+        assert_eq!(registrable_domain("mail.gemeente.gv.at").as_deref(), Some("gemeente.gv.at"));
+        assert_eq!(registrable_domain("example.org").as_deref(), Some("example.org"));
+        assert_eq!(registrable_domain("127.0.0.1"), None);
+    }
+
+    /// Security review finding 3: with IMAP at mail.example.be, the password went
+    /// with the first discovery request to https://example.be, the company website.
+    #[test]
+    fn the_login_never_goes_to_the_email_domains_website() {
+        let mut account = rustle_accounts::preset(Provider::Custom, "jan@example.be", "Jan");
+        account.imap.host = "mail.example.be".into();
+        account.smtp.host = "smtp.example.be".into();
+        let account = Account { id: rustle_domain::AccountId(1), config: account };
+        let trusted = trusted_hosts(&account);
+        assert_eq!(trusted, ["mail.example.be", "smtp.example.be", "*.example.be"]);
+        let ok = |h: &str| rustle_protocol::caldav::host_is_trusted(h, &trusted);
+        assert!(!ok("example.be"), "where discovery starts");
+        assert!(!ok("www.example.be"));
+        assert!(ok("mail.example.be") && ok("dav.example.be"));
+        assert!(!ok("attacker.be") && !ok("example.be.attacker.be"));
+
+        let mut uk = account.clone();
+        uk.config.imap.host = "mail.jan.me.uk".into();
+        let trusted = trusted_hosts(&uk);
+        assert!(!rustle_protocol::caldav::host_is_trusted("attacker.me.uk", &trusted), "me.uk is open to anyone");
     }
 
     #[test]

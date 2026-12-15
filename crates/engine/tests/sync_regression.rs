@@ -95,6 +95,26 @@ async fn flag_changes_on_server_reach_local_store() {
     assert_eq!(s.inbox().unread, 0);
 }
 
+/// Review finding (14 Dec 2026): a flag set here flipped back when a sync read
+/// the server's flags before the change had reached the server.
+#[tokio::test]
+async fn a_flag_set_here_is_not_flipped_back_by_a_sync_that_read_the_old_flags() {
+    let s = setup();
+    s.server.deliver("INBOX", "One", "a@example.com", 100);
+    s.sync().await;
+    let id = s.store.list_messages(s.inbox().id, 10, 0).unwrap()[0].id;
+    // Flagged here; the change is on its way to the server but not there yet.
+    s.store.set_message_flags(id, Flags { flagged: true, ..Default::default() }).unwrap();
+    s.server.deliver("INBOX", "Two", "b@example.com", 200);
+    let r = s.sync().await;
+    assert_eq!(r.new_messages, 1, "the sync did read the folder again");
+    assert!(s.store.message_flags(id).unwrap().flagged, "the user's flag stays");
+
+    s.server.without_modseq(true);
+    s.sync().await;
+    assert!(s.store.message_flags(id).unwrap().flagged, "also on servers without CONDSTORE");
+}
+
 #[tokio::test]
 async fn expunged_messages_are_removed_locally() {
     let s = setup();
@@ -776,8 +796,34 @@ async fn a_change_made_here_makes_the_next_sync_look_again() {
     let id = s.first_inbox_message().id;
     s.store.set_message_flags(id, Flags { seen: true, ..Default::default() }).unwrap();
     let r = s.sync().await;
-    assert_eq!(r.flag_changes, 1, "the server still says unread");
-    assert_eq!(s.inbox().unread, 1);
+    assert_eq!(r.unchanged_folders, 1, "INBOX is read again");
+    // For a short while a flag set here wins over the server: the change may still
+    // be on its way there (see a_flag_set_here_is_not_flipped_back_by_a_sync_that_read_the_old_flags).
+    assert_eq!((r.flag_changes, s.inbox().unread), (0, 0));
+
+    // That while over (here: no while at all), the server's flags count again. The
+    // sync before must not have marked INBOX as seen, or it would be skipped now.
+    let later = SyncOptions { local_flags_seconds: 0, ..Default::default() };
+    let r = s.sync_with(&later).await;
+    assert_eq!((r.unchanged_folders, r.flag_changes, s.inbox().unread), (1, 1, 1), "the server's unread counts");
+    assert_eq!(s.sync().await.unchanged_folders, 2, "and then INBOX is skipped again");
+}
+
+/// Review finding: a flag kept from a change made here must not leave the folder
+/// marked as seen, also on servers that cannot report flag changes (no CONDSTORE).
+#[tokio::test]
+async fn a_kept_local_flag_is_looked_at_again_without_condstore() {
+    let s = setup();
+    s.server.without_modseq(true);
+    s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    s.sync().await;
+    let id = s.first_inbox_message().id;
+    s.store.set_message_flags(id, Flags { seen: true, ..Default::default() }).unwrap();
+    s.sync().await;
+    assert_eq!(s.inbox().unread, 0, "kept for a short while");
+    let later = SyncOptions { local_flags_seconds: 0, ..Default::default() };
+    s.sync_with(&later).await;
+    assert_eq!(s.inbox().unread, 1, "then the server's unread counts");
 }
 
 #[tokio::test]
@@ -1282,6 +1328,21 @@ async fn failed_body_fetch_caches_nothing() {
     let m = s.first_inbox_message();
     s.server.fail_actions(true);
     assert!(s.pool().fetch_body(m.id).await.is_err());
+    assert!(s.store.get_body(m.id).unwrap().is_none());
+}
+
+/// A server that says a mail is bigger than Rustle opens: nothing is downloaded, and
+/// the error says why in plain words.
+#[tokio::test]
+async fn a_mail_bigger_than_the_limit_is_not_downloaded() {
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "Huge", "a@example.com", 100);
+    s.server.set_size("INBOX", uid, rustle_engine::actions::MAX_MESSAGE + 1);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    let err = s.pool().fetch_body(m.id).await.unwrap_err();
+    assert!(err.to_string().contains("101 MB"), "{err}");
+    assert_eq!(s.server.raw_fetch_count(), 0);
     assert!(s.store.get_body(m.id).unwrap().is_none());
 }
 

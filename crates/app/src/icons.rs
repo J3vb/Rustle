@@ -131,16 +131,16 @@ impl Icon {
 
     /// The colour a folder icon gets in the folder list.
     pub fn folder_color(self) -> Hsla {
-        let hex = match self {
-            Icon::Inbox => 0x6CA6F0,
-            Icon::Drafts => 0xB48CF0,
-            Icon::Sent => 0x6CC79A,
-            Icon::Spam => 0xE8914F,
-            Icon::Trash => 0x9AA3AE,
-            Icon::Archive => 0xD9B45A,
-            _ => 0xC9A45C,
+        let (dark, light) = match self {
+            Icon::Inbox => (0x6CA6F0, 0x2F68B8),
+            Icon::Drafts => (0xB48CF0, 0x7650C0),
+            Icon::Sent => (0x6CC79A, 0x2C8456),
+            Icon::Spam => (0xE8914F, 0xB85A17),
+            Icon::Trash => (0x9AA3AE, 0x6B7480),
+            Icon::Archive => (0xD9B45A, 0x9A7210),
+            _ => (0xC9A45C, 0x9A7A2E),
         };
-        rgb(hex).into()
+        rgb(if crate::theme::is_light() { light } else { dark }).into()
     }
 }
 
