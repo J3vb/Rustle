@@ -1,4 +1,5 @@
-//! Virus check for attachments before Rustle previews, saves or opens them. On
+//! Virus check for attachments before Rustle previews a PDF, saves or opens an
+//! attachment, or saves a whole mail. (Picture previews are not checked yet.) On
 //! Windows it asks the installed virus scanner (Windows Security or another one
 //! that plugs into AMSI). The EICAR test file is always caught, so the warning
 //! can be tried on any PC without real malware.
@@ -82,12 +83,11 @@ pub fn refuse_if_flagged(bytes: &[u8], name: &str) -> Result<(), Flagged> {
     }
 }
 
-/// Check every attachment of a whole mail, before the mail is written to disk.
+/// Check every file part of a whole mail (attachments, inline pictures, files in
+/// forwarded mails), before the mail is written to disk.
 pub fn refuse_if_any_attachment_flagged(raw: &[u8]) -> Result<(), Flagged> {
-    for att in rustle_protocol::mime::parse_body(raw).attachments {
-        if let Some(bytes) = rustle_protocol::mime::attachment_bytes(raw, att.index) {
-            refuse_if_flagged(&bytes, &att.filename)?;
-        }
+    for (name, bytes) in rustle_protocol::mime::every_file_part(raw) {
+        refuse_if_flagged(&bytes, &name)?;
     }
     Ok(())
 }
@@ -198,6 +198,40 @@ pub mod tests {
         raw.extend(eicar());
         raw.extend_from_slice(b"\r\n--b--\r\n");
         assert_eq!(refuse_if_any_attachment_flagged(&raw).unwrap_err().name, "x.pdf");
+    }
+
+    /// Review finding: an inline "picture" or a file inside a forwarded mail was
+    /// not checked before Save as .eml.
+    #[test]
+    fn hidden_parts_of_a_whole_mail_are_checked_too() {
+        let b64 = |b: &[u8]| {
+            const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for c in b.chunks(3) {
+                let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+                for i in 0..4 {
+                    out.push(if i <= c.len() { A[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+                }
+            }
+            out
+        };
+        let virus = b64(&eicar());
+        let inline = format!(
+            "From: a@b.c\r\nSubject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n<img src=cid:p>\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <p>\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\n{virus}\r\n--b--\r\n"
+        );
+        assert!(refuse_if_any_attachment_flagged(inline.as_bytes()).is_err(), "inline picture");
+
+        let inner = format!(
+            "From: c@d.e\r\nSubject: y\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"i\"\r\n\r\n--i\r\nContent-Type: text/plain\r\n\r\nsee file\r\n--i\r\nContent-Type: application/octet-stream; name=\"tool.exe\"\r\nContent-Disposition: attachment; filename=\"tool.exe\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{virus}\r\n--i--\r\n"
+        );
+        let outer = format!(
+            "From: a@b.c\r\nSubject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"o\"\r\n\r\n--o\r\nContent-Type: text/plain\r\n\r\nfwd\r\n--o\r\nContent-Type: message/rfc822; name=\"fwd.eml\"\r\nContent-Disposition: attachment; filename=\"fwd.eml\"\r\n\r\n{inner}\r\n--o--\r\n"
+        );
+        assert_eq!(
+            refuse_if_any_attachment_flagged(outer.as_bytes()).unwrap_err().name,
+            "tool.exe",
+            "file in a forwarded mail"
+        );
     }
 
     #[test]

@@ -131,10 +131,12 @@ impl MailView {
         let subject = self.state.store().message_summary(id).ok().flatten().map(|m| m.subject).unwrap_or_default();
         let dir = crate::attachments::download_dir().unwrap_or_default();
         let chosen = cx.prompt_for_new_path(&dir, Some(&eml_name(&subject)));
+        let span = self.attachment_span("save_eml", id, None);
         cx.spawn(async move |this, cx| {
             let result = match chosen.await {
                 Ok(Ok(Some(path))) => {
                     cx.background_spawn(async move {
+                        let _span = span.entered();
                         // A flagged attachment must not reach the disk inside the mail either.
                         crate::scan::refuse_if_any_attachment_flagged(&raw).map_err(std::io::Error::other)?;
                         std::fs::write(&path, &raw).map(|()| path)

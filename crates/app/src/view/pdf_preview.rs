@@ -21,6 +21,13 @@ pub(super) enum PdfView {
     Flagged(&'static str),
 }
 
+impl PdfView {
+    /// True when this slot still waits for the run that `flag` belongs to.
+    pub(super) fn waits_for(&self, flag: &Arc<std::sync::atomic::AtomicBool>) -> bool {
+        matches!(self, PdfView::Loading(c) if Arc::ptr_eq(&c.0, flag))
+    }
+}
+
 /// Why a PDF has no pages to show.
 enum Drawn {
     Failed(String),
@@ -60,7 +67,7 @@ impl MailView {
             let store = self.state.store().clone();
             let index = att.index;
             let name = att.filename.clone();
-            let span = self.attachment_span("pdf_preview", id, index);
+            let span = self.attachment_span("pdf_preview", id, Some(index));
             let job = move || {
                 // The pool runs a few jobs at a time and each loads its PDF only when it
                 // starts, so a mail with many big PDFs holds only a few in memory.
@@ -76,6 +83,9 @@ impl MailView {
                 if let crate::scan::Verdict::Flagged { by } = crate::scan::scan(&data, &name) {
                     return Err(Drawn::Flagged(by));
                 }
+                if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(Drawn::Failed("the preview was no longer needed".into()));
+                }
                 crate::pdf::preview(data, PDF_PAGE_W, &flag).map_err(Drawn::Failed)
             };
             let task = {
@@ -88,7 +98,7 @@ impl MailView {
                     // Only the run that is still wanted may fill the slot: a stopped one
                     // from an earlier visit to this mail must not replace a new one.
                     let Some(slot) = view.pdfs.get_mut(&(id, index)) else { return };
-                    if !matches!(slot, PdfView::Loading(c) if Arc::ptr_eq(&c.0, &mine)) {
+                    if !slot.waits_for(&mine) {
                         return;
                     }
                     *slot = match result {
@@ -237,8 +247,13 @@ impl MailView {
         true
     }
 
-    /// A span for work on attachment `index` of `message`, with its account and folder.
-    pub(super) fn attachment_span(&self, name: &'static str, message: MessageId, index: usize) -> tracing::Span {
+    /// A span for work on `message` (and its attachment `index`), with its account and folder.
+    pub(super) fn attachment_span(
+        &self,
+        name: &'static str,
+        message: MessageId,
+        index: Option<usize>,
+    ) -> tracing::Span {
         let folder = self.state.messages.iter().find(|m| m.id == message).map(|m| m.folder_id);
         let account = folder.and_then(|f| self.state.folder(f)).map(|f| f.account_id.0);
         tracing::info_span!(

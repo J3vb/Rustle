@@ -99,7 +99,9 @@ pub fn render_preview(data: Vec<u8>, width: f32) -> Result<PdfPreview, String> {
     let interpreter = InterpreterSettings::default();
     let settings = RenderSettings::default();
     let mut out = Vec::new();
-    for (ix, page) in pages.iter().enumerate() {
+    // Pages that are left out do not count towards the five, but only so many are
+    // tried: a file of thousands of empty slivers must not use up the time limit.
+    for (ix, page) in pages.iter().enumerate().take(MAX_PAGES * 4) {
         if out.len() == MAX_PAGES {
             break;
         }
@@ -112,6 +114,10 @@ pub fn render_preview(data: Vec<u8>, width: f32) -> Result<PdfPreview, String> {
             continue;
         }
         let scale = (width * 2.0 / w).min(4.0).min((MAX_PAGE_PIXELS / (w * h)).sqrt());
+        if w * scale < 1.0 || h * scale < 1.0 {
+            debug!(page = ix + 1, "PDF page left out: less than a pixel");
+            continue;
+        }
         let pixmap = render(
             page,
             &cache,

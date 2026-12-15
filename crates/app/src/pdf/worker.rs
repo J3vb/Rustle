@@ -128,6 +128,9 @@ pub fn run(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(RunError::Cancelled);
+    }
     let mut child = Stopper(cmd.spawn().map_err(|e| RunError::Start(e.to_string()))?);
     // The helper waits for its input, so it can do nothing before the limits are on.
     #[cfg(windows)]

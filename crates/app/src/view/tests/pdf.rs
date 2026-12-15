@@ -281,3 +281,18 @@ fn the_note_names_the_pages_that_are_shown() {
     assert_eq!(pages_shown(&shown(&[1, 3]), 3).as_deref(), Some("Pages 1 and 3"));
     assert_eq!(pages_shown(&shown(&[2]), 2).as_deref(), Some("Page 2"));
 }
+
+/// Review finding: a stopped preview from an earlier visit to a mail replaced the
+/// new one. Only the run a slot waits for may fill it.
+#[test]
+fn only_the_run_a_slot_waits_for_may_fill_it() {
+    let old = crate::pdf::worker::Cancel::new();
+    let old_flag = old.0.clone();
+    drop(old);
+    let new = crate::pdf::worker::Cancel::new();
+    let new_flag = new.0.clone();
+    let slot = PdfView::Loading(new);
+    assert!(!slot.waits_for(&old_flag), "the stopped run is turned away");
+    assert!(slot.waits_for(&new_flag));
+    assert!(!PdfView::Failed("x".into()).waits_for(&new_flag), "a finished slot takes nothing more");
+}
