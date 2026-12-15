@@ -1657,7 +1657,8 @@ impl MailState {
             return true;
         }
         if from_all_inboxes {
-            self.status = Status::Ok("That mail is too far down the list to open from here".into());
+            self.status =
+                Status::Ok("That mail is too old to open from the notice: it is further down this Inbox".into());
         }
         false
     }
