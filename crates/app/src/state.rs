@@ -301,9 +301,10 @@ impl MailState {
         info!("one inbox left: all inboxes closed");
         self.all_inboxes = false;
         self.selected_folder = self.inbox_ids().first().copied().or_else(|| self.default_folder());
-        self.opened.clear();
-        self.limit = MESSAGE_PAGE;
+        // A search on top keeps its list as it is.
         if self.search.is_none() {
+            self.opened.clear();
+            self.limit = MESSAGE_PAGE;
             self.clear_marks();
             self.selected_message = None;
         }
@@ -1609,10 +1610,9 @@ impl MailState {
                 self.limit = MESSAGE_PAGE;
                 self.reload_messages();
             }
-            // An older mail may not be on the list yet: a few more pages are loaded.
-            if self.find_row(message) {
-                return true;
-            }
+            // An older mail may not be on the list yet: a few more pages are loaded. Too far down,
+            // it does not open: All inboxes stays, the user did not ask to leave it.
+            return self.find_row(message);
         }
         self.select_folder(folder);
         if self.selected_folder != Some(folder) {
@@ -1624,19 +1624,21 @@ impl MailState {
     /// Select the row of `message`, loading a few more pages when it is not on the list yet.
     /// When it is not found, the list goes back to the size it had.
     fn find_row(&mut self, message: MessageId) -> bool {
+        if self.open_row(message) {
+            return true;
+        }
+        if !self.has_more {
+            return false;
+        }
+        // One read of ten pages more, not ten reads.
         let limit = self.limit;
-        for _ in 0..10 {
-            if self.open_row(message) {
-                return true;
-            }
-            if !self.show_more() {
-                break;
-            }
+        self.limit = limit.saturating_add(MESSAGE_PAGE * 10);
+        self.reload_messages();
+        if self.open_row(message) {
+            return true;
         }
-        if self.limit != limit {
-            self.limit = limit;
-            self.reload_messages();
-        }
+        self.limit = limit;
+        self.reload_messages();
         false
     }
 
