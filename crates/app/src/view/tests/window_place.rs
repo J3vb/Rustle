@@ -95,10 +95,13 @@ fn a_folder_list_save_that_failed_is_tried_again(cx: &mut TestAppContext) {
     view.update(cx, |v, _| _ = v.state.collapsed.folders.insert(huge.clone()));
     click(cx, "folder-toggle-INBOX");
     assert!(!saved_folder_list(&view, cx).collapsed.folder_closed("me@example.com", "INBOX"), "not saved");
-    // Once it fits again, the timer saves it without another click.
+    // The timer does not hammer the store with it...
+    view.update(cx, |v, _| v.save_layout_now());
+    assert!(!saved_folder_list(&view, cx).collapsed.folder_closed("me@example.com", "INBOX"));
+    // ...but once it fits again, closing the window saves it without another click.
     view.update(cx, |v, _| {
         v.state.collapsed.folders.remove(&huge);
-        v.save_layout_now();
+        v.save_before_closing();
     });
     assert!(saved_folder_list(&view, cx).collapsed.folder_closed("me@example.com", "INBOX"));
 }

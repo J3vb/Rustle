@@ -252,7 +252,7 @@ fn open_main(
         window.on_window_should_close(cx, move |_, cx| {
             // Not while a web view is being made: then the window closes right after.
             main.update(cx, |view, cx| {
-                view.save_layout_now();
+                view.save_before_closing();
                 view.close_readers(cx);
                 view.ready_to_close(cx)
             })

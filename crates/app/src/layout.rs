@@ -93,11 +93,20 @@ impl Layout {
         }
     }
 
+    /// Write the file. Fields this version does not know stay as they were (a newer
+    /// Rustle's, or an older arrangement that could not be moved into the store yet).
     pub fn save(&self, path: &Path) {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        match serde_json::to_string_pretty(self) {
+        let mut fields = match std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()) {
+            Some(serde_json::Value::Object(fields)) => fields,
+            _ => serde_json::Map::new(),
+        };
+        if let Ok(serde_json::Value::Object(ours)) = serde_json::to_value(self) {
+            fields.extend(ours);
+        }
+        match serde_json::to_string_pretty(&fields) {
             Ok(json) => match std::fs::write(path, json) {
                 Ok(()) => debug!(?self, "layout saved"),
                 Err(e) => warn!(error = %e, "could not save layout"),
@@ -168,6 +177,18 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         assert_eq!(Layout::load(&path), Layout::default());
         assert_eq!(Layout::load(&dir.path().join("missing.json")), Layout::default());
+    }
+
+    #[test]
+    fn fields_this_version_does_not_know_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layout.json");
+        std::fs::write(&path, r#"{"sidebar_w": 250.0, "from_a_newer_rustle": [1, 2]}"#).unwrap();
+        let l = Layout { sidebar_w: 300.0, ..Layout::load(&path) };
+        l.save(&path);
+        let text: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(text["from_a_newer_rustle"], serde_json::json!([1, 2]));
+        assert_eq!(Layout::load(&path), l);
     }
 
     #[test]

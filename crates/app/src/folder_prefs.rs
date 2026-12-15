@@ -36,60 +36,65 @@ pub struct FolderKey {
 }
 
 impl FolderPrefs {
-    /// What the store holds. When it holds nothing yet, take what an older
-    /// `layout.json` has and save it in the store. Once the store has it, the
-    /// file is written again without it (everything else in the file stays).
-    pub fn load(store: &Store, layout_file: Option<&Path>) -> Self {
-        let (old, clean_file) = match layout_file.map(Self::from_old_layout) {
-            None => (Self::default(), false),
-            Some(Some(old)) => (old, true),
-            Some(None) => {
-                warn!("layout.json has a folder list arrangement this version cannot read, left as it is");
-                (Self::default(), false)
-            }
-        };
-        let in_store = |old: Self| match old.save(store) {
-            Ok(()) => Some(old),
+    /// What the store holds, and whether it may be saved this session.
+    ///
+    /// When the store holds nothing yet, what an older `layout.json` kept goes into
+    /// the store, and once the store has it the file is written again without it
+    /// (everything else in the file stays). Without a layout file (demo mode, tests)
+    /// nothing is written. When the store cannot be read, the file's copy is used and
+    /// kept, and nothing is saved this session, so the stored copy is never overwritten.
+    pub fn load(store: &Store, layout_file: Option<&Path>) -> (Self, bool) {
+        let old = layout_file.map(Self::from_old_layout).unwrap_or_default();
+        let saved = |old: &Self| match old.save(store) {
+            Ok(()) => true,
             Err(e) => {
                 warn!(error = %e, "could not save the folder list arrangement");
-                None
+                false
             }
         };
         let prefs = match store.ui_state(NAME) {
             Ok(Some(json)) => match serde_json::from_str(&json) {
-                Ok(prefs) => Some(prefs),
+                Ok(prefs) => prefs,
                 Err(e) => {
                     // Only where it broke: the error text would quote addresses and folder names.
                     warn!(kind = ?e.classify(), line = e.line(), column = e.column(), "folder list arrangement unreadable");
-                    in_store(old.clone())
+                    // The file's copy replaces it; without one it stays until the next change.
+                    if old != Self::default() && layout_file.is_some() && !saved(&old) {
+                        return (old, false);
+                    }
+                    old
                 }
             },
-            Ok(None) if old == Self::default() => Some(old.clone()),
-            Ok(None) => in_store(old.clone()),
+            Ok(None) => {
+                if old != Self::default() && layout_file.is_some() && !saved(&old) {
+                    return (old, false);
+                }
+                old
+            }
             Err(e) => {
-                warn!(error = %e, "could not read the folder list arrangement");
-                None
+                warn!(error = %e, "could not read the folder list arrangement, not saving it this time");
+                return (old, false);
             }
         };
-        // Not in the store: use the file's copy for now and leave the file as it is.
-        let Some(prefs) = prefs else { return old };
-        if clean_file
-            && let Some(path) = layout_file
+        if let Some(path) = layout_file
             && remove_old_keys(path)
         {
             info!("moved the folder list arrangement out of layout.json into the encrypted store");
         }
-        prefs
+        (prefs, true)
     }
 
-    /// The arrangement an older `layout.json` kept (the default when it kept none),
-    /// or `None` when it kept one this version cannot read.
-    fn from_old_layout(path: &Path) -> Option<Self> {
-        let Ok(text) = std::fs::read_to_string(path) else { return Some(Self::default()) };
-        let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(&text) else { return Some(Self::default()) };
+    /// The arrangement an older `layout.json` kept, or the default. Rustle never wrote
+    /// another shape, so one it cannot read is of no use: it is dropped with the rest.
+    fn from_old_layout(path: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(path) else { return Self::default() };
+        let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(&text) else { return Self::default() };
         let kept: serde_json::Map<_, _> =
             fields.into_iter().filter(|(key, _)| OLD_KEYS.contains(&key.as_str())).collect();
-        serde_json::from_value(serde_json::Value::Object(kept)).ok()
+        serde_json::from_value(serde_json::Value::Object(kept)).unwrap_or_else(|e| {
+            warn!(kind = ?e.classify(), "the folder list arrangement in layout.json is unreadable, dropped");
+            Self::default()
+        })
     }
 
     /// Save in the store.
@@ -148,9 +153,9 @@ mod tests {
     #[test]
     fn saved_in_the_store_and_read_back() {
         let store = Store::open_in_memory().unwrap();
-        assert_eq!(FolderPrefs::load(&store, None), FolderPrefs::default());
+        assert_eq!(FolderPrefs::load(&store, None).0, FolderPrefs::default());
         arranged().save(&store).unwrap();
-        assert_eq!(FolderPrefs::load(&store, None), arranged());
+        assert_eq!(FolderPrefs::load(&store, None).0, arranged());
     }
 
     #[test]
@@ -166,11 +171,11 @@ mod tests {
         std::fs::write(&path, old.to_string()).unwrap();
         let store = Store::open_in_memory().unwrap();
 
-        assert_eq!(FolderPrefs::load(&store, Some(&path)), arranged());
+        assert_eq!(FolderPrefs::load(&store, Some(&path)).0, arranged());
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("example.com") && !text.contains("INBOX"), "{text}");
         assert_eq!(Layout::load(&path).sidebar_w, 300.0, "the rest of the layout stays");
-        assert_eq!(FolderPrefs::load(&store, Some(&path)), arranged(), "now from the store");
+        assert_eq!(FolderPrefs::load(&store, Some(&path)).0, arranged(), "now from the store");
     }
 
     #[test]
@@ -181,7 +186,7 @@ mod tests {
         std::fs::write(&path, old.to_string()).unwrap();
         let store = Store::open_in_memory().unwrap();
         arranged().save(&store).unwrap();
-        assert_eq!(FolderPrefs::load(&store, Some(&path)), arranged());
+        assert_eq!(FolderPrefs::load(&store, Some(&path)).0, arranged());
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("example.com"), "{text}");
         assert_eq!(Layout::load(&path).list_w, 500.0);
@@ -198,7 +203,7 @@ mod tests {
         });
         std::fs::write(&path, old.to_string()).unwrap();
         let store = Store::open_in_memory().unwrap();
-        assert_eq!(FolderPrefs::load(&store, Some(&path)).collapsed, arranged().collapsed);
+        assert_eq!(FolderPrefs::load(&store, Some(&path)).0.collapsed, arranged().collapsed);
         let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(kept, serde_json::json!({ "sidebar_w": 300.0, "columns": "from a newer or older Rustle" }));
     }
@@ -211,33 +216,30 @@ mod tests {
         std::fs::write(&path, old.to_string()).unwrap();
         let store = Store::open_in_memory().unwrap();
         assert!(store.set_ui_state(NAME, "{\"collapsed\": \"me@example.com\"}").unwrap());
-        let first = FolderPrefs::load(&store, Some(&path));
+        let first = FolderPrefs::load(&store, Some(&path)).0;
         assert_eq!((first.collapsed.clone(), first.order.clone()), (arranged().collapsed, arranged().order));
         assert!(!std::fs::read_to_string(&path).unwrap().contains("example.com"));
-        assert_eq!(FolderPrefs::load(&store, Some(&path)), first, "the next start reads it from the store");
+        assert_eq!(FolderPrefs::load(&store, Some(&path)).0, first, "the next start reads it from the store");
     }
 
     #[test]
-    fn a_broken_stored_value_is_repaired_even_without_a_file_copy() {
+    fn without_a_layout_file_nothing_is_written() {
         let store = Store::open_in_memory().unwrap();
         assert!(store.set_ui_state(NAME, "not json").unwrap());
-        assert_eq!(FolderPrefs::load(&store, None), FolderPrefs::default());
-        assert_eq!(
-            store.ui_state(NAME).unwrap().as_deref(),
-            Some(serde_json::to_string(&FolderPrefs::default()).unwrap().as_str())
-        );
+        assert_eq!(FolderPrefs::load(&store, None), (FolderPrefs::default(), true));
+        assert_eq!(store.ui_state(NAME).unwrap().as_deref(), Some("not json"), "left for the next change");
     }
 
     #[test]
-    fn an_old_arrangement_this_version_cannot_read_stays_in_the_file() {
+    fn an_old_arrangement_this_version_cannot_read_is_dropped_with_the_rest() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("layout.json");
-        let old = serde_json::json!({ "sidebar_w": 300.0, "order": "a shape from some other version" });
+        let old = serde_json::json!({ "sidebar_w": 300.0, "order": ["me@example.com"] });
         std::fs::write(&path, old.to_string()).unwrap();
         let store = Store::open_in_memory().unwrap();
-        assert_eq!(FolderPrefs::load(&store, Some(&path)), FolderPrefs::default());
+        assert_eq!(FolderPrefs::load(&store, Some(&path)), (FolderPrefs::default(), true));
         let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(kept, old, "nothing is thrown away");
+        assert_eq!(kept, serde_json::json!({ "sidebar_w": 300.0 }));
     }
 
     #[test]
@@ -246,7 +248,7 @@ mod tests {
         let path = dir.path().join("layout.json");
         std::fs::write(&path, "not json").unwrap();
         let store = Store::open_in_memory().unwrap();
-        assert_eq!(FolderPrefs::load(&store, Some(&path)), FolderPrefs::default());
+        assert_eq!(FolderPrefs::load(&store, Some(&path)).0, FolderPrefs::default());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
     }
 
@@ -257,7 +259,7 @@ mod tests {
         Layout { sidebar_w: 280.0, ..Layout::default() }.save(&path);
         let before = std::fs::read_to_string(&path).unwrap();
         let store = Store::open_in_memory().unwrap();
-        assert_eq!(FolderPrefs::load(&store, Some(&path)), FolderPrefs::default());
+        assert_eq!(FolderPrefs::load(&store, Some(&path)).0, FolderPrefs::default());
         assert_eq!(store.ui_state(NAME).unwrap(), None, "nothing stored");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "file untouched");
     }

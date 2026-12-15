@@ -111,8 +111,11 @@ pub(super) enum FolderListSave {
     #[default]
     Saved,
     Unsaved,
-    /// Like `Unsaved`, and the last try failed (already in the log).
+    /// Like `Unsaved`, and the last try failed (already in the log). Tried again
+    /// at the next change and before quitting, not on every tick.
     Failing,
+    /// The store could not be read at start: never overwrite what it holds.
+    Never,
 }
 
 impl MailView {
@@ -131,9 +134,11 @@ impl MailView {
 
     /// Save the folder list's arrangement in the store when it changed. Not without a
     /// layout file (demo mode, tests, the windows that show one mail): those remember
-    /// nothing. A failed save is logged once and tried again with the layout's timer.
+    /// nothing. A failed save is logged once.
     pub(super) fn save_folder_list(&mut self) {
-        if self.folder_list_save == FolderListSave::Saved || self.layout_file.0.is_none() {
+        if matches!(self.folder_list_save, FolderListSave::Saved | FolderListSave::Never)
+            || self.layout_file.0.is_none()
+        {
             return;
         }
         let prefs = FolderPrefs {

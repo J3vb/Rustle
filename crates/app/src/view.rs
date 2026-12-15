@@ -557,11 +557,12 @@ impl MailView {
             this.settings.calendar_mode = ev.0;
             this.settings_file.save(&this.settings);
         });
-        let (state, last_folder) = match only {
-            Some(message) => (MailState::single(store.clone(), message), None),
+        let (state, last_folder, can_save) = match only {
+            Some(message) => (MailState::single(store.clone(), message), None, false),
             None => {
-                let FolderPrefs { collapsed, order, last_folder } = FolderPrefs::load(&store, layout_file.0.as_deref());
-                (MailState::arranged(store.clone(), collapsed, order), last_folder)
+                let (FolderPrefs { collapsed, order, last_folder }, can_save) =
+                    FolderPrefs::load(&store, layout_file.0.as_deref());
+                (MailState::arranged(store.clone(), collapsed, order), last_folder, can_save)
             }
         };
         Self {
@@ -575,7 +576,7 @@ impl MailView {
             list_fit: columns::Fit::default(),
             layout_dirty: false,
             last_folder,
-            folder_list_save: Default::default(),
+            folder_list_save: if can_save { Default::default() } else { sidebar::FolderListSave::Never },
             list_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             form: None,
@@ -3782,7 +3783,7 @@ mod tests {
 
     /// The folder list's arrangement as the store holds it now.
     fn saved_folder_list(view: &Entity<MailView>, cx: &mut VisualTestContext) -> FolderPrefs {
-        view.read_with(cx, |v, _| FolderPrefs::load(v.state.store(), None))
+        view.read_with(cx, |v, _| FolderPrefs::load(v.state.store(), None).0)
     }
 
     fn open_with(

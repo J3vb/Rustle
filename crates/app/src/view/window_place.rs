@@ -18,10 +18,16 @@ impl MailView {
         .detach();
         // A move or a folder change just before quitting is not lost to the save timer.
         cx.on_app_quit(|view, _| {
-            view.save_layout_now();
+            view.save_before_closing();
             async {}
         })
         .detach();
+    }
+
+    /// Save everything, and try once more a folder list save that failed.
+    pub fn save_before_closing(&mut self) {
+        self.save_layout_now();
+        self.save_folder_list();
     }
 
     pub(super) fn window_moved(&mut self, place: Option<WindowPlace>) {
@@ -35,8 +41,8 @@ impl MailView {
     pub fn save_layout_now(&mut self) {
         if self.note_open_folder() {
             self.folder_list_changed();
+            self.save_folder_list();
         }
-        self.save_folder_list();
         if self.layout_dirty {
             self.layout_dirty = false;
             if let Some(path) = &self.layout_file.0 {
