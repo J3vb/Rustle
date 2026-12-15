@@ -35,6 +35,7 @@ mod selection;
 mod settings;
 mod settings_view;
 mod sidebar;
+mod snooze;
 mod state;
 mod textarea;
 mod theme;
