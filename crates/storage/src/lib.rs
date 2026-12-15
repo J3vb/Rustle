@@ -686,6 +686,12 @@ impl Store {
         Ok(())
     }
 
+    /// Forget pictures downloaded before `before` (Unix seconds), so the cache does not
+    /// grow forever. A mail opened later downloads its pictures again. Returns how many.
+    pub fn web_images_forget_before(&self, before: i64) -> Result<usize> {
+        Ok(self.conn().execute("DELETE FROM web_images WHERE fetched_at < ?1", params![before])?)
+    }
+
     /// A stored picture as (mime type, bytes). Bytes are empty for one that is not shown.
     pub fn web_image(&self, url: &str) -> Result<Option<(String, Vec<u8>)>> {
         Ok(self

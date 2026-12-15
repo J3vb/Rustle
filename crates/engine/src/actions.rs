@@ -23,6 +23,19 @@ pub struct SessionPool {
     backend: Arc<dyn MailBackend>,
     credentials: Arc<dyn CredentialSource>,
     idle: Mutex<HashMap<AccountId, Box<dyn MailSession>>>,
+    /// The connection of each account's last timed sync, kept for the next one.
+    /// Separate from `idle`, so a long sync never holds up a click.
+    sync_kept: Mutex<HashMap<AccountId, Box<dyn MailSession>>>,
+    /// Raised by `forget` (per account) and `close_all` (for all). A sync that ran
+    /// across one of those (sign-in, removal, closing) does not keep its connection.
+    sync_generation: Mutex<(u64, HashMap<AccountId, u64>)>,
+}
+
+/// What [`SessionPool::take_for_sync`] gives: the kept connection, and a ticket
+/// that says whether the connection may be kept again afterwards.
+pub(crate) struct SyncTicket {
+    pub session: Option<Box<dyn MailSession>>,
+    generation: (u64, u64),
 }
 
 /// Which flags to change. `None` leaves a flag as it is.
@@ -62,7 +75,14 @@ impl FlagChange {
 
 impl SessionPool {
     pub fn new(store: Store, backend: Arc<dyn MailBackend>, credentials: Arc<dyn CredentialSource>) -> Self {
-        Self { store, backend, credentials, idle: Mutex::new(HashMap::new()) }
+        Self {
+            store,
+            backend,
+            credentials,
+            idle: Mutex::new(HashMap::new()),
+            sync_kept: Mutex::new(HashMap::new()),
+            sync_generation: Mutex::new((0, HashMap::new())),
+        }
     }
 
     async fn checkout(&self, account: AccountId) -> Result<(Box<dyn MailSession>, bool), EngineError> {
@@ -114,18 +134,47 @@ impl SessionPool {
         }
     }
 
-    /// Drop the pooled connection of one account (after sign-in or removal).
+    /// Drop the pooled connections of one account (after sign-in or removal).
     pub async fn forget(&self, account: AccountId) {
-        if let Some(s) = self.idle.lock().await.remove(&account) {
+        *self.sync_generation.lock().await.1.entry(account).or_default() += 1;
+        let pooled = self.idle.lock().await.remove(&account);
+        let kept = self.sync_kept.lock().await.remove(&account);
+        for s in pooled.into_iter().chain(kept) {
             s.logout().await;
         }
     }
 
     /// Close every pooled connection.
     pub async fn close_all(&self) {
-        let sessions: Vec<_> = self.idle.lock().await.drain().map(|(_, s)| s).collect();
+        self.sync_generation.lock().await.0 += 1;
+        let mut sessions: Vec<_> = self.idle.lock().await.drain().map(|(_, s)| s).collect();
+        sessions.extend(self.sync_kept.lock().await.drain().map(|(_, s)| s));
         for s in sessions {
             s.logout().await;
+        }
+    }
+
+    /// The connection the account's last sync left, if any.
+    pub(crate) async fn take_for_sync(&self, account: AccountId) -> SyncTicket {
+        let generation = self.sync_generation_of(account).await;
+        SyncTicket { session: self.sync_kept.lock().await.remove(&account), generation }
+    }
+
+    async fn sync_generation_of(&self, account: AccountId) -> (u64, u64) {
+        let g = self.sync_generation.lock().await;
+        (g.0, g.1.get(&account).copied().unwrap_or(0))
+    }
+
+    /// Keep a sync's connection for the account's next sync.
+    pub(crate) async fn keep_for_sync(&self, account: AccountId, ticket: SyncTicket, session: Box<dyn MailSession>) {
+        // Signed in again, removed or closing while it synced: this connection is old news.
+        if self.sync_generation_of(account).await != ticket.generation || self.store.get_account(account).is_err() {
+            debug!(%account, "sync connection not kept");
+            session.logout().await;
+            return;
+        }
+        if let Some(old) = self.sync_kept.lock().await.insert(account, session) {
+            old.logout().await;
         }
     }
 
@@ -786,5 +835,34 @@ mod tests {
         let f = c.apply(Flags { flagged: true, ..Default::default() });
         assert!(f.seen && !f.flagged);
         assert_eq!(FlagChange::default().imap_lists(), (vec![], vec![]));
+    }
+
+    /// Review finding: a sync that ran across a new sign-in (or removal, or closing)
+    /// put its old connection back, and the next sync used it.
+    #[tokio::test]
+    async fn a_sync_connection_is_not_kept_across_sign_in_or_closing() {
+        use rustle_accounts::{MemorySecrets, OAuthClients, StoredCredentials, preset};
+        let store = Store::open_in_memory().unwrap();
+        let account = store.insert_account(&preset(Provider::Telenet, "me@telenet.be", "Me")).unwrap();
+        let server = crate::fake::FakeBackend::new();
+        let creds = Arc::new(StoredCredentials::new(Arc::new(MemorySecrets::default()), OAuthClients::default()));
+        let pool = SessionPool::new(store.clone(), Arc::new(server.clone()), creds);
+        let acc = store.get_account(account).unwrap();
+        let fresh =
+            || async { server.connect(&acc, &rustle_accounts::Credentials::Password("pw".into())).await.unwrap() };
+
+        let ticket = pool.take_for_sync(account).await;
+        pool.keep_for_sync(account, ticket, fresh().await).await;
+        assert!(pool.take_for_sync(account).await.session.is_some(), "kept when nothing happened");
+
+        let ticket = pool.take_for_sync(account).await;
+        pool.forget(account).await;
+        pool.keep_for_sync(account, ticket, fresh().await).await;
+        assert!(pool.take_for_sync(account).await.session.is_none(), "signed in again meanwhile");
+
+        let ticket = pool.take_for_sync(account).await;
+        pool.close_all().await;
+        pool.keep_for_sync(account, ticket, fresh().await).await;
+        assert!(pool.take_for_sync(account).await.session.is_none(), "closing meanwhile");
     }
 }
