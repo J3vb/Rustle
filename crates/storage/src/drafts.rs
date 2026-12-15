@@ -22,14 +22,15 @@ impl Store {
     pub fn save_draft(&self, id: Option<DraftId>, account: AccountId, content: &DraftContent) -> Result<DraftId> {
         let data = serde_json::to_string(content)
             .map_err(|e| StoreError::Corrupt { column: "drafts.data", value: e.to_string() })?;
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO drafts (id, account_id, data, updated_at) VALUES (?1, ?2, ?3, unixepoch())
-             ON CONFLICT (id) DO UPDATE SET
-                account_id = excluded.account_id, data = excluded.data, updated_at = excluded.updated_at",
-            params![id.map(|d| d.0), account.0, data],
-        )?;
-        let id = id.unwrap_or(DraftId(conn.last_insert_rowid()));
+        let id = self.durable(|conn| {
+            conn.execute(
+                "INSERT INTO drafts (id, account_id, data, updated_at) VALUES (?1, ?2, ?3, unixepoch())
+                 ON CONFLICT (id) DO UPDATE SET
+                    account_id = excluded.account_id, data = excluded.data, updated_at = excluded.updated_at",
+                params![id.map(|d| d.0), account.0, data],
+            )?;
+            Ok(id.unwrap_or(DraftId(conn.last_insert_rowid())))
+        })?;
         debug!(draft = id.0, "draft saved");
         Ok(id)
     }
