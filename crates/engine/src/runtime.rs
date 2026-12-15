@@ -353,9 +353,17 @@ pub struct EngineHandle {
 
 impl EngineHandle {
     pub fn send(&self, cmd: Command) {
-        if self.commands.try_send(cmd).is_err() {
+        self.offer(cmd);
+    }
+
+    /// Like [`Self::send`], and says if the engine took the command. `false`: it was
+    /// dropped (the engine stopped or is swamped).
+    pub fn offer(&self, cmd: Command) -> bool {
+        let taken = self.commands.try_send(cmd).is_ok();
+        if !taken {
             warn!("engine is not running; command dropped");
         }
+        taken
     }
 
     /// Stop the engine and wait for it to finish.
@@ -389,6 +397,9 @@ pub struct Engine {
     pub(crate) outbox_wake: tokio::sync::Notify,
     /// Held while a message is being sent, so closing the program can wait for it.
     pub(crate) outbox_busy: tokio::sync::Mutex<()>,
+    /// Read-held while a move or delete is at the mail server, so closing the program can
+    /// wait for it: cut off, the mail is gone here and comes back at the next sync.
+    relocating: Arc<tokio::sync::RwLock<()>>,
     /// The engine is closing: the outbox starts nothing new.
     pub(crate) stopping: std::sync::atomic::AtomicBool,
     /// When each Outlook account's calendars were last read in full, see [`outlook_calendar_due`].
@@ -432,6 +443,7 @@ impl Engine {
                     pool,
                     outbox_wake: tokio::sync::Notify::new(),
                     outbox_busy: tokio::sync::Mutex::new(()),
+                    relocating: Arc::new(tokio::sync::RwLock::new(())),
                     stopping: std::sync::atomic::AtomicBool::new(false),
                     outlook_calendar_at: Mutex::new(HashMap::new()),
                     watchers: Mutex::new(HashMap::new()),
@@ -497,8 +509,15 @@ impl Engine {
                     // A message that is going out right now gets time to finish:
                     // cut off, it would wait for the user at the next start.
                     self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
-                    if tokio::time::timeout(self.cfg.outbox.finish_on_close, self.outbox_busy.lock()).await.is_err() {
-                        warn!("closing while a message is still being sent");
+                    // The same for a move or delete that is at the mail server right now:
+                    // cut off, the mail is gone here and comes back at the next sync.
+                    // Both share one wait, so closing never takes longer than before.
+                    let finish = async {
+                        let _sent = self.outbox_busy.lock().await;
+                        let _moved = self.relocating.write().await;
+                    };
+                    if tokio::time::timeout(self.cfg.outbox.finish_on_close, finish).await.is_err() {
+                        warn!("closing while a message, a move or a delete is still on its way");
                     }
                     outbox.abort();
                     for (_, watch) in self.watchers.lock().unwrap().drain() {
@@ -624,8 +643,10 @@ impl Engine {
                 Command::Move { messages, to } => {
                     let account = self.cfg.store.folder(to).map(|f| f.account_id).ok();
                     let me = self.clone();
+                    let busy = self.relocating.clone().read_owned().await;
                     tokio::spawn(async move {
                         let result = me.pool.move_messages(&messages, to).await;
+                        drop(busy);
                         me.after_relocate(account, messages.len(), vec![to], result).await;
                     });
                 }
@@ -637,8 +658,10 @@ impl Engine {
                         .and_then(|a| self.folder_with_role(a, FolderRole::Trash))
                         .filter(|t| from.as_ref().is_none_or(|l| l.folder != *t));
                     let me = self.clone();
+                    let busy = self.relocating.clone().read_owned().await;
                     tokio::spawn(async move {
                         let result = me.pool.delete_messages(&messages).await;
+                        drop(busy);
                         me.after_relocate(account, messages.len(), trash.into_iter().collect(), result).await;
                     });
                 }
