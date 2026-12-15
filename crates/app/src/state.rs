@@ -2162,6 +2162,7 @@ mod tests {
         // A delete waits for the server: that mail must not come back meanwhile.
         let deleted = s.messages.iter().position(|m| m.folder_id == more[0]).unwrap();
         s.select_message(deleted);
+        assert!(s.delete_selected().is_empty(), "no Trash: it asks first");
         assert_eq!(s.delete_selected().len(), 1);
         store.remove_folder(more[1]).unwrap();
         let first = s.messages[0].id;
