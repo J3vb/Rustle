@@ -174,6 +174,8 @@ impl MailView {
     /// window; one that is being made at this moment is waited for, a fraction of a second.
     pub fn quit_app(&mut self, cx: &mut Context<Self>) {
         self.quit_wanted = true;
+        // A delete that still waits for an undo goes to the engine before it stops.
+        self.send_held_delete();
         self.quit_if_ready(cx);
     }
 
@@ -218,6 +220,7 @@ impl MailView {
     /// The app is about to stop, or this window is about to close: the one-mail windows
     /// close first, and every web view is let go before the window it sits in.
     pub fn before_quit(&mut self, cx: &mut Context<Self>) {
+        self.send_held_delete();
         self.close_readers(cx);
         self.let_go_of_web(cx);
     }
@@ -294,6 +297,7 @@ impl MailView {
         if self.reader_is_done() && self.ready_to_close(cx) {
             window.remove_window();
         }
+        self.state.settle_delete_question();
         let trouble = match &self.state.status {
             Status::Error(text) => Some(text.clone()),
             _ => None,
@@ -306,7 +310,9 @@ impl MailView {
             .id("reader")
             .role(gpui::Role::Document)
             .aria_label(name)
-            .key_context("MailView")
+            .key_context(self.key_context())
+            .on_action(cx.listener(Self::answer_delete_yes))
+            .on_action(cx.listener(Self::answer_delete_no))
             .track_focus(&self.focus)
             .debug_selector(|| "reader".into())
             .on_action(cx.listener(Self::toggle_read))
@@ -353,6 +359,7 @@ impl MailView {
             .children(self.render_pdf_big(f32::from(window.viewport_size().width), cx))
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
             .children(self.render_link_warning(cx))
+            .children(self.render_delete_question(cx))
             .children(self.render_unsubscribe_card(cx))
             .into_any_element()
     }

@@ -151,9 +151,10 @@ fn in_the_narrowest_window_more_opens_everything_that_can_be_done(cx: &mut TestA
     // The buttons that stay do their work.
     let next = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
     click(cx, "delete");
-    click(cx, "delete");
+    click(cx, "delete-question-yes");
+    undo_time_passes(cx);
     let sent = moves_and_deletes(&rec);
-    assert_eq!(sent, vec![Command::Delete(vec![next])], "this account has no Trash: the second click deletes");
+    assert_eq!(sent, vec![Command::Delete(vec![next])], "this account has no Trash: it asks first");
 }
 
 #[gpui::test]
@@ -258,7 +259,8 @@ fn in_a_tiny_window_the_folded_row_wraps_and_no_button_is_out_of_reach(cx: &mut 
 
     let id = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
     click(cx, "delete");
-    click(cx, "delete");
+    click(cx, "delete-question-yes");
+    undo_time_passes(cx);
     assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![id])], "and the button on that line works");
 }
 
