@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, info_span, warn};
 
+use super::wire::Rights;
 use super::{MAX_BYTES, PdfPreview, render_preview, wire};
 
 /// The argument that starts Rustle as a PDF helper.
@@ -30,10 +31,10 @@ pub const AT_ONCE: usize = 2;
 
 /// The helper's side. Returns the process exit code.
 pub fn run_worker() -> i32 {
-    let sandboxed = drop_rights();
+    let rights = drop_rights();
     let mut input = Vec::new();
     let read = std::io::stdin().lock().take((MAX_BYTES + 5) as u64).read_to_end(&mut input);
-    let result = if cfg!(windows) && !sandboxed {
+    let result = if cfg!(windows) && rights == Rights::Full {
         // Never read an untrusted PDF with the user's full rights.
         Err("could not lock down the PDF reader".into())
     } else {
@@ -45,7 +46,7 @@ pub fn run_worker() -> i32 {
             Err(e) => Err(format!("could not read the request: {e}")),
         }
     };
-    let reply = wire::encode_reply(sandboxed, &result);
+    let reply = wire::encode_reply(rights, &result);
     let mut out = std::io::stdout().lock();
     match out.write_all(&reply).and_then(|_| out.flush()) {
         Ok(()) => 0,
@@ -54,14 +55,14 @@ pub fn run_worker() -> i32 {
 }
 
 /// Lower this process's rights before it reads anything from the PDF.
-fn drop_rights() -> bool {
+fn drop_rights() -> Rights {
     #[cfg(windows)]
     {
         super::sandbox::lower_own_rights()
     }
     #[cfg(not(windows))]
     {
-        false
+        Rights::Full
     }
 }
 
@@ -98,18 +99,28 @@ pub fn preview_isolated(data: Vec<u8>, width: f32, cancel: &AtomicBool) -> Resul
     let _span = info_span!("pdf_helper", bytes = data.len()).entered();
     let exe = std::env::current_exe().map_err(|e| format!("could not find Rustle itself ({e})"))?;
     let cmd = HelperCmd { program: exe, args: vec![WORKER_ARG.to_string()] };
-    let out = run(&cmd, wire::encode_request(width, data), TIME_LIMIT, MAX_REPLY, cancel).map_err(|e| {
-        if e != RunError::Cancelled {
-            warn!(error = %e, "PDF helper failed");
-        }
-        e.to_string()
-    })?;
+    let (out, contained) =
+        run_with(&cmd, wire::encode_request(width, data), TIME_LIMIT, MAX_REPLY, cancel).map_err(|e| {
+            if e != RunError::Cancelled {
+                warn!(error = %e, "PDF helper failed");
+            }
+            e.to_string()
+        })?;
     let reply = wire::decode_reply(&out)?;
-    if cfg!(windows) && !reply.sandboxed {
-        warn!("the PDF helper could not lower its rights; preview refused");
+    // A helper started in the sandbox must say it is in it: anything less means
+    // the locks did not hold, and its pages are not trusted.
+    let needed = if contained {
+        Rights::Contained
+    } else if cfg!(windows) {
+        Rights::Low
+    } else {
+        Rights::Full
+    };
+    if reply.rights < needed {
+        warn!(rights = ?reply.rights, ?needed, "the PDF helper is not locked down; preview refused");
         return Err("could not lock down the PDF reader".into());
     }
-    debug!(sandboxed = reply.sandboxed, "PDF helper answered");
+    debug!(rights = ?reply.rights, "PDF helper answered");
     reply.result
 }
 
@@ -124,6 +135,7 @@ struct Running {
     stdin: Box<dyn Write + Send>,
     stdout: Box<dyn Read + Send>,
     process: Proc,
+    contained: bool,
 }
 
 /// The helper process; stopped when dropped while it still runs.
@@ -146,13 +158,20 @@ fn start(cmd: &HelperCmd) -> std::io::Result<Running> {
         .spawn()?;
     let stdin = Box::new(child.stdin.take().expect("piped"));
     let stdout = Box::new(child.stdout.take().expect("piped"));
-    Ok(Running { stdin, stdout, process: Proc(child) })
+    Ok(Running { stdin, stdout, process: Proc(child), contained: false })
 }
 
 #[cfg(windows)]
 fn start(cmd: &HelperCmd) -> std::io::Result<Running> {
-    let (process, stdin, stdout) = super::sandbox::spawn_confined(&cmd.program, &cmd.args, MEMORY_LIMIT)?;
-    Ok(Running { stdin: Box::new(stdin), stdout: Box::new(stdout), process: Proc(process) })
+    // Without the container the helper still runs at low integrity in its job;
+    // the log says so, and the reply check then asks for that much.
+    let container = super::app_container::Container::for_program(&cmd.program)
+        .inspect_err(|e| warn!(error = %e, "no AppContainer for the PDF reader; it runs at low integrity only"))
+        .ok();
+    let (process, stdin, stdout) =
+        super::sandbox::spawn_confined(&cmd.program, &cmd.args, MEMORY_LIMIT, container.as_ref())?;
+    let contained = process.contained;
+    Ok(Running { stdin: Box::new(stdin), stdout: Box::new(stdout), process: Proc(process), contained })
 }
 
 impl Proc {
@@ -190,6 +209,7 @@ impl Drop for Proc {
 
 /// Run a helper: give it `input`, wait at most `limit`, read at most `max_out` bytes.
 /// The helper is stopped on every way out.
+#[cfg(test)]
 pub fn run(
     cmd: &HelperCmd,
     input: Vec<u8>,
@@ -197,10 +217,21 @@ pub fn run(
     max_out: usize,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, RunError> {
+    run_with(cmd, input, limit, max_out, cancel).map(|(out, _)| out)
+}
+
+/// [`run`], and whether the helper was started in the AppContainer.
+fn run_with(
+    cmd: &HelperCmd,
+    input: Vec<u8>,
+    limit: Duration,
+    max_out: usize,
+    cancel: &AtomicBool,
+) -> Result<(Vec<u8>, bool), RunError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(RunError::Cancelled);
     }
-    let Running { mut stdin, mut stdout, process: mut child } =
+    let Running { mut stdin, mut stdout, process: mut child, contained } =
         start(cmd).map_err(|e| RunError::Start(e.to_string()))?;
 
     // Not joined: the helper may stop before reading it all (that shows in its
@@ -264,7 +295,7 @@ pub fn run(
     if !ended_well {
         return Err(RunError::Crashed);
     }
-    Ok(out)
+    Ok((out, contained))
 }
 
 /// Set on drop: the reading pane holds one per PDF it waits for, so closing the
@@ -379,6 +410,7 @@ mod tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
+    use std::process::{Command, Stdio};
 
     static NO: AtomicBool = AtomicBool::new(false);
 
@@ -409,5 +441,86 @@ mod windows_tests {
     fn a_missing_helper_is_a_start_error() {
         let err = run(&system("no-such-rustle.exe", &[]), Vec::new(), Duration::from_secs(1), 100, &NO).unwrap_err();
         assert!(matches!(err, RunError::Start(_)), "{err:?}");
+    }
+
+    /// Run `cmd` in the AppContainer and its job; returns what it wrote.
+    fn contained(cmd: &HelperCmd) -> Vec<u8> {
+        let container = crate::pdf::app_container::Container::for_program(&cmd.program).unwrap();
+        let (process, stdin, mut stdout) =
+            crate::pdf::sandbox::spawn_confined(&cmd.program, &cmd.args, MEMORY_LIMIT, Some(&container)).unwrap();
+        assert!(process.contained);
+        drop(stdin);
+        let mut out = Vec::new();
+        stdout.read_to_end(&mut out).unwrap();
+        let start = Instant::now();
+        while process.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(20), "the program did not end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        out
+    }
+
+    /// Rustle's own exe, built next to this test's folder by `cargo test`.
+    fn rustle_exe() -> PathBuf {
+        let test = std::env::current_exe().unwrap();
+        test.parent().unwrap().parent().unwrap().join("rustle.exe")
+    }
+
+    /// Security: the real helper runs in the AppContainer, says so, and still draws.
+    #[test]
+    fn the_real_helper_draws_inside_the_app_container() {
+        let cmd = HelperCmd { program: rustle_exe(), args: vec![WORKER_ARG.to_string()] };
+        let input = wire::encode_request(320.0, crate::pdf::tests::sample_pdf());
+        let (out, contained) = run_with(&cmd, input, TIME_LIMIT, MAX_REPLY, &NO).unwrap();
+        assert!(contained, "started in the container");
+        let reply = wire::decode_reply(&out).unwrap();
+        assert_eq!(reply.rights, Rights::Contained);
+        assert_eq!(reply.result.unwrap().total_pages, 2);
+    }
+
+    /// Security: a program in the container cannot read a file in the user's folders.
+    #[test]
+    fn a_contained_program_cannot_read_the_users_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "the-secret-words\r\n").unwrap();
+        let path = secret.to_string_lossy().to_string();
+        assert!(!path.contains(' '), "the runner's temp folder has no spaces: {path}");
+        let mine = {
+            let _starting = crate::spawn::lock();
+            Command::new(system("findstr.exe", &[]).program).args(["secret", &path]).output().unwrap()
+        };
+        assert!(String::from_utf8_lossy(&mine.stdout).contains("the-secret-words"), "Rustle itself can read it");
+        let out = contained(&system("findstr.exe", &["secret", &path]));
+        assert!(!String::from_utf8_lossy(&out).contains("the-secret-words"), "the container read the file");
+    }
+
+    /// Security: a program in the container cannot reach a port on this PC.
+    #[test]
+    fn a_contained_program_cannot_use_the_network() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port());
+        let curl = system("curl.exe", &["-s", "-m", "3", &url]);
+        contained(&curl);
+        assert!(listener.accept().is_err(), "the container reached the port");
+        // The same program outside the container does connect, so the check works.
+        let mut outside = {
+            let _starting = crate::spawn::lock();
+            Command::new(&curl.program).args(&curl.args).stdout(Stdio::null()).spawn().unwrap()
+        };
+        let start = Instant::now();
+        let connected = loop {
+            if listener.accept().is_ok() {
+                break true;
+            }
+            if start.elapsed() > Duration::from_secs(10) {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = outside.kill();
+        let _ = outside.wait();
+        assert!(connected, "curl outside the container should reach the port");
     }
 }

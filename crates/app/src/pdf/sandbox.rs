@@ -1,10 +1,8 @@
 //! Windows locks for the PDF helper: it starts with only its two pipe handles, in
-//! a job object (memory cap, no child processes, no clipboard or desktop, killed
-//! with Rustle), and drops itself to low integrity, so it cannot write to the
-//! user's files or send input to other windows. Known limit: it can still read
-//! what the user can read and open network connections (an AppContainer would
-//! stop that); it has no code that does either, so only an exploit of the PDF
-//! reader, which is memory-safe Rust, could. The mail database is encrypted.
+//! an AppContainer with no capabilities (no user files, no network; see
+//! `app_container.rs`), in a job object (memory cap, no child processes, no
+//! clipboard or desktop, killed with Rustle), and at low integrity, so it cannot
+//! write to the user's files or send input to other windows either.
 
 use std::fs::File;
 use std::os::windows::io::FromRawHandle;
@@ -15,8 +13,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows::Win32::Security::{
-    GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, PSID, SID_AND_ATTRIBUTES,
-    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+    GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, PSID, SECURITY_CAPABILITIES,
+    SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TokenIntegrityLevel,
 };
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
 use windows::Win32::System::JobObjects::{
@@ -33,10 +32,14 @@ use windows::Win32::System::SystemServices::{SE_GROUP_INTEGRITY, SECURITY_MANDAT
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
     GetCurrentProcess, GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_FORCEOFFFEEDBACK,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    PROCESS_INFORMATION, ResumeThread, STARTF_FORCEOFFFEEDBACK, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+
+use super::app_container::Container;
+use super::wire::Rights;
 
 /// A job the helper runs in. Closing it (on drop) stops the helper.
 pub struct Job(HANDLE);
@@ -107,6 +110,8 @@ impl Drop for Owned {
 pub struct Confined {
     process: Owned,
     _job: Job,
+    /// Started in the AppContainer.
+    pub contained: bool,
 }
 
 impl Confined {
@@ -136,9 +141,15 @@ impl Confined {
 }
 
 /// Start `program` suspended with only its two pipe ends (none of Rustle's other
-/// handles), put it in its job, then let it run. Returns the process, the pipe
-/// to its stdin and the pipe from its stdout. It has no stderr.
-pub fn spawn_confined(program: &Path, args: &[String], memory_limit: usize) -> std::io::Result<(Confined, File, File)> {
+/// handles), in `container` when given, put it in its job, then let it run.
+/// Returns the process, the pipe to its stdin and the pipe from its stdout. It
+/// has no stderr.
+pub fn spawn_confined(
+    program: &Path,
+    args: &[String],
+    memory_limit: usize,
+    container: Option<&Container>,
+) -> std::io::Result<(Confined, File, File)> {
     // SAFETY: every handle made here is owned by an `Owned` or a `File` right away,
     // so each is closed once on every way out; the attribute list buffer and the
     // handle array outlive CreateProcessW.
@@ -156,12 +167,14 @@ pub fn spawn_confined(program: &Path, args: &[String], memory_limit: usize) -> s
         SetHandleInformation(in_read.0, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)?;
         SetHandleInformation(out_write.0, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)?;
 
+        let count = if container.is_some() { 2 } else { 1 };
         let mut size = 0usize;
-        let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
+        let _ = InitializeProcThreadAttributeList(None, count, None, &mut size);
         let mut buffer = vec![0u64; size.div_ceil(8)];
         let list = LPPROC_THREAD_ATTRIBUTE_LIST(buffer.as_mut_ptr().cast());
-        InitializeProcThreadAttributeList(Some(list), 1, None, &mut size)?;
+        InitializeProcThreadAttributeList(Some(list), count, None, &mut size)?;
         let handles = [in_read.0, out_write.0];
+        let capabilities = container.map(Container::capabilities);
         let made = UpdateProcThreadAttribute(
             list,
             0,
@@ -171,6 +184,18 @@ pub fn spawn_confined(program: &Path, args: &[String], memory_limit: usize) -> s
             None,
             None,
         )
+        .and_then(|_| match &capabilities {
+            Some(c) => UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                Some((c as *const SECURITY_CAPABILITIES).cast()),
+                size_of::<SECURITY_CAPABILITIES>(),
+                None,
+                None,
+            ),
+            None => Ok(()),
+        })
         .and_then(|_| {
             let mut info = STARTUPINFOEXW::default();
             info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
@@ -212,7 +237,7 @@ pub fn spawn_confined(program: &Path, args: &[String], memory_limit: usize) -> s
             let _ = TerminateProcess(process.0, 1);
             return Err(e);
         }
-        Ok((Confined { process, _job: job }, to_child, from_child))
+        Ok((Confined { process, _job: job, contained: container.is_some() }, to_child, from_child))
     }
 }
 
@@ -227,14 +252,19 @@ fn command_line(program: &Path, args: &[String]) -> String {
     line
 }
 
-/// Lower this process to low integrity. Returns true only when Windows confirms it.
-pub fn lower_own_rights() -> bool {
+/// Lower this process to low integrity (an AppContainer already is). Returns how
+/// locked down Windows says it is; [`Rights::Full`] when it could not lower itself.
+pub fn lower_own_rights() -> Rights {
     // SAFETY: no error box may block a crashed helper; the flags are plain bits.
     unsafe {
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     }
-    // A failure shows in the reply's flag; the helper has nowhere to log.
-    set_low_integrity().is_ok() && integrity_rid() == Some(SECURITY_MANDATORY_LOW_RID as u32)
+    let low = |rid: Option<u32>| rid.is_some_and(|r| r <= SECURITY_MANDATORY_LOW_RID as u32);
+    // A failure shows in the reply; the helper has nowhere to log.
+    if !low(integrity_rid()) && (set_low_integrity().is_err() || !low(integrity_rid())) {
+        return Rights::Full;
+    }
+    if super::app_container::inside() { Rights::Contained } else { Rights::Low }
 }
 
 fn set_low_integrity() -> windows::core::Result<()> {

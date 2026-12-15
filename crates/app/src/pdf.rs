@@ -4,6 +4,8 @@
 //! virus check (see `crate::scan`).
 
 #[cfg(windows)]
+mod app_container;
+#[cfg(windows)]
 mod sandbox;
 mod wire;
 pub mod worker;

@@ -29,10 +29,22 @@ pub fn decode_request(mut bytes: Vec<u8>) -> Result<(f32, Vec<u8>), String> {
     Ok((width, bytes))
 }
 
-/// What the helper says back. `sandboxed` tells whether it dropped its rights first.
-pub fn encode_reply(sandboxed: bool, result: &Result<PdfPreview, String>) -> Vec<u8> {
+/// How locked down the helper was when it read the PDF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Rights {
+    /// The user's own rights (only outside Windows).
+    Full = 0,
+    /// Low integrity: cannot write the user's files.
+    Low = 1,
+    /// Low integrity in an AppContainer with no capabilities: cannot read the
+    /// user's files or use the network either.
+    Contained = 2,
+}
+
+/// What the helper says back, with how locked down it was.
+pub fn encode_reply(rights: Rights, result: &Result<PdfPreview, String>) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
-    out.push(sandboxed as u8);
+    out.push(rights as u8);
     match result {
         Ok(p) => {
             out.push(0);
@@ -56,9 +68,9 @@ pub fn encode_reply(sandboxed: bool, result: &Result<PdfPreview, String>) -> Vec
     out
 }
 
-/// A decoded reply: whether the helper ran with low rights, and what it drew.
+/// A decoded reply: how locked down the helper was, and what it drew.
 pub struct Reply {
-    pub sandboxed: bool,
+    pub rights: Rights,
     pub result: Result<PdfPreview, String>,
 }
 
@@ -69,9 +81,10 @@ pub fn decode_reply(bytes: &[u8]) -> Result<Reply, String> {
     if r.take(MAGIC.len())? != MAGIC {
         return Err("the PDF helper sent something unexpected".into());
     }
-    let sandboxed = match r.u8()? {
-        0 => false,
-        1 => true,
+    let rights = match r.u8()? {
+        0 => Rights::Full,
+        1 => Rights::Low,
+        2 => Rights::Contained,
         _ => return Err("bad reply".into()),
     };
     let result = match r.u8()? {
@@ -90,7 +103,7 @@ pub fn decode_reply(bytes: &[u8]) -> Result<Reply, String> {
     if r.at != bytes.len() {
         return Err("bad reply: extra bytes".into());
     }
-    Ok(Reply { sandboxed, result })
+    Ok(Reply { rights, result })
 }
 
 fn read_pages(r: &mut Reader) -> Result<PdfPreview, String> {
@@ -166,8 +179,8 @@ mod tests {
     #[test]
     fn a_drawn_pdf_goes_through() {
         let preview = render_preview(sample_pdf(), 340.0);
-        let reply = decode_reply(&encode_reply(true, &preview)).unwrap();
-        assert!(reply.sandboxed);
+        let reply = decode_reply(&encode_reply(Rights::Contained, &preview)).unwrap();
+        assert_eq!(reply.rights, Rights::Contained);
         let p = reply.result.unwrap();
         assert_eq!((p.total_pages, p.pages.len()), (2, 2));
         assert_eq!(p.pages[1].number, 2);
@@ -176,10 +189,10 @@ mod tests {
 
     #[test]
     fn a_reason_goes_through_without_control_characters() {
-        let reply = decode_reply(&encode_reply(false, &Err("not a PDF\u{1b}[2J".into()))).unwrap();
-        assert!(!reply.sandboxed);
+        let reply = decode_reply(&encode_reply(Rights::Full, &Err("not a PDF\u{1b}[2J".into()))).unwrap();
+        assert_eq!(reply.rights, Rights::Full);
         assert_eq!(reply.result.err().unwrap(), "not a PDF[2J");
-        let reply = decode_reply(&encode_reply(false, &Err("safe\u{202E}fdp.exe".into()))).unwrap();
+        let reply = decode_reply(&encode_reply(Rights::Low, &Err("safe\u{202E}fdp.exe".into()))).unwrap();
         assert_eq!(reply.result.err().unwrap(), "safefdp.exe", "no direction marks");
     }
 
@@ -187,13 +200,16 @@ mod tests {
     /// Rustle read past the end, take a huge picture or more pages than asked.
     #[test]
     fn a_bad_reply_is_refused() {
-        let good = encode_reply(true, &render_preview(sample_pdf(), 340.0));
+        let good = encode_reply(Rights::Low, &render_preview(sample_pdf(), 340.0));
         for cut in [0, 3, 6, 7, 15, 40, good.len() - 1] {
             assert!(decode_reply(&good[..cut]).is_err(), "cut at {cut}");
         }
         let mut extra = good.clone();
         extra.push(0);
         assert!(decode_reply(&extra).is_err(), "extra bytes");
+        let mut rights = good.clone();
+        rights[MAGIC.len()] = 3;
+        assert!(decode_reply(&rights).is_err(), "unknown rights");
 
         let mut too_many = MAGIC.to_vec();
         too_many.extend_from_slice(&[1, 0]);
@@ -226,6 +242,6 @@ mod tests {
         png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
         let preview =
             PdfPreview { pages: vec![PdfPage { png, width: 640.0, height: 640.0, number: 1 }], total_pages: 1 };
-        assert!(decode_reply(&encode_reply(true, &Ok(preview))).is_err());
+        assert!(decode_reply(&encode_reply(Rights::Low, &Ok(preview))).is_err());
     }
 }
