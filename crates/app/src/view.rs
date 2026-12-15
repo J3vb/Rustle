@@ -1785,16 +1785,18 @@ impl MailView {
 
     fn next_folder(&mut self, _: &NextFolder, _: &mut Window, cx: &mut Context<Self>) {
         // A folder key leaves the search, also one still waiting for a pause in typing.
-        self.state.move_folder(1);
+        if self.state.move_folder(1) {
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
         self.clear_search_box(cx);
-        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }
 
     fn prev_folder(&mut self, _: &PrevFolder, _: &mut Window, cx: &mut Context<Self>) {
-        self.state.move_folder(-1);
+        if self.state.move_folder(-1) {
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
         self.clear_search_box(cx);
-        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }
 
@@ -2028,8 +2030,7 @@ impl MailView {
                         "messages",
                         rows,
                         cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
-                            let labels = (this.state.all_inboxes && this.state.search.is_none())
-                                .then(|| this.state.account_labels());
+                            let labels = this.state.all_inboxes.then(|| this.state.account_labels());
                             range
                                 .map(|ix| {
                                     // The row after the last message offers more mail.
@@ -2056,7 +2057,15 @@ impl MailView {
                                         ids,
                                     };
                                     let folder = if this.state.search.is_some() {
-                                        this.state.folder(m.folder_id).map(|f| f.display_name())
+                                        // On top of All inboxes every Inbox has the same name: the account tells them apart.
+                                        this.state.folder(m.folder_id).map(|f| {
+                                            match labels.as_ref().and_then(|l| l.get(&m.folder_id)) {
+                                                Some(account) if f.role == Some(FolderRole::Inbox) => {
+                                                    format!("{} · {account}", f.display_name())
+                                                }
+                                                _ => f.display_name(),
+                                            }
+                                        })
                                     } else if this.state.all_inboxes {
                                         labels.as_ref().and_then(|l| l.get(&m.folder_id).cloned())
                                     } else {

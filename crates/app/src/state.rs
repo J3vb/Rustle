@@ -1618,7 +1618,7 @@ impl MailState {
                 if self.all_inboxes && self.inbox_ids().contains(&folder) {
                     // All inboxes holds that Inbox already: only a search on top goes.
                     self.end_search_on_all_inboxes();
-                } else {
+                } else if self.folder(folder).is_some() {
                     self.select_folder(folder);
                 }
                 self.status = Status::Ok("That mail was moved or deleted".into());
@@ -1634,8 +1634,8 @@ impl MailState {
         if from_all_inboxes {
             self.end_search_on_all_inboxes();
             // An older mail may not be on the list yet: a few more pages are loaded. Too far down,
-            // it opens in its own Inbox below.
-            if self.find_row(message) {
+            // it opens in its own Inbox below (which reads its list anyway).
+            if self.find_row(message, false) {
                 return true;
             }
         }
@@ -1647,7 +1647,7 @@ impl MailState {
             return self.open_row(message);
         }
         // Too far down in All inboxes: its own Inbox looks further too.
-        if self.find_row(message) {
+        if self.find_row(message, true) {
             return true;
         }
         self.status = Status::Ok("That mail is too far down the list to open from here".into());
@@ -1666,8 +1666,9 @@ impl MailState {
     }
 
     /// Select the row of `message`, loading a few more pages when it is not on the list yet.
-    /// When it is not found, the list goes back to the size it had.
-    fn find_row(&mut self, message: MessageId) -> bool {
+    /// When it is not found, the list goes back to the size it had; `restore` reads it again
+    /// (not needed when another list is read next).
+    fn find_row(&mut self, message: MessageId, restore: bool) -> bool {
         if self.open_row(message) {
             return true;
         }
@@ -1688,7 +1689,9 @@ impl MailState {
             "mail not on the list, also not ten pages further"
         );
         self.limit = limit;
-        self.reload_messages();
+        if restore {
+            self.reload_messages();
+        }
         false
     }
 
