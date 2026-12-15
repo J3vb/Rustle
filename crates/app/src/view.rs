@@ -45,9 +45,7 @@ use crate::theme::{Theme, scaled};
 
 mod account_edits;
 mod actions;
-use pdf_preview::PdfView;
-#[cfg(test)]
-use pdf_preview::{PDF_PAGE_W, PDF_THUMB_W, PdfShown};
+mod away;
 mod columns_row;
 mod compose_window;
 mod delete;
@@ -59,9 +57,13 @@ mod message_row;
 mod outbox;
 mod pdf_big;
 mod pdf_preview;
+use pdf_preview::PdfView;
+#[cfg(test)]
+use pdf_preview::{PDF_PAGE_W, PDF_THUMB_W, PdfShown};
 mod picture_check;
 mod quick_filter;
 mod reader;
+mod save_as;
 pub use reader::{quit_from_anywhere, set_main_window};
 mod reminders;
 mod safe_link;
@@ -73,6 +75,7 @@ mod web;
 mod window_place;
 mod zoom;
 
+pub use away::Locked;
 use message_row::{MEMBER_STEP, message_row};
 pub use web::WebMaker;
 
@@ -500,6 +503,8 @@ pub struct MailView {
     _folder_dialog_sub: Option<Subscription>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
+    /// Lock when away (main window only).
+    away: away::AwayWatch,
     password_dialog: Option<Entity<PasswordDialog>>,
     _password_dialog_sub: Option<Subscription>,
     /// The newest mail of each "new mail" notice still worth a click, by the notice's tag.
@@ -559,6 +564,8 @@ impl MailView {
     ) -> Self {
         if only.is_none() {
             Self::start_background_work(&engine, cx);
+        } else {
+            Self::follow_main_lock(cx);
         }
         let layout = layout_file.0.as_deref().map(Layout::load).unwrap_or_default();
         let search = cx.new(|cx| TextInput::new("Search all mail   Ctrl E", 0, cx));
@@ -681,6 +688,7 @@ impl MailView {
             unsubscribe_ask: None,
             _folder_dialog_sub: None,
             security: None,
+            away: Default::default(),
             password_dialog: None,
             _password_dialog_sub: None,
             noticed: HashMap::new(),
@@ -1056,7 +1064,8 @@ impl MailView {
         self.move_menu = false;
         let (settings, fonts) = (self.settings.clone(), crate::settings_view::fonts_to_offer(cx));
         let trusted = self.state.store().picture_sender_count().unwrap_or(0);
-        let lock = self.security.as_ref().map(Security::password_set);
+        // A slot that cannot be read right now: show what the lock watch last knew.
+        let lock = self.security.as_ref().map(|s| s.password_known().unwrap_or(self.away.away.password_set));
         // Not in the demo: that would make Windows start the demo.
         let autostart = self.security.as_ref().and_then(|_| crate::autostart::current());
         let own_folder_order = !self.state.order.folders.is_empty();
@@ -1082,6 +1091,10 @@ impl MailView {
             SettingsEvent::Password(ask) => {
                 this.close_settings(cx);
                 this.ask_password(*ask, cx);
+            }
+            SettingsEvent::LockNow => {
+                this.close_settings(cx);
+                this.lock_now(crate::away::Why::Asked, cx);
             }
             SettingsEvent::Close => this.close_settings(cx),
         }));
@@ -1236,7 +1249,7 @@ impl MailView {
 
     /// Sender, subject and event titles stay out of notices (see `NoticeDetails`).
     fn hide_notice_details(&self) -> bool {
-        let password_set = self.security.as_ref().is_some_and(Security::password_set);
+        let password_set = self.security.as_ref().is_some_and(Security::may_have_password);
         self.settings.notice_details.hide(password_set)
     }
 
@@ -1551,8 +1564,9 @@ impl MailView {
         })
     }
 
-    pub fn use_security(&mut self, security: Option<Security>) {
+    pub fn use_security(&mut self, security: Option<Security>, cx: &mut Context<Self>) {
         self.security = security;
+        self.watch_away(cx);
     }
 
     fn ask_password(&mut self, ask: PasswordAsk, cx: &mut Context<Self>) {
@@ -1564,6 +1578,7 @@ impl MailView {
         self._password_dialog_sub = Some(cx.subscribe(&dialog, |this: &mut Self, _, ev: &PasswordDialogEvent, cx| {
             if let PasswordDialogEvent::Done(line) = ev {
                 this.state.status = Status::Ok((*line).into());
+                this.password_changed();
             }
             this.password_dialog = None;
             this._password_dialog_sub = None;
@@ -1959,43 +1974,6 @@ impl MailView {
                     )),
                     Err(e) => {
                         tracing::warn!(error = %e, "could not open attachment");
-                        Status::Error(format!("Attachment: {e}"))
-                    }
-                };
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Ask where to save an attachment, then write it there. The file is not opened.
-    fn save_attachment_as(&mut self, message: MessageId, att: AttachmentInfo, cx: &mut Context<Self>) {
-        if self.refuse_if_flagged(message, &att, cx) {
-            return;
-        }
-        let dir = crate::attachments::download_dir().unwrap_or_default();
-        let name = crate::attachments::safe_file_name(&att.filename);
-        let chosen = cx.prompt_for_new_path(&dir, Some(&name));
-        let store = self.state.store().clone();
-        let span = self.attachment_span("save_as", message, Some(att.index));
-        cx.spawn(async move |this, cx| {
-            let result = match chosen.await {
-                Ok(Ok(Some(path))) => crate::scan::on_own_thread(move || {
-                    let _span = span.entered();
-                    let checked = crate::attachments::save_to(&store, message, att.index, &att.filename, &path)?;
-                    anyhow::Ok((path, checked))
-                })
-                .await
-                .unwrap_or_else(|| Err(anyhow::anyhow!("the save stopped"))),
-                // The save window was closed without picking a place.
-                Ok(Ok(None)) | Err(_) => return,
-                Ok(Err(e)) => Err(e),
-            };
-            let _ = this.update(cx, |view, cx| {
-                view.state.status = match result {
-                    Ok((path, checked)) => Status::Ok(crate::scan::saved_status(&path, checked)),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "could not save attachment");
                         Status::Error(format!("Attachment: {e}"))
                     }
                 };
@@ -3473,7 +3451,14 @@ impl Render for MailView {
         self.list_fit = self.layout.columns.fit(self.fitted.1, self.text_scale());
         self.fit_actions(window);
         if self.reader {
-            return self.render_reader(window, cx);
+            // Mouse moves here count as "here" for the main window's lock, like in the main window.
+            return div()
+                .size_full()
+                .on_mouse_move(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+                .on_scroll(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+                .on_any_mouse_down(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+                .child(self.render_reader(window, cx))
+                .into_any_element();
         }
         let unread = self.state.total_unread();
         if self.title_unread != Some(unread) {
@@ -3485,6 +3470,9 @@ impl Render for MailView {
             .on_action(cx.listener(Self::answer_delete_yes))
             .on_action(cx.listener(Self::answer_delete_no))
             .track_focus(&self.focus)
+            .on_mouse_move(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+            .on_scroll(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+            .on_any_mouse_down(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
             .on_action(cx.listener(Self::sync_all))
             .on_action(cx.listener(Self::toggle_activity))
             .on_action(cx.listener(Self::open_settings))
@@ -8363,6 +8351,7 @@ mod tests {
     mod accounts;
     mod actions;
     mod autostart;
+    mod away;
     mod calendar_address;
     mod columns;
     mod compose;
