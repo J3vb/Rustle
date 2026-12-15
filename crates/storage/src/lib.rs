@@ -14,6 +14,7 @@ mod outbox;
 pub mod paths;
 mod reminders;
 mod search;
+mod snooze;
 mod templates;
 mod threads;
 pub mod vault;
@@ -484,7 +485,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header,
                     has_attachments, thread
-             FROM messages WHERE folder_id = ?1
+             FROM messages WHERE folder_id = ?1 AND id NOT IN (SELECT message_id FROM snoozed)
              ORDER BY date DESC, uid DESC LIMIT ?2 OFFSET ?3",
         )?;
         let rows = stmt.query_map(params![folder.0, limit, offset], |r| {
