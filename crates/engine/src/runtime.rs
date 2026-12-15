@@ -728,40 +728,8 @@ impl Engine {
                         me.after_event_write(result, true).await;
                     });
                 }
-                Command::RunRules(folder) => {
-                    let me = self.clone();
-                    tokio::spawn(async move {
-                        let ev = match crate::rules::on_folder(&me.cfg.store, &me.pool, folder).await {
-                            Ok(r) => {
-                                if let Ok(f) = me.cfg.store.folder(folder) {
-                                    me.clone().spawn_refresh(f.account_id, r.refresh);
-                                }
-                                Event::RulesRan { folder, acted: r.acted, error: None }
-                            }
-                            Err(e) => {
-                                warn!(%folder, error = %e, "running the rules failed");
-                                Event::RulesRan { folder, acted: 0, error: Some(e.to_string()) }
-                            }
-                        };
-                        let _ = me.events.send(ev).await;
-                    });
-                }
-                Command::Unsubscribe { message, url } => {
-                    let me = self.clone();
-                    tokio::spawn(async move {
-                        let error = match me.cfg.backend.unsubscribe_one_click(&url).await {
-                            Ok(()) => {
-                                info!(message_id = message.0, "one-click unsubscribe sent");
-                                None
-                            }
-                            Err(e) => {
-                                warn!(message_id = message.0, error = %e, "one-click unsubscribe failed");
-                                Some(e.to_string())
-                            }
-                        };
-                        let _ = me.events.send(Event::Unsubscribed { message, error }).await;
-                    });
-                }
+                Command::RunRules(folder) => self.spawn_run_rules(folder),
+                Command::Unsubscribe { message, url } => self.spawn_unsubscribe(message, url),
                 Command::FetchImages { message, urls } => {
                     let me = self.clone();
                     tokio::spawn(async move {
@@ -1156,14 +1124,7 @@ impl Engine {
         };
         let mail_ok = matches!(event, Event::SyncFinished { .. });
         let _ = self.events.send(event).await;
-        if !new_mail.is_empty() {
-            let (keep, report) = crate::rules::on_new_mail(&self.cfg.store, &self.pool, account, new_mail).await;
-            if report.acted > 0 {
-                let _ = self.events.send(Event::FoldersRefreshed { account }).await;
-            }
-            self.clone().spawn_refresh(account, report.refresh);
-            new_mail = keep;
-        }
+        let new_mail = self.rules_on_new_mail(account, new_mail).await;
         if !new_mail.is_empty() {
             let _ = self.events.send(Event::NewMail { account, mail: new_mail }).await;
         }

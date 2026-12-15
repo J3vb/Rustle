@@ -183,3 +183,19 @@ fn run_rules_log_line_holds_no_mail_text() {
     let cmd = Command::RunRules(rustle_domain::FolderId(4));
     assert_eq!(cmd.summary(), "RunRules folder=4");
 }
+
+/// An engine without an inbox watch, so nothing but the code under test syncs.
+fn quiet_engine(s: &Setup) -> rustle_engine::EngineHandle {
+    Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+        outbox: Default::default(),
+        watch: None,
+    })
+}

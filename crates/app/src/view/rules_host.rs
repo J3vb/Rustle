@@ -6,7 +6,7 @@ use gpui::{Context, div};
 use rustle_domain::{AccountId, MessageId};
 use rustle_engine::Command;
 
-use super::MailView;
+use super::{MailView, MenuItem};
 use crate::state::Status;
 
 impl MailView {
@@ -27,25 +27,33 @@ impl MailView {
             .map(|a| a.email.clone());
         let start = sender.map(|s| (rustle_domain::RuleField::From, s));
         let dialog = cx.new(|cx| crate::rules_dialog::RulesDialog::new(store, account, email, &folders, start, cx));
-        self._rules_dialog_sub =
-            Some(cx.subscribe(&dialog, |this: &mut Self, _, ev: &crate::rules_dialog::RulesEvent, cx| {
-                if let crate::rules_dialog::RulesEvent::Run(folder) = ev {
-                    this.engine.send(Command::RunRules(*folder));
-                    this.state.status = Status::Ok("Running the rules on the Inbox…".into());
-                }
-                this.rules_dialog = None;
-                this._rules_dialog_sub = None;
-                this.pending_focus = Some(this.focus.clone());
-                cx.notify();
-            }));
+        let sub = cx.subscribe(&dialog, |this: &mut Self, _, ev: &crate::rules_dialog::RulesEvent, cx| {
+            if let crate::rules_dialog::RulesEvent::Run(folder) = ev {
+                this.engine.send(Command::RunRules(*folder));
+                this.state.status = Status::Ok("Running the rules on the Inbox…".into());
+            }
+            this.rules_dialog = None;
+            this.pending_focus = Some(this.focus.clone());
+            cx.notify();
+        });
         tracing::info!("mail rules opened");
         self.pending_focus = Some(dialog.read(cx).first_field(cx));
-        self.rules_dialog = Some(dialog);
+        self.rules_dialog = Some((dialog, sub));
         cx.notify();
     }
 
+    /// "Make a rule…" in the menu of one selected mail (not in a pop-out reader).
+    pub(super) fn make_rule_item(&self) -> Option<(MenuItem, &'static str, &'static str)> {
+        if self.reader || self.state.selection_len() != 1 {
+            return None;
+        }
+        let m = self.state.selected()?;
+        let account = self.state.folder(m.folder_id)?.account_id;
+        Some((MenuItem::Rules(account, Some(m.id)), "menu-make-rule", "Make a rule…"))
+    }
+
     pub(super) fn render_rules_dialog(&self) -> Option<impl IntoElement + use<>> {
-        let dialog = self.rules_dialog.clone()?;
+        let dialog = self.rules_dialog.as_ref()?.0.clone();
         Some(
             div()
                 .id("rules-dialog-overlay")

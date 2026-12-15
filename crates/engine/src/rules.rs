@@ -172,3 +172,42 @@ pub async fn on_folder(store: &Store, pool: &SessionPool, folder: FolderId) -> R
     let mail = store.list_messages(folder, FOLDER_LIMIT, 0)?;
     Ok(run(store, pool, account, &mail).await)
 }
+
+impl crate::runtime::Engine {
+    /// `Command::RunRules`: run the rules on a stored folder and say how it went.
+    pub(crate) fn spawn_run_rules(self: &std::sync::Arc<Self>, folder: FolderId) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            let ev = match on_folder(&me.cfg.store, &me.pool, folder).await {
+                Ok(r) => {
+                    if let Ok(f) = me.cfg.store.folder(folder) {
+                        me.clone().spawn_refresh(f.account_id, r.refresh);
+                    }
+                    crate::Event::RulesRan { folder, acted: r.acted, error: None }
+                }
+                Err(e) => {
+                    warn!(%folder, error = %e, "running the rules failed");
+                    crate::Event::RulesRan { folder, acted: 0, error: Some(e.to_string()) }
+                }
+            };
+            let _ = me.events.send(ev).await;
+        });
+    }
+
+    /// After a sync: the rules act on the new mail first; only what is left gets a notice.
+    pub(crate) async fn rules_on_new_mail(
+        self: &std::sync::Arc<Self>,
+        account: AccountId,
+        new_mail: Vec<NewMail>,
+    ) -> Vec<NewMail> {
+        if new_mail.is_empty() {
+            return new_mail;
+        }
+        let (keep, report) = on_new_mail(&self.cfg.store, &self.pool, account, new_mail).await;
+        if report.acted > 0 {
+            let _ = self.events.send(crate::Event::FoldersRefreshed { account }).await;
+        }
+        self.clone().spawn_refresh(account, report.refresh);
+        keep
+    }
+}

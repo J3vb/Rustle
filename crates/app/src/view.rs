@@ -47,6 +47,7 @@ mod account_edits;
 mod actions;
 mod columns_row;
 mod compose_window;
+mod copy_text;
 mod delete;
 mod invite;
 mod keys;
@@ -166,8 +167,7 @@ enum MenuItem {
     /// One place up (-1) or down (+1) in the folder list.
     StepFolder(FolderId, isize),
     StepAccount(AccountId, isize),
-    /// The rules dialog of the account, with a new rule for the sender of this mail when given.
-    Rules(AccountId, Option<MessageId>),
+    Rules(AccountId, Option<MessageId>), // the account's rules; a new one for this mail's sender
 }
 const TITLE_BAR_H: f32 = 36.0;
 const STATUS_BAR_H: f32 = 24.0;
@@ -488,8 +488,7 @@ pub struct MailView {
     /// The Unsubscribe card: for which mail, and how.
     unsubscribe_ask: Option<(MessageId, unsubscribe::Way)>,
     _folder_dialog_sub: Option<Subscription>,
-    rules_dialog: Option<Entity<crate::rules_dialog::RulesDialog>>,
-    _rules_dialog_sub: Option<Subscription>,
+    rules_dialog: Option<(Entity<crate::rules_dialog::RulesDialog>, Subscription)>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
     password_dialog: Option<Entity<PasswordDialog>>,
@@ -669,7 +668,6 @@ impl MailView {
             unsubscribe_ask: None,
             _folder_dialog_sub: None,
             rules_dialog: None,
-            _rules_dialog_sub: None,
             security: None,
             password_dialog: None,
             _password_dialog_sub: None,
@@ -1445,13 +1443,7 @@ impl MailView {
                 items.push((MenuItem::Snooze, "menu-snooze", "Snooze…"));
                 items.push((MenuItem::Move, "menu-move", "Move to…"));
                 items.push((MenuItem::Delete, "menu-delete", "Delete"));
-                if !self.reader
-                    && self.state.selection_len() == 1
-                    && let Some(m) = self.state.selected()
-                    && let Some(account) = self.state.folder(m.folder_id).map(|f| f.account_id)
-                {
-                    items.push((MenuItem::Rules(account, Some(m.id)), "menu-make-rule", "Make a rule…"));
-                }
+                items.extend(self.make_rule_item());
             }
             MenuAbout::Folder(id) => {
                 let Some(f) = self.state.folder(id) else { return items };
@@ -1684,32 +1676,6 @@ impl MailView {
         } else if self.state.clear_marks() {
             self.after_selection(None, cx);
         }
-    }
-
-    /// The marked text of the open message, if any is marked.
-    fn marked_text(&self) -> Option<String> {
-        let BodyView::Ready(id, body) = &self.state.body else { return None };
-        let (_, sel) = self.text_sel.filter(|(m, s)| m == id && !s.is_empty())?;
-        Some(sel.text(&body.lines)).filter(|t| !t.is_empty())
-    }
-
-    /// Ctrl+C: the marked text goes to the clipboard, or the whole message if nothing is marked.
-    fn copy_text(&mut self, _: &CopyText, _: &mut Window, cx: &mut Context<Self>) {
-        let BodyView::Ready(_, body) = &self.state.body else { return };
-        if self.state.selection_len() != 1 {
-            return;
-        }
-        let (text, what) = match self.marked_text() {
-            Some(text) => (text, "Copied the marked text"),
-            None => (selection::whole_text(&body.lines), "Copied the text of this message"),
-        };
-        if text.is_empty() {
-            return;
-        }
-        tracing::info!(chars = text.chars().count(), "message text copied");
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-        self.state.status = Status::Ok(what.into());
-        cx.notify();
     }
 
     /// The place in the message text closest to a point in the window.

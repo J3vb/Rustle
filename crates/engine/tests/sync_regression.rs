@@ -2382,22 +2382,6 @@ fn watching_engine(s: &Setup) -> rustle_engine::EngineHandle {
     })
 }
 
-/// An engine without an inbox watch, so nothing but the code under test syncs.
-fn quiet_engine(s: &Setup) -> rustle_engine::EngineHandle {
-    Engine::start(EngineConfig {
-        store: s.store.clone(),
-        backend: Arc::new(s.server.clone()),
-        credentials: s.creds.clone(),
-        secrets: Arc::new(MemorySecrets::default()),
-        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
-        sync_interval: None,
-        sync_options: SyncOptions::default(),
-        updates: None,
-        outbox: Default::default(),
-        watch: None,
-    })
-}
-
 /// Wait (up to 10 s) until `ready` says yes.
 fn wait_until(what: &str, ready: impl Fn() -> bool) {
     let started = std::time::Instant::now();
