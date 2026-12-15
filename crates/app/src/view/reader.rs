@@ -181,7 +181,10 @@ impl MailView {
         }
         self.close_readers(cx);
         if self.readers.is_empty() && self.ready_to_close(cx) {
-            self.has_quit = true;
+            #[cfg(test)]
+            {
+                self.has_quit = true;
+            }
             cx.quit();
         }
     }

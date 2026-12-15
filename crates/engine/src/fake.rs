@@ -827,7 +827,7 @@ impl MailSession for FakeSession {
             return Err(EngineError::Lost("simulated: connection cut off".into()));
         }
         if st.fail_folder.as_deref() == Some(path) {
-            return Err(EngineError::Server(format!("simulated failure on {path}")));
+            return Err(st.failure(&format!("simulated failure on {path}")));
         }
         let f = st.folders.get(path).ok_or_else(|| EngineError::Server(format!("no folder {path}")))?;
         let (counted, looks) = if st.account_wide_modseq {

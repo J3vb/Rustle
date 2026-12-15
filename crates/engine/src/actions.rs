@@ -27,6 +27,9 @@ pub struct SessionPool {
     turns: std::sync::Mutex<HashMap<AccountId, Arc<tokio::sync::Semaphore>>>,
     /// Flag changes on their way to the server.
     flag_changes: std::sync::Mutex<FlagChanges>,
+    /// Flag changes of an account go to the server one at a time, in the order they were
+    /// asked for. Over two connections "read" then "unread" could arrive the other way round.
+    flag_lanes: std::sync::Mutex<HashMap<AccountId, Arc<Mutex<()>>>>,
 }
 
 /// Per mail, the flag changes on their way, each with a number of its own.
@@ -190,6 +193,7 @@ impl SessionPool {
             waiting: Default::default(),
             turns: Default::default(),
             flag_changes: Default::default(),
+            flag_lanes: Default::default(),
         }
     }
 
@@ -201,6 +205,12 @@ impl SessionPool {
             all.per_mail.entry(*message).or_default().push((number, change));
         }
         OnItsWay { all: &self.flag_changes, number, messages }
+    }
+
+    /// Wait for this account's turn to send a flag change. Who asks first goes first.
+    async fn flag_turn(&self, account: AccountId) -> tokio::sync::OwnedMutexGuard<()> {
+        let lane = self.flag_lanes.lock().unwrap().entry(account).or_default().clone();
+        lane.lock_owned().await
     }
 
     /// How many flag changes for this mail are on their way to the server (for tests).
@@ -340,7 +350,8 @@ impl SessionPool {
             }
             Err(e) => {
                 if !e.is_auth() && !e.connection_lost() && fresh.is_alive().await {
-                    self.checkin(account, fresh, taken_at, 1).await;
+                    let strike = u8::from(matches!(e, EngineError::NotUnderstood(_)));
+                    self.checkin(account, fresh, taken_at, strike).await;
                 }
                 Err(e)
             }
@@ -367,7 +378,14 @@ impl SessionPool {
                 let one = self
                     .run(account, |session| {
                         let (store, folder, opts) = (self.store.clone(), [*folder], opts.clone());
-                        Box::pin(async move { crate::sync::sync_folders_on(&store, session, &folder, &opts).await })
+                        Box::pin(async move {
+                            let report = crate::sync::sync_folders_on(&store, session, &folder, &opts).await?;
+                            // Handed on as an error, so it counts against the connection.
+                            match report.not_understood {
+                                Some(text) => Err(EngineError::NotUnderstood(text)),
+                                None => Ok(report),
+                            }
+                        })
                     })
                     .await;
                 match one {
@@ -460,6 +478,7 @@ impl SessionPool {
         let loc = self.store.message_location(message)?;
         let span = info_span!("set_flags", message_id = message.0, folder = %loc.folder_path, uid = loc.uid);
         let (add, remove) = change.imap_lists();
+        let turn = self.flag_turn(loc.account).await;
         let result = self
             .run(loc.account, |s| {
                 let loc = loc.clone();
@@ -472,6 +491,7 @@ impl SessionPool {
             })
             .instrument(span)
             .await;
+        drop(turn);
         match result {
             Ok(()) => {
                 // A sync that ran while this waited for a connection may have written the
@@ -556,6 +576,7 @@ impl SessionPool {
         async {
             for (loc, list) in groups {
                 let uids: Vec<u32> = list.iter().map(|(_, uid, _)| *uid).collect();
+                let turn = self.flag_turn(loc.account).await;
                 let result = self
                     .run(loc.account, |s| {
                         let (loc, uids) = (loc.clone(), uids.clone());
@@ -570,6 +591,7 @@ impl SessionPool {
                         })
                     })
                     .await;
+                drop(turn);
                 if !report.accounts.contains(&loc.account) {
                     report.accounts.push(loc.account);
                 }
@@ -784,12 +806,14 @@ impl SessionPool {
                 .iter()
                 .find(|i| i.role == Some(FolderRole::Inbox))
                 .map_or_else(|| "INBOX".to_string(), |i| i.path.clone());
-            let tried = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.run_alone(f.account_id, |s| {
-                let (from, to, inbox, tried) = (f.path.clone(), path.clone(), inbox.clone(), tried.clone());
+                let (from, to, inbox, asked) = (f.path.clone(), path.clone(), inbox.clone(), asked.clone());
                 Box::pin(async move {
-                    // A second try after a lost connection: the first may have got through.
-                    if tried.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    // A second try after the rename was sent and its connection lost: it
+                    // may have got through. Only then; a first try that never got that far
+                    // says nothing about a folder with the new name on the server.
+                    if asked.load(std::sync::atomic::Ordering::SeqCst) {
                         let there = s.list_folders().await?;
                         if !there.iter().any(|f| f.path == from) && there.iter().any(|f| f.path == to) {
                             return Ok(());
@@ -797,6 +821,7 @@ impl SessionPool {
                     }
                     // Servers refuse to rename the folder a connection has open.
                     s.examine(&inbox).await?;
+                    asked.store(true, std::sync::atomic::Ordering::SeqCst);
                     s.rename_folder(&from, &to).await
                 })
             })

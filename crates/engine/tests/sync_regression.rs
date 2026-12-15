@@ -1069,6 +1069,83 @@ async fn a_no_said_many_times_and_one_not_understood_keep_the_connection() {
     assert_eq!(s.server.connect_count(), before, "the same connection all along");
 }
 
+/// Review: a look at a folder that the server answered with "not understood" gave the
+/// connection a clean record again, so a half-alive one was never replaced.
+#[tokio::test]
+async fn a_folder_look_that_is_not_understood_counts_against_the_connection() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    let pool = s.pool();
+    let trash = folder_id(&s, "Trash");
+    pool.fetch_body(m.id).await.unwrap();
+    let before = s.server.connect_count();
+    s.server.fail_as_not_understood(true);
+    s.server.fail_actions(true);
+    s.server.fail_folder(Some("Trash"));
+    assert!(pool.set_flags(m.id, rustle_engine::FlagChange { seen: Some(true), ..Default::default() }).await.is_err());
+    assert!(pool.refresh_folders(s.account.id, &[trash], &SyncOptions::default()).await.is_err());
+    assert_eq!(s.server.connect_count(), before, "no login while it fails");
+    s.server.fail_actions(false);
+    s.server.fail_folder(None);
+    let report = pool.refresh_folders(s.account.id, &[trash], &SyncOptions::default()).await.unwrap();
+    assert_eq!(report.folders, 1);
+    assert_eq!(s.server.connect_count(), before + 1, "the connection that failed twice was not kept");
+}
+
+/// Review: over two connections "read" and then "unread" could reach the server the
+/// other way round, and the mail ended up read.
+#[tokio::test]
+async fn flag_changes_reach_the_server_in_the_order_they_were_asked_for() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    let msgs = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+    let m = msgs.iter().find(|m| m.subject == "A").unwrap();
+    let pool = s.pool();
+    // Two connections in the pool.
+    s.server.slow_open(Some(Duration::from_millis(15)));
+    let (a, b) = tokio::join!(pool.fetch_body(msgs[0].id), pool.fetch_body(msgs[1].id));
+    a.unwrap();
+    b.unwrap();
+    // "Read" is slow on its connection, "unread" right after it would be fast on the other.
+    s.server.slow_open(Some(Duration::from_millis(40)));
+    let read = pool.set_flags(m.id, rustle_engine::FlagChange { seen: Some(true), ..Default::default() });
+    let unread = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        s.server.slow_open(None);
+        pool.set_flags(m.id, rustle_engine::FlagChange { seen: Some(false), ..Default::default() }).await
+    };
+    let (read, unread) = tokio::join!(read, unread);
+    read.unwrap();
+    unread.unwrap();
+    let uid = s.store.message_location(m.id).unwrap().uid;
+    assert!(!s.server.flags("INBOX", uid).unwrap().seen, "the last click was unread");
+    assert!(!s.store.message_flags(m.id).unwrap().seen);
+}
+
+/// Review: a rename whose first try never reached the server (dead connection) took a
+/// folder with the new name, made elsewhere, for its own work.
+#[tokio::test]
+async fn a_rename_that_was_never_sent_does_not_count_as_done() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let pool = s.pool();
+    pool.fetch_body(s.first_inbox_message().id).await.unwrap();
+    let work = folder_id(&s, "Work");
+    // Another program removed Work and made Projects; this one has not seen that yet.
+    s.server.remove_folder("Work");
+    s.server.add_folder("Projects", None);
+    s.server.drop_connections();
+    assert!(pool.rename_folder(work, "Projects").await.is_err());
+    assert_eq!(s.store.folder(work).unwrap().path, "Work", "nothing renamed here");
+}
+
 /// Review: a change for many mails counted the mails it had nothing to do for (already
 /// read) as "on their way" until the whole change was done.
 #[tokio::test]

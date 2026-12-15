@@ -370,6 +370,7 @@ pub struct MailView {
     /// The window the web view sits in, for closing it once the web view is there.
     web_window: Option<gpui::AnyWindowHandle>,
     /// The app was told to stop from here (tests look at this).
+    #[cfg(test)]
     pub(crate) has_quit: bool,
     /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
     search_round: u64,
@@ -522,6 +523,7 @@ impl MailView {
             _quit_sub: quit_sub,
             quit_wanted: false,
             web_window: None,
+            #[cfg(test)]
             has_quit: false,
             search_round: 0,
             pending_focus: None,

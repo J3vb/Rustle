@@ -58,6 +58,9 @@ pub struct SyncReport {
     pub duration: Duration,
     /// Unread mail that arrived in an Inbox since its last sync. Empty on a folder's first sync.
     pub new_mail: Vec<NewMail>,
+    /// The server did not understand a command for a folder (BAD): what it said. A
+    /// connection that keeps doing this is replaced.
+    pub not_understood: Option<String>,
 }
 
 impl SyncReport {
@@ -71,6 +74,7 @@ impl SyncReport {
         self.new_mail.extend(r.new_mail);
         self.folder_errors.extend(r.folder_errors);
         self.lost_folders.extend(r.lost_folders);
+        self.not_understood = self.not_understood.take().or(r.not_understood);
     }
 
     /// Add one folder's numbers. Only an Inbox announces its new mail.
@@ -163,6 +167,9 @@ pub async fn sync_folders_on(
                 let from_server = matches!(e, EngineError::Server(_) | EngineError::NotUnderstood(_));
                 if from_server && !session.is_alive().await {
                     return Err(EngineError::Lost(e.to_string()));
+                }
+                if let EngineError::NotUnderstood(text) = &e {
+                    report.not_understood.get_or_insert_with(|| text.clone());
                 }
                 report.folder_errors.push((folder.path.clone(), e.to_string()));
             }
