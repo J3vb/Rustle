@@ -39,6 +39,16 @@ pub trait MailSession: Send {
     async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, EngineError>;
     /// Open a folder read-write.
     async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError>;
+    /// Open a folder for reading unless it is open already. Only `uid_validity`
+    /// of the answer is sure to be current.
+    async fn open_read(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
+        self.examine(path).await
+    }
+    /// Open a folder read-write unless it is open that way already. Only `uid_validity`
+    /// of the answer is sure to be current.
+    async fn open_write(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
+        self.select(path).await
+    }
     async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, EngineError>;
     /// Flag names are IMAP system flags like `\Seen`.
     async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), EngineError>;
@@ -124,6 +134,12 @@ impl MailSession for ImapConnection {
     }
     async fn examine(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
         Ok(ImapConnection::examine(self, path).await?)
+    }
+    async fn open_read(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
+        Ok(ImapConnection::open_read(self, path).await?)
+    }
+    async fn open_write(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
+        Ok(ImapConnection::open_write(self, path).await?)
     }
     async fn all_uids(&mut self) -> Result<Vec<u32>, EngineError> {
         Ok(ImapConnection::all_uids(self).await?)
