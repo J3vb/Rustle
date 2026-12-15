@@ -38,12 +38,12 @@ impl MailState {
     }
 
     /// Sort on a column. The same column again turns the direction around; a new
-    /// column starts newest first for the date and A to Z (small to big) for the rest.
+    /// column starts with what matters first (see `SortBy::starts_ascending`).
     pub fn sort_by(&mut self, by: SortBy) {
         self.list_order = if self.list_order.by == by {
             ListOrder { by, ascending: !self.list_order.ascending }
         } else {
-            ListOrder { by, ascending: by != SortBy::Date }
+            ListOrder { by, ascending: by.starts_ascending() }
         };
         debug!(by = ?self.list_order.by, ascending = self.list_order.ascending, "list order changed");
         self.limit = MESSAGE_PAGE;
@@ -71,12 +71,22 @@ impl MailState {
                 .map(|a| a.name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&a.email).to_ascii_lowercase())
                 .unwrap_or_default()
         };
+        let first_to = |m: &MessageSummary| {
+            let first = m.to.first();
+            first.map(|a| a.name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&a.email).to_ascii_lowercase())
+        };
+        let who = |m: &MessageSummary| if self.is_outgoing(m) { first_to(m).unwrap_or_default() } else { sender(m) };
         rows.sort_by(|a, b| {
             let first = match order.by {
                 SortBy::Date => a.date.cmp(&b.date),
                 SortBy::From => sender(a).cmp(&sender(b)),
                 SortBy::Subject => a.subject.to_ascii_lowercase().cmp(&b.subject.to_ascii_lowercase()),
                 SortBy::Size => a.size.cmp(&b.size),
+                SortBy::To => first_to(a).unwrap_or_default().cmp(&first_to(b).unwrap_or_default()),
+                SortBy::Who => who(a).cmp(&who(b)),
+                SortBy::Flag => a.flags.flagged.cmp(&b.flags.flagged),
+                SortBy::Files => a.has_attachments.cmp(&b.has_attachments),
+                SortBy::Read => a.flags.seen.cmp(&b.flags.seen),
             };
             let first = if order.ascending { first } else { first.reverse() };
             // Ties: the store's order. Search results by date and row, a list by date, uid and row.
@@ -110,6 +120,66 @@ mod tests {
     use rustle_storage::{ListOrder, SortBy, Store};
 
     use super::*;
+
+    /// Rows arranged again in memory (after a move, a conversation opened) must lie
+    /// as the store gives them, for every column and both ways.
+    #[test]
+    fn the_order_in_memory_is_the_order_of_the_store() {
+        let person = |name: &str, email: &str| Address { name: Some(name.into()), email: email.into() };
+        for role in [Some(FolderRole::Inbox), Some(FolderRole::Sent), None] {
+            let store = Store::open_in_memory().unwrap();
+            let config = rustle_accounts::presets::preset(rustle_domain::Provider::Telenet, "me@telenet.be", "Me");
+            let acc = store.insert_account(&config).unwrap();
+            let folder = store.upsert_folder(acc, "Folder", Some("/"), role).unwrap();
+            let mail: Vec<_> = (1..=24u32)
+                .map(|uid| MessageHeaders {
+                    uid,
+                    subject: format!("Subject {}", (uid * 7) % 5),
+                    from: Some(match uid % 4 {
+                        0 => person("Me", "ME@telenet.be"),
+                        1 => person("", "carl@example.be"),
+                        2 => person("anna", "a@example.be"),
+                        _ => person("Bert", "b@example.be"),
+                    }),
+                    to: match uid % 3 {
+                        0 => vec![],
+                        1 => vec![person("", "zoe@example.be"), person("Al", "al@example.be")],
+                        _ => vec![person("Dirk", "d@example.be")],
+                    },
+                    date: 1_000 + (uid as i64 * 5) % 7,
+                    flags: Flags { seen: uid % 2 == 0, flagged: uid % 5 == 0, ..Default::default() },
+                    size: 10 + uid % 6,
+                    message_id_header: None,
+                    has_attachments: uid % 4 == 1,
+                    references: Vec::new(),
+                })
+                .collect();
+            store.upsert_messages(folder, &mail).unwrap();
+            let mut s = MailState::new(store);
+            s.select_folder(folder);
+            let ids = |s: &MailState| s.messages.iter().map(|m| m.id).collect::<Vec<_>>();
+            for by in [
+                SortBy::Date,
+                SortBy::From,
+                SortBy::Subject,
+                SortBy::Size,
+                SortBy::To,
+                SortBy::Who,
+                SortBy::Flag,
+                SortBy::Files,
+                SortBy::Read,
+            ] {
+                for ascending in [true, false] {
+                    s.set_list_order(ListOrder { by, ascending });
+                    let from_store = ids(&s);
+                    assert_eq!(from_store.len(), 24);
+                    s.messages.reverse();
+                    s.rearrange(None);
+                    assert_eq!(ids(&s), from_store, "{by:?} ascending={ascending} role={role:?}");
+                }
+            }
+        }
+    }
 
     /// Review: in another order than newest first, a mail opened from elsewhere (a
     /// notice) could lie past the first page and was not found.

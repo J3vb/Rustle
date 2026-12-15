@@ -8112,6 +8112,7 @@ mod tests {
     mod autostart;
     mod away;
     mod calendar_address;
+    mod column_sort;
     mod columns;
     mod compose;
     mod compose_window;

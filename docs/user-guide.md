@@ -220,6 +220,8 @@ A click on the flag, the dot or the Junk mark is for that row only: it does not 
 
 Every row is one line high. A subject or a name that is too long is cut with "…"; make the list or the column wider to read more. The subject above an open mail is one line too: click it to read it whole, click again to fold it.
 
+**Sorting.** Click the name of a column to sort the folder on it; click again to turn the order around. An arrow behind the name (↑ or ↓) shows the column and the direction; a column with a picture for a name lights up instead. The first click shows what matters first: the newest mail for Date, flagged mail for the flag, mail with files for the paperclip, unread mail for the dot, A to Z for the names and the subject, small to big for Size. Junk has nothing to sort on. Rustle remembers the order. Conversations are grouped only when the list is sorted newest first; search results always come newest first.
+
 Drag the line behind **From**, **To** or **Correspondents** to make that column wider or narrower. A column stops growing where the list runs out of room; make the list wider first if you want more. When the list is too narrow for everything, the name columns shrink first; after that columns are left out one by one until there is room again: Size, Junk, the read dot, the paperclip, the flag, then To and Correspondents (one name column always stays). While the names are shrunk like that, their edges cannot be dragged. Your choice and the widths are remembered.
 
 A closed conversation shows the size of all its mails together.

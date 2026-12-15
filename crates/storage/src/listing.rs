@@ -33,7 +33,38 @@ pub enum SortBy {
     From,
     Subject,
     Size,
+    /// The first of the people the mail is to.
+    To,
+    /// Who the mail is with: the sender, or for mail that went out the first of the
+    /// people it is to (see `WHO_IS_OUTGOING`).
+    Who,
+    Flag,
+    /// Mail that carries files.
+    Files,
+    /// Read or unread.
+    Read,
 }
+
+impl SortBy {
+    /// The direction of the first click on a column: newest first for the date, mail
+    /// with a flag or with files first, unread first, A to Z and small to big for the rest.
+    pub fn starts_ascending(self) -> bool {
+        !matches!(self, SortBy::Date | SortBy::Flag | SortBy::Files)
+    }
+}
+
+/// The name a list shows for a sender or the first of the people a mail is to:
+/// the name, or the address when there is no name. Lower case, for sorting.
+const FROM_NAME: &str = "lower(coalesce(nullif(from_name, ''), from_email, ''))";
+const TO_NAME: &str = "lower(coalesce(nullif(json_extract(to_json, '$[0].name'), ''), \
+                       json_extract(to_json, '$[0].email'), ''))";
+/// Mail that went out, as the Correspondents column sees it: all of Sent and Drafts,
+/// never mail of the Inbox or Junk, and elsewhere mail the account itself sent.
+const WHO_IS_OUTGOING: &str = "(SELECT CASE WHEN f.role IN ('sent', 'drafts') THEN 1
+                                            WHEN f.role IN ('inbox', 'junk') THEN 0
+                                            ELSE lower(coalesce(messages.from_email, '')) = lower(a.email) END
+                                FROM folders f JOIN accounts a ON a.id = f.account_id
+                                WHERE f.id = messages.folder_id)";
 
 /// How the list is sorted. The default is newest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -52,10 +83,15 @@ impl ListOrder {
     fn sql(&self) -> String {
         let dir = if self.ascending { "ASC" } else { "DESC" };
         let column = match self.by {
-            SortBy::Date => "date",
-            SortBy::From => "lower(coalesce(nullif(from_name, ''), from_email, ''))",
-            SortBy::Subject => "lower(subject)",
-            SortBy::Size => "size",
+            SortBy::Date => "date".to_string(),
+            SortBy::From => FROM_NAME.to_string(),
+            SortBy::Subject => "lower(subject)".to_string(),
+            SortBy::Size => "size".to_string(),
+            SortBy::To => TO_NAME.to_string(),
+            SortBy::Who => format!("CASE WHEN {WHO_IS_OUTGOING} THEN {TO_NAME} ELSE {FROM_NAME} END"),
+            SortBy::Flag => "(flags & 2)".to_string(),
+            SortBy::Files => "has_attachments".to_string(),
+            SortBy::Read => "(flags & 1)".to_string(),
         };
         // Newest first among equal values, and the uid keeps the order fixed.
         format!("{column} {dir}, date DESC, uid DESC, id DESC")
@@ -245,5 +281,107 @@ mod tests {
         assert_eq!(subjects(&s, f, &none, by(SortBy::Subject, true)), ["beta_test results", "Invoice 100%", "Lunch?"]);
         assert_eq!(subjects(&s, f, &none, by(SortBy::Size, false)), ["Invoice 100%", "beta_test results", "Lunch?"]);
         assert_eq!(subjects(&s, f, &none, by(SortBy::Date, true)), ["Invoice 100%", "Lunch?", "beta_test results"]);
+    }
+
+    /// The orders behind a click on a column name.
+    mod by_column {
+        use rustle_domain::{Address, Flags, FolderRole, MessageHeaders};
+
+        use super::super::*;
+
+        fn person(name: &str, email: &str) -> Address {
+            Address { name: (!name.is_empty()).then(|| name.to_string()), email: email.into() }
+        }
+
+        fn mail(uid: u32, subject: &str, from: Address, to: Vec<Address>) -> MessageHeaders {
+            MessageHeaders {
+                uid,
+                subject: subject.into(),
+                from: Some(from),
+                to,
+                date: 1_000 + uid as i64,
+                flags: Flags::default(),
+                size: 10,
+                message_id_header: None,
+                has_attachments: false,
+                references: Vec::new(),
+            }
+        }
+
+        fn subjects(store: &Store, folder: FolderId, by: SortBy, ascending: bool) -> Vec<String> {
+            let order = ListOrder { by, ascending };
+            let found = store.list_messages_filtered(folder, &QuickFilter::default(), order, 50, 0).unwrap();
+            found.into_iter().map(|m| m.subject).collect()
+        }
+
+        /// Four mails: who they are from, who they are to, and their marks all differ.
+        fn store_with_mail(role: Option<FolderRole>) -> (Store, FolderId) {
+            let store = Store::open_in_memory().unwrap();
+            let acc = store.insert_account(&crate::tests::sample_config("me@example.com")).unwrap();
+            let folder = store.upsert_folder(acc, "Folder", Some("/"), role).unwrap();
+            let me = || person("Me", "ME@example.com");
+            let mut mails = vec![
+                mail(
+                    1,
+                    "one",
+                    person("Dirk", "dirk@example.be"),
+                    vec![person("", "zoe@example.be"), person("Al", "al@x.be")],
+                ),
+                mail(2, "two", me(), vec![person("Bea", "bea@example.be")]),
+                mail(3, "three", person("", "carl@example.be"), vec![]),
+                mail(4, "four", me(), vec![person("anna", "x@example.be")]),
+            ];
+            mails[0].flags = Flags { seen: true, flagged: true, ..Default::default() };
+            mails[2].flags = Flags { seen: true, ..Default::default() };
+            mails[1].has_attachments = true;
+            mails[2].has_attachments = true;
+            store.upsert_messages(folder, &mails).unwrap();
+            (store, folder)
+        }
+
+        #[test]
+        fn the_first_click_on_a_column_shows_what_matters_first() {
+            let by_date = [SortBy::Date, SortBy::Flag, SortBy::Files];
+            for by in [SortBy::From, SortBy::Subject, SortBy::Size, SortBy::To, SortBy::Who, SortBy::Read] {
+                assert!(by.starts_ascending(), "{by:?}");
+            }
+            assert!(by_date.into_iter().all(|by| !by.starts_ascending()));
+        }
+
+        #[test]
+        fn sorted_by_the_people_a_mail_is_to() {
+            let (store, folder) = store_with_mail(Some(FolderRole::Sent));
+            // No one, anna, Bea, then the address of a first person without a name.
+            assert_eq!(subjects(&store, folder, SortBy::To, true), ["three", "four", "two", "one"]);
+            assert_eq!(subjects(&store, folder, SortBy::To, false), ["one", "two", "four", "three"]);
+        }
+
+        #[test]
+        fn sorted_by_the_marks_with_the_newest_first_among_equals() {
+            let (store, folder) = store_with_mail(Some(FolderRole::Inbox));
+            assert_eq!(subjects(&store, folder, SortBy::Flag, false), ["one", "four", "three", "two"]);
+            assert_eq!(subjects(&store, folder, SortBy::Files, false), ["three", "two", "four", "one"]);
+            assert_eq!(subjects(&store, folder, SortBy::Read, true), ["four", "two", "three", "one"], "unread first");
+            assert_eq!(subjects(&store, folder, SortBy::Read, false), ["three", "one", "four", "two"]);
+        }
+
+        /// Correspondents: the sender for mail that came in, the first of the people it
+        /// is to for mail that went out. The folder decides, and in a folder that is
+        /// neither, whether the account itself sent the mail.
+        #[test]
+        fn sorted_by_who_the_mail_is_with() {
+            // The Inbox goes by sender: carl@, Dirk, Me, Me (newest first).
+            let (store, folder) = store_with_mail(Some(FolderRole::Inbox));
+            assert_eq!(subjects(&store, folder, SortBy::Who, true), ["three", "one", "four", "two"]);
+            assert_eq!(subjects(&store, folder, SortBy::Who, true), subjects(&store, folder, SortBy::From, true));
+            // Sent goes by the people the mail is to.
+            let (store, folder) = store_with_mail(Some(FolderRole::Sent));
+            assert_eq!(subjects(&store, folder, SortBy::Who, true), subjects(&store, folder, SortBy::To, true));
+            // A folder of the user's own: anna and Bea for the two mails the account sent
+            // (its address in another case), carl@ and Dirk for the other two.
+            let (store, folder) = store_with_mail(None);
+            assert_eq!(subjects(&store, folder, SortBy::Who, true), ["four", "two", "three", "one"]);
+            assert_eq!(subjects(&store, folder, SortBy::Who, false), ["one", "three", "two", "four"]);
+        }
     }
 }

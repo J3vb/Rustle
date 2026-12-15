@@ -1,6 +1,7 @@
 //! The columns of the mail list: which ones are shown and how wide the name columns
 //! are. Saved with the pane sizes in `layout.json`.
 
+use rustle_storage::SortBy;
 use serde::{Deserialize, Serialize};
 
 /// A column of the mail list, in the order they are drawn.
@@ -100,6 +101,23 @@ impl Column {
             Column::Size => "menu-column-size",
             Column::Date => "menu-column-date",
         }
+    }
+
+    /// What a click on the name of the column sorts the list on. Junk has nothing to
+    /// sort on: all mail of a folder is junk, or none of it.
+    pub fn sorts_by(self) -> Option<SortBy> {
+        Some(match self {
+            Column::Flag => SortBy::Flag,
+            Column::Files => SortBy::Files,
+            Column::From => SortBy::From,
+            Column::To => SortBy::To,
+            Column::Who => SortBy::Who,
+            Column::Subject => SortBy::Subject,
+            Column::Read => SortBy::Read,
+            Column::Junk => return None,
+            Column::Size => SortBy::Size,
+            Column::Date => SortBy::Date,
+        })
     }
 
     /// A column of names: its width is the user's to choose.

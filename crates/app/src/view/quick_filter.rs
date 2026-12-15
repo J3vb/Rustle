@@ -75,7 +75,7 @@ impl MailView {
         self.after_list_change(cx);
     }
 
-    fn sort_list(&mut self, by: SortBy, cx: &mut Context<Self>) {
+    pub(super) fn sort_list(&mut self, by: SortBy, cx: &mut Context<Self>) {
         self.state.sort_by(by);
         self.settings.list_order = self.state.list_order();
         self.settings_file.save(&self.settings);

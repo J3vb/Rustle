@@ -2,6 +2,7 @@
 //! user switched on. A column that holds one mark (flag, paperclip, read dot, Junk) has
 //! a picture for a name. The button at its left (or a right-click on the row) chooses
 //! the columns; the edge of a name column can be dragged to make it wider or narrower.
+//! A click on a name sorts the list on that column, a second click turns the order around.
 
 use gpui::{Context, MouseButton, SharedString, Window, div, px};
 
@@ -25,13 +26,24 @@ impl Render for Tip {
     }
 }
 
-/// The picture that stands for the name of a mark column.
-fn mark_name(column: Column) -> gpui::AnyElement {
-    match column {
-        Column::Flag => icon(Icon::Flag, 11., Theme::muted()).into_any_element(),
-        Column::Files => icon(Icon::Clip, 11., Theme::muted()).into_any_element(),
-        Column::Junk => icon(Icon::Spam, 11., Theme::muted()).into_any_element(),
-        _ => div().size(px(6.)).rounded_full().bg(Theme::muted()).into_any_element(),
+/// The name in tests of what shows that the list is sorted on a column.
+fn sorted_name(up: bool) -> &'static str {
+    if up { "column-sorted-up" } else { "column-sorted-down" }
+}
+
+/// The picture that stands for the name of a mark column. It lights up when the list
+/// is sorted on the column (`sorted`: is the order A to Z, unset first?).
+fn mark_name(column: Column, sorted: Option<bool>) -> gpui::AnyElement {
+    let color = if sorted.is_some() { Theme::accent() } else { Theme::muted() };
+    let picture = match column {
+        Column::Flag => icon(Icon::Flag, 11., color).into_any_element(),
+        Column::Files => icon(Icon::Clip, 11., color).into_any_element(),
+        Column::Junk => icon(Icon::Spam, 11., color).into_any_element(),
+        _ => div().size(px(6.)).rounded_full().bg(color).into_any_element(),
+    };
+    match sorted {
+        Some(up) => div().debug_selector(move || sorted_name(up).into()).child(picture).into_any_element(),
+        None => picture,
     }
 }
 
@@ -116,25 +128,40 @@ impl MailView {
                         this.open_menu(ev.position(), MenuAbout::Columns, cx)
                     })),
             );
+        // A click on a name sorts the folder on that column; a second click turns the
+        // order around. Search results always come newest first.
+        let order = self.state.search.is_none().then(|| self.state.list_order());
         for column in columns::ALL {
-            if column == Column::Subject {
-                row = row.child(
-                    div()
-                        .debug_selector(|| "column-subject".into())
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(column.title()),
-                );
+            let width = fit.width(column);
+            if width.is_none() && column != Column::Subject {
                 continue;
             }
-            let Some(width) = fit.width(column) else { continue };
             let name = column.name();
-            let place = div().debug_selector(move || format!("column-{name}")).flex_none().w(px(width));
+            let sort = column.sorts_by().filter(|_| order.is_some());
+            let sorted = order.filter(|o| Some(o.by) == column.sorts_by()).map(|o| o.ascending);
+            let title = div()
+                .truncate()
+                .when_some(sorted, |d, up| d.debug_selector(move || sorted_name(up).into()).text_color(Theme::bright()))
+                .child(match sorted {
+                    Some(up) => format!("{} {}", column.title(), if up { "↑" } else { "↓" }),
+                    None => column.title().to_string(),
+                });
+            let place = div()
+                .id(("column", column as usize))
+                .debug_selector(move || format!("column-{name}"))
+                .map(|d| match width {
+                    Some(width) => d.flex_none().w(px(width)),
+                    None => d.flex_1().min_w_0(),
+                })
+                .when_some(sort, |d, by| {
+                    d.cursor_pointer()
+                        .hover(|s| s.text_color(Theme::bright()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.sort_list(by, cx)))
+                });
             row = row.child(if column.is_name() {
                 place
                     .relative()
-                    .child(div().truncate().child(column.title()))
+                    .child(title)
                     // The edge to drag sits in the gap after the column.
                     .child(
                         div()
@@ -152,22 +179,16 @@ impl MailView {
                             .child(div().w(px(1.)).h_full().bg(Theme::border()))
                             .on_drag(ResizeHandle::Column(column), |_, _, _, cx| cx.new(|_| DragGhost)),
                     )
-                    .into_any_element()
             } else if column.is_mark() {
                 let font = font.clone();
-                place
-                    .id(("column-mark", column as usize))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(mark_name(column))
-                    .tooltip(move |_, cx| {
-                        let font = font.clone();
-                        cx.new(|_| Tip { says: column.title(), name: "column-tip", font }).into()
-                    })
-                    .into_any_element()
+                place.flex().items_center().justify_center().child(mark_name(column, sorted)).tooltip(move |_, cx| {
+                    let font = font.clone();
+                    cx.new(|_| Tip { says: column.title(), name: "column-tip", font }).into()
+                })
+            } else if column == Column::Subject {
+                place.child(title)
             } else {
-                place.flex().justify_end().child(column.title()).into_any_element()
+                place.flex().justify_end().child(title)
             });
         }
         row
