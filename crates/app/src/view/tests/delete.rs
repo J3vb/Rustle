@@ -471,3 +471,33 @@ fn a_refused_delete_does_not_undo_or_hide_the_next_one(cx: &mut TestAppContext) 
         assert!(matches!(&v.state.status, Status::Error(m) if m.contains("Could not delete")), "{:?}", v.state.status);
     });
 }
+
+/// Jeroen's test: clicking Delete fast, the line jumped on but the mail before it was
+/// there again. Its delete was still waiting for its turn at the mail server when the
+/// answer for an earlier delete made the list be read again from the store.
+#[gpui::test]
+fn fast_deletes_do_not_bring_back_mail_whose_delete_is_still_on_its_way(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    cx.simulate_keystrokes("down");
+    let ids: Vec<MessageId> = view.read_with(cx, |v, _| v.state.messages[..3].iter().map(|m| m.id).collect());
+    // Three quick clicks on the button.
+    for _ in 0..3 {
+        click(cx, "delete");
+    }
+    undo_time_passes(cx);
+    assert_eq!(moves_and_deletes(&rec).len(), 3);
+    // The first delete is done: its row is gone, the engine says so, and the folders are read again.
+    view.read_with(cx, |v, _| {
+        let at = v.state.store().message_location(ids[0]).unwrap();
+        v.state.store().delete_uids(at.folder, &[at.uid]).unwrap();
+    });
+    rec.events.try_send(Event::Relocated { account, count: 1 }).unwrap();
+    rec.events.try_send(Event::FoldersRefreshed { account }).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.messages.len(), 27, "the other two are still in the store, and still out of the list");
+        assert!(v.state.messages.iter().all(|m| !ids.contains(&m.id)));
+        assert!(!ids.contains(&v.state.selected().unwrap().id), "and the open mail is not a deleted one");
+    });
+}
