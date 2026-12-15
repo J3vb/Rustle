@@ -12,6 +12,7 @@ pub mod images;
 pub mod outbox;
 mod runtime;
 pub mod search;
+pub mod server_drafts;
 pub mod setup;
 pub mod sync;
 pub mod unsubscribe;

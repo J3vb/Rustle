@@ -10,8 +10,8 @@ use gpui::{
 use crate::input::{Changed, TextInput};
 
 use crate::settings::{
-    Appearance, BUNDLED_FONTS, LineSpacing, MailLook, NoticeDetails, SYNC_CHOICES, SYSTEM_FONTS, Settings, TextSize,
-    sync_label,
+    Appearance, BUNDLED_FONTS, LOCK_CHOICES, LineSpacing, MailLook, NoticeDetails, SYNC_CHOICES, SYSTEM_FONTS,
+    Settings, TextSize, lock_label, sync_label,
 };
 use crate::theme::{Theme, scaled};
 
@@ -28,6 +28,8 @@ pub enum SettingsEvent {
     ForgetPictureSenders,
     /// Open the unlock password dialog.
     Password(crate::lock::PasswordAsk),
+    /// Lock Rustle now (only offered when an unlock password is set).
+    LockNow,
     /// Forget the order the user gave the folders.
     StandardFolderOrder,
     /// Forget the order the user gave the accounts.
@@ -71,6 +73,9 @@ pub struct SettingsView {
 }
 
 /// The groups of settings, in the order they are shown.
+/// The choices of the "Undo send" setting, in seconds.
+pub const UNDO_SEND_CHOICES: [u32; 5] = [0, 5, 10, 20, 30];
+
 pub const GROUPS: [&str; 5] = ["Reading", "Mail", "Calendar", "Privacy and security", "Accounts and folders"];
 
 /// Does the setting `name` (with its line of `help`, in `group`) fit what was typed in the
@@ -351,6 +356,14 @@ impl Render for SettingsView {
         } else {
             chip("account-order-is-standard".into(), "Standard order", true)
         }];
+        let undo = UNDO_SEND_CHOICES
+            .into_iter()
+            .map(|secs| {
+                let label = if secs == 0 { "Off".to_string() } else { format!("{secs} seconds") };
+                chip(format!("undo-send-{secs}"), label, s.undo_send_seconds == secs)
+                    .on_click(cx.listener(move |t, _, _, cx| t.change(|s| s.undo_send_seconds = secs, cx)))
+            })
+            .collect();
         let conversations = vec![
             chip("conversations-on".into(), "One row per conversation", s.conversations)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.conversations = true, cx))),
@@ -371,6 +384,12 @@ impl Render for SettingsView {
             details("notice-details-locked", "Hide when a password is set", NoticeDetails::HideWhenLocked),
             details("notice-details-show", "Always show", NoticeDetails::Show),
             details("notice-details-hide", "Always hide", NoticeDetails::Hide),
+        ];
+        let dark_mail = vec![
+            chip("dark-mail-on".into(), "Dark", s.dark_mail)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.dark_mail = true, cx))),
+            chip("dark-mail-off".into(), "As the sender made it", !s.dark_mail)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.dark_mail = false, cx))),
         ];
         let autostart = self.autostart.map(|on| {
             let mut chips = vec![
@@ -435,6 +454,31 @@ impl Render for SettingsView {
             };
             entry(GROUPS[3], "Unlock password", help, chips)
         });
+        // Locking needs the password: without one the key opens by itself.
+        let away = (self.lock == Some(true)).then(|| {
+            let mut chips: Vec<_> = LOCK_CHOICES
+                .into_iter()
+                .map(|minutes| {
+                    chip(format!("lock-after-{minutes}"), lock_label(minutes), s.lock_after_minutes == minutes)
+                        .on_click(cx.listener(move |t, _, _, cx| t.change(|s| s.lock_after_minutes = minutes, cx)))
+                })
+                .collect();
+            chips.push(
+                chip("lock-with-windows".into(), "Also when Windows locks or sleeps", s.lock_with_windows)
+                    .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.lock_with_windows = !s.lock_with_windows, cx))),
+            );
+            chips.push(
+                chip("lock-now".into(), "Lock now", false)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::LockNow))),
+            );
+            entry(
+                GROUPS[3],
+                "Lock when away",
+                "After this long without keyboard or mouse, Rustle closes your mail and asks for the unlock \
+                 password again. While it is locked, no new mail comes in and calendar reminders do not show.",
+                chips,
+            )
+        });
 
         let sample = div()
             .debug_selector(|| "settings-sample".into())
@@ -474,12 +518,25 @@ impl Render for SettingsView {
                 looks,
             ),
             entry(
+                reading,
+                "Mail colours",
+                "Dark turns the original look of a mail dark, like the rest of Rustle (dark mode). \
+                 Pictures keep their own colours. The clean view is always dark.",
+                dark_mail,
+            ),
+            entry(
                 mail,
                 "Check all folders",
                 "New mail in the Inbox comes in by itself. This is how often every other folder is checked.",
                 intervals,
             ),
             entry(mail, "New mail", "What happens when new mail arrives in an Inbox.", notices),
+            entry(
+                mail,
+                "Undo send",
+                "After Send, a message waits this long with an Undo button before it goes out.",
+                undo,
+            ),
             entry(
                 mail,
                 "Message list",
@@ -515,6 +572,7 @@ impl Render for SettingsView {
         ];
         entries.extend(autostart);
         entries.extend(lock);
+        entries.extend(away);
         entries.extend([
             entry(
                 accounts,

@@ -27,7 +27,9 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Alt+↑ / Alt+↓ | previous / next folder |
 | F5 | sync now |
 | Ctrl+N | new message |
-| Ctrl+R / Ctrl+Shift+R | reply / reply all |
+| Ctrl+R or R / Ctrl+Shift+R | reply / reply all |
+| C | new message (same as Ctrl+N) |
+| Ctrl+Z | undo the last delete (for five seconds) |
 | Ctrl+F | forward (attachments go along) |
 | Ctrl+U | view the source of the open mail (while reading) |
 | Ctrl+O | open an .eml mail file |
@@ -45,8 +47,8 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | F | flag / unflag (all selected messages) |
 | Ctrl+C | copy text from the open message: drag with the mouse to mark text first (double-click marks a word, triple-click a line, Shift+click extends). With nothing marked it copies the whole message. |
 | Ctrl and + / - (or Ctrl + mouse wheel over the text) | make the open mail bigger or smaller. It stays for the next mail until you close Rustle. Ctrl+0 sets it back. |
-| Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good (asks first) |
-| A | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
+| Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good, after a question on screen (Enter = delete, Esc = cancel) |
+| A or E | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
 | B | snooze the selected messages: they come back later (see Snooze). Also the **Snooze** button. |
 | Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Filters: `has:attachment`, `is:unread`, `is:read`, `is:flagged` (or `is:starred`), `after:2026-12-01` and `before:2026-12-31` (also `1-12-2026`). A filter works on its own too: `has:attachment is:unread`. Results come a moment after you stop typing. Enter or ↓ goes to the results at once, Esc clears. |
@@ -54,6 +56,10 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+, | settings |
 | Ctrl+` | show or hide the activity log |
 | Ctrl+Q | quit |
+
+## Quick filter and sort
+
+The bar above the mail list narrows the open folder. **Unread**, **Flagged**, **Attachment** and **Contacts** (mail from people in your address book) can be combined. Type words in the box (Ctrl+Shift+K jumps there) to keep mail whose subject or sender has all of them. The filter stays when you open another folder; **Clear** takes it away. **Sort** puts the list in order of Date, From, Subject or Size; click the same one again to turn the order around. Rustle remembers the order. Conversations are grouped only in the normal view (newest first, no filter).
 
 ## The buttons above a mail
 
@@ -85,6 +91,10 @@ The **B**, **I**, **U** and **• List** buttons sit above the text you write. M
 
 When you press Send the message goes into the Outbox and the screen is free again at once. Rustle sends it in the background. If the mail server cannot be reached (no internet, server down) the message stays in the Outbox and Rustle tries again by itself: after 30 seconds, then 1, 2 and 5 minutes, then every 15 minutes, and right away when a sync works again. This also goes on after you close and open Rustle. The **Outbox** button at the top only shows when something waits; it lists each message with the reason, and **Send now**, **Change** (opens it as a draft again) and **Delete**. A message the server refuses for good (for example an address that does not exist) is not tried again: change or delete it. A message that waits for a new sign-in is sent as soon as you have signed in. If you close Rustle while a message is going out, it gets up to 10 seconds to finish.
 
+**Undo send**: after **Send** a bar at the bottom says *Sending in a moment…* with an **Undo** button. For 10 seconds you can take the message back; it opens again in the compose screen. Settings, **Undo send**, sets the time (5 to 30 seconds) or turns it off.
+
+**Send later**: next to **Send**, pick *In 1 hour*, *Tomorrow 08:00* or *Monday 08:00*, or type a time (`2026-12-24 08:30`, `24/12 8:30`, or just `14:00`) and press Enter. The message waits in the Outbox, which says when it goes ("Sends Mon 21 Dec 08:00"). **Send now** sends it at once, **Change** takes it back as a draft. Rustle has to be running at that time; if it isn't, the message goes out the next time you start it.
+
 ## Calendar
 
 **Month** and **Week** at the top (or the keys M and W) switch the view; Rustle remembers your choice. The week view shows Monday to Sunday with the hours down the side, opens on 07:00, and puts all-day events in a row above the hours. Events at the same time stand side by side. A red line marks now. Click a day's name to see its events on the right, click an event to open it, double-click an empty hour to make a new event there. ← → move a day, PageUp / PageDown go back or on (a month in the month view, a week in the week view), T goes to today, N makes a new event. In the month view a click on a grey day of the month before or after selects that day and shows its events; the month stays where it is until you use the arrows. Week numbers stand in front of each week in the month view and in the title of the week view (counted the European way: weeks start on Monday, week 1 holds the first Thursday of the year). Settings has a switch to hide them.
@@ -97,7 +107,7 @@ An event that has a reminder (set in Google Calendar, Outlook, your phone or any
 
 ## Invitations
 
-A mail with a meeting invitation shows a card above the text: who invites you, to what, when (in your own time zone) and where. **Accept**, **Maybe** and **Decline** send your answer to the organizer by mail, in the form calendar programs understand, so it shows up in their Outlook, Google Calendar or other calendar. The card remembers your answer (a check mark on the button); press another button to change it. If the organizer changes the meeting, the card asks again. A cancellation and somebody's answer to your own invitation get a card too, without buttons. When the meeting is in one of your calendars, the card has a link to that day. Rustle does not put the meeting in your calendar itself and does not change your answer there: Gmail, Outlook and most other servers add an invitation to your calendar on their own.
+A mail with a meeting invitation shows a card above the text: who invites you, to what, when (in your own time zone) and where. **Accept**, **Maybe** and **Decline** send your answer to the organizer by mail, in the form calendar programs understand, so it shows up in their Outlook, Google Calendar or other calendar. The card shows the organizer's address: that is where your answer goes. When the mail came from someone else than the organizer, the card warns you, and a press on an answer first asks **Send anyway** or **Don't send** (anyone can write any organizer into an invitation). The card remembers your answer (a check mark on the button); press another button to change it. If the organizer changes the meeting, the card asks again. A cancellation and somebody's answer to your own invitation get a card too, without buttons. When the meeting is in one of your calendars, the card has a link to that day. Rustle does not put the meeting in your calendar itself and does not change your answer there: Gmail, Outlook and most other servers add an invitation to your calendar on their own.
 
 ## Contacts
 
@@ -170,11 +180,25 @@ Click **Bcc** next to the Cc line to add people the other recipients do not see.
 
 ## Drafts
 
-A message you are writing is saved by itself a moment after you stop typing, and when you close it with Esc or **Close**. The **Drafts** button at the top (it shows only when there are drafts) lists them; click one to go on writing. Sending removes the draft, **Discard** throws it away (it asks first). Drafts are kept on this computer only, not in the Drafts folder on the mail server.
+A message you are writing is saved by itself a moment after you stop typing, and when you close it with Esc or **Close**. The **Drafts** button at the top (it shows only when there are drafts) lists them; click one to go on writing. Sending removes the draft, **Discard** throws it away (it asks first).
+
+When you close a message with Esc or **Close**, a copy also goes to the **Drafts** folder on your mail server, so you can finish it in webmail or on your phone. Each time you close it again, the copy there is replaced by the newer version. Sending, **Discard** or deleting the draft here removes that copy too. A message still being written while Rustle is closed stays on this computer until you close it. Addresses that are not finished yet are left out of the copy on the server; your draft here keeps everything. A draft you start in webmail or on your phone shows in the Drafts folder here, but opens to read, not to go on writing.
+
+## Account settings
+
+Click the small wheel behind an account's name. There you can change **Your name** (press **Save name**; it is shown in front of your address in mail you send), the signature and the send-as addresses. For an account with its own servers (not Gmail, Outlook or a known provider) the incoming and outgoing server and port are there too: change them, type your password and press **Sign in again**. Rustle only keeps the new servers when signing in there works.
+
+## Account settings
+
+Click the small wheel behind an account's name. There you can change **Your name** (press **Save name**; it is shown in front of your address in mail you send), the signature and the send-as addresses. For an account with its own servers (not Gmail, Outlook or a known provider) the incoming and outgoing server and port are there too: change them, type your password and press **Sign in again**. Rustle only keeps the new servers when signing in there works.
 
 ## Signature
 
 Click the small wheel behind an account's name in the folder list, type the text under **Signature** and press **Save signature**. It is put under every new message, reply and forward from that account (above the quoted mail). Picking another sender while writing swaps in that account's signature.
+
+## Send as another address
+
+Do you also send as `info@yourshop.be` through the same account? Click the small wheel behind the account's name, type the addresses under **Send as** (one per line, like `Shop <info@yourshop.be>`) and press **Save addresses**. While writing, click **From** to switch between the account's own address and these. A reply to mail that was sent to one of them goes out from that address by itself, and a draft remembers which one you picked. The mail server must allow sending as that address (Gmail: add it under *Send mail as* in Gmail's settings first).
 
 ## Columns of the mail list
 
@@ -200,6 +224,12 @@ The first sync brings in the newest 2000 messages of each folder. The list shows
 
 Rustle keeps a connection open on each Inbox, so new mail shows up within seconds (on servers that support IMAP IDLE; most do). Windows shows a notification with the sender and subject; click it to open the mail. The window title shows how many unread messages your inboxes hold, like `(3) Rustle`. All folders are still checked every 5 minutes, and F5 checks right away.
 
+## Undo a delete
+
+A deleted mail leaves the list at once, but Rustle waits five seconds before it tells the mail server. In that time the status bar at the bottom shows **Undo**: click it or press Ctrl+Z and the mail is back, as if nothing happened. Only the last delete can be undone; a new delete, or closing Rustle, sends the one that was waiting. A mail deleted from its own window is deleted right away.
+
+A delete **for good** (inside Trash, or in an account without a Trash folder) first asks "Delete for good?" in the middle of the window. **Enter** or the Delete button says yes, **Esc** or Cancel says no. Pressing Delete a second time does nothing, so a hurried double press cannot remove mail.
+
 ## Problems
 
 When something goes wrong (a server says no, a sign-in ran out, a file would not save), the status bar at the bottom says so in red. It stays there while other accounts keep syncing. Every problem is also kept in a list: click **⚠** in the status bar to see the recent ones with their time, and **Clear** to empty it.
@@ -218,14 +248,18 @@ The settings are on one page, in five groups: **Reading**, **Mail**, **Calendar*
 - **New mail**: show a notification or not.
 - **Message list**: one row per conversation (the standard) or one row per mail.
 - **Mail look**: original look (the standard) or clean view, for mail that was made as a web page. Every mail also has its own switch.
+- **Mail colours**: **Dark** turns the original look of a mail dark too, so a white mail does not light up your screen. Pictures keep their own colours. Off by default; with the light colours it does nothing.
 - **Pictures from the web**: ask first (the standard) or always show. **Forget trusted senders** empties the list of senders you chose "Always show" for.
 - **Unlock password**: set, change or remove the password Rustle asks for at start (see below).
+- **Lock when away** (only with an unlock password): after how long without keyboard or mouse Rustle locks itself, whether it also locks when Windows locks or the PC sleeps, and **Lock now**.
 
 ## Your mail on this PC is encrypted
 
 Everything Rustle keeps on your PC (mail, pictures, attachments, the search index, drafts and the outbox) is in one encrypted file. Its key is kept in Windows Credential Manager. A stolen laptop or a copied Rustle folder shows nothing readable. An older Rustle's unencrypted file is converted on the first start, then overwritten and deleted.
 
 Without an unlock password, anyone who can sign in to your Windows account can open Rustle. With one (Settings → **Unlock password**), Rustle asks for it every time it starts. Pick at least 8 characters; a short sentence works well. There is no way to get a forgotten password back: **Start fresh** on the unlock screen keeps the old file aside and downloads your mail again, but drafts and unsent mail that were only on this PC are lost.
+
+With an unlock password, Rustle also locks itself when you are away: after 15 minutes without keyboard or mouse, and when Windows locks or the PC goes to sleep (change both in Settings → **Lock when away**). A mail you were writing is kept as a draft. While Rustle is locked no new mail comes in and calendar reminders do not show; type the password to go on. Forgot it? Close Rustle and open it again: the start screen has **Start fresh**.
 
 What it does not stop: a program spying on you while Rustle is open and unlocked. More in [SECURITY.md](../SECURITY.md).
 

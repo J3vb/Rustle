@@ -16,6 +16,9 @@ mod flag_queue;
 mod flags;
 #[path = "sync_regression/pool.rs"]
 mod pool;
+mod slow_servers;
+#[path = "sync_regression/stopping.rs"]
+mod stopping;
 
 struct Setup {
     store: Store,
@@ -1535,13 +1538,13 @@ mod account_setup {
         assert!(
             matches!(w.creds.credentials(&acc).await.unwrap(), rustle_accounts::Credentials::Password(p) if p == "old")
         );
-        w.setup().sign_in(id, Some(Secret::new("new"))).await.unwrap();
+        w.setup().sign_in(id, Some(Secret::new("new")), None).await.unwrap();
         assert!(
             matches!(w.creds.credentials(&acc).await.unwrap(), rustle_accounts::Credentials::Password(p) if p == "new")
         );
         // A rejected new password keeps the old one.
         w.server.reject_login(true);
-        assert!(w.setup().sign_in(id, Some(Secret::new("bad"))).await.is_err());
+        assert!(w.setup().sign_in(id, Some(Secret::new("bad")), None).await.is_err());
         assert_eq!(w.secrets.get(id, SecretKind::Password).unwrap().as_deref(), Some("new"));
     }
 
@@ -1883,6 +1886,52 @@ mod sending {
         handle.shutdown();
     }
 
+    /// Feature list: "Aliases". Only addresses set up for the account can be the sender.
+    #[test]
+    fn mail_goes_out_only_as_an_address_of_the_account() {
+        use rustle_domain::Address;
+        let s = synced();
+        let handle = outbox_engine(&s, 40);
+        let alias = Address { name: Some("Shop".into()), email: "info@example.be".into() };
+        let mut as_alias = draft("anna@example.be");
+        as_alias.from = Some(alias.clone());
+        handle.send(Command::Send { account: s.account.id, draft: as_alias.clone(), source: None });
+        let events = wait_for(&handle, |e| matches!(e, Event::SendFailed { .. }));
+        assert!(
+            matches!(events.last(), Some(Event::SendFailed { error, .. }) if error.contains("not one of this account"))
+        );
+        assert!(s.store.outbox_list().unwrap().is_empty());
+
+        s.store.set_aliases(s.account.id, &[Address { email: "INFO@example.be".into(), ..alias }]).unwrap();
+        handle.send(Command::Send { account: s.account.id, draft: as_alias, source: None });
+        wait_for(&handle, |e| matches!(e, Event::MessageSent { .. }));
+        handle.shutdown();
+    }
+
+    /// Review: mail that waits (send later, undo send) must not go out as an alias
+    /// that was taken off the account while it waited.
+    #[test]
+    fn waiting_mail_does_not_go_out_as_an_address_taken_off_the_account() {
+        use rustle_domain::{Address, OutboxState};
+        use rustle_engine::Kept;
+        let s = synced();
+        let handle = outbox_engine(&s, 40);
+        let alias = Address { name: None, email: "info@example.be".into() };
+        s.store.set_aliases(s.account.id, std::slice::from_ref(&alias)).unwrap();
+        let mut later = draft("anna@example.be");
+        later.from = Some(alias);
+        later.send_at = Some(chrono::Utc::now().timestamp_millis() + 300);
+        handle.send(Command::Send { account: s.account.id, draft: later, source: None });
+        wait_for(&handle, |e| matches!(e, Event::SendQueued { .. }));
+        s.store.set_aliases(s.account.id, &[]).unwrap();
+        let events = wait_for(&handle, |e| matches!(e, Event::SendFailed { .. } | Event::MessageSent { .. }));
+        assert!(matches!(events.last(), Some(Event::SendFailed { kept: Kept::Stopped, .. })), "{events:?}");
+        assert!(s.server.sent().is_empty());
+        let parked = s.store.outbox_list().unwrap();
+        assert_eq!(parked[0].state, OutboxState::Stopped);
+        handle.shutdown();
+    }
+
     #[test]
     fn a_refused_sign_in_parks_the_mail_until_send_now_is_pressed() {
         use rustle_domain::OutboxState;
@@ -1919,7 +1968,8 @@ mod sending {
         assert!(matches!(events.last(), Some(Event::SendFailed { kept: Kept::Stopped, .. })), "{events:?}");
 
         s.server.reject_login(false);
-        let again = Command::SignIn { account: s.account.id, password: Some(rustle_domain::Secret::new("pw")) };
+        let again =
+            Command::SignIn { account: s.account.id, password: Some(rustle_domain::Secret::new("pw")), servers: None };
         handle.send(again);
         let events = wait_for(&handle, |e| matches!(e, Event::MessageSent { .. }));
         assert!(events.contains(&Event::SignedIn { account: s.account.id }), "{events:?}");
@@ -2126,6 +2176,35 @@ mod relocate {
         assert!(!events.iter().any(|e| matches!(e, Event::NewMail { .. })), "{events:?}");
         assert_eq!(s.inbox().total, 2, "the mail is in the inbox");
         handle.shutdown();
+    }
+
+    /// Review of undo delete: a delete right before the program closes was cut off. It was
+    /// gone here, never reached the mail server, and came back at the next start.
+    #[test]
+    fn closing_waits_for_a_delete_that_is_on_its_way() {
+        let s = with_trash();
+        let uid = s.server.deliver("INBOX", "Gone", "x@y.be", 1);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(s.sync());
+        let m = s.first_inbox_message();
+        let handle = Engine::start(EngineConfig {
+            store: s.store.clone(),
+            backend: Arc::new(s.server.clone()),
+            credentials: s.creds.clone(),
+            secrets: Arc::new(MemorySecrets::default()),
+            authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+            sync_interval: None,
+            sync_options: SyncOptions::default(),
+            updates: None,
+            outbox: Default::default(),
+            watch: None,
+        });
+        // The mail server is slow: the delete is still running when the program closes.
+        s.server.slow_open(Some(Duration::from_millis(300)));
+        handle.send(Command::Delete(vec![m.id]));
+        handle.shutdown();
+        assert!(!s.server.uids("INBOX").contains(&uid), "the delete reached the mail server");
+        assert_eq!(s.server.uids("Trash").len(), 1);
     }
 
     #[test]

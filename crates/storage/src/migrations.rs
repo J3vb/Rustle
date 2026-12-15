@@ -310,4 +310,13 @@ pub const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX snoozed_until ON snoozed(until);
     "#,
+    // 22: send later: a message in the outbox waits until this time (Unix ms; 0 = now).
+    // Kept apart from next_try_at, which a working sync resets to "now".
+    r#"
+    ALTER TABLE outbox ADD COLUMN send_at INTEGER NOT NULL DEFAULT 0;
+    "#,
+    // 23: other addresses an account can send as (aliases), as a JSON list of {name, email}.
+    r#"
+    ALTER TABLE accounts ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]';
+    "#,
 ];

@@ -10,8 +10,11 @@ use tracing::{debug, error, info};
 use crate::sidebar::{Collapsed, Order, arrange};
 
 mod all_inboxes;
+mod delete;
 mod notice;
+mod outbox;
 mod own_replies;
+mod quick;
 mod snooze;
 mod unsubscribe;
 
@@ -122,6 +125,8 @@ pub struct MailState {
     pub body: BodyView,
     /// While set, the list shows search results from all folders instead of one folder.
     pub search: Option<String>,
+    quick: rustle_storage::QuickFilter, // see state/quick.rs
+    list_order: rustle_storage::ListOrder,
     /// Pictures of the open message by their `src` (cid: or web address).
     pub pictures: std::collections::HashMap<String, Picture>,
     /// The pictures that came inside the open message, unpacked once when it was opened.
@@ -141,10 +146,13 @@ pub struct MailState {
     pub read_later: Option<MessageId>,
     pub update: Update,
     /// Deleting from Trash is for good, so the first Delete press only asks.
-    confirm_delete: Option<Vec<MessageId>>,
+    confirm_delete: Option<(Vec<MessageId>, String)>,
     /// The rows picked with Ctrl or Shift, when there is more than one.
     /// Empty means: only the open row (`selected_message`) is selected.
     marked: HashSet<MessageId>,
+    /// Mail the user just deleted. The delete is held back for a few seconds so it can be
+    /// undone; meanwhile these stay out of the list, whatever a reload reads from the store.
+    held: HashSet<MessageId>,
     /// The row a Shift selection stretches from.
     anchor: Option<MessageId>,
     /// Emptying Trash or Junk is for good, so the first click only asks.
@@ -243,6 +251,8 @@ impl MailState {
             last_sync: None,
             body: BodyView::Nothing,
             search: None,
+            quick: Default::default(),
+            list_order: Default::default(),
             pictures: std::collections::HashMap::new(),
             sent_pictures: std::collections::HashMap::new(),
             original: None,
@@ -252,6 +262,7 @@ impl MailState {
             ask_before_web_pictures: true,
             confirm_delete: None,
             marked: HashSet::new(),
+            held: HashSet::new(),
             anchor: None,
             confirm_empty: None,
             read_later: None,
@@ -336,10 +347,7 @@ impl MailState {
                 error!(error = %e, "could not load all inboxes");
                 Vec::new()
             }),
-            (None, Some(f)) => self.store.list_messages(f, ask, 0).unwrap_or_else(|e| {
-                error!(error = %e, "could not load messages");
-                Vec::new()
-            }),
+            (None, Some(f)) => self.load_folder(f, ask),
             (None, None) => Vec::new(),
         };
         self.show_messages(found);
@@ -347,10 +355,18 @@ impl MailState {
 
     /// Put a freshly read list on screen: at most `limit` messages, one more tells there are more.
     fn show_messages(&mut self, mut found: Vec<MessageSummary>) {
-        let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
+        // Counted before held mail is taken out: the one extra row may be a held one.
         self.has_more = found.len() > self.limit as usize;
+        if !self.held.is_empty() {
+            found.retain(|m| !self.held.contains(&m.id));
+        }
+        let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
         found.truncate(self.limit as usize);
         self.add_own_replies(&mut found);
+        if !self.held.is_empty() {
+            // Own answers come from other folders: one of them can be held too.
+            found.retain(|m| !self.held.contains(&m.id));
+        }
         // The open message stays on screen: when newer mail of its conversation
         // came in and would fold it away, the conversation is shown opened.
         if let Some(open) = selected_uid.and_then(|id| found.iter().find(|m| m.id == id))
@@ -376,11 +392,6 @@ impl MailState {
         if self.selected_message.is_none() {
             self.body = BodyView::Nothing;
         }
-    }
-
-    /// Mail is grouped by conversation in a folder, not in search results.
-    fn grouping(&self) -> bool {
-        self.conversations && self.search.is_none()
     }
 
     /// Turn loaded messages (newest first) into list rows: a conversation is one row,
@@ -441,12 +452,7 @@ impl MailState {
     fn rearrange(&mut self, keep_selected: Option<MessageId>) {
         let mut all: Vec<MessageSummary> = std::mem::take(&mut self.messages);
         all.extend(std::mem::take(&mut self.folded).into_values().flatten());
-        // The same order as the store gave: search results by date and row, a list by date and uid.
-        if self.search.is_some() {
-            all.sort_by_key(|m| std::cmp::Reverse((m.date, m.id.0)));
-        } else {
-            all.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid, m.id.0)));
-        }
+        self.sort_rows(&mut all);
         self.arrange(all);
         self.selected_message = keep_selected.and_then(|id| self.messages.iter().position(|m| m.id == id));
     }
@@ -1104,40 +1110,6 @@ impl MailState {
         }]
     }
 
-    /// Delete the selected message: it leaves the list now and the next one is selected.
-    pub fn delete_selected(&mut self) -> Vec<Command> {
-        let ids = self.selection();
-        if ids.is_empty() {
-            return Vec::new();
-        }
-        // (message, its folder) of everything chosen.
-        let chosen: Vec<(MessageId, FolderId)> =
-            self.loaded().filter(|m| ids.contains(&m.id)).map(|m| (m.id, m.folder_id)).collect();
-        let for_good = chosen.iter().filter(|(_, folder)| self.deletes_for_good(*folder)).count();
-        if for_good > 0 && self.confirm_delete.as_ref() != Some(&ids) {
-            self.status = Status::Error(match (ids.len(), for_good) {
-                (1, _) => "This deletes the message for good. Press Delete again to confirm.".into(),
-                (n, g) if n == g => format!("This deletes {n} messages for good. Press Delete again to confirm."),
-                (n, g) => format!("This deletes {g} of the {n} messages for good. Press Delete again to confirm."),
-            });
-            self.confirm_delete = Some(ids);
-            return Vec::new();
-        }
-        self.confirm_delete = None;
-        // One command per account: the engine works on one mailbox at a time.
-        let mut per_account: Vec<(Option<AccountId>, Vec<MessageId>)> = Vec::new();
-        for (id, folder) in &chosen {
-            let account = self.folder(*folder).map(|f| f.account_id);
-            match per_account.iter_mut().find(|(a, _)| *a == account) {
-                Some((_, list)) => list.push(*id),
-                None => per_account.push((account, vec![*id])),
-            }
-        }
-        self.take_out(&ids);
-        info!(count = ids.len(), "delete requested");
-        per_account.into_iter().map(|(_, list)| Command::Delete(list)).collect()
-    }
-
     /// The open folder, when the list shows a folder and not search results.
     fn open_folder(&self) -> Option<&Folder> {
         if self.all_inboxes {
@@ -1197,15 +1169,6 @@ impl MailState {
         }
         info!(%folder, "empty folder requested");
         vec![Command::EmptyFolder(folder)]
-    }
-
-    /// True when Delete in this folder can't be undone: it is the Trash, or the
-    /// account has no Trash at all.
-    fn deletes_for_good(&self, folder: FolderId) -> bool {
-        let Some(tree) = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder)) else {
-            return false;
-        };
-        tree.folders.iter().find(|f| f.role == Some(FolderRole::Trash)).is_none_or(|trash| trash.id == folder)
     }
 
     /// Move messages to another folder. Messages already in that folder are skipped.
@@ -1733,6 +1696,8 @@ impl MailState {
             Event::SignedIn { account } => {
                 self.set_sign_in(*account, false);
                 self.status = Status::Ok("Signed in".into());
+                // Its name or servers may have changed with it.
+                self.reload();
             }
             Event::AccountRemoved { .. } => {
                 self.status = Status::Ok("Account removed".into());
@@ -1750,9 +1715,7 @@ impl MailState {
             Event::MessageSent { saved_copy, .. } => {
                 self.status = Status::Ok(if *saved_copy { "Sent, copy saved in Sent".into() } else { "Sent".into() });
             }
-            Event::SendQueued { .. } => {
-                self.status = Status::Ok("Sending…".into());
-            }
+            Event::SendQueued { id, .. } => self.status = Status::Ok(self.queued_text(*id)),
             Event::OutboxChanged => {}
             Event::SendFailed { error, kept, .. } => {
                 use rustle_engine::Kept;
@@ -2092,7 +2055,7 @@ mod tests {
         s.select_folder(trash);
         s.select_all();
         assert!(s.delete_selected().is_empty());
-        assert!(matches!(&s.status, Status::Error(m) if m.contains("3 messages for good")), "{:?}", s.status);
+        assert!(matches!(&s.status, Status::Ok(m) if m.contains("3 messages for good")), "{:?}", s.status);
         assert_eq!(s.messages.len(), 3);
         // Changing the selection in between asks again.
         s.select_message(0);
@@ -2578,7 +2541,7 @@ mod tests {
         s.select_message(0);
         let id = s.messages[0].id;
         assert!(s.delete_selected().is_empty(), "first press only asks");
-        assert!(matches!(&s.status, Status::Error(m) if m.contains("for good")));
+        assert!(matches!(&s.status, Status::Ok(m) if m.contains("for good")));
         assert_eq!(s.messages.len(), 1);
         assert_eq!(s.delete_selected(), vec![Command::Delete(vec![id])]);
         assert!(s.messages.is_empty());
@@ -3171,7 +3134,7 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
     }
 
     /// A mail for the conversation tests: its own Message-ID and the ids it answers.
-    fn talk(uid: u32, date: i64, subject: &str, own: &str, answers: &[&str]) -> MessageHeaders {
+    pub(super) fn talk(uid: u32, date: i64, subject: &str, own: &str, answers: &[&str]) -> MessageHeaders {
         MessageHeaders {
             subject: subject.into(),
             message_id_header: Some(own.into()),
@@ -3182,7 +3145,7 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
 
     /// Inbox, newest first: "Re: Plan" (50), "Re: Plan" (40), "Plan" (30), s2 (20), s1 (10).
     /// The three Plan mails are one conversation.
-    fn store_with_conversation() -> (Store, FolderId, FolderId) {
+    pub(super) fn store_with_conversation() -> (Store, FolderId, FolderId) {
         let (store, _, inbox, sent) = store_with_mail();
         store
             .upsert_messages(
@@ -3197,7 +3160,7 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         (store, inbox, sent)
     }
 
-    fn subjects(s: &MailState) -> Vec<(&str, i64)> {
+    pub(super) fn subjects(s: &MailState) -> Vec<(&str, i64)> {
         s.messages.iter().map(|m| (m.subject.as_str(), m.date)).collect()
     }
 
@@ -3325,7 +3288,7 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         let mut s = MailState::new(store.clone());
         s.select_message(0);
         assert!(s.delete_selected().is_empty());
-        assert_eq!(s.status, Status::Error("This deletes 3 messages for good. Press Delete again to confirm.".into()));
+        assert_eq!(s.status, Status::Ok("Delete 3 messages for good?".into()));
         assert_eq!(s.delete_selected(), vec![Command::Delete(plan.clone())]);
         assert_eq!(subjects(&s), [("s2", 20), ("s1", 10)]);
         assert_eq!(s.selected_message, Some(0));
@@ -3440,60 +3403,5 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         assert_eq!(s.loaded_len(), extra as usize + 5);
         assert!(matches!(s.thread_row(0), ThreadRow::Lead { count, .. } if count == extra as usize + 3));
         assert_eq!(s.footer(), ListFooter::None);
-    }
-
-    /// Feature list: "Own replies shown inside conversations".
-    #[test]
-    fn my_sent_answers_show_in_the_conversation_but_stay_where_they_are() {
-        let (store, inbox, sent) = store_with_conversation();
-        // My answer to "Re: Plan" (40) is the newest mail of the conversation.
-        store.upsert_messages(sent, &[talk(1, 60, "Re: Plan", "<me@x>", &["<a@x>", "<b@x>"])]).unwrap();
-        store.upsert_messages(sent, &[talk(2, 70, "Lonely", "<l@x>", &[])]).unwrap();
-        let mut s = MailState::new(store);
-        assert_eq!(s.selected_folder, Some(inbox));
-        // The conversation keeps its place and its newest Inbox mail leads; mail I sent
-        // that answers nothing here is not shown.
-        assert_eq!(subjects(&s), [("Re: Plan", 50), ("s2", 20), ("s1", 10)]);
-        assert!(matches!(s.thread_row(0), ThreadRow::Lead { count: 4, unread: 3, .. }));
-        assert_eq!(s.loaded_len(), 5, "sent answers are not counted as mail of the folder");
-
-        s.set_thread_open(0, true);
-        assert_eq!(
-            subjects(&s),
-            [("Re: Plan", 50), ("Re: Plan", 60), ("Re: Plan", 40), ("Plan", 30), ("s2", 20), ("s1", 10)]
-        );
-        assert!(s.lives_elsewhere(&s.messages[1]) && !s.lives_elsewhere(&s.messages[0]));
-        assert_eq!(s.messages[1].folder_id, sent);
-
-        // Acting on the whole conversation leaves my answer in Sent.
-        s.set_thread_open(0, false);
-        s.select_message(0);
-        let picked = s.selection();
-        assert_eq!(picked.len(), 3);
-        assert!(picked.iter().all(|id| s.loaded().any(|m| m.id == *id && m.folder_id == inbox)));
-        s.select_all();
-        assert!(s.selection().iter().all(|id| s.loaded().any(|m| m.id == *id && m.folder_id == inbox)));
-
-        // A shift-click range over the opened conversation leaves my answer out too.
-        s.set_thread_open(0, true);
-        s.select_message(0);
-        s.select_range_to(3);
-        assert_eq!(s.marked.len(), 3);
-        assert!(s.marked.iter().all(|id| s.loaded().any(|m| m.id == *id && m.folder_id == inbox)));
-        s.set_thread_open(0, false);
-
-        // With the Inbox lead open, a newer answer of mine does not force the conversation open.
-        s.select_message(0);
-        s.reload();
-        assert!(matches!(s.thread_row(0), ThreadRow::Lead { open: false, .. }));
-        assert_eq!(s.selected_message, Some(0));
-
-        // When the Inbox mail is gone, the answer alone is not shown.
-        s.take_out(&picked);
-        assert_eq!(subjects(&s), [("s2", 20), ("s1", 10)]);
-
-        // In Sent itself nothing is added.
-        s.select_folder(sent);
-        assert_eq!(s.messages.len(), 2);
     }
 }
