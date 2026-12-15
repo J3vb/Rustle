@@ -26,6 +26,7 @@ mod invite;
 mod layout;
 mod link;
 mod lock;
+mod notices;
 mod notify;
 mod pdf;
 mod reminders;
@@ -38,6 +39,7 @@ mod state;
 mod textarea;
 mod theme;
 mod view;
+mod window_place;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -58,12 +60,14 @@ use rustle_storage::paths::AppPaths;
 use rustle_storage::{DbKey, KeySlot, Store, StoreError, Vault};
 use rustle_telemetry::{LogBuffer, TelemetryOptions};
 
-use crate::layout::LayoutFile;
+use crate::layout::{Layout, LayoutFile};
 use crate::lock::{Security, UnlockEvent, UnlockMode, UnlockView};
 use crate::settings::SettingsFile;
 use crate::view::{Locked, MailView, Quit, key_bindings};
+use crate::window_place::WindowPlace;
 
 fn main() -> Result<()> {
+    rustle_webpane::load_system_dlls_only();
     let demo = std::env::args().any(|a| a == "--demo");
     let paths = AppPaths::resolve();
     let telemetry = rustle_telemetry::init(TelemetryOptions {
@@ -137,8 +141,20 @@ fn is_wrong_key(e: &anyhow::Error) -> bool {
 }
 
 fn window_options(title: &str, w: f32, h: f32, cx: &App) -> WindowOptions {
+    placed_window_options(title, w, h, None, cx)
+}
+
+/// Opens at `place` when it is still on a screen, else in the middle of the main screen.
+fn placed_window_options(title: &str, w: f32, h: f32, place: Option<WindowPlace>, cx: &App) -> WindowOptions {
+    let displays = cx.displays();
+    let screens: Vec<_> = displays.iter().map(|d| d.bounds()).collect();
+    let (display_id, bounds) = match place.and_then(|p| p.to_bounds(&screens)) {
+        Some((ix, bounds)) => (Some(displays[ix].id()), bounds),
+        None => (None, WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))),
+    };
     WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))),
+        window_bounds: Some(bounds),
+        display_id,
         titlebar: Some(TitlebarOptions { title: Some(title.to_string().into()), ..Default::default() }),
         ..Default::default()
     }
@@ -155,11 +171,10 @@ struct AfterLock {
     back: Option<Back>,
 }
 
-/// What a locked mail window passes on to the next one: its place, and the reminders that
-/// were snoozed or on screen (event ids and times only).
+/// What a locked mail window passes on to the next one: the reminders that were snoozed or on
+/// screen (event ids and times only). Its place is in the layout file, saved at the lock.
 #[derive(Clone)]
 struct Back {
-    bounds: WindowBounds,
     reminders: crate::reminders::KeptReminders,
 }
 
@@ -173,9 +188,12 @@ fn open_unlock(
     after: AfterLock,
     cx: &mut App,
 ) -> gpui::Task<anyhow::Result<gpui::WindowHandle<UnlockView>>> {
+    let appearance = SettingsFile(Some(paths.config_dir.join("settings.json"))).load().appearance;
+    theme::use_appearance(appearance, cx.window_appearance());
     cx.open_window(window_options("Rustle", 560., 420., cx), move |window, cx| {
         let db = paths.db_path();
-        let view = cx.new(|cx| UnlockView::new(mode, slot.clone(), db, cx).with_note(after.not_kept));
+        let view = cx
+            .new(|cx| UnlockView::new(mode, slot.clone(), Arc::new(KeyringSecrets), db, cx).with_note(after.not_kept));
         let handle = window.window_handle();
         let stopping = Rc::new(RefCell::new(after.stopping));
         let back = after.back;
@@ -262,12 +280,9 @@ fn open_main(
     // Only where the key is kept, never the key itself: the lock handler outlives the window.
     let slot = security.as_ref().map(|s| s.slot.clone());
     let paths = paths.clone();
-    let mut options = window_options("Rustle", 1280., 800., cx);
-    let reminders = back.as_ref().map(|b| b.reminders.clone());
-    if let Some(back) = &back {
-        options.window_bounds = Some(back.bounds);
-    }
-    cx.open_window(options, move |window, cx| {
+    let reminders = back.map(|b| b.reminders);
+    let place = layout_file.0.as_deref().map(Layout::load).and_then(|l| l.window);
+    cx.open_window(placed_window_options("Rustle", 1280., 800., place, cx), move |window, cx| {
         let view = cx.new(|cx| {
             let mut view = MailView::new(store, link::EngineLink::new(engine), logs.clone(), layout_file, cx);
             view.use_settings(settings_file, cx);
@@ -278,6 +293,8 @@ fn open_main(
             if let Some(maker) = web_maker {
                 view.use_web(maker, cx);
             }
+            view.open_last_folder();
+            view.remember_window_place(window, cx);
             view
         });
         window.focus(&view.read(cx).focus_handle_clone(), cx);
@@ -286,6 +303,7 @@ fn open_main(
         let main = view.downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             let _ = main.update(cx, |view, cx| {
+                view.save_layout_now();
                 view.close_readers(cx);
                 // Closing may wait for a running send or move; the window must not freeze for it.
                 view.stop_engine_in_background();
@@ -297,10 +315,8 @@ fn open_main(
             cx.subscribe(&view, move |view, locked: &Locked, cx| {
                 tracing::info!(why = ?locked.why, "locked; asking for the unlock password again");
                 let stopping = view.update(cx, |v, _| v.take_engine_stopper());
-                let back = handle
-                    .update(cx, |_, window, _| window.window_bounds())
-                    .ok()
-                    .map(|bounds| Back { bounds, reminders: locked.reminders.clone() });
+                view.update(cx, |v, _| v.save_layout_now());
+                let back = Some(Back { reminders: locked.reminders.clone() });
                 let after = AfterLock { not_kept: locked.not_kept.clone(), stopping, back };
                 // The unlock window opens first, so the app is never without a window. Without
                 // it the mail must not stay on screen: close Rustle instead.

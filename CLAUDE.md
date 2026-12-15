@@ -8,6 +8,7 @@ Personal Outlook-style email client for Windows. Rust + GPUI. Owner is a self-ta
 - Observability: log meaningful steps with `tracing` (spans carry account/folder). Never log secrets or tokens.
 - Ask before big rewrites or changing the approach.
 - Full working code, no TODO placeholders.
+- Files stay under 1000 lines and start with a `//!` line (`crates/repo-rules` checks both; see `docs/development.md`, "File size and code layout").
 
 ## Layout
 

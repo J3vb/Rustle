@@ -10,6 +10,8 @@ use rustle_engine::fake::FakeBackend;
 use rustle_engine::{Command, Engine, EngineConfig, Event, SyncOptions, sync_account};
 use rustle_storage::Store;
 
+mod slow_servers;
+
 struct Setup {
     store: Store,
     server: FakeBackend,
@@ -93,6 +95,26 @@ async fn flag_changes_on_server_reach_local_store() {
     let m = &s.store.list_messages(s.inbox().id, 10, 0).unwrap()[0];
     assert!(m.flags.seen && m.flags.flagged);
     assert_eq!(s.inbox().unread, 0);
+}
+
+/// Review finding (14 Dec 2026): a flag set here flipped back when a sync read
+/// the server's flags before the change had reached the server.
+#[tokio::test]
+async fn a_flag_set_here_is_not_flipped_back_by_a_sync_that_read_the_old_flags() {
+    let s = setup();
+    s.server.deliver("INBOX", "One", "a@example.com", 100);
+    s.sync().await;
+    let id = s.store.list_messages(s.inbox().id, 10, 0).unwrap()[0].id;
+    // Flagged here; the change is on its way to the server but not there yet.
+    s.store.set_message_flags(id, Flags { flagged: true, ..Default::default() }).unwrap();
+    s.server.deliver("INBOX", "Two", "b@example.com", 200);
+    let r = s.sync().await;
+    assert_eq!(r.new_messages, 1, "the sync did read the folder again");
+    assert!(s.store.message_flags(id).unwrap().flagged, "the user's flag stays");
+
+    s.server.without_modseq(true);
+    s.sync().await;
+    assert!(s.store.message_flags(id).unwrap().flagged, "also on servers without CONDSTORE");
 }
 
 #[tokio::test]
@@ -776,8 +798,34 @@ async fn a_change_made_here_makes_the_next_sync_look_again() {
     let id = s.first_inbox_message().id;
     s.store.set_message_flags(id, Flags { seen: true, ..Default::default() }).unwrap();
     let r = s.sync().await;
-    assert_eq!(r.flag_changes, 1, "the server still says unread");
-    assert_eq!(s.inbox().unread, 1);
+    assert_eq!(r.unchanged_folders, 1, "INBOX is read again");
+    // For a short while a flag set here wins over the server: the change may still
+    // be on its way there (see a_flag_set_here_is_not_flipped_back_by_a_sync_that_read_the_old_flags).
+    assert_eq!((r.flag_changes, s.inbox().unread), (0, 0));
+
+    // That while over (here: no while at all), the server's flags count again. The
+    // sync before must not have marked INBOX as seen, or it would be skipped now.
+    let later = SyncOptions { local_flags_seconds: 0, ..Default::default() };
+    let r = s.sync_with(&later).await;
+    assert_eq!((r.unchanged_folders, r.flag_changes, s.inbox().unread), (1, 1, 1), "the server's unread counts");
+    assert_eq!(s.sync().await.unchanged_folders, 2, "and then INBOX is skipped again");
+}
+
+/// Review finding: a flag kept from a change made here must not leave the folder
+/// marked as seen, also on servers that cannot report flag changes (no CONDSTORE).
+#[tokio::test]
+async fn a_kept_local_flag_is_looked_at_again_without_condstore() {
+    let s = setup();
+    s.server.without_modseq(true);
+    s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    s.sync().await;
+    let id = s.first_inbox_message().id;
+    s.store.set_message_flags(id, Flags { seen: true, ..Default::default() }).unwrap();
+    s.sync().await;
+    assert_eq!(s.inbox().unread, 0, "kept for a short while");
+    let later = SyncOptions { local_flags_seconds: 0, ..Default::default() };
+    s.sync_with(&later).await;
+    assert_eq!(s.inbox().unread, 1, "then the server's unread counts");
 }
 
 #[tokio::test]
@@ -1282,6 +1330,21 @@ async fn failed_body_fetch_caches_nothing() {
     let m = s.first_inbox_message();
     s.server.fail_actions(true);
     assert!(s.pool().fetch_body(m.id).await.is_err());
+    assert!(s.store.get_body(m.id).unwrap().is_none());
+}
+
+/// A server that says a mail is bigger than Rustle opens: nothing is downloaded, and
+/// the error says why in plain words.
+#[tokio::test]
+async fn a_mail_bigger_than_the_limit_is_not_downloaded() {
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "Huge", "a@example.com", 100);
+    s.server.set_size("INBOX", uid, rustle_engine::actions::MAX_MESSAGE + 1);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    let err = s.pool().fetch_body(m.id).await.unwrap_err();
+    assert!(err.to_string().contains("101 MB"), "{err}");
+    assert_eq!(s.server.raw_fetch_count(), 0);
     assert!(s.store.get_body(m.id).unwrap().is_none());
 }
 
@@ -2041,125 +2104,7 @@ mod relocate {
         handle.shutdown();
     }
 
-    /// A server that takes a while to answer a login, and (with `hang_logout`) never answers a goodbye.
-    struct SlowLogin(FakeBackend, bool);
-
-    /// A session of the fake server whose LOGOUT never answers, like a connection that died in sleep.
-    struct HangingLogout(Box<dyn rustle_engine::MailSession>);
-
-    #[async_trait::async_trait]
-    impl rustle_engine::MailSession for HangingLogout {
-        async fn list_folders(&mut self) -> Result<Vec<rustle_protocol::RemoteFolder>, rustle_engine::EngineError> {
-            self.0.list_folders().await
-        }
-        async fn examine(
-            &mut self,
-            path: &str,
-        ) -> Result<rustle_protocol::RemoteFolderStatus, rustle_engine::EngineError> {
-            self.0.examine(path).await
-        }
-        async fn all_uids(&mut self) -> Result<Vec<u32>, rustle_engine::EngineError> {
-            self.0.all_uids().await
-        }
-        async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, rustle_engine::EngineError> {
-            self.0.search_uids(key).await
-        }
-        async fn fetch_headers(
-            &mut self,
-            uids: &[u32],
-        ) -> Result<Vec<rustle_domain::MessageHeaders>, rustle_engine::EngineError> {
-            self.0.fetch_headers(uids).await
-        }
-        async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, rustle_engine::EngineError> {
-            self.0.fetch_flags(uids).await
-        }
-        async fn select(
-            &mut self,
-            path: &str,
-        ) -> Result<rustle_protocol::RemoteFolderStatus, rustle_engine::EngineError> {
-            self.0.select(path).await
-        }
-        async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, rustle_engine::EngineError> {
-            self.0.fetch_raw(uid).await
-        }
-        async fn store_flags(
-            &mut self,
-            uids: &[u32],
-            add: &[&str],
-            remove: &[&str],
-        ) -> Result<(), rustle_engine::EngineError> {
-            self.0.store_flags(uids, add, remove).await
-        }
-        async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), rustle_engine::EngineError> {
-            self.0.append(path, raw, flags).await
-        }
-        async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), rustle_engine::EngineError> {
-            self.0.move_messages(uids, dest).await
-        }
-        async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), rustle_engine::EngineError> {
-            self.0.expunge_messages(uids).await
-        }
-        async fn create_folder(&mut self, path: &str) -> Result<(), rustle_engine::EngineError> {
-            self.0.create_folder(path).await
-        }
-        async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), rustle_engine::EngineError> {
-            self.0.rename_folder(from, to).await
-        }
-        async fn delete_folder(&mut self, path: &str) -> Result<(), rustle_engine::EngineError> {
-            self.0.delete_folder(path).await
-        }
-        async fn can_idle(&mut self) -> Result<bool, rustle_engine::EngineError> {
-            self.0.can_idle().await
-        }
-        async fn idle(
-            self: Box<Self>,
-            max: Duration,
-        ) -> Result<(Box<dyn rustle_engine::MailSession>, bool), rustle_engine::EngineError> {
-            let (inner, changed) = self.0.idle(max).await?;
-            Ok((Box::new(HangingLogout(inner)), changed))
-        }
-        async fn logout(self: Box<Self>) {
-            tokio::time::sleep(Duration::from_secs(600)).await;
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl rustle_engine::MailBackend for SlowLogin {
-        async fn connect(
-            &self,
-            account: &rustle_domain::Account,
-            creds: &rustle_accounts::Credentials,
-        ) -> Result<Box<dyn rustle_engine::MailSession>, rustle_engine::EngineError> {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            let session = self.0.connect(account, creds).await?;
-            Ok(if self.1 { Box::new(HangingLogout(session)) } else { session })
-        }
-        async fn send(
-            &self,
-            account: &rustle_domain::Account,
-            creds: &rustle_accounts::Credentials,
-            message: rustle_protocol::smtp::OutgoingMessage,
-        ) -> Result<(), rustle_engine::EngineError> {
-            self.0.send(account, creds, message).await
-        }
-        async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), rustle_engine::EngineError> {
-            self.0.fetch_web(url).await
-        }
-        async fn dav(
-            &self,
-            account: &rustle_domain::Account,
-            creds: rustle_accounts::Credentials,
-        ) -> Result<Box<dyn rustle_engine::calendar::DavSession>, rustle_engine::EngineError> {
-            self.0.dav(account, creds).await
-        }
-        async fn contacts(
-            &self,
-            account: &rustle_domain::Account,
-            creds: rustle_accounts::Credentials,
-        ) -> Result<Box<dyn rustle_engine::contacts::ContactSession>, rustle_engine::EngineError> {
-            self.0.contacts(account, creds).await
-        }
-    }
+    use super::slow_servers::SlowLogin;
 
     /// Review finding (lock when away): stopping the engine cut off a delete that was still
     /// running, so the mail came back after the next sync without a word. A running action
