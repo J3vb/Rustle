@@ -49,6 +49,8 @@ struct Unreachable {
 
 struct InFlight {
     number: u64,
+    /// The folder the mail is in.
+    folder: rustle_domain::FolderId,
     change: FlagChange,
     /// The flags the mail goes back to when this change fails.
     before: Flags,
@@ -177,16 +179,16 @@ impl OnItsWay {
         list.iter().any(|c| c.number != self.number && self.change.without(&c.change) != self.change)
     }
 
-    /// The mails with an older change on its way that sets "read" or "unread".
-    fn on_their_way_setting_seen(&self) -> Vec<MessageId> {
+    /// The mails of `folder` with an older change on its way that sets "read" or "unread".
+    fn on_their_way_setting_seen(&self, folder: rustle_domain::FolderId) -> Vec<MessageId> {
         let all = self.all();
-        let older = |c: &InFlight| c.number < self.number && c.change.seen.is_some();
+        let older = |c: &InFlight| c.number < self.number && c.folder == folder && c.change.seen.is_some();
         all.per_mail.iter().filter(|(_, list)| list.iter().any(older)).map(|(id, _)| *id).collect()
     }
 
     /// This mail's change starts: `before` is what it goes back to should the server say no.
-    fn add(&mut self, message: MessageId, before: Flags) {
-        let entry = InFlight { number: self.number, change: self.change, before };
+    fn add(&mut self, message: MessageId, folder: rustle_domain::FolderId, before: Flags) {
+        let entry = InFlight { number: self.number, folder, change: self.change, before };
         self.all().per_mail.entry(message).or_default().push(entry);
         self.messages.push(message);
     }
@@ -424,7 +426,7 @@ impl SessionPool {
         }
         let loc = self.store.message_location(message)?;
         on_its_way.goes_to(vec![loc.account]);
-        on_its_way.add(message, before);
+        on_its_way.add(message, loc.folder, before);
         self.store.set_message_flags(message, after)?;
         Ok(Some((after, loc)))
     }
@@ -496,7 +498,7 @@ impl SessionPool {
             if !differs && !on_its_way.same_flag_on_its_way(*id) {
                 continue;
             }
-            on_its_way.add(*id, before);
+            on_its_way.add(*id, loc.folder, before);
             let after = change.apply(before);
             if let Err(e) = self.store.set_message_flags(*id, after) {
                 error.get_or_insert(e.into());
@@ -527,11 +529,9 @@ impl SessionPool {
                     // A mail shown read only because a "read" is still on its way is in it
                     // too: should that one fail, this one still makes it read.
                     Ok(mut ids) => {
-                        for id in on_its_way.on_their_way_setting_seen() {
-                            if !ids.contains(&id) && self.store.message_location(id).is_ok_and(|l| l.folder == folder) {
-                                ids.push(id);
-                            }
-                        }
+                        let unread: std::collections::HashSet<MessageId> = ids.iter().copied().collect();
+                        let pending = on_its_way.on_their_way_setting_seen(folder);
+                        ids.extend(pending.into_iter().filter(|id| !unread.contains(id)));
                         ids
                     }
                     Err(e) => {
@@ -543,6 +543,7 @@ impl SessionPool {
             let groups = self.show_flags_many(&mut on_its_way, &messages, &mut error);
             on_its_way.shown();
             let mut accounts: Vec<AccountId> = groups.iter().map(|(loc, _)| loc.account).collect();
+            accounts.sort_unstable();
             accounts.dedup();
             let here = tracing::Span::current();
             here.record("count", messages.len()).record("folders", groups.len());

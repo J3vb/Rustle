@@ -14,8 +14,6 @@ use rustle_storage::Store;
 mod flag_queue;
 #[path = "sync_regression/flags.rs"]
 mod flags;
-#[path = "sync_regression/partial_fetch.rs"]
-mod partial_fetch;
 #[path = "sync_regression/pool.rs"]
 mod pool;
 

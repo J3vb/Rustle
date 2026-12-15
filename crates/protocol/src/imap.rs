@@ -370,10 +370,10 @@ impl ImapConnection {
                     None => parts.push(part),
                 }
             });
-            let asked_for = asked_for.await;
-            let parts: Vec<HeaderPart> = parts.into_iter().filter(HeaderPart::answers_the_question).collect();
-            keep_if_some_came(asked_for, !parts.is_empty())?;
-            out.extend(parts.into_iter().map(HeaderPart::into_headers));
+            // A NO after part of the answer is an error too: kept, it would let the sync
+            // take the folder as read, and the mails that did not come would stay away.
+            asked_for.await?;
+            out.extend(parts.into_iter().filter(HeaderPart::answers_the_question).map(HeaderPart::into_headers));
         }
         debug!(fetched = out.len(), "headers fetched");
         Ok(out)
@@ -445,7 +445,7 @@ impl ImapConnection {
             })
             .await;
         self.session.as_mut().set_read_budget(None);
-        keep_if_some_came(asked, raw.is_some())?;
+        asked?;
         debug!(bytes = raw.as_ref().map(Vec::len), "message source fetched");
         Ok(raw)
     }
@@ -587,20 +587,6 @@ fn uid_and_flags(line: &async_imap::imap_proto::Response<'_>) -> Option<(u32, Fl
         _ => None,
     })?;
     Some((uid, flags))
-}
-
-/// A server can say NO to a fetch after it sent part of the answer: Gmail for a broken
-/// mail among many, Dovecot when mail was deleted meanwhile. What came is kept: the caller
-/// sees which mails are missing (sync then keeps no mark, so it asks again). A NO with
-/// nothing at all is an error: read as "no such mail", it would hide mail.
-fn keep_if_some_came(asked: Result<(), ProtocolError>, some_came: bool) -> Result<(), ProtocolError> {
-    match asked {
-        Err(ProtocolError::Imap(async_imap::error::Error::No(_))) if some_came => {
-            warn!("the server said no to part of a fetch; what came is kept");
-            Ok(())
-        }
-        other => other,
-    }
 }
 
 /// What one line of a header fetch said about one mail. A server may split its answer
