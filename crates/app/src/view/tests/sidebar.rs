@@ -38,3 +38,19 @@ fn one_account_has_no_all_inboxes_row(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("sidebar").is_some());
     assert!(cx.debug_bounds("all-inboxes").is_none());
 }
+
+/// Review finding: Alt+Up/Down ended the search but left the words in the box.
+#[gpui::test]
+fn a_folder_key_empties_the_search_box(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_folder_tree());
+    view.update_in(cx, |v, window, cx| {
+        v.search.update(cx, |input, cx| input.set_text("Subject", cx));
+        v.state.set_search("Subject");
+        v.next_folder(&NextFolder, window, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, cx| {
+        assert!(v.search.read(cx).text().is_empty());
+        assert!(v.state.search.is_none());
+    });
+}

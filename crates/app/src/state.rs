@@ -283,18 +283,7 @@ impl MailState {
 
         let still_exists =
             self.selected_folder.is_some_and(|sel| self.accounts.iter().any(|t| t.folders.iter().any(|f| f.id == sel)));
-        if self.all_inboxes && !self.has_all_inboxes() {
-            // Down to one Inbox: the row is gone, so its Inbox shows on its own.
-            info!("one inbox left: all inboxes closed");
-            self.all_inboxes = false;
-            self.selected_folder = self.inbox_ids().first().copied().or_else(|| self.default_folder());
-            self.opened.clear();
-            self.limit = MESSAGE_PAGE;
-            if self.search.is_none() {
-                self.clear_marks();
-                self.selected_message = None;
-            }
-        } else if !still_exists {
+        if !self.close_all_inboxes_if_gone() && !still_exists {
             self.selected_folder = self.default_folder();
             // The list of All inboxes does not depend on that folder: its open mail stays open.
             if !self.all_inboxes {
@@ -302,6 +291,23 @@ impl MailState {
             }
         }
         self.reload_messages();
+    }
+
+    /// Down to one Inbox: the row is gone, so that Inbox shows on its own. True when it closed.
+    fn close_all_inboxes_if_gone(&mut self) -> bool {
+        if !self.all_inboxes || self.has_all_inboxes() {
+            return false;
+        }
+        info!("one inbox left: all inboxes closed");
+        self.all_inboxes = false;
+        self.selected_folder = self.inbox_ids().first().copied().or_else(|| self.default_folder());
+        self.opened.clear();
+        self.limit = MESSAGE_PAGE;
+        if self.search.is_none() {
+            self.clear_marks();
+            self.selected_message = None;
+        }
+        true
     }
 
     fn default_folder(&self) -> Option<FolderId> {
@@ -583,9 +589,13 @@ impl MailState {
         self.reload_messages();
     }
 
-    /// "All inboxes" is offered when there is more than one Inbox; with one it is just that Inbox.
+    /// "All inboxes" is offered when two or more accounts have an Inbox; with one it is just that Inbox.
     pub fn has_all_inboxes(&self) -> bool {
-        self.inboxes().nth(1).is_some()
+        self.accounts
+            .iter()
+            .filter(|t| t.folders.iter().any(|f| f.role == Some(FolderRole::Inbox) && f.selectable))
+            .nth(1)
+            .is_some()
     }
 
     /// The folders "All inboxes" shows.
@@ -1893,6 +1903,9 @@ impl MailState {
                 t.folders = arrange(&t.account.config.email, folders, &self.order);
             }
         }
+        if self.close_all_inboxes_if_gone() {
+            self.reload_messages();
+        }
     }
 
     fn set_sign_in(&mut self, account: AccountId, value: bool) {
@@ -2068,7 +2081,9 @@ mod tests {
         s.select_message(0);
         s.select_range_to(1);
         store.remove_folder(inbox).unwrap();
-        s.reload();
+        // A flag change re-reads the folders only: that is enough to see the row is gone.
+        let first = s.messages[0].id;
+        s.apply_event(&Event::FlagsUpdated { message: first, flags: Flags::default() });
         assert!(!s.all_inboxes);
         assert_eq!(s.selected_folder, Some(other_inbox));
         assert_eq!(s.selection_len(), 0, "marks of the old list are gone");
