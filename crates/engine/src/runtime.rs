@@ -477,6 +477,7 @@ impl Engine {
                     if tokio::time::timeout_at(until, self.outbox_busy.lock()).await.is_err() {
                         warn!("closing while a message is still being sent");
                     }
+                    while busy.try_join_next().is_some() {}
                     if !busy.is_empty() {
                         info!(running = busy.len(), "letting running actions finish before closing");
                         let all_done = async { while busy.join_next().await.is_some() {} };
@@ -913,6 +914,10 @@ impl Engine {
         match result {
             Ok(account) => {
                 let _ = self.events.send(Event::EventSaved { account, deleted }).await;
+                // Closing: the change is saved; reading the calendar again waits for the next start.
+                if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 if let Some(ev) = self.sync_calendars(account).await {
                     let _ = self.events.send(ev).await;
                 }
