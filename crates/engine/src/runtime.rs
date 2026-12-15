@@ -24,6 +24,7 @@ use crate::sync::{SyncOptions, SyncReport, sync_account_kept};
 
 #[path = "runtime/closing.rs"]
 mod closing;
+mod folder_edits;
 
 // A command is sent once over a channel; the size of the biggest one (Send) costs nothing.
 #[allow(clippy::large_enum_variant)]
@@ -289,8 +290,7 @@ pub enum Event {
         account: AccountId,
         edit: FolderEdit,
     },
-    /// The server (or a check before it) said no; nothing changed. `folder`: the folder
-    /// that was to be renamed or deleted (none for a new folder).
+    /// The server (or a check before it) said no; nothing changed. `folder`: the one to rename or delete.
     FolderEditFailed {
         folder: Option<FolderId>,
         error: String,
@@ -840,24 +840,6 @@ impl Engine {
                         }
                     });
                 }
-            }
-        }
-    }
-
-    async fn after_folder_edit(
-        self: Arc<Self>,
-        folder: Option<FolderId>,
-        result: Result<(AccountId, FolderEdit, Option<FolderId>), crate::EngineError>,
-    ) {
-        match result {
-            Ok((account, edit, landed_in)) => {
-                let _ = self.events.send(Event::FolderEdited { account, edit }).await;
-                // Mail of a deleted folder went to Trash: show it there.
-                self.spawn_refresh(account, landed_in.into_iter().collect());
-            }
-            Err(e) => {
-                warn!(error = %e, "folder change failed");
-                let _ = self.events.send(Event::FolderEditFailed { folder, error: e.to_string() }).await;
             }
         }
     }
