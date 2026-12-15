@@ -1789,6 +1789,7 @@ impl MailState {
             }
             Event::FolderEditFailed { error } => {
                 self.status = Status::Error(format!("Folder not changed: {error}"));
+                self.drop_unsettled_edits();
                 self.reload();
             }
         }

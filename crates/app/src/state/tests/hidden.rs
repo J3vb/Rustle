@@ -168,9 +168,10 @@ fn a_new_name_that_is_hidden_by_default_lets_go_of_the_folder() {
     s.reload();
     s.select_folder(problems);
     s.note_folder_edit(problems);
-    // Another edit that fails, or a rename to the same name, does not lose or keep notes wrongly.
+    // A failed edit leaves no note behind that could act on a folder later.
     s.apply_event(&Event::FolderEditFailed { error: "no".into() });
-    assert_eq!(s.folder_edits.len(), 1, "the rename is still under way");
+    assert!(s.folder_edits.is_empty());
+    s.note_folder_edit(problems);
 
     store.rename_folder(acc, "Problems", "Sync Issues", "/").unwrap();
     s.apply_event(&Event::FolderEdited {
@@ -202,4 +203,8 @@ fn notes_settle_on_their_own_answer_and_one_folder_stays() {
     assert!(!s.hide_folder(inbox, true), "nothing else to open");
     assert!(!s.is_hidden(inbox) && s.selected_folder == Some(inbox));
     assert!(matches!(&s.status, Status::Ok(t) if t.contains("at least one folder")));
+
+    // Also not while hidden folders are shown for a while.
+    s.toggle_reveal(acc);
+    assert!(!s.hide_folder(inbox, true));
 }

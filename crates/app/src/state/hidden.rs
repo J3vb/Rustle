@@ -27,7 +27,7 @@ impl MailState {
         let email = tree.account.config.email.clone();
         let f = f.clone();
         let changed = self.hidden.set(&email, &f, hide);
-        if changed && self.first_shown(None).is_none() {
+        if changed && !self.can_open_a_folder() {
             // Nothing left to open: keep this one.
             self.hidden.set(&email, &f, !hide);
             self.status = super::Status::Ok("Keep at least one folder in the folder list".into());
@@ -70,6 +70,29 @@ impl MailState {
             .filter(|f| f.selectable)
             .collect();
         shown.iter().find(|f| f.role == Some(FolderRole::Inbox)).or(shown.first()).map(|f| f.id)
+    }
+
+    /// Is there a folder left that can be opened, with hidden folders left out?
+    fn can_open_a_folder(&self) -> bool {
+        self.accounts.iter().any(|t| {
+            folder_lines(&t.account.config.email, &t.folders, &Collapsed::default(), &self.hidden, false)
+                .iter()
+                .any(|l| l.folder.selectable)
+        })
+    }
+
+    /// A folder edit failed: the notes of folders that kept their name go, so a stale
+    /// note can never forget the settings of a folder later.
+    pub(super) fn drop_unsettled_edits(&mut self) {
+        let unchanged: Vec<FolderId> = self
+            .folder_edits
+            .iter()
+            .filter(|(id, note)| self.folder(**id).is_some_and(|f| f.path == note.path))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in unchanged {
+            self.folder_edits.remove(&id);
+        }
     }
 
     /// The account's folders that are lines of the folder list, closed folders aside.
