@@ -50,6 +50,7 @@ mod reader;
 mod reminders;
 mod sidebar;
 mod web;
+mod window_place;
 
 pub use web::WebMaker;
 
@@ -578,12 +579,7 @@ impl MailView {
             loop {
                 cx.background_executor().timer(Duration::from_millis(400)).await;
                 let alive = this.update(cx, |view, cx| {
-                    if view.layout_dirty {
-                        view.layout_dirty = false;
-                        if let Some(path) = &view.layout_file.0 {
-                            view.layout.save(path);
-                        }
-                    }
+                    view.save_layout_now();
                     let latest = view.logs.latest_seq();
                     if view.layout.show_activity && latest != view.log_seen {
                         view.log_seen = latest;
@@ -8144,4 +8140,5 @@ mod tests {
     mod compose_window;
     mod templates;
     mod web;
+    mod window_place;
 }
