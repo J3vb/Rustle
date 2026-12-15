@@ -16,7 +16,7 @@ The **Release** workflow builds `rustle.exe` on Windows, runs the tests, signs i
 
 Updates are signed with [minisign](https://jedisct1.github.io/minisign/). The key was made once with `minisign -G -W` (no password, so the workflow can use it):
 
-- The public half is in `crates/engine/update-key.pub` and is built into every `rustle.exe`.
+- The public half is in `crates/engine/update-key.pub` and is built into every `rustle.exe`. It is an SLH-DSA key (minisign2 format) with key id `C54DD826B738FCA8`.
 - The secret half is the repository secret `RUSTLE_UPDATE_KEY` (the whole `minisign.key` file). Only the sign step of the Release workflow can read it. Keep an offline copy; never commit it.
 - The workflow signs with the trusted comment `rustle <version>` and then checks the signature with `update-key.pub`, so a wrong secret stops the release before anything is published.
 - To replace the key: make a new pair, put the new public half in `update-key.pub`, release that version signed with the **old** key, and only then change the secret. Copies that never got that version can no longer update by themselves.

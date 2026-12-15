@@ -328,9 +328,15 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_release_key_is_a_minisign_key() {
+    fn the_shipped_release_key_is_the_release_key() {
         let line = SIGNING_KEY.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap();
-        assert!(PublicKey::from_base64(line).is_ok(), "update-key.pub must hold the release key");
+        assert!(PublicKey::from_base64(line).is_ok(), "update-key.pub must hold a minisign key");
+        // Key id C54DD826B738FCA8 (SLH-DSA). Change this only when the key is replaced on purpose,
+        // the way docs/releasing.md says: a stand-in key must never ship.
+        assert_eq!(
+            line, "U0yo/Di3JthNxTOw+R4d32U26eN+qaxpuSb1JIUgOl6FTSAxjqpMqym0",
+            "update-key.pub is not the release key"
+        );
     }
 
     #[tokio::test]
