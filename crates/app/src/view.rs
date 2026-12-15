@@ -50,6 +50,7 @@ mod reminders;
 mod safe_link;
 mod sidebar;
 mod web;
+mod window_place;
 
 pub use web::WebMaker;
 
@@ -583,12 +584,7 @@ impl MailView {
             loop {
                 cx.background_executor().timer(Duration::from_millis(400)).await;
                 let alive = this.update(cx, |view, cx| {
-                    if view.layout_dirty {
-                        view.layout_dirty = false;
-                        if let Some(path) = &view.layout_file.0 {
-                            view.layout.save(path);
-                        }
-                    }
+                    view.save_layout_now();
                     let latest = view.logs.latest_seq();
                     if view.layout.show_activity && latest != view.log_seen {
                         view.log_seen = latest;
@@ -1052,13 +1048,24 @@ impl MailView {
         if !self.settings.notify_new_mail {
             return;
         }
-        let label = (self.state.accounts.len() > 1).then(|| self.state.account_email(*account));
-        let Some(notice) = crate::notify::notice(*account, label.as_deref(), mail) else { return };
+        let notice = if self.hide_notice_details() {
+            crate::notify::private_notice(*account, mail.len())
+        } else {
+            let label = (self.state.accounts.len() > 1).then(|| self.state.account_email(*account));
+            crate::notify::notice(*account, label.as_deref(), mail)
+        };
+        let Some(notice) = notice else { return };
         if let Some(newest) = mail.last() {
             self.noticed.insert(notice.tag.to_string(), newest.clone());
         }
         tracing::info!(account = account.0, count = mail.len(), "new mail notice shown");
         cx.show_system_notification(notice);
+    }
+
+    /// Sender, subject and event titles stay out of notices (see `NoticeDetails`).
+    fn hide_notice_details(&self) -> bool {
+        let password_set = self.security.as_ref().is_some_and(Security::password_set);
+        self.settings.notice_details.hide(password_set)
     }
 
     /// The user clicked a "new mail" notice: show that mail.
@@ -8115,7 +8122,9 @@ mod tests {
     }
 
     mod actions;
+    mod notice_privacy;
     mod safe_link;
     mod templates;
     mod web;
+    mod window_place;
 }
