@@ -26,8 +26,9 @@ fn listed() -> Vec<(usize, String)> {
 fn shipped_migrations_never_change() {
     let listed = listed();
     for (number, hash) in &listed {
-        let sql = MIGRATIONS
-            .get(number - 1)
+        let sql = number
+            .checked_sub(1)
+            .and_then(|i| MIGRATIONS.get(i))
             .unwrap_or_else(|| panic!("migration {number} is listed but gone: never remove one"));
         assert_eq!(
             &fingerprint(sql),
