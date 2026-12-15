@@ -20,6 +20,7 @@ mod search;
 mod snooze;
 mod templates;
 mod threads;
+mod ui_state;
 pub mod vault;
 
 use std::path::Path;
@@ -42,6 +43,7 @@ pub use migrations::MIGRATIONS;
 pub use outbox::INTERRUPTED as OUTBOX_INTERRUPTED;
 pub use search::{SearchQuery, search_query};
 pub use templates::{TEMPLATE_BODY_MAX, TEMPLATE_NAME_MAX, Template};
+pub use ui_state::UI_STATE_MAX;
 pub use vault::{DbKey, KeySlot, Lock, MemorySlot, Vault, VaultError};
 
 // SQLCipher calls AWS-LC for its AES through this crate (see .cargo/config.toml).

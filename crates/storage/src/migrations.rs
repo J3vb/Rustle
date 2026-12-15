@@ -319,7 +319,15 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE accounts ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]';
     "#,
-    // 24: mail rules.
+    // 24: how the window was arranged, where that names mail addresses or folders
+    // (closed folders, own order, the folder that was open), so it is encrypted too.
+    r#"
+    CREATE TABLE ui_state (
+        name  TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    "#,
+    // 25: mail rules.
     // A rule goes away with its account, and with the folder it moves mail to.
     r#"
     CREATE TABLE rules (
