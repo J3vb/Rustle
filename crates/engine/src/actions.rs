@@ -203,6 +203,12 @@ impl SessionPool {
         OnItsWay { all: &self.flag_changes, number, messages }
     }
 
+    /// How many flag changes for this mail are on their way to the server (for tests).
+    #[doc(hidden)]
+    pub fn flag_changes_on_their_way(&self, message: MessageId) -> usize {
+        self.flag_changes.lock().unwrap().per_mail.get(&message).map_or(0, Vec::len)
+    }
+
     /// A connection for this account: one from the pool, or a new login.
     async fn checkout(&self, account: AccountId) -> Result<Taken, EngineError> {
         loop {
@@ -311,10 +317,12 @@ impl SessionPool {
         };
         // Something went wrong here (the store, a folder that changed): the connection has
         // nothing to do with it. Or the server said no: then the connection is asked whether
-        // it is still there, and the no counts against it.
-        let server_said_no = matches!(error, EngineError::Server(_));
-        if !error.connection_lost() && (!server_said_no || session.is_alive().await) {
-            self.checkin(account, session, taken_at, strikes + u8::from(server_said_no)).await;
+        // it is still there. Only "I do not understand" (BAD) counts against it: a session
+        // gone stale answers everything that way, a plain no is about the request.
+        let from_server = matches!(error, EngineError::Server(_) | EngineError::NotUnderstood(_));
+        let strike = u8::from(matches!(error, EngineError::NotUnderstood(_)));
+        if !error.connection_lost() && (!from_server || session.is_alive().await) {
+            self.checkin(account, session, taken_at, strikes + strike).await;
             return Err(error);
         }
         drop(session);
@@ -522,14 +530,19 @@ impl SessionPool {
             let (before, loc) = match (self.store.message_flags(*id), self.store.message_location(*id)) {
                 (Ok(f), Ok(l)) => (f, l),
                 // Gone in the meantime (moved or deleted): nothing to change.
-                _ => continue,
+                _ => {
+                    on_its_way.done(&[*id]);
+                    continue;
+                }
             };
             let after = change.apply(before);
             if after == before {
+                on_its_way.done(&[*id]);
                 continue;
             }
             if let Err(e) = self.store.set_message_flags(*id, after) {
                 report.error.get_or_insert(e.into());
+                on_its_way.done(&[*id]);
                 continue;
             }
             let entry = (*id, loc.uid, before);
@@ -851,6 +864,7 @@ impl SessionPool {
                                 count = moved.load(std::sync::atomic::Ordering::SeqCst);
                             } else {
                                 count = uids.len();
+                                moved.store(count, std::sync::atomic::Ordering::SeqCst);
                             }
                             // Servers refuse to delete the folder a connection has open.
                             s.examine(&inbox).await?;

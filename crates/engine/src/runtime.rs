@@ -849,6 +849,9 @@ impl Engine {
             // connection are tried once more a little later. Quietly; the next sync shows
             // them anyway.
             let again = match looked {
+                // `report.new_mail` is left alone on purpose: what is new in the folder is
+                // mostly the mail the user just moved there, and that is no news. A mail
+                // that arrived in the same moment is in the list, only without a notice.
                 Ok(report) => report.lost_folders,
                 Err(e) if e.connection_lost() => {
                     warn!(%account, error = %e, "folder refresh failed");

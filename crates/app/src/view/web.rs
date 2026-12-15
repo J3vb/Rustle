@@ -34,8 +34,11 @@ pub(super) enum Web {
     Closed,
 }
 
-/// How long a window that wants to close waits for a web view that is being made.
-pub(super) const WAIT_FOR_WEB_BEFORE_CLOSING: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long a window that wants to close waits for a web view that is being made. Making
+/// one takes a fraction of a second, a few seconds on a cold start. After this long it is
+/// taken as stuck and the window closes anyway: a window (or the app) that cannot be
+/// closed is worse than the "Invalid window handle" line a web view left behind can log.
+pub(super) const WAIT_FOR_WEB_BEFORE_CLOSING: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl MailView {
     /// Show HTML mail in its original look, with web views made by `maker`.

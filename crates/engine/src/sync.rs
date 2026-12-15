@@ -61,7 +61,6 @@ pub struct SyncReport {
 }
 
 impl SyncReport {
-    /// Add one folder's numbers. Only an Inbox announces its new mail.
     /// Add the numbers of another look at some folders.
     pub(crate) fn merge(&mut self, r: SyncReport) {
         self.folders += r.folders;
@@ -74,6 +73,7 @@ impl SyncReport {
         self.lost_folders.extend(r.lost_folders);
     }
 
+    /// Add one folder's numbers. Only an Inbox announces its new mail.
     fn add_folder(&mut self, folder: &rustle_domain::Folder, r: SyncReport) {
         self.folders += 1;
         self.unchanged_folders += r.unchanged_folders;
@@ -160,7 +160,8 @@ pub async fn sync_folders_on(
             Err(e) => {
                 warn!(folder = %folder.path, error = %e, "folder sync failed");
                 // The server said no. Should the connection be gone all the same, say so.
-                if matches!(e, EngineError::Server(_)) && !session.is_alive().await {
+                let from_server = matches!(e, EngineError::Server(_) | EngineError::NotUnderstood(_));
+                if from_server && !session.is_alive().await {
                     return Err(EngineError::Lost(e.to_string()));
                 }
                 report.folder_errors.push((folder.path.clone(), e.to_string()));

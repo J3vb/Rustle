@@ -36,6 +36,7 @@ struct State {
     fail_folder: Option<String>,
     raw_fetches: u32,
     fail_actions: bool,
+    fail_as_not_understood: bool,
     generation: u32,
     sent: Vec<Vec<u8>>,
     sent_to: Vec<Vec<String>>,
@@ -78,6 +79,17 @@ struct State {
     idling: u32,
     dav: FakeDav,
     contacts: FakeContacts,
+}
+
+impl State {
+    /// The error of a simulated failure: a plain no, or "not understood" when asked for.
+    fn failure(&self, what: &str) -> EngineError {
+        if self.fail_as_not_understood {
+            EngineError::NotUnderstood(format!("BAD {what}"))
+        } else {
+            EngineError::Server(what.into())
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -326,6 +338,11 @@ impl FakeBackend {
     /// Make body fetches and flag changes fail, to test error handling.
     pub fn fail_actions(&self, fail: bool) {
         self.state.lock().unwrap().fail_actions = fail;
+    }
+
+    /// Make those failures a "BAD" (the server did not understand) instead of a plain no.
+    pub fn fail_as_not_understood(&self, bad: bool) {
+        self.state.lock().unwrap().fail_as_not_understood = bad;
     }
 
     /// Simulate the server rebuilding a folder: new UIDVALIDITY, UIDs renumbered.
@@ -894,7 +911,7 @@ impl MailSession for FakeSession {
         {
             let mut st = self.state.lock().unwrap();
             if st.fail_actions {
-                return Err(EngineError::Server("simulated fetch failure".into()));
+                return Err(st.failure("simulated fetch failure"));
             }
             st.raw_fetches += 1;
         }
@@ -905,7 +922,7 @@ impl MailSession for FakeSession {
         let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {
-            return Err(EngineError::Server("simulated store failure".into()));
+            return Err(st.failure("simulated store failure"));
         }
         let f = st.folders.get_mut(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
         for uid in uids {
@@ -933,7 +950,7 @@ impl MailSession for FakeSession {
     async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), EngineError> {
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {
-            return Err(EngineError::Server("simulated append failure".into()));
+            return Err(st.failure("simulated append failure"));
         }
         let f = st.folders.get_mut(path).ok_or_else(|| EngineError::Server(format!("no folder {path}")))?;
         let h = rustle_protocol::headers::parse(raw);
@@ -962,7 +979,7 @@ impl MailSession for FakeSession {
         let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {
-            return Err(EngineError::Server("simulated move failure".into()));
+            return Err(st.failure("simulated move failure"));
         }
         if !st.folders.contains_key(dest) {
             return Err(EngineError::Server(format!("no folder {dest}")));
@@ -992,7 +1009,7 @@ impl MailSession for FakeSession {
         let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {
-            return Err(EngineError::Server("simulated expunge failure".into()));
+            return Err(st.failure("simulated expunge failure"));
         }
         let f = st.folders.get_mut(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
         for uid in uids {
@@ -1005,7 +1022,7 @@ impl MailSession for FakeSession {
     async fn create_folder(&mut self, path: &str) -> Result<(), EngineError> {
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {
-            return Err(EngineError::Server("simulated folder failure".into()));
+            return Err(st.failure("simulated folder failure"));
         }
         if st.folders.contains_key(path) {
             return Err(EngineError::Server(format!("folder {path} already exists")));
@@ -1028,7 +1045,7 @@ impl MailSession for FakeSession {
     async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), EngineError> {
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {
-            return Err(EngineError::Server("simulated folder failure".into()));
+            return Err(st.failure("simulated folder failure"));
         }
         if !st.folders.contains_key(from) {
             return Err(EngineError::Server(format!("no folder {from}")));
@@ -1051,7 +1068,7 @@ impl MailSession for FakeSession {
     async fn delete_folder(&mut self, path: &str) -> Result<(), EngineError> {
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {
-            return Err(EngineError::Server("simulated folder failure".into()));
+            return Err(st.failure("simulated folder failure"));
         }
         if self.selected.as_deref() == Some(path) {
             return Err(EngineError::Server("the selected folder cannot be deleted".into()));

@@ -78,17 +78,15 @@ impl ProtocolError {
         )
     }
 
-    /// The server did not understand us (BAD: it may be in another state than we think, as
-    /// a session that went stale), or its answer could not be read (part of it may still
-    /// be on the line). Either way the connection should not be used again. A plain NO to
-    /// a request is not this.
-    pub fn out_of_step(&self) -> bool {
-        use async_imap::error::Error as Imap;
-        matches!(self, ProtocolError::Imap(Imap::Bad(_) | Imap::Parse(_)))
+    /// An answer that could not be read. Part of it may still be on the line, so the
+    /// connection is out of step and should not be used again.
+    pub fn half_read(&self) -> bool {
+        matches!(self, ProtocolError::Imap(async_imap::error::Error::Parse(_)))
     }
 
-    /// The server does not know the question (BAD). For a question a server may not have,
-    /// that is an answer, and the connection is fine.
+    /// The server did not understand the command (BAD). Mostly that is about the command,
+    /// and the connection is fine. A session that went stale on the server answers every
+    /// command like this, so a connection that keeps getting it is not kept.
     pub fn not_understood(&self) -> bool {
         matches!(self, ProtocolError::Imap(async_imap::error::Error::Bad(_)))
     }
@@ -105,14 +103,14 @@ mod tests {
 
     /// Review: which errors mean "take a new connection".
     #[test]
-    fn a_no_keeps_the_connection_a_bad_or_a_broken_line_does_not() {
+    fn a_no_a_bad_and_a_broken_line_are_told_apart() {
         use async_imap::error::Error as Imap;
         let no = ProtocolError::Imap(Imap::No("no such folder".into()));
-        assert!(!no.connection_lost() && !no.out_of_step());
+        assert!(!no.connection_lost() && !no.half_read() && !no.not_understood());
         let bad = ProtocolError::Imap(Imap::Bad("User is authenticated but not connected".into()));
-        assert!(!bad.connection_lost() && bad.out_of_step() && bad.not_understood());
+        assert!(!bad.connection_lost() && !bad.half_read() && bad.not_understood());
         let cut = ProtocolError::Imap(Imap::ConnectionLost);
-        assert!(cut.connection_lost() && !cut.out_of_step());
+        assert!(cut.connection_lost() && !cut.not_understood());
         let slow = ProtocolError::Imap(Imap::Io(std::io::Error::from(std::io::ErrorKind::TimedOut)));
         assert!(slow.connection_lost());
     }

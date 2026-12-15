@@ -1023,7 +1023,7 @@ async fn a_no_from_the_server_keeps_the_connection_and_costs_no_login() {
 }
 
 /// Review: a session can stay half alive on the server: it answers "are you there" but
-/// fails every real command. After two failures in a row it is replaced.
+/// does not understand any real command (BAD). After two of those in a row it is replaced.
 #[tokio::test]
 async fn a_connection_that_keeps_failing_is_replaced_after_two_in_a_row() {
     let s = setup();
@@ -1035,12 +1035,79 @@ async fn a_connection_that_keeps_failing_is_replaced_after_two_in_a_row() {
     pool.fetch_body(msgs[0].id).await.unwrap();
     let before = s.server.connect_count();
     s.server.fail_actions(true);
+    s.server.fail_as_not_understood(true);
     assert!(pool.fetch_body(msgs[1].id).await.is_err());
     assert!(pool.fetch_body(msgs[1].id).await.is_err());
     assert_eq!(s.server.connect_count(), before, "no login while it fails");
     s.server.fail_actions(false);
     pool.fetch_body(msgs[1].id).await.unwrap();
     assert_eq!(s.server.connect_count(), before + 1, "the connection that failed twice was not kept");
+}
+
+/// Review: a plain "no" is about the request (a mail that is gone, a full mailbox), not
+/// about the connection. However often the server says it, the connection is kept. And
+/// one "not understood" costs no login either: it used to be taken for a lost connection.
+#[tokio::test]
+async fn a_no_said_many_times_and_one_not_understood_keep_the_connection() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    let msgs = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+    let pool = s.pool();
+    pool.fetch_body(msgs[0].id).await.unwrap();
+    let before = s.server.connect_count();
+    s.server.fail_actions(true);
+    for _ in 0..4 {
+        assert!(pool.fetch_body(msgs[1].id).await.is_err());
+    }
+    s.server.fail_as_not_understood(true);
+    let error = pool.fetch_body(msgs[1].id).await.unwrap_err();
+    assert!(matches!(error, rustle_engine::EngineError::NotUnderstood(_)), "{error:?}");
+    s.server.fail_actions(false);
+    pool.fetch_body(msgs[1].id).await.unwrap();
+    assert_eq!(s.server.connect_count(), before, "the same connection all along");
+}
+
+/// Review: a change for many mails counted the mails it had nothing to do for (already
+/// read) as "on their way" until the whole change was done.
+#[tokio::test]
+async fn a_bulk_flag_change_does_not_hold_on_to_mail_it_skips() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    let ids: Vec<_> = s.store.list_messages(s.inbox().id, 10, 0).unwrap().iter().map(|m| m.id).collect();
+    let pool = s.pool();
+    let read = rustle_engine::FlagChange { seen: Some(true), ..Default::default() };
+    pool.set_flags(ids[0], read).await.unwrap();
+    s.server.slow_open(Some(Duration::from_millis(30)));
+    let meanwhile = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        (pool.flag_changes_on_their_way(ids[0]), pool.flag_changes_on_their_way(ids[1]))
+    };
+    let (report, on_their_way) = tokio::join!(pool.set_flags_many(&ids, read), meanwhile);
+    assert_eq!(report.changed, 1);
+    assert_eq!(on_their_way, (0, 1), "only the mail that changes is on its way");
+    assert_eq!(pool.flag_changes_on_their_way(ids[1]), 0, "and none when it is done");
+}
+
+/// Review: without a Trash folder the mail of a deleted folder is removed for good. When
+/// the answer to the folder delete got lost, the second try said "0 messages".
+#[tokio::test]
+async fn a_folder_delete_without_trash_counts_its_mail_on_the_second_try_too() {
+    let s = setup();
+    s.server.add_folder("Old", None);
+    for date in 1..=3 {
+        s.server.deliver("Old", &format!("mail {date}"), "a@example.com", date);
+    }
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let pool = s.pool();
+    pool.fetch_body(s.first_inbox_message().id).await.unwrap();
+    s.server.lose_answer_of_next_folder_delete();
+    let (_, edit, _) = pool.delete_folder(folder_id(&s, "Old")).await.unwrap();
+    assert!(matches!(edit, rustle_engine::FolderEdit::Deleted { messages: 3, .. }), "{edit:?}");
 }
 
 /// Review: a mail marked read flipped back to unread when a sync wrote the server's old
@@ -2570,6 +2637,43 @@ mod relocate {
         let err = s.pool().move_messages(&[m.id], elsewhere).await.unwrap_err();
         assert!(err.to_string().contains("one account"), "{err}");
         assert_eq!(s.store.count_messages(s.inbox().id).unwrap(), 1, "nothing removed locally");
+    }
+
+    /// Review: the look at a folder after a move must not announce "new mail". What is
+    /// new there is the mail the user moved himself.
+    #[test]
+    fn mail_moved_into_the_inbox_is_not_announced_as_new() {
+        let s = with_trash();
+        s.server.deliver("INBOX", "Stays", "x@y.be", 1);
+        s.server.deliver("Trash", "Comes back", "x@y.be", 2);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(s.sync());
+        let back = s.store.list_messages(folder(&s, "Trash").id, 10, 0).unwrap()[0].id;
+        let handle = Engine::start(EngineConfig {
+            store: s.store.clone(),
+            backend: Arc::new(s.server.clone()),
+            credentials: s.creds.clone(),
+            secrets: Arc::new(MemorySecrets::default()),
+            authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+            sync_interval: None,
+            sync_options: SyncOptions::default(),
+            updates: None,
+            outbox: Default::default(),
+            watch: None,
+        });
+        handle.send(Command::Move { messages: vec![back], to: s.inbox().id });
+        let mut events = Vec::new();
+        rt.block_on(async {
+            while !matches!(events.last(), Some(Event::FoldersRefreshed { .. })) {
+                events.push(tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap());
+            }
+            // Nothing may follow the refresh.
+            let more = tokio::time::timeout(Duration::from_millis(150), handle.events.recv()).await;
+            assert!(more.is_err(), "{more:?}");
+        });
+        assert!(!events.iter().any(|e| matches!(e, Event::NewMail { .. })), "{events:?}");
+        assert_eq!(s.inbox().total, 2, "the mail is in the inbox");
+        handle.shutdown();
     }
 
     #[test]

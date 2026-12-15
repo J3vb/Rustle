@@ -158,8 +158,8 @@ impl MailSession for ImapConnection {
         Ok(ImapConnection::fetch_flags(self, uids).await?)
     }
     async fn fetch_flags_changed_since(&mut self, modseq: u64) -> Result<Vec<(u32, Flags)>, EngineError> {
-        // A server that does not know this question says BAD. Here that is an answer: the
-        // caller reads the folder in full on the same connection.
+        // A server that does not know this question says BAD. Here that is an answer, and
+        // nothing against the connection: the caller reads the folder in full on it.
         ImapConnection::fetch_flags_changed_since(self, modseq)
             .await
             .map_err(|e| if e.not_understood() { EngineError::Server(e.to_string()) } else { e.into() })
