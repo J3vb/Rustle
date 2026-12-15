@@ -519,6 +519,8 @@ pub struct MailView {
     held_delete: Option<delete::HeldDelete>,
     /// The mail the web view shows in this frame (the reading pane then draws no text for it).
     web_shows: Option<MessageId>,
+    /// The dark version of the page last shown, made once: (mail, page it came from, dark page).
+    dark_page: Option<(MessageId, std::sync::Arc<str>, std::sync::Arc<str>)>,
     /// The look the user picked on the open mail itself; it counts for that mail only.
     look_choice: Option<(MessageId, crate::settings::MailLook)>,
 }
@@ -680,6 +682,7 @@ impl MailView {
             web: web::Web::default(),
             held_delete: None,
             web_shows: None,
+            dark_page: None,
             look_choice: None,
         }
     }
