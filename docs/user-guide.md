@@ -119,6 +119,8 @@ A 📎 in the list marks mail with a file attached. Click a file in the open mes
 
 For your safety a click only opens PDFs, pictures, text, calendar and contact files, Office files without macros, zip files, music and video. Anything else (programs, scripts, web pages, Office files with macros, other archives) is saved but not opened: open it yourself only when you trust it. Pictures in SVG format are not shown, and neither are pictures so big they would slow Rustle down.
 
+Forgot to attach? When your text says "attached", "bijlage", "pièce jointe" or similar and nothing is attached, the first **Send** stops and says so. Press **Send** again to send it anyway. Words in the quoted mail and in your signature don't count.
+
 ## Mail as a file
 
 Right-click a mail and pick **Save as .eml…** to keep it as one file that other mail programs open too. **View source** (or Ctrl+U) shows the mail exactly as it came from the server, in a window you can copy from. To read an `.eml` file, press Ctrl+O or drop the file on Rustle's window: it opens as plain text in its own window, with who sent it, when, its attachments and its text. Nothing in the file is run or loaded from the web, and it is not added to a folder. Esc closes these windows. The mail must have been opened once so Rustle has downloaded it.
@@ -138,6 +140,10 @@ Good to know:
 - After a click inside the page, the keys (Delete, arrows, R) work again once you click in the message list.
 - While a menu or a window like Settings is open, the card is empty for that moment.
 - The original look uses the web view that comes with Windows (WebView2). If it is missing, Rustle says so above the mail and shows the clean view.
+
+## Safe links
+
+Before a web link from a mail opens, Rustle looks for the tricks of fake mail. When the link shows one site but goes to another (the text says `www.bank.be`, the link goes to `bank.be.evil.net`), hides its real site behind an `@`, goes to a bare number (an IP address) or uses letters from other alphabets that look like ours, a card asks first. It says where the link really goes. **Don't open** (or Esc) keeps it closed; **Open anyway** opens it in your browser. Ordinary links open at once. Rustle checks this from the mail alone; nothing is sent anywhere.
 
 ## Pictures from the web
 
