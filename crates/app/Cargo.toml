@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 
 [[bin]]
 name = "rustle"
@@ -19,6 +20,7 @@ rustle-engine.workspace = true
 rustle-protocol.workspace = true
 url.workspace = true
 rustle-webpane.workspace = true
+rustle-winshell.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
 chrono.workspace = true
@@ -36,6 +38,31 @@ hayro = "0.10"
 self-replace.workspace = true
 
 zeroize.workspace = true
+
+# Lock when away: time since the last key press, and whether Windows is locked.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+# Virus scan (AMSI) and the locked-down PDF helper process.
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Antimalware",
+    "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_Debug",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true

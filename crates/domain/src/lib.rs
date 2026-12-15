@@ -47,6 +47,16 @@ pub struct DraftContent {
     /// Bold, italic and underlined parts of the body: (start, end, marks) in
     /// bytes, marks 1 bold + 2 italic + 4 underline.
     pub marks: Vec<(usize, usize, u8)>,
+    /// The address it is sent from when that is not the account's own (an alias).
+    pub from: Option<Address>,
+    /// When it was set to go out (Unix milliseconds), for a message taken back from the outbox.
+    pub send_at: Option<i64>,
+    /// Marks the copy of this draft in the server's Drafts folder (a header of that copy),
+    /// so a newer copy can replace it and sending or discarding can remove it.
+    pub server_token: Option<String>,
+    /// The account whose Drafts folder has that copy. The draft here can move to another
+    /// account (the sender was changed) before the copy follows.
+    pub server_account: Option<AccountId>,
 }
 
 /// A draft as kept on this computer.
@@ -69,6 +79,8 @@ pub struct Calendar {
     pub name: String,
     /// Like `#3A87AD` or `#3A87ADFF`, if the server has one.
     pub color: Option<String>,
+    /// A web calendar the user subscribed to (an `.ics` link): read-only.
+    pub web: bool,
 }
 
 impl fmt::Display for AccountId {
@@ -876,6 +888,10 @@ pub struct OutgoingDraft {
     /// The answer to a meeting invitation, sent next to the text so the
     /// organizer's calendar program can read it.
     pub calendar: Option<CalendarPart>,
+    /// Send no earlier than this (Unix time in milliseconds); `None` sends right away.
+    pub send_at: Option<i64>,
+    /// Send as another address of the account (an alias). `None`: the account's own address.
+    pub from: Option<Address>,
 }
 
 /// Calendar text inside a mail, with what the receiver should do with it.
@@ -938,6 +954,8 @@ pub struct OutboxItem {
     pub last_error: Option<String>,
     /// Unix time of the next try (for `Waiting`).
     pub next_try_at: i64,
+    /// Not sent before this time (Unix milliseconds); 0 when it was not sent for later.
+    pub send_at: i64,
     pub created_at: i64,
 }
 

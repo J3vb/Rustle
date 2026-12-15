@@ -109,3 +109,14 @@ fn a_new_mail_notice_opens_its_mail_through_a_filter(cx: &mut TestAppContext) {
         assert_eq!(v.state.selected().map(|m| m.id), Some(id));
     });
 }
+
+/// Merge with "All inboxes": the quick filter reads one folder, so its bar is not
+/// shown over "All inboxes", where it would do nothing.
+#[gpui::test]
+fn the_bar_is_not_shown_over_all_inboxes(cx: &mut TestAppContext) {
+    let (_view, _rec, cx) = open_with(cx, store_with_folder_tree());
+    click(cx, "all-inboxes");
+    assert!(cx.debug_bounds("quick-unread").is_none(), "no bar over All inboxes");
+    click(cx, "folder-INBOX");
+    assert!(cx.debug_bounds("quick-unread").is_some(), "the bar is back in a folder");
+}

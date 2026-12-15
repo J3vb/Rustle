@@ -7,17 +7,21 @@ use gpui::{
 };
 use rustle_accounts::preset;
 use rustle_accounts::presets::guess_provider;
-use rustle_domain::{AccountConfig, AccountId, AuthKind, Provider, Secret, Security, ServerConfig};
+use rustle_domain::{AccountConfig, AccountId, AuthKind, Provider, Secret};
 use rustle_engine::Command;
 
 use crate::input::{Changed, TextInput};
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
+mod aliases;
+mod existing;
 mod parts;
+mod servers;
 
 pub(crate) use parts::button;
 use parts::{label, link, server_row, steps, tab};
+use servers::custom_servers;
 
 actions!(account_form, [FocusNext, FocusPrev, Submit, Cancel]);
 
@@ -84,13 +88,6 @@ pub fn kind_for(email: &str) -> Kind {
     }
 }
 
-fn parse_port(text: &str, what: &str) -> Result<u16, String> {
-    match text.trim().parse::<u16>() {
-        Ok(p) if p > 0 => Ok(p),
-        _ => Err(format!("{what} port must be a number like 993.")),
-    }
-}
-
 /// Turn the form into an account config, or say what to fix.
 pub fn build_config(kind: Kind, v: &Values) -> Result<AccountConfig, String> {
     let email = v.email.trim();
@@ -113,22 +110,10 @@ pub fn build_config(kind: Kind, v: &Values) -> Result<AccountConfig, String> {
                 c
             }
             None => {
-                let imap_port = parse_port(&v.imap_port, "IMAP")?;
-                let smtp_port = parse_port(&v.smtp_port, "SMTP")?;
-                let imap_security = match imap_port {
-                    993 => Security::Tls,
-                    143 => return Err("Rustle needs IMAP over SSL. Use port 993.".into()),
-                    _ => Security::Tls,
-                };
-                let smtp_security = match smtp_port {
-                    465 => Security::Tls,
-                    _ => Security::StartTls,
-                };
+                let (imap, smtp) = custom_servers(v)?;
                 let mut c = preset(Provider::Custom, email, &name);
-                c.imap =
-                    ServerConfig { host: v.imap_host.trim().to_string(), port: imap_port, security: imap_security };
-                c.smtp =
-                    ServerConfig { host: v.smtp_host.trim().to_string(), port: smtp_port, security: smtp_security };
+                c.imap = imap;
+                c.smtp = smtp;
                 c
             }
         },
@@ -161,6 +146,16 @@ pub enum FormEvent {
         account: AccountId,
         text: String,
     },
+    /// Keep this as the name in front of the account's address.
+    SaveName {
+        account: AccountId,
+        name: String,
+    },
+    /// Keep these as the other addresses the account sends as.
+    SaveAliases {
+        account: AccountId,
+        aliases: Vec<rustle_domain::Address>,
+    },
     /// Keep this calendar address (empty: let Rustle find it).
     SaveCalendarAddress {
         account: AccountId,
@@ -183,6 +178,9 @@ pub struct AccountForm {
     signature: Entity<TextArea>,
     /// The signature shown is the one that is stored.
     pub signature_saved: bool,
+    /// Send-as addresses, one per line.
+    aliases: Entity<TextArea>,
+    pub aliases_saved: bool,
     /// Existing account: a calendar address on another domain (iCloud style).
     calendar_address: Entity<TextInput>,
     /// The calendar address shown is the one that is stored.
@@ -208,6 +206,9 @@ pub struct AccountForm {
     confirm_remove: bool,
     /// Server fields the user edited; those are no longer filled in automatically.
     servers_touched: bool,
+    /// The account as it is stored, for an existing one: what the fields started with.
+    current: Option<AccountConfig>,
+    pub name_saved: bool,
     suggested: (String, String),
     focus: FocusHandle,
     _subs: Vec<Subscription>,
@@ -217,15 +218,19 @@ impl EventEmitter<FormEvent> for AccountForm {}
 
 impl AccountForm {
     pub fn new(mode: Mode, cx: &mut Context<Self>) -> Self {
-        let email = cx.new(|cx| TextInput::new("you@telenet.be", 1, cx));
-        let name = cx.new(|cx| TextInput::new("Your name (optional)", 2, cx));
+        let email = cx.new(|cx| TextInput::new("you@telenet.be", 1, cx).named("Email"));
+        let name =
+            cx.new(|cx| TextInput::new("Your name (optional)", 2, cx).named("Name shown to people you write to"));
         let password = cx.new(|cx| TextInput::new("Password", 3, cx).password());
-        let imap_host = cx.new(|cx| TextInput::new("imap.example.com", 4, cx));
-        let imap_port = cx.new(|cx| TextInput::new("993", 5, cx));
-        let smtp_host = cx.new(|cx| TextInput::new("smtp.example.com", 6, cx));
-        let smtp_port = cx.new(|cx| TextInput::new("587", 7, cx));
-        let signature = cx.new(|cx| TextArea::new("For example your name and phone number", 8, cx));
-        let calendar_address = cx.new(|cx| TextInput::new("Empty: Rustle finds it. iCloud: caldav.icloud.com", 9, cx));
+        let imap_host = cx.new(|cx| TextInput::new("imap.example.com", 4, cx).named("Incoming server (IMAP)"));
+        let imap_port = cx.new(|cx| TextInput::new("993", 5, cx).named("Incoming port (IMAP)"));
+        let smtp_host = cx.new(|cx| TextInput::new("smtp.example.com", 6, cx).named("Outgoing server (SMTP)"));
+        let smtp_port = cx.new(|cx| TextInput::new("587", 7, cx).named("Outgoing port (SMTP)"));
+        let signature = cx.new(|cx| TextArea::new("For example your name and phone number", 8, cx).named("Signature"));
+        let aliases = cx.new(|cx| TextArea::new("Shop <info@example.be>, one per line", 9, cx).named("Send as"));
+        let calendar_address = cx.new(|cx| {
+            TextInput::new("Empty: Rustle finds it. iCloud: caldav.icloud.com", 10, cx).named("Calendar address")
+        });
         imap_port.update(cx, |i, cx| i.set_text("993", cx));
         smtp_port.update(cx, |i, cx| i.set_text("587", cx));
 
@@ -252,6 +257,10 @@ impl AccountForm {
             this.signature_saved = false;
             cx.notify();
         }));
+        subs.push(cx.subscribe(&aliases, |this: &mut Self, _, _: &Changed, cx| {
+            this.aliases_saved = false;
+            cx.notify();
+        }));
         let kind = match &mode {
             Mode::Existing { auth: AuthKind::OAuth2, email, .. } => kind_for(email),
             _ => Kind::Imap,
@@ -268,6 +277,8 @@ impl AccountForm {
             smtp_port,
             signature,
             signature_saved: false,
+            aliases,
+            aliases_saved: false,
             calendar_address,
             calendar_saved: false,
             calendar_error: None,
@@ -282,6 +293,8 @@ impl AccountForm {
             app_password: false,
             confirm_remove: false,
             servers_touched: false,
+            current: None,
+            name_saved: false,
             suggested: Default::default(),
             focus: cx.focus_handle(),
             _subs: subs,
@@ -486,7 +499,16 @@ impl AccountForm {
                 if password.as_ref().is_some_and(|p| p.expose().is_empty()) {
                     return self.set_error("Enter your password.".into(), cx);
                 }
-                Command::SignIn { account: *account, password }
+                // Changed servers are tried with this sign-in and only kept when it works.
+                let servers = match self.current.as_ref().filter(|_| self.servers_editable()) {
+                    Some(cur) => match custom_servers(&v) {
+                        Ok(new) if (&new.0, &new.1) != (&cur.imap, &cur.smtp) => Some(new),
+                        Ok(_) => None,
+                        Err(e) => return self.set_error(e, cx),
+                    },
+                    None => None,
+                };
+                Command::SignIn { account: *account, password, servers }
             }
         };
         self.busy = true;
@@ -739,6 +761,7 @@ impl Render for AccountForm {
                 if *auth == AuthKind::Password {
                     body = body.child(label("Password", self.password.clone()));
                 }
+                body = self.render_name_and_servers(body, cx);
                 body = body
                     .child(label(
                         "Signature: put under every new message, reply and forward from this account",
@@ -771,6 +794,43 @@ impl Render for AccountForm {
                                 d.child(
                                     div()
                                         .debug_selector(|| "form-signature-saved".into())
+                                        .text_xs()
+                                        .text_color(Theme::ok())
+                                        .child("Saved"),
+                                )
+                            }),
+                    )
+                    .child(label(
+                        "Send as: other addresses of this account (the server must allow them)",
+                        div()
+                            .id("form-aliases")
+                            .debug_selector(|| "form-aliases".into())
+                            .h(scaled(64.))
+                            .overflow_y_scroll()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(Theme::input_border())
+                            .bg(Theme::bg())
+                            .text_sm()
+                            .text_color(Theme::text())
+                            .child(self.aliases.clone()),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                button("form-save-aliases", "Save addresses", false)
+                                    .debug_selector(|| "form-save-aliases".into())
+                                    .on_click(cx.listener(|t, _, _, cx| t.save_aliases(cx))),
+                            )
+                            .when(self.aliases_saved, |d| {
+                                d.child(
+                                    div()
+                                        .debug_selector(|| "form-aliases-saved".into())
                                         .text_xs()
                                         .text_color(Theme::ok())
                                         .child("Saved"),
@@ -884,6 +944,8 @@ impl Render for AccountForm {
 
         div()
             .id("account-form")
+            .role(gpui::Role::Dialog)
+            .aria_label("Account")
             .key_context("AccountForm")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::submit))

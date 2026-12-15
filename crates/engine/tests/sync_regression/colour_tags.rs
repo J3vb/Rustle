@@ -1,5 +1,6 @@
 //! Colour tags: set here and on the server, and read back by the sync.
 
+use super::mail_rules::quiet_engine;
 use super::*;
 
 /// A tag set in Rustle lands on the server and stays when another flag changes;

@@ -1,0 +1,142 @@
+//! Mail on its way out of a folder: already gone here, not yet moved or deleted on the server.
+//!
+//! A move or delete takes the rows out of the store first, so the list updates at once,
+//! and then waits for a connection. A sync of that folder in the meantime still sees the
+//! mail on the server and would add it back: the deleted mail jumped back into the list.
+//! The move marks its mail here until the server step ends, and a sync leaves marked mail out.
+//!
+//! A sync watches its folder from before it asks the server for the folder's mail. Every
+//! mail that starts leaving while it watches stays left out for that sync, also when the
+//! move is done before the sync compares lists: the server's list is older than the move,
+//! and the sync's own connection may not have heard of the move yet either.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use rustle_domain::FolderId;
+
+/// Shared between the moves and deletes ([`crate::SessionPool`]) and the syncs
+/// ([`crate::SyncOptions`]) of one engine.
+#[derive(Debug, Default)]
+pub struct Leaving {
+    inner: Mutex<Inner>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    /// Mail leaving now, with how many moves are taking it out (a second click can race the first).
+    moving: HashMap<(FolderId, u32), usize>,
+    /// Syncs going on: the folder each one looks at, and the mail it must leave out.
+    watches: HashMap<u64, (FolderId, HashSet<u32>)>,
+    next_watch: u64,
+}
+
+impl Leaving {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // Only sets and counters behind the lock: a panic elsewhere cannot leave them half done.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Mark mail as leaving `folder`, before its rows are taken out of the store.
+    /// It stays marked until the returned guard is dropped (the server step ended).
+    pub fn start(self: &Arc<Self>, folder: FolderId, uids: &[u32]) -> LeavingGuard {
+        let mut inner = self.lock();
+        for &uid in uids {
+            *inner.moving.entry((folder, uid)).or_default() += 1;
+        }
+        for (watched, out) in inner.watches.values_mut() {
+            if *watched == folder {
+                out.extend(uids.iter().copied());
+            }
+        }
+        LeavingGuard { leaving: self.clone(), folder, uids: uids.to_vec() }
+    }
+
+    /// Start watching `folder` for a sync: call before asking the server for its mail.
+    pub fn watch(self: &Arc<Self>, folder: FolderId) -> LeavingWatch {
+        let mut inner = self.lock();
+        let now: HashSet<u32> = inner.moving.keys().filter(|(f, _)| *f == folder).map(|(_, uid)| *uid).collect();
+        let id = inner.next_watch;
+        inner.next_watch += 1;
+        inner.watches.insert(id, (folder, now));
+        LeavingWatch { leaving: self.clone(), id }
+    }
+}
+
+/// Keeps mail marked as leaving; dropping it ends the mark, however the server step ended.
+#[must_use = "the mail is only marked while the guard lives"]
+pub struct LeavingGuard {
+    leaving: Arc<Leaving>,
+    folder: FolderId,
+    uids: Vec<u32>,
+}
+
+impl Drop for LeavingGuard {
+    fn drop(&mut self) {
+        let mut inner = self.leaving.lock();
+        for &uid in &self.uids {
+            let key = (self.folder, uid);
+            if let Some(count) = inner.moving.get_mut(&key) {
+                *count -= 1;
+                if *count == 0 {
+                    inner.moving.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+/// What one sync of one folder must leave out.
+pub struct LeavingWatch {
+    leaving: Arc<Leaving>,
+    id: u64,
+}
+
+impl LeavingWatch {
+    /// Mail that left (or is leaving) the folder since this watch started.
+    pub fn left_out(&self) -> HashSet<u32> {
+        self.leaving.lock().watches.get(&self.id).map(|(_, out)| out.clone()).unwrap_or_default()
+    }
+}
+
+impl Drop for LeavingWatch {
+    fn drop(&mut self) {
+        self.leaving.lock().watches.remove(&self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_watch_keeps_mail_that_left_while_it_watched_and_forgets_it_after() {
+        let leaving = Arc::new(Leaving::default());
+        let (inbox, other) = (FolderId(1), FolderId(2));
+        let before = leaving.start(inbox, &[1]);
+        let watch = leaving.watch(inbox);
+        assert_eq!(watch.left_out(), HashSet::from([1]), "leaving when the watch started");
+        let during = leaving.start(inbox, &[2]);
+        let _elsewhere = leaving.start(other, &[3]);
+        drop(during);
+        drop(before);
+        assert_eq!(watch.left_out(), HashSet::from([1, 2]), "done meanwhile: still left out");
+        drop(watch);
+        assert!(leaving.watch(inbox).left_out().is_empty(), "a new sync sees the server's word again");
+        let inner = leaving.lock();
+        assert!(inner.watches.is_empty(), "every watch removed itself");
+        assert_eq!(inner.moving.len(), 1, "only the other folder's mail is still leaving");
+    }
+
+    #[test]
+    fn two_moves_of_the_same_mail_keep_it_marked_until_both_end() {
+        let leaving = Arc::new(Leaving::default());
+        let inbox = FolderId(1);
+        let first = leaving.start(inbox, &[7]);
+        let second = leaving.start(inbox, &[7]);
+        drop(first);
+        assert_eq!(leaving.watch(inbox).left_out(), HashSet::from([7]));
+        drop(second);
+        assert!(leaving.watch(inbox).left_out().is_empty());
+    }
+}

@@ -310,7 +310,29 @@ pub const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX snoozed_until ON snoozed(until);
     "#,
-    // 22: mail rules.
+    // 22: send later: a message in the outbox waits until this time (Unix ms; 0 = now).
+    // Kept apart from next_try_at, which a working sync resets to "now".
+    r#"
+    ALTER TABLE outbox ADD COLUMN send_at INTEGER NOT NULL DEFAULT 0;
+    "#,
+    // 23: other addresses an account can send as (aliases), as a JSON list of {name, email}.
+    r#"
+    ALTER TABLE accounts ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]';
+    "#,
+    // 24: how the window was arranged, where that names mail addresses or folders
+    // (closed folders, own order, the folder that was open), so it is encrypted too.
+    r#"
+    CREATE TABLE ui_state (
+        name  TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    "#,
+    // 25: web calendars the user subscribed to (an .ics link). Read-only; for
+    // them `ctag` holds when the feed was last downloaded (unix seconds).
+    r#"
+    ALTER TABLE calendars ADD COLUMN source TEXT NOT NULL DEFAULT 'dav';
+    "#,
+    // 26: mail rules.
     // A rule goes away with its account, and with the folder it moves mail to.
     r#"
     CREATE TABLE rules (
@@ -325,7 +347,7 @@ pub const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX rules_account ON rules(account_id, position);
     "#,
-    // 23: saved searches, search texts kept in the folder list.
+    // 27: saved searches, search texts kept in the folder list.
     r#"
     CREATE TABLE saved_searches (
         id    INTEGER PRIMARY KEY,

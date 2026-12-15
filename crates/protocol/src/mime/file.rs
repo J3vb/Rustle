@@ -1,4 +1,5 @@
-//! Mail files (`.eml`) as plain text to read, and file names made safe to show.
+//! Mail files (`.eml`) as plain text to read, every file part of a mail for a
+//! virus check, and file names made safe to show.
 
 use mail_parser::MessageParser;
 
@@ -55,4 +56,24 @@ pub fn eml_as_text(raw: &[u8]) -> String {
     out.push('\n');
     out.push_str(&body.text);
     out
+}
+
+/// Every part of a mail that is not a container, decoded, with its name: the text,
+/// attachments (text ones too), inline pictures and what is inside forwarded mails.
+/// For a virus check before the whole mail is written to disk; parsed once.
+pub fn every_file_part(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let Some(msg) = MessageParser::default().parse(raw) else { return Vec::new() };
+    msg.parts()
+        .filter(|p| !p.is_multipart() && !p.is_message())
+        .map(|p| {
+            let name = match p.attachment_name() {
+                Some(name) => name.to_string(),
+                None => match p.content_type() {
+                    Some(ct) => format!("{}/{} part", ct.ctype(), ct.subtype().unwrap_or("?")).to_ascii_lowercase(),
+                    None => "text part".to_string(),
+                },
+            };
+            (name, p.decoded().into_owned())
+        })
+        .collect()
 }

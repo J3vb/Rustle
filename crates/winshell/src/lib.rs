@@ -1,0 +1,6 @@
+//! Rustle's place in Windows itself: starting with Windows, and later the tray,
+//! the taskbar and the system's spell checker and voice. Windows only: elsewhere
+//! every part says it is not there and does nothing.
+
+pub mod autostart;
+pub mod badge;

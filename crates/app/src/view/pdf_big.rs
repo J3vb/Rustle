@@ -94,15 +94,14 @@ impl MailView {
 
     pub(super) fn render_pdf_big(&self, window_w: f32, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let big = self.pdf_big?;
-        let PdfView::Ready { pages, total } = self.pdfs.get(&(big.message, big.attachment))? else { return None };
+        let PdfView::Ready { pages, total, .. } = self.pdfs.get(&(big.message, big.attachment))? else { return None };
         let page = pages.get(big.page)?;
         let BodyView::Ready(id, body) = &self.state.body else { return None };
         let att = body.attachments.iter().find(|a| a.index == big.attachment)?.clone();
         let id = *id;
-        let place = if *total > pages.len() {
-            format!("Page {} of {total} (the first {} are shown here)", page.number, pages.len())
-        } else {
-            format!("Page {} of {total}", page.number)
+        let place = match super::pdf_preview::pages_shown(pages, *total) {
+            Some(which) => format!("Page {} of {total} ({} shown here)", page.number, which.to_lowercase()),
+            None => format!("Page {} of {total}", page.number),
         };
         let (width, height) = fitted_page(page.width, page.height, window_w);
         let bar = div()
@@ -156,6 +155,8 @@ impl MailView {
         Some(
             div()
                 .id("pdf-big")
+                .role(gpui::Role::Dialog)
+                .aria_label("PDF preview")
                 .debug_selector(|| "pdf-big".into())
                 .key_context(KEYS)
                 .track_focus(&self.pdf_big_focus)

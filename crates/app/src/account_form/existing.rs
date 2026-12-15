@@ -1,0 +1,117 @@
+//! Changing an existing account in the account form: its name and, for
+//! accounts with their own servers, the servers.
+
+use gpui::prelude::*;
+use gpui::{Context, div};
+use rustle_domain::{AccountConfig, AuthKind, Provider};
+
+use super::parts::{button, label};
+use super::{AccountForm, FormEvent, Mode};
+use crate::theme::{Theme, scaled};
+
+impl AccountForm {
+    /// Fill the fields of an existing account with how it is set up now.
+    pub fn set_current(&mut self, cfg: &AccountConfig, cx: &mut Context<Self>) {
+        self.name.update(cx, |i, cx| i.set_text(cfg.display_name.clone(), cx));
+        self.imap_host.update(cx, |i, cx| i.set_text(cfg.imap.host.clone(), cx));
+        self.imap_port.update(cx, |i, cx| i.set_text(cfg.imap.port.to_string(), cx));
+        self.smtp_host.update(cx, |i, cx| i.set_text(cfg.smtp.host.clone(), cx));
+        self.smtp_port.update(cx, |i, cx| i.set_text(cfg.smtp.port.to_string(), cx));
+        self.current = Some(cfg.clone());
+        self.name_saved = false;
+    }
+
+    /// Servers can be changed for accounts with their own servers and a password.
+    pub(super) fn servers_editable(&self) -> bool {
+        self.current.as_ref().is_some_and(|c| c.provider == Provider::Custom && c.auth == AuthKind::Password)
+    }
+
+    pub(super) fn save_name(&mut self, cx: &mut Context<Self>) {
+        let Mode::Existing { account, .. } = self.mode else { return };
+        let name = self.name.read(cx).text().trim().to_string();
+        cx.emit(FormEvent::SaveName { account, name });
+    }
+
+    #[cfg(test)]
+    pub fn set_name_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.name.update(cx, |i, cx| i.set_text(text.to_string(), cx));
+    }
+
+    #[cfg(test)]
+    pub fn set_password_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.password.update(cx, |i, cx| i.set_text(text.to_string(), cx));
+    }
+
+    #[cfg(test)]
+    pub fn set_servers_for_test(
+        &mut self,
+        imap: &str,
+        imap_port: &str,
+        smtp: &str,
+        smtp_port: &str,
+        cx: &mut Context<Self>,
+    ) {
+        for (field, text) in [
+            (&self.imap_host, imap),
+            (&self.imap_port, imap_port),
+            (&self.smtp_host, smtp),
+            (&self.smtp_port, smtp_port),
+        ] {
+            field.update(cx, |i, cx| i.set_text(text.to_string(), cx));
+        }
+    }
+
+    /// The view stored the name.
+    pub fn name_was_saved(&mut self, cx: &mut Context<Self>) {
+        self.name_saved = true;
+        cx.notify();
+    }
+
+    /// The name field and, for accounts with their own servers, the server fields.
+    pub(super) fn render_name_and_servers(&self, mut body: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        body = body.child(label(
+            "Your name: shown in front of your address in mail you send",
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().child(self.name.clone()))
+                .child(
+                    button("form-save-name", "Save name", false).on_click(cx.listener(|t, _, _, cx| t.save_name(cx))),
+                )
+                .when(self.name_saved, |d| {
+                    d.child(
+                        div()
+                            .debug_selector(|| "form-name-saved".into())
+                            .text_xs()
+                            .text_color(Theme::ok())
+                            .child("Saved"),
+                    )
+                }),
+        ));
+        if self.servers_editable() {
+            body = body
+                .child(
+                    div().text_xs().text_color(Theme::muted()).child(
+                        "Servers: change them and press Sign in again. They are only kept when the sign-in works.",
+                    ),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "form-servers".into())
+                        .flex()
+                        .gap_2()
+                        .child(div().flex_1().child(label("Incoming server (IMAP)", self.imap_host.clone())))
+                        .child(div().w(scaled(80.)).child(label("Port", self.imap_port.clone()))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(div().flex_1().child(label("Outgoing server (SMTP)", self.smtp_host.clone())))
+                        .child(div().w(scaled(80.)).child(label("Port", self.smtp_port.clone()))),
+                );
+        }
+        body
+    }
+}
