@@ -2173,6 +2173,35 @@ mod relocate {
         handle.shutdown();
     }
 
+    /// Review of undo delete: a delete right before the program closes was cut off. It was
+    /// gone here, never reached the mail server, and came back at the next start.
+    #[test]
+    fn closing_waits_for_a_delete_that_is_on_its_way() {
+        let s = with_trash();
+        let uid = s.server.deliver("INBOX", "Gone", "x@y.be", 1);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(s.sync());
+        let m = s.first_inbox_message();
+        let handle = Engine::start(EngineConfig {
+            store: s.store.clone(),
+            backend: Arc::new(s.server.clone()),
+            credentials: s.creds.clone(),
+            secrets: Arc::new(MemorySecrets::default()),
+            authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+            sync_interval: None,
+            sync_options: SyncOptions::default(),
+            updates: None,
+            outbox: Default::default(),
+            watch: None,
+        });
+        // The mail server is slow: the delete is still running when the program closes.
+        s.server.slow_open(Some(Duration::from_millis(300)));
+        handle.send(Command::Delete(vec![m.id]));
+        handle.shutdown();
+        assert!(!s.server.uids("INBOX").contains(&uid), "the delete reached the mail server");
+        assert_eq!(s.server.uids("Trash").len(), 1);
+    }
+
     #[test]
     /// Test report: every action started a full sync of all folders.
     fn engine_delete_reports_and_refreshes_only_trash() {
