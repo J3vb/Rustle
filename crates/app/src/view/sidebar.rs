@@ -183,8 +183,24 @@ impl MailView {
 
     /// Leave a folder out of the folder list, or put it back.
     pub(super) fn hide_folder(&mut self, folder: FolderId, hide: bool, cx: &mut Context<Self>) {
+        let open = self.state.selected_folder;
         if self.state.hide_folder(folder, hide) {
             self.remember_sidebar(cx);
+        }
+        self.top_of_list_if_moved(open);
+    }
+
+    /// Show the account's hidden folders for now, or leave them out again.
+    pub(super) fn reveal_hidden(&mut self, account: AccountId) {
+        let open = self.state.selected_folder;
+        self.state.toggle_reveal(account);
+        self.top_of_list_if_moved(open);
+    }
+
+    /// Another folder opened instead of a hidden one: its list starts at the top.
+    fn top_of_list_if_moved(&mut self, open: Option<FolderId>) {
+        if self.state.selected_folder != open && self.state.search.is_none() && !self.state.all_inboxes {
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
     }
 

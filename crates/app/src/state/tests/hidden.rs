@@ -156,3 +156,26 @@ fn the_folder_that_opens_instead_can_be_opened() {
     assert_eq!(s.selected_folder, Some(other_inbox), "[Gmail] cannot be opened, the other account's Inbox can");
     assert_eq!(s.default_folder(), Some(other_inbox));
 }
+
+/// Review findings: a folder renamed to a name hidden by default must not stay open,
+/// and a failed edit leaves no note behind.
+#[test]
+fn a_new_name_that_is_hidden_by_default_lets_go_of_the_folder() {
+    use rustle_engine::FolderEdit;
+    let (store, acc, inbox, _) = store_with_mail();
+    let problems = store.upsert_folder(acc, "Problems", Some("/"), None).unwrap();
+    let mut s = MailState::new(store.clone());
+    s.reload();
+    s.select_folder(problems);
+    s.note_folder_edit(problems);
+    s.apply_event(&Event::FolderEditFailed { error: "no".into() });
+    assert!(s.folder_edits.is_empty());
+
+    store.rename_folder(acc, "Problems", "Sync Issues", "/").unwrap();
+    s.apply_event(&Event::FolderEdited {
+        account: acc,
+        edit: FolderEdit::Renamed { folder: problems, name: "Sync Issues".into() },
+    });
+    assert!(s.is_hidden(problems));
+    assert_eq!(s.selected_folder, Some(inbox));
+}

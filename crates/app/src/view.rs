@@ -1547,7 +1547,7 @@ impl MailView {
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
             MenuItem::StepAccount(account, by) => self.step_account(account, by, cx),
             MenuItem::HideFolder(folder, hide) => self.hide_folder(folder, hide, cx),
-            MenuItem::RevealHidden(account) => self.state.toggle_reveal(account),
+            MenuItem::RevealHidden(account) => self.reveal_hidden(account),
             MenuItem::NewFolder(account, parent) => {
                 let parent = parent.and_then(|id| self.state.folder(id)).map(|f| (f.id, f.display_name()));
                 self.ask_folder(FolderAsk::New { account, parent }, cx);

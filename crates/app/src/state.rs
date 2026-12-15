@@ -1781,9 +1781,12 @@ impl MailState {
                 // If the open folder was the deleted one, this goes back to the Inbox.
                 self.reload();
                 self.settle_folder_edits();
+                // A new name can be one that is hidden by default (Sync Issues).
+                self.leave_hidden_folder();
             }
             Event::FolderEditFailed { error } => {
                 self.status = Status::Error(format!("Folder not changed: {error}"));
+                self.folder_edits.clear();
                 self.reload();
             }
         }

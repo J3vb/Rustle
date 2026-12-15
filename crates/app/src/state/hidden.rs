@@ -27,7 +27,7 @@ impl MailState {
         let changed = self.hidden.set(&tree.account.config.email, f, hide);
         if changed {
             info!(%folder, %account, hide, "folder hidden or shown in the folder list");
-            self.leave_hidden_folder(account);
+            self.leave_hidden_folder();
         }
         changed
     }
@@ -35,8 +35,9 @@ impl MailState {
     /// The open folder went out of the folder list: open one that is still on screen,
     /// the account's Inbox if it can. On top of All inboxes or a search, only the folder
     /// that shows when they end changes.
-    fn leave_hidden_folder(&mut self, account: AccountId) {
+    pub(super) fn leave_hidden_folder(&mut self) {
         let Some(open) = self.selected_folder else { return };
+        let Some(account) = self.folder(open).map(|f| f.account_id) else { return };
         if self.single.is_some() || self.on_screen(open) {
             return;
         }
@@ -166,6 +167,6 @@ impl MailState {
             self.revealed.insert(account);
         }
         // Leaving them out again may take away the open folder.
-        self.leave_hidden_folder(account);
+        self.leave_hidden_folder();
     }
 }
