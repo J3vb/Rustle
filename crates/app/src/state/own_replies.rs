@@ -41,3 +41,64 @@ impl MailState {
         self.loaded().filter(|m| !self.lives_elsewhere(m)).count()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{store_with_conversation, subjects, talk};
+    use crate::state::{MailState, ThreadRow};
+
+    /// Feature list: "Own replies shown inside conversations".
+    #[test]
+    fn my_sent_answers_show_in_the_conversation_but_stay_where_they_are() {
+        let (store, inbox, sent) = store_with_conversation();
+        // My answer to "Re: Plan" (40) is the newest mail of the conversation.
+        store.upsert_messages(sent, &[talk(1, 60, "Re: Plan", "<me@x>", &["<a@x>", "<b@x>"])]).unwrap();
+        store.upsert_messages(sent, &[talk(2, 70, "Lonely", "<l@x>", &[])]).unwrap();
+        let mut s = MailState::new(store);
+        assert_eq!(s.selected_folder, Some(inbox));
+        // The conversation keeps its place and its newest Inbox mail leads; mail I sent
+        // that answers nothing here is not shown.
+        assert_eq!(subjects(&s), [("Re: Plan", 50), ("s2", 20), ("s1", 10)]);
+        assert!(matches!(s.thread_row(0), ThreadRow::Lead { count: 4, unread: 3, .. }));
+        assert_eq!(s.loaded_len(), 5, "sent answers are not counted as mail of the folder");
+
+        s.set_thread_open(0, true);
+        assert_eq!(
+            subjects(&s),
+            [("Re: Plan", 50), ("Re: Plan", 60), ("Re: Plan", 40), ("Plan", 30), ("s2", 20), ("s1", 10)]
+        );
+        assert!(s.lives_elsewhere(&s.messages[1]) && !s.lives_elsewhere(&s.messages[0]));
+        assert_eq!(s.messages[1].folder_id, sent);
+
+        // Acting on the whole conversation leaves my answer in Sent.
+        s.set_thread_open(0, false);
+        s.select_message(0);
+        let picked = s.selection();
+        assert_eq!(picked.len(), 3);
+        assert!(picked.iter().all(|id| s.loaded().any(|m| m.id == *id && m.folder_id == inbox)));
+        s.select_all();
+        assert!(s.selection().iter().all(|id| s.loaded().any(|m| m.id == *id && m.folder_id == inbox)));
+
+        // A shift-click range over the opened conversation leaves my answer out too.
+        s.set_thread_open(0, true);
+        s.select_message(0);
+        s.select_range_to(3);
+        assert_eq!(s.marked.len(), 3);
+        assert!(s.marked.iter().all(|id| s.loaded().any(|m| m.id == *id && m.folder_id == inbox)));
+        s.set_thread_open(0, false);
+
+        // With the Inbox lead open, a newer answer of mine does not force the conversation open.
+        s.select_message(0);
+        s.reload();
+        assert!(matches!(s.thread_row(0), ThreadRow::Lead { open: false, .. }));
+        assert_eq!(s.selected_message, Some(0));
+
+        // When the Inbox mail is gone, the answer alone is not shown.
+        s.take_out(&picked);
+        assert_eq!(subjects(&s), [("s2", 20), ("s1", 10)]);
+
+        // In Sent itself nothing is added.
+        s.select_folder(sent);
+        assert_eq!(s.messages.len(), 2);
+    }
+}
