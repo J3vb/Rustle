@@ -5877,6 +5877,7 @@ dependencies = [
  "rustle-storage",
  "rustle-telemetry",
  "rustle-webpane",
+ "rustle-winshell",
  "self-replace",
  "serde",
  "serde_json",
@@ -6027,6 +6028,13 @@ dependencies = [
  "tracing",
  "windows 0.61.3",
  "wry",
+]
+
+[[package]]
+name = "rustle-winshell"
+version = "0.1.0"
+dependencies = [
+ "windows-registry",
 ]
 
 [[package]]
