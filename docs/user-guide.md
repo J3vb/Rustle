@@ -65,6 +65,10 @@ The bar above the mail list narrows the open folder. **Unread**, **Flagged**, **
 
 Above an open mail sits one row of buttons, each with an icon, in three groups: answer (**Reply**, **Reply all**, **Forward**), mark (**Mark read**, **Flag**, **Copy text**) and file (**Archive**, **Spam**, **Move to…**, **Delete**). The row always stays on one line. When the reading pane gets narrow the words go and the icons stay, first in the mark group, then in the file group, then in the answer group. In a very narrow pane only Reply, Reply all, Forward and Delete stay, and **⋯** (More) opens a menu with all the rest. Hold the mouse over a button to see its name and its key. The flag is orange on a flagged mail. With several mails selected the row has the buttons that work on all of them.
 
+## Mail rules
+
+Rules sort new mail in the Inbox by themselves. Right-click a mail and pick **Make a rule…** (the sender is filled in), or right-click an account and pick **Mail rules…**. A rule says: if the sender, the receiver or the subject has some text, then mark it read, flag it, move it to Trash or move it to a folder. Upper and lower case do not matter. Rules run top to bottom after each sync; a rule that moves a mail is the last one for that mail. Mail a rule moves away or marks read gives no new-mail notice. **Run on Inbox now** runs the rules on what is already in the Inbox. **Turn off** keeps a rule without using it. A rule that moves to a folder goes away when that folder is deleted.
+
 ## Empty Trash and Junk
 
 In Trash and Junk, the **Empty** button above the list deletes everything in the folder for good. It asks first.
@@ -187,10 +191,6 @@ Click **Bcc** next to the Cc line to add people the other recipients do not see.
 A message you are writing is saved by itself a moment after you stop typing, and when you close it with Esc or **Close**. The **Drafts** button at the top (it shows only when there are drafts) lists them; click one to go on writing. Sending removes the draft, **Discard** throws it away (it asks first).
 
 When you close a message with Esc or **Close**, a copy also goes to the **Drafts** folder on your mail server, so you can finish it in webmail or on your phone. Each time you close it again, the copy there is replaced by the newer version. Sending, **Discard** or deleting the draft here removes that copy too. A message still being written while Rustle is closed stays on this computer until you close it. Addresses that are not finished yet are left out of the copy on the server; your draft here keeps everything. A draft you start in webmail or on your phone shows in the Drafts folder here, but opens to read, not to go on writing.
-
-## Account settings
-
-Click the small wheel behind an account's name. There you can change **Your name** (press **Save name**; it is shown in front of your address in mail you send), the signature and the send-as addresses. For an account with its own servers (not Gmail, Outlook or a known provider) the incoming and outgoing server and port are there too: change them, type your password and press **Sign in again**. Rustle only keeps the new servers when signing in there works.
 
 ## Account settings
 

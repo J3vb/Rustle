@@ -332,4 +332,19 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE calendars ADD COLUMN source TEXT NOT NULL DEFAULT 'dav';
     "#,
+    // 26: mail rules.
+    // A rule goes away with its account, and with the folder it moves mail to.
+    r#"
+    CREATE TABLE rules (
+        id          INTEGER PRIMARY KEY,
+        account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        field       TEXT NOT NULL,
+        value       TEXT NOT NULL,
+        action      TEXT NOT NULL,
+        folder_id   INTEGER REFERENCES folders(id) ON DELETE CASCADE,
+        enabled     INTEGER NOT NULL DEFAULT 1,
+        position    INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX rules_account ON rules(account_id, position);
+    "#,
 ];

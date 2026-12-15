@@ -246,6 +246,7 @@ impl MailView {
             || self.password_dialog.is_some()
             || self.settings_view.is_some()
             || self.web_form.is_some()
+            || self.rules_dialog.is_some()
             || self.event_form.is_some()
             || self.form.is_some()
     }

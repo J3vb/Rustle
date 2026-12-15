@@ -16,6 +16,7 @@ use crate::backend::{MailBackend, MailSession};
 use crate::calendar::DavSession;
 use rustle_protocol::contacts::RemoteContact;
 
+mod abilities;
 mod dav;
 mod line;
 
@@ -86,6 +87,8 @@ struct State {
     searches: u32,
     /// The server cannot report changes by itself (no IDLE).
     no_idle: bool,
+    /// The server cannot expunge just some messages (no UIDPLUS).
+    no_uidplus: bool,
     /// Waits for news started so far, and how many are going on right now.
     idles: u32,
     idling: u32,
@@ -521,11 +524,6 @@ impl FakeBackend {
     /// How many message headers were asked for. Taking the number sets it back to zero.
     pub fn take_headers_fetched(&self) -> u32 {
         std::mem::take(&mut self.state.lock().unwrap().headers_fetched)
-    }
-
-    /// Behave like a server without IDLE: it never reports new mail by itself.
-    pub fn without_idle(&self, off: bool) {
-        self.state.lock().unwrap().no_idle = off;
     }
 
     /// (waits for news started so far, waits going on right now)
@@ -1060,6 +1058,10 @@ impl MailSession for FakeSession {
 
     async fn can_idle(&mut self) -> Result<bool, EngineError> {
         Ok(!self.state.lock().unwrap().no_idle)
+    }
+
+    async fn can_expunge_some(&mut self) -> Result<bool, EngineError> {
+        Ok(!self.state.lock().unwrap().no_uidplus)
     }
 
     async fn noop(&mut self) -> Result<(), EngineError> {
