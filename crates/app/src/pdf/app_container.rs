@@ -45,6 +45,12 @@ impl Drop for Container {
 impl Container {
     /// Make (or find) the container and let it read and run `program`.
     pub fn for_program(program: &Path) -> windows::core::Result<Container> {
+        // Two starts at once (parallel previews, or tests) can race while
+        // Windows builds the profile: one of them then gets an odd error, such
+        // as 0x8007000A. Make the profile one at a time, and fall back to the
+        // SID itself, which Windows works out from the name alone.
+        static CREATING: Mutex<()> = Mutex::new(());
+        let _one_at_a_time = CREATING.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the strings are static; the SID is owned by the Container.
         let sid = unsafe {
             match CreateAppContainerProfile(
@@ -54,10 +60,12 @@ impl Container {
                 None,
             ) {
                 Ok(sid) => sid,
-                Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => {
+                Err(e) => {
+                    if e.code() != ERROR_ALREADY_EXISTS.to_hresult() {
+                        tracing::warn!(error = %e, "could not make the PDF reader's sandbox profile; using its name");
+                    }
                     DeriveAppContainerSidFromAppContainerName(NAME)?
                 }
-                Err(e) => return Err(e),
             }
         };
         let container = Container(sid);
