@@ -20,6 +20,7 @@ mod editing;
 mod event_draft;
 mod event_form;
 mod folder_dialog;
+mod folder_prefs;
 mod icons;
 mod input;
 mod installer;

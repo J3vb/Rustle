@@ -1,4 +1,6 @@
 //! Pane sizes, saved to `layout.json` in the config folder so they survive a restart.
+//! The file is not encrypted, so it holds nothing that names mail addresses or
+//! folders: the folder list's arrangement is in the store (`folder_prefs.rs`).
 
 use std::path::{Path, PathBuf};
 
@@ -6,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use crate::columns::ListColumns;
-use crate::sidebar::{Collapsed, Order};
 use crate::window_place::WindowPlace;
 
 pub const HANDLE: f32 = 5.0;
@@ -24,23 +25,10 @@ pub struct Layout {
     pub list_w: f32,
     pub activity_h: f32,
     pub show_activity: bool,
-    /// The accounts and folders that are closed in the folder list.
-    pub collapsed: Collapsed,
-    /// Your own order of the folder list.
-    pub order: Order,
     /// The columns of the mail list.
     pub columns: ListColumns,
     /// Where the main window was, and its size.
     pub window: Option<WindowPlace>,
-    /// The folder that was open, so it opens again at the next start.
-    pub last_folder: Option<FolderKey>,
-}
-
-/// A folder by account address and path: folder ids change when the local database is new.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FolderKey {
-    pub account: String,
-    pub path: String,
 }
 
 impl Default for Layout {
@@ -50,11 +38,8 @@ impl Default for Layout {
             list_w: 470.0,
             activity_h: 200.0,
             show_activity: false,
-            collapsed: Collapsed::default(),
-            order: Order::default(),
             columns: ListColumns::default(),
             window: None,
-            last_folder: None,
         }
     }
 }

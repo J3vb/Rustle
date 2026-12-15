@@ -1,7 +1,7 @@
 //! The main window opens on the folder that was open, and its place is saved (see `view/window_place.rs`).
 
 use super::*;
-use crate::layout::FolderKey;
+use crate::folder_prefs::{FolderKey, FolderPrefs};
 use crate::window_place::WindowPlace;
 
 fn open_path(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Option<String> {
@@ -22,10 +22,14 @@ fn the_folder_that_was_open_opens_again_after_a_restart(cx: &mut TestAppContext)
     let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
     click(cx, "folder-Sent");
     assert_eq!(open_path(&view, cx).as_deref(), Some("Sent"));
-    let saved = saved_after_a_moment(&file, cx).last_folder;
+    saved_after_a_moment(&file, cx);
+    let saved = saved_folder_list(&view, cx).last_folder;
     assert_eq!(saved, Some(FolderKey { account: "me@example.com".into(), path: "Sent".into() }));
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    assert!(!text.contains("me@example.com") && !text.contains("Sent"), "the plain file names nothing: {text}");
 
-    let store = store_with_folder_tree();
+    // A restart: the same store, a new window.
+    let store = view.read_with(cx, |v, _| v.state.store().clone());
     let (link, _rec) = EngineLink::recording();
     let again = cx.update(|_, cx| {
         cx.new(|cx| {
@@ -41,12 +45,13 @@ fn the_folder_that_was_open_opens_again_after_a_restart(cx: &mut TestAppContext)
 fn a_folder_that_is_gone_leaves_the_inbox_open(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("layout.json");
-    let layout = Layout {
+    let store = store_with_folder_tree();
+    let prefs = FolderPrefs {
         last_folder: Some(FolderKey { account: "me@example.com".into(), path: "Old projects".into() }),
-        ..Layout::default()
+        ..FolderPrefs::default()
     };
-    layout.save(&file);
-    let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file)));
+    prefs.save(&store);
+    let (view, _rec, cx) = open_with_layout(cx, store, LayoutFile(Some(file)));
     view.update(cx, |v, _| v.open_last_folder());
     assert_eq!(open_path(&view, cx).as_deref(), Some("INBOX"));
 }
@@ -69,7 +74,8 @@ fn without_a_layout_file_no_folder_is_written_down(cx: &mut TestAppContext) {
     let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(None));
     click(cx, "folder-Sent");
     view.update(cx, |v, _| v.note_open_folder());
-    view.read_with(cx, |v, _| assert!(v.layout.last_folder.is_none()));
+    view.read_with(cx, |v, _| assert!(v.last_folder.is_none()));
+    assert_eq!(saved_folder_list(&view, cx), FolderPrefs::default());
 }
 
 #[gpui::test]
@@ -79,5 +85,5 @@ fn closing_writes_down_a_change_the_timer_has_not_saved_yet(cx: &mut TestAppCont
     let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
     click(cx, "folder-Sent");
     view.update(cx, |v, _| v.save_layout_now());
-    assert_eq!(Layout::load(&file).last_folder.map(|k| k.path).as_deref(), Some("Sent"));
+    assert_eq!(saved_folder_list(&view, cx).last_folder.map(|k| k.path).as_deref(), Some("Sent"));
 }

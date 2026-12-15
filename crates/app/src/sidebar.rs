@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use rustle_domain::{Folder, FolderRole};
 use serde::{Deserialize, Serialize};
 
-/// What is closed in the folder list. Saved with the layout, so it survives a restart.
+/// What is closed in the folder list. Saved in the store (`folder_prefs.rs`), so it survives a restart.
 /// Accounts are known by their mail address and folders by address plus path: those stay
 /// the same when the local database is made again.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,7 +73,7 @@ fn home_of<'a>(f: &'a Folder, paths: &HashSet<&str>) -> &'a str {
     ""
 }
 
-/// Your own order of the folder list. Saved with the layout.
+/// Your own order of the folder list. Saved in the store (`folder_prefs.rs`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Order {

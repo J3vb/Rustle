@@ -310,4 +310,12 @@ pub const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX snoozed_until ON snoozed(until);
     "#,
+    // 22: how the window was arranged, where that names mail addresses or folders
+    // (closed folders, own order, the folder that was open), so it is encrypted too.
+    r#"
+    CREATE TABLE ui_state (
+        name  TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    "#,
 ];

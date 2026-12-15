@@ -3,7 +3,7 @@
 use gpui::{Context, Window};
 
 use super::MailView;
-use crate::layout::FolderKey;
+use crate::folder_prefs::FolderKey;
 use crate::window_place::WindowPlace;
 
 impl MailView {
@@ -33,7 +33,9 @@ impl MailView {
 
     /// Write the layout now when something changed since the last save.
     pub fn save_layout_now(&mut self) {
-        self.note_open_folder();
+        if self.note_open_folder() {
+            self.save_folder_list();
+        }
         if self.layout_dirty {
             self.layout_dirty = false;
             if let Some(path) = &self.layout_file.0 {
@@ -51,20 +53,22 @@ impl MailView {
     }
 
     /// Called with the layout's save timer: remember a newly opened folder.
-    pub(super) fn note_open_folder(&mut self) {
+    /// True when it is a different folder than the one written down.
+    pub(super) fn note_open_folder(&mut self) -> bool {
         if self.layout_file.0.is_none() {
-            return;
+            return false;
         }
         let key = self.open_folder_key();
-        if key.is_some() && key != self.layout.last_folder {
-            self.layout.last_folder = key;
-            self.layout_dirty = true;
+        if key.is_some() && key != self.last_folder {
+            self.last_folder = key;
+            return true;
         }
+        false
     }
 
     /// Open the folder that was open last time, when it is still there.
     pub fn open_last_folder(&mut self) {
-        let Some(key) = self.layout.last_folder.clone() else { return };
+        let Some(key) = self.last_folder.clone() else { return };
         let found = self
             .state
             .accounts

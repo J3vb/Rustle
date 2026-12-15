@@ -10,6 +10,7 @@ use rustle_domain::{AccountId, FolderId};
 use super::{DraggedMessage, MailView, MenuAbout};
 use crate::account_form::Mode;
 use crate::compose_logic::ComposeKind;
+use crate::folder_prefs::FolderPrefs;
 use crate::icons::{Icon, chevron, icon};
 use crate::sidebar::{account_counts, folder_lines};
 use crate::theme::{Theme, scaled};
@@ -107,12 +108,21 @@ fn counts(name: String, unread: u32, total: u32) -> gpui::Div {
 impl MailView {
     /// Write down what is closed and the chosen order, so it is the same after a restart.
     pub(super) fn remember_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.layout.collapsed = self.state.collapsed.clone();
-        self.layout.order = self.state.order.clone();
-        if let Some(path) = &self.layout_file.0 {
-            self.layout.save(path);
-        }
+        self.save_folder_list();
         cx.notify();
+    }
+
+    /// Save the folder list's arrangement in the store. Not without a layout file
+    /// (demo mode, the windows that show one mail): those remember nothing.
+    pub(super) fn save_folder_list(&self) {
+        if self.layout_file.0.is_some() {
+            let prefs = FolderPrefs {
+                collapsed: self.state.collapsed.clone(),
+                order: self.state.order.clone(),
+                last_folder: self.last_folder.clone(),
+            };
+            prefs.save(self.state.store());
+        }
     }
 
     fn toggle_account(&mut self, account: AccountId, cx: &mut Context<Self>) {

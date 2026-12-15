@@ -32,6 +32,7 @@ use crate::compose_logic::{ComposeKind, seed};
 use crate::contacts_view::{ContactsEvent, ContactsView};
 use crate::event_form::{EventForm, EventFormEvent};
 use crate::folder_dialog::{FolderAsk, FolderDialog, FolderDialogEvent};
+use crate::folder_prefs::{FolderKey, FolderPrefs};
 use crate::icons::{Icon, icon};
 use crate::input::{Changed, TextInput};
 use crate::layout::{HANDLE, Layout, LayoutFile};
@@ -361,6 +362,8 @@ pub struct MailView {
     list_fit: columns::Fit,
     layout_file: LayoutFile,
     layout_dirty: bool,
+    /// The folder that was open last time (kept in the store with the folder list, `folder_prefs.rs`).
+    last_folder: Option<FolderKey>,
     list_scroll: UniformListScrollHandle,
     focus: FocusHandle,
     form: Option<Entity<AccountForm>>,
@@ -553,9 +556,12 @@ impl MailView {
             this.settings.calendar_mode = ev.0;
             this.settings_file.save(&this.settings);
         });
-        let state = match only {
-            Some(message) => MailState::single(store.clone(), message),
-            None => MailState::arranged(store.clone(), layout.collapsed.clone(), layout.order.clone()),
+        let (state, last_folder) = match only {
+            Some(message) => (MailState::single(store.clone(), message), None),
+            None => {
+                let FolderPrefs { collapsed, order, last_folder } = FolderPrefs::load(&store, layout_file.0.as_deref());
+                (MailState::arranged(store.clone(), collapsed, order), last_folder)
+            }
         };
         Self {
             state,
@@ -567,6 +573,7 @@ impl MailView {
             layout_file,
             list_fit: columns::Fit::default(),
             layout_dirty: false,
+            last_folder,
             list_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             form: None,
@@ -3771,6 +3778,11 @@ mod tests {
         (view, cx)
     }
 
+    /// The folder list's arrangement as the store holds it now.
+    fn saved_folder_list(view: &Entity<MailView>, cx: &mut VisualTestContext) -> FolderPrefs {
+        view.read_with(cx, |v, _| FolderPrefs::load(v.state.store(), None))
+    }
+
     fn open_with(
         cx: &mut TestAppContext,
         store: Store,
@@ -4676,7 +4688,7 @@ mod tests {
         assert!(rec.take().is_empty(), "nothing of this goes to the mail server");
 
         // It is written down at once...
-        let saved = Layout::load(&file).collapsed;
+        let saved = saved_folder_list(&view, cx).collapsed;
         assert!(saved.account_closed("me@example.com"));
         assert!(saved.folder_closed("me@example.com", "INBOX") && saved.folder_closed("me@example.com", "INBOX/Jobs"));
         assert!(!saved.account_closed("work@example.com"));
@@ -4686,19 +4698,20 @@ mod tests {
         assert_eq!(drawn(cx, &["folder-INBOX", "folder-INBOX/Jobs", "folder-Sent"]), ["folder-INBOX", "folder-Sent"]);
         click(cx, "folder-toggle-INBOX");
         assert_eq!(drawn(cx, &["folder-INBOX/Jobs", "folder-INBOX/Jobs/Old"]), ["folder-INBOX/Jobs"]);
-        assert!(!Layout::load(&file).collapsed.folder_closed("me@example.com", "INBOX"));
+        assert!(!saved_folder_list(&view, cx).collapsed.folder_closed("me@example.com", "INBOX"));
     }
 
     #[gpui::test]
     fn after_a_restart_the_same_accounts_and_folders_are_closed(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("layout.json");
-        let mut layout = Layout::default();
-        layout.collapsed.toggle_folder("me@example.com", "INBOX");
-        layout.collapsed.toggle_account("work@example.com");
-        layout.save(&file);
+        let store = store_with_folder_tree();
+        let mut prefs = FolderPrefs::default();
+        prefs.collapsed.toggle_folder("me@example.com", "INBOX");
+        prefs.collapsed.toggle_account("work@example.com");
+        prefs.save(&store);
 
-        let (_view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file)));
+        let (_view, _rec, cx) = open_with_layout(cx, store, LayoutFile(Some(file)));
         assert_eq!(
             drawn(cx, &["folder-INBOX", "folder-INBOX/Jobs", "folder-Sent", "folder-Work", "account-unread-2"]),
             ["folder-INBOX", "folder-Sent", "account-unread-2"]
@@ -4764,7 +4777,7 @@ mod tests {
         assert!(rec.take().is_empty(), "the order is Rustle's own: nothing goes to the mail server");
 
         // Written down at once, and a sync keeps it.
-        let saved = Layout::load(&file).order;
+        let saved = saved_folder_list(&view, cx).order;
         assert_eq!(
             saved.folders.get("me@example.com\n").map(Vec::as_slice),
             Some(&["Trash".to_string(), "Sent".into(), "INBOX".into()][..])
@@ -4779,17 +4792,18 @@ mod tests {
     fn the_folder_order_is_the_same_after_a_restart_and_settings_bring_the_standard_back(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("layout.json");
-        let mut layout = Layout::default();
-        layout.order.folders.insert("me@example.com\n".into(), vec!["Sent".into(), "Trash".into(), "INBOX".into()]);
-        layout.save(&file);
-        let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
+        let store = store_with_folder_tree();
+        let mut prefs = FolderPrefs::default();
+        prefs.order.folders.insert("me@example.com\n".into(), vec!["Sent".into(), "Trash".into(), "INBOX".into()]);
+        prefs.save(&store);
+        let (view, _rec, cx) = open_with_layout(cx, store, LayoutFile(Some(file)));
         assert_eq!(folder_paths(&view, cx), ["Sent", "Trash", "INBOX", "INBOX/Jobs", "INBOX/Jobs/Old"]);
 
         open_settings_dialog(&view, cx);
         assert!(cx.debug_bounds("folder-order-is-standard").is_none());
         pick(cx, "folder-order-standard");
         assert_eq!(folder_paths(&view, cx), ["INBOX", "INBOX/Jobs", "INBOX/Jobs/Old", "Sent", "Trash"]);
-        assert!(Layout::load(&file).order.folders.is_empty());
+        assert!(saved_folder_list(&view, cx).order.folders.is_empty());
         assert_eq!(drawn(cx, &["folder-order-standard", "folder-order-is-standard"]), ["folder-order-is-standard"]);
     }
 
@@ -4841,7 +4855,7 @@ mod tests {
         let selected = view
             .read_with(cx, |v, _| v.state.selected_folder.and_then(|id| v.state.folder(id)).map(|f| f.path.clone()));
         assert_eq!(selected.as_deref(), Some("INBOX"), "the open folder stays open");
-        assert_eq!(Layout::load(&file).order.accounts, ["work@example.com", "me@example.com"]);
+        assert_eq!(saved_folder_list(&view, cx).order.accounts, ["work@example.com", "me@example.com"]);
         assert!(rec.take().is_empty());
 
         // A sync or a new folder reads the accounts again: the order stays.
@@ -4863,10 +4877,11 @@ mod tests {
     fn the_account_order_survives_a_restart_and_the_menu_and_settings_change_it(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("layout.json");
-        let mut layout = Layout::default();
-        layout.order.accounts = vec!["work@example.com".into(), "me@example.com".into()];
-        layout.save(&file);
-        let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
+        let store = store_with_folder_tree();
+        let mut prefs = FolderPrefs::default();
+        prefs.order.accounts = vec!["work@example.com".into(), "me@example.com".into()];
+        prefs.save(&store);
+        let (view, _rec, cx) = open_with_layout(cx, store, LayoutFile(Some(file)));
         assert_eq!(account_names(&view, cx), ["Work mail", "Home"]);
         let selected = view
             .read_with(cx, |v, _| v.state.selected_folder.and_then(|id| v.state.folder(id)).map(|f| f.path.clone()));
@@ -4892,7 +4907,7 @@ mod tests {
         open_settings_dialog(&view, cx);
         pick(cx, "account-order-standard");
         assert_eq!(account_names(&view, cx), ["Home", "Work mail"]);
-        assert!(Layout::load(&file).order.accounts.is_empty());
+        assert!(saved_folder_list(&view, cx).order.accounts.is_empty());
         assert_eq!(drawn(cx, &["account-order-standard", "account-order-is-standard"]), ["account-order-is-standard"]);
     }
 
