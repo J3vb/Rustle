@@ -218,16 +218,19 @@ impl EventEmitter<FormEvent> for AccountForm {}
 
 impl AccountForm {
     pub fn new(mode: Mode, cx: &mut Context<Self>) -> Self {
-        let email = cx.new(|cx| TextInput::new("you@telenet.be", 1, cx));
-        let name = cx.new(|cx| TextInput::new("Your name (optional)", 2, cx));
+        let email = cx.new(|cx| TextInput::new("you@telenet.be", 1, cx).named("Email"));
+        let name =
+            cx.new(|cx| TextInput::new("Your name (optional)", 2, cx).named("Name shown to people you write to"));
         let password = cx.new(|cx| TextInput::new("Password", 3, cx).password());
-        let imap_host = cx.new(|cx| TextInput::new("imap.example.com", 4, cx));
-        let imap_port = cx.new(|cx| TextInput::new("993", 5, cx));
-        let smtp_host = cx.new(|cx| TextInput::new("smtp.example.com", 6, cx));
-        let smtp_port = cx.new(|cx| TextInput::new("587", 7, cx));
-        let signature = cx.new(|cx| TextArea::new("For example your name and phone number", 8, cx));
-        let aliases = cx.new(|cx| TextArea::new("Shop <info@example.be>, one per line", 9, cx));
-        let calendar_address = cx.new(|cx| TextInput::new("Empty: Rustle finds it. iCloud: caldav.icloud.com", 10, cx));
+        let imap_host = cx.new(|cx| TextInput::new("imap.example.com", 4, cx).named("Incoming server (IMAP)"));
+        let imap_port = cx.new(|cx| TextInput::new("993", 5, cx).named("Incoming port (IMAP)"));
+        let smtp_host = cx.new(|cx| TextInput::new("smtp.example.com", 6, cx).named("Outgoing server (SMTP)"));
+        let smtp_port = cx.new(|cx| TextInput::new("587", 7, cx).named("Outgoing port (SMTP)"));
+        let signature = cx.new(|cx| TextArea::new("For example your name and phone number", 8, cx).named("Signature"));
+        let aliases = cx.new(|cx| TextArea::new("Shop <info@example.be>, one per line", 9, cx).named("Send as"));
+        let calendar_address = cx.new(|cx| {
+            TextInput::new("Empty: Rustle finds it. iCloud: caldav.icloud.com", 10, cx).named("Calendar address")
+        });
         imap_port.update(cx, |i, cx| i.set_text("993", cx));
         smtp_port.update(cx, |i, cx| i.set_text("587", cx));
 
@@ -941,6 +944,8 @@ impl Render for AccountForm {
 
         div()
             .id("account-form")
+            .role(gpui::Role::Dialog)
+            .aria_label("Account")
             .key_context("AccountForm")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::submit))

@@ -23,15 +23,16 @@ pub const MAX_SOURCE: usize = 2 * 1024 * 1024;
 
 /// A window with text to read and copy from. Esc closes it.
 pub struct TextWindow {
+    title: SharedString,
     text: Entity<TextArea>,
     focus: FocusHandle,
 }
 
 impl TextWindow {
-    pub fn new(text: String, cx: &mut Context<Self>) -> Self {
-        let area = cx.new(|cx| TextArea::new("", 0, cx));
+    pub fn new(title: SharedString, text: String, cx: &mut Context<Self>) -> Self {
+        let area = cx.new(|cx| TextArea::new("", 0, cx).named(title.clone()));
         area.update(cx, |a, cx| a.set_text(text, 0, cx));
-        Self { text: area, focus: cx.focus_handle() }
+        Self { title, text: area, focus: cx.focus_handle() }
     }
 
     #[cfg(test)]
@@ -50,6 +51,8 @@ impl Render for TextWindow {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("text-window")
+            .role(gpui::Role::Document)
+            .aria_label(self.title.clone())
             .track_focus(&self.focus)
             .on_key_down(|ev: &gpui::KeyDownEvent, window, _| {
                 if ev.keystroke.key == "escape" {
@@ -234,11 +237,11 @@ impl MailView {
             let opened = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions { title: Some(title), ..Default::default() }),
+                    titlebar: Some(TitlebarOptions { title: Some(title.clone()), ..Default::default() }),
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let view = cx.new(|cx| TextWindow::new(text, cx));
+                    let view = cx.new(|cx| TextWindow::new(title, text, cx));
                     window.focus(&view.read(cx).focus_handle(cx), cx);
                     view
                 },

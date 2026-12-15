@@ -205,11 +205,11 @@ impl ComposeView {
         sender_ix: usize,
         cx: &mut Context<Self>,
     ) -> Self {
-        let to = cx.new(|cx| TextInput::new("Recipients, separated by commas", 1, cx));
-        let cc = cx.new(|cx| TextInput::new("", 2, cx));
-        let bcc = cx.new(|cx| TextInput::new("Hidden from the other recipients", 3, cx));
+        let to = cx.new(|cx| TextInput::new("Recipients, separated by commas", 1, cx).named("To"));
+        let cc = cx.new(|cx| TextInput::new("", 2, cx).named("Cc"));
+        let bcc = cx.new(|cx| TextInput::new("Hidden from the other recipients", 3, cx).named("Bcc"));
         let subject = cx.new(|cx| TextInput::new("Subject", 4, cx));
-        let body = cx.new(|cx| TextArea::new("Write your message", 5, cx));
+        let body = cx.new(|cx| TextArea::new("Write your message", 5, cx).named("Message"));
         to.update(cx, |i, cx| i.set_text(seed.to.clone(), cx));
         cc.update(cx, |i, cx| i.set_text(seed.cc.clone(), cx));
         bcc.update(cx, |i, cx| i.set_text(seed.bcc.clone(), cx));
@@ -513,6 +513,11 @@ impl ComposeView {
     #[cfg(test)]
     pub fn set_body_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
         self.body.update(cx, |a, cx| a.set_text(text.to_string(), 0, cx));
+    }
+
+    #[cfg(test)]
+    pub fn body_focus_for_test(&self, cx: &App) -> FocusHandle {
+        self.body.focus_handle(cx)
     }
 
     #[cfg(test)]
@@ -904,6 +909,8 @@ impl Render for ComposeView {
 
         div()
             .id("compose")
+            .role(gpui::Role::Form)
+            .aria_label("New message")
             .key_context("Compose")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::send))
