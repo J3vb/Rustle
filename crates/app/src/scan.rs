@@ -4,6 +4,10 @@
 //! that plugs into AMSI). The EICAR test file is always caught, so the warning
 //! can be tried on any PC without real malware.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
+
 use tracing::{info, warn};
 
 /// What the virus check said about an attachment.
@@ -83,56 +87,112 @@ pub fn refuse_if_flagged(bytes: &[u8], name: &str) -> Result<(), Flagged> {
     }
 }
 
-/// Check one attachment before it is saved or opened. A mail attached to the mail
-/// (`.eml`) is also checked part by part, because a scanner may not look inside it.
+/// Check one attachment before it is saved or opened. When it is a mail itself
+/// (an attached `.eml`), each file inside it is checked too, because a scanner
+/// may not look inside a mail.
 pub fn refuse_attachment(bytes: &[u8], name: &str) -> Result<(), Flagged> {
     refuse_if_flagged(bytes, name)?;
-    if looks_like_a_mail(bytes, name) {
-        refuse_if_any_attachment_flagged(bytes)?;
+    let parts = rustle_protocol::mime::every_file_part(bytes);
+    if parts.len() > 1 {
+        for (inner, part) in parts {
+            refuse_if_flagged(&part, &inner)?;
+        }
     }
     Ok(())
 }
 
-/// A `.eml` name, or a first line that starts with a header every mail has.
-fn looks_like_a_mail(bytes: &[u8], name: &str) -> bool {
-    const HEADERS: &[&str] =
-        &["from:", "received:", "return-path:", "mime-version:", "subject:", "date:", "to:", "message-id:"];
-    let first = bytes.split(|b| *b == b'\n').next().unwrap_or_default();
-    let first = String::from_utf8_lossy(&first[..first.len().min(40)]).to_ascii_lowercase();
-    name.to_ascii_lowercase().ends_with(".eml") || HEADERS.iter().any(|h| first.starts_with(h))
+/// [`refuse_attachment`] with a time limit; gives the bytes back when they may be used.
+pub fn attachment_in_time(bytes: Vec<u8>, name: String) -> anyhow::Result<Vec<u8>> {
+    let (bytes, verdict) = in_time(
+        move || {
+            let verdict = refuse_attachment(&bytes, &name);
+            (bytes, verdict)
+        },
+        TIME_LIMIT,
+        None,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}. Rustle did not save or open it."))?;
+    verdict?;
+    Ok(bytes)
 }
 
-/// Longest a virus check of one PDF may take before its preview is given up.
-pub const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// [`refuse_if_any_attachment_flagged`] with a time limit, for a whole mail.
+pub fn whole_mail_in_time(raw: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+    let (raw, verdict) = in_time(
+        move || {
+            let verdict = refuse_if_any_attachment_flagged(&raw);
+            (raw, verdict)
+        },
+        TIME_LIMIT,
+        None,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}. Rustle did not save the mail."))?;
+    verdict?;
+    Ok(raw)
+}
 
-/// Check `bytes` on a thread of its own and wait at most `limit` (or until
-/// `cancel` is set), so a scanner that hangs cannot hold up the next preview.
-/// Gives the bytes back with the answer.
+/// Longest a virus check may take before Rustle gives up on the file.
+pub const TIME_LIMIT: Duration = Duration::from_secs(60);
+
+/// Check `bytes` on a thread of its own, within `limit`; gives them back with the answer.
 pub fn scan_in_time(
     bytes: Vec<u8>,
     name: String,
-    limit: std::time::Duration,
-    cancel: &std::sync::atomic::AtomicBool,
+    limit: Duration,
+    cancel: &AtomicBool,
 ) -> Result<(Vec<u8>, Verdict), &'static str> {
+    in_time(
+        move || {
+            let verdict = scan(&bytes, &name);
+            (bytes, verdict)
+        },
+        limit,
+        Some(cancel),
+    )
+}
+
+/// Checks still running, some perhaps stuck in a scanner that hangs.
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// Past this many unanswered checks the scanner is taken to be stuck, and no new
+/// thread is started for it.
+const MAX_RUNNING: usize = 8;
+
+/// Run a check on a thread of its own and wait at most `limit` (or until `cancel`
+/// is set), so a scanner that hangs cannot hold up Rustle.
+pub fn in_time<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+    limit: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<T, &'static str> {
+    if RUNNING.fetch_add(1, Ordering::SeqCst) >= MAX_RUNNING {
+        RUNNING.fetch_sub(1, Ordering::SeqCst);
+        warn!("the virus scanner is not answering");
+        return Err("the virus scanner is not answering");
+    }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let span = tracing::Span::current();
-    std::thread::spawn(move || {
+    let started = std::thread::Builder::new().name("virus-check".into()).spawn(move || {
         let _span = span.entered();
-        let verdict = scan(&bytes, &name);
-        let _ = tx.send((bytes, verdict));
+        let answer = job();
+        RUNNING.fetch_sub(1, Ordering::SeqCst);
+        let _ = tx.send(answer);
     });
-    let deadline = std::time::Instant::now() + limit;
+    if started.is_err() {
+        RUNNING.fetch_sub(1, Ordering::SeqCst);
+        return Err("the virus check could not start");
+    }
+    let deadline = Instant::now() + limit;
     loop {
-        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+        match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(answer) => return Ok(answer),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("the virus check stopped"),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err("the virus check stopped"),
+            Err(RecvTimeoutError::Timeout) => {}
         }
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err("the preview was no longer needed");
         }
-        if std::time::Instant::now() >= deadline {
-            warn!("the virus check took too long; no preview");
+        if Instant::now() >= deadline {
+            warn!("the virus check took too long");
             return Err("the virus check took too long");
         }
     }
@@ -306,19 +366,35 @@ pub mod tests {
         inner.extend(eicar());
         inner.extend_from_slice(b"\r\n--i--\r\n");
         assert_eq!(refuse_attachment(&inner, "fwd.eml").unwrap_err().name, "tool.exe");
-        assert_eq!(refuse_attachment(&inner, "attachment").unwrap_err().name, "tool.exe", "found by its header too");
+        assert_eq!(refuse_attachment(&inner, "attachment").unwrap_err().name, "tool.exe", "found by its parts too");
         assert!(refuse_attachment(b"%PDF-1.4 hello", "a.pdf").is_ok());
-        assert!(!looks_like_a_mail(b"%PDF-1.4\n", "a.pdf"));
-        assert!(!looks_like_a_mail(b"INFO: started\n", "server.log"), "a log is not a mail");
-        assert!(looks_like_a_mail(b"Received: from x\r\n", "attachment"));
     }
 
     #[test]
     fn a_scan_in_time_gives_the_bytes_back() {
-        let no = std::sync::atomic::AtomicBool::new(false);
+        let no = AtomicBool::new(false);
         let (bytes, verdict) = scan_in_time(eicar(), "x.pdf".into(), TIME_LIMIT, &no).unwrap();
         assert_eq!(bytes, eicar());
         assert!(verdict.is_flagged());
+    }
+
+    /// Review finding: a scanner that hangs held a background thread for ever.
+    #[test]
+    fn a_check_that_hangs_is_given_up() {
+        let start = Instant::now();
+        let err = in_time(|| std::thread::sleep(Duration::from_secs(2)), Duration::from_millis(200), None).unwrap_err();
+        assert_eq!(err, "the virus check took too long");
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let cancel = AtomicBool::new(true);
+        let err = in_time(|| std::thread::sleep(Duration::from_secs(2)), Duration::from_secs(5), Some(&cancel));
+        assert_eq!(err.unwrap_err(), "the preview was no longer needed");
+        assert_eq!(in_time(|| 7, Duration::from_secs(5), None), Ok(7));
+    }
+
+    #[test]
+    fn a_clean_attachment_comes_back_after_its_check() {
+        assert_eq!(attachment_in_time(b"hello".to_vec(), "a.txt".into()).unwrap(), b"hello");
+        assert!(attachment_in_time(eicar(), "a.txt".into()).unwrap_err().downcast_ref::<Flagged>().is_some());
     }
 
     #[test]

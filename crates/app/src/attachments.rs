@@ -105,7 +105,7 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
 pub fn save(store: &Store, message: MessageId, index: usize, filename: &str, dir: &Path) -> anyhow::Result<PathBuf> {
     let raw = store.get_body(message)?.ok_or_else(|| anyhow!("message is not downloaded yet"))?;
     let bytes = rustle_protocol::mime::attachment_bytes(&raw, index).ok_or_else(|| anyhow!("attachment not found"))?;
-    crate::scan::refuse_attachment(&bytes, filename)?;
+    let bytes = crate::scan::attachment_in_time(bytes, filename.to_string())?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = unique_path(dir, &safe_file_name(filename));
     std::fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
@@ -120,7 +120,7 @@ pub fn save_to(store: &Store, message: MessageId, index: usize, filename: &str, 
     let raw = store.get_body(message)?.ok_or_else(|| anyhow!("message is not downloaded yet"))?;
     let bytes = rustle_protocol::mime::attachment_bytes(&raw, index).ok_or_else(|| anyhow!("attachment not found"))?;
     // The scanner and the warning get the attachment's own name, not the one typed in the save window.
-    crate::scan::refuse_attachment(&bytes, filename)?;
+    let bytes = crate::scan::attachment_in_time(bytes, filename.to_string())?;
     std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
     mark_as_downloaded(path);
     info!(message_id = message.0, index, bytes = bytes.len(), "attachment saved to a chosen place");

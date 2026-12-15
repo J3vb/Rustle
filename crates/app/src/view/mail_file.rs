@@ -138,7 +138,7 @@ impl MailView {
                     cx.background_spawn(async move {
                         let _span = span.entered();
                         // A flagged attachment must not reach the disk inside the mail either.
-                        crate::scan::refuse_if_any_attachment_flagged(&raw).map_err(std::io::Error::other)?;
+                        let raw = crate::scan::whole_mail_in_time(raw).map_err(std::io::Error::other)?;
                         std::fs::write(&path, &raw).map(|()| path)
                     })
                     .await

@@ -50,8 +50,10 @@ type Job = Box<dyn FnOnce() + Send>;
 
 /// The preview pool: [`worker::AT_ONCE`] threads take PDF jobs in turn, so a mail
 /// with many big PDFs neither starts a thread for each nor loads them all at once.
-static POOL: LazyLock<async_channel::Sender<Job>> = LazyLock::new(|| {
+/// None when no pool thread could start; nothing would ever run the jobs then.
+static POOL: LazyLock<Option<async_channel::Sender<Job>>> = LazyLock::new(|| {
     let (tx, rx) = async_channel::unbounded::<Job>();
+    let mut running = 0;
     for n in 0..worker::AT_ONCE {
         let rx = rx.clone();
         let started = std::thread::Builder::new().name(format!("pdf-preview-{n}")).spawn(move || {
@@ -60,11 +62,12 @@ static POOL: LazyLock<async_channel::Sender<Job>> = LazyLock::new(|| {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
             }
         });
-        if let Err(e) = started {
-            warn!(error = %e, "could not start a PDF preview thread");
+        match started {
+            Ok(_) => running += 1,
+            Err(e) => warn!(error = %e, "could not start a PDF preview thread"),
         }
     }
-    tx
+    (running > 0).then_some(tx)
 });
 
 /// Run `job` in the preview pool, off Rustle's shared background threads; waiting
@@ -75,10 +78,14 @@ pub fn in_pool<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> i
         let _ = tx.try_send(job());
     } else {
         let span = tracing::Span::current();
-        let _ = POOL.try_send(Box::new(move || {
+        let job: Job = Box::new(move || {
             let _span = span.entered();
             let _ = tx.try_send(job());
-        }));
+        });
+        // Without a pool the job is dropped, which ends the wait below with None.
+        if let Some(pool) = POOL.as_ref() {
+            let _ = pool.try_send(job);
+        }
     }
     async move { rx.recv().await.ok() }
 }

@@ -4,7 +4,9 @@
 //! reader only takes the helper down, never Rustle.
 
 use std::io::{Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::path::PathBuf;
+#[cfg(not(windows))]
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -95,9 +97,8 @@ impl std::fmt::Display for RunError {
 pub fn preview_isolated(data: Vec<u8>, width: f32, cancel: &AtomicBool) -> Result<PdfPreview, String> {
     let _span = info_span!("pdf_helper", bytes = data.len()).entered();
     let exe = std::env::current_exe().map_err(|e| format!("could not find Rustle itself ({e})"))?;
-    let mut cmd = Command::new(exe);
-    cmd.arg(WORKER_ARG);
-    let out = run(cmd, wire::encode_request(width, data), TIME_LIMIT, MAX_REPLY, cancel).map_err(|e| {
+    let cmd = HelperCmd { program: exe, args: vec![WORKER_ARG.to_string()] };
+    let out = run(&cmd, wire::encode_request(width, data), TIME_LIMIT, MAX_REPLY, cancel).map_err(|e| {
         if e != RunError::Cancelled {
             warn!(error = %e, "PDF helper failed");
         }
@@ -112,36 +113,100 @@ pub fn preview_isolated(data: Vec<u8>, width: f32, cancel: &AtomicBool) -> Resul
     reply.result
 }
 
+/// A helper program and its arguments.
+pub struct HelperCmd {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+/// A started helper: its stdin and stdout, and the process.
+struct Running {
+    stdin: Box<dyn Write + Send>,
+    stdout: Box<dyn Read + Send>,
+    process: Proc,
+}
+
+/// The helper process; stopped when dropped while it still runs.
+struct Proc(Process);
+
+#[cfg(not(windows))]
+type Process = std::process::Child;
+#[cfg(windows)]
+type Process = super::sandbox::Confined;
+
+/// Start a helper with piped stdin and stdout and no stderr. On Windows it starts
+/// suspended, gets only its two pipe handles, goes into its job, and then runs.
+#[cfg(not(windows))]
+fn start(cmd: &HelperCmd) -> std::io::Result<Running> {
+    let mut child = Command::new(&cmd.program)
+        .args(&cmd.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdin = Box::new(child.stdin.take().expect("piped"));
+    let stdout = Box::new(child.stdout.take().expect("piped"));
+    Ok(Running { stdin, stdout, process: Proc(child) })
+}
+
+#[cfg(windows)]
+fn start(cmd: &HelperCmd) -> std::io::Result<Running> {
+    let (process, stdin, stdout) = super::sandbox::spawn_confined(&cmd.program, &cmd.args, MEMORY_LIMIT)?;
+    Ok(Running { stdin: Box::new(stdin), stdout: Box::new(stdout), process: Proc(process) })
+}
+
+impl Proc {
+    /// Some(true) when it ended well, Some(false) when it failed, None while it runs.
+    fn try_wait(&mut self) -> std::io::Result<Option<bool>> {
+        #[cfg(not(windows))]
+        {
+            Ok(self.0.try_wait()?.map(|s| s.success()))
+        }
+        #[cfg(windows)]
+        {
+            self.0.try_wait()
+        }
+    }
+
+    fn stop(&mut self) {
+        #[cfg(not(windows))]
+        {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+        #[cfg(windows)]
+        self.0.kill();
+    }
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        // No helper outlives a failed preview.
+        if matches!(self.try_wait(), Ok(None)) {
+            self.stop();
+        }
+    }
+}
+
 /// Run a helper: give it `input`, wait at most `limit`, read at most `max_out` bytes.
 /// The helper is stopped on every way out.
 pub fn run(
-    mut cmd: Command,
+    cmd: &HelperCmd,
     input: Vec<u8>,
     limit: Duration,
     max_out: usize,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, RunError> {
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
     if cancel.load(Ordering::Relaxed) {
         return Err(RunError::Cancelled);
     }
-    let mut child = Stopper(cmd.spawn().map_err(|e| RunError::Start(e.to_string()))?);
-    // The helper waits for its input, so it can do nothing before the limits are on.
-    #[cfg(windows)]
-    let _job = super::sandbox::confine(&child.0, MEMORY_LIMIT).map_err(|e| RunError::Start(e.to_string()))?;
+    let Running { mut stdin, mut stdout, process: mut child } =
+        start(cmd).map_err(|e| RunError::Start(e.to_string()))?;
 
-    let mut stdin = child.0.stdin.take().expect("piped");
     let writer = std::thread::spawn(move || {
         // The helper may stop before reading it all; that shows in its reply.
         let _ = stdin.write_all(&input);
     });
-    let mut stdout = child.0.stdout.take().expect("piped");
     let mut reader = Some(std::thread::spawn(move || {
         let mut out = Vec::new();
         let _ = (&mut stdout).take(max_out as u64 + 1).read_to_end(&mut out);
@@ -150,7 +215,7 @@ pub fn run(
     let mut out = None;
 
     let deadline = Instant::now() + limit;
-    let status = loop {
+    let ended_well = loop {
         if reader.as_ref().is_some_and(|r| r.is_finished()) {
             let got = reader.take().expect("checked").join().unwrap_or_default();
             if got.len() > max_out {
@@ -159,8 +224,8 @@ pub fn run(
             }
             out = Some(got);
         }
-        match child.0.try_wait() {
-            Ok(Some(status)) => break status,
+        match child.try_wait() {
+            Ok(Some(well)) => break well,
             Ok(None) if cancel.load(Ordering::Relaxed) => {
                 child.stop();
                 return Err(RunError::Cancelled);
@@ -185,28 +250,10 @@ pub fn run(
     if out.len() > max_out {
         return Err(RunError::TooMuch);
     }
-    if !status.success() {
+    if !ended_well {
         return Err(RunError::Crashed);
     }
     Ok(out)
-}
-
-/// Stops the child when dropped, so no helper outlives a failed preview.
-struct Stopper(Child);
-
-impl Stopper {
-    fn stop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-impl Drop for Stopper {
-    fn drop(&mut self) {
-        if matches!(self.0.try_wait(), Ok(None)) {
-            self.stop();
-        }
-    }
 }
 
 /// Set on drop: the reading pane holds one per PDF it waits for, so closing the
@@ -231,15 +278,13 @@ mod tests {
 
     static NO: AtomicBool = AtomicBool::new(false);
 
-    fn sh(script: &str) -> Command {
-        let mut c = Command::new("sh");
-        c.args(["-c", script]);
-        c
+    fn sh(script: &str) -> HelperCmd {
+        HelperCmd { program: "sh".into(), args: vec!["-c".into(), script.into()] }
     }
 
     #[test]
     fn the_answer_comes_back() {
-        let out = run(sh("cat"), b"hello".to_vec(), Duration::from_secs(10), 100, &NO).unwrap();
+        let out = run(&sh("cat"), b"hello".to_vec(), Duration::from_secs(10), 100, &NO).unwrap();
         assert_eq!(out, b"hello");
     }
 
@@ -247,14 +292,14 @@ mod tests {
     #[test]
     fn a_helper_that_hangs_is_stopped() {
         let start = Instant::now();
-        let err = run(sh("sleep 30"), Vec::new(), Duration::from_millis(300), 100, &NO).unwrap_err();
+        let err = run(&sh("sleep 30"), Vec::new(), Duration::from_millis(300), 100, &NO).unwrap_err();
         assert_eq!(err, RunError::TooSlow);
         assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     }
 
     #[test]
     fn a_helper_that_sends_too_much_is_refused() {
-        let err = run(sh("head -c 5000 /dev/zero"), Vec::new(), Duration::from_secs(10), 1000, &NO).unwrap_err();
+        let err = run(&sh("head -c 5000 /dev/zero"), Vec::new(), Duration::from_secs(10), 1000, &NO).unwrap_err();
         assert_eq!(err, RunError::TooMuch);
     }
 
@@ -264,7 +309,7 @@ mod tests {
     fn too_much_output_stops_the_helper_at_once() {
         let start = Instant::now();
         let script = "head -c 5000 /dev/zero; trap '' PIPE; sleep 30";
-        let err = run(sh(script), Vec::new(), Duration::from_secs(20), 1000, &NO).unwrap_err();
+        let err = run(&sh(script), Vec::new(), Duration::from_secs(20), 1000, &NO).unwrap_err();
         assert_eq!(err, RunError::TooMuch);
         assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     }
@@ -276,7 +321,7 @@ mod tests {
         let cancel = Cancel::new();
         let flag = cancel.0.clone();
         let start = Instant::now();
-        let waiter = std::thread::spawn(move || run(sh("sleep 30"), Vec::new(), Duration::from_secs(20), 100, &flag));
+        let waiter = std::thread::spawn(move || run(&sh("sleep 30"), Vec::new(), Duration::from_secs(20), 100, &flag));
         std::thread::sleep(Duration::from_millis(200));
         drop(cancel);
         assert_eq!(waiter.join().unwrap().unwrap_err(), RunError::Cancelled);
@@ -285,19 +330,63 @@ mod tests {
 
     #[test]
     fn a_helper_that_crashes_is_reported() {
-        let err = run(sh("cat >/dev/null; exit 3"), vec![0; 100_000], Duration::from_secs(10), 100, &NO).unwrap_err();
+        let err = run(&sh("cat >/dev/null; exit 3"), vec![0; 100_000], Duration::from_secs(10), 100, &NO).unwrap_err();
         assert_eq!(err, RunError::Crashed);
     }
 
     #[test]
     fn a_helper_that_ignores_its_input_does_not_block() {
-        let out = run(sh("echo done"), vec![0; 4_000_000], Duration::from_secs(10), 100, &NO).unwrap();
+        let out = run(&sh("echo done"), vec![0; 4_000_000], Duration::from_secs(10), 100, &NO).unwrap();
         assert_eq!(out, b"done\n");
     }
 
     #[test]
     fn a_missing_helper_is_a_start_error() {
-        let err = run(Command::new("/no/such/rustle"), Vec::new(), Duration::from_secs(1), 100, &NO).unwrap_err();
+        let err = run(
+            &HelperCmd { program: "/no/such/rustle".into(), args: Vec::new() },
+            Vec::new(),
+            Duration::from_secs(1),
+            100,
+            &NO,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RunError::Start(_)), "{err:?}");
+    }
+}
+
+/// The same checks with Windows programs, through the job-object start.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    static NO: AtomicBool = AtomicBool::new(false);
+
+    fn system(exe: &str, args: &[&str]) -> HelperCmd {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        HelperCmd {
+            program: PathBuf::from(root).join("System32").join(exe),
+            args: args.iter().map(|a| a.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn the_answer_comes_back_through_the_confined_start() {
+        let out =
+            run(&system("findstr.exe", &["^"]), b"hello\r\n".to_vec(), Duration::from_secs(20), 100, &NO).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "hello");
+    }
+
+    #[test]
+    fn a_helper_that_hangs_is_stopped() {
+        let start = Instant::now();
+        let cmd = system("PING.EXE", &["-n", "30", "127.0.0.1"]);
+        assert_eq!(run(&cmd, Vec::new(), Duration::from_millis(500), 100_000, &NO).unwrap_err(), RunError::TooSlow);
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_missing_helper_is_a_start_error() {
+        let err = run(&system("no-such-rustle.exe", &[]), Vec::new(), Duration::from_secs(1), 100, &NO).unwrap_err();
         assert!(matches!(err, RunError::Start(_)), "{err:?}");
     }
 }

@@ -1,17 +1,23 @@
-//! Windows locks for the PDF helper: a job object (memory cap, no child processes,
-//! no clipboard or desktop, killed with Rustle) and low integrity, so the helper
-//! cannot write to the user's files or send input to other windows. It can still
+//! Windows locks for the PDF helper: it starts with only its two pipe handles, in
+//! a job object (memory cap, no child processes, no clipboard or desktop, killed
+//! with Rustle), and drops itself to low integrity, so it cannot write to the
+//! user's files or send input to other windows. It can still
 //! read what the user can read and open network connections; the helper has no
 //! code that does either, and the mail database is encrypted.
 
-use std::os::windows::io::AsRawHandle;
-use std::process::Child;
+use std::fs::File;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::Path;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, HLOCAL, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
+};
 use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows::Win32::Security::{
-    GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, PSID, SID_AND_ATTRIBUTES,
-    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+    GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, PSID, SECURITY_ATTRIBUTES,
+    SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TokenIntegrityLevel,
 };
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
 use windows::Win32::System::JobObjects::{
@@ -23,9 +29,15 @@ use windows::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
+use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::SystemServices::{SE_GROUP_INTEGRITY, SECURITY_MANDATORY_LOW_RID};
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::core::w;
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetCurrentProcess, GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 /// A job the helper runs in. Closing it (on drop) stops the helper.
 pub struct Job(HANDLE);
@@ -39,8 +51,8 @@ impl Drop for Job {
     }
 }
 
-/// Put the helper in a job with a memory cap and no way to start other programs.
-pub fn confine(child: &Child, memory_limit: usize) -> windows::core::Result<Job> {
+/// Put a process in a job with a memory cap and no way to start other programs.
+fn confine(process: HANDLE, memory_limit: usize) -> windows::core::Result<Job> {
     // SAFETY: plain Win32 calls on handles we own; the structs live across the calls.
     unsafe {
         let job = Job(CreateJobObjectW(None, None)?);
@@ -73,9 +85,142 @@ pub fn confine(child: &Child, memory_limit: usize) -> windows::core::Result<Job>
             &ui as *const _ as *const _,
             size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
         )?;
-        AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle()))?;
+        AssignProcessToJobObject(job.0, process)?;
         Ok(job)
     }
+}
+
+/// A handle closed on drop.
+struct Owned(HANDLE);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: the handle is ours and closed once.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// A helper process in its job. Dropping it closes the job, which ends the helper.
+pub struct Confined {
+    process: Owned,
+    _job: Job,
+}
+
+impl Confined {
+    /// Some(true) when it ended with code 0, Some(false) otherwise, None while it runs.
+    pub fn try_wait(&self) -> std::io::Result<Option<bool>> {
+        // SAFETY: the process handle stays open while self lives.
+        unsafe {
+            match WaitForSingleObject(self.process.0, 0) {
+                WAIT_OBJECT_0 => {
+                    let mut code = 0u32;
+                    GetExitCodeProcess(self.process.0, &mut code)?;
+                    Ok(Some(code == 0))
+                }
+                WAIT_TIMEOUT => Ok(None),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        }
+    }
+
+    pub fn kill(&self) {
+        // SAFETY: as above; a process that already ended makes these no-ops.
+        unsafe {
+            let _ = TerminateProcess(self.process.0, 1);
+            WaitForSingleObject(self.process.0, 5_000);
+        }
+    }
+}
+
+/// Start `program` suspended with only its two pipe ends (none of Rustle's other
+/// handles), put it in its job, then let it run. Returns the process, the pipe
+/// to its stdin and the pipe from its stdout. It has no stderr.
+pub fn spawn_confined(program: &Path, args: &[String], memory_limit: usize) -> std::io::Result<(Confined, File, File)> {
+    // SAFETY: every handle made here is owned by an `Owned` or a `File` right away,
+    // so each is closed once on every way out; the attribute list buffer and the
+    // handle array outlive CreateProcessW.
+    unsafe {
+        let inheritable = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            bInheritHandle: true.into(),
+            ..Default::default()
+        };
+        let (mut in_read, mut in_write, mut out_read, mut out_write) =
+            (HANDLE::default(), HANDLE::default(), HANDLE::default(), HANDLE::default());
+        CreatePipe(&mut in_read, &mut in_write, Some(&inheritable), 0)?;
+        let (in_read, to_child) = (Owned(in_read), File::from_raw_handle(in_write.0));
+        CreatePipe(&mut out_read, &mut out_write, Some(&inheritable), 0)?;
+        let (from_child, out_write) = (File::from_raw_handle(out_read.0), Owned(out_write));
+        // Rustle's own ends stay out of the helper.
+        SetHandleInformation(HANDLE(to_child.as_raw_handle()), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))?;
+        SetHandleInformation(HANDLE(from_child.as_raw_handle()), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))?;
+
+        let mut size = 0usize;
+        let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
+        let mut buffer = vec![0u64; size.div_ceil(8)];
+        let list = LPPROC_THREAD_ATTRIBUTE_LIST(buffer.as_mut_ptr().cast());
+        InitializeProcThreadAttributeList(Some(list), 1, None, &mut size)?;
+        let handles = [in_read.0, out_write.0];
+        let made = UpdateProcThreadAttribute(
+            list,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            Some(handles.as_ptr().cast()),
+            size_of_val(&handles),
+            None,
+            None,
+        )
+        .and_then(|_| {
+            let mut info = STARTUPINFOEXW::default();
+            info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+            info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            info.StartupInfo.hStdInput = in_read.0;
+            info.StartupInfo.hStdOutput = out_write.0;
+            info.lpAttributeList = list;
+            let mut line: Vec<u16> = command_line(program, args).encode_utf16().chain([0]).collect();
+            let mut started = PROCESS_INFORMATION::default();
+            CreateProcessW(
+                &HSTRING::from(program),
+                Some(PWSTR(line.as_mut_ptr())),
+                None,
+                None,
+                true,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                None,
+                PCWSTR::null(),
+                &info.StartupInfo,
+                &mut started,
+            )
+            .map(|_| started)
+        });
+        DeleteProcThreadAttributeList(list);
+        let started = made?;
+        let (process, thread) = (Owned(started.hProcess), Owned(started.hThread));
+        let job = match confine(process.0, memory_limit) {
+            Ok(job) => job,
+            Err(e) => {
+                let _ = TerminateProcess(process.0, 1);
+                return Err(e.into());
+            }
+        };
+        ResumeThread(thread.0);
+        Ok((Confined { process, _job: job }, to_child, from_child))
+    }
+}
+
+/// `"program" arg arg`: the arguments Rustle passes have no spaces or quotes.
+fn command_line(program: &Path, args: &[String]) -> String {
+    let mut line = format!("\"{}\"", program.display());
+    for a in args {
+        debug_assert!(!a.contains([' ', '"', '\t']), "unquoted argument {a:?}");
+        line.push(' ');
+        line.push_str(a);
+    }
+    line
 }
 
 /// Lower this process to low integrity. Returns true only when Windows confirms it.
