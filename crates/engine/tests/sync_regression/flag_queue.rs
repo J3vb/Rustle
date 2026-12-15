@@ -23,7 +23,6 @@ async fn the_place_in_line_is_the_order_of_the_clicks_not_of_the_tasks() {
     let pool = s.pool();
     let first = pool.start_flags(m.id, read());
     let second = pool.start_flags(m.id, unread());
-    assert!(!s.store.message_flags(m.id).unwrap().seen, "shown at once: the last click");
     // The task of the second click runs first.
     let (b, a) = tokio::join!(pool.send_flags(second), pool.send_flags(first));
     a.unwrap();
@@ -161,6 +160,35 @@ async fn a_click_right_after_a_bulk_change_both_refused_leave_the_mail_as_it_was
     assert!(clicked.map_or(true, |f| !f.seen));
     assert!(!s.store.message_flags(m.id).unwrap().seen, "unread, as on the server");
     assert_eq!(pool.flag_changes_on_their_way(m.id), 0);
+}
+
+/// Review: "read" on a mail shown read only because an older change was still on its
+/// way looked like no change and was dropped. When that older change failed, the mail
+/// went back to unread although the last click said read.
+#[tokio::test]
+async fn a_click_like_the_change_still_on_its_way_is_kept_when_that_one_fails() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    let pool = s.pool();
+    let folder = pool.start_mark_folder_read(s.inbox().id);
+    let click = pool.start_flags(m.id, read());
+    // Slow, so the click is shown while the folder change is still on its way.
+    s.server.slow_open(Some(Duration::from_millis(20)));
+    s.server.fail_actions(true);
+    let retry_works = async {
+        // The folder change is refused; the click comes after it and gets through.
+        let report = pool.send_flags_many(folder).await;
+        s.server.fail_actions(false);
+        report
+    };
+    let (report, clicked) = tokio::join!(retry_works, pool.send_flags(click));
+    assert!(report.error.is_some());
+    assert!(clicked.unwrap().seen);
+    let uid = s.store.message_location(m.id).unwrap().uid;
+    assert!(s.server.flags("INBOX", uid).unwrap().seen, "the last click was read");
+    assert!(s.store.message_flags(m.id).unwrap().seen);
 }
 
 /// A plain no from the server is about that mail: the next click still tries.

@@ -87,9 +87,8 @@ impl EngineError {
             EngineError::Lost(t) => EngineError::Lost(t.clone()),
             EngineError::NotUnderstood(t) => EngineError::NotUnderstood(t.clone()),
             EngineError::Invalid(t) => EngineError::Invalid(t.clone()),
-            // Only signing in again helps, as for a refused login.
-            EngineError::Accounts(_) if self.needs_sign_in() => EngineError::Auth(self.to_string()),
-            other => EngineError::Server(other.to_string()),
+            // These cannot be copied: the same words, without a kind that would say more.
+            other => EngineError::Invalid(other.to_string()),
         }
     }
 

@@ -157,6 +157,14 @@ impl OnItsWay {
         change
     }
 
+    /// An older change for this mail that sets one of these flags is still on its way. What
+    /// is shown is that one's: should it fail, this one must still be sent (and stay).
+    fn same_flag_on_its_way(&self, message: MessageId) -> bool {
+        let all = self.all();
+        let list = all.per_mail.get(&message).map(Vec::as_slice).unwrap_or_default();
+        list.iter().any(|c| c.number != self.number && self.change.without(&c.change) != self.change)
+    }
+
     /// This mail's change starts: `before` is what it goes back to should the server say no.
     fn add(&mut self, message: MessageId, before: Flags) {
         let entry = InFlight { number: self.number, change: self.change, before };
@@ -386,7 +394,7 @@ impl SessionPool {
     ) -> Result<Option<(Flags, MessageLocation)>, EngineError> {
         let before = self.store.message_flags(message)?;
         let after = on_its_way.change.apply(before);
-        if after == before {
+        if after == before && !on_its_way.same_flag_on_its_way(message) {
             return Ok(None);
         }
         let loc = self.store.message_location(message)?;
@@ -458,7 +466,7 @@ impl SessionPool {
                 // Gone in the meantime (moved or deleted): nothing to change.
                 _ => continue,
             };
-            if change.apply(before) == before {
+            if change.apply(before) == before && !on_its_way.same_flag_on_its_way(*id) {
                 continue;
             }
             on_its_way.add(*id, before);
