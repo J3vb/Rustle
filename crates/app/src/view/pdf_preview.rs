@@ -246,7 +246,6 @@ fn flagged_warning(ix: usize, filename: &str, by: &str) -> gpui::AnyElement {
 }
 
 impl MailView {
-    /// When the virus check already flagged this attachment, say so and return true.
     /// Who flagged attachment `index` of `message`, by its PDF preview or, in the
     /// open mail, its picture preview.
     pub(super) fn flagged_by(&self, message: MessageId, index: usize) -> Option<&'static str> {
@@ -257,6 +256,7 @@ impl MailView {
         open.then(|| self.picture_flagged_by(&crate::state::attachment_key(index))).flatten()
     }
 
+    /// When the virus check already flagged this attachment, say so and return true.
     pub(super) fn refuse_if_flagged(
         &mut self,
         message: MessageId,

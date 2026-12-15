@@ -166,7 +166,10 @@ fn start(cmd: &HelperCmd) -> std::io::Result<Running> {
     // Without the container the helper still runs at low integrity in its job;
     // the log says so, and the reply check then asks for that much.
     let container = super::app_container::Container::for_program(&cmd.program)
-        .inspect_err(|e| warn!(error = %e, "no AppContainer for the PDF reader; it runs at low integrity only"))
+        .inspect_err(|e| {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| warn!(error = %e, "no AppContainer for the PDF reader; it runs at low integrity only"));
+        })
         .ok();
     let (process, stdin, stdout) =
         super::sandbox::spawn_confined(&cmd.program, &cmd.args, MEMORY_LIMIT, container.as_ref())?;

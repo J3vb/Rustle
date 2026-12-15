@@ -38,43 +38,58 @@ impl MailView {
             self.picture_checks.insert(src.clone(), (data.clone(), Check::Running));
         }
         let span = tracing::info_span!("picture_check", count = todo.len());
-        let task = crate::scan::on_own_thread(move || {
+        let batch: Vec<Arc<Vec<u8>>> = todo.iter().map(|(_, data)| data.clone()).collect();
+        // One picture at a time (the scanner allows only a few checks at once),
+        // each answer sent back as soon as it is ready.
+        let (tx, rx) = async_channel::unbounded();
+        let job = move || {
             let _span = span.entered();
-            todo.into_iter()
-                .map(|(src, data)| {
-                    // A web address may carry tracking parts: the log and the scanner
-                    // only get a plain name.
-                    let check = match crate::scan::scan_in_time(
-                        data.to_vec(),
-                        "picture".into(),
-                        crate::scan::limit_for(data.len()),
-                    ) {
-                        Ok((_, Verdict::Flagged { by })) => Check::Refused(Some(by)),
-                        Ok(_) => Check::Allowed,
-                        Err(e) => {
-                            tracing::warn!(error = e, "picture not checked in time; not shown");
-                            Check::Refused(None)
-                        }
-                    };
-                    (src, data, check)
-                })
-                .collect::<Vec<_>>()
-        });
+            for (src, data) in todo {
+                if tx.receiver_count() == 0 {
+                    break;
+                }
+                let check = check_picture(&data);
+                if tx.send_blocking((src, data, check)).is_err() {
+                    break;
+                }
+            }
+        };
+        if cfg!(test) {
+            job();
+        } else if let Err(e) = std::thread::Builder::new().name("picture-check".into()).spawn(job) {
+            tracing::warn!(error = %e, "could not start the picture check; pictures stay hidden");
+        }
         cx.spawn(async move |this, cx| {
-            let Some(done) = task.await else { return };
-            let _ = this.update(cx, |view, cx| {
-                for (src, data, check) in done {
+            while let Ok((src, data, check)) = rx.recv().await {
+                let wanted = this.update(cx, |view, cx| {
                     // Only the check of these very bytes may answer for the picture.
                     if let Some((mine, slot)) = view.picture_checks.get_mut(&src)
                         && Arc::ptr_eq(mine, &data)
                     {
+                        if let Check::Refused(Some(by)) = check {
+                            view.state.status = Status::Error(format!(
+                                "{by} says a picture in this mail is dangerous. Rustle does not show it."
+                            ));
+                        }
                         *slot = check;
+                        cx.notify();
                     }
+                    // Another mail opened: the rest of this batch is not needed.
+                    batch
+                        .iter()
+                        .any(|d| view.picture_checks.values().any(|(m, c)| Arc::ptr_eq(m, d) && *c == Check::Running))
+                });
+                if !wanted.unwrap_or(false) {
+                    break;
                 }
-                cx.notify();
-            });
+            }
         })
         .detach();
+    }
+
+    /// True while the picture now stored under `src` waits for its check.
+    pub(super) fn picture_waiting(&self, src: &str) -> bool {
+        self.state.pictures.contains_key(src) && matches!(self.picture_check(src), None | Some(Check::Running))
     }
 
     /// True when the picture now stored under `src` passed its check.
@@ -94,5 +109,18 @@ impl MailView {
         let pic = self.state.pictures.get(src)?;
         let (data, check) = self.picture_checks.get(src)?;
         Arc::ptr_eq(data, &pic.data).then_some(check)
+    }
+}
+
+/// The virus check of one picture. A web address may carry tracking parts, so
+/// the log and the scanner only get a plain name.
+fn check_picture(data: &[u8]) -> Check {
+    match crate::scan::scan_in_time(data.to_vec(), "picture".into(), crate::scan::limit_for(data.len())) {
+        Ok((_, Verdict::Flagged { by })) => Check::Refused(Some(by)),
+        Ok(_) => Check::Allowed,
+        Err(e) => {
+            tracing::warn!(error = e, "picture not checked in time; not shown");
+            Check::Refused(None)
+        }
     }
 }

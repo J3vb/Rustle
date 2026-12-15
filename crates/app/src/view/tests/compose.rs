@@ -313,3 +313,46 @@ fn the_undo_bar_goes_away_when_the_time_is_up_and_off_means_at_once(cx: &mut Tes
     assert!(queue_sent(&view, &rec, cx).send_at.unwrap() > chrono::Utc::now().timestamp_millis() + 3_600_000);
     assert!(cx.debug_bounds("undo-send").is_none());
 }
+
+/// Coordinator, after PR 102: a forward carries the original attachments
+/// along, so a flagged one stops the send with a clear reason.
+#[gpui::test]
+fn a_forward_with_a_flagged_attachment_is_not_sent(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+    let mut raw = b"From: Anna <anna@example.be>\r\nSubject: Subject 30\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nThe invoice.\r\n--b\r\nContent-Type: application/octet-stream; name=\"invoice.zip\"\r\nContent-Disposition: attachment; filename=\"invoice.zip\"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n".to_vec();
+    raw.extend(crate::scan::tests::eicar());
+    raw.extend_from_slice(b"\r\n--b--\r\n");
+    view.read_with(cx, |v, _| v.state.store().save_body(id, &raw).unwrap());
+    cx.simulate_keystrokes("down");
+    rec.take();
+    let fwd = center(cx, "forward");
+    cx.simulate_click(fwd, Modifiers::none());
+    cx.simulate_input("bookkeeper@example.be");
+    cx.simulate_keystrokes("ctrl-enter");
+    assert!(rec.take().is_empty(), "nothing goes to the engine");
+    assert!(cx.debug_bounds("compose-error").is_some(), "the reason is shown");
+    let error = view.read_with(cx, |v, cx| v.compose.as_ref().and_then(|c| c.read(cx).error.clone()));
+    assert!(error.as_deref().is_some_and(|e| e.contains("\"invoice.zip\" is dangerous")), "{error:?}");
+    cx.update(|_, cx| assert!(!super::super::compose_window::sending_now(cx), "a new send may start"));
+}
+
+/// Review finding: a forward closed while its virus check ran still went out.
+#[gpui::test]
+fn a_forward_closed_during_its_check_is_not_sent(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+    view.read_with(cx, |v, _| v.state.store().save_body(id, RAW_WITH_ATTACHMENT).unwrap());
+    cx.simulate_keystrokes("down");
+    let fwd = center(cx, "forward");
+    cx.simulate_click(fwd, Modifiers::none());
+    rec.take();
+    let compose = view.read_with(cx, |v, _| v.compose.clone().unwrap());
+    view.update(cx, |v, cx| v.close_compose(cx));
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    let draft = rustle_domain::OutgoingDraft { attachments_from: Some(id), ..Default::default() };
+    view.update(cx, |v, cx| v.send_after_virus_check(compose, Command::Send { account, draft, source: None }, id, cx));
+    cx.run_until_parked();
+    assert!(rec.take().is_empty(), "a closed forward is not sent");
+    cx.update(|_, cx| assert!(!super::super::compose_window::sending_now(cx)));
+}

@@ -167,11 +167,13 @@ impl MailView {
             pane.borrow_mut().hide();
             return;
         };
-        let files = self
-            .state
-            .page_picture_names()
+        // The page reloads when its pictures change, so they come all at once,
+        // when every check is done, not one reload per picture.
+        let names = self.state.page_picture_names();
+        let waiting = names.iter().any(|src| self.picture_waiting(src));
+        let files = names
             .iter()
-            .filter(|src| self.picture_allowed(src))
+            .filter(|src| !waiting && self.picture_allowed(src))
             .filter_map(|src| {
                 let pic = self.state.pictures.get(src)?;
                 Some((rustle_protocol::original::picture_address(src), (pic.mime.clone(), pic.data.clone())))

@@ -100,7 +100,7 @@ impl MailView {
 
     /// A forward carries the original mail's attachments along: they get the same
     /// virus check as a save, and a flagged one stops the send.
-    fn send_after_virus_check(
+    pub(super) fn send_after_virus_check(
         &mut self,
         from: Entity<ComposeView>,
         cmd: Command,
@@ -109,6 +109,8 @@ impl MailView {
     ) {
         let raw = match self.state.store().get_body(original) {
             Ok(Some(raw)) => raw,
+            // Refused, not sent unchecked: the engine would download it and send
+            // attachments nobody checked. Opening the mail downloads it.
             other => {
                 if let Err(e) = other {
                     tracing::warn!(error = %e, "could not read the forwarded mail");
@@ -128,7 +130,15 @@ impl MailView {
         cx.spawn(async move |this, cx| {
             let checked = task.await.unwrap_or_else(|| Err("the virus check stopped".into()));
             let _ = this.update(cx, |view, cx| match checked {
-                Ok(_) => {
+                // Closed or discarded while the check ran: it must not go out.
+                Ok(_) if !view.still_sending(&from, cx) => {
+                    tracing::info!("forward closed during its virus check; not sent");
+                    set_sending(false, cx);
+                }
+                Ok(checked) => {
+                    if !checked {
+                        tracing::warn!("forwarded attachments not virus checked: no scanner answered");
+                    }
                     let cmd = view.with_undo_delay(cmd);
                     view.engine.send(cmd);
                 }
@@ -139,6 +149,13 @@ impl MailView {
             });
         })
         .detach();
+    }
+
+    /// True while `compose` is still open (here or in its own window) and waits
+    /// for its send.
+    fn still_sending(&self, compose: &Entity<ComposeView>, cx: &App) -> bool {
+        let open = self.compose.as_ref() == Some(compose) || self.popped.iter().any(|p| &p.compose == compose);
+        open && compose.read(cx).busy
     }
 
     pub(super) fn close_compose_of(&mut self, compose: &Entity<ComposeView>, cx: &mut Context<Self>) {
