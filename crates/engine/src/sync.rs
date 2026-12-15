@@ -297,6 +297,10 @@ async fn sync_folders(
         if !error.connection_lost() && session.is_alive().await {
             continue;
         }
+        if reached == remote.iter().filter(|f| f.selectable).count() {
+            // That was the last folder: no new connection for nothing.
+            break;
+        }
         // This connection is of no use any more: the other folders get a new one. A few
         // folders that each break their connection must not turn into a run of logins:
         // after some new connections the round ends with what was read (the caller still
@@ -412,7 +416,10 @@ pub(crate) async fn sync_folder(
     };
     if let Some(since) = since.filter(|_| status.exists == 0) {
         // No mail in the folder, so no flags either: nothing to ask.
-        store.set_sync_mark(folder, mark.as_deref())?;
+        store.set_sync_mark(
+            folder,
+            mark.as_deref().filter(|_| store.sync_mark(folder).is_ok_and(|m| m == stored_mark)),
+        )?;
         store.mark_folder_synced(folder)?;
         report.unchanged_folders = 1;
         debug!(since, "empty folder, only the change counter moved");
@@ -421,8 +428,12 @@ pub(crate) async fn sync_folder(
     if let Some(since) = since {
         match session.fetch_flags_changed_since(since).await {
             Ok(flags) => {
+                // A change made here while the server was asked (a delete, a flag) took the
+                // mark away, so the next sync checks that it arrived. Then it stays away:
+                // the server's answer is from before that change.
+                let untouched = store.sync_mark(folder)? == stored_mark;
                 report.flag_changes = store.update_flags(folder, &flags)?;
-                store.set_sync_mark(folder, mark.as_deref())?;
+                store.set_sync_mark(folder, mark.as_deref().filter(|_| untouched))?;
                 store.mark_folder_synced(folder)?;
                 report.unchanged_folders = usize::from(report.flag_changes == 0);
                 debug!(flags = report.flag_changes, "only flags could have changed, asked for those");

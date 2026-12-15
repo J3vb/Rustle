@@ -192,6 +192,9 @@ struct Taken {
     /// How often the account was forgotten when it was taken.
     taken_at: u64,
     strikes: u8,
+    /// It sat unused for a while before this. A server can let such a session go stale:
+    /// it still answers "are you there", and says BAD to everything else.
+    quiet: bool,
 }
 
 /// Connections the pool keeps per account. Two, so that a slow step (a big download, the
@@ -306,10 +309,11 @@ impl SessionPool {
             };
             let Some(Pooled { mut session, since, strikes }) = pooled else {
                 let session = self.connect_fresh(account).await?;
-                return Ok(Taken { session, reused: false, taken_at, strikes: 0 });
+                return Ok(Taken { session, reused: false, taken_at, strikes: 0, quiet: false });
             };
-            if since.elapsed() < QUIET_BEFORE_ASKING || session.is_alive().await {
-                return Ok(Taken { session, reused: true, taken_at, strikes });
+            let quiet = since.elapsed() >= QUIET_BEFORE_ASKING;
+            if !quiet || session.is_alive().await {
+                return Ok(Taken { session, reused: true, taken_at, strikes, quiet });
             }
             debug!(%account, "a pooled connection was closed while it waited");
         }
@@ -391,7 +395,7 @@ impl SessionPool {
             .clone();
         // Never closed, so this cannot fail; the turns are given back when this function ends.
         let _turns = turns.acquire_many_owned(turns_needed).await.ok();
-        let Taken { mut session, reused, taken_at, strikes } = self.checkout(account).await?;
+        let Taken { mut session, reused, taken_at, strikes, quiet } = self.checkout(account).await?;
         if turns_needed == CONNECTIONS_PER_ACCOUNT {
             // Every turn is ours, so what still waits in the pool is all there is: close it.
             let others = self.waiting.lock().await.idle.remove(&account).unwrap_or_default();
@@ -412,7 +416,11 @@ impl SessionPool {
         // it is still there. Only "I do not understand" (BAD) counts against it: a session
         // gone stale answers everything that way, a plain no is about the request.
         let from_server = matches!(error, EngineError::Server(_) | EngineError::NotUnderstood(_));
-        if !error.connection_lost() && (!from_server || session.is_alive().await) {
+        // "Not understood" as the first answer after a quiet spell: the session went stale
+        // on the server. A new login does the work, as for a connection that is gone. On a
+        // connection used a moment ago it is about the command, and costs no login.
+        let stale = quiet && matches!(error, EngineError::NotUnderstood(_));
+        if !stale && !error.connection_lost() && (!from_server || session.is_alive().await) {
             // "In a row": a no that made sense shows the session is in step again.
             let strikes = match error {
                 EngineError::NotUnderstood(_) => strikes + 1,

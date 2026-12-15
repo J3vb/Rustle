@@ -47,6 +47,8 @@ struct State {
     slow_open: Option<std::time::Duration>,
     /// A closed connection answers with a plain error, as a broken line can.
     quiet_death: bool,
+    half_alive: bool,
+    slow_changed_since: Option<std::time::Duration>,
     /// The next folder delete is done, but its connection is lost before the answer.
     lose_delete_answer: bool,
     /// Opening this folder loses the connection, this many times more.
@@ -491,6 +493,19 @@ impl FakeBackend {
         self.state.lock().unwrap().lose_on.push((path.to_string(), times));
     }
 
+    /// The sessions open now go stale: they still answer "are you there", and say BAD
+    /// to opening a folder. New logins work.
+    pub fn sessions_go_stale(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.generation += 1;
+        st.half_alive = true;
+    }
+
+    /// Make "which flags changed since" take this long.
+    pub fn slow_changed_since(&self, takes: Option<std::time::Duration>) {
+        self.state.lock().unwrap().slow_changed_since = takes;
+    }
+
     /// Like [`Self::drop_connections`], but what fails does not say the connection is gone.
     pub fn drop_connections_quietly(&self) {
         let mut st = self.state.lock().unwrap();
@@ -820,6 +835,9 @@ impl MailSession for FakeSession {
         }
         let mut st = self.state.lock().unwrap();
         st.examined.push(path.to_string());
+        if st.generation != self.generation && st.half_alive {
+            return Err(EngineError::NotUnderstood("BAD User is authenticated but not connected".into()));
+        }
         if st.generation != self.generation {
             return Err(if st.quiet_death {
                 EngineError::Server("simulated broken line".into())
@@ -895,6 +913,10 @@ impl MailSession for FakeSession {
     }
 
     async fn fetch_flags_changed_since(&mut self, modseq: u64) -> Result<Vec<(u32, Flags)>, EngineError> {
+        let slow = self.state.lock().unwrap().slow_changed_since;
+        if let Some(takes) = slow {
+            tokio::time::sleep(takes).await;
+        }
         let mut st = self.state.lock().unwrap();
         st.changed_since_asks += 1;
         if st.no_changed_since {
@@ -1098,7 +1120,7 @@ impl MailSession for FakeSession {
     async fn is_alive(&mut self) -> bool {
         let mut st = self.state.lock().unwrap();
         st.alive_asks += 1;
-        st.generation == self.generation
+        st.generation == self.generation || st.half_alive
     }
 
     async fn can_idle(&mut self) -> Result<bool, EngineError> {

@@ -1271,6 +1271,59 @@ async fn folders_a_sync_did_not_get_to_are_in_its_report() {
     assert!(not_read.iter().any(|(path, _)| path == "INBOX"), "{not_read:?}");
 }
 
+/// Review: the short "which flags changed" sync wrote its mark although a change was made
+/// here while the server was asked. The next sync then took the folder for checked.
+#[tokio::test]
+async fn a_change_made_here_during_the_short_flags_question_keeps_the_folder_unchecked() {
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    assert!(s.store.sync_mark(s.inbox().id).unwrap().is_some());
+    let b = s.store.list_messages(s.inbox().id, 10, 0).unwrap().into_iter().find(|m| m.subject == "B").unwrap();
+    s.server.set_flags("INBOX", uid, Flags { seen: true, ..Default::default() });
+    s.server.slow_changed_since(Some(Duration::from_millis(40)));
+    let change_here = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        s.store.set_message_flags(b.id, Flags { flagged: true, ..Default::default() }).unwrap();
+    };
+    let (report, ()) = tokio::join!(s.sync(), change_here);
+    assert_eq!(s.server.take_changed_since_asks(), 1, "the short question was the one asked");
+    assert_eq!(report.flag_changes, 1);
+    assert_eq!(s.store.sync_mark(s.inbox().id).unwrap(), None, "the next sync looks at the folder again");
+}
+
+/// Review: a session that went stale on the server while it sat in the pool (it answers
+/// "are you there", and BAD to the rest) made the first two clicks fail.
+#[tokio::test(start_paused = true)]
+async fn a_session_gone_stale_while_it_waited_is_replaced_at_the_first_click() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    let msgs = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+    let pool = s.pool();
+    pool.fetch_body(msgs[0].id).await.unwrap();
+    let before = s.server.connect_count();
+    tokio::time::advance(Duration::from_secs(120)).await;
+    s.server.sessions_go_stale();
+    pool.fetch_body(msgs[1].id).await.unwrap();
+    assert_eq!(s.server.connect_count(), before + 1, "one new login did the work");
+}
+
+/// Review: a sync logged in again after the last folder lost its connection, for nothing.
+#[tokio::test]
+async fn the_last_folder_losing_its_connection_costs_no_new_login() {
+    let s = setup();
+    s.server.add_folder("Zed", None);
+    s.sync().await;
+    s.server.lose_connection_on("Zed", 1);
+    let before = s.server.connect_count();
+    let report = s.sync().await;
+    assert_eq!(report.folder_errors.len(), 1);
+    assert_eq!(s.server.connect_count(), before + 1, "only the sync's own login");
+}
+
 /// Review: a rename whose first try never reached the server (dead connection) took a
 /// folder with the new name, made elsewhere, for its own work.
 #[tokio::test]

@@ -251,9 +251,40 @@ impl ImapConnection {
 
     /// All UIDs in the selected folder, sorted.
     pub async fn all_uids(&mut self) -> Result<Vec<u32>, ProtocolError> {
-        let mut uids: Vec<u32> = self.session.uid_search("ALL").await?.into_iter().collect();
-        uids.sort_unstable();
-        Ok(uids)
+        self.search_uids("ALL").await
+    }
+
+    /// Send a command and look at every line of its answer, the last one too. async-imap's
+    /// own fetch and search stop before that line without reading it, so a server that
+    /// says NO or BAD looks like one with nothing to tell: "no mail in this folder",
+    /// "no flag changed". Here that is an error.
+    async fn ask(
+        &mut self,
+        command: &str,
+        mut each: impl FnMut(&async_imap::imap_proto::Response<'_>),
+    ) -> Result<(), ProtocolError> {
+        use async_imap::error::Error as Imap;
+        use async_imap::imap_proto::{Response, Status};
+        let tag = self.session.run_command(command).await?;
+        loop {
+            let line = match self.session.read_response().await {
+                Ok(Some(line)) => line,
+                Ok(None) => return Err(Imap::ConnectionLost.into()),
+                Err(e) => return Err(Imap::Io(e).into()),
+            };
+            match line.parsed() {
+                Response::Done { tag: of, status, outcome } if *of == tag => {
+                    let said = outcome.information.as_deref().unwrap_or_default().to_string();
+                    return match status {
+                        Status::Ok => Ok(()),
+                        Status::No => Err(Imap::No(said).into()),
+                        Status::Bad => Err(Imap::Bad(said).into()),
+                        other => Err(Imap::Io(std::io::Error::other(format!("{other:?}: {said}"))).into()),
+                    };
+                }
+                other => each(other),
+            }
+        }
     }
 
     /// Make a new folder and subscribe to it, so other mail programs show it too.
@@ -292,8 +323,16 @@ impl ImapConnection {
 
     /// UIDs in the selected folder that match a simple search key such as `UNSEEN` or `FLAGGED`, sorted.
     pub async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, ProtocolError> {
-        let mut uids: Vec<u32> = self.session.uid_search(key).await?.into_iter().collect();
+        use async_imap::imap_proto::{MailboxDatum, Response};
+        let mut uids: Vec<u32> = Vec::new();
+        self.ask(&format!("UID SEARCH {key}"), |line| {
+            if let Response::MailboxData(MailboxDatum::Search(found)) = line {
+                uids.extend(found.iter().copied());
+            }
+        })
+        .await?;
         uids.sort_unstable();
+        uids.dedup();
         Ok(uids)
     }
 
@@ -319,9 +358,8 @@ impl ImapConnection {
     pub async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, ProtocolError> {
         let mut out = Vec::with_capacity(uids.len());
         for batch in uidset::chunks(uids, 1000) {
-            let fetches: Vec<Fetch> =
-                self.session.uid_fetch(uidset::format(batch), "(UID FLAGS)").await?.try_collect().await?;
-            out.extend(fetches.iter().filter_map(|f| Some((f.uid?, flags_of(f)))));
+            let command = format!("UID FETCH {} (UID FLAGS)", uidset::format(batch));
+            self.ask(&command, |line| out.extend(uid_and_flags(line))).await?;
         }
         Ok(out)
     }
@@ -334,11 +372,12 @@ impl ImapConnection {
         if self.changed_since_refused {
             return Err(ProtocolError::Unsupported("flags changed since"));
         }
-        let query = format!("(UID FLAGS) (CHANGEDSINCE {modseq})");
-        let asked = async { self.session.uid_fetch("1:*", query).await?.try_collect::<Vec<Fetch>>().await };
-        let fetches = match asked.await {
-            Ok(fetches) => fetches,
-            Err(e) => {
+        let mut out: Vec<(u32, Flags)> = Vec::new();
+        let command = format!("UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE {modseq})");
+        let asked = self.ask(&command, |line| out.extend(uid_and_flags(line)));
+        match asked.await {
+            Ok(()) => {}
+            Err(ProtocolError::Imap(e)) => {
                 // "I do not know that question" (BAD) is remembered, so a sync of many
                 // folders asks it once. A NO or an odd answer can be about this one folder.
                 // Should the BAD come from a session gone stale instead, the full read
@@ -346,8 +385,8 @@ impl ImapConnection {
                 self.changed_since_refused = matches!(e, async_imap::error::Error::Bad(_));
                 return Err(e.into());
             }
-        };
-        let out: Vec<(u32, Flags)> = fetches.iter().filter_map(|f| Some((f.uid?, flags_of(f)))).collect();
+            Err(e) => return Err(e),
+        }
         debug!(changed = out.len(), "flags changed since the last look");
         Ok(out)
     }
@@ -494,6 +533,21 @@ impl ImapConnection {
             debug!(error = %e, "logout failed (ignored)");
         }
     }
+}
+
+/// The UID and flags in one line of a fetch answer, when it has both.
+fn uid_and_flags(line: &async_imap::imap_proto::Response<'_>) -> Option<(u32, Flags)> {
+    use async_imap::imap_proto::{AttributeValue, Response};
+    let Response::Fetch(_, attributes) = line else { return None };
+    let uid = attributes.iter().find_map(|a| match a {
+        AttributeValue::Uid(uid) => Some(*uid),
+        _ => None,
+    })?;
+    let flags = attributes.iter().find_map(|a| match a {
+        AttributeValue::Flags(flags) => Some(Flags::from_imap(flags.iter().map(|f| f.as_ref()))),
+        _ => None,
+    })?;
+    Some((uid, flags))
 }
 
 fn flags_of(f: &Fetch) -> Flags {
@@ -706,6 +760,80 @@ mod tests {
             }
         });
         ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain }
+    }
+
+    /// A fake server that logs in, opens a folder, and answers every UID command with `answer`
+    /// (`{tag}` is the command's tag).
+    async fn connection_answering_uid_commands_with(answer: &'static str) -> ImapConnection {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut lines = BufReader::new(read).lines();
+            write.write_all(b"* OK ready\r\n").await.unwrap();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let mut words = line.split(' ');
+                let tag = words.next().unwrap_or_default().to_string();
+                let reply = match words.next().unwrap_or_default().to_ascii_uppercase().as_str() {
+                    "LOGIN" => format!("{tag} OK logged in\r\n"),
+                    "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 CONDSTORE\r\n{tag} OK done\r\n"),
+                    "EXAMINE" => format!(
+                        "* 2 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 3] ok\r\n{tag} OK [READ-ONLY] done\r\n"
+                    ),
+                    "UID" => answer.replace("{tag}", &tag),
+                    other => format!("{tag} BAD unknown command {other}\r\n"),
+                };
+                write.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
+        let creds = Credentials::Password("pw".into());
+        let limit = Duration::from_millis(300);
+        let mut conn = ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, limit).await.unwrap();
+        conn.examine("INBOX").await.unwrap();
+        conn
+    }
+
+    /// Review: the library under this reads a fetch or search answer up to its last line
+    /// and never looks at that line. A server that said NO looked like "nothing changed"
+    /// (flags read elsewhere stayed as they were) or "this folder is empty".
+    #[tokio::test]
+    async fn a_no_to_a_search_or_a_flags_question_is_an_error_not_an_empty_answer() {
+        let mut conn = connection_answering_uid_commands_with("{tag} NO [THROTTLED] try later\r\n").await;
+        let changed = conn.fetch_flags_changed_since(5).await.unwrap_err();
+        assert!(matches!(changed, ProtocolError::Imap(async_imap::error::Error::No(_))), "{changed:?}");
+        assert!(!changed.not_understood() && !changed.connection_lost());
+        // A NO can be about this moment: the short question is asked again next time.
+        assert!(matches!(
+            conn.fetch_flags_changed_since(5).await.unwrap_err(),
+            ProtocolError::Imap(async_imap::error::Error::No(_))
+        ));
+        assert!(conn.all_uids().await.is_err(), "not: no mail in this folder");
+        assert!(conn.fetch_flags(&[1, 2]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_bad_to_the_flags_question_is_remembered_for_the_connection() {
+        let mut conn = connection_answering_uid_commands_with("{tag} BAD unknown modifier\r\n").await;
+        assert!(conn.fetch_flags_changed_since(5).await.unwrap_err().not_understood());
+        let again = conn.fetch_flags_changed_since(5).await.unwrap_err();
+        assert!(matches!(again, ProtocolError::Unsupported(_)), "{again:?}");
+    }
+
+    #[tokio::test]
+    async fn the_answers_to_a_flags_question_and_a_search_are_read() {
+        let mut conn = connection_answering_uid_commands_with(
+            "* 1 FETCH (UID 4 FLAGS (\\Seen \\Flagged) MODSEQ (12))\r\n* 2 FETCH (UID 9 FLAGS ())\r\n\
+             * SEARCH 9 4\r\n{tag} OK done\r\n",
+        )
+        .await;
+        let changed = conn.fetch_flags_changed_since(5).await.unwrap();
+        let read_and_starred = Flags { seen: true, flagged: true, ..Default::default() };
+        assert_eq!(changed, vec![(4, read_and_starred), (9, Flags::default())]);
+        assert_eq!(conn.fetch_flags(&[4, 9]).await.unwrap().len(), 2);
+        assert_eq!(conn.all_uids().await.unwrap(), vec![4, 9]);
     }
 
     async fn waiting_connection(mode: WhileWaiting) -> ImapConnection {
