@@ -93,3 +93,29 @@ async fn without_a_drafts_folder_or_with_a_strange_mark_nothing_goes_out() {
     assert!(s.pool.delete_draft_on_server(s.account.id, sneaky).await.is_err());
     assert!(s.server.uids("Drafts").is_empty());
 }
+
+/// Review finding: without UIDPLUS an expunge empties every message marked deleted in
+/// the folder, also ones another mail program marked. There the old copy is only marked.
+#[tokio::test]
+async fn without_uidplus_the_old_copy_is_only_marked_deleted() {
+    let s = setup(true).await;
+    let id = s.account.id;
+    s.server.without_uidplus(true);
+    s.pool.save_draft_on_server(id, draft("Theirs"), "theirs99".into()).await.unwrap();
+    let theirs = s.server.uids("Drafts")[0];
+    let mut marked = s.server.flags("Drafts", theirs).unwrap();
+    marked.deleted = true;
+    s.server.set_flags("Drafts", theirs, marked);
+
+    s.pool.save_draft_on_server(id, draft("Plans"), "tok12345".into()).await.unwrap();
+    s.pool.save_draft_on_server(id, draft("Plans for Friday"), "tok12345".into()).await.unwrap();
+    let uids = s.server.uids("Drafts");
+    assert_eq!(uids.len(), 3, "nothing was expunged: {:?}", subjects(&s));
+    assert!(s.server.flags("Drafts", theirs).unwrap().deleted, "their mail is untouched");
+    let still: Vec<String> = uids
+        .iter()
+        .filter(|u| !s.server.flags("Drafts", **u).unwrap().deleted)
+        .map(|u| rustle_protocol::headers::parse(&s.server.raw("Drafts", *u).unwrap()).subject)
+        .collect();
+    assert_eq!(still, ["Plans for Friday"], "the old copy is marked deleted");
+}

@@ -95,6 +95,7 @@ impl AccountSetup<'_> {
         let span = info_span!("sign_in", %account, new_servers = servers.is_some());
         async {
             let mut cfg = self.store.get_account(account)?.config;
+            let (old_imap, old_smtp) = (cfg.imap.clone(), cfg.smtp.clone());
             if cfg.auth == AuthKind::Password && password.as_ref().is_none_or(|p| p.expose().is_empty()) {
                 return Err(EngineError::Invalid("Enter your password.".into()));
             }
@@ -113,9 +114,19 @@ impl AccountSetup<'_> {
                 let probe = Account { id: account, config: cfg.clone() };
                 self.backend.check_send(&probe, &creds).await?;
             }
-            self.secrets.set(account, kind, secret.expose())?;
+            // Servers and password change together: the new password never sits with the
+            // old servers, nor the new servers with the old password.
             if servers.is_some() {
                 self.store.set_servers(account, &cfg.imap, &cfg.smtp)?;
+            }
+            if let Err(e) = self.secrets.set(account, kind, secret.expose()) {
+                if servers.is_some() {
+                    warn!(error = %e, "could not save the password; the old servers stay");
+                    self.store.set_servers(account, &old_imap, &old_smtp)?;
+                }
+                return Err(e.into());
+            }
+            if servers.is_some() {
                 info!("servers changed");
             }
             self.credentials.invalidate(account);

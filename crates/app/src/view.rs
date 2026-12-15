@@ -966,8 +966,13 @@ impl MailView {
             return;
         }
         // Its copy in the server's Drafts folder goes too.
-        let copy =
-            self.state.store().get_draft(id).ok().flatten().and_then(|d| Some((d.account, d.content.server_token?)));
+        let copy = self
+            .state
+            .store()
+            .get_draft(id)
+            .ok()
+            .flatten()
+            .and_then(|d| Some((d.content.server_account.unwrap_or(d.account), d.content.server_token?)));
         match self.state.store().delete_draft(id) {
             Ok(()) => {
                 if let Some((account, token)) = copy {
