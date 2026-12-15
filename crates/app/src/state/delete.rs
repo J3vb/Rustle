@@ -1,22 +1,46 @@
 //! Deleting mail: what leaves the list, the question before a delete for good, and
 //! the mail that is kept out of the list while its delete can still be undone.
 
+use std::collections::HashSet;
+
 use rustle_domain::{AccountId, FolderId, FolderRole, MessageId};
 use rustle_engine::Command;
 use tracing::info;
 
 use super::{MailState, Status};
 
+/// A mail kept out of the list for a delete. Known by its place on the server: the store
+/// can give its row number to a new mail once the row is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HeldMail {
+    pub folder: FolderId,
+    pub uid: u32,
+    pub seen: bool,
+}
+
 impl MailState {
     /// Keep these out of the list: their delete is on its way or waits for a possible undo.
     pub fn hold_back(&mut self, ids: &[MessageId]) {
-        self.held.extend(ids.iter().copied());
-        self.refresh_counts();
+        let new: Vec<(MessageId, HeldMail)> = ids
+            .iter()
+            .filter(|id| !self.held.contains_key(id))
+            .filter_map(|id| {
+                let at = self.store.message_location(*id).ok()?;
+                let seen = self.store.message_flags(*id).ok()?.seen;
+                Some((*id, HeldMail { folder: at.folder, uid: at.uid, seen }))
+            })
+            .collect();
+        for (_, mail) in &new {
+            self.count(*mail, -1);
+        }
+        self.held.extend(new);
     }
 
     /// The delete of these was called off: they are back in the list.
     pub fn bring_back(&mut self, ids: &[MessageId]) {
-        self.held.retain(|id| !ids.contains(id));
+        let in_store = self.held_in_store();
+        let back = ids.iter().filter(|id| in_store.contains(id)).count();
+        self.held.retain(|id, _| !ids.contains(id));
         info!(count = ids.len(), "delete undone");
         self.reload();
         if let Some(ix) = ids.first().and_then(|id| self.messages.iter().position(|m| m.id == *id)) {
@@ -25,7 +49,6 @@ impl MailState {
             self.select_message(ix);
         }
         // Counted in the store: mail that went another way meanwhile is not back.
-        let back = ids.iter().filter(|id| self.store.message_location(**id).is_ok()).count();
         self.status = match back {
             0 => Status::Error("Nothing to bring back: the mail was deleted or moved somewhere else".into()),
             1 => Status::Ok("1 message is back".into()),
@@ -35,35 +58,67 @@ impl MailState {
 
     /// The engine did not take the delete of these: they show again.
     pub fn show_again(&mut self, ids: &[MessageId]) {
-        self.held.retain(|id| !ids.contains(id));
-        self.refresh_counts();
+        self.let_go(|id| ids.contains(id));
     }
 
     /// A move or delete ended. Mail whose delete still `waiting` for an undo stays hidden.
     /// The mail of a delete that `failed` shows again. Of the rest, only what is still in
     /// the store stays hidden (its delete is on its way). What is gone from the store is
-    /// forgotten, or a new mail that gets its row number would never show.
+    /// forgotten, or a new mail that gets its place would never show.
     pub fn a_delete_ended(&mut self, failed: &[MessageId], waiting: &[MessageId]) {
-        let store = &self.store;
-        self.held.retain(|id| waiting.contains(id) || (!failed.contains(id) && store.message_location(*id).is_ok()));
-        self.refresh_counts();
+        let in_store = self.held_in_store();
+        self.let_go(|id| !waiting.contains(id) && (failed.contains(id) || !in_store.contains(id)));
     }
 
-    /// Held mail stays in the store until its delete is done: the folder counts (and the
-    /// unread number on the taskbar) leave it out already, like the list does.
-    pub(super) fn uncount_held(&mut self) {
-        let gone: Vec<(FolderId, bool)> = self
-            .held
-            .iter()
-            .filter_map(|id| {
-                Some((self.store.message_location(*id).ok()?.folder, self.store.message_flags(*id).ok()?.seen))
-            })
-            .collect();
-        for (folder, seen) in gone {
-            if let Some(f) = self.accounts.iter_mut().flat_map(|t| t.folders.iter_mut()).find(|f| f.id == folder) {
-                f.total = f.total.saturating_sub(1);
-                f.unread = f.unread.saturating_sub(u32::from(!seen));
+    /// Stop holding the mail `which` picks. What is still in the store counts again.
+    fn let_go(&mut self, which: impl Fn(&MessageId) -> bool) {
+        let in_store = self.held_in_store();
+        let gone: Vec<(MessageId, HeldMail)> =
+            self.held.iter().filter(|(id, _)| which(id)).map(|(i, m)| (*i, *m)).collect();
+        for (id, mail) in gone {
+            self.held.remove(&id);
+            if in_store.contains(&id) {
+                self.count(mail, 1);
             }
+        }
+    }
+
+    /// Held mail whose place is still in the store: one look per folder.
+    fn held_in_store(&self) -> HashSet<MessageId> {
+        let folders: HashSet<FolderId> = self.held.values().map(|m| m.folder).collect();
+        let mut found = HashSet::new();
+        for folder in folders {
+            let uids: HashSet<u32> = self.store.list_uids(folder).unwrap_or_default().into_iter().collect();
+            found.extend(
+                self.held.iter().filter(|(_, m)| m.folder == folder && uids.contains(&m.uid)).map(|(id, _)| *id),
+            );
+        }
+        found
+    }
+
+    /// True for a row of held mail: the list leaves it out.
+    pub(super) fn is_held(&self, m: &rustle_domain::MessageSummary) -> bool {
+        self.held.values().any(|h| h.folder == m.folder_id && h.uid == m.uid)
+    }
+
+    /// Change the counts on screen of the held mail's folder by `by` (-1 or 1).
+    fn count(&mut self, mail: HeldMail, by: i64) {
+        if let Some(f) = self.accounts.iter_mut().flat_map(|t| t.folders.iter_mut()).find(|f| f.id == mail.folder) {
+            let step = |n: u32| (i64::from(n) + by).max(0) as u32;
+            f.total = step(f.total);
+            if !mail.seen {
+                f.unread = step(f.unread);
+            }
+        }
+    }
+
+    /// Held mail stays in the store until its delete is done: counts read from the store
+    /// (and the unread number on the taskbar) leave it out already, like the list does.
+    pub(super) fn uncount_held(&mut self) {
+        let in_store = self.held_in_store();
+        let held: Vec<HeldMail> = self.held.iter().filter(|(id, _)| in_store.contains(id)).map(|(_, m)| *m).collect();
+        for mail in held {
+            self.count(mail, -1);
         }
     }
 

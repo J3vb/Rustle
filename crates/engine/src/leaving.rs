@@ -4,8 +4,11 @@
 //! and then waits for a connection. A sync of that folder in the meantime still sees the
 //! mail on the server and would add it back: the deleted mail jumped back into the list.
 //! The move marks its mail here until the server step ends, and a sync leaves marked mail out.
-//! Once the step is done the server no longer has the mail; if it failed, the next sync
-//! brings the mail back.
+//!
+//! A sync watches its folder from before it asks the server for the folder's mail. Every
+//! mail that starts leaving while it watches stays left out for that sync, also when the
+//! move is done before the sync compares lists: the server's list is older than the move,
+//! and the sync's own connection may not have heard of the move yet either.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -16,29 +19,47 @@ use rustle_domain::FolderId;
 /// ([`crate::SyncOptions`]) of one engine.
 #[derive(Debug, Default)]
 pub struct Leaving {
+    inner: Mutex<Inner>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
     /// Mail leaving now, with how many moves are taking it out (a second click can race the first).
-    moving: Mutex<HashMap<(FolderId, u32), usize>>,
+    moving: HashMap<(FolderId, u32), usize>,
+    /// Syncs going on: the folder each one looks at, and the mail it must leave out.
+    watches: HashMap<u64, (FolderId, HashSet<u32>)>,
+    next_watch: u64,
 }
 
 impl Leaving {
-    fn lock(&self) -> MutexGuard<'_, HashMap<(FolderId, u32), usize>> {
-        // Only counters behind the lock: a panic elsewhere cannot leave them half done.
-        self.moving.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // Only sets and counters behind the lock: a panic elsewhere cannot leave them half done.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Mark mail as leaving `folder`, before its rows are taken out of the store.
     /// It stays marked until the returned guard is dropped (the server step ended).
     pub fn start(self: &Arc<Self>, folder: FolderId, uids: &[u32]) -> LeavingGuard {
-        let mut moving = self.lock();
+        let mut inner = self.lock();
         for &uid in uids {
-            *moving.entry((folder, uid)).or_default() += 1;
+            *inner.moving.entry((folder, uid)).or_default() += 1;
+        }
+        for (watched, out) in inner.watches.values_mut() {
+            if *watched == folder {
+                out.extend(uids.iter().copied());
+            }
         }
         LeavingGuard { leaving: self.clone(), folder, uids: uids.to_vec() }
     }
 
-    /// Mail of `folder` that is on its way out right now.
-    pub fn now(&self, folder: FolderId) -> HashSet<u32> {
-        self.lock().keys().filter(|(f, _)| *f == folder).map(|(_, uid)| *uid).collect()
+    /// Start watching `folder` for a sync: call before asking the server for its mail.
+    pub fn watch(self: &Arc<Self>, folder: FolderId) -> LeavingWatch {
+        let mut inner = self.lock();
+        let now: HashSet<u32> = inner.moving.keys().filter(|(f, _)| *f == folder).map(|(_, uid)| *uid).collect();
+        let id = inner.next_watch;
+        inner.next_watch += 1;
+        inner.watches.insert(id, (folder, now));
+        LeavingWatch { leaving: self.clone(), id }
     }
 }
 
@@ -52,16 +73,35 @@ pub struct LeavingGuard {
 
 impl Drop for LeavingGuard {
     fn drop(&mut self) {
-        let mut moving = self.leaving.lock();
+        let mut inner = self.leaving.lock();
         for &uid in &self.uids {
             let key = (self.folder, uid);
-            if let Some(count) = moving.get_mut(&key) {
+            if let Some(count) = inner.moving.get_mut(&key) {
                 *count -= 1;
                 if *count == 0 {
-                    moving.remove(&key);
+                    inner.moving.remove(&key);
                 }
             }
         }
+    }
+}
+
+/// What one sync of one folder must leave out.
+pub struct LeavingWatch {
+    leaving: Arc<Leaving>,
+    id: u64,
+}
+
+impl LeavingWatch {
+    /// Mail that left (or is leaving) the folder since this watch started.
+    pub fn left_out(&self) -> HashSet<u32> {
+        self.leaving.lock().watches.get(&self.id).map(|(_, out)| out.clone()).unwrap_or_default()
+    }
+}
+
+impl Drop for LeavingWatch {
+    fn drop(&mut self) {
+        self.leaving.lock().watches.remove(&self.id);
     }
 }
 
@@ -70,17 +110,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mail_is_leaving_until_every_move_of_it_ended() {
+    fn a_watch_keeps_mail_that_left_while_it_watched_and_forgets_it_after() {
         let leaving = Arc::new(Leaving::default());
         let (inbox, other) = (FolderId(1), FolderId(2));
-        let first = leaving.start(inbox, &[7, 8]);
+        let before = leaving.start(inbox, &[1]);
+        let watch = leaving.watch(inbox);
+        assert_eq!(watch.left_out(), HashSet::from([1]), "leaving when the watch started");
+        let during = leaving.start(inbox, &[2]);
+        let _elsewhere = leaving.start(other, &[3]);
+        drop(during);
+        drop(before);
+        assert_eq!(watch.left_out(), HashSet::from([1, 2]), "done meanwhile: still left out");
+        drop(watch);
+        assert!(leaving.watch(inbox).left_out().is_empty(), "a new sync sees the server's word again");
+        let inner = leaving.lock();
+        assert!(inner.watches.is_empty(), "every watch removed itself");
+        assert_eq!(inner.moving.len(), 1, "only the other folder's mail is still leaving");
+    }
+
+    #[test]
+    fn two_moves_of_the_same_mail_keep_it_marked_until_both_end() {
+        let leaving = Arc::new(Leaving::default());
+        let inbox = FolderId(1);
+        let first = leaving.start(inbox, &[7]);
         let second = leaving.start(inbox, &[7]);
-        let _elsewhere = leaving.start(other, &[9]);
-        assert_eq!(leaving.now(inbox), HashSet::from([7, 8]));
         drop(first);
-        assert_eq!(leaving.now(inbox), HashSet::from([7]), "the second move of 7 still runs");
+        assert_eq!(leaving.watch(inbox).left_out(), HashSet::from([7]));
         drop(second);
-        assert!(leaving.now(inbox).is_empty());
-        assert_eq!(leaving.now(other), HashSet::from([9]));
+        assert!(leaving.watch(inbox).left_out().is_empty());
     }
 }

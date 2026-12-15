@@ -68,28 +68,51 @@ async fn a_sync_while_a_delete_waits_for_the_server_does_not_bring_the_mail_back
     assert_eq!(s.server.uids("INBOX").len(), 2);
 }
 
-/// A delete that starts after the server listed the folder's mail, before the sync
-/// compares that list with the store, is left out as well.
+/// Review: a delete that starts after the server listed the folder's mail, and is even
+/// done before the sync compares lists, is left out too. The sync's own connection may
+/// not have heard of the delete yet, so the server can still hand out that mail.
 #[tokio::test]
-async fn a_delete_that_starts_while_the_server_makes_its_list_is_left_out() {
+async fn a_delete_during_the_servers_list_is_left_out_also_when_it_is_already_done() {
     let (s, _pool, opts) = two_mails().await;
     s.server.deliver("INBOX", "New", "x@y.be", 3);
     let uid = s.store.message_location(victim(&s).id).unwrap().uid;
     let (leaving, store, inbox) = (opts.leaving.clone(), s.store.clone(), s.inbox().id);
-    let marked = Arc::new(std::sync::Mutex::new(None));
-    let keep = marked.clone();
     s.server.after_next_uid_list(move || {
-        // What a delete does first; its server step is still to come.
-        *keep.lock().unwrap() = Some(leaving.start(inbox, &[uid]));
+        // A whole delete, start to end, while the server's list was on its way. The fake
+        // server still has the mail, as a connection that has not seen the delete would.
+        let marked = leaving.start(inbox, &[uid]);
         store.delete_uids(inbox, &[uid]).unwrap();
+        drop(marked);
     });
     s.sync_with(&opts).await;
     assert_eq!(subjects(&s), ["New", "Keep"]);
 
     s.server.expunge("INBOX", uid);
-    marked.lock().unwrap().take();
     s.sync_with(&opts).await;
     assert_eq!(subjects(&s), ["New", "Keep"], "and the next sync agrees with the server");
+}
+
+/// Review: deleting the oldest mail kept here made a sync during the wait count it as
+/// older mail on the server, and "Load older" brought it back.
+#[tokio::test]
+async fn the_oldest_mail_on_its_way_out_is_not_offered_as_older_mail() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.deliver("INBOX", "Delete me", "x@y.be", 1);
+    s.server.deliver("INBOX", "Keep", "x@y.be", 2);
+    s.sync().await;
+    let opts = SyncOptions::default();
+    let pool = Arc::new(s.pool().with_leaving(opts.leaving.clone()));
+    let gate = s.server.hold_moves();
+    let delete = delete_in_background(&s, &pool).await;
+    s.sync_with(&opts).await;
+    let inbox = s.inbox().id;
+    assert_eq!(s.store.older_on_server(inbox).unwrap(), 0, "no older mail to offer");
+    let r = rustle_engine::load_older(&s.store, &s.server, s.creds.as_ref(), &s.account, inbox, &opts).await.unwrap();
+    assert_eq!((r.loaded, r.remaining), (0, 0));
+    assert_eq!(subjects(&s), ["Keep"]);
+    gate.add_permits(1);
+    delete.await.unwrap().unwrap();
 }
 
 /// The other way round: a delete the server refuses must still come back, also when a

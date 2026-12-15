@@ -296,11 +296,14 @@ async fn older_batch(
         let r = sync_folder(store, session, folder.id, &folder.path, opts).await?;
         return Ok(OlderReport { loaded: r.new_messages, remaining: store.older_on_server(folder.id)? as usize });
     }
+    let watch = opts.leaving.watch(folder.id);
     let server_uids = session.all_uids().await?;
-    let mut older: Vec<u32> = match store.list_uids(folder.id)?.first().copied() {
-        Some(oldest_local) => server_uids.iter().copied().filter(|u| *u < oldest_local).collect(),
-        None => server_uids,
-    };
+    let local_oldest = store.list_uids(folder.id)?.first().copied();
+    let leaving = watch.left_out();
+    let mut older: Vec<u32> = server_uids
+        .into_iter()
+        .filter(|u| local_oldest.is_none_or(|oldest| *u < oldest) && !leaving.contains(u))
+        .collect();
     let remaining = older.len().saturating_sub(opts.initial_window);
     older.drain(..remaining);
     let loaded = if older.is_empty() {
@@ -418,6 +421,9 @@ pub(crate) async fn sync_folder(
     opts: &SyncOptions,
 ) -> Result<SyncReport, EngineError> {
     let mut report = SyncReport::default();
+    // Before the server is asked anything: mail that starts leaving from here on may
+    // still be in the server's answers.
+    let leaving = opts.leaving.watch(folder);
     // Mail found by a folder's first sync was already there; it is not "new mail".
     let synced_before = store.folder_was_synced(folder)?;
     let status = session.examine(path).await?;
@@ -465,7 +471,7 @@ pub(crate) async fn sync_folder(
             if store.flags_changed_here_after(folder, keep_after)? {
                 // A flag kept from a change made here: the next sync must look again.
                 store.set_sync_mark(folder, None)?;
-            } else if report.flag_changes > 0 && opts.leaving.now(folder).is_empty() {
+            } else if report.flag_changes > 0 && leaving.left_out().is_empty() {
                 // With mail leaving, the mark may be from before a move that can still fail.
                 store.set_sync_mark(folder, mark.as_deref())?;
             }
@@ -533,10 +539,10 @@ pub(crate) async fn sync_folder(
 
     // Mail a move or delete took out here is still on the server until that step is done.
     // Read after the store's list: a move takes its rows out after marking them.
-    let leaving = opts.leaving.now(folder);
-    let left_out = server_uids.iter().filter(|u| !local_set.contains(u) && leaving.contains(u)).count();
+    let leaving_now = leaving.left_out();
+    let left_out = server_uids.iter().filter(|u| !local_set.contains(u) && leaving_now.contains(u)).count();
     let mut missing: Vec<u32> =
-        server_uids.iter().copied().filter(|u| !local_set.contains(u) && !leaving.contains(u)).collect();
+        server_uids.iter().copied().filter(|u| !local_set.contains(u) && !leaving_now.contains(u)).collect();
     if left_out > 0 {
         debug!(count = left_out, "mail on its way out left out");
     }
@@ -552,7 +558,8 @@ pub(crate) async fn sync_folder(
     // Everything on the server below the oldest message we keep is "older mail"
     // the user can ask for.
     let floor = local_uids.first().copied().into_iter().chain(missing.first().copied()).min();
-    let older = floor.map_or(0, |f| server_uids.iter().filter(|u| **u < f).count());
+    // Mail on its way out is not older mail to offer: "Load older" would bring it back.
+    let older = floor.map_or(0, |f| server_uids.iter().filter(|u| **u < f && !leaving_now.contains(u)).count());
     store.set_older_on_server(folder, older as u32)?;
 
     if !missing.is_empty() {
@@ -590,7 +597,7 @@ pub(crate) async fn sync_folder(
     // Written last: the mail rows changed above cleared the old mark. When a flag
     // changed here was kept over the server's, no mark: the next sync looks again.
     // The same when mail was leaving: if that move fails, the next sync must bring it back.
-    let look_again = kept_here || left_out > 0 || !opts.leaving.now(folder).is_empty();
+    let look_again = kept_here || left_out > 0 || !leaving.left_out().is_empty();
     store.set_sync_mark(folder, if look_again { None } else { mark.as_deref() })?;
     store.mark_folder_synced(folder)?;
     debug!(
