@@ -14,8 +14,9 @@ use rustle_protocol::{RemoteFolder, RemoteFolderStatus};
 use crate::EngineError;
 use crate::backend::{MailBackend, MailSession};
 use crate::calendar::DavSession;
-use rustle_protocol::caldav::{DavObject, RemoteCalendar};
 use rustle_protocol::contacts::RemoteContact;
+
+mod dav;
 
 #[derive(Debug, Clone)]
 struct FakeFolder {
@@ -36,17 +37,41 @@ struct State {
     fail_folder: Option<String>,
     raw_fetches: u32,
     fail_actions: bool,
+    fail_as_not_understood: bool,
+    half_read: Option<String>,
     generation: u32,
     sent: Vec<Vec<u8>>,
     sent_to: Vec<Vec<String>>,
     fail_send: bool,
     /// Sending takes this long.
     slow_send: Option<std::time::Duration>,
+    slow_open: Option<std::time::Duration>,
+    /// A closed connection answers with a plain error, as a broken line can.
+    quiet_death: bool,
+    half_alive: bool,
+    slow_changed_since: Option<std::time::Duration>,
+    /// The next folder delete is done, but its connection is lost before the answer.
+    lose_delete_answer: bool,
+    /// Opening this folder loses the connection, this many times more.
+    lose_on: Vec<(String, u32)>,
+    open_connections: u32,
+    alive_asks: u32,
+    /// The change counter a real server keeps: it only goes up. Per folder (or "" for a
+    /// counter of the whole account): what the mail looked like, and the number given then.
+    modseq_clock: u64,
+    modseq_of: BTreeMap<String, (u64, u64)>,
     web: BTreeMap<String, (String, Vec<u8>)>,
     web_fetches: u32,
     examined: Vec<String>,
     /// The server does not tell whether flags changed (no CONDSTORE).
     no_modseq: bool,
+    /// One change counter for the whole account, like Gmail: a change in any folder moves it for all.
+    account_wide_modseq: bool,
+    /// The server refuses the question "what changed since".
+    no_changed_since: bool,
+    /// The flags each folder had at a change counter it reported.
+    flags_at: BTreeMap<(String, u64), BTreeMap<u32, Flags>>,
+    changed_since_asks: u32,
     uid_lists: u32,
     flag_fetches: u32,
     headers_fetched: u32,
@@ -58,6 +83,17 @@ struct State {
     idling: u32,
     dav: FakeDav,
     contacts: FakeContacts,
+}
+
+impl State {
+    /// The error of a simulated failure: a plain no, or "not understood" when asked for.
+    fn failure(&self, what: &str) -> EngineError {
+        if self.fail_as_not_understood {
+            EngineError::NotUnderstood(format!("BAD {what}"))
+        } else {
+            EngineError::Server(what.into())
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -338,6 +374,17 @@ impl FakeBackend {
         self.state.lock().unwrap().fail_actions = fail;
     }
 
+    /// The next look at this folder gets an answer that cannot be read. The connection
+    /// still answers afterwards, but is out of step.
+    pub fn half_read_answer_on(&self, path: &str) {
+        self.state.lock().unwrap().half_read = Some(path.to_string());
+    }
+
+    /// Make those failures a "BAD" (the server did not understand) instead of a plain no.
+    pub fn fail_as_not_understood(&self, bad: bool) {
+        self.state.lock().unwrap().fail_as_not_understood = bad;
+    }
+
     /// Simulate the server rebuilding a folder: new UIDVALIDITY, UIDs renumbered.
     pub fn reset_uid_validity(&self, path: &str) {
         let mut st = self.state.lock().unwrap();
@@ -386,6 +433,11 @@ impl FakeBackend {
         self.state.lock().unwrap().fail_send = fail;
     }
 
+    /// Make opening a folder take a while, as on a real line: commands then overlap.
+    pub fn slow_open(&self, takes: Option<std::time::Duration>) {
+        self.state.lock().unwrap().slow_open = takes;
+    }
+
     /// Make sending take a while, like a big attachment on a slow line.
     pub fn slow_send(&self, takes: Option<std::time::Duration>) {
         self.state.lock().unwrap().slow_send = takes;
@@ -403,6 +455,29 @@ impl FakeBackend {
     /// Behave like a server without CONDSTORE: it does not say whether flags changed.
     pub fn without_modseq(&self, off: bool) {
         self.state.lock().unwrap().no_modseq = off;
+    }
+
+    /// Count changes for the whole account, as Gmail does.
+    pub fn with_account_wide_modseq(&self, on: bool) {
+        self.state.lock().unwrap().account_wide_modseq = on;
+    }
+
+    /// Start the change counter again from zero, as after a mailbox was restored or moved.
+    pub fn reset_change_counter(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.modseq_clock = 0;
+        st.modseq_of.clear();
+        st.flags_at.clear();
+    }
+
+    /// Refuse the question "which flags changed since".
+    pub fn without_changed_since(&self, off: bool) {
+        self.state.lock().unwrap().no_changed_since = off;
+    }
+
+    /// How often "which flags changed since" was asked, since the last call.
+    pub fn take_changed_since_asks(&self) -> u32 {
+        std::mem::take(&mut self.state.lock().unwrap().changed_since_asks)
     }
 
     /// How often a sync asked for (all UIDs of a folder, the flags of its mail, unread or flagged mail).
@@ -437,6 +512,46 @@ impl FakeBackend {
     /// Simulate the server closing every open connection (idle timeout).
     pub fn drop_connections(&self) {
         self.state.lock().unwrap().generation += 1;
+    }
+
+    /// The next folder delete gets through, but the connection is lost before the answer.
+    pub fn lose_answer_of_next_folder_delete(&self) {
+        self.state.lock().unwrap().lose_delete_answer = true;
+    }
+
+    /// The next `times` tries to open this folder lose the connection.
+    pub fn lose_connection_on(&self, path: &str, times: u32) {
+        self.state.lock().unwrap().lose_on.push((path.to_string(), times));
+    }
+
+    /// The sessions open now go stale: they still answer "are you there", and say BAD
+    /// to opening a folder. New logins work.
+    pub fn sessions_go_stale(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.generation += 1;
+        st.half_alive = true;
+    }
+
+    /// Make "which flags changed since" take this long.
+    pub fn slow_changed_since(&self, takes: Option<std::time::Duration>) {
+        self.state.lock().unwrap().slow_changed_since = takes;
+    }
+
+    /// Like [`Self::drop_connections`], but what fails does not say the connection is gone.
+    pub fn drop_connections_quietly(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.generation += 1;
+        st.quiet_death = true;
+    }
+
+    /// Connections that were opened and not closed or dropped yet.
+    pub fn open_connections(&self) -> u32 {
+        self.state.lock().unwrap().open_connections
+    }
+
+    /// How often a connection was asked "are you there". Taking the number sets it to zero.
+    pub fn take_alive_asks(&self) -> u32 {
+        std::mem::take(&mut self.state.lock().unwrap().alive_asks)
     }
 
     /// Every folder a sync looked at, in order. Taking it clears the list.
@@ -549,6 +664,7 @@ impl MailBackend for FakeBackend {
         if st.reject_login {
             return Err(EngineError::Auth("fake server rejected login".into()));
         }
+        st.open_connections += 1;
         Ok(Box::new(FakeSession { state: self.state.clone(), selected: None, generation: st.generation }))
     }
 
@@ -608,134 +724,6 @@ impl FakeSession {
     }
 }
 
-impl FakeBackend {
-    fn dav_state<T>(&self, f: impl FnOnce(&mut FakeDav) -> Result<T, EngineError>) -> Result<T, EngineError> {
-        let mut st = self.state.lock().unwrap();
-        if st.dav.reject {
-            return Err(EngineError::Auth("fake calendar server said 403".into()));
-        }
-        f(&mut st.dav)
-    }
-}
-
-#[async_trait]
-impl DavSession for FakeBackend {
-    async fn find_calendar_home(&self, start: &str) -> Result<Option<String>, EngineError> {
-        self.dav_state(|d| {
-            d.starts.push(start.into());
-            Ok(d.home.clone())
-        })
-    }
-
-    async fn list_calendars(&self, _home: &str) -> Result<Vec<RemoteCalendar>, EngineError> {
-        let hook = self.during_calendar_list.lock().unwrap().take();
-        if let Some(f) = hook {
-            f();
-        }
-        self.dav_state(|d| {
-            Ok(d.calendars
-                .iter()
-                .map(|(url, c)| RemoteCalendar {
-                    url: url.clone(),
-                    name: c.name.clone(),
-                    color: None,
-                    ctag: Some(c.ctag.to_string()),
-                })
-                .collect())
-        })
-    }
-
-    async fn list_events(&self, calendar: &str) -> Result<Vec<DavObject>, EngineError> {
-        self.dav_state(|d| {
-            d.lists += 1;
-            if d.broken.contains(calendar) {
-                return Err(EngineError::Server("500 broken calendar".into()));
-            }
-            let cal = d.calendars.get(calendar).ok_or_else(|| EngineError::Server("404".into()))?;
-            Ok(cal
-                .events
-                .iter()
-                .map(|(url, (etag, _))| DavObject { url: url.clone(), etag: etag.clone(), ics: None })
-                .collect())
-        })
-    }
-
-    async fn fetch_events(&self, calendar: &str, urls: &[String]) -> Result<Vec<DavObject>, EngineError> {
-        self.dav_state(|d| {
-            let cal = d.calendars.get(calendar).cloned().ok_or_else(|| EngineError::Server("404".into()))?;
-            let out: Vec<DavObject> = urls
-                .iter()
-                .filter_map(|u| {
-                    cal.events.get(u).map(|(etag, ics)| DavObject {
-                        url: u.clone(),
-                        etag: etag.clone(),
-                        ics: Some(ics.clone()),
-                    })
-                })
-                .collect();
-            d.fetched += out.len() as u32;
-            Ok(out)
-        })
-    }
-
-    async fn save_event(
-        &self,
-        calendar: &str,
-        existing: Option<&DavObject>,
-        fields: &rustle_calendar::EventFields,
-        change_times: bool,
-    ) -> Result<DavObject, EngineError> {
-        self.dav_state(|d| {
-            if d.fail_writes {
-                return Err(EngineError::Server("fake calendar server said 500".into()));
-            }
-            let now = chrono::Utc::now();
-            let cal = d.calendars.get_mut(calendar).ok_or_else(|| EngineError::Server("404".into()))?;
-            let (url, ics) = match existing {
-                Some(old) => {
-                    let current = cal.events.get(&old.url).map(|(etag, _)| etag);
-                    if current != Some(&old.etag) {
-                        return Err(EngineError::Server("this event was changed somewhere else".into()));
-                    }
-                    let ics = rustle_calendar::update_event_ics(
-                        old.ics.as_deref().unwrap_or_default(),
-                        fields,
-                        change_times,
-                        now,
-                    );
-                    (old.url.clone(), ics)
-                }
-                None => {
-                    let uid = crate::calendar::new_uid();
-                    (crate::calendar::event_url(calendar, &uid), rustle_calendar::new_event_ics(&uid, fields, now))
-                }
-            };
-            d.next_etag += 1;
-            d.writes += 1;
-            let etag = format!("\"{}\"", d.next_etag);
-            let cal = d.calendars.get_mut(calendar).expect("checked above");
-            cal.ctag += 1;
-            cal.events.insert(url.clone(), (etag.clone(), ics.clone()));
-            Ok(DavObject { url, etag, ics: Some(ics) })
-        })
-    }
-
-    async fn remove_event(&self, url: &str, _etag: &str) -> Result<(), EngineError> {
-        self.dav_state(|d| {
-            if d.fail_writes {
-                return Err(EngineError::Server("fake calendar server said 500".into()));
-            }
-            d.writes += 1;
-            for cal in d.calendars.values_mut() {
-                if cal.events.remove(url).is_some() {
-                    cal.ctag += 1;
-                }
-            }
-            Ok(())
-        })
-    }
-}
-
 #[async_trait]
 impl MailSession for FakeSession {
     async fn list_folders(&mut self) -> Result<Vec<RemoteFolder>, EngineError> {
@@ -754,22 +742,59 @@ impl MailSession for FakeSession {
     }
 
     async fn examine(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
+        let slow = self.state.lock().unwrap().slow_open;
+        if let Some(takes) = slow {
+            tokio::time::sleep(takes).await;
+        }
         let mut st = self.state.lock().unwrap();
         st.examined.push(path.to_string());
+        if st.generation != self.generation && st.half_alive {
+            return Err(EngineError::NotUnderstood("BAD User is authenticated but not connected".into()));
+        }
         if st.generation != self.generation {
-            return Err(EngineError::Server("connection closed by server".into()));
+            return Err(if st.quiet_death {
+                EngineError::Server("simulated broken line".into())
+            } else {
+                EngineError::Lost("connection closed by server".into())
+            });
+        }
+        if let Some((_, left)) = st.lose_on.iter_mut().find(|(on, left)| on == path && *left > 0) {
+            *left -= 1;
+            // This connection is gone for good, as a real one would be.
+            self.generation = u32::MAX;
+            return Err(EngineError::Lost("simulated: connection cut off".into()));
+        }
+        if st.half_read.as_deref() == Some(path) {
+            st.half_read = None;
+            return Err(EngineError::Lost("simulated: answer could not be read".into()));
         }
         if st.fail_folder.as_deref() == Some(path) {
-            return Err(EngineError::Server(format!("simulated failure on {path}")));
+            return Err(st.failure(&format!("simulated failure on {path}")));
         }
         let f = st.folders.get(path).ok_or_else(|| EngineError::Server(format!("no folder {path}")))?;
-        let fingerprint = fingerprint(f);
+        let (counted, looks) = if st.account_wide_modseq {
+            (String::new(), st.folders.values().fold(0u64, |all, f| all.rotate_left(7) ^ fingerprint(f)))
+        } else {
+            (path.to_string(), fingerprint(f))
+        };
+        let f = f.clone();
+        let fingerprint = match st.modseq_of.get(&counted) {
+            Some((seen, modseq)) if *seen == looks => *modseq,
+            _ => {
+                st.modseq_clock += 1;
+                let now = st.modseq_clock;
+                st.modseq_of.insert(counted, (looks, now));
+                now
+            }
+        };
         let status = RemoteFolderStatus {
             uid_validity: f.uid_validity,
             uid_next: Some(f.next_uid),
             exists: f.messages.len() as u32,
             highest_modseq: (!st.no_modseq).then_some(fingerprint),
         };
+        let flags_now = f.messages.iter().map(|(uid, m)| (*uid, m.flags)).collect();
+        st.flags_at.insert((path.to_string(), fingerprint), flags_now);
         drop(st);
         self.selected = Some(path.to_string());
         Ok(status)
@@ -808,6 +833,30 @@ impl MailSession for FakeSession {
         self.with_selected(|f| uids.iter().filter_map(|u| f.messages.get(u).map(|m| (*u, m.flags))).collect())
     }
 
+    async fn fetch_flags_changed_since(&mut self, modseq: u64) -> Result<Vec<(u32, Flags)>, EngineError> {
+        let slow = self.state.lock().unwrap().slow_changed_since;
+        if let Some(takes) = slow {
+            tokio::time::sleep(takes).await;
+        }
+        let mut st = self.state.lock().unwrap();
+        st.changed_since_asks += 1;
+        if st.no_changed_since {
+            return Err(EngineError::Server("fake server: BAD unknown modifier CHANGEDSINCE".into()));
+        }
+        let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
+        let then =
+            st.flags_at.get(&(path.clone(), modseq)).cloned().ok_or_else(|| {
+                EngineError::Server(format!("fake server: never reported counter {modseq} for {path}"))
+            })?;
+        let folder = st.folders.get(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
+        Ok(folder
+            .messages
+            .iter()
+            .filter(|(uid, m)| then.get(uid) != Some(&m.flags))
+            .map(|(uid, m)| (*uid, m.flags))
+            .collect())
+    }
+
     async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
         self.examine(path).await
     }
@@ -816,7 +865,7 @@ impl MailSession for FakeSession {
         {
             let mut st = self.state.lock().unwrap();
             if st.fail_actions {
-                return Err(EngineError::Server("simulated fetch failure".into()));
+                return Err(st.failure("simulated fetch failure"));
             }
             st.raw_fetches += 1;
         }
@@ -827,7 +876,7 @@ impl MailSession for FakeSession {
         let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {
-            return Err(EngineError::Server("simulated store failure".into()));
+            return Err(st.failure("simulated store failure"));
         }
         let f = st.folders.get_mut(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
         for uid in uids {
@@ -855,7 +904,7 @@ impl MailSession for FakeSession {
     async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), EngineError> {
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {
-            return Err(EngineError::Server("simulated append failure".into()));
+            return Err(st.failure("simulated append failure"));
         }
         let f = st.folders.get_mut(path).ok_or_else(|| EngineError::Server(format!("no folder {path}")))?;
         let h = rustle_protocol::headers::parse(raw);
@@ -884,7 +933,7 @@ impl MailSession for FakeSession {
         let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {
-            return Err(EngineError::Server("simulated move failure".into()));
+            return Err(st.failure("simulated move failure"));
         }
         if !st.folders.contains_key(dest) {
             return Err(EngineError::Server(format!("no folder {dest}")));
@@ -914,7 +963,7 @@ impl MailSession for FakeSession {
         let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {
-            return Err(EngineError::Server("simulated expunge failure".into()));
+            return Err(st.failure("simulated expunge failure"));
         }
         let f = st.folders.get_mut(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
         for uid in uids {
@@ -927,7 +976,7 @@ impl MailSession for FakeSession {
     async fn create_folder(&mut self, path: &str) -> Result<(), EngineError> {
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {
-            return Err(EngineError::Server("simulated folder failure".into()));
+            return Err(st.failure("simulated folder failure"));
         }
         if st.folders.contains_key(path) {
             return Err(EngineError::Server(format!("folder {path} already exists")));
@@ -950,10 +999,13 @@ impl MailSession for FakeSession {
     async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), EngineError> {
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {
-            return Err(EngineError::Server("simulated folder failure".into()));
+            return Err(st.failure("simulated folder failure"));
         }
         if !st.folders.contains_key(from) {
             return Err(EngineError::Server(format!("no folder {from}")));
+        }
+        if self.selected.as_deref() == Some(from) {
+            return Err(EngineError::Server(format!("folder {from} is open on this connection")));
         }
         if st.folders.contains_key(to) {
             return Err(EngineError::Server(format!("folder {to} already exists")));
@@ -970,7 +1022,7 @@ impl MailSession for FakeSession {
     async fn delete_folder(&mut self, path: &str) -> Result<(), EngineError> {
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {
-            return Err(EngineError::Server("simulated folder failure".into()));
+            return Err(st.failure("simulated folder failure"));
         }
         if self.selected.as_deref() == Some(path) {
             return Err(EngineError::Server("the selected folder cannot be deleted".into()));
@@ -979,7 +1031,17 @@ impl MailSession for FakeSession {
         if st.folders.keys().any(|p| p.starts_with(&inside)) {
             return Err(EngineError::Server(format!("folder {path} has subfolders")));
         }
-        st.folders.remove(path).map(|_| ()).ok_or_else(|| EngineError::Server(format!("no folder {path}")))
+        st.folders.remove(path).map(|_| ()).ok_or_else(|| EngineError::Server(format!("no folder {path}")))?;
+        if std::mem::take(&mut st.lose_delete_answer) {
+            return Err(EngineError::Lost("simulated: connection cut off before the answer".into()));
+        }
+        Ok(())
+    }
+
+    async fn is_alive(&mut self) -> bool {
+        let mut st = self.state.lock().unwrap();
+        st.alive_asks += 1;
+        st.generation == self.generation || st.half_alive
     }
 
     async fn can_idle(&mut self) -> Result<bool, EngineError> {
@@ -1000,7 +1062,7 @@ impl MailSession for FakeSession {
         let give_up = tokio::time::Instant::now() + max;
         loop {
             if self.state.lock().unwrap().generation != self.generation {
-                return Err(EngineError::Server("connection closed by server".into()));
+                return Err(EngineError::Lost("connection closed by server".into()));
             }
             if self.with_selected(|f| (f.uid_validity, fingerprint(f)))? != before {
                 return Ok((self, true));
@@ -1013,6 +1075,13 @@ impl MailSession for FakeSession {
     }
 
     async fn logout(self: Box<Self>) {}
+}
+
+impl Drop for FakeSession {
+    fn drop(&mut self) {
+        let mut st = self.state.lock().unwrap();
+        st.open_connections = st.open_connections.saturating_sub(1);
+    }
 }
 
 /// Counts a wait for news as "going on" until it ends, also when its task is stopped halfway.
@@ -1058,29 +1127,3 @@ h1{margin:0;color:#b4552d} th{text-align:left;border-bottom:2px solid #b4552d;pa
 <tr><td><b>Both together</b></td><td class=\"price\"><b>&euro;8.00</b></td></tr></table>\
 <p style=\"margin-top:20px\"><a class=\"button\" href=\"https://example.com\">Visit the shop</a></p>\
 </td></tr></table></td></tr></table></body></html>\r\n";
-
-#[async_trait]
-impl crate::contacts::ContactSession for FakeBackend {
-    async fn find_home(&self, _start: &str) -> Result<Option<String>, EngineError> {
-        let st = self.state.lock().unwrap();
-        if st.contacts.reject {
-            return Err(EngineError::Auth("fake address book said 403".into()));
-        }
-        Ok(st.contacts.home.clone())
-    }
-
-    async fn contact_versions(&self, _home: &str) -> Result<Vec<(String, String)>, EngineError> {
-        let st = self.state.lock().unwrap();
-        if st.contacts.reject {
-            return Err(EngineError::Auth("fake address book said 403".into()));
-        }
-        Ok(st.contacts.cards.values().map(|c| (c.source.clone(), c.etag.clone())).collect())
-    }
-
-    async fn fetch_contacts(&self, sources: &[String]) -> Result<Vec<RemoteContact>, EngineError> {
-        let mut st = self.state.lock().unwrap();
-        let out: Vec<RemoteContact> = sources.iter().filter_map(|s| st.contacts.cards.get(s).cloned()).collect();
-        st.contacts.fetched += out.len() as u32;
-        Ok(out)
-    }
-}

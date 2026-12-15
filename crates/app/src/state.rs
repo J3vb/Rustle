@@ -9,7 +9,9 @@ use tracing::{debug, error, info};
 
 use crate::sidebar::{Collapsed, Order, arrange};
 
+mod outbox;
 mod own_replies;
+mod snooze;
 
 /// How many messages the list loads at first, and how many more each time the
 /// end of the list comes into view.
@@ -1743,13 +1745,7 @@ impl MailState {
             Event::MessageSent { saved_copy, .. } => {
                 self.status = Status::Ok(if *saved_copy { "Sent, copy saved in Sent".into() } else { "Sent".into() });
             }
-            Event::SendQueued { id, .. } => {
-                let later = self.store.outbox_get(*id).ok().flatten().map(|i| i.send_at);
-                self.status = Status::Ok(match later.filter(|at| *at > chrono::Utc::now().timestamp_millis()) {
-                    Some(at) => format!("In the Outbox, sends {}", crate::compose_logic::local_time(at)),
-                    None => "Sending…".into(),
-                });
-            }
+            Event::SendQueued { id, .. } => self.status = Status::Ok(self.queued_text(*id)),
             Event::OutboxChanged => {}
             Event::SendFailed { error, kept, .. } => {
                 use rustle_engine::Kept;
