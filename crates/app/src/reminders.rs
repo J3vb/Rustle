@@ -107,15 +107,16 @@ impl Reminder {
     }
 
     /// The system's notice (on Windows a toast) with Snooze and Dismiss buttons.
-    pub fn notice(&self, now: NaiveDateTime) -> SystemNotification {
+    /// With `private`, the event's title and place stay out: only the time is shown.
+    pub fn notice(&self, now: NaiveDateTime, private: bool) -> SystemNotification {
         let mut body = self.when_text(now);
-        if !self.location.trim().is_empty() {
+        if !private && !self.location.trim().is_empty() {
             body.push('\n');
             body.push_str(self.location.trim());
         }
         SystemNotification {
             tag: self.tag().into(),
-            title: self.shown_title().to_string().into(),
+            title: if private { "Calendar reminder".into() } else { self.shown_title().to_string().into() },
             body: body.into(),
             actions: vec![
                 SystemNotificationAction {
@@ -434,7 +435,10 @@ pub(crate) mod tests {
         assert_eq!(r(at(15, 0, 0), at(16, 0, 0), true).when_text(now), "All day tomorrow");
         assert_eq!(r(at(14, 0, 0), at(15, 0, 0), true).when_text(now), "All day today");
 
-        let notice = r(at(14, 9, 15), at(14, 9, 45), false).notice(now);
+        let private = r(at(14, 9, 15), at(14, 9, 45), false).notice(now, true);
+        assert_eq!(private.title.as_ref(), "Calendar reminder");
+        assert_eq!(private.body.as_ref(), "09:15 – 09:45 · in 15 minutes", "no place");
+        let notice = r(at(14, 9, 15), at(14, 9, 45), false).notice(now, false);
         assert_eq!(notice.title.as_ref(), "(no title)");
         assert_eq!(notice.body.as_ref(), "09:15 – 09:45 · in 15 minutes\nRoom 2");
         let buttons: Vec<&str> = notice.actions.iter().map(|a| a.label.as_ref()).collect();
