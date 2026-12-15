@@ -5,7 +5,7 @@
 //! folder (Downloads, AppData), so Rustle first lets the container read and run
 //! that one file; nothing else is opened up.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -80,21 +80,28 @@ impl Container {
     }
 
     /// Add "read and run" for the container to `program`'s own permissions, once
-    /// per file per run of Rustle (an update brings a new file). The answer of
-    /// the first try is kept, so a failure is logged once.
+    /// per file per run of Rustle (an update brings a new file). A failure is
+    /// tried again next time (it may pass), but logged only once.
     fn allow_running(&self, program: &Path) -> windows::core::Result<()> {
-        static DONE: Mutex<Option<HashMap<PathBuf, windows::core::Result<()>>>> = Mutex::new(None);
+        static DONE: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+        static LOGGED: std::sync::Once = std::sync::Once::new();
         let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
-        let done = done.get_or_insert_with(HashMap::new);
-        if let Some(answer) = done.get(program) {
-            return answer.clone();
+        let done = done.get_or_insert_with(HashSet::new);
+        if done.contains(program) {
+            return Ok(());
         }
-        let answer = self.grant(program);
-        if let Err(e) = &answer {
-            tracing::warn!(error = %e, "could not let the PDF reader's sandbox run Rustle's exe");
+        match self.grant(program) {
+            Ok(()) => {
+                done.insert(program.to_path_buf());
+                Ok(())
+            }
+            Err(e) => {
+                LOGGED.call_once(
+                    || tracing::warn!(error = %e, "could not let the PDF reader's sandbox run Rustle's exe"),
+                );
+                Err(e)
+            }
         }
-        done.insert(program.to_path_buf(), answer.clone());
-        answer
     }
 
     fn grant(&self, program: &Path) -> windows::core::Result<()> {
@@ -151,8 +158,13 @@ fn every_app_may_run(program: &Path) -> bool {
     ["ProgramFiles", "ProgramFiles(x86)", "SystemRoot"]
         .iter()
         .filter_map(std::env::var_os)
-        .map(PathBuf::from)
-        .any(|root| program.to_string_lossy().to_lowercase().starts_with(&root.to_string_lossy().to_lowercase()))
+        .any(|root| lower(program).starts_with(lower(Path::new(&root))))
+}
+
+/// The path in lower case: Windows paths ignore case. `Path::starts_with`
+/// compares whole folder names, so "Program Files Portable" is not "Program Files".
+fn lower(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
 }
 
 fn check(code: WIN32_ERROR) -> windows::core::Result<()> {

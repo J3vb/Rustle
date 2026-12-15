@@ -139,6 +139,11 @@ impl ComposeView {
         Self::build(kind, seed, tail, senders, sender_ix, cx)
     }
 
+    /// The mail whose attachments this message sends along (a forward).
+    pub fn forwards_from(&self) -> Option<rustle_domain::MessageId> {
+        self.seed.attachments_from
+    }
+
     /// Open a saved draft again, as it was left.
     pub fn resume(draft: &SavedDraft, senders: Vec<Sender>, cx: &mut Context<Self>) -> Self {
         let c = &draft.content;

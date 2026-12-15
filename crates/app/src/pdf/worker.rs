@@ -108,14 +108,9 @@ pub fn preview_isolated(data: Vec<u8>, width: f32, cancel: &AtomicBool) -> Resul
         })?;
     let reply = wire::decode_reply(&out)?;
     // A helper started in the sandbox must say it is in it: anything less means
-    // the locks did not hold, and its pages are not trusted.
-    let needed = if contained {
-        Rights::Contained
-    } else if cfg!(windows) {
-        Rights::Low
-    } else {
-        Rights::Full
-    };
+    // the locks did not hold, and its pages are not trusted. On Windows every
+    // helper starts in it.
+    let needed = if contained || cfg!(windows) { Rights::Contained } else { Rights::Full };
     if reply.rights < needed {
         warn!(rights = ?reply.rights, ?needed, "the PDF helper is not locked down; preview refused");
         return Err("could not lock down the PDF reader".into());
@@ -163,16 +158,14 @@ fn start(cmd: &HelperCmd) -> std::io::Result<Running> {
 
 #[cfg(windows)]
 fn start(cmd: &HelperCmd) -> std::io::Result<Running> {
-    // Without the container the helper still runs at low integrity in its job;
-    // the log says so, and the reply check then asks for that much.
-    let container = super::app_container::Container::for_program(&cmd.program)
-        .inspect_err(|e| {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| warn!(error = %e, "no AppContainer for the PDF reader; it runs at low integrity only"));
-        })
-        .ok();
+    // No sandbox, no preview: a helper that could read the user's files is not
+    // started at all.
+    let container = super::app_container::Container::for_program(&cmd.program).map_err(|e| {
+        warn!(error = %e, "no AppContainer for the PDF reader; preview refused");
+        std::io::Error::other(format!("could not set up the PDF reader's sandbox ({e})"))
+    })?;
     let (process, stdin, stdout) =
-        super::sandbox::spawn_confined(&cmd.program, &cmd.args, MEMORY_LIMIT, container.as_ref())?;
+        super::sandbox::spawn_confined(&cmd.program, &cmd.args, MEMORY_LIMIT, Some(&container))?;
     let contained = process.contained;
     Ok(Running { stdin: Box::new(stdin), stdout: Box::new(stdout), process: Proc(process), contained })
 }

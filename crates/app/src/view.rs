@@ -50,6 +50,7 @@ use pdf_preview::{PDF_PAGE_W, PDF_THUMB_W, PdfShown};
 mod columns_row;
 mod compose_window;
 mod delete;
+mod forward_check;
 mod invite;
 mod keys;
 mod mail_file;
@@ -435,6 +436,10 @@ pub struct MailView {
     pictures: HashMap<String, (Arc<gpui::Image>, (f32, f32))>,
     /// Virus checks of the open message's pictures; only passed ones are drawn.
     picture_checks: picture_check::PictureChecks,
+    /// Virus checks of the attachments forwards carry along, by original mail.
+    forward_checks: forward_check::ForwardChecks,
+    /// The page pictures the web view was last given (see `sync_web`).
+    web_pictures: Vec<String>,
     /// PDF previews of the open message, by attachment index.
     pdfs: HashMap<(MessageId, usize), PdfView>,
     /// The PDF page that is shown big, over the window.
@@ -623,6 +628,8 @@ impl MailView {
             reading_shown: None,
             pictures: HashMap::new(),
             picture_checks: HashMap::new(),
+            forward_checks: HashMap::new(),
+            web_pictures: Vec::new(),
             pdfs: HashMap::new(),
             pdf_big: None,
             pdf_big_focus: cx.focus_handle(),
@@ -1021,6 +1028,7 @@ impl MailView {
             view.update(cx, |v, cx| v.set_popped(cx));
         }
         self.pending_focus = Some(view.read(cx).first_field(cx));
+        self.check_forwarded(&view, cx);
         self.compose = Some(view);
         cx.notify();
     }
@@ -3444,6 +3452,7 @@ impl Render for MailView {
         }
         self.use_colours(window, cx);
         // Pictures first: their checks decide what the web view may show.
+        self.sync_page_pictures();
         self.sync_pictures(cx);
         self.sync_web(window, cx);
         self.sync_pdfs(cx);

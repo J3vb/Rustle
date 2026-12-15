@@ -1,11 +1,15 @@
 //! A virus check for every picture before it is drawn: pictures sent inside a
 //! mail, previews of attached pictures, and web pictures, in the clean view and
 //! in the original look. A picture waits (its description shows) until the
-//! check is done; a flagged one, or one the scanner did not answer for, is
-//! never drawn. A flagged attached picture gets a red border on its chip.
+//! check is done; a flagged one is never drawn, and one the scanner did not
+//! answer for is checked again a little later. A flagged attached picture
+//! gets a red border on its chip.
 
 use super::*;
 use crate::scan::Verdict;
+
+/// How long a picture whose check did not finish waits before a new check.
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Where the check of one picture stands.
 #[derive(Clone, Debug, PartialEq)]
@@ -63,15 +67,23 @@ impl MailView {
             while let Ok((src, data, check)) = rx.recv().await {
                 let wanted = this.update(cx, |view, cx| {
                     // Only the check of these very bytes may answer for the picture.
-                    if let Some((mine, slot)) = view.picture_checks.get_mut(&src)
-                        && Arc::ptr_eq(mine, &data)
-                    {
-                        if let Check::Refused(Some(by)) = check {
-                            view.state.status = Status::Error(format!(
-                                "{by} says a picture in this mail is dangerous. Rustle does not show it."
-                            ));
+                    let mine = view.picture_checks.get(&src).is_some_and(|(d, _)| Arc::ptr_eq(d, &data));
+                    if mine {
+                        match check {
+                            Check::Refused(Some(by)) => {
+                                view.state.status = Status::Error(format!(
+                                    "{by} says a picture in this mail is dangerous. Rustle does not show it."
+                                ))
+                            }
+                            Check::Refused(None) => {
+                                view.state.status = Status::Error(
+                                    "Some pictures wait for the virus scanner, which is not answering. Rustle tries again shortly.".into(),
+                                );
+                                view.retry_picture_later(src.clone(), data.clone(), cx);
+                            }
+                            _ => {}
                         }
-                        *slot = check;
+                        view.picture_checks.insert(src, (data, check));
                         cx.notify();
                     }
                     // Another mail opened: the rest of this batch is not needed.
@@ -83,6 +95,25 @@ impl MailView {
                     break;
                 }
             }
+        })
+        .detach();
+    }
+
+    /// After a check that did not finish (the scanner was busy or slow), forget
+    /// it after a while, so the next frame checks the picture again.
+    pub(super) fn retry_picture_later(&mut self, src: String, data: Arc<Vec<u8>>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RETRY_AFTER).await;
+            let _ = this.update(cx, |view, cx| {
+                if view
+                    .picture_checks
+                    .get(&src)
+                    .is_some_and(|(d, c)| Arc::ptr_eq(d, &data) && *c == Check::Refused(None))
+                {
+                    view.picture_checks.remove(&src);
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }

@@ -73,17 +73,16 @@ impl MailView {
                     });
                     return;
                 }
-                set_sending(true, cx);
-                let cmd = (**cmd).clone();
-                match &cmd {
-                    Command::Send { draft, .. } if let Some(original) = draft.attachments_from => {
-                        self.send_after_virus_check(from.clone(), cmd.clone(), original, cx)
-                    }
-                    _ => {
-                        let cmd = self.with_undo_delay(cmd);
-                        self.engine.send(cmd)
-                    }
+                if let Command::Send { draft, .. } = &**cmd
+                    && let Some(original) = draft.attachments_from
+                    && let Some(why) = self.forward_not_cleared(original, cx)
+                {
+                    from.update(cx, |c, cx| c.set_error(why, cx));
+                    return;
                 }
+                set_sending(true, cx);
+                let cmd = self.with_undo_delay((**cmd).clone());
+                self.engine.send(cmd)
             }
             ComposeEvent::Close { kept } => {
                 if *kept {
@@ -96,66 +95,6 @@ impl MailView {
             ComposeEvent::DraftSaved => self.refresh_drafts(cx),
             ComposeEvent::PopOut => self.pop_out_compose(cx),
         }
-    }
-
-    /// A forward carries the original mail's attachments along: they get the same
-    /// virus check as a save, and a flagged one stops the send.
-    pub(super) fn send_after_virus_check(
-        &mut self,
-        from: Entity<ComposeView>,
-        cmd: Command,
-        original: MessageId,
-        cx: &mut Context<Self>,
-    ) {
-        let raw = match self.state.store().get_body(original) {
-            Ok(Some(raw)) => raw,
-            // Refused, not sent unchecked: the engine would download it and send
-            // attachments nobody checked. Opening the mail downloads it.
-            other => {
-                if let Err(e) = other {
-                    tracing::warn!(error = %e, "could not read the forwarded mail");
-                }
-                set_sending(false, cx);
-                from.update(cx, |c, cx| {
-                    c.set_error("The forwarded mail is not on this PC any more, so its attachments could not be checked. Open it once and try again.".into(), cx)
-                });
-                return;
-            }
-        };
-        let span = self.attachment_span("forward_check", original, None);
-        let task = crate::scan::on_own_thread(move || {
-            let _span = span.entered();
-            crate::scan::forwarded_in_time(raw)
-        });
-        cx.spawn(async move |this, cx| {
-            let checked = task.await.unwrap_or_else(|| Err("the virus check stopped".into()));
-            let _ = this.update(cx, |view, cx| match checked {
-                // Closed or discarded while the check ran: it must not go out.
-                Ok(_) if !view.still_sending(&from, cx) => {
-                    tracing::info!("forward closed during its virus check; not sent");
-                    set_sending(false, cx);
-                }
-                Ok(checked) => {
-                    if !checked {
-                        tracing::warn!("forwarded attachments not virus checked: no scanner answered");
-                    }
-                    let cmd = view.with_undo_delay(cmd);
-                    view.engine.send(cmd);
-                }
-                Err(why) => {
-                    set_sending(false, cx);
-                    from.update(cx, |c, cx| c.set_error(why, cx));
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// True while `compose` is still open (here or in its own window) and waits
-    /// for its send.
-    fn still_sending(&self, compose: &Entity<ComposeView>, cx: &App) -> bool {
-        let open = self.compose.as_ref() == Some(compose) || self.popped.iter().any(|p| &p.compose == compose);
-        open && compose.read(cx).busy
     }
 
     pub(super) fn close_compose_of(&mut self, compose: &Entity<ComposeView>, cx: &mut Context<Self>) {

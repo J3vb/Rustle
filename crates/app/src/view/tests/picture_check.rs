@@ -71,3 +71,28 @@ fn a_clean_picture_is_drawn_after_its_check(cx: &mut TestAppContext) {
     });
     assert!(cx.debug_bounds("attachment-preview-0").is_some());
 }
+
+/// Review finding: a check the scanner did not answer hid the picture for good.
+/// It is checked again a little later.
+#[gpui::test]
+fn a_picture_whose_check_did_not_finish_is_checked_again(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+    view.read_with(cx, |v, _| v.state.store().save_body(id, RAW_WITH_PHOTO).unwrap());
+    click(cx, "message-0");
+    let key = crate::state::attachment_key(0);
+    view.update(cx, |v, cx| {
+        let data = v.state.pictures[&key].data.clone();
+        v.picture_checks.insert(key.clone(), (data.clone(), Check::Refused(None)));
+        v.pictures.clear();
+        v.retry_picture_later(key.clone(), data, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(!v.picture_allowed(&key), "not before the wait"));
+    cx.executor().advance_clock(std::time::Duration::from_secs(11));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.picture_allowed(&key), "checked again");
+        assert!(v.pictures.contains_key(&key), "and drawn");
+    });
+}

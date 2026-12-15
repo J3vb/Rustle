@@ -207,9 +207,18 @@ pub fn whole_mail_in_time(raw: Vec<u8>) -> anyhow::Result<(Vec<u8>, bool)> {
     Ok((raw, checked))
 }
 
-/// Check a mail whose attachments go along with a forward. The error says why
-/// the mail was not sent.
-pub fn forwarded_in_time(raw: Vec<u8>) -> Result<bool, String> {
+/// Why a forward's attachments may not go out.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Refusal {
+    /// The scanner flagged one; the text says which and who.
+    Flagged(String),
+    /// The check did not finish; trying again may help.
+    NotChecked(String),
+}
+
+/// Check a mail whose attachments go along with a forward. Ok(false) when no
+/// scanner answered (allowed, as for a save).
+pub fn forwarded_in_time(raw: Vec<u8>) -> Result<bool, Refusal> {
     let len = raw.len();
     let (_, verdict) = in_time(
         move || {
@@ -220,9 +229,13 @@ pub fn forwarded_in_time(raw: Vec<u8>) -> Result<bool, String> {
         None,
     )
     .map_err(|e| {
-        format!("The forwarded attachments could not be checked for viruses ({e}). Rustle did not send this mail.")
+        Refusal::NotChecked(format!(
+            "The forwarded attachments could not be checked for viruses ({e}). Press Send to try again."
+        ))
     })?;
-    verdict.map_err(|f| format!("{} says \"{}\" is dangerous. Rustle did not send this mail.", f.by, f.name))
+    verdict.map_err(|f| {
+        Refusal::Flagged(format!("{} says \"{}\" is dangerous. Rustle will not send it along.", f.by, f.name))
+    })
 }
 
 /// Run blocking work (a save with its virus check) on a thread of its own, so a
