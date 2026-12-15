@@ -54,3 +54,27 @@ fn a_folder_key_empties_the_search_box(cx: &mut TestAppContext) {
         assert!(v.state.search.is_none());
     });
 }
+
+/// All inboxes is no folder: after a restart it opens again, not the folder from before it.
+#[gpui::test]
+fn all_inboxes_opens_again_after_a_restart(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("layout.json");
+    let (_view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
+    click(cx, "folder-Sent");
+    click(cx, "all-inboxes");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(Layout::load(&file).all_inboxes);
+
+    let (link, _rec) = EngineLink::recording();
+    let again = cx.update(|_, cx| {
+        cx.new(|cx| {
+            let mut v =
+                MailView::new(store_with_folder_tree(), link, LogBuffer::new(50), LayoutFile(Some(file.clone())), cx);
+            v.open_last_folder();
+            v
+        })
+    });
+    again.read_with(cx, |v, _| assert!(v.state.all_inboxes));
+}

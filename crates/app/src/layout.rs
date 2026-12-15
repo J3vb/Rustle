@@ -31,6 +31,8 @@ pub struct Layout {
     pub window: Option<WindowPlace>,
     /// The folder that was open, so it opens again at the next start.
     pub last_folder: Option<FolderKey>,
+    /// "All inboxes" was open (it is no folder of one account).
+    pub all_inboxes: bool,
 }
 
 /// A folder by account address and path: folder ids change when the local database is new.
@@ -51,6 +53,7 @@ impl Default for Layout {
             order: Order::default(),
             window: None,
             last_folder: None,
+            all_inboxes: false,
         }
     }
 }

@@ -1975,7 +1975,10 @@ impl MailState {
         let closed = self.close_all_inboxes_if_gone();
         let mut now = self.inbox_ids();
         now.sort_by_key(|f| f.0);
-        self.labels = self.account_labels();
+        if self.all_inboxes {
+            // Folder ids can be new after a refresh; only All inboxes shows the labels.
+            self.labels = self.account_labels();
+        }
         if closed || (self.all_inboxes && self.search.is_none() && now != inboxes_before) {
             self.reload_messages();
         }
