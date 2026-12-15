@@ -319,7 +319,15 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE accounts ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]';
     "#,
-    // 24: web calendars the user subscribed to (an .ics link). Read-only; for
+    // 24: how the window was arranged, where that names mail addresses or folders
+    // (closed folders, own order, the folder that was open), so it is encrypted too.
+    r#"
+    CREATE TABLE ui_state (
+        name  TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    "#,
+    // 25: web calendars the user subscribed to (an .ics link). Read-only; for
     // them `ctag` holds when the feed was last downloaded (unix seconds).
     r#"
     ALTER TABLE calendars ADD COLUMN source TEXT NOT NULL DEFAULT 'dav';

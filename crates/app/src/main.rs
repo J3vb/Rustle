@@ -21,6 +21,7 @@ mod editing;
 mod event_draft;
 mod event_form;
 mod folder_dialog;
+mod folder_prefs;
 mod icons;
 mod input;
 mod installer;
@@ -298,7 +299,8 @@ fn open_main(
     }
     let engine = Engine::start(engine_cfg);
     engine.send(Command::SyncAll);
-    let layout_file = LayoutFile(Some(paths.config_dir.join("layout.json")));
+    // Demo mode remembers nothing: its made-up mail must not touch the real layout.
+    let layout_file = LayoutFile((!demo).then(|| paths.config_dir.join("layout.json")));
     let web_maker = web_maker(paths.data_dir.join("webview"));
     // Only where the key is kept, never the key itself: the lock handler outlives the window.
     let slot = security.as_ref().map(|s| s.slot.clone());
@@ -331,7 +333,7 @@ fn open_main(
         window.on_window_should_close(cx, move |_, cx| {
             // Not while a web view is being made: then the window closes right after.
             main.update(cx, |view, cx| {
-                view.save_layout_now();
+                view.save_before_closing();
                 // A delete that still waits for an undo goes to the server before the window is gone.
                 view.send_held_delete();
                 view.close_readers(cx);
