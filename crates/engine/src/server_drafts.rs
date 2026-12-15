@@ -3,11 +3,13 @@
 //! `<token@rustle.invalid>` (and `X-Rustle-Draft: <token>`); a newer copy replaces
 //! the old one, and sending or discarding removes it.
 
-use rustle_domain::{AccountId, FolderRole, OutgoingDraft};
-use tracing::{Instrument, debug, info, info_span};
+use std::sync::Arc;
 
-use crate::EngineError;
+use rustle_domain::{AccountId, FolderRole, OutgoingDraft};
+use tracing::{Instrument, debug, info, info_span, warn};
+
 use crate::actions::{MAX_ATTACHMENTS, SessionPool, read_files};
+use crate::{Engine, EngineError};
 
 /// Tokens are made by Rustle itself; anything else never reaches an IMAP command.
 pub fn valid_token(token: &str) -> bool {
@@ -112,6 +114,28 @@ impl SessionPool {
         }
         .instrument(span)
         .await
+    }
+}
+
+impl Engine {
+    /// [`crate::Command::SaveDraftOnServer`]: in the background, then a sync shows the copy.
+    pub(crate) fn keep_draft(self: Arc<Self>, account: AccountId, draft: OutgoingDraft, token: String) {
+        tokio::spawn(async move {
+            match self.pool.save_draft_on_server(account, draft, token).await {
+                Ok(()) => self.spawn_sync(account),
+                Err(e) => warn!(%account, error = %e, "could not keep the draft on the server"),
+            }
+        });
+    }
+
+    /// [`crate::Command::DeleteDraftOnServer`]: in the background, then a sync.
+    pub(crate) fn drop_draft(self: Arc<Self>, account: AccountId, token: String) {
+        tokio::spawn(async move {
+            match self.pool.delete_draft_on_server(account, token).await {
+                Ok(()) => self.spawn_sync(account),
+                Err(e) => warn!(%account, error = %e, "could not remove the draft from the server"),
+            }
+        });
     }
 }
 

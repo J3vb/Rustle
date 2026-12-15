@@ -644,24 +644,8 @@ impl Engine {
                     });
                 }
                 Command::SendOutbox => self.outbox_wake.notify_one(),
-                Command::SaveDraftOnServer { account, draft, token } => {
-                    let me = self.clone();
-                    tokio::spawn(async move {
-                        match me.pool.save_draft_on_server(account, *draft, token).await {
-                            Ok(()) => me.spawn_sync(account),
-                            Err(e) => warn!(%account, error = %e, "could not keep the draft on the server"),
-                        }
-                    });
-                }
-                Command::DeleteDraftOnServer { account, token } => {
-                    let me = self.clone();
-                    tokio::spawn(async move {
-                        match me.pool.delete_draft_on_server(account, token).await {
-                            Ok(()) => me.spawn_sync(account),
-                            Err(e) => warn!(%account, error = %e, "could not remove the draft from the server"),
-                        }
-                    });
-                }
+                Command::SaveDraftOnServer { account, draft, token } => self.clone().keep_draft(account, *draft, token),
+                Command::DeleteDraftOnServer { account, token } => self.clone().drop_draft(account, token),
                 Command::Move { messages, to } => {
                     let account = self.cfg.store.folder(to).map(|f| f.account_id).ok();
                     let me = self.clone();
@@ -1078,7 +1062,7 @@ impl Engine {
         self.outlook_calendar_at.lock().unwrap().remove(&account);
     }
 
-    fn spawn_sync(self: Arc<Self>, account: AccountId) {
+    pub(crate) fn spawn_sync(self: Arc<Self>, account: AccountId) {
         if !self.running.lock().unwrap().insert(account) {
             debug!(%account, "sync already running, skipped");
             return;
