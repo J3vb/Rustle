@@ -103,7 +103,7 @@ An event that has a reminder (set in Google Calendar, Outlook, your phone or any
 
 ## Invitations
 
-A mail with a meeting invitation shows a card above the text: who invites you, to what, when (in your own time zone) and where. **Accept**, **Maybe** and **Decline** send your answer to the organizer by mail, in the form calendar programs understand, so it shows up in their Outlook, Google Calendar or other calendar. The card remembers your answer (a check mark on the button); press another button to change it. If the organizer changes the meeting, the card asks again. A cancellation and somebody's answer to your own invitation get a card too, without buttons. When the meeting is in one of your calendars, the card has a link to that day. Rustle does not put the meeting in your calendar itself and does not change your answer there: Gmail, Outlook and most other servers add an invitation to your calendar on their own.
+A mail with a meeting invitation shows a card above the text: who invites you, to what, when (in your own time zone) and where. **Accept**, **Maybe** and **Decline** send your answer to the organizer by mail, in the form calendar programs understand, so it shows up in their Outlook, Google Calendar or other calendar. The card shows the organizer's address: that is where your answer goes. When the mail came from someone else than the organizer, the card warns you, and a press on an answer first asks **Send anyway** or **Don't send** (anyone can write any organizer into an invitation). The card remembers your answer (a check mark on the button); press another button to change it. If the organizer changes the meeting, the card asks again. A cancellation and somebody's answer to your own invitation get a card too, without buttons. When the meeting is in one of your calendars, the card has a link to that day. Rustle does not put the meeting in your calendar itself and does not change your answer there: Gmail, Outlook and most other servers add an invitation to your calendar on their own.
 
 ## Contacts
 
@@ -244,6 +244,7 @@ The settings are on one page, in five groups: **Reading**, **Mail**, **Calendar*
 - **New mail**: show a notification or not.
 - **Message list**: one row per conversation (the standard) or one row per mail.
 - **Mail look**: original look (the standard) or clean view, for mail that was made as a web page. Every mail also has its own switch.
+- **Mail colours**: **Dark** turns the original look of a mail dark too, so a white mail does not light up your screen. Pictures keep their own colours. Off by default; with the light colours it does nothing.
 - **Pictures from the web**: ask first (the standard) or always show. **Forget trusted senders** empties the list of senders you chose "Always show" for.
 - **Unlock password**: set, change or remove the password Rustle asks for at start (see below).
 - **Lock when away** (only with an unlock password): after how long without keyboard or mouse Rustle locks itself, whether it also locks when Windows locks or the PC sleeps, and **Lock now**.
