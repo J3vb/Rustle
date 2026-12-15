@@ -10,6 +10,8 @@ use rustle_engine::fake::FakeBackend;
 use rustle_engine::{Command, Engine, EngineConfig, Event, SyncOptions, SyncReport, sync_account};
 use rustle_storage::Store;
 
+#[path = "sync_regression/flag_queue.rs"]
+mod flag_queue;
 #[path = "sync_regression/flags.rs"]
 mod flags;
 #[path = "sync_regression/pool.rs"]
@@ -2332,6 +2334,8 @@ mod search;
 
 // ---- Pictures in mail ----
 
+#[path = "sync_regression/leaving.rs"]
+mod leaving;
 #[path = "sync_regression/pictures.rs"]
 mod pictures;
 #[path = "sync_regression/unsubscribe.rs"]
