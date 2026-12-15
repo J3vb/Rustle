@@ -60,6 +60,8 @@ pub fn scan(bytes: &[u8], name: &str) -> Verdict {
     };
     match &verdict {
         Verdict::Flagged { by } => warn!(by, bytes = bytes.len(), "attachment flagged as dangerous"),
+        // On Windows a check that does not run is a problem worth seeing in the log.
+        Verdict::NotScanned(reason) if cfg!(windows) => warn!(%reason, "attachment not virus checked"),
         Verdict::NotScanned(reason) => info!(%reason, "attachment not virus checked"),
         Verdict::Clean => {}
     }
@@ -74,6 +76,16 @@ pub fn refuse_if_flagged(bytes: &[u8], name: &str) -> Result<(), Flagged> {
     }
 }
 
+/// Check every attachment of a whole mail, before the mail is written to disk.
+pub fn refuse_if_any_attachment_flagged(raw: &[u8]) -> Result<(), Flagged> {
+    for att in rustle_protocol::mime::parse_body(raw).attachments {
+        if let Some(bytes) = rustle_protocol::mime::attachment_bytes(raw, att.index) {
+            refuse_if_flagged(&bytes, &att.filename)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn platform_scan(bytes: &[u8], name: &str) -> Verdict {
     use windows::Win32::System::Antimalware::{
@@ -84,6 +96,9 @@ fn platform_scan(bytes: &[u8], name: &str) -> Verdict {
 
     let Ok(len) = u32::try_from(bytes.len()) else { return Verdict::NotScanned("too big for the scanner".into()) };
     let content_name = HSTRING::from(crate::attachments::safe_file_name(name));
+    // AMSI talks to the scanner through COM, and Rustle's worker threads never set
+    // COM up. A thread that already has it (in another mode) is fine as it is.
+    let _com = Com::init();
     // SAFETY: the context is opened and closed here; the buffer and name outlive the scan.
     unsafe {
         let ctx = match AmsiInitialize(w!("Rustle")) {
@@ -99,6 +114,29 @@ fn platform_scan(bytes: &[u8], name: &str) -> Verdict {
             }
             Ok(_) => Verdict::Clean,
             Err(e) => Verdict::NotScanned(format!("the scanner gave an error ({e})")),
+        }
+    }
+}
+
+/// COM for this thread, for as long as it lives; undone only if this set it up.
+#[cfg(windows)]
+struct Com(bool);
+
+#[cfg(windows)]
+impl Com {
+    fn init() -> Com {
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        // SAFETY: balanced by CoUninitialize in drop when it succeeded.
+        Com(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: matches the successful CoInitializeEx on this thread.
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
         }
     }
 }
@@ -132,6 +170,17 @@ pub mod tests {
         if cfg!(not(windows)) {
             assert!(matches!(v, Verdict::NotScanned(_)));
         }
+    }
+
+    /// Review finding: "Save as .eml" wrote a mail with a flagged attachment to disk.
+    #[test]
+    fn a_whole_mail_with_a_flagged_attachment_is_refused() {
+        let mut raw = b"From: a@b.c\r\nSubject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: application/pdf; name=\"x.pdf\"\r\nContent-Disposition: attachment; filename=\"x.pdf\"\r\n\r\n".to_vec();
+        let clean = [raw.clone(), b"%PDF-1.4\r\n--b--\r\n".to_vec()].concat();
+        assert!(refuse_if_any_attachment_flagged(&clean).is_ok());
+        raw.extend(eicar());
+        raw.extend_from_slice(b"\r\n--b--\r\n");
+        assert_eq!(refuse_if_any_attachment_flagged(&raw).unwrap_err().name, "x.pdf");
     }
 
     #[test]

@@ -248,4 +248,36 @@ fn a_flagged_pdf_shows_a_warning_instead_of_pages(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("pdf-0-page-0").is_none(), "nothing is drawn");
     assert!(cx.debug_bounds("open-pdf-0").is_none(), "no button to open it");
     view.read_with(cx, |v, _| assert!(matches!(v.pdfs.get(&(id, 0)), Some(PdfView::Flagged(_)))));
+
+    // Its chip is refused straight away, before anything is saved.
+    click(cx, "attachment-0");
+    view.read_with(cx, |v, _| {
+        assert!(
+            matches!(&v.state.status, Status::Error(m) if m.contains("\"invoice.pdf\" is dangerous")),
+            "{:?}",
+            v.state.status
+        )
+    });
+}
+
+/// Review finding: with a page left out, the note named pages that were not shown.
+#[test]
+fn the_note_names_the_pages_that_are_shown() {
+    let shown = |numbers: &[usize]| -> Vec<PdfShown> {
+        numbers
+            .iter()
+            .map(|&number| PdfShown {
+                image: Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, Vec::new())),
+                width: 640.,
+                height: 900.,
+                number,
+            })
+            .collect()
+    };
+    use super::pdf_preview::pages_shown;
+    assert_eq!(pages_shown(&shown(&[1, 2]), 2), None, "all pages");
+    assert_eq!(pages_shown(&shown(&[1, 2, 3, 4, 5]), 9).as_deref(), Some("Pages 1–5"));
+    assert_eq!(pages_shown(&shown(&[2, 3, 4, 5, 6]), 7).as_deref(), Some("Pages 2, 3, 4, 5 and 6"));
+    assert_eq!(pages_shown(&shown(&[1, 3]), 3).as_deref(), Some("Pages 1 and 3"));
+    assert_eq!(pages_shown(&shown(&[2]), 2).as_deref(), Some("Page 2"));
 }

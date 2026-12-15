@@ -87,14 +87,14 @@ impl std::fmt::Display for RunError {
 }
 
 /// Draw a PDF in a helper process: Rustle's own exe with [`WORKER_ARG`]. Blocks;
-/// call it from a thread of its own. Setting `cancel` stops the wait and the helper.
-pub fn preview_isolated(data: Vec<u8>, width: f32, cancel: &AtomicBool) -> Result<PdfPreview, String> {
+/// call it from a thread of its own, holding a [`Turn`]. Setting `cancel` stops
+/// the helper.
+pub fn preview_isolated(data: Vec<u8>, width: f32, _turn: &Turn, cancel: &AtomicBool) -> Result<PdfPreview, String> {
     let _span = info_span!("pdf_helper", bytes = data.len()).entered();
     let exe = std::env::current_exe().map_err(|e| format!("could not find Rustle itself ({e})"))?;
     let mut cmd = Command::new(exe);
     cmd.arg(WORKER_ARG);
-    let Some(_turn) = Gate::enter(cancel) else { return Err(RunError::Cancelled.to_string()) };
-    let out = run(cmd, wire::encode_request(width, &data), TIME_LIMIT, MAX_REPLY, cancel).map_err(|e| {
+    let out = run(cmd, wire::encode_request(width, data), TIME_LIMIT, MAX_REPLY, cancel).map_err(|e| {
         if e != RunError::Cancelled {
             warn!(error = %e, "PDF helper failed");
         }
@@ -203,15 +203,16 @@ impl Drop for Stopper {
     }
 }
 
-/// Lets [`AT_ONCE`] helpers run at a time; the rest wait their turn.
-struct Gate;
+/// A turn to work on a PDF. Only [`AT_ONCE`] exist at a time, so a mail with many
+/// big PDFs holds at most that many in memory; the rest wait before loading theirs.
+pub struct Turn;
 
 static RUNNING: Mutex<usize> = Mutex::new(0);
 static FREED: Condvar = Condvar::new();
 
-impl Gate {
+impl Turn {
     /// Wait for a turn. None when `cancel` is set while waiting.
-    fn enter(cancel: &AtomicBool) -> Option<Gate> {
+    pub fn enter(cancel: &AtomicBool) -> Option<Turn> {
         let mut n = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         while *n >= AT_ONCE {
             if cancel.load(Ordering::Relaxed) {
@@ -223,11 +224,11 @@ impl Gate {
             return None;
         }
         *n += 1;
-        Some(Gate)
+        Some(Turn)
     }
 }
 
-impl Drop for Gate {
+impl Drop for Turn {
     fn drop(&mut self) {
         *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
         FREED.notify_one();
@@ -311,7 +312,7 @@ mod tests {
     #[test]
     fn a_cancelled_wait_for_a_turn_gives_up() {
         let flag = AtomicBool::new(true);
-        assert!(Gate::enter(&flag).is_none());
+        assert!(Turn::enter(&flag).is_none());
     }
 
     #[test]

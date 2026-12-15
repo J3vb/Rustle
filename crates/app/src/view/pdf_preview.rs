@@ -61,21 +61,29 @@ impl MailView {
             let index = att.index;
             let name = att.filename.clone();
             let span = self.attachment_span("pdf_preview", id, index);
-            let task = cx.background_spawn(tracing::Instrument::instrument(
-                async move {
+            let job = move || {
+                // Wait for a turn before loading: a mail with many big PDFs then holds
+                // only a few of them in memory at once.
+                let Some(turn) = crate::pdf::worker::Turn::enter(&flag) else {
+                    return Err(Drawn::Failed("the preview was no longer needed".into()));
+                };
+                let data = {
                     let raw = store.get_body(id).map_err(|e| Drawn::Failed(e.to_string()))?;
                     let raw = raw.ok_or_else(|| Drawn::Failed("message is not downloaded".into()))?;
-                    let data = rustle_protocol::mime::attachment_bytes(&raw, index)
-                        .ok_or_else(|| Drawn::Failed("attachment not found".into()))?;
-                    if let crate::scan::Verdict::Flagged { by } = crate::scan::scan(&data, &name) {
-                        return Err(Drawn::Flagged(by));
-                    }
-                    crate::pdf::preview(data, PDF_PAGE_W, flag).await.map_err(Drawn::Failed)
-                },
-                span,
-            ));
+                    rustle_protocol::mime::attachment_bytes(&raw, index)
+                        .ok_or_else(|| Drawn::Failed("attachment not found".into()))?
+                };
+                if let crate::scan::Verdict::Flagged { by } = crate::scan::scan(&data, &name) {
+                    return Err(Drawn::Flagged(by));
+                }
+                crate::pdf::preview(data, PDF_PAGE_W, &turn, &flag).map_err(Drawn::Failed)
+            };
+            let task = {
+                let _span = span.enter();
+                crate::pdf::off_thread(job)
+            };
             cx.spawn(async move |this, cx| {
-                let result = task.await;
+                let result = task.await.unwrap_or_else(|| Err(Drawn::Failed("the preview stopped".into())));
                 let _ = this.update(cx, |view, cx| {
                     // Only the run that is still wanted may fill the slot: a stopped one
                     // from an earlier visit to this mail must not replace a new one.
@@ -127,11 +135,8 @@ impl MailView {
             PdfView::Loading(_) => "Drawing preview…".to_string(),
             PdfView::Failed(e) => format!("No preview: {e}"),
             PdfView::Flagged(_) => unreachable!("shown as a warning above"),
-            PdfView::Ready { pages, total } if *total > pages.last().map_or(0, |p| p.number) => {
-                format!(
-                    "Pages 1–{} of {total}. Click a page to see it bigger; open the file to see the rest.",
-                    pages.last().map_or(0, |p| p.number)
-                )
+            PdfView::Ready { pages, total } if let Some(which) = pages_shown(pages, *total) => {
+                format!("{which} of {total}. Click a page to see it bigger; open the file to see the rest.")
             }
             PdfView::Ready { total, .. } => {
                 if *total == 1 {
@@ -218,6 +223,20 @@ fn flagged_warning(ix: usize, filename: &str, by: &str) -> gpui::AnyElement {
 }
 
 impl MailView {
+    /// When the virus check already flagged this attachment, say so and return true.
+    pub(super) fn refuse_if_flagged(
+        &mut self,
+        message: MessageId,
+        att: &AttachmentInfo,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(PdfView::Flagged(by)) = self.pdfs.get(&(message, att.index)) else { return false };
+        let refused = crate::scan::Flagged { name: crate::attachments::display_name(&att.filename), by };
+        self.state.status = Status::Error(refused.to_string());
+        cx.notify();
+        true
+    }
+
     /// A span for work on attachment `index` of `message`, with its account and folder.
     pub(super) fn attachment_span(&self, name: &'static str, message: MessageId, index: usize) -> tracing::Span {
         let folder = self.state.messages.iter().find(|m| m.id == message).map(|m| m.folder_id);
@@ -231,4 +250,23 @@ impl MailView {
             index
         )
     }
+}
+
+/// Which pages of `total` are drawn, as "Pages 1–5" or "Pages 2, 3 and 5"; None
+/// when all of them are.
+pub(super) fn pages_shown(pages: &[PdfShown], total: usize) -> Option<String> {
+    let numbers: Vec<usize> = pages.iter().map(|p| p.number).collect();
+    if numbers.len() == total && numbers.iter().enumerate().all(|(i, n)| *n == i + 1) {
+        return None;
+    }
+    let from_one = numbers.iter().enumerate().all(|(i, n)| *n == i + 1);
+    Some(match numbers.as_slice() {
+        [] => "No pages".to_string(),
+        [one] => format!("Page {one}"),
+        [.., last] if from_one => format!("Pages 1–{last}"),
+        [first @ .., last] => {
+            let first: Vec<String> = first.iter().map(|n| n.to_string()).collect();
+            format!("Pages {} and {last}", first.join(", "))
+        }
+    })
 }

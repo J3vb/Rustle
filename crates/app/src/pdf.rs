@@ -12,6 +12,8 @@ use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
+use std::sync::atomic::AtomicBool;
+
 use tracing::{debug, warn};
 
 /// Pages drawn in the reading pane. The rest are one click away in the PDF app.
@@ -43,26 +45,26 @@ pub struct PdfPreview {
     pub total_pages: usize,
 }
 
-/// Draw a PDF for the reading pane. The real app runs the helper process from a
-/// thread of its own, so waiting for it never holds up Rustle's other background
-/// work; setting `cancel` stops it. Tests draw in place, because the test program
-/// cannot act as the helper.
-pub fn preview(
-    data: Vec<u8>,
-    width: f32,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> impl Future<Output = Result<PdfPreview, String>> {
+/// Run `job` on a thread of its own, so that waiting for a turn or for the helper
+/// never holds up Rustle's shared background threads. Tests run it in place.
+pub fn off_thread<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> impl Future<Output = Option<T>> {
     let (tx, rx) = async_channel::bounded(1);
     if cfg!(test) {
-        let _ = tx.try_send(render_preview(data, width));
+        let _ = tx.try_send(job());
     } else {
         let span = tracing::Span::current();
         std::thread::spawn(move || {
             let _span = span.entered();
-            let _ = tx.send_blocking(worker::preview_isolated(data, width, &cancel));
+            let _ = tx.send_blocking(job());
         });
     }
-    async move { rx.recv().await.unwrap_or_else(|_| Err("the preview stopped".into())) }
+    async move { rx.recv().await.ok() }
+}
+
+/// Draw a PDF for the reading pane: in the helper process, or in place in tests,
+/// because the test program cannot act as the helper.
+pub fn preview(data: Vec<u8>, width: f32, turn: &worker::Turn, cancel: &AtomicBool) -> Result<PdfPreview, String> {
+    if cfg!(test) { render_preview(data, width) } else { worker::preview_isolated(data, width, turn, cancel) }
 }
 
 /// Draw the first pages of a PDF, each `width` pixels wide on screen. Pages are

@@ -134,7 +134,12 @@ impl MailView {
         cx.spawn(async move |this, cx| {
             let result = match chosen.await {
                 Ok(Ok(Some(path))) => {
-                    cx.background_spawn(async move { std::fs::write(&path, &raw).map(|()| path) }).await
+                    cx.background_spawn(async move {
+                        // A flagged attachment must not reach the disk inside the mail either.
+                        crate::scan::refuse_if_any_attachment_flagged(&raw).map_err(std::io::Error::other)?;
+                        std::fs::write(&path, &raw).map(|()| path)
+                    })
+                    .await
                 }
                 Ok(Ok(None)) | Err(_) => return,
                 Ok(Err(e)) => Err(std::io::Error::other(e)),

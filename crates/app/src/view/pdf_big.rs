@@ -99,10 +99,9 @@ impl MailView {
         let BodyView::Ready(id, body) = &self.state.body else { return None };
         let att = body.attachments.iter().find(|a| a.index == big.attachment)?.clone();
         let id = *id;
-        let place = if *total > pages.len() {
-            format!("Page {} of {total} (the first {} are shown here)", page.number, pages.len())
-        } else {
-            format!("Page {} of {total}", page.number)
+        let place = match super::pdf_preview::pages_shown(pages, *total) {
+            Some(which) => format!("Page {} of {total} ({} shown here)", page.number, which.to_lowercase()),
+            None => format!("Page {} of {total}", page.number),
         };
         let (width, height) = fitted_page(page.width, page.height, window_w);
         let bar = div()

@@ -7,12 +7,10 @@ const MAGIC: &[u8; 5] = b"RPDF1";
 /// The longest reason text a failed helper may send back.
 const MAX_REASON: usize = 300;
 
-/// The request: the width to draw at, then the PDF itself.
-pub fn encode_request(width: f32, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + data.len());
-    out.extend_from_slice(&width.to_le_bytes());
-    out.extend_from_slice(data);
-    out
+/// The request: the width to draw at, then the PDF itself (moved, not copied).
+pub fn encode_request(width: f32, mut data: Vec<u8>) -> Vec<u8> {
+    data.splice(0..0, width.to_le_bytes());
+    data
 }
 
 pub fn decode_request(mut bytes: Vec<u8>) -> Result<(f32, Vec<u8>), String> {
@@ -157,9 +155,9 @@ mod tests {
 
     #[test]
     fn a_request_goes_through() {
-        let (w, data) = decode_request(encode_request(640.0, b"%PDF")).unwrap();
+        let (w, data) = decode_request(encode_request(640.0, b"%PDF".to_vec())).unwrap();
         assert_eq!((w, data.as_slice()), (640.0, &b"%PDF"[..]));
-        assert!(decode_request(encode_request(f32::NAN, b"x")).is_err());
+        assert!(decode_request(encode_request(f32::NAN, b"x".to_vec())).is_err());
         assert!(decode_request(vec![1, 2]).is_err());
     }
 

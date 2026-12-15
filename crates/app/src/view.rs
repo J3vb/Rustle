@@ -46,7 +46,7 @@ use crate::theme::{Theme, scaled};
 mod actions;
 use pdf_preview::PdfView;
 #[cfg(test)]
-use pdf_preview::{PDF_PAGE_W, PDF_THUMB_W};
+use pdf_preview::{PDF_PAGE_W, PDF_THUMB_W, PdfShown};
 mod columns_row;
 mod compose_window;
 mod invite;
@@ -1877,6 +1877,9 @@ impl MailView {
     /// Save an attachment to Downloads and open it with its default app, off the UI thread.
     /// Programs and scripts are saved but never opened.
     fn open_attachment(&mut self, message: MessageId, att: AttachmentInfo, cx: &mut Context<Self>) {
+        if self.refuse_if_flagged(message, &att, cx) {
+            return;
+        }
         let Some(dir) = crate::attachments::download_dir() else {
             self.state.status = Status::Error("no Downloads folder found".into());
             cx.notify();
@@ -1917,6 +1920,9 @@ impl MailView {
 
     /// Ask where to save an attachment, then write it there. The file is not opened.
     fn save_attachment_as(&mut self, message: MessageId, att: AttachmentInfo, cx: &mut Context<Self>) {
+        if self.refuse_if_flagged(message, &att, cx) {
+            return;
+        }
         let dir = crate::attachments::download_dir().unwrap_or_default();
         let name = crate::attachments::safe_file_name(&att.filename);
         let chosen = cx.prompt_for_new_path(&dir, Some(&name));
@@ -2665,6 +2671,7 @@ impl MailView {
                 let a = att.clone();
                 let save_as = att.clone();
                 let ix = att.index;
+                let flagged = matches!(self.pdfs.get(&(id, ix)), Some(PdfView::Flagged(_)));
                 chips = chips.child(
                     div()
                         .id(("attachment", att.index))
@@ -2679,7 +2686,7 @@ impl MailView {
                         .px_2()
                         .rounded(px(3.))
                         .border_1()
-                        .border_color(Theme::border())
+                        .border_color(if flagged { Theme::error() } else { Theme::border() })
                         .bg(Theme::sidebar())
                         .cursor_pointer()
                         .hover(|s| s.bg(Theme::hover()))
