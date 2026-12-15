@@ -34,6 +34,12 @@ pub enum Icon {
     Clock,
     More,
     Columns,
+    Sync,
+    Activity,
+    WinMinimize,
+    WinMaximize,
+    WinRestore,
+    WinClose,
 }
 
 macro_rules! drawing {
@@ -117,6 +123,21 @@ impl Icon {
             Icon::Columns => {
                 drawing!("1.8", r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 4v16"/>"#)
             }
+            Icon::Sync => drawing!(
+                "1.7",
+                r#"<path d="M20 12a8 8 0 0 1-14 5.3M4 12a8 8 0 0 1 14-5.3"/><path d="M18.5 3v4h-4M5.5 21v-4h4"/>"#
+            ),
+            Icon::Activity => drawing!("1.7", r#"<path d="M2.5 12h4.5l3-7 4.5 14 3-7h4"/>"#),
+            // The window buttons: thin lines like the ones Windows draws itself.
+            Icon::WinMinimize => drawing!("1.6", r#"<path d="M4 12h16"/>"#),
+            Icon::WinMaximize => drawing!("1.6", r#"<rect x="4" y="4" width="16" height="16" rx="1"/>"#),
+            Icon::WinRestore => {
+                drawing!(
+                    "1.6",
+                    r#"<rect x="4" y="8" width="12" height="12" rx="1"/><path d="M8 8V5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-3"/>"#
+                )
+            }
+            Icon::WinClose => drawing!("1.6", r#"<path d="M4.5 4.5l15 15M19.5 4.5l-15 15"/>"#),
         }
     }
 
@@ -164,7 +185,7 @@ pub fn chevron(open: bool, color: Hsla) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 25] = [
+    const ALL: [Icon; 31] = [
         Icon::Chevron,
         Icon::Envelope,
         Icon::Inbox,
@@ -190,6 +211,12 @@ mod tests {
         Icon::Clock,
         Icon::More,
         Icon::Columns,
+        Icon::Sync,
+        Icon::Activity,
+        Icon::WinMinimize,
+        Icon::WinMaximize,
+        Icon::WinRestore,
+        Icon::WinClose,
     ];
 
     #[test]

@@ -64,6 +64,7 @@ mod reminders;
 mod safe_link;
 mod sidebar;
 mod snooze;
+mod top_bar;
 mod undo_send;
 mod unsubscribe;
 mod web;
@@ -72,6 +73,7 @@ mod zoom;
 
 pub use away::Locked;
 use message_row::{MEMBER_STEP, message_row};
+pub use top_bar::OWN_TITLE_BAR;
 pub use web::WebMaker;
 
 actions!(
@@ -170,7 +172,6 @@ enum MenuItem {
     StepFolder(FolderId, isize),
     StepAccount(AccountId, isize),
 }
-const TITLE_BAR_H: f32 = 36.0;
 const STATUS_BAR_H: f32 = 24.0;
 /// The window's title: the unread mail of all inboxes comes first, so it also shows on a narrow taskbar button.
 pub fn window_title(unread: u32) -> String {
@@ -421,6 +422,8 @@ pub struct MailView {
     outbox: Vec<rustle_domain::OutboxItem>,
     /// The reading pane shows the outbox.
     show_outbox: bool,
+    /// Rustle draws the title bar and the window buttons itself (Windows).
+    own_title_bar: bool,
     undo_send: Option<undo_send::UndoSend>,
     confirm_outbox_delete: Option<rustle_domain::OutboxId>,
     /// Text marked with the mouse in the open message.
@@ -559,7 +562,7 @@ impl MailView {
             Self::follow_main_lock(cx);
         }
         let layout = layout_file.0.as_deref().map(Layout::load).unwrap_or_default();
-        let search = cx.new(|cx| TextInput::new("Search all mail   Ctrl E", 0, cx).named("Search all mail"));
+        let search = cx.new(|cx| TextInput::new("Search all mail", 0, cx).named("Search all mail"));
         let (quick_text, quick_sub) = quick_filter::text_box(cx);
         let search_sub = cx.subscribe(&search, |this: &mut Self, input, _: &Changed, cx| {
             let query = input.read(cx).text().to_string();
@@ -633,6 +636,7 @@ impl MailView {
             confirm_draft_delete: None,
             outbox: store.outbox_list().unwrap_or_default(),
             show_outbox: false,
+            own_title_bar: top_bar::OWN_TITLE_BAR,
             undo_send: None,
             confirm_outbox_delete: None,
             text_sel: None,
@@ -2063,7 +2067,7 @@ impl MailView {
             ResizeHandle::Activity => {
                 let k = self.text_scale();
                 let bottom: f32 = f32::from(size.height) - STATUS_BAR_H * k;
-                self.layout.drag_activity(pos.y.into(), bottom, TITLE_BAR_H * k)
+                self.layout.drag_activity(pos.y.into(), bottom, top_bar::TITLE_BAR_H * k)
             }
             ResizeHandle::Column(column) => self.drag_column(*column, pos.x.into()),
         }
@@ -2085,108 +2089,6 @@ impl MailView {
             .and_then(|id| self.state.folder(id))
             .map(|f| f.display_name())
             .unwrap_or_else(|| "No folder".into())
-    }
-
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_3()
-            .h(scaled(TITLE_BAR_H))
-            .px_3()
-            .bg(Theme::bar())
-            .border_b_1()
-            .border_color(Theme::border())
-            .text_xs()
-            .child(gpui::img(app_icon()).debug_selector(|| "app-icon".into()).size(scaled(18.)).flex_none())
-            .child(
-                div()
-                    .font_family(Theme::mono_family())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(Theme::accent())
-                    .child("rustle"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .h_full()
-                    .child(
-                        screen_tab("screen-mail", Icon::Envelope, "Mail", self.screen == Screen::Mail)
-                            .on_click(cx.listener(|this, _, _, cx| this.show_screen(Screen::Mail, cx))),
-                    )
-                    .child(
-                        screen_tab("screen-calendar", Icon::Calendar, "Calendar", self.screen == Screen::Calendar)
-                            .on_click(cx.listener(|this, _, _, cx| this.show_screen(Screen::Calendar, cx))),
-                    )
-                    .child(
-                        screen_tab("screen-contacts", Icon::Person, "Contacts", self.screen == Screen::Contacts)
-                            .on_click(cx.listener(|this, _, _, cx| this.show_screen(Screen::Contacts, cx))),
-                    ),
-            )
-            .when(self.screen == Screen::Mail, |d| d.child(div().text_color(Theme::muted()).child(self.folder_title())))
-            .child(div().flex_1())
-            .when(self.screen == Screen::Mail, |d| {
-                d.child(
-                    div()
-                        .id("search")
-                        .key_context("SearchBox")
-                        .on_action(cx.listener(Self::clear_search))
-                        .on_action(cx.listener(Self::search_to_list))
-                        .w(scaled(280.))
-                        .child(self.search.clone()),
-                )
-            })
-            // On the mail screen the orange New mail button of the folder list does this.
-            .when(self.screen != Screen::Mail, |d| {
-                d.child(
-                    hint_button("new-message", "New mail", "")
-                        .debug_selector(|| "new-message".into())
-                        .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::New, cx))),
-                )
-            })
-            .children(self.snoozed_button(cx))
-            .when(!self.drafts.is_empty(), |d| {
-                d.child(
-                    hint_button("drafts-button", "Drafts", "")
-                        .debug_selector(|| "drafts-button".into())
-                        .when(self.show_drafts, |d| d.bg(Theme::selected()))
-                        .child(
-                            div()
-                                .font_family(Theme::mono_family())
-                                .text_color(Theme::accent())
-                                .child(self.drafts.len().to_string()),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_drafts(cx))),
-                )
-            })
-            .when(!self.outbox.is_empty(), |d| {
-                d.child(
-                    hint_button("outbox-button", "Outbox", "")
-                        .debug_selector(|| "outbox-button".into())
-                        .when(self.show_outbox, |d| d.bg(Theme::selected()))
-                        .child(
-                            div()
-                                .font_family(Theme::mono_family())
-                                .text_color(Theme::accent())
-                                .child(self.outbox.len().to_string()),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_outbox(cx))),
-                )
-            })
-            .child(
-                hint_button("sync", "Sync", "F5")
-                    .on_click(cx.listener(|this, _, w, cx| this.sync_all(&SyncAll, w, cx))),
-            )
-            .child(
-                hint_button("settings", "Settings", "Ctrl ,")
-                    .debug_selector(|| "settings-button".into())
-                    .on_click(cx.listener(|this, _, _, cx| this.show_settings(cx))),
-            )
-            .child(
-                hint_button("activity", if self.layout.show_activity { "Hide activity" } else { "Activity" }, "Ctrl `")
-                    .on_click(cx.listener(|this, _, w, cx| this.toggle_activity(&ToggleActivity, w, cx))),
-            )
     }
 
     /// The next page of stored mail, asked for when the end of the list came into view.
@@ -3417,26 +3319,6 @@ fn log_row(e: &LogEntry) -> impl IntoElement {
 }
 
 /// A small text button with its keyboard shortcut shown in mono.
-fn screen_tab(id: &'static str, picture: Icon, label: &'static str, chosen: bool) -> gpui::Stateful<gpui::Div> {
-    let color = if chosen { Theme::text() } else { Theme::muted() };
-    div()
-        .id(id)
-        .debug_selector(move || id.to_string())
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .h_full()
-        .px(px(12.))
-        .cursor_pointer()
-        .text_color(color)
-        // The chosen screen has an orange line under it.
-        .border_b_2()
-        .border_color(if chosen { Theme::accent() } else { gpui::transparent_black() })
-        .when(!chosen, |d| d.hover(|s| s.text_color(Theme::text())))
-        .child(icon(picture, 14., color))
-        .child(label)
-}
-
 fn hint_button(id: impl Into<gpui::ElementId>, label: &'static str, key: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -3451,16 +3333,6 @@ fn hint_button(id: impl Into<gpui::ElementId>, label: &'static str, key: &'stati
         .hover(|s| s.bg(Theme::hover()))
         .child(label)
         .child(div().font_family(Theme::mono_family()).text_color(Theme::muted()).child(key))
-}
-
-/// The Rustle icon for the title bar, decoded once.
-fn app_icon() -> Arc<gpui::Image> {
-    static ICON: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
-    ICON.get_or_init(|| {
-        let png = include_bytes!("../../../assets/icons/rustle-icon-32.png");
-        Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png.to_vec()))
-    })
-    .clone()
 }
 
 /// Width a PDF page is drawn at: its size when it is shown big.
@@ -3672,6 +3544,22 @@ impl Render for MailView {
             .children(self.render_undo_send(cx))
             .child(self.render_status_bar(cx));
 
+        let pdf_big = self.render_pdf_big(f32::from(window.viewport_size().width), cx);
+        let link_warning = self.render_link_warning(cx);
+        let delete_question = self.render_delete_question(cx);
+        let unsubscribe = self.render_unsubscribe_card(cx);
+        // Something dims the whole window, the top row too.
+        let covered = self.menu.is_some()
+            || self.keys_open
+            || self.folder_dialog.is_some()
+            || self.password_dialog.is_some()
+            || self.settings_view.is_some()
+            || self.event_form.is_some()
+            || self.form.is_some()
+            || pdf_big.is_some()
+            || link_warning.is_some()
+            || delete_question.is_some()
+            || unsubscribe.is_some();
         div()
             .relative()
             .size_full()
@@ -3684,7 +3572,7 @@ impl Render for MailView {
                     this.open_mail_files(paths.paths().to_vec(), cx);
                 }
             }))
-            .children(self.render_pdf_big(f32::from(window.viewport_size().width), cx))
+            .children(pdf_big)
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
             .when(self.keys_open, |d| d.child(self.render_key_list(cx)))
             .when_some(self.folder_dialog.clone(), |d, dialog| {
@@ -3760,9 +3648,10 @@ impl Render for MailView {
                         .child(form),
                 )
             })
-            .children(self.render_link_warning(cx))
-            .children(self.render_delete_question(cx))
-            .children(self.render_unsubscribe_card(cx))
+            .children(link_warning)
+            .children(delete_question)
+            .children(unsubscribe)
+            .when(self.own_title_bar, |d| d.child(self.render_window_buttons(covered, window)))
             .into_any_element()
     }
 }
@@ -5359,15 +5248,6 @@ mod tests {
             Some(PdfView::Ready { total, .. }) => assert_eq!(*total, 2),
             _ => panic!("preview not ready"),
         });
-    }
-
-    #[gpui::test]
-    fn title_bar_shows_the_app_icon(cx: &mut TestAppContext) {
-        let (_view, cx) = open(cx);
-        let icon = cx.debug_bounds("app-icon").expect("icon drawn");
-        assert_eq!(f32::from(icon.size.width), 18.0);
-        let size = imagesize::blob_size(include_bytes!("../../../assets/icons/rustle-icon-32.png")).unwrap();
-        assert_eq!((size.width, size.height), (32, 32));
     }
 
     /// Asked for: auto-update that asks before downloading.
@@ -8041,7 +7921,8 @@ mod tests {
             .rev()
             .find_map(|ix| {
                 let row = cx.debug_bounds(Box::leak(format!("message-{ix}").into_boxed_str()))?;
-                (row.bottom() <= window.height).then_some(row)
+                // Clear of the status bar under the list.
+                (row.bottom() <= window.height - px(40.)).then_some(row)
             })
             .expect("some row is on screen");
         let at = gpui::point(lowest.center().x, lowest.bottom() - px(2.));
@@ -8174,6 +8055,7 @@ mod tests {
     mod sidebar;
     mod snooze;
     mod templates;
+    mod top_bar;
     mod unsubscribe;
     mod web;
     mod web_pictures;

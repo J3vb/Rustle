@@ -8,6 +8,7 @@ use rustle_domain::{MessageId, NewMail};
 use rustle_engine::{Command, FlagChange};
 
 use super::{MailView, OpenSnoozeMenu, Screen, format_date, hint_button};
+use crate::icons::Icon;
 use crate::snooze::{choices, from_unix, to_unix, when};
 use crate::theme::{Theme, scaled};
 
@@ -169,15 +170,7 @@ impl MailView {
             return None;
         }
         Some(
-            hint_button("snoozed-button", "Snoozed", "")
-                .debug_selector(|| "snoozed-button".into())
-                .when(self.show_snoozed, |d| d.bg(Theme::selected()))
-                .child(
-                    div()
-                        .font_family(Theme::mono_family())
-                        .text_color(Theme::accent())
-                        .child(self.snoozed.len().to_string()),
-                )
+            super::top_bar::bar_pill("snoozed-button", Icon::Clock, "Snoozed", self.snoozed.len(), self.show_snoozed)
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_snoozed(cx))),
         )
     }
