@@ -382,6 +382,78 @@ fn engine_saves_an_event_then_syncs_the_calendar() {
     handle.shutdown();
 }
 
+const FEED: &str = "https://holidays.example.org/be.ics";
+
+fn feed(summary: &str) -> Vec<u8> {
+    format!(
+        "BEGIN:VCALENDAR\r\nX-WR-CALNAME:Feestdagen\r\nBEGIN:VEVENT\r\nUID:h1\r\nSUMMARY:{summary}\r\nDTSTART;VALUE=DATE:20261225\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn a_web_calendar_is_added_refreshed_and_kept_apart_from_the_server() {
+    use rustle_engine::webcal::{REFRESH_SECS, refresh, subscribe};
+    let s = setup();
+    s.server.serve_web(FEED, "text/calendar", &feed("Kerstmis"));
+    let (id, name) =
+        subscribe(&s.store, &s.server, s.account.id, "webcal://holidays.example.org/be.ics", 1000).await.unwrap();
+    assert_eq!(name, "Feestdagen");
+    let cal = s.store.calendar(id).unwrap().unwrap();
+    assert!(cal.web, "read-only web calendar");
+    assert!(s.store.calendar_objects(id).unwrap()[0].contains("Kerstmis"));
+    assert!(subscribe(&s.store, &s.server, s.account.id, FEED, 1000).await.is_err(), "no double subscription");
+
+    // A server sync does not remove it, and a too-early refresh downloads nothing.
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.sync_at(1100).await;
+    assert!(s.store.calendar(id).unwrap().is_some());
+    let fetches = s.server.web_fetch_count();
+    assert!(!refresh(&s.store, &s.server, s.account.id, 1200).await.unwrap());
+    assert_eq!(s.server.web_fetch_count(), fetches);
+
+    s.server.serve_web(FEED, "text/calendar", &feed("Kerstdag"));
+    assert!(refresh(&s.store, &s.server, s.account.id, 1000 + REFRESH_SECS).await.unwrap());
+    let files = s.store.calendar_objects(id).unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(files[0].contains("Kerstdag"));
+
+    // Something that is no calendar keeps the old events.
+    s.server.serve_web(FEED, "text/html", b"<html>Sign in</html>");
+    assert!(!refresh(&s.store, &s.server, s.account.id, 1000 + 2 * REFRESH_SECS).await.unwrap());
+    assert!(s.store.calendar_objects(id).unwrap()[0].contains("Kerstdag"));
+
+    assert!(s.store.remove_web_calendar(id).unwrap());
+    assert!(s.store.calendar(id).unwrap().is_none());
+    let work = s.store.list_calendars(s.account.id).unwrap()[0].id;
+    assert!(!s.store.remove_web_calendar(work).unwrap(), "server calendars are not removed this way");
+}
+
+#[tokio::test]
+async fn a_link_that_is_no_calendar_is_not_added() {
+    use rustle_engine::webcal::subscribe;
+    let s = setup();
+    s.server.serve_web(FEED, "text/html", b"<html>Sign in</html>");
+    assert!(subscribe(&s.store, &s.server, s.account.id, FEED, 1000).await.is_err());
+    assert!(subscribe(&s.store, &s.server, s.account.id, "http://holidays.example.org/be.ics", 1000).await.is_err());
+    assert!(s.store.all_calendars().unwrap().is_empty());
+}
+
+/// Review: an event change for a web calendar would have gone to the feed's
+/// web server with the account's login.
+#[tokio::test]
+async fn web_calendars_never_get_changes_or_the_login() {
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    let web = s.store.add_web_calendar(s.account.id, FEED, "Feestdagen").unwrap();
+    s.store.replace_web_calendar(web, &String::from_utf8(feed("Kerstmis")).unwrap(), 1).unwrap();
+    let draft = EventDraft { calendar: web, url: None, fields: lunch(12), change_times: true };
+    assert!(save_event(&s.store, &s.server, s.creds.as_ref(), &draft).await.is_err());
+    assert!(delete_event(&s.store, &s.server, s.creds.as_ref(), web, FEED).await.is_err());
+    assert_eq!(s.server.calendar_writes(), 0);
+}
+
 #[tokio::test]
 async fn a_typed_calendar_address_is_used_and_its_domain_trusted() {
     use rustle_engine::calendar::{calendar_address, set_calendar_address};

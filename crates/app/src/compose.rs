@@ -155,6 +155,11 @@ impl ComposeView {
         Self::build(kind, seed, tail, senders, sender_ix, cx)
     }
 
+    /// The mail whose attachments this message sends along (a forward).
+    pub fn forwards_from(&self) -> Option<rustle_domain::MessageId> {
+        self.seed.attachments_from
+    }
+
     /// Open a saved draft again, as it was left.
     pub fn resume(draft: &SavedDraft, senders: Vec<Sender>, cx: &mut Context<Self>) -> Self {
         let c = &draft.content;
@@ -182,7 +187,7 @@ impl ComposeView {
         view.draft_id = Some(draft.id);
         view.scheduled = c.send_at;
         view.server_token = c.server_token.clone();
-        view.server_account = c.server_token.as_ref().map(|_| draft.account);
+        view.server_account = c.server_token.as_ref().map(|_| c.server_account.unwrap_or(draft.account));
         for path in &c.files {
             match std::fs::metadata(path) {
                 Ok(meta) if meta.is_file() => view.files.push((path.clone(), meta.len())),
@@ -298,6 +303,7 @@ impl ComposeView {
             from: self.sender().and_then(Sender::alias_address),
             send_at: self.scheduled,
             server_token: self.server_token.clone(),
+            server_account: self.server_account,
         }
     }
 
@@ -632,12 +638,16 @@ impl ComposeView {
             return self.hide_suggestions(cx);
         }
         self.server_token.get_or_insert_with(rustle_protocol::smtp::draft_token);
+        // Where the copy goes is decided first, so the draft here remembers that account.
+        let (before, copy) = (self.server_account, self.server_copy(cx));
         let kept = self.save_draft(cx);
         self.save_round += 1;
         if kept {
-            for cmd in self.server_copy(cx) {
+            for cmd in copy {
                 cx.emit(ComposeEvent::Engine(Box::new(cmd)));
             }
+        } else {
+            self.server_account = before;
         }
         cx.emit(ComposeEvent::Close { kept });
     }

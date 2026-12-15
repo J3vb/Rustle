@@ -279,6 +279,19 @@ pub fn method(text: &str) -> Option<String> {
     })
 }
 
+/// The lines of a calendar text as this reader sees them: folded lines
+/// joined, empty ones left out. For code that must read a text exactly the
+/// way `parse` does (to check it before it is stored).
+pub fn unfold_lines(text: &str) -> Vec<String> {
+    unfold(text)
+}
+
+/// A line's name (in capitals) and value, split the way `parse` splits it
+/// (a `:` inside quoted parameters does not count).
+pub fn name_and_value(line: &str) -> Option<(String, &str)> {
+    split_line(line).map(|(name, _, value)| (name, value))
+}
+
 /// Join folded lines (a line that starts with a space or tab continues the one before).
 fn unfold(text: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();

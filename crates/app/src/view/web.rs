@@ -136,6 +136,7 @@ impl MailView {
         self.menu.is_some()
             || self.pdf_big.is_some()
             || self.folder_dialog.is_some()
+            || self.rules_dialog.is_some()
             || self.link_warning.is_some()
             || self.state.delete_question().is_some()
             || self.unsubscribe_ask.is_some()
@@ -151,13 +152,18 @@ impl MailView {
             || self.state.selected().map(|m| m.id) != Some(id)
     }
 
+    /// Once per frame, before the pictures' virus checks start: the original look
+    /// also needs the page's own pictures.
+    pub(super) fn sync_page_pictures(&mut self) {
+        let cmds = self.state.set_page_pictures(self.page_wanted().is_some());
+        self.send_all(cmds);
+    }
+
     /// Once per frame, before drawing: start the web view when a mail first needs it,
     /// give it the page and the pictures that are downloaded, and hide it when it is
     /// not to be seen.
     pub(super) fn sync_web(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let wanted = self.page_wanted();
-        let cmds = self.state.set_page_pictures(wanted.is_some());
-        self.send_all(cmds);
         if wanted.is_some() && matches!(self.web, Web::NotStarted) {
             self.start_web(window, cx);
         }
@@ -168,10 +174,17 @@ impl MailView {
             pane.borrow_mut().hide();
             return;
         };
+        // The page reloads when its pictures change: while checks run it keeps
+        // the pictures it had, and gets the new ones together when all are done
+        // (one reload per batch of downloaded pictures, not one per picture).
+        let names = self.state.page_picture_names();
+        if !names.iter().any(|src| self.picture_waiting(src)) {
+            self.web_pictures = names.iter().filter(|src| self.picture_allowed(src)).cloned().collect();
+        }
         let files = self
-            .state
-            .page_picture_names()
+            .web_pictures
             .iter()
+            .filter(|src| self.picture_allowed(src))
             .filter_map(|src| {
                 let pic = self.state.pictures.get(src)?;
                 Some((rustle_protocol::original::picture_address(src), (pic.mime.clone(), pic.data.clone())))

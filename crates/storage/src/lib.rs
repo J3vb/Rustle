@@ -15,6 +15,7 @@ mod migrations;
 mod outbox;
 pub mod paths;
 mod reminders;
+mod rules;
 mod search;
 mod snooze;
 mod templates;

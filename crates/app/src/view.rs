@@ -30,7 +30,7 @@ use crate::columns::{self, Column};
 use crate::compose::{ComposeEvent, ComposeView};
 use crate::compose_logic::{ComposeKind, seed};
 use crate::contacts_view::{ContactsEvent, ContactsView};
-use crate::event_form::{EventForm, EventFormEvent};
+use crate::event_form::EventForm;
 use crate::folder_dialog::{FolderAsk, FolderDialog, FolderDialogEvent};
 use crate::folder_prefs::{FolderKey, FolderPrefs};
 use crate::icons::{Icon, icon};
@@ -49,30 +49,42 @@ mod actions;
 mod away;
 mod columns_row;
 mod compose_window;
+mod copy_text;
 mod delete;
+mod event_dialog;
+mod forward_check;
 mod invite;
 mod keys;
 mod mail_file;
 mod message_row;
 mod outbox;
 mod pdf_big;
+mod pdf_preview;
+use pdf_preview::PdfView;
+#[cfg(test)]
+use pdf_preview::{PDF_PAGE_W, PDF_THUMB_W, PdfShown};
+mod picture_check;
 mod quick_filter;
 mod reader;
 mod save_as;
 pub use reader::{quit_from_anywhere, set_main_window};
 mod reminders;
+mod rules_host;
 mod safe_link;
 mod sidebar;
 mod snooze;
 mod subject_line;
+mod taskbar;
 mod undo_send;
 mod unsubscribe;
 mod web;
+mod web_calendars;
 mod window_place;
 mod zoom;
 
 pub use away::Locked;
 use message_row::{message_row, one_line, shown_subject};
+pub use taskbar::show_unread_on_taskbar;
 pub use web::WebMaker;
 
 actions!(
@@ -171,6 +183,7 @@ enum MenuItem {
     /// One place up (-1) or down (+1) in the folder list.
     StepFolder(FolderId, isize),
     StepAccount(AccountId, isize),
+    Rules(AccountId, Option<MessageId>), // the account's rules; a new one for this mail's sender
 }
 const TITLE_BAR_H: f32 = 36.0;
 const STATUS_BAR_H: f32 = 24.0;
@@ -442,6 +455,13 @@ pub struct MailView {
     reading_shown: Option<MessageId>,
     /// Decoded pictures of the open message, with their size in pixels.
     pictures: HashMap<String, (Arc<gpui::Image>, (f32, f32))>,
+    /// Virus checks of the open message's pictures; only passed ones are drawn.
+    picture_checks: picture_check::PictureChecks,
+    picture_worker: Option<picture_check::PictureWorker>,
+    /// Virus checks of the attachments forwards carry along, by original mail.
+    forward_checks: forward_check::ForwardChecks,
+    /// The page pictures the web view was last given (see `sync_web`).
+    web_pictures: Vec<String>,
     /// PDF previews of the open message, by attachment index.
     pdfs: HashMap<(MessageId, usize), PdfView>,
     /// The PDF page that is shown big, over the window.
@@ -471,6 +491,10 @@ pub struct MailView {
     _contacts_sub: Subscription,
     _calendar_sub: Subscription,
     _calendar_mode_sub: Subscription,
+    /// The dialog to subscribe to a web calendar.
+    web_form: Option<Entity<crate::web_calendar_form::WebCalendarForm>>,
+    _web_form_sub: Option<Subscription>,
+    _web_request_sub: Subscription,
     event_form: Option<Entity<EventForm>>,
     _event_form_sub: Option<Subscription>,
     pub settings: Settings,
@@ -496,6 +520,7 @@ pub struct MailView {
     /// The Unsubscribe card: for which mail, and how.
     unsubscribe_ask: Option<(MessageId, unsubscribe::Way)>,
     _folder_dialog_sub: Option<Subscription>,
+    rules_dialog: Option<(Entity<crate::rules_dialog::RulesDialog>, Subscription)>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
     /// Lock when away (main window only).
@@ -514,8 +539,7 @@ pub struct MailView {
     pub fixed_now: Option<chrono::NaiveDateTime>,
     /// The invitation card of the open mail, read once per mail.
     invite_shown: RefCell<Option<(MessageId, Option<invite::InviteShown>)>>,
-    /// An answer waiting for "Send anyway": the mail is not from the organizer.
-    invite_confirm: Option<(MessageId, rustle_calendar::Answer)>,
+    invite_confirm: invite::InviteConfirm,
     /// This is a window for one mail (opened with a double-click), not the main window.
     reader: bool,
     /// The one-mail windows that are open. The main window passes engine events on to them.
@@ -595,6 +619,7 @@ impl MailView {
             this.settings.calendar_mode = ev.0;
             this.settings_file.save(&this.settings);
         });
+        let web_request_sub = cx.subscribe(&calendar, |this: &mut Self, _, ev, cx| this.web_calendar_request(ev, cx));
         let (state, last_folder, can_save) = match only {
             Some(message) => (MailState::single(store.clone(), message), None, false),
             None => {
@@ -648,6 +673,10 @@ impl MailView {
             reading_scroll: gpui::ScrollHandle::new(),
             reading_shown: None,
             pictures: HashMap::new(),
+            picture_checks: HashMap::new(),
+            picture_worker: None,
+            forward_checks: HashMap::new(),
+            web_pictures: Vec::new(),
             pdfs: HashMap::new(),
             pdf_big: None,
             pdf_big_focus: cx.focus_handle(),
@@ -668,6 +697,9 @@ impl MailView {
             _contacts_sub: contacts_sub,
             _calendar_sub: calendar_sub,
             _calendar_mode_sub: calendar_mode_sub,
+            web_form: None,
+            _web_form_sub: None,
+            _web_request_sub: web_request_sub,
             event_form: None,
             _event_form_sub: None,
             settings: Settings::default(),
@@ -685,6 +717,7 @@ impl MailView {
             opened_links: Some(Vec::new()),
             unsubscribe_ask: None,
             _folder_dialog_sub: None,
+            rules_dialog: None,
             security: None,
             away: Default::default(),
             password_dialog: None,
@@ -695,7 +728,7 @@ impl MailView {
             reminder_checks: 0,
             fixed_now: None,
             invite_shown: RefCell::new(None),
-            invite_confirm: None,
+            invite_confirm: Default::default(),
             reader: only.is_some(),
             readers: Vec::new(),
             text_windows: Vec::new(),
@@ -716,10 +749,10 @@ impl MailView {
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 let alive = this.update(cx, |view, cx| {
-                    if let rustle_engine::Event::Relocated { .. } | rustle_engine::Event::RelocateFailed { .. } = &event
-                    {
-                        let failed = matches!(event, rustle_engine::Event::RelocateFailed { .. });
-                        view.a_delete_ended(failed);
+                    match &event {
+                        rustle_engine::Event::Relocated { .. } => view.a_delete_ended(&[]),
+                        rustle_engine::Event::RelocateFailed { messages, .. } => view.a_delete_ended(messages),
+                        _ => {}
                     }
                     view.state.apply_event(&event);
                     let cmds = view.state.take_pending();
@@ -732,6 +765,7 @@ impl MailView {
                     view.notice_sees(&event, cx);
                     view.reminders_see(&event, cx);
                     view.invite_sees(&event);
+                    view.web_calendars_see(&event, cx);
                     view.contacts_see(&event, cx);
                     view.readers_see(&event, cx);
                     cx.notify();
@@ -826,75 +860,8 @@ impl MailView {
         cx.notify();
     }
 
-    pub fn open_event_form(&mut self, target: crate::event_form::Target, cx: &mut Context<Self>) {
-        let (calendars, zone, today) = {
-            let c = self.calendar.read(cx);
-            (c.state.calendars.clone(), c.state.zone(), c.state.today)
-        };
-        let form = cx.new(|cx| EventForm::new(target, calendars, zone, today, cx));
-        self._event_form_sub = Some(cx.subscribe(&form, |this: &mut Self, _, ev: &EventFormEvent, cx| match ev {
-            EventFormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
-            EventFormEvent::Close => this.close_event_form(cx),
-        }));
-        self.pending_focus = Some(form.read(cx).first_field(cx));
-        self.event_form = Some(form);
-        cx.notify();
-    }
-
-    fn close_event_form(&mut self, cx: &mut Context<Self>) {
-        self.event_form = None;
-        self._event_form_sub = None;
-        self.pending_focus = Some(self.calendar.read(cx).focus_handle(cx));
-        cx.notify();
-    }
-
-    /// Close the dialog when its job is done, or show why it failed.
-    fn calendar_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
-        use rustle_engine::Event;
-        match event {
-            Event::CalendarSynced { changed, .. } => self.calendar.update(cx, |c, cx| {
-                c.problems.clear();
-                if *changed || !c.state.has_calendars() {
-                    c.reload(cx);
-                }
-            }),
-            Event::AccountRemoved { .. } => self.calendar.update(cx, |c, cx| c.reload(cx)),
-            Event::EventSaved { .. } => {
-                self.calendar.update(cx, |c, cx| c.reload(cx));
-                if self.event_form.is_some() {
-                    self.close_event_form(cx);
-                }
-            }
-            Event::EventFailed { error, needs_sign_in } => {
-                let text = if *needs_sign_in {
-                    "The calendar server refused the login. Sign in to this account again, then retry.".to_string()
-                } else {
-                    format!("Not saved: {error}")
-                };
-                if let Some(form) = &self.event_form {
-                    form.update(cx, |f, cx| f.set_error(text, cx));
-                }
-            }
-            Event::CalendarFailed { account, error, needs_sign_in } => {
-                let email = self.state.account_email(*account);
-                let text = if let Some(advice) = self.state.permission_advice(*account, error) {
-                    format!("{email}: {advice}")
-                } else if *needs_sign_in {
-                    format!("{email}: sign in again to allow calendar access.")
-                } else {
-                    format!("{email}: {error}")
-                };
-                self.calendar.update(cx, |c, cx| {
-                    c.problems.retain(|p| !p.starts_with(&format!("{email}:")));
-                    c.problems.push(text);
-                    cx.notify();
-                });
-            }
-            _ => {}
-        }
-    }
-
     pub fn show_screen(&mut self, screen: Screen, cx: &mut Context<Self>) {
+        self.invite_confirm.clear();
         if screen == Screen::Contacts && self.screen != Screen::Contacts {
             // People from mail that came in since the last look.
             let store = self.state.store().clone();
@@ -1004,8 +971,13 @@ impl MailView {
             return;
         }
         // Its copy in the server's Drafts folder goes too.
-        let copy =
-            self.state.store().get_draft(id).ok().flatten().and_then(|d| Some((d.account, d.content.server_token?)));
+        let copy = self
+            .state
+            .store()
+            .get_draft(id)
+            .ok()
+            .flatten()
+            .and_then(|d| Some((d.content.server_account.unwrap_or(d.account), d.content.server_token?)));
         match self.state.store().delete_draft(id) {
             Ok(()) => {
                 if let Some((account, token)) = copy {
@@ -1030,6 +1002,7 @@ impl MailView {
             view.update(cx, |v, cx| v.set_popped(cx));
         }
         self.pending_focus = Some(view.read(cx).first_field(cx));
+        self.check_forwarded(&view, cx);
         self.compose = Some(view);
         cx.notify();
     }
@@ -1055,7 +1028,7 @@ impl MailView {
     }
 
     pub fn show_settings(&mut self, cx: &mut Context<Self>) {
-        if self.settings_view.is_some() || self.form.is_some() || self.event_form.is_some() {
+        if self.settings_view.is_some() || self.form.is_some() || self.event_form.is_some() || self.web_form.is_some() {
             return;
         }
         self.move_menu = false;
@@ -1466,6 +1439,7 @@ impl MailView {
                 items.push((MenuItem::Snooze, "menu-snooze", "Snooze…"));
                 items.push((MenuItem::Move, "menu-move", "Move to…"));
                 items.push((MenuItem::Delete, "menu-delete", "Delete"));
+                items.extend(self.make_rule_item());
             }
             MenuAbout::Folder(id) => {
                 let Some(f) = self.state.folder(id) else { return items };
@@ -1494,6 +1468,7 @@ impl MailView {
                 items.push((MenuItem::NewFolder(id, None), "menu-new-folder", "New folder…"));
                 items.push((MenuItem::SyncAccount(id), "menu-sync", "Sync now"));
                 items.push((MenuItem::AccountSettings(id), "menu-account", "Account and signature…"));
+                items.push((MenuItem::Rules(id, None), "menu-rules", "Mail rules…"));
                 if self.state.can_step_account(id, -1) {
                     items.push((MenuItem::StepAccount(id, -1), "menu-account-up", "Move up"));
                 }
@@ -1528,6 +1503,7 @@ impl MailView {
             MenuItem::ToggleColumn(column) => self.toggle_column(column),
             MenuItem::DefaultColumns => self.default_columns(),
             MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
+            MenuItem::Rules(account, sender) => self.open_rules(account, sender, cx),
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
             MenuItem::StepAccount(account, by) => self.step_account(account, by, cx),
             MenuItem::NewFolder(account, parent) => {
@@ -1698,32 +1674,6 @@ impl MailView {
         } else if self.state.clear_marks() {
             self.after_selection(None, cx);
         }
-    }
-
-    /// The marked text of the open message, if any is marked.
-    fn marked_text(&self) -> Option<String> {
-        let BodyView::Ready(id, body) = &self.state.body else { return None };
-        let (_, sel) = self.text_sel.filter(|(m, s)| m == id && !s.is_empty())?;
-        Some(sel.text(&body.lines)).filter(|t| !t.is_empty())
-    }
-
-    /// Ctrl+C: the marked text goes to the clipboard, or the whole message if nothing is marked.
-    fn copy_text(&mut self, _: &CopyText, _: &mut Window, cx: &mut Context<Self>) {
-        let BodyView::Ready(_, body) = &self.state.body else { return };
-        if self.state.selection_len() != 1 {
-            return;
-        }
-        let (text, what) = match self.marked_text() {
-            Some(text) => (text, "Copied the marked text"),
-            None => (selection::whole_text(&body.lines), "Copied the text of this message"),
-        };
-        if text.is_empty() {
-            return;
-        }
-        tracing::info!(chars = text.chars().count(), "message text copied");
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-        self.state.status = Status::Ok(what.into());
-        cx.notify();
     }
 
     /// The place in the message text closest to a point in the window.
@@ -1937,30 +1887,37 @@ impl MailView {
     /// Save an attachment to Downloads and open it with its default app, off the UI thread.
     /// Programs and scripts are saved but never opened.
     fn open_attachment(&mut self, message: MessageId, att: AttachmentInfo, cx: &mut Context<Self>) {
+        if self.refuse_if_flagged(message, &att, cx) {
+            return;
+        }
         let Some(dir) = crate::attachments::download_dir() else {
             self.state.status = Status::Error("no Downloads folder found".into());
             cx.notify();
             return;
         };
         let store = self.state.store().clone();
-        let task = cx.background_spawn(async move {
-            let path = crate::attachments::save(&store, message, att.index, &att.filename, &dir)?;
+        let span = self.attachment_span("open", message, Some(att.index));
+        let task = crate::scan::on_own_thread(move || {
+            let _span = span.entered();
+            let (path, checked) = crate::attachments::save(&store, message, att.index, &att.filename, &dir)?;
             let opened = crate::attachments::safe_to_open(&path);
             if opened {
+                let _starting = crate::spawn::lock();
                 open::that_detached(&path)?;
             } else {
                 tracing::warn!(index = att.index, "attachment can run code; saved but not opened");
             }
-            anyhow::Ok((path, opened))
+            anyhow::Ok((path, opened, checked))
         });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let result = task.await.unwrap_or_else(|| Err(anyhow::anyhow!("the save stopped")));
             let _ = this.update(cx, |view, cx| {
                 view.state.status = match result {
-                    Ok((path, true)) => Status::Ok(format!("Saved {}", path.display())),
-                    Ok((path, false)) => Status::Ok(format!(
-                        "Saved {} but did not open it: this kind of file can run programs",
-                        path.display()
+                    Ok((path, true, checked)) => Status::Ok(crate::scan::saved_status(&path, checked)),
+                    Ok((path, false, checked)) => Status::Ok(format!(
+                        "Saved {} but did not open it: this kind of file can run programs.{}",
+                        path.display(),
+                        crate::scan::not_checked_note(checked)
                     )),
                     Err(e) => {
                         tracing::warn!(error = %e, "could not open attachment");
@@ -2322,13 +2279,15 @@ impl MailView {
     }
 
     fn render_reading_pane(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        match &self.compose {
+        let pane = match &self.compose {
             Some(c) => div().flex().flex_col().flex_1().min_w_0().h_full().child(c.clone()).into_any_element(),
             None if self.show_drafts => self.render_drafts(cx).into_any_element(),
             None if self.show_outbox => self.render_outbox(cx).into_any_element(),
             None if self.show_snoozed => self.render_snoozed(cx).into_any_element(),
             None => self.render_message_pane(cx).into_any_element(),
-        }
+        };
+        self.invite_confirm.pane_drawn();
+        pane
     }
 
     /// The list of messages that were started and not sent.
@@ -2619,6 +2578,7 @@ impl MailView {
     }
 
     fn render_body(&self, id: MessageId, cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.invite_confirm.seen(id);
         let muted = |text: String| div().text_sm().text_color(Theme::muted()).child(text);
         match &self.state.body {
             BodyView::Ready(b, body) if *b == id => self.render_body_text(id, body, cx).into_any_element(),
@@ -2654,6 +2614,7 @@ impl MailView {
                 let a = att.clone();
                 let save_as = att.clone();
                 let ix = att.index;
+                let flagged = self.flagged_by(id, ix).is_some();
                 chips = chips.child(
                     div()
                         .id(("attachment", att.index))
@@ -2668,7 +2629,7 @@ impl MailView {
                         .px_2()
                         .rounded(px(3.))
                         .border_1()
-                        .border_color(Theme::border())
+                        .border_color(if flagged { Theme::error() } else { Theme::border() })
                         .bg(Theme::sidebar())
                         .cursor_pointer()
                         .hover(|s| s.bg(Theme::hover()))
@@ -2837,146 +2798,21 @@ impl MailView {
         col.child(text.child(lines))
     }
 
-    /// Turn stored picture bytes into drawable images, once per picture. The bytes
-    /// decide the type; SVG and pictures too big to decode are never drawn.
-    fn sync_pictures(&mut self) {
-        self.pictures.retain(|src, _| self.state.pictures.contains_key(src));
+    /// Turn stored picture bytes into drawable images, once per picture, after
+    /// their virus check. The bytes decide the type; SVG and pictures too big to
+    /// decode are never drawn.
+    fn sync_pictures(&mut self, cx: &mut Context<Self>) {
+        self.sync_picture_checks(cx);
+        let keep: Vec<String> = self.pictures.keys().filter(|src| self.picture_allowed(src)).cloned().collect();
+        self.pictures.retain(|src, _| keep.contains(src));
         for (src, pic) in &self.state.pictures {
-            if self.pictures.contains_key(src) {
+            if self.pictures.contains_key(src) || !self.picture_allowed(src) {
                 continue;
             }
             let Some(format) = rustle_engine::images::drawable(&pic.data).and_then(image_format) else { continue };
             let size = imagesize::blob_size(&pic.data).map(|s| (s.width as f32, s.height as f32)).unwrap_or((0., 0.));
             self.pictures.insert(src.clone(), (Arc::new(gpui::Image::from_bytes(format, pic.data.to_vec())), size));
         }
-    }
-
-    /// Start drawing previews for the PDFs of the open message; forget the others.
-    fn sync_pdfs(&mut self, cx: &mut Context<Self>) {
-        let BodyView::Ready(id, body) = &self.state.body else {
-            self.pdfs.clear();
-            return;
-        };
-        let id = *id;
-        self.pdfs.retain(|(m, _), _| *m == id);
-        let wanted: Vec<AttachmentInfo> = body
-            .attachments
-            .iter()
-            .filter(|a| is_pdf(a) && a.size <= crate::pdf::MAX_BYTES && !self.pdfs.contains_key(&(id, a.index)))
-            .cloned()
-            .collect();
-        for att in wanted {
-            self.pdfs.insert((id, att.index), PdfView::Loading);
-            let store = self.state.store().clone();
-            let index = att.index;
-            let task = cx.background_spawn(async move {
-                let raw = store.get_body(id).map_err(|e| e.to_string())?.ok_or("message is not downloaded")?;
-                let data = rustle_protocol::mime::attachment_bytes(&raw, index).ok_or("attachment not found")?;
-                crate::pdf::render_preview(data, PDF_PAGE_W)
-            });
-            cx.spawn(async move |this, cx| {
-                let result = task.await;
-                let _ = this.update(cx, |view, cx| {
-                    let Some(slot) = view.pdfs.get_mut(&(id, index)) else { return };
-                    *slot = match result {
-                        Ok(p) => PdfView::Ready {
-                            pages: p
-                                .pages
-                                .into_iter()
-                                .map(|pg| PdfShown {
-                                    image: Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, pg.png)),
-                                    width: pg.width,
-                                    height: pg.height,
-                                    number: pg.number,
-                                })
-                                .collect(),
-                            total: p.total_pages,
-                        },
-                        Err(e) => {
-                            tracing::warn!(message_id = id.0, error = %e, "PDF preview failed");
-                            PdfView::Failed(e)
-                        }
-                    };
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-    }
-
-    /// A PDF attachment: a bar with its name and an "Open in PDF app" button, then its first pages.
-    fn render_pdf_preview(
-        &self,
-        id: MessageId,
-        att: &AttachmentInfo,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
-        let state = self.pdfs.get(&(id, att.index))?;
-        let ix = att.index;
-        let a = att.clone();
-        let note = match state {
-            PdfView::Loading => "Drawing preview…".to_string(),
-            PdfView::Failed(e) => format!("No preview: {e}"),
-            PdfView::Ready { pages, total } if *total > pages.len() => {
-                format!(
-                    "Pages 1–{} of {total}. Click a page to see it bigger; open the file to see the rest.",
-                    pages.len()
-                )
-            }
-            PdfView::Ready { total, .. } => {
-                if *total == 1 {
-                    "1 page. Click it to see it bigger.".into()
-                } else {
-                    format!("{total} pages. Click a page to see it bigger.")
-                }
-            }
-        };
-        let bar = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .text_xs()
-            .child(div().text_color(Theme::bright()).child(crate::attachments::display_name(&att.filename)))
-            .child(div().flex_1().min_w_0().truncate().text_color(Theme::muted()).child(note))
-            .child(
-                hint_button(("open-pdf", ix), "Open in PDF app", "")
-                    .debug_selector(move || format!("open-pdf-{ix}"))
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_attachment(id, a.clone(), cx))),
-            );
-        let mut col = div()
-            .id(("pdf-preview", ix))
-            .debug_selector(move || format!("pdf-preview-{ix}"))
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap_2()
-            .pb_3()
-            .child(bar);
-        if let PdfView::Ready { pages, .. } = state {
-            let mut strip = div().flex().flex_wrap().gap_2();
-            for (n, page) in pages.iter().enumerate() {
-                let height = PDF_THUMB_W * page.height / page.width.max(1.);
-                strip = strip.child(
-                    div()
-                        .id(("pdf-page", ix * 100 + n))
-                        .debug_selector(move || format!("pdf-{ix}-page-{n}"))
-                        .flex_none()
-                        .border_1()
-                        .border_color(Theme::border())
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(Theme::accent()))
-                        .child(
-                            gpui::img(page.image.clone())
-                                .w(px(PDF_THUMB_W))
-                                .h(px(height))
-                                .object_fit(gpui::ObjectFit::Contain),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| this.show_pdf_big(id, ix, n, cx))),
-                );
-            }
-            col = col.child(strip);
-        }
-        Some(col.into_any_element())
     }
 
     fn render_body_line(
@@ -3417,27 +3253,6 @@ fn app_icon() -> Arc<gpui::Image> {
     .clone()
 }
 
-/// Width a PDF page is drawn at: its size when it is shown big.
-const PDF_PAGE_W: f32 = 640.;
-/// Width of a PDF page in the reading pane: a small picture to click.
-const PDF_THUMB_W: f32 = 120.;
-
-enum PdfView {
-    Loading,
-    Ready { pages: Vec<PdfShown>, total: usize },
-    Failed(String),
-}
-
-/// One drawn page of a PDF.
-struct PdfShown {
-    image: Arc<gpui::Image>,
-    /// The size it has when it is shown big.
-    width: f32,
-    height: f32,
-    /// Its page number in the file, counted from 1.
-    number: usize,
-}
-
 fn is_pdf(att: &AttachmentInfo) -> bool {
     att.mime == "application/pdf" || att.filename.to_ascii_lowercase().ends_with(".pdf")
 }
@@ -3522,8 +3337,10 @@ impl Render for MailView {
             window.focus(&handle, cx);
         }
         self.use_colours(window, cx);
+        // Pictures first: their checks decide what the web view may show.
+        self.sync_page_pictures();
+        self.sync_pictures(cx);
         self.sync_web(window, cx);
-        self.sync_pictures();
         self.sync_pdfs(cx);
         self.fitted = self.layout.fit(f32::from(window.viewport_size().width));
         let base = px(self.settings.text_size.base_px());
@@ -3640,6 +3457,7 @@ impl Render for MailView {
             }))
             .children(self.render_pdf_big(f32::from(window.viewport_size().width), cx))
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
+            .children(self.render_rules_dialog())
             .when(self.keys_open, |d| d.child(self.render_key_list(cx)))
             .when_some(self.folder_dialog.clone(), |d, dialog| {
                 d.child(
@@ -3686,6 +3504,7 @@ impl Render for MailView {
                         .child(view),
                 )
             })
+            .when_some(self.web_form.clone(), |d, form| d.child(web_calendars::overlay(form)))
             .when_some(self.event_form.clone(), |d, form| {
                 d.child(
                     div()
@@ -3818,6 +3637,7 @@ mod tests {
             cx.bind_keys(crate::textarea::key_bindings());
             cx.bind_keys(crate::settings_view::key_bindings());
             cx.bind_keys(crate::folder_dialog::key_bindings());
+            cx.bind_keys(crate::rules_dialog::key_bindings());
             cx.bind_keys(crate::lock::key_bindings());
             cx.bind_keys(crate::contacts_view::key_bindings());
         });
@@ -7898,7 +7718,13 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-1.4\n");
         view.read_with(cx, |v, _| {
-            assert_eq!(v.state.status, Status::Ok(format!("Saved {}", target.display())));
+            // A PC (or CI runner) with no virus scanner answering adds a note after the path.
+            let saved = format!("Saved {}", target.display());
+            assert!(
+                matches!(&v.state.status, Status::Ok(s) if *s == saved || *s == crate::scan::saved_status(&target, false)),
+                "{:?}",
+                v.state.status
+            );
         });
     }
 
@@ -8122,8 +7948,10 @@ mod tests {
     mod more_columns;
     mod notice_privacy;
     mod pdf;
+    mod picture_check;
     mod quick_filter;
     mod quick_keys;
+    mod rules;
     mod safe_link;
     mod server_drafts;
     mod settings;
@@ -8132,6 +7960,7 @@ mod tests {
     mod templates;
     mod unsubscribe;
     mod web;
+    mod web_calendars;
     mod web_pictures;
     mod window_place;
 }
