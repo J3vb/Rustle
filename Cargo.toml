@@ -10,6 +10,7 @@ default-members = [
     "crates/protocol",
     "crates/engine",
     "crates/cli",
+    "crates/winshell",
     "crates/repo-rules",
 ]
 
@@ -28,6 +29,7 @@ rustle-accounts = { path = "crates/accounts" }
 rustle-protocol = { path = "crates/protocol" }
 rustle-engine = { path = "crates/engine" }
 rustle-webpane = { path = "crates/webpane" }
+rustle-winshell = { path = "crates/winshell" }
 
 anyhow = "1"
 async-channel = "2.5"
