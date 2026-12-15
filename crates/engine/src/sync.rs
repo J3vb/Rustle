@@ -21,6 +21,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use rustle_accounts::CredentialSource;
+use rustle_domain::folder_label;
 use rustle_domain::{Account, NewMail};
 use rustle_storage::Store;
 use tracing::{Instrument, debug, info, info_span, warn};
@@ -35,11 +36,14 @@ pub struct SyncOptions {
     pub initial_window: usize,
     /// Skip folders the server reports as unchanged. Off: every sync looks at every message.
     pub skip_unchanged: bool,
+    /// For this many seconds a flag changed here wins over the flags a sync reads
+    /// from the server (the change may still be on its way there).
+    pub local_flags_seconds: i64,
 }
 
 impl Default for SyncOptions {
     fn default() -> Self {
-        Self { initial_window: 2000, skip_unchanged: true }
+        Self { initial_window: 2000, skip_unchanged: true, local_flags_seconds: rustle_storage::LOCAL_FLAGS_WIN }
     }
 }
 
@@ -129,11 +133,11 @@ pub async fn sync_some_folders(
         let mut report = SyncReport::default();
         for id in folders {
             let folder = store.folder(*id)?;
-            let span = info_span!("folder", path = %folder.path);
+            let span = info_span!("folder", path = %folder_label(&folder.path));
             match sync_folder(store, session.as_mut(), folder.id, &folder.path, opts).instrument(span).await {
                 Ok(r) => report.add_folder(&folder, r),
                 Err(e) => {
-                    warn!(folder = %folder.path, error = %e, "folder sync failed");
+                    warn!(folder = %folder_label(&folder.path), error = %e, "folder sync failed");
                     report.folder_errors.push((folder.path.clone(), e.to_string()));
                 }
             }
@@ -165,7 +169,7 @@ pub async fn load_older(
     opts: &SyncOptions,
 ) -> Result<OlderReport, EngineError> {
     let folder = store.folder(folder)?;
-    let span = info_span!("load_older", account = account.id.0, path = %folder.path);
+    let span = info_span!("load_older", account = account.id.0, path = %folder_label(&folder.path));
     async move {
         let credentials = creds.credentials(account).await?;
         let mut session = backend.connect(account, &credentials).await?;
@@ -235,12 +239,12 @@ async fn sync_folders(
     let local_folders = store.list_folders(account.id)?;
     for rf in remote.iter().filter(|f| f.selectable) {
         let Some(local) = local_folders.iter().find(|f| f.path == rf.path) else { continue };
-        let span = info_span!("folder", path = %rf.path);
+        let span = info_span!("folder", path = %folder_label(&rf.path));
         match sync_folder(store, session, local.id, &rf.path, opts).instrument(span).await {
             Ok(r) => report.add_folder(local, r),
             Err(e) if e.is_auth() => return Err(e),
             Err(e) => {
-                warn!(folder = %rf.path, error = %e, "folder sync failed, skipping");
+                warn!(folder = %folder_label(&rf.path), error = %e, "folder sync failed, skipping");
                 report.folder_errors.push((rf.path.clone(), e.to_string()));
             }
         }
@@ -287,10 +291,14 @@ pub(crate) async fn sync_folder(
         if status.highest_modseq.is_none() {
             // No mail came or went, but this server cannot say whether flags
             // changed. Ask which mail is unread and which is flagged.
+            let keep_after = unix_now() - opts.local_flags_seconds;
             let unseen = session.search_uids("UNSEEN").await?;
             let flagged = session.search_uids("FLAGGED").await?;
-            report.flag_changes = store.apply_unseen_and_flagged(folder, &unseen, &flagged)?;
-            if report.flag_changes > 0 {
+            report.flag_changes = store.apply_unseen_and_flagged(folder, &unseen, &flagged, keep_after)?;
+            if store.flags_changed_here_after(folder, keep_after)? {
+                // A flag kept from a change made here: the next sync must look again.
+                store.set_sync_mark(folder, None)?;
+            } else if report.flag_changes > 0 {
                 store.set_sync_mark(folder, mark.as_deref())?;
             }
         }
@@ -350,13 +358,17 @@ pub(crate) async fn sync_folder(
     }
 
     let existing: Vec<u32> = local_uids.iter().copied().filter(|u| server_set.contains(u)).collect();
+    let mut kept_here = false;
     if !existing.is_empty() {
+        let keep_after = unix_now() - opts.local_flags_seconds;
         let flags = session.fetch_flags(&existing).await?;
-        report.flag_changes = store.update_flags(folder, &flags)?;
+        report.flag_changes = store.update_flags(folder, &flags, keep_after)?;
+        kept_here = store.flags_changed_here_after(folder, keep_after)?;
     }
 
-    // Written last: the mail rows changed above cleared the old mark.
-    store.set_sync_mark(folder, mark.as_deref())?;
+    // Written last: the mail rows changed above cleared the old mark. When a flag
+    // changed here was kept over the server's, no mark: the next sync looks again.
+    store.set_sync_mark(folder, if kept_here { None } else { mark.as_deref() })?;
     store.mark_folder_synced(folder)?;
     debug!(
         server = server_uids.len(),
@@ -366,4 +378,9 @@ pub(crate) async fn sync_folder(
         "folder synced"
     );
     Ok(report)
+}
+
+/// Now, in Unix seconds (what the store's `unixepoch()` gives).
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }

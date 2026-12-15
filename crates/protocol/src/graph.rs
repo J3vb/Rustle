@@ -60,7 +60,7 @@ impl GraphClient {
         let status = resp.status();
         debug!(path = url.path(), status = status.as_u16(), "graph request");
         if status == StatusCode::FORBIDDEN {
-            let body = resp.text().await.unwrap_or_default();
+            let body = crate::answer::error_text(resp).await;
             return Err(crate::forbidden("Microsoft Graph", &body));
         }
         if status == StatusCode::UNAUTHORIZED {
@@ -69,7 +69,7 @@ impl GraphClient {
         if !status.is_success() {
             return Err(ProtocolError::HttpStatus(status.as_u16()));
         }
-        let text = resp.text().await.map_err(|e| ProtocolError::Http(e.without_url().to_string()))?;
+        let text = crate::answer::text_up_to(resp, crate::answer::MAX_ANSWER).await?;
         serde_json::from_str(&text).map_err(|e| ProtocolError::Http(format!("bad Graph reply: {e}")))
     }
 
@@ -215,7 +215,7 @@ impl GraphClient {
         if !status.is_success() {
             return Err(ProtocolError::HttpStatus(status.as_u16()));
         }
-        let text = resp.text().await.map_err(|e| ProtocolError::Http(e.without_url().to_string()))?;
+        let text = crate::answer::text_up_to(resp, crate::answer::MAX_ANSWER).await?;
         if text.trim().is_empty() {
             return Ok(None);
         }

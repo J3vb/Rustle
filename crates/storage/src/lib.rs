@@ -7,6 +7,7 @@ mod calendars;
 mod contacts;
 mod drafts;
 pub mod encrypt;
+mod flags;
 mod invites;
 mod migrations;
 mod outbox;
@@ -29,6 +30,7 @@ use tracing::{debug, info, instrument};
 
 pub use calendars::DavEndpoint;
 pub use contacts::Person;
+pub use flags::LOCAL_FLAGS_WIN;
 pub use invites::InviteAnswer;
 pub use migrations::MIGRATIONS;
 pub use outbox::INTERRUPTED as OUTBOX_INTERRUPTED;
@@ -293,7 +295,7 @@ impl Store {
         let mut removed = 0;
         for f in existing.iter().filter(|f| !keep.contains(&f.path.as_str())) {
             conn.execute("DELETE FROM folders WHERE id = ?1", [f.id.0])?;
-            debug!(path = %f.path, "folder removed locally (gone on server)");
+            debug!(path = %rustle_domain::folder_label(&f.path), "folder removed locally (gone on server)");
             removed += 1;
         }
         Ok(removed)
@@ -393,27 +395,6 @@ impl Store {
         Ok(())
     }
 
-    /// Make "read" and "flagged" of the folder's mail match the server's lists of
-    /// unread and flagged UIDs. Other flags stay. Returns how many messages changed.
-    pub fn apply_unseen_and_flagged(&self, folder: FolderId, unseen: &[u32], flagged: &[u32]) -> Result<usize> {
-        let unseen: std::collections::HashSet<u32> = unseen.iter().copied().collect();
-        let flagged: std::collections::HashSet<u32> = flagged.iter().copied().collect();
-        let rows: Vec<(u32, i64)> = {
-            let conn = self.conn();
-            let mut stmt = conn.prepare("SELECT uid, flags FROM messages WHERE folder_id = ?1")?;
-            stmt.query_map([folder.0], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
-        };
-        let changes: Vec<(u32, Flags)> = rows
-            .into_iter()
-            .filter_map(|(uid, bits)| {
-                let old = Flags::from_bits(bits);
-                let new = Flags { seen: !unseen.contains(&uid), flagged: flagged.contains(&uid), ..old };
-                (new != old).then_some((uid, new))
-            })
-            .collect();
-        if changes.is_empty() { Ok(0) } else { self.update_flags(folder, &changes) }
-    }
-
     /// Has a sync of this folder ever finished? False while its first sync is still to come or running.
     pub fn folder_was_synced(&self, folder: FolderId) -> Result<bool> {
         let at: Option<i64> = self
@@ -496,22 +477,6 @@ impl Store {
         }
         tx.commit()?;
         Ok(added)
-    }
-
-    /// Update flags for existing messages. Unknown UIDs are ignored.
-    pub fn update_flags(&self, folder: FolderId, flags: &[(u32, Flags)]) -> Result<usize> {
-        let mut conn = self.conn();
-        let tx = write_tx(&mut conn)?;
-        let mut changed = 0;
-        {
-            let mut stmt =
-                tx.prepare("UPDATE messages SET flags = ?3 WHERE folder_id = ?1 AND uid = ?2 AND flags != ?3")?;
-            for (uid, f) in flags {
-                changed += stmt.execute(params![folder.0, *uid as i64, f.to_bits()])?;
-            }
-        }
-        tx.commit()?;
-        Ok(changed)
     }
 
     pub fn delete_uids(&self, folder: FolderId, uids: &[u32]) -> Result<usize> {
@@ -618,6 +583,15 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(format!("message#{}", id.0)))
     }
 
+    /// The size the server gave for a message, in bytes.
+    pub fn message_size(&self, id: MessageId) -> Result<u32> {
+        self.conn()
+            .query_row("SELECT size FROM messages WHERE id = ?1", [id.0], |r| r.get::<_, i64>(0))
+            .optional()?
+            .map(|n| n.clamp(0, i64::from(u32::MAX)) as u32)
+            .ok_or_else(|| StoreError::NotFound(format!("message#{}", id.0)))
+    }
+
     pub fn message_flags(&self, id: MessageId) -> Result<Flags> {
         self.conn()
             .query_row("SELECT flags FROM messages WHERE id = ?1", [id.0], |r| r.get(0))
@@ -627,7 +601,10 @@ impl Store {
     }
 
     pub fn set_message_flags(&self, id: MessageId, flags: Flags) -> Result<()> {
-        self.conn().execute("UPDATE messages SET flags = ?2 WHERE id = ?1", params![id.0, flags.to_bits()])?;
+        self.conn().execute(
+            "UPDATE messages SET flags = ?2, flags_changed_at = unixepoch() WHERE id = ?1",
+            params![id.0, flags.to_bits()],
+        )?;
         Ok(())
     }
 
@@ -917,7 +894,8 @@ const LIST_FOLDERS_SQL: &str = "SELECT f.id, f.path, f.delimiter, f.role, f.uid_
      GROUP BY f.id";
 
 /// Finds the other copies through the `messages_message_id` index.
-const COPY_FLAGS_SQL: &str = "UPDATE messages SET flags = (SELECT flags FROM messages WHERE id = ?1)
+const COPY_FLAGS_SQL: &str = "UPDATE messages SET flags = (SELECT flags FROM messages WHERE id = ?1),
+         flags_changed_at = unixepoch()
      WHERE id != ?1
        AND message_id_header IS NOT NULL
        AND message_id_header = (SELECT message_id_header FROM messages WHERE id = ?1)
