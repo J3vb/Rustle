@@ -41,6 +41,18 @@ impl Security {
     pub fn password_set(&self) -> bool {
         matches!(Vault::new(&*self.slot).lock(), Ok(Lock::Password))
     }
+
+    /// For locking: a slot that cannot be read right now counts as "a password is set", so
+    /// a short hiccup in Windows never turns locking off.
+    pub fn may_have_password(&self) -> bool {
+        match Vault::new(&*self.slot).lock() {
+            Ok(lock) => lock == Lock::Password,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the key slot; locking stays on");
+                true
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -482,6 +482,7 @@ impl Engine {
                         let all_done = async { while busy.join_next().await.is_some() {} };
                         if tokio::time::timeout_at(until, all_done).await.is_err() {
                             warn!(cut_off = busy.len(), "closing while actions are still running");
+                            busy.abort_all();
                         }
                     }
                     outbox.abort();

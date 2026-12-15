@@ -35,15 +35,7 @@ pub const SEND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Close the window that shows `view`, keeping a reply being written as a draft.
 fn close_window_of(view: &gpui::WeakEntity<MailView>, cx: &mut gpui::App) {
     let Some(entity) = view.upgrade() else { return };
-    entity.update(cx, |v, cx| {
-        if let Some(compose) = v.compose.clone() {
-            compose.update(cx, |c, cx| {
-                if !c.busy {
-                    c.save_draft(cx);
-                }
-            });
-        }
-    });
+    entity.update(cx, |v, cx| v.keep_draft_now(cx));
     for window in cx.windows() {
         let Some(handle) = window.downcast::<MailView>() else { continue };
         if handle.entity(cx).is_ok_and(|e| e == entity) {
@@ -54,13 +46,22 @@ fn close_window_of(view: &gpui::WeakEntity<MailView>, cx: &mut gpui::App) {
 }
 
 impl MailView {
+    /// Keep what is being written in this window as a draft, also a mail still being sent.
+    fn keep_draft_now(&mut self, cx: &mut Context<Self>) {
+        if let Some(compose) = self.compose.clone() {
+            compose.update(cx, |c, cx| {
+                c.save_draft(cx);
+            });
+        }
+    }
+
     /// Start watching, in the main window of an encrypted store (not the demo, not a one-mail window).
     pub(super) fn watch_away(&mut self, cx: &mut Context<Self>) {
         if self.reader || self.away.started {
             return;
         }
         let Some(security) = &self.security else { return };
-        self.away.away.password_set = security.password_set();
+        self.away.away.password_set = security.may_have_password();
         self.away.started = true;
         tracing::info!(password_set = self.away.away.password_set, "watching for the user going away");
         // Where Windows cannot say (other systems, or a failed call), key presses in Rustle's
@@ -125,7 +126,7 @@ impl MailView {
     /// The unlock password was set, changed or removed in Settings.
     pub(super) fn password_changed(&mut self) {
         if let Some(security) = &self.security {
-            self.away.away.password_set = security.password_set();
+            self.away.away.password_set = security.may_have_password();
         }
         if !self.away.away.password_set {
             self.away.waiting = None;
@@ -144,14 +145,15 @@ impl MailView {
         if !self.can_lock() || self.away.away.locking {
             return;
         }
-        // A mail that is being handed to the engine right now would be lost: wait for it (the
-        // checks every 2 seconds try again), but not for ever.
+        // A mail that is being handed to the engine right now would be lost: an idle lock waits
+        // for it (the checks every 2 seconds try again), but not for ever. Lock now, Windows
+        // lock and sleep lock at once (security first); the mail is then kept in Drafts too.
         let sending = self.compose.as_ref().is_some_and(|c| c.read(cx).busy)
             || self
                 .readers
                 .iter()
                 .any(|(_, w)| w.read(cx).is_ok_and(|r| r.compose.as_ref().is_some_and(|c| c.read(cx).busy)));
-        if sending {
+        if sending && why == Why::Idle {
             let waiting = self.away.waiting.get_or_insert((why, std::time::Instant::now()));
             // Lock now and sleep must not be forgotten behind an idle lock that may lapse.
             if matches!(why, Why::Asked | Why::Slept) {
@@ -181,6 +183,17 @@ impl MailView {
             });
         }
         self.close_readers(cx);
+        // A one-mail window that opened but is not in the list yet closes too.
+        let me = cx.entity();
+        for window in cx.windows() {
+            let Some(handle) = window.downcast::<MailView>() else { continue };
+            if handle.entity(cx).is_ok_and(|e| e != me) {
+                let _ = handle.update(cx, |reader, window, cx| {
+                    reader.keep_draft_now(cx);
+                    window.remove_window();
+                });
+            }
+        }
         let mut not_kept = self.not_kept();
         if sending {
             let note = "A mail you were sending is also in Drafts: look in Sent before you send it again.";

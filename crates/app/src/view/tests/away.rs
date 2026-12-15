@@ -187,15 +187,20 @@ fn settings_change_the_lock_time_and_the_windows_switch(cx: &mut TestAppContext)
 fn a_lock_waits_for_a_mail_being_sent(cx: &mut TestAppContext) {
     let (view, _rec, cx) = open_with(cx, store_with_mail());
     view.update(cx, |v, cx| {
+        v.settings.lock_after_minutes = 5;
         v.away.away.probes = crate::away::Probes::NONE;
         v.use_security(Some(security_with_password()), cx);
     });
+    let away_for_long = |v: &mut MailView| v.away.away.last_key = Instant::now() - Duration::from_secs(3600);
     let locked = locks(&view, cx);
     cx.simulate_keystrokes("ctrl-n");
     let compose = compose_of(&view, cx).unwrap();
     compose.update(cx, |c, _| c.busy = true);
 
-    view.update(cx, |v, cx| v.lock_now(Why::Asked, cx));
+    view.update(cx, |v, cx| {
+        away_for_long(v);
+        v.lock_now(Why::Idle, cx);
+    });
     cx.executor().advance_clock(CHECK_EVERY);
     cx.run_until_parked();
     assert!(locked.borrow().is_empty(), "waits while the mail is being sent");
@@ -203,7 +208,7 @@ fn a_lock_waits_for_a_mail_being_sent(cx: &mut TestAppContext) {
     compose.update(cx, |c, _| c.busy = false);
     cx.executor().advance_clock(CHECK_EVERY);
     cx.run_until_parked();
-    assert_eq!(*locked.borrow(), vec![Why::Asked], "locks on the next check");
+    assert_eq!(*locked.borrow(), vec![Why::Idle], "locks on the next check");
 }
 
 /// Review finding: where Windows cannot say how long the user was away, only key presses
@@ -249,6 +254,7 @@ fn a_mail_window_the_lock_missed_closes_itself(cx: &mut TestAppContext) {
 fn a_lock_waits_for_a_reply_being_sent_from_a_mail_window(cx: &mut TestAppContext) {
     let (view, _rec, cx) = open_with(cx, store_with_mail_and_trash());
     view.update(cx, |v, cx| {
+        v.settings.lock_after_minutes = 5;
         v.away.away.probes = crate::away::Probes::NONE;
         v.use_security(Some(security_with_password()), cx);
     });
@@ -261,14 +267,17 @@ fn a_lock_waits_for_a_reply_being_sent_from_a_mail_window(cx: &mut TestAppContex
     let compose = reader.read_with(&own, |r, _| r.compose.clone()).expect("a reply");
     compose.update(&mut own, |c, _| c.busy = true);
 
-    view.update(cx, |v, cx| v.lock_now(Why::Asked, cx));
+    view.update(cx, |v, cx| {
+        v.away.away.last_key = Instant::now() - Duration::from_secs(3600);
+        v.lock_now(Why::Idle, cx);
+    });
     cx.run_until_parked();
     assert!(locked.borrow().is_empty(), "waits for the reply being sent");
 
     compose.update(&mut own, |c, _| c.busy = false);
     cx.executor().advance_clock(CHECK_EVERY);
     cx.run_until_parked();
-    assert_eq!(*locked.borrow(), vec![Why::Asked]);
+    assert_eq!(*locked.borrow(), vec![Why::Idle]);
 }
 
 /// Review finding: after the wait, a mail still being sent was neither kept nor mentioned.
@@ -318,9 +327,10 @@ fn a_waiting_idle_lock_is_dropped_when_the_user_is_back(cx: &mut TestAppContext)
     assert!(view.read_with(cx, |v, _| v.away.waiting.is_none()));
 }
 
-/// Review finding: Lock now while an idle lock waited for a send was forgotten once the user moved.
+/// Review finding: Lock now waited up to 30 seconds for a mail being sent, with the mail on
+/// screen. It locks at once now (security first) and keeps that mail in Drafts too.
 #[gpui::test]
-fn lock_now_is_not_lost_behind_a_waiting_idle_lock(cx: &mut TestAppContext) {
+fn lock_now_does_not_wait_for_a_mail_being_sent(cx: &mut TestAppContext) {
     let (view, _rec, cx) = open_with(cx, store_with_mail());
     view.update(cx, |v, cx| {
         v.away.away.probes = crate::away::Probes::NONE;
@@ -328,17 +338,12 @@ fn lock_now_is_not_lost_behind_a_waiting_idle_lock(cx: &mut TestAppContext) {
     });
     let locked = locks(&view, cx);
     cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("someone@example.net");
     let compose = compose_of(&view, cx).unwrap();
     compose.update(cx, |c, _| c.busy = true);
-    view.update(cx, |v, cx| {
-        v.lock_now(Why::Idle, cx);
-        v.lock_now(Why::Asked, cx);
-    });
-    cx.executor().advance_clock(CHECK_EVERY);
-    cx.run_until_parked();
-    assert!(locked.borrow().is_empty());
-    compose.update(cx, |c, _| c.busy = false);
-    cx.executor().advance_clock(CHECK_EVERY);
+    let drafts_before = view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap().len());
+    view.update(cx, |v, cx| v.lock_now(Why::Asked, cx));
     cx.run_until_parked();
     assert_eq!(*locked.borrow(), vec![Why::Asked]);
+    assert_eq!(view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap().len()), drafts_before + 1);
 }
