@@ -57,6 +57,7 @@ mod message_row;
 mod outbox;
 mod pdf_big;
 mod pdf_preview;
+mod picture_check;
 mod reader;
 pub use reader::{quit_from_anywhere, set_main_window};
 mod reminders;
@@ -432,6 +433,8 @@ pub struct MailView {
     reading_shown: Option<MessageId>,
     /// Decoded pictures of the open message, with their size in pixels.
     pictures: HashMap<String, (Arc<gpui::Image>, (f32, f32))>,
+    /// Virus checks of the open message's pictures; only passed ones are drawn.
+    picture_checks: picture_check::PictureChecks,
     /// PDF previews of the open message, by attachment index.
     pdfs: HashMap<(MessageId, usize), PdfView>,
     /// The PDF page that is shown big, over the window.
@@ -619,6 +622,7 @@ impl MailView {
             reading_scroll: gpui::ScrollHandle::new(),
             reading_shown: None,
             pictures: HashMap::new(),
+            picture_checks: HashMap::new(),
             pdfs: HashMap::new(),
             pdf_big: None,
             pdf_big_focus: cx.focus_handle(),
@@ -2716,7 +2720,7 @@ impl MailView {
                 let a = att.clone();
                 let save_as = att.clone();
                 let ix = att.index;
-                let flagged = matches!(self.pdfs.get(&(id, ix)), Some(PdfView::Flagged(_)));
+                let flagged = self.flagged_by(id, ix).is_some();
                 chips = chips.child(
                     div()
                         .id(("attachment", att.index))
@@ -2900,12 +2904,15 @@ impl MailView {
         col.child(text.child(lines))
     }
 
-    /// Turn stored picture bytes into drawable images, once per picture. The bytes
-    /// decide the type; SVG and pictures too big to decode are never drawn.
-    fn sync_pictures(&mut self) {
-        self.pictures.retain(|src, _| self.state.pictures.contains_key(src));
+    /// Turn stored picture bytes into drawable images, once per picture, after
+    /// their virus check. The bytes decide the type; SVG and pictures too big to
+    /// decode are never drawn.
+    fn sync_pictures(&mut self, cx: &mut Context<Self>) {
+        self.sync_picture_checks(cx);
+        let keep: Vec<String> = self.pictures.keys().filter(|src| self.picture_allowed(src)).cloned().collect();
+        self.pictures.retain(|src, _| keep.contains(src));
         for (src, pic) in &self.state.pictures {
-            if self.pictures.contains_key(src) {
+            if self.pictures.contains_key(src) || !self.picture_allowed(src) {
                 continue;
             }
             let Some(format) = rustle_engine::images::drawable(&pic.data).and_then(image_format) else { continue };
@@ -3437,7 +3444,7 @@ impl Render for MailView {
         }
         self.use_colours(window, cx);
         self.sync_web(window, cx);
-        self.sync_pictures();
+        self.sync_pictures(cx);
         self.sync_pdfs(cx);
         self.fitted = self.layout.fit(f32::from(window.viewport_size().width));
         let base = px(self.settings.text_size.base_px());
@@ -5977,6 +5984,29 @@ mod tests {
         }
     }
 
+    /// Coordinator, after PR 102: a forward carries the original attachments
+    /// along, so a flagged one stops the send with a clear reason.
+    #[gpui::test]
+    fn a_forward_with_a_flagged_attachment_is_not_sent(cx: &mut TestAppContext) {
+        let (view, rec, cx) = open_with(cx, store_with_mail());
+        let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+        let mut raw = b"From: Anna <anna@example.be>\r\nSubject: Subject 30\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nThe invoice.\r\n--b\r\nContent-Type: application/octet-stream; name=\"invoice.zip\"\r\nContent-Disposition: attachment; filename=\"invoice.zip\"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n".to_vec();
+        raw.extend(crate::scan::tests::eicar());
+        raw.extend_from_slice(b"\r\n--b--\r\n");
+        view.read_with(cx, |v, _| v.state.store().save_body(id, &raw).unwrap());
+        cx.simulate_keystrokes("down");
+        rec.take();
+        let fwd = center(cx, "forward");
+        cx.simulate_click(fwd, Modifiers::none());
+        cx.simulate_input("bookkeeper@example.be");
+        cx.simulate_keystrokes("ctrl-enter");
+        assert!(rec.take().is_empty(), "nothing goes to the engine");
+        assert!(cx.debug_bounds("compose-error").is_some(), "the reason is shown");
+        let error = view.read_with(cx, |v, cx| v.compose.as_ref().and_then(|c| c.read(cx).error.clone()));
+        assert!(error.as_deref().is_some_and(|e| e.contains("\"invoice.zip\" is dangerous")), "{error:?}");
+        cx.update(|_, cx| assert!(!super::compose_window::sending_now(cx), "a new send may start"));
+    }
+
     #[gpui::test]
     fn failed_send_keeps_the_message_and_discard_asks_first(cx: &mut TestAppContext) {
         let (view, rec, cx) = open_with(cx, store_with_mail());
@@ -8328,6 +8358,7 @@ mod tests {
     mod mail_file;
     mod notice_privacy;
     mod pdf;
+    mod picture_check;
     mod quick_keys;
     mod safe_link;
     mod sidebar;

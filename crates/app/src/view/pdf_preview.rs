@@ -247,13 +247,23 @@ fn flagged_warning(ix: usize, filename: &str, by: &str) -> gpui::AnyElement {
 
 impl MailView {
     /// When the virus check already flagged this attachment, say so and return true.
+    /// Who flagged attachment `index` of `message`, by its PDF preview or, in the
+    /// open mail, its picture preview.
+    pub(super) fn flagged_by(&self, message: MessageId, index: usize) -> Option<&'static str> {
+        if let Some(PdfView::Flagged(by)) = self.pdfs.get(&(message, index)) {
+            return Some(by);
+        }
+        let open = matches!(&self.state.body, crate::state::BodyView::Ready(id, _) if *id == message);
+        open.then(|| self.picture_flagged_by(&crate::state::attachment_key(index))).flatten()
+    }
+
     pub(super) fn refuse_if_flagged(
         &mut self,
         message: MessageId,
         att: &AttachmentInfo,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(PdfView::Flagged(by)) = self.pdfs.get(&(message, att.index)) else { return false };
+        let Some(by) = self.flagged_by(message, att.index) else { return false };
         let refused = crate::scan::Flagged { name: crate::attachments::display_name(&att.filename), by };
         self.state.status = Status::Error(refused.to_string());
         cx.notify();

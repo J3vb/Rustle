@@ -1,5 +1,5 @@
-//! Virus check for attachments before Rustle previews a PDF, saves or opens an
-//! attachment, or saves a whole mail. (Picture previews are not checked yet.) On
+//! Virus check for attachments before Rustle previews a PDF or a picture, saves
+//! or opens an attachment, saves a whole mail or forwards its attachments. On
 //! Windows it asks the installed virus scanner (Windows Security or another one
 //! that plugs into AMSI). The EICAR test file is always caught, so the warning
 //! can be tried on any PC without real malware.
@@ -205,6 +205,24 @@ pub fn whole_mail_in_time(raw: Vec<u8>) -> anyhow::Result<(Vec<u8>, bool)> {
     .map_err(|e| anyhow::anyhow!("{e}. Rustle did not save the mail."))?;
     let checked = verdict?;
     Ok((raw, checked))
+}
+
+/// Check a mail whose attachments go along with a forward. The error says why
+/// the mail was not sent.
+pub fn forwarded_in_time(raw: Vec<u8>) -> Result<bool, String> {
+    let len = raw.len();
+    let (_, verdict) = in_time(
+        move || {
+            let verdict = refuse_if_any_attachment_flagged(&raw);
+            (raw, verdict)
+        },
+        limit_for(len),
+        None,
+    )
+    .map_err(|e| {
+        format!("The forwarded attachments could not be checked for viruses ({e}). Rustle did not send this mail.")
+    })?;
+    verdict.map_err(|f| format!("{} says \"{}\" is dangerous. Rustle did not send this mail.", f.by, f.name))
 }
 
 /// Run blocking work (a save with its virus check) on a thread of its own, so a

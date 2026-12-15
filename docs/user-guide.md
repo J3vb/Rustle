@@ -136,6 +136,8 @@ For your safety a click only opens PDFs, pictures, text, calendar and contact fi
 
 A PDF shows its first pages as small pictures under the file names. Click a page to see it big over the window; **Previous** and **Next** (or ← and →) go through the pages, and Esc, **Close** or a click beside the page closes it. While a page is big, the other keys do nothing, so you cannot delete the mail under it by accident. **Open in PDF app** opens the file in your own PDF program.
 
+Virus check: before Rustle shows a PDF or a picture, saves or opens an attachment, saves a mail as .eml or forwards a mail with its attachments, it asks Windows Security (or the virus scanner you use instead) to check the file. A flagged file gets a red border and a warning, and Rustle will not show, save, open or forward it. When no virus scanner answers, the file is allowed and the status line says it was not checked. PDF pages are drawn by a separate, locked-down Rustle helper that cannot read your files, use the network or change anything, so a bad PDF cannot harm your PC through the preview.
+
 Forgot to attach? When your text says "attached", "bijlage", "pièce jointe" or similar and nothing is attached, the first **Send** stops and says so. Press **Send** again to send it anyway. Words in the quoted mail and in your signature don't count.
 
 ## Mail as a file

@@ -171,6 +171,7 @@ impl MailView {
             .state
             .page_picture_names()
             .iter()
+            .filter(|src| self.picture_allowed(src))
             .filter_map(|src| {
                 let pic = self.state.pictures.get(src)?;
                 Some((rustle_protocol::original::picture_address(src), (pic.mime.clone(), pic.data.clone())))
