@@ -3,6 +3,7 @@
 //! The engine writes, the UI reads. Each side opens its own [`Store`]; SQLite in
 //! WAL mode lets readers and one writer work at the same time.
 
+mod account_edits;
 mod calendars;
 mod contacts;
 mod drafts;

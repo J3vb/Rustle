@@ -176,11 +176,25 @@ Click **Bcc** next to the Cc line to add people the other recipients do not see.
 
 ## Drafts
 
-A message you are writing is saved by itself a moment after you stop typing, and when you close it with Esc or **Close**. The **Drafts** button at the top (it shows only when there are drafts) lists them; click one to go on writing. Sending removes the draft, **Discard** throws it away (it asks first). Drafts are kept on this computer only, not in the Drafts folder on the mail server.
+A message you are writing is saved by itself a moment after you stop typing, and when you close it with Esc or **Close**. The **Drafts** button at the top (it shows only when there are drafts) lists them; click one to go on writing. Sending removes the draft, **Discard** throws it away (it asks first).
+
+When you close a message with Esc or **Close**, a copy also goes to the **Drafts** folder on your mail server, so you can finish it in webmail or on your phone. Each time you close it again, the copy there is replaced by the newer version. Sending, **Discard** or deleting the draft here removes that copy too. A message still being written while Rustle is closed stays on this computer until you close it. Addresses that are not finished yet are left out of the copy on the server; your draft here keeps everything. A draft you start in webmail or on your phone shows in the Drafts folder here, but opens to read, not to go on writing.
+
+## Account settings
+
+Click the small wheel behind an account's name. There you can change **Your name** (press **Save name**; it is shown in front of your address in mail you send), the signature and the send-as addresses. For an account with its own servers (not Gmail, Outlook or a known provider) the incoming and outgoing server and port are there too: change them, type your password and press **Sign in again**. Rustle only keeps the new servers when signing in there works.
+
+## Account settings
+
+Click the small wheel behind an account's name. There you can change **Your name** (press **Save name**; it is shown in front of your address in mail you send), the signature and the send-as addresses. For an account with its own servers (not Gmail, Outlook or a known provider) the incoming and outgoing server and port are there too: change them, type your password and press **Sign in again**. Rustle only keeps the new servers when signing in there works.
 
 ## Signature
 
 Click the small wheel behind an account's name in the folder list, type the text under **Signature** and press **Save signature**. It is put under every new message, reply and forward from that account (above the quoted mail). Picking another sender while writing swaps in that account's signature.
+
+## Send as another address
+
+Do you also send as `info@yourshop.be` through the same account? Click the small wheel behind the account's name, type the addresses under **Send as** (one per line, like `Shop <info@yourshop.be>`) and press **Save addresses**. While writing, click **From** to switch between the account's own address and these. A reply to mail that was sent to one of them goes out from that address by itself, and a draft remembers which one you picked. The mail server must allow sending as that address (Gmail: add it under *Send mail as* in Gmail's settings first).
 
 ## Columns of the mail list
 
