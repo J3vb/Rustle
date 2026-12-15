@@ -149,6 +149,24 @@ fn search_results_are_not_sorted_by_a_click(cx: &mut TestAppContext) {
     assert_eq!(order(&view, cx), (SortBy::Subject, true), "the folder keeps its order for later");
 }
 
+/// "All inboxes" also comes newest first, whatever the order of the folders: a click
+/// on a name changes nothing there and no column shows an arrow.
+#[gpui::test]
+fn all_inboxes_is_not_sorted_by_a_click(cx: &mut TestAppContext) {
+    let (view, cx) = open_wide(cx, store_with_folder_tree());
+    click(cx, "column-subject");
+    assert_eq!(drawn(cx, &["column-sorted-up"]), ["column-sorted-up"]);
+    click(cx, "all-inboxes");
+    assert_eq!(drawn(cx, &["column-sorted-up", "column-sorted-down"]), [] as [&str; 0]);
+    let found = subjects(&view, cx, 3);
+    click(cx, "column-date");
+    assert_eq!(drawn(cx, &["column-sorted-up", "column-sorted-down"]), [] as [&str; 0]);
+    assert_eq!(subjects(&view, cx, 3), found);
+    assert_eq!(order(&view, cx), (SortBy::Subject, true), "the folders keep their order for later");
+    click(cx, "folder-INBOX");
+    assert_eq!(drawn(cx, &["column-sorted-up"]), ["column-sorted-up"], "back in a folder, the arrow is back");
+}
+
 /// The choice of columns and the order are two things: "Restore default columns"
 /// leaves the order, and a column that is switched off can still be sorted on.
 #[gpui::test]

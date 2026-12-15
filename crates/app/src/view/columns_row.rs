@@ -129,8 +129,9 @@ impl MailView {
                     })),
             );
         // A click on a name sorts the folder on that column; a second click turns the
-        // order around. Search results always come newest first.
-        let order = self.state.search.is_none().then(|| self.state.list_order());
+        // order around. Search results and "All inboxes" always come newest first.
+        let plain = self.state.search.is_some() || self.state.all_inboxes;
+        let order = (!plain).then(|| self.state.list_order());
         for column in columns::ALL {
             let width = fit.width(column);
             if width.is_none() && column != Column::Subject {
