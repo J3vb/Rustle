@@ -29,6 +29,7 @@ mod notify;
 mod pdf;
 mod reminders;
 mod rich;
+mod rules_dialog;
 mod selection;
 mod settings;
 mod settings_view;
@@ -86,6 +87,7 @@ fn main() -> Result<()> {
         cx.bind_keys(textarea::key_bindings());
         cx.bind_keys(settings_view::key_bindings());
         cx.bind_keys(folder_dialog::key_bindings());
+        cx.bind_keys(rules_dialog::key_bindings());
         cx.bind_keys(lock::key_bindings());
         cx.on_action(|_: &Quit, cx| cx.quit());
         theme::add_bundled_fonts(cx);

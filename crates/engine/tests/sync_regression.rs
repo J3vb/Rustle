@@ -2474,3 +2474,78 @@ async fn one_broken_calendar_does_not_stop_the_others() {
     let r = sync_calendars_at(&s.store, &s.server, s.creds.as_ref(), &s.account, 1100).await.unwrap().unwrap();
     assert_eq!((r.fetched, r.failed), (1, 0), "the healed calendar catches up");
 }
+
+mod mail_rules {
+    use super::*;
+    use rustle_domain::{Rule, RuleAction, RuleField};
+
+    fn rule(s: &Setup, field: RuleField, contains: &str, action: RuleAction) {
+        s.store
+            .save_rule(&Rule {
+                id: None,
+                account: s.account.id,
+                field,
+                contains: contains.into(),
+                action,
+                enabled: true,
+            })
+            .unwrap();
+    }
+
+    /// New mail that a rule moves away is moved on the server and gets no notice; other
+    /// new mail still does.
+    #[test]
+    fn rules_sort_new_mail_and_moved_mail_gets_no_notice() {
+        let s = setup();
+        s.server.add_folder("News", None);
+        s.server.deliver("INBOX", "Already there", "news@shop.example", 100);
+        let handle = watching_engine(&s);
+        handle.send(Command::SyncAccount(s.account.id));
+        events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+        let news = s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == "News").unwrap().id;
+        rule(&s, RuleField::From, "shop.example", RuleAction::Move(news));
+        rule(&s, RuleField::Subject, "invoice", RuleAction::Flag);
+        wait_until("the inbox is being watched", || s.server.idle_counts().1 == 1);
+
+        s.server.deliver("INBOX", "Big sale", "news@shop.example", 200);
+        s.server.deliver("INBOX", "Your invoice", "Anna <anna@example.com>", 300);
+        let events = events_until(&handle, |e| matches!(e, Event::NewMail { .. }));
+        assert_eq!(new_mail_subjects(&events), vec!["Your invoice"], "the moved mail is not news: {events:?}");
+        wait_until("the sale moved on the server", || s.server.uids("News").len() == 1);
+        assert_eq!(s.server.uids("INBOX").len(), 2, "the old mail and the invoice stay");
+        let invoice =
+            s.store.list_messages(s.inbox().id, 10, 0).unwrap().into_iter().find(|m| m.subject == "Your invoice");
+        assert!(invoice.is_some_and(|m| m.flags.flagged), "flagged by the second rule");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn run_rules_on_a_folder_works_on_mail_that_was_already_there() {
+        let s = setup();
+        s.server.deliver("INBOX", "Old newsletter", "news@shop.example", 100);
+        s.server.deliver("INBOX", "From Anna", "anna@example.com", 200);
+        let handle = watching_engine(&s);
+        handle.send(Command::SyncAccount(s.account.id));
+        events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+        rule(&s, RuleField::From, "shop.example", RuleAction::MarkRead);
+        handle.send(Command::RunRules(s.inbox().id));
+        let events = events_until(&handle, |e| matches!(e, Event::RulesRan { .. }));
+        assert_eq!(events.last(), Some(&Event::RulesRan { folder: s.inbox().id, acted: 1, error: None }));
+        let read: Vec<_> = s
+            .store
+            .list_messages(s.inbox().id, 10, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.flags.seen)
+            .map(|m| m.subject)
+            .collect();
+        assert_eq!(read, vec!["Old newsletter"]);
+        handle.shutdown();
+    }
+}
+
+#[test]
+fn run_rules_log_line_holds_no_mail_text() {
+    let cmd = Command::RunRules(rustle_domain::FolderId(4));
+    assert_eq!(cmd.summary(), "RunRules folder=4");
+}

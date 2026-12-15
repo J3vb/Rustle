@@ -130,6 +130,8 @@ enum MenuItem {
     /// One place up (-1) or down (+1) in the folder list.
     StepFolder(FolderId, isize),
     StepAccount(AccountId, isize),
+    /// The rules dialog of the account, with a new rule for the sender of this mail when given.
+    Rules(AccountId, Option<MessageId>),
 }
 const TITLE_BAR_H: f32 = 36.0;
 const STATUS_BAR_H: f32 = 24.0;
@@ -383,6 +385,8 @@ pub struct MailView {
     menu: Option<ContextMenu>,
     folder_dialog: Option<Entity<FolderDialog>>,
     _folder_dialog_sub: Option<Subscription>,
+    rules_dialog: Option<Entity<crate::rules_dialog::RulesDialog>>,
+    _rules_dialog_sub: Option<Subscription>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
     password_dialog: Option<Entity<PasswordDialog>>,
@@ -523,6 +527,8 @@ impl MailView {
             menu: None,
             folder_dialog: None,
             _folder_dialog_sub: None,
+            rules_dialog: None,
+            _rules_dialog_sub: None,
             security: None,
             password_dialog: None,
             _password_dialog_sub: None,
@@ -1243,6 +1249,13 @@ impl MailView {
                 }
                 items.push((MenuItem::Move, "menu-move", "Move to…"));
                 items.push((MenuItem::Delete, "menu-delete", "Delete"));
+                if !self.reader
+                    && self.state.selection_len() == 1
+                    && let Some(m) = self.state.selected()
+                    && let Some(account) = self.state.folder(m.folder_id).map(|f| f.account_id)
+                {
+                    items.push((MenuItem::Rules(account, Some(m.id)), "menu-make-rule", "Make a rule…"));
+                }
             }
             MenuAbout::Folder(id) => {
                 let Some(f) = self.state.folder(id) else { return items };
@@ -1266,6 +1279,7 @@ impl MailView {
                 items.push((MenuItem::NewFolder(id, None), "menu-new-folder", "New folder…"));
                 items.push((MenuItem::SyncAccount(id), "menu-sync", "Sync now"));
                 items.push((MenuItem::AccountSettings(id), "menu-account", "Account and signature…"));
+                items.push((MenuItem::Rules(id, None), "menu-rules", "Mail rules…"));
                 if self.state.can_step_account(id, -1) {
                     items.push((MenuItem::StepAccount(id, -1), "menu-account-up", "Move up"));
                 }
@@ -1292,6 +1306,7 @@ impl MailView {
             MenuItem::OpenWindow => self.pop_out_selected(cx),
             MenuItem::CopyText => self.copy_text(&CopyText, window, cx),
             MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
+            MenuItem::Rules(account, sender) => self.open_rules(account, sender, cx),
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
             MenuItem::StepAccount(account, by) => self.step_account(account, by, cx),
             MenuItem::NewFolder(account, parent) => {
@@ -1362,6 +1377,40 @@ impl MailView {
         }));
         self.pending_focus = Some(dialog.read(cx).first_field(cx));
         self.folder_dialog = Some(dialog);
+        cx.notify();
+    }
+
+    fn open_rules(&mut self, account: AccountId, from_mail: Option<MessageId>, cx: &mut Context<Self>) {
+        if self.rules_dialog.is_some()
+            || self.folder_dialog.is_some()
+            || self.form.is_some()
+            || self.settings_view.is_some()
+        {
+            return;
+        }
+        let Some(tree) = self.state.accounts.iter().find(|t| t.account.id == account) else { return };
+        let (email, folders) = (tree.account.config.email.clone(), tree.folders.clone());
+        let store = self.state.store().clone();
+        let sender = from_mail
+            .and_then(|id| self.state.messages.iter().find(|m| m.id == id))
+            .and_then(|m| m.from.as_ref())
+            .map(|a| a.email.clone());
+        let start = sender.map(|s| (rustle_domain::RuleField::From, s));
+        let dialog = cx.new(|cx| crate::rules_dialog::RulesDialog::new(store, account, email, &folders, start, cx));
+        self._rules_dialog_sub =
+            Some(cx.subscribe(&dialog, |this: &mut Self, _, ev: &crate::rules_dialog::RulesEvent, cx| {
+                if let crate::rules_dialog::RulesEvent::Run(folder) = ev {
+                    this.engine.send(Command::RunRules(*folder));
+                    this.state.status = Status::Ok("Running the rules on the Inbox…".into());
+                }
+                this.rules_dialog = None;
+                this._rules_dialog_sub = None;
+                this.pending_focus = Some(this.focus.clone());
+                cx.notify();
+            }));
+        tracing::info!("mail rules opened");
+        self.pending_focus = Some(dialog.read(cx).first_field(cx));
+        self.rules_dialog = Some(dialog);
         cx.notify();
     }
 
@@ -3360,6 +3409,21 @@ impl Render for MailView {
             .text_color(Theme::text())
             .child(main)
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
+            .when_some(self.rules_dialog.clone(), |d, dialog| {
+                d.child(
+                    div()
+                        .id("rules-dialog-overlay")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_4()
+                        .bg(gpui::hsla(0., 0., 0., 0.55))
+                        .child(dialog),
+                )
+            })
             .when_some(self.folder_dialog.clone(), |d, dialog| {
                 d.child(
                     div()
@@ -3524,6 +3588,7 @@ mod tests {
             cx.bind_keys(crate::textarea::key_bindings());
             cx.bind_keys(crate::settings_view::key_bindings());
             cx.bind_keys(crate::folder_dialog::key_bindings());
+            cx.bind_keys(crate::rules_dialog::key_bindings());
             cx.bind_keys(crate::lock::key_bindings());
             cx.bind_keys(crate::contacts_view::key_bindings());
         });
@@ -8080,5 +8145,6 @@ mod tests {
     }
 
     mod actions;
+    mod rules;
     mod web;
 }

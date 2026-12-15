@@ -1699,6 +1699,15 @@ impl MailState {
                 self.status = Status::Ok(format!("Moved {count} {noun}"));
                 self.refresh_counts();
             }
+            Event::RulesRan { acted, error, .. } => {
+                self.status = match (error, acted) {
+                    (Some(e), _) => Status::Error(format!("The rules could not run: {e}")),
+                    (None, 0) => Status::Ok("The rules found nothing to do.".into()),
+                    (None, 1) => Status::Ok("The rules sorted 1 mail.".into()),
+                    (None, n) => Status::Ok(format!("The rules sorted {n} mails.")),
+                };
+                self.reload();
+            }
             Event::ImagesReady { message } => {
                 if matches!(&self.body, BodyView::Ready(id, _) if id == message) {
                     self.load_pictures(false);
