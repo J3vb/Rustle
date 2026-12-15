@@ -12,6 +12,26 @@ use rustle_protocol::unsubscribe::{ONE_CLICK_BODY, one_click_target};
 
 use crate::EngineError;
 
+impl crate::runtime::Engine {
+    /// `Command::Unsubscribe`: the one-click request, then `Event::Unsubscribed`.
+    pub(crate) fn spawn_unsubscribe(self: &std::sync::Arc<Self>, message: rustle_domain::MessageId, url: String) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            let error = match me.cfg.backend.unsubscribe_one_click(&url).await {
+                Ok(()) => {
+                    tracing::info!(message_id = message.0, "one-click unsubscribe sent");
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!(message_id = message.0, error = %e, "one-click unsubscribe failed");
+                    Some(e.to_string())
+                }
+            };
+            let _ = me.events.send(crate::Event::Unsubscribed { message, error }).await;
+        });
+    }
+}
+
 pub async fn post_one_click(url: &str) -> Result<(), EngineError> {
     let (host, target) =
         request_address(url).ok_or_else(|| EngineError::Server("not an address Rustle may contact".into()))?;

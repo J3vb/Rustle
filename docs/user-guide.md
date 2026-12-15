@@ -65,6 +65,10 @@ The bar above the mail list narrows the open folder. **Unread**, **Flagged**, **
 
 Above an open mail sits one row of buttons, each with an icon, in three groups: answer (**Reply**, **Reply all**, **Forward**), mark (**Mark read**, **Flag**, **Copy text**) and file (**Archive**, **Spam**, **Move to…**, **Delete**). The row always stays on one line. When the reading pane gets narrow the words go and the icons stay, first in the mark group, then in the file group, then in the answer group. In a very narrow pane only Reply, Reply all, Forward and Delete stay, and **⋯** (More) opens a menu with all the rest. Hold the mouse over a button to see its name and its key. The flag is orange on a flagged mail. With several mails selected the row has the buttons that work on all of them.
 
+## Mail rules
+
+Rules sort new mail in the Inbox by themselves. Right-click a mail and pick **Make a rule…** (the sender is filled in), or right-click an account and pick **Mail rules…**. A rule says: if the sender, the receiver or the subject has some text, then mark it read, flag it, move it to Trash or move it to a folder. Upper and lower case do not matter. Rules run top to bottom after each sync; a rule that moves a mail is the last one for that mail. Mail a rule moves away or marks read gives no new-mail notice. **Run on Inbox now** runs the rules on what is already in the Inbox. **Turn off** keeps a rule without using it. A rule that moves to a folder goes away when that folder is deleted.
+
 ## Empty Trash and Junk
 
 In Trash and Junk, the **Empty** button above the list deletes everything in the folder for good. It asks first.
@@ -121,6 +125,8 @@ Right-click: a message (or a selection of several) gives a menu with reply, forw
 The folder list on the left starts with the orange **New mail** button. Under it every account has a line with an arrow, an envelope and its name in the account's own colour. A click on that line closes the account: its folders are hidden and the line shows the unread mail (orange) and all mail (grey) of the account, without Spam, Trash, Drafts and Sent. Click again to open it.
 
 When two or more accounts have an Inbox, **All inboxes** sits right under New mail: it shows the Inbox of every account in one list, newest first, with the unread mail of all of them in its pill. Each row says which account it came from. Archive, Spam and Move work on mail of one account at a time; Delete works on any mix. To load older mail that is only on the server, open that account's own Inbox. Click any folder to leave it.
+
+To hide a folder you don't want to see, right-click it and pick **Hide folder**. Its subfolders go with it, and its mail no longer counts in the numbers of a closed account (a hidden Inbox still counts in All inboxes and the unread number). The mail itself stays where it is. "All Mail" folders (Gmail's and others that hold every mail a second time), Gmail's "Important" and Outlook's "Sync Issues" are hidden from the start. The last folder you can open can't be hidden. To see hidden folders again, right-click the account and pick **Show hidden folders**. They show dimmed, and **Show in folder list** on one of them brings it back for good.
 
 Every folder has an icon in the colour of its kind (Inbox blue, Drafts purple, Sent green, Spam orange, Trash grey, Archive yellow, your own folders gold). Behind the name stand the unread mail in an orange pill and all mail in grey; a folder with unread mail has its name in bold. A folder with subfolders has a small arrow: click it to hide or show the subfolders. A closed folder also counts the unread mail of the folders inside it, so you do not miss anything. Alt+↑ / Alt+↓ skip what is hidden. Rustle remembers what you closed, also after a restart.
 
@@ -192,10 +198,6 @@ When you close a message with Esc or **Close**, a copy also goes to the **Drafts
 
 Click the small wheel behind an account's name. There you can change **Your name** (press **Save name**; it is shown in front of your address in mail you send), the signature and the send-as addresses. For an account with its own servers (not Gmail, Outlook or a known provider) the incoming and outgoing server and port are there too: change them, type your password and press **Sign in again**. Rustle only keeps the new servers when signing in there works.
 
-## Account settings
-
-Click the small wheel behind an account's name. There you can change **Your name** (press **Save name**; it is shown in front of your address in mail you send), the signature and the send-as addresses. For an account with its own servers (not Gmail, Outlook or a known provider) the incoming and outgoing server and port are there too: change them, type your password and press **Sign in again**. Rustle only keeps the new servers when signing in there works.
-
 ## Signature
 
 Click the small wheel behind an account's name in the folder list, type the text under **Signature** and press **Save signature**. It is put under every new message, reply and forward from that account (above the quoted mail). Picking another sender while writing swaps in that account's signature.
@@ -223,6 +225,8 @@ Above the mail list is a row with the names of its columns: **From**, **Subject*
 A click on the flag, the dot or the Junk mark is for that row only: it does not open the mail and your selection stays as it is. On a closed conversation it is for all its mail. The columns with a small picture for a name say what they are when the mouse rests on the picture.
 
 Every row is one line high. A subject or a name that is too long is cut with "…"; make the list or the column wider to read more. The subject above an open mail is one line too: click it to read it whole, click again to fold it.
+
+**Sorting.** Click the name of a column to sort the folder on it; click again to turn the order around. An arrow behind the name (↑ or ↓) shows the column and the direction; a column with a picture for a name lights up instead. The first click shows what matters first: the newest mail for Date, flagged mail for the flag, mail with files for the paperclip, unread mail for the dot, A to Z for the names and the subject, small to big for Size. Junk has nothing to sort on. Rustle remembers the order. Conversations are grouped only when the list is sorted newest first; search results and **All inboxes** always come newest first.
 
 Drag the line behind **From**, **To** or **Correspondents** to make that column wider or narrower. A column stops growing where the list runs out of room; make the list wider first if you want more. When the list is too narrow for everything, the name columns shrink first; after that columns are left out one by one until there is room again: Size, Junk, the read dot, the paperclip, the flag, then To and Correspondents (one name column always stays). While the names are shrunk like that, their edges cannot be dragged. Your choice and the widths are remembered.
 
@@ -287,4 +291,4 @@ What it does not stop: a program spying on you while Rustle is open and unlocked
 
 ## Updates
 
-Release builds check GitHub Releases once a day. When a newer version is out, the status bar offers it; it downloads only when you click, is checked against its SHA-256, and installs on restart. How to publish a version: [releasing.md](releasing.md).
+Release builds check GitHub Releases once a day. When a newer version is out, the status bar offers it; it downloads only when you click, must be signed with Rustle's release key, and installs on restart. How to publish a version: [releasing.md](releasing.md).

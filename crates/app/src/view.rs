@@ -49,6 +49,7 @@ mod actions;
 mod away;
 mod columns_row;
 mod compose_window;
+mod copy_text;
 mod delete;
 mod event_dialog;
 mod forward_check;
@@ -68,10 +69,12 @@ mod reader;
 mod save_as;
 pub use reader::{quit_from_anywhere, set_main_window};
 mod reminders;
+mod rules_host;
 mod safe_link;
 mod sidebar;
 mod snooze;
 mod subject_line;
+mod taskbar;
 mod undo_send;
 mod unsubscribe;
 mod web;
@@ -81,6 +84,7 @@ mod zoom;
 
 pub use away::Locked;
 use message_row::{message_row, one_line, shown_subject};
+pub use taskbar::show_unread_on_taskbar;
 pub use web::WebMaker;
 
 actions!(
@@ -178,7 +182,12 @@ enum MenuItem {
     AccountSettings(AccountId),
     /// One place up (-1) or down (+1) in the folder list.
     StepFolder(FolderId, isize),
+    /// Leave the folder out of the folder list (true) or put it back (false).
+    HideFolder(FolderId, bool),
+    /// Show the account's hidden folders for now, or leave them out again.
+    RevealHidden(AccountId),
     StepAccount(AccountId, isize),
+    Rules(AccountId, Option<MessageId>), // the account's rules; a new one for this mail's sender
 }
 const TITLE_BAR_H: f32 = 36.0;
 const STATUS_BAR_H: f32 = 24.0;
@@ -515,6 +524,7 @@ pub struct MailView {
     /// The Unsubscribe card: for which mail, and how.
     unsubscribe_ask: Option<(MessageId, unsubscribe::Way)>,
     _folder_dialog_sub: Option<Subscription>,
+    rules_dialog: Option<(Entity<crate::rules_dialog::RulesDialog>, Subscription)>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
     /// Lock when away (main window only).
@@ -617,9 +627,9 @@ impl MailView {
         let (state, last_folder, can_save) = match only {
             Some(message) => (MailState::single(store.clone(), message), None, false),
             None => {
-                let (FolderPrefs { collapsed, order, last_folder }, can_save) =
+                let (FolderPrefs { collapsed, order, last_folder, hidden }, can_save) =
                     FolderPrefs::load(&store, layout_file.0.as_deref());
-                (MailState::arranged(store.clone(), collapsed, order), last_folder, can_save)
+                (MailState::arranged(store.clone(), collapsed, order, hidden), last_folder, can_save)
             }
         };
         Self {
@@ -711,6 +721,7 @@ impl MailView {
             opened_links: Some(Vec::new()),
             unsubscribe_ask: None,
             _folder_dialog_sub: None,
+            rules_dialog: None,
             security: None,
             away: Default::default(),
             password_dialog: None,
@@ -747,7 +758,15 @@ impl MailView {
                         rustle_engine::Event::RelocateFailed { messages, .. } => view.a_delete_ended(messages),
                         _ => {}
                     }
+                    let edited = matches!(event, rustle_engine::Event::FolderEdited { .. })
+                        .then(|| (view.state.hidden.clone(), view.state.selected_folder));
                     view.state.apply_event(&event);
+                    if let Some((hidden, open)) = edited {
+                        if hidden != view.state.hidden {
+                            view.remember_sidebar(cx);
+                        }
+                        view.top_of_list_if_moved(open);
+                    }
                     let cmds = view.state.take_pending();
                     view.send_all(cmds);
                     view.form_sees(&event, cx);
@@ -964,8 +983,13 @@ impl MailView {
             return;
         }
         // Its copy in the server's Drafts folder goes too.
-        let copy =
-            self.state.store().get_draft(id).ok().flatten().and_then(|d| Some((d.account, d.content.server_token?)));
+        let copy = self
+            .state
+            .store()
+            .get_draft(id)
+            .ok()
+            .flatten()
+            .and_then(|d| Some((d.content.server_account.unwrap_or(d.account), d.content.server_token?)));
         match self.state.store().delete_draft(id) {
             Ok(()) => {
                 if let Some((account, token)) = copy {
@@ -1427,6 +1451,7 @@ impl MailView {
                 items.push((MenuItem::Snooze, "menu-snooze", "Snooze…"));
                 items.push((MenuItem::Move, "menu-move", "Move to…"));
                 items.push((MenuItem::Delete, "menu-delete", "Delete"));
+                items.extend(self.make_rule_item());
             }
             MenuAbout::Folder(id) => {
                 let Some(f) = self.state.folder(id) else { return items };
@@ -1445,6 +1470,13 @@ impl MailView {
                 if self.state.can_step_folder(id, 1) {
                     items.push((MenuItem::StepFolder(id, 1), "menu-folder-down", "Move down"));
                 }
+                if self.state.in_hidden_folder(id) {
+                    // The folder it sits in is the one to show again.
+                } else if self.state.is_hidden(id) {
+                    items.push((MenuItem::HideFolder(id, false), "menu-show-folder", "Show in folder list"));
+                } else {
+                    items.push((MenuItem::HideFolder(id, true), "menu-hide-folder", "Hide folder"));
+                }
             }
             MenuAbout::Columns => {
                 let chosen = columns::ALL.into_iter().filter(|c| *c != Column::Subject);
@@ -1455,11 +1487,17 @@ impl MailView {
                 items.push((MenuItem::NewFolder(id, None), "menu-new-folder", "New folder…"));
                 items.push((MenuItem::SyncAccount(id), "menu-sync", "Sync now"));
                 items.push((MenuItem::AccountSettings(id), "menu-account", "Account and signature…"));
+                items.push((MenuItem::Rules(id, None), "menu-rules", "Mail rules…"));
                 if self.state.can_step_account(id, -1) {
                     items.push((MenuItem::StepAccount(id, -1), "menu-account-up", "Move up"));
                 }
                 if self.state.can_step_account(id, 1) {
                     items.push((MenuItem::StepAccount(id, 1), "menu-account-down", "Move down"));
+                }
+                if self.state.reveals_hidden(id) {
+                    items.push((MenuItem::RevealHidden(id), "menu-reveal-hidden", "Leave hidden folders out"));
+                } else if self.state.hidden_count(id) > 0 && !self.state.account_closed(id) {
+                    items.push((MenuItem::RevealHidden(id), "menu-reveal-hidden", "Show hidden folders"));
                 }
             }
         }
@@ -1489,8 +1527,11 @@ impl MailView {
             MenuItem::ToggleColumn(column) => self.toggle_column(column),
             MenuItem::DefaultColumns => self.default_columns(),
             MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
+            MenuItem::Rules(account, sender) => self.open_rules(account, sender, cx),
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
             MenuItem::StepAccount(account, by) => self.step_account(account, by, cx),
+            MenuItem::HideFolder(folder, hide) => self.hide_folder(folder, hide, cx),
+            MenuItem::RevealHidden(account) => self.reveal_hidden(account),
             MenuItem::NewFolder(account, parent) => {
                 let parent = parent.and_then(|id| self.state.folder(id)).map(|f| (f.id, f.display_name()));
                 self.ask_folder(FolderAsk::New { account, parent }, cx);
@@ -1555,6 +1596,9 @@ impl MailView {
         let dialog = cx.new(|cx| FolderDialog::new(ask, cx));
         self._folder_dialog_sub = Some(cx.subscribe(&dialog, |this: &mut Self, _, ev: &FolderDialogEvent, cx| {
             if let FolderDialogEvent::Do(command) = ev {
+                if let Command::RenameFolder { folder, .. } | Command::DeleteFolder(folder) = command.as_ref() {
+                    this.state.note_folder_edit(*folder);
+                }
                 this.engine.send(command.as_ref().clone());
             }
             this.close_folder_dialog(cx);
@@ -1659,32 +1703,6 @@ impl MailView {
         } else if self.state.clear_marks() {
             self.after_selection(None, cx);
         }
-    }
-
-    /// The marked text of the open message, if any is marked.
-    fn marked_text(&self) -> Option<String> {
-        let BodyView::Ready(id, body) = &self.state.body else { return None };
-        let (_, sel) = self.text_sel.filter(|(m, s)| m == id && !s.is_empty())?;
-        Some(sel.text(&body.lines)).filter(|t| !t.is_empty())
-    }
-
-    /// Ctrl+C: the marked text goes to the clipboard, or the whole message if nothing is marked.
-    fn copy_text(&mut self, _: &CopyText, _: &mut Window, cx: &mut Context<Self>) {
-        let BodyView::Ready(_, body) = &self.state.body else { return };
-        if self.state.selection_len() != 1 {
-            return;
-        }
-        let (text, what) = match self.marked_text() {
-            Some(text) => (text, "Copied the marked text"),
-            None => (selection::whole_text(&body.lines), "Copied the text of this message"),
-        };
-        if text.is_empty() {
-            return;
-        }
-        tracing::info!(chars = text.chars().count(), "message text copied");
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-        self.state.status = Status::Ok(what.into());
-        cx.notify();
     }
 
     /// The place in the message text closest to a point in the window.
@@ -3468,6 +3486,7 @@ impl Render for MailView {
             }))
             .children(self.render_pdf_big(f32::from(window.viewport_size().width), cx))
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
+            .children(self.render_rules_dialog())
             .when(self.keys_open, |d| d.child(self.render_key_list(cx)))
             .when_some(self.folder_dialog.clone(), |d, dialog| {
                 d.child(
@@ -3647,6 +3666,7 @@ mod tests {
             cx.bind_keys(crate::textarea::key_bindings());
             cx.bind_keys(crate::settings_view::key_bindings());
             cx.bind_keys(crate::folder_dialog::key_bindings());
+            cx.bind_keys(crate::rules_dialog::key_bindings());
             cx.bind_keys(crate::lock::key_bindings());
             cx.bind_keys(crate::contacts_view::key_bindings());
         });
@@ -7947,6 +7967,7 @@ mod tests {
     mod autostart;
     mod away;
     mod calendar_address;
+    mod column_sort;
     mod columns;
     mod compose;
     mod compose_window;
@@ -7959,6 +7980,7 @@ mod tests {
     mod picture_check;
     mod quick_filter;
     mod quick_keys;
+    mod rules;
     mod safe_link;
     mod server_drafts;
     mod settings;

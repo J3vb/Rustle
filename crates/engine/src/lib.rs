@@ -11,6 +11,7 @@ pub mod fake;
 pub mod images;
 pub mod leaving;
 pub mod outbox;
+pub mod rules;
 mod runtime;
 pub mod search;
 pub mod server_drafts;
