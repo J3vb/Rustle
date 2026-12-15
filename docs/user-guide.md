@@ -48,6 +48,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good (asks first) |
 | A | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
+| B | snooze the selected messages: they come back later (see Snooze). Also the **Snooze** button. |
 | Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Filters: `has:attachment`, `is:unread`, `is:read`, `is:flagged` (or `is:starred`), `after:2026-12-01` and `before:2026-12-31` (also `1-12-2026`). A filter works on its own too: `has:attachment is:unread`. Results come a moment after you stop typing. Enter or ↓ goes to the results at once, Esc clears. |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 | the Mail, Calendar and Contacts screen |
 | Ctrl+, | settings |
@@ -153,6 +154,10 @@ Good to know:
 
 Before a web link from a mail opens, Rustle looks for the tricks of fake mail. When the link shows one site but goes to another (the text says `www.bank.be`, the link goes to `bank.be.evil.net`), hides its real site behind an `@`, goes to a bare number (an IP address) or uses letters from other alphabets that look like ours, a card asks first. It says where the link really goes. **Don't open** (or Esc) keeps it closed; **Open anyway** opens it in your browser. Ordinary links open at once. Rustle checks this from the mail alone; nothing is sent anywhere.
 
+## Unsubscribe
+
+Mail from a mailing list (a newsletter, a shop) shows a small bar: **Unsubscribe**. A card says what Rustle will do before it does it. When the list allows it, Rustle sends one short request to the list's site and you are done (one-click). Otherwise it sends a short "unsubscribe" mail from your account, or opens the list's own page in your browser. Mail in Junk gets no button: answering spam tells the sender your address is read; delete it or leave it in Junk instead.
+
 ## Pictures from the web
 
 A sender can see that you opened a message when it loads pictures from the web, so Rustle waits. **Show pictures** loads them for that message; **Always show from …** also does it for all later mail from that sender. Pictures sent inside the mail always show. You can change this under Settings. Mail in Junk always asks first.
@@ -180,6 +185,10 @@ A closed conversation shows the size of all its mails together.
 ## Templates
 
 Text you write often, ready with one click. While writing, press **Templates** at the bottom. Click a template to put its text where the cursor is. To make one: write the text in the mail, type a name next to **Save my text as template** and press it. Only what you typed is saved, not the signature or the quoted mail. The same name saves over the old template. **×** deletes a template (click twice). Templates are kept in the encrypted file on this PC.
+
+## Snooze
+
+Not now, later. Select a mail (or several) and press **Snooze** or B, then pick when it comes back: **Later today**, **Tomorrow** (8:00), **This weekend** (Saturday 8:00) or **Next week** (Monday 8:00). The mail leaves the list and comes back in its folder as unread at that time, with a notice. **Snoozed** at the top shows what is hidden and when it comes back; **Back now** ends it early. Snooze is kept on this PC only: your phone or webmail still shows the mail. A mail that is deleted or moved somewhere else is no longer snoozed.
 
 ## Big folders
 

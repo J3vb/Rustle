@@ -7,6 +7,7 @@
 
 mod account_form;
 mod attachments;
+mod autostart;
 mod away;
 mod body_window;
 mod calendar_state;
@@ -36,6 +37,7 @@ mod selection;
 mod settings;
 mod settings_view;
 mod sidebar;
+mod snooze;
 mod state;
 mod textarea;
 mod theme;
@@ -45,6 +47,7 @@ mod window_place;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -67,9 +70,18 @@ use crate::settings::SettingsFile;
 use crate::view::{Locked, MailView, Quit, key_bindings};
 use crate::window_place::WindowPlace;
 
+/// Started by Windows at sign-in: the first window opens minimized and does not take the focus.
+/// Cleared once the user has typed the unlock password, because then they are here.
+static START_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+fn start_hidden() -> bool {
+    START_HIDDEN.load(Ordering::Relaxed)
+}
+
 fn main() -> Result<()> {
     rustle_webpane::load_system_dlls_only();
     let demo = std::env::args().any(|a| a == "--demo");
+    START_HIDDEN.store(!demo && autostart::started_in_background(), Ordering::Relaxed);
     let paths = AppPaths::resolve();
     let telemetry = rustle_telemetry::init(TelemetryOptions {
         log_dir: Some(paths.log_dir()),
@@ -108,7 +120,11 @@ fn main() -> Result<()> {
                 open_unlock(mode, slot, paths, logs, AfterLock::default(), cx).detach_and_log_err(cx);
             }
         }
-        cx.activate(true);
+        if start_hidden() {
+            tracing::info!("started with Windows: the window waits minimized");
+        } else {
+            cx.activate(true);
+        }
     });
     // An engine stopped by a lock may still be finishing a send: let it.
     link::wait_for_stopping_engines();
@@ -156,6 +172,7 @@ fn placed_window_options(title: &str, w: f32, h: f32, place: Option<WindowPlace>
     WindowOptions {
         window_bounds: Some(bounds),
         display_id,
+        focus: !start_hidden(),
         titlebar: Some(TitlebarOptions { title: Some(title.to_string().into()), ..Default::default() }),
         ..Default::default()
     }
@@ -203,6 +220,7 @@ fn open_unlock(
             let (key, slot, paths, logs, back) = (key.clone(), slot.clone(), paths.clone(), logs.clone(), back.clone());
             let open = move |view: Entity<UnlockView>, cx: &mut App| match real_setup(&paths, &key) {
                 Ok(ready) => {
+                    START_HIDDEN.store(false, Ordering::Relaxed);
                     let security = Security { slot, key };
                     // Remove the unlock window only once the mail window exists: with no window
                     // at all for a moment, the app would quit.
@@ -255,6 +273,9 @@ fn open_unlock(
         })
         .detach();
         window.focus(&view.read(cx).first_field(cx), cx);
+        if start_hidden() {
+            window.minimize_window();
+        }
         view
     })
 }
@@ -298,6 +319,9 @@ fn open_main(
             view.remember_window_place(window, cx);
             view
         });
+        if start_hidden() {
+            window.minimize_window();
+        }
         window.focus(&view.read(cx).focus_handle_clone(), cx);
         notify::open_on_click(window, &view, cx);
         view::set_main_window(&view, cx);

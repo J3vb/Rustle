@@ -10,6 +10,8 @@ use tracing::{debug, error, info};
 use crate::sidebar::{Collapsed, Order, arrange};
 
 mod own_replies;
+mod snooze;
+mod unsubscribe;
 
 /// How many messages the list loads at first, and how many more each time the
 /// end of the list comes into view.
@@ -1765,6 +1767,7 @@ impl MailState {
                 self.status = Status::Ok(format!("Moved {count} {noun}"));
                 self.refresh_counts();
             }
+            Event::Unsubscribed { error, .. } => self.status = unsubscribe::status(error.as_deref()),
             Event::ImagesReady { message } => {
                 if matches!(&self.body, BodyView::Ready(id, _) if id == message) {
                     self.load_pictures(false);
