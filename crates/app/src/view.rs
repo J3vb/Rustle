@@ -907,8 +907,8 @@ impl MailView {
         self.move_menu = false;
         let (settings, fonts) = (self.settings.clone(), crate::settings_view::fonts_to_offer(cx));
         let trusted = self.state.store().picture_sender_count().unwrap_or(0);
-        // The same rule as locking: a slot that cannot be read counts as "password set".
-        let lock = self.security.as_ref().map(Security::may_have_password);
+        // What Settings shows needs a clear answer: a slot that cannot be read shows nothing.
+        let lock = self.security.as_ref().and_then(Security::password_known);
         let own_folder_order = !self.state.order.folders.is_empty();
         let own_account_order = !self.state.order.accounts.is_empty();
         let view = cx.new(|cx| {
@@ -3305,7 +3305,12 @@ impl Render for MailView {
         }
         self.fit_actions(window);
         if self.reader {
-            return self.render_reader(window, cx);
+            // Mouse moves here count as "here" for the main window's lock, like in the main window.
+            return div()
+                .size_full()
+                .on_mouse_move(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+                .child(self.render_reader(window, cx))
+                .into_any_element();
         }
         let unread = self.state.total_unread();
         if self.title_unread != Some(unread) {

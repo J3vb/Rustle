@@ -38,6 +38,11 @@ pub struct Security {
 }
 
 impl Security {
+    /// For Settings: is a password set? `None` when the slot cannot be read right now.
+    pub fn password_known(&self) -> Option<bool> {
+        Vault::new(&*self.slot).lock().ok().map(|lock| lock == Lock::Password)
+    }
+
     /// For locking: a slot that cannot be read right now counts as "a password is set", so
     /// a short hiccup in Windows never turns locking off.
     pub fn may_have_password(&self) -> bool {
@@ -170,8 +175,13 @@ impl UnlockView {
     }
 
     /// Show a line under the text, for example why unlocking takes a moment.
+    /// Added below a note that is already there (such as what a lock could not keep).
     pub fn set_note(&mut self, note: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.note = Some(note.into());
+        let note = note.into();
+        self.note = Some(match self.note.take() {
+            Some(before) => format!("{before} {note}").into(),
+            None => note,
+        });
         cx.notify();
     }
 

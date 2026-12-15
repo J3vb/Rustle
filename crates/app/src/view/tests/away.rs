@@ -360,3 +360,24 @@ fn lock_now_does_not_wait_for_a_mail_being_sent(cx: &mut TestAppContext) {
     assert_eq!(*locked.borrow(), vec![Why::Asked]);
     assert_eq!(view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap().len()), drafts_before + 1);
 }
+
+/// Review finding: mouse moves in a one-mail window did not count, so reading there with the
+/// mouse only could lock Rustle where Windows cannot say how long the user was away.
+#[gpui::test]
+fn the_mouse_in_a_mail_window_counts_as_being_here(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail_and_trash());
+    view.update(cx, |v, cx| {
+        v.settings.lock_after_minutes = 5;
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    view.read_with(cx, |v, _| v.state.store().save_body(first, RAW_WITH_ATTACHMENT).unwrap());
+    double_click(cx, "message-0");
+    let (_, _, mut own) = own_windows(&view, cx).remove(0);
+    let long_ago = Instant::now() - Duration::from_secs(3600);
+    view.update(cx, |v, _| v.away.away.last_key = long_ago);
+    own.simulate_mouse_move(gpui::point(px(200.), px(200.)), None, Modifiers::none());
+    own.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.away.away.last_key > long_ago));
+}
