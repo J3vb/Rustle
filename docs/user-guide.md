@@ -119,6 +119,8 @@ A 📎 in the list marks mail with a file attached. Click a file in the open mes
 
 For your safety a click only opens PDFs, pictures, text, calendar and contact files, Office files without macros, zip files, music and video. Anything else (programs, scripts, web pages, Office files with macros, other archives) is saved but not opened: open it yourself only when you trust it. Pictures in SVG format are not shown, and neither are pictures so big they would slow Rustle down.
 
+A PDF shows its first pages as small pictures under the file names. Click a page to see it big over the window; **Previous** and **Next** (or ← and →) go through the pages, and Esc, **Close** or a click beside the page closes it. While a page is big, the other keys do nothing, so you cannot delete the mail under it by accident. **Open in PDF app** opens the file in your own PDF program.
+
 Forgot to attach? When your text says "attached", "bijlage", "pièce jointe" or similar and nothing is attached, the first **Send** stops and says so. Press **Send** again to send it anyway. Words in the quoted mail and in your signature don't count.
 
 ## Original look and clean view
@@ -156,6 +158,14 @@ A message you are writing is saved by itself a moment after you stop typing, and
 ## Signature
 
 Click the small wheel behind an account's name in the folder list, type the text under **Signature** and press **Save signature**. It is put under every new message, reply and forward from that account (above the quoted mail). Picking another sender while writing swaps in that account's signature.
+
+## Columns of the mail list
+
+Above the mail list is a row with the names of its columns: **From**, **Subject** and **Date**. Click the small button at the left of that row (or right-click the row) to choose the columns: **From**, **To**, **Size** and **Date** can be switched on and off; a check mark shows what is on. The subject is always there. **To** is handy in the Sent folder.
+
+Drag the line behind **From** or **To** to make that column wider or narrower. A column stops growing where the list runs out of room; make the list wider first if you want more. When the list is too narrow for everything, the name columns shrink first; after that Size is left out, and then To (unless From is switched off), until there is room again. While the names are shrunk like that, their edges cannot be dragged. Your choice and the widths are remembered.
+
+A closed conversation shows the size of all its mails together.
 
 ## Templates
 

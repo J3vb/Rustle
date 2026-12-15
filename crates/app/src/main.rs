@@ -11,6 +11,7 @@ mod away;
 mod body_window;
 mod calendar_state;
 mod calendar_view;
+mod columns;
 mod compose;
 mod compose_logic;
 mod contacts_state;
