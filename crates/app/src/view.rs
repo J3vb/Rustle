@@ -1890,7 +1890,7 @@ impl MailView {
         };
         let store = self.state.store().clone();
         let span = self.attachment_span("open", message, Some(att.index));
-        let task = cx.background_spawn(async move {
+        let task = crate::scan::on_own_thread(move || {
             let _span = span.entered();
             let path = crate::attachments::save(&store, message, att.index, &att.filename, &dir)?;
             let opened = crate::attachments::safe_to_open(&path);
@@ -1902,7 +1902,7 @@ impl MailView {
             anyhow::Ok((path, opened))
         });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let result = task.await.unwrap_or_else(|| Err(anyhow::anyhow!("the save stopped")));
             let _ = this.update(cx, |view, cx| {
                 view.state.status = match result {
                     Ok((path, true)) => Status::Ok(format!("Saved {}", path.display())),
@@ -1933,14 +1933,13 @@ impl MailView {
         let span = self.attachment_span("save_as", message, Some(att.index));
         cx.spawn(async move |this, cx| {
             let result = match chosen.await {
-                Ok(Ok(Some(path))) => {
-                    cx.background_spawn(async move {
-                        let _span = span.entered();
-                        crate::attachments::save_to(&store, message, att.index, &att.filename, &path)?;
-                        anyhow::Ok(path)
-                    })
-                    .await
-                }
+                Ok(Ok(Some(path))) => crate::scan::on_own_thread(move || {
+                    let _span = span.entered();
+                    crate::attachments::save_to(&store, message, att.index, &att.filename, &path)?;
+                    anyhow::Ok(path)
+                })
+                .await
+                .unwrap_or_else(|| Err(anyhow::anyhow!("the save stopped"))),
                 // The save window was closed without picking a place.
                 Ok(Ok(None)) | Err(_) => return,
                 Ok(Err(e)) => Err(e),

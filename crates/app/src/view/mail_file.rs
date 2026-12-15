@@ -135,13 +135,14 @@ impl MailView {
         cx.spawn(async move |this, cx| {
             let result = match chosen.await {
                 Ok(Ok(Some(path))) => {
-                    cx.background_spawn(async move {
+                    crate::scan::on_own_thread(move || {
                         let _span = span.entered();
                         // A flagged attachment must not reach the disk inside the mail either.
                         let raw = crate::scan::whole_mail_in_time(raw).map_err(std::io::Error::other)?;
                         std::fs::write(&path, &raw).map(|()| path)
                     })
                     .await
+                    .unwrap_or_else(|| Err(std::io::Error::other("the save stopped")))
                 }
                 Ok(Ok(None)) | Err(_) => return,
                 Ok(Err(e)) => Err(std::io::Error::other(e)),

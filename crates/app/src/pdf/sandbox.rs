@@ -6,18 +6,16 @@
 //! code that does either, and the mail database is encrypted.
 
 use std::fs::File;
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::os::windows::io::FromRawHandle;
 use std::path::Path;
 
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, HLOCAL, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, LocalFree, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows::Win32::Security::{
-    GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, PSID, SECURITY_ATTRIBUTES,
-    SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-    TokenIntegrityLevel,
+    GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, PSID, SID_AND_ATTRIBUTES,
+    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
 };
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
 use windows::Win32::System::JobObjects::{
@@ -144,20 +142,16 @@ pub fn spawn_confined(program: &Path, args: &[String], memory_limit: usize) -> s
     // so each is closed once on every way out; the attribute list buffer and the
     // handle array outlive CreateProcessW.
     unsafe {
-        let inheritable = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            bInheritHandle: true.into(),
-            ..Default::default()
-        };
+        // The pipes start private; only the helper's two ends are made inheritable,
+        // and the handle list below passes just those two to the helper.
         let (mut in_read, mut in_write, mut out_read, mut out_write) =
             (HANDLE::default(), HANDLE::default(), HANDLE::default(), HANDLE::default());
-        CreatePipe(&mut in_read, &mut in_write, Some(&inheritable), 0)?;
+        CreatePipe(&mut in_read, &mut in_write, None, 0)?;
         let (in_read, to_child) = (Owned(in_read), File::from_raw_handle(in_write.0));
-        CreatePipe(&mut out_read, &mut out_write, Some(&inheritable), 0)?;
+        CreatePipe(&mut out_read, &mut out_write, None, 0)?;
         let (from_child, out_write) = (File::from_raw_handle(out_read.0), Owned(out_write));
-        // Rustle's own ends stay out of the helper.
-        SetHandleInformation(HANDLE(to_child.as_raw_handle()), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))?;
-        SetHandleInformation(HANDLE(from_child.as_raw_handle()), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))?;
+        SetHandleInformation(in_read.0, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)?;
+        SetHandleInformation(out_write.0, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)?;
 
         let mut size = 0usize;
         let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
@@ -207,7 +201,11 @@ pub fn spawn_confined(program: &Path, args: &[String], memory_limit: usize) -> s
                 return Err(e.into());
             }
         };
-        ResumeThread(thread.0);
+        if ResumeThread(thread.0) == u32::MAX {
+            let e = std::io::Error::last_os_error();
+            let _ = TerminateProcess(process.0, 1);
+            return Err(e);
+        }
         Ok((Confined { process, _job: job }, to_child, from_child))
     }
 }

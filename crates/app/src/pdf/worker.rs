@@ -243,7 +243,18 @@ pub fn run(
     };
     let out = match (out, reader) {
         (Some(out), _) => out,
-        (None, Some(reader)) => reader.join().unwrap_or_default(),
+        (None, Some(reader)) => {
+            // The helper has ended, so its output ends too, unless something else
+            // still holds the pipe; then do not wait for ever.
+            let until = Instant::now() + Duration::from_secs(2);
+            while !reader.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !reader.is_finished() {
+                return Err(RunError::Wait("its output did not end".into()));
+            }
+            reader.join().unwrap_or_default()
+        }
         (None, None) => Vec::new(),
     };
     let _ = writer.join();
@@ -332,6 +343,16 @@ mod tests {
     fn a_helper_that_crashes_is_reported() {
         let err = run(&sh("cat >/dev/null; exit 3"), vec![0; 100_000], Duration::from_secs(10), 100, &NO).unwrap_err();
         assert_eq!(err, RunError::Crashed);
+    }
+
+    /// Review finding: something else holding the output pipe kept Rustle waiting
+    /// after the helper had ended.
+    #[test]
+    fn an_output_that_does_not_end_is_not_waited_for() {
+        let start = Instant::now();
+        let err = run(&sh("(sleep 30 &) ; exit 0"), Vec::new(), Duration::from_secs(20), 100, &NO).unwrap_err();
+        assert!(matches!(err, RunError::Wait(_)), "{err:?}");
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
     }
 
     #[test]

@@ -92,9 +92,10 @@ pub fn refuse_if_flagged(bytes: &[u8], name: &str) -> Result<(), Flagged> {
 /// may not look inside a mail.
 pub fn refuse_attachment(bytes: &[u8], name: &str) -> Result<(), Flagged> {
     refuse_if_flagged(bytes, name)?;
-    let parts = rustle_protocol::mime::every_file_part(bytes);
-    if parts.len() > 1 {
-        for (inner, part) in parts {
+    // Anything that reads as a mail is unpacked; a part that is the file itself
+    // (a file that is not a mail) was checked just above.
+    for (inner, part) in rustle_protocol::mime::every_file_part(bytes) {
+        if part.as_slice() != bytes {
             refuse_if_flagged(&part, &inner)?;
         }
     }
@@ -129,6 +130,23 @@ pub fn whole_mail_in_time(raw: Vec<u8>) -> anyhow::Result<Vec<u8>> {
     .map_err(|e| anyhow::anyhow!("{e}. Rustle did not save the mail."))?;
     verdict?;
     Ok(raw)
+}
+
+/// Run blocking work (a save with its virus check) on a thread of its own, so a
+/// slow scanner never holds one of the app's shared background threads. Tests
+/// run it in place.
+pub fn on_own_thread<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> impl Future<Output = Option<T>> {
+    let (tx, rx) = async_channel::bounded(1);
+    if cfg!(test) {
+        let _ = tx.try_send(job());
+    } else {
+        let span = tracing::Span::current();
+        let _ = std::thread::Builder::new().name("attachment".into()).spawn(move || {
+            let _span = span.entered();
+            let _ = tx.try_send(job());
+        });
+    }
+    async move { rx.recv().await.ok() }
 }
 
 /// Longest a virus check may take before Rustle gives up on the file.
@@ -171,14 +189,20 @@ pub fn in_time<T: Send + 'static>(
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let span = tracing::Span::current();
+    /// Counts the check as done however it ends, a panic included.
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
     let started = std::thread::Builder::new().name("virus-check".into()).spawn(move || {
+        let _done = Done;
         let _span = span.entered();
-        let answer = job();
-        RUNNING.fetch_sub(1, Ordering::SeqCst);
-        let _ = tx.send(answer);
+        let _ = tx.send(job());
     });
     if started.is_err() {
-        RUNNING.fetch_sub(1, Ordering::SeqCst);
+        // The closure, and with it its `Done`, was dropped: the count is already back.
         return Err("the virus check could not start");
     }
     let deadline = Instant::now() + limit;
@@ -272,6 +296,18 @@ fn platform_scan(_bytes: &[u8], _name: &str) -> Verdict {
 pub mod tests {
     use super::*;
 
+    fn b64(b: &[u8]) -> String {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in b.chunks(3) {
+            let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+            for i in 0..4 {
+                out.push(if i <= c.len() { A[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+            }
+        }
+        out
+    }
+
     /// The EICAR test file, as an attachment would carry it.
     pub fn eicar() -> Vec<u8> {
         eicar_bytes()
@@ -320,17 +356,6 @@ pub mod tests {
     /// not checked before Save as .eml.
     #[test]
     fn hidden_parts_of_a_whole_mail_are_checked_too() {
-        let b64 = |b: &[u8]| {
-            const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            let mut out = String::new();
-            for c in b.chunks(3) {
-                let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-                for i in 0..4 {
-                    out.push(if i <= c.len() { A[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
-                }
-            }
-            out
-        };
         let virus = b64(&eicar());
         let inline = format!(
             "From: a@b.c\r\nSubject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n<img src=cid:p>\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <p>\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\n{virus}\r\n--b--\r\n"
@@ -376,6 +401,27 @@ pub mod tests {
         let (bytes, verdict) = scan_in_time(eicar(), "x.pdf".into(), TIME_LIMIT, &no).unwrap();
         assert_eq!(bytes, eicar());
         assert!(verdict.is_flagged());
+    }
+
+    /// Review finding: a forwarded mail of one base64 part was not unpacked.
+    #[test]
+    fn a_one_part_attached_mail_is_unpacked() {
+        let inner = format!(
+            "From: c@d.e\r\nSubject: y\r\nMIME-Version: 1.0\r\nContent-Type: application/octet-stream; name=\"tool.exe\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            b64(&eicar())
+        );
+        assert!(refuse_attachment(inner.as_bytes(), "fwd.eml").is_err());
+    }
+
+    /// Review finding: a check that panicked was counted as running for ever.
+    #[test]
+    fn a_check_that_panics_is_counted_as_done() {
+        let before = RUNNING.load(Ordering::SeqCst);
+        for _ in 0..MAX_RUNNING + 2 {
+            assert!(in_time(|| panic!("broken mail"), Duration::from_secs(5), None).is_err());
+        }
+        assert_eq!(in_time(|| 1, Duration::from_secs(5), None), Ok(1), "still checks after many panics");
+        assert!(RUNNING.load(Ordering::SeqCst) <= before + 2, "other tests may run checks too");
     }
 
     /// Review finding: a scanner that hangs held a background thread for ever.
