@@ -716,10 +716,10 @@ impl MailView {
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 let alive = this.update(cx, |view, cx| {
-                    if let rustle_engine::Event::Relocated { .. } | rustle_engine::Event::RelocateFailed { .. } = &event
-                    {
-                        let failed = matches!(event, rustle_engine::Event::RelocateFailed { .. });
-                        view.a_delete_ended(failed);
+                    match &event {
+                        rustle_engine::Event::Relocated { .. } => view.a_delete_ended(&[]),
+                        rustle_engine::Event::RelocateFailed { messages, .. } => view.a_delete_ended(messages),
+                        _ => {}
                     }
                     view.state.apply_event(&event);
                     let cmds = view.state.take_pending();

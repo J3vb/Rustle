@@ -155,7 +155,9 @@ pub struct MailState {
     marked: HashSet<MessageId>,
     /// Mail the user just deleted. The delete is held back for a few seconds so it can be
     /// undone; meanwhile these stay out of the list, whatever a reload reads from the store.
-    held: HashSet<MessageId>,
+    held: HashMap<delete::HeldPlace, MessageId>,
+    /// Read or not on screen, of the mail the last delete took out of the list.
+    taken_seen: HashMap<MessageId, bool>,
     /// The row a Shift selection stretches from.
     anchor: Option<MessageId>,
     /// Emptying Trash or Junk is for good, so the first click only asks.
@@ -265,7 +267,8 @@ impl MailState {
             ask_before_web_pictures: true,
             confirm_delete: None,
             marked: HashSet::new(),
-            held: HashSet::new(),
+            held: HashMap::new(),
+            taken_seen: HashMap::new(),
             anchor: None,
             confirm_empty: None,
             read_later: None,
@@ -308,6 +311,7 @@ impl MailState {
             .collect();
         // Stable: accounts without a chosen place keep the order they were added in, after the others.
         self.accounts.sort_by_key(|t| self.order.account_place(&t.account.config.email));
+        self.uncount_held();
         self.labels = self.account_labels();
 
         let still_exists =
@@ -362,14 +366,14 @@ impl MailState {
         // Counted before held mail is taken out: the one extra row may be a held one.
         self.has_more = found.len() > self.limit as usize;
         if !self.held.is_empty() {
-            found.retain(|m| !self.held.contains(&m.id));
+            found.retain(|m| !self.is_held(m));
         }
         let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
         found.truncate(self.limit as usize);
         self.add_own_replies(&mut found);
         if !self.held.is_empty() {
             // Own answers come from other folders: one of them can be held too.
-            found.retain(|m| !self.held.contains(&m.id));
+            found.retain(|m| !self.is_held(m));
         }
         // The open message stays on screen: when newer mail of its conversation
         // came in and would fold it away, the conversation is shown opened.
@@ -1705,7 +1709,7 @@ impl MailState {
                     self.load_pictures(false);
                 }
             }
-            Event::RelocateFailed { error } => {
+            Event::RelocateFailed { error, .. } => {
                 self.status = Status::Error(format!("Could not move or delete: {error}"));
                 self.reload();
             }
@@ -2587,7 +2591,7 @@ mod tests {
         s.apply_event(&Event::Relocated { account: acc, count: 1 });
         assert_eq!(s.status, Status::Ok("Moved 1 message".into()));
         // The engine never removed it locally in this test, so a failure brings it back.
-        s.apply_event(&Event::RelocateFailed { error: "offline".into() });
+        s.apply_event(&Event::RelocateFailed { error: "offline".into(), messages: Vec::new() });
         assert!(matches!(&s.status, Status::Error(e) if e.contains("offline")));
         assert_eq!(s.messages.len(), 2);
     }

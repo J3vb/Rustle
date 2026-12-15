@@ -9,6 +9,7 @@ pub mod calendar;
 pub mod contacts;
 pub mod fake;
 pub mod images;
+pub mod leaving;
 pub mod outbox;
 mod runtime;
 pub mod search;
@@ -24,6 +25,7 @@ pub use actions::{
 };
 pub use backend::{ImapBackend, MailBackend, MailSession};
 pub use calendar::EventDraft;
+pub use leaving::Leaving;
 pub use outbox::OutboxOptions;
 pub use runtime::{Command, Engine, EngineConfig, EngineHandle, Event, Kept};
 pub use sync::{OlderReport, SyncOptions, SyncReport, load_older, sync_account};
