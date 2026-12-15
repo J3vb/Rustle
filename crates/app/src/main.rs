@@ -151,8 +151,16 @@ struct AfterLock {
     not_kept: Option<String>,
     /// Closes when the old engine has stopped. A new engine waits for it, so two never run at once.
     stopping: Option<async_channel::Receiver<()>>,
-    /// Where the mail window was, so it comes back in the same place and size.
-    bounds: Option<WindowBounds>,
+    /// What the mail window gets back after unlocking.
+    back: Option<Back>,
+}
+
+/// What a locked mail window passes on to the next one: its place, and the reminders that
+/// were snoozed or on screen (event ids and times only).
+#[derive(Clone)]
+struct Back {
+    bounds: WindowBounds,
+    reminders: crate::reminders::KeptReminders,
 }
 
 /// The small window that asks for the unlock password; opens the mail window once it is right.
@@ -170,16 +178,16 @@ fn open_unlock(
         let view = cx.new(|cx| UnlockView::new(mode, slot.clone(), db, cx).with_note(after.not_kept));
         let handle = window.window_handle();
         let stopping = Rc::new(RefCell::new(after.stopping));
-        let bounds = after.bounds;
+        let back = after.back;
         cx.subscribe(&view, move |view, ev: &UnlockEvent, cx| {
             let UnlockEvent::Unlocked(key) = ev;
-            let (key, slot, paths, logs) = (key.clone(), slot.clone(), paths.clone(), logs.clone());
+            let (key, slot, paths, logs, back) = (key.clone(), slot.clone(), paths.clone(), logs.clone(), back.clone());
             let open = move |view: Entity<UnlockView>, cx: &mut App| match real_setup(&paths, &key) {
                 Ok(ready) => {
                     let security = Security { slot, key };
                     // Remove the unlock window only once the mail window exists: with no window
                     // at all for a moment, the app would quit.
-                    let opening = open_main(ready.0, ready.1, Some(security), &paths, logs, bounds, cx);
+                    let opening = open_main(ready.0, ready.1, Some(security), &paths, logs, back, cx);
                     cx.spawn(async move |cx| {
                         let opened = opening.await;
                         cx.update(|cx| match opened {
@@ -212,12 +220,15 @@ fn open_unlock(
                 Some(stopped) => {
                     tracing::info!("waiting for the old engine to stop before opening the mail");
                     view.update(cx, |v, cx| {
-                        v.set_note("Finishing what was still running (a mail being sent, a move)…", cx)
+                        v.set_waiting(Some("Finishing what was still running (a mail being sent, a move)…"), cx)
                     });
                     cx.spawn(async move |cx| {
                         // Closed (an error) once the engine has stopped.
                         let _ = stopped.recv().await;
-                        cx.update(|cx| open(view, cx))
+                        cx.update(|cx| {
+                            view.update(cx, |v, cx| v.set_waiting(None, cx));
+                            open(view, cx)
+                        })
                     })
                     .detach();
                 }
@@ -235,7 +246,7 @@ fn open_main(
     security: Option<Security>,
     paths: &AppPaths,
     logs: LogBuffer,
-    bounds: Option<WindowBounds>,
+    back: Option<Back>,
     cx: &mut App,
 ) -> gpui::Task<anyhow::Result<gpui::WindowHandle<MailView>>> {
     let settings_file = SettingsFile(Some(paths.config_dir.join("settings.json")));
@@ -252,14 +263,18 @@ fn open_main(
     let slot = security.as_ref().map(|s| s.slot.clone());
     let paths = paths.clone();
     let mut options = window_options("Rustle", 1280., 800., cx);
-    if bounds.is_some() {
-        options.window_bounds = bounds;
+    let reminders = back.as_ref().map(|b| b.reminders.clone());
+    if let Some(back) = &back {
+        options.window_bounds = Some(back.bounds);
     }
     cx.open_window(options, move |window, cx| {
         let view = cx.new(|cx| {
             let mut view = MailView::new(store, link::EngineLink::new(engine), logs.clone(), layout_file, cx);
             view.use_settings(settings_file, cx);
             view.use_security(security, cx);
+            if let Some(kept) = reminders {
+                view.restore_reminders(kept);
+            }
             if let Some(maker) = web_maker {
                 view.use_web(maker, cx);
             }
@@ -272,6 +287,9 @@ fn open_main(
         window.on_window_should_close(cx, move |_, cx| {
             let _ = main.update(cx, |view, cx| {
                 view.close_readers(cx);
+                // A mail still being handed to the engine is kept as a draft too: closing may
+                // cut that off.
+                view.keep_draft_now(cx);
                 // Closing may wait for a running send or move; the window must not freeze for it.
                 view.stop_engine_in_background();
             });
@@ -282,8 +300,11 @@ fn open_main(
             cx.subscribe(&view, move |view, locked: &Locked, cx| {
                 tracing::info!(why = ?locked.why, "locked; asking for the unlock password again");
                 let stopping = view.update(cx, |v, _| v.take_engine_stopper());
-                let bounds = handle.update(cx, |_, window, _| window.window_bounds()).ok();
-                let after = AfterLock { not_kept: locked.not_kept.clone(), stopping, bounds };
+                let back = handle
+                    .update(cx, |_, window, _| window.window_bounds())
+                    .ok()
+                    .map(|bounds| Back { bounds, reminders: locked.reminders.clone() });
+                let after = AfterLock { not_kept: locked.not_kept.clone(), stopping, back };
                 // The unlock window opens first, so the app is never without a window. Without
                 // it the mail must not stay on screen: close Rustle instead.
                 let opening = open_unlock(UnlockMode::Away, slot.clone(), paths.clone(), logs.clone(), after, cx);

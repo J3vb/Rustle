@@ -12,6 +12,8 @@ pub struct Locked {
     pub why: Why,
     /// What was open and could not be kept, to tell the user on the unlock screen.
     pub not_kept: Option<String>,
+    /// Snoozed and shown reminders, so they do not go off again after unlocking.
+    pub reminders: crate::reminders::KeptReminders,
 }
 
 impl EventEmitter<Locked> for MailView {}
@@ -47,7 +49,7 @@ fn close_window_of(view: &gpui::WeakEntity<MailView>, cx: &mut gpui::App) {
 
 impl MailView {
     /// Keep what is being written in this window as a draft, also a mail still being sent.
-    fn keep_draft_now(&mut self, cx: &mut Context<Self>) {
+    pub fn keep_draft_now(&mut self, cx: &mut Context<Self>) {
         if let Some(compose) = self.compose.clone() {
             compose.update(cx, |c, cx| {
                 c.save_draft(cx);
@@ -209,7 +211,8 @@ impl MailView {
             tracing::info!(what = %what, "closed by the lock without being kept");
         }
         self.away.stopping = self.engine.stop_in_background();
-        cx.emit(Locked { why, not_kept });
+        let reminders = self.reminders.keep_over_lock();
+        cx.emit(Locked { why, not_kept, reminders });
     }
 
     /// The store, unless a lock has started (for work that waited on the user, such as a save window).
@@ -219,6 +222,11 @@ impl MailView {
             None => self.away.away.locking,
         };
         (!locked).then(|| self.state.store().clone())
+    }
+
+    /// After unlocking: the reminders a lock kept.
+    pub fn restore_reminders(&mut self, kept: crate::reminders::KeptReminders) {
+        self.reminders.restore(kept);
     }
 
     /// The main window closes (quit): stop the engine without making the window wait.

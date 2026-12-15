@@ -179,11 +179,35 @@ pub struct Reminders {
     snoozed: HashMap<String, NaiveDateTime>,
     /// Keys of dismissed reminders.
     done: HashSet<String>,
+    /// Event → the reminder time that was already on screen before a lock: it comes back
+    /// on screen without a second notice.
+    quiet: HashMap<String, NaiveDateTime>,
+}
+
+/// What a lock keeps of the reminders: only event ids and times, never titles or places.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeptReminders {
+    snoozed: HashMap<String, NaiveDateTime>,
+    shown: HashMap<String, NaiveDateTime>,
 }
 
 impl Reminders {
     pub fn with_done(done: HashSet<String>) -> Self {
         Self { done, ..Default::default() }
+    }
+
+    /// For a lock: what is snoozed and what is on screen, so neither goes off again after unlocking.
+    pub fn keep_over_lock(&self) -> KeptReminders {
+        KeptReminders {
+            snoozed: self.snoozed.clone(),
+            shown: self.showing.iter().map(|r| (r.event.clone(), r.at)).collect(),
+        }
+    }
+
+    /// After unlocking: take back what [`Self::keep_over_lock`] kept.
+    pub fn restore(&mut self, kept: KeptReminders) {
+        self.snoozed.extend(kept.snoozed);
+        self.quiet.extend(kept.shown);
     }
 
     /// Take a fresh list from the calendar. A line on screen leaves with its
@@ -221,6 +245,9 @@ impl Reminders {
                 None => self.showing.push(r.clone()),
             }
             self.snoozed.remove(&r.event);
+            if self.quiet.remove(&r.event).is_some_and(|at| at >= r.at) {
+                continue;
+            }
             fresh.push(r.clone());
         }
         fresh
@@ -269,6 +296,30 @@ pub(crate) mod tests {
     use super::*;
 
     const BRUSSELS: DisplayZone = DisplayZone::Zone(chrono_tz::Europe::Brussels);
+
+    /// Review finding (lock when away): after unlocking, a snoozed reminder came back at once
+    /// and one already on screen sent a second notice.
+    #[test]
+    fn a_lock_keeps_snoozed_and_shown_reminders_quiet() {
+        let store = store_with_dentist();
+        let planned = || crate::reminders::find(&store, &BRUSSELS, at(14, 0, 0));
+        let mut before = Reminders::default();
+        before.plan(planned());
+        assert_eq!(before.tick(at(14, 9, 46)).len(), 1, "the notice goes off once");
+
+        let mut after = Reminders::default();
+        after.restore(before.keep_over_lock());
+        after.plan(planned());
+        assert!(after.tick(at(14, 9, 50)).is_empty(), "no second notice");
+        assert_eq!(after.showing.len(), 1, "but the line is back on screen");
+
+        before.snooze(&before.showing[0].event.clone(), at(14, 9, 50));
+        let mut after = Reminders::default();
+        after.restore(before.keep_over_lock());
+        after.plan(planned());
+        assert!(after.tick(at(14, 9, 52)).is_empty(), "still snoozed");
+        assert!(after.showing.is_empty());
+    }
 
     pub(crate) fn at(day: u32, h: u32, m: u32) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(2026, 12, day).unwrap().and_hms_opt(h, m, 0).unwrap()

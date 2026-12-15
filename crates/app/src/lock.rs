@@ -154,6 +154,8 @@ pub struct UnlockView {
     confirm_fresh: bool,
     /// A line under the text, such as what a lock could not keep.
     note: Option<SharedString>,
+    /// Why unlocking takes a moment (the old engine is still finishing).
+    waiting: Option<SharedString>,
 }
 
 impl EventEmitter<UnlockEvent> for UnlockView {}
@@ -171,17 +173,13 @@ impl UnlockView {
             busy: false,
             confirm_fresh: false,
             note: None,
+            waiting: None,
         }
     }
 
-    /// Show a line under the text, for example why unlocking takes a moment.
-    /// Added below a note that is already there (such as what a lock could not keep).
-    pub fn set_note(&mut self, note: impl Into<SharedString>, cx: &mut Context<Self>) {
-        let note = note.into();
-        self.note = Some(match self.note.take() {
-            Some(before) => format!("{before} {note}").into(),
-            None => note,
-        });
+    /// Why unlocking takes a moment, shown under the note; `None` takes it away.
+    pub fn set_waiting(&mut self, waiting: Option<&'static str>, cx: &mut Context<Self>) {
+        self.waiting = waiting.map(Into::into);
         cx.notify();
     }
 
@@ -305,6 +303,11 @@ impl Render for UnlockView {
                     .child(div().child(text))
                     .when_some(self.note.clone(), |d, note| {
                         d.child(div().debug_selector(|| "unlock-note".into()).text_color(Theme::muted()).child(note))
+                    })
+                    .when_some(self.waiting.clone(), |d, waiting| {
+                        d.child(
+                            div().debug_selector(|| "unlock-waiting".into()).text_color(Theme::muted()).child(waiting),
+                        )
                     })
                     .when(self.asks_password(), |d| d.child(self.password.clone()))
                     .when_some(self.problem.clone(), |d, p| {
