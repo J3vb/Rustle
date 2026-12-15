@@ -43,7 +43,8 @@ impl EngineLink {
     /// for the servers to say goodbye, and no window may wait for that. The one-mail windows
     /// lose the engine too. The engine's database connection, and with it the key, closes
     /// when it has stopped; the returned channel closes then. The app waits for every such
-    /// thread before it ends ([`wait_for_stopping_engines`]), so quitting never cuts one off.
+    /// thread before it ends ([`wait_for_stopping_engines`]), so quitting does not cut one off.
+    /// (Log off or shut down can: Windows ends the process right after the quit handlers.)
     pub fn stop_in_background(&mut self) -> Option<async_channel::Receiver<()>> {
         let engine = self.handle.take()?.lock().unwrap_or_else(|e| e.into_inner()).take()?;
         let (done, stopped) = async_channel::bounded::<()>(1);

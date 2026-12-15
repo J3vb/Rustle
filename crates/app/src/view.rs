@@ -3316,6 +3316,8 @@ impl Render for MailView {
             return div()
                 .size_full()
                 .on_mouse_move(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+                .on_scroll(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+                .on_any_mouse_down(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
                 .child(self.render_reader(window, cx))
                 .into_any_element();
         }
@@ -3328,6 +3330,8 @@ impl Render for MailView {
             .key_context("MailView")
             .track_focus(&self.focus)
             .on_mouse_move(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+            .on_scroll(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+            .on_any_mouse_down(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
             .on_action(cx.listener(Self::sync_all))
             .on_action(cx.listener(Self::toggle_activity))
             .on_action(cx.listener(Self::open_settings))

@@ -91,9 +91,6 @@ fn main() -> Result<()> {
         cx.bind_keys(folder_dialog::key_bindings());
         cx.bind_keys(lock::key_bindings());
         cx.on_action(|_: &Quit, cx| cx.quit());
-        // Windows may end the process right after the quit handlers (log off, shut down): an
-        // engine a lock is still stopping (maybe sending a mail) gets its time here too.
-        cx.on_app_quit(|cx| cx.background_spawn(async { link::wait_for_stopping_engines() })).detach();
         theme::add_bundled_fonts(cx);
         notify::identify(cx);
 

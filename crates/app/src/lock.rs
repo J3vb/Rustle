@@ -512,9 +512,9 @@ mod tests {
     fn set_change_and_remove_the_password() {
         let (first, second, wrong) = (made_up(), made_up(), made_up());
         let s = security();
-        assert!(!s.may_have_password());
+        assert_eq!(s.password_known(), Some(false));
         apply(PasswordAsk::Set, &s, &typed("", &first, &first)).unwrap();
-        assert!(s.may_have_password());
+        assert_eq!(s.password_known(), Some(true));
 
         let refused = apply(PasswordAsk::Change, &s, &typed(&wrong, &second, &second));
         assert!(refused.unwrap_err().contains("not right"));
@@ -523,7 +523,27 @@ mod tests {
 
         assert!(apply(PasswordAsk::Remove, &s, &typed(&first, "", "")).is_err());
         apply(PasswordAsk::Remove, &s, &typed(&second, "", "")).unwrap();
-        assert!(!s.may_have_password());
+        assert_eq!(s.password_known(), Some(false));
+    }
+
+    /// Windows' key store that cannot be read right now.
+    struct Unreadable;
+
+    impl KeySlot for Unreadable {
+        fn load(&self) -> Result<Option<String>, String> {
+            Err("busy".into())
+        }
+        fn save(&self, _: &str) -> Result<(), String> {
+            Err("busy".into())
+        }
+    }
+
+    /// An unreadable slot keeps locking on (safe), but Settings does not pretend to know.
+    #[test]
+    fn an_unreadable_slot_counts_as_password_set_for_locking_only() {
+        let s = Security { slot: Arc::new(Unreadable), key: rustle_storage::DbKey::from_bytes([7; 32]) };
+        assert!(s.may_have_password());
+        assert_eq!(s.password_known(), None);
     }
 
     #[test]
@@ -532,7 +552,7 @@ mod tests {
         let short = &made_up()[..5];
         assert!(apply(PasswordAsk::Set, &s, &typed("", short, short)).unwrap_err().contains("at least"));
         assert!(apply(PasswordAsk::Set, &s, &typed("", &made_up(), &made_up())).unwrap_err().contains("not the same"));
-        assert!(!s.may_have_password());
+        assert_eq!(s.password_known(), Some(false));
     }
 
     #[test]
