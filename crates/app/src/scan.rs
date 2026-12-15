@@ -93,19 +93,55 @@ pub fn refuse_attachment(bytes: &[u8], name: &str) -> Result<(), Flagged> {
     Ok(())
 }
 
-/// A `.eml` name, or a first line shaped like a mail header (`Name: value`).
+/// A `.eml` name, or a first line that starts with a header every mail has.
 fn looks_like_a_mail(bytes: &[u8], name: &str) -> bool {
+    const HEADERS: &[&str] =
+        &["from:", "received:", "return-path:", "mime-version:", "subject:", "date:", "to:", "message-id:"];
     let first = bytes.split(|b| *b == b'\n').next().unwrap_or_default();
-    let header = first
-        .iter()
-        .position(|b| *b == b':')
-        .is_some_and(|colon| colon > 0 && first[..colon].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-'));
-    name.to_ascii_lowercase().ends_with(".eml") || header
+    let first = String::from_utf8_lossy(&first[..first.len().min(40)]).to_ascii_lowercase();
+    name.to_ascii_lowercase().ends_with(".eml") || HEADERS.iter().any(|h| first.starts_with(h))
+}
+
+/// Longest a virus check of one PDF may take before its preview is given up.
+pub const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Check `bytes` on a thread of its own and wait at most `limit` (or until
+/// `cancel` is set), so a scanner that hangs cannot hold up the next preview.
+/// Gives the bytes back with the answer.
+pub fn scan_in_time(
+    bytes: Vec<u8>,
+    name: String,
+    limit: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(Vec<u8>, Verdict), &'static str> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let span = tracing::Span::current();
+    std::thread::spawn(move || {
+        let _span = span.entered();
+        let verdict = scan(&bytes, &name);
+        let _ = tx.send((bytes, verdict));
+    });
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(answer) => return Ok(answer),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("the virus check stopped"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("the preview was no longer needed");
+        }
+        if std::time::Instant::now() >= deadline {
+            warn!("the virus check took too long; no preview");
+            return Err("the virus check took too long");
+        }
+    }
 }
 
 /// Check every file part of a whole mail (attachments, inline pictures, files in
-/// forwarded mails), before the mail is written to disk.
+/// forwarded mails), and the mail as a whole, before the mail is written to disk.
 pub fn refuse_if_any_attachment_flagged(raw: &[u8]) -> Result<(), Flagged> {
+    refuse_if_flagged(raw, "mail.eml")?;
     for (name, bytes) in rustle_protocol::mime::every_file_part(raw) {
         refuse_if_flagged(&bytes, &name)?;
     }
@@ -273,6 +309,16 @@ pub mod tests {
         assert_eq!(refuse_attachment(&inner, "attachment").unwrap_err().name, "tool.exe", "found by its header too");
         assert!(refuse_attachment(b"%PDF-1.4 hello", "a.pdf").is_ok());
         assert!(!looks_like_a_mail(b"%PDF-1.4\n", "a.pdf"));
+        assert!(!looks_like_a_mail(b"INFO: started\n", "server.log"), "a log is not a mail");
+        assert!(looks_like_a_mail(b"Received: from x\r\n", "attachment"));
+    }
+
+    #[test]
+    fn a_scan_in_time_gives_the_bytes_back() {
+        let no = std::sync::atomic::AtomicBool::new(false);
+        let (bytes, verdict) = scan_in_time(eicar(), "x.pdf".into(), TIME_LIMIT, &no).unwrap();
+        assert_eq!(bytes, eicar());
+        assert!(verdict.is_flagged());
     }
 
     #[test]

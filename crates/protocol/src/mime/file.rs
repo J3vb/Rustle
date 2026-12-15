@@ -65,6 +65,15 @@ pub fn every_file_part(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
     let Some(msg) = MessageParser::default().parse(raw) else { return Vec::new() };
     msg.parts()
         .filter(|p| !p.is_multipart() && !p.is_message())
-        .map(|p| (p.attachment_name().unwrap_or("part").to_string(), p.decoded().into_owned()))
+        .map(|p| {
+            let name = match p.attachment_name() {
+                Some(name) => name.to_string(),
+                None => match p.content_type() {
+                    Some(ct) => format!("{}/{} part", ct.ctype(), ct.subtype().unwrap_or("?")).to_ascii_lowercase(),
+                    None => "text part".to_string(),
+                },
+            };
+            (name, p.decoded().into_owned())
+        })
         .collect()
 }

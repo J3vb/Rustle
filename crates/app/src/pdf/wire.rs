@@ -7,7 +7,8 @@ const MAGIC: &[u8; 5] = b"RPDF1";
 /// The longest reason text a failed helper may send back.
 const MAX_REASON: usize = 300;
 
-/// The request: the width to draw at, then the PDF itself (moved, not copied).
+/// The request: the width to draw at, then the PDF itself. Making room for the
+/// width may copy the PDF once; the copy is freed straight away.
 pub fn encode_request(width: f32, mut data: Vec<u8>) -> Vec<u8> {
     data.splice(0..0, width.to_le_bytes());
     data

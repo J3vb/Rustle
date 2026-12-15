@@ -80,7 +80,9 @@ impl MailView {
                     rustle_protocol::mime::attachment_bytes(&raw, index)
                         .ok_or_else(|| Drawn::Failed("attachment not found".into()))?
                 };
-                if let crate::scan::Verdict::Flagged { by } = crate::scan::scan(&data, &name) {
+                let (data, verdict) = crate::scan::scan_in_time(data, name, crate::scan::TIME_LIMIT, &flag)
+                    .map_err(|e| Drawn::Failed(e.into()))?;
+                if let crate::scan::Verdict::Flagged { by } = verdict {
                     return Err(Drawn::Flagged(by));
                 }
                 if flag.load(std::sync::atomic::Ordering::Relaxed) {
@@ -180,7 +182,8 @@ impl MailView {
         if let PdfView::Ready { pages, .. } = state {
             let mut strip = div().flex().flex_wrap().gap_2();
             for (n, page) in pages.iter().enumerate() {
-                let height = PDF_THUMB_W * page.height / page.width.max(1.);
+                // A very long page gets a picture three pages high; it shows in full when clicked.
+                let height = (PDF_THUMB_W * page.height / page.width.max(1.)).min(PDF_THUMB_W * 4.2);
                 strip = strip.child(
                     div()
                         .id(("pdf-page", ix * 100 + n))

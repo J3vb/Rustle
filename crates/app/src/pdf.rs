@@ -25,9 +25,9 @@ pub const MAX_BYTES: usize = 25 * 1_048_576;
 /// size, so a very long page is drawn at a lower resolution instead.
 pub const MAX_PAGE_PIXELS: f32 = 8_000_000.0;
 
-/// Tallest a page may be shown, in pixels. A sliver of a page that would be
-/// taller is left out: there is nothing to see on it.
-pub const MAX_SHOWN_HEIGHT: f32 = 1_000_000.0;
+/// Tallest a page may be shown, in pixels: about 60 pages high at the usual width.
+/// A sliver of a page that would be taller is left out: there is nothing to see on it.
+pub const MAX_SHOWN_HEIGHT: f32 = 40_000.0;
 
 /// One drawn page: PNG bytes plus the size to show it at, in pixels.
 #[derive(Clone)]
@@ -113,7 +113,10 @@ pub fn render_preview(data: Vec<u8>, width: f32) -> Result<PdfPreview, String> {
             debug!(page = ix + 1, "PDF page left out: no size or a sliver");
             continue;
         }
-        let scale = (width * 2.0 / w).min(4.0).min((MAX_PAGE_PIXELS / (w * h)).sqrt());
+        // The picture's sides are whole numbers below 65536, and the renderer cuts
+        // off anything past that, which would squash the page.
+        let side = u16::MAX as f32;
+        let scale = (width * 2.0 / w).min(4.0).min((MAX_PAGE_PIXELS / (w * h)).sqrt()).min(side / w).min(side / h);
         if w * scale < 1.0 || h * scale < 1.0 {
             debug!(page = ix + 1, "PDF page left out: less than a pixel");
             continue;
@@ -214,6 +217,16 @@ pub mod tests {
         assert!((size.width * size.height) as f32 <= MAX_PAGE_PIXELS * 1.01, "{size:?}");
         assert_eq!(p.pages[0].width, 640.0, "shown at the same size, only less sharp");
         assert_eq!(p.pages[0].height, 28_000.0);
+    }
+
+    /// Review finding: a page over 65535 pixels tall came back squashed.
+    #[test]
+    fn a_page_is_never_drawn_past_the_largest_picture_side() {
+        let p = render_preview(pdf_with_pages_of(800, 30_000), 1000.0).unwrap();
+        let size = imagesize::blob_size(&p.pages[0].png).unwrap();
+        assert!(size.height <= u16::MAX as usize, "{size:?}");
+        let ratio = size.height as f32 / size.width as f32;
+        assert!((ratio - 30_000. / 800.).abs() < 0.5, "not squashed: {size:?}");
     }
 
     /// Review finding: a sliver page counted towards the five, so fewer good
