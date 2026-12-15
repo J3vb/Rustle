@@ -56,8 +56,11 @@ impl SortBy {
 /// The name a list shows for a sender or the first of the people a mail is to:
 /// the name, or the address when there is no name. Lower case, for sorting.
 const FROM_NAME: &str = "lower(coalesce(nullif(from_name, ''), from_email, ''))";
-const TO_NAME: &str = "lower(coalesce(nullif(json_extract(to_json, '$[0].name'), ''), \
-                       json_extract(to_json, '$[0].email'), ''))";
+/// A row whose list of people cannot be read sorts as a mail to no one (the list
+/// shows it that way too): `json_extract` alone would fail the whole query on it.
+const TO_NAME: &str = "CASE WHEN json_valid(to_json) THEN \
+                       lower(coalesce(nullif(json_extract(to_json, '$[0].name'), ''), \
+                       json_extract(to_json, '$[0].email'), '')) ELSE '' END";
 /// Mail that went out, as the Correspondents column sees it: all of Sent and Drafts,
 /// never mail of the Inbox or Junk, and elsewhere mail the account itself sent.
 const WHO_IS_OUTGOING: &str = "(SELECT CASE WHEN f.role IN ('sent', 'drafts') THEN 1
@@ -382,6 +385,18 @@ mod tests {
             let (store, folder) = store_with_mail(None);
             assert_eq!(subjects(&store, folder, SortBy::Who, true), ["four", "two", "three", "one"]);
             assert_eq!(subjects(&store, folder, SortBy::Who, false), ["one", "three", "two", "four"]);
+        }
+
+        /// Review: one row with an unreadable list of people made the whole folder look
+        /// empty when sorted on To or Correspondents.
+        #[test]
+        fn a_row_with_a_broken_list_of_people_sorts_as_mail_to_no_one() {
+            let (store, folder) = store_with_mail(Some(FolderRole::Sent));
+            for broken in ["", "[{\"name\":", "not json"] {
+                store.conn().execute("UPDATE messages SET to_json = ?1 WHERE uid = 2", [broken]).unwrap();
+                assert_eq!(subjects(&store, folder, SortBy::To, true), ["three", "two", "four", "one"], "{broken:?}");
+                assert_eq!(subjects(&store, folder, SortBy::Who, false), ["one", "four", "three", "two"], "{broken:?}");
+            }
         }
     }
 }

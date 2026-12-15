@@ -139,12 +139,19 @@ impl MailView {
             let name = column.name();
             let sort = column.sorts_by().filter(|_| order.is_some());
             let sorted = order.filter(|o| Some(o.by) == column.sorts_by()).map(|o| o.ascending);
+            // The arrow is its own piece: a name cut with "…" keeps it.
             let title = div()
-                .truncate()
-                .when_some(sorted, |d, up| d.debug_selector(move || sorted_name(up).into()).text_color(Theme::bright()))
-                .child(match sorted {
-                    Some(up) => format!("{} {}", column.title(), if up { "↑" } else { "↓" }),
-                    None => column.title().to_string(),
+                .flex()
+                .gap_1()
+                .min_w_0()
+                .when(sorted.is_some(), |d| d.text_color(Theme::bright()))
+                .child(div().truncate().child(column.title()))
+                .when_some(sorted, |d, up| {
+                    d.child(div().debug_selector(move || sorted_name(up).into()).flex_none().child(if up {
+                        "↑"
+                    } else {
+                        "↓"
+                    }))
                 });
             let place = div()
                 .id(("column", column as usize))
@@ -154,8 +161,10 @@ impl MailView {
                     None => d.flex_1().min_w_0(),
                 })
                 .when_some(sort, |d, by| {
+                    // A name lights up under the mouse; a picture gets a ground.
+                    let mark = column.is_mark();
                     d.cursor_pointer()
-                        .hover(|s| s.text_color(Theme::bright()))
+                        .hover(move |s| if mark { s.bg(Theme::hover()) } else { s.text_color(Theme::bright()) })
                         .on_click(cx.listener(move |this, _, _, cx| this.sort_list(by, cx)))
                 });
             row = row.child(if column.is_name() {
@@ -181,10 +190,17 @@ impl MailView {
                     )
             } else if column.is_mark() {
                 let font = font.clone();
-                place.flex().items_center().justify_center().child(mark_name(column, sorted)).tooltip(move |_, cx| {
-                    let font = font.clone();
-                    cx.new(|_| Tip { says: column.title(), name: "column-tip", font }).into()
-                })
+                place
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(scaled(18.))
+                    .rounded(px(3.))
+                    .child(mark_name(column, sorted))
+                    .tooltip(move |_, cx| {
+                        let font = font.clone();
+                        cx.new(|_| Tip { says: column.title(), name: "column-tip", font }).into()
+                    })
             } else if column == Column::Subject {
                 place.child(title)
             } else {

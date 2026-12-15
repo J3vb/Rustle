@@ -164,3 +164,38 @@ fn the_order_stays_when_its_column_is_switched_off(cx: &mut TestAppContext) {
     click(cx, "sort-date");
     assert_eq!(order(&view, cx), (SortBy::Date, false));
 }
+
+/// Review: sorted on a column that the bar has no chip for (the flag, To...), nothing
+/// said how the list was sorted once that column was not shown.
+#[gpui::test]
+fn the_bar_always_says_how_the_list_is_sorted(cx: &mut TestAppContext) {
+    let (view, cx) = open_wide(cx, store_with_mail());
+    assert!(cx.debug_bounds("sort-other").is_none());
+    click(cx, "column-flag");
+    assert!(cx.debug_bounds("sort-other").is_some(), "a chip for the flag order");
+    click(cx, "choose-columns");
+    click(cx, "menu-columns-default");
+    assert!(cx.debug_bounds("column-flag").is_none() && cx.debug_bounds("sort-other").is_some());
+
+    // The chip turns the order around like the others; another order takes it away.
+    click(cx, "sort-other");
+    assert_eq!(order(&view, cx), (SortBy::Flag, true));
+    click(cx, "sort-subject");
+    assert_eq!(order(&view, cx), (SortBy::Subject, true));
+    assert!(cx.debug_bounds("sort-other").is_none());
+}
+
+/// Review: in a narrow name column the arrow was cut away with the end of the name.
+#[gpui::test]
+fn a_narrow_column_keeps_its_arrow(cx: &mut TestAppContext) {
+    let (view, cx) = open_wide(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.layout.columns.set_width(Column::Who, crate::columns::MIN_NAME);
+        cx.notify();
+    });
+    click(cx, "column-who");
+    assert_eq!(order(&view, cx), (SortBy::Who, true));
+    let (name, arrow) = (bounds_of(cx, "column-who"), bounds_of(cx, "column-sorted-up"));
+    assert_eq!(name.size.width, px(crate::columns::MIN_NAME));
+    assert!(arrow.size.width > px(0.) && arrow.left() >= name.left() && arrow.right() <= name.right(), "{arrow:?}");
+}

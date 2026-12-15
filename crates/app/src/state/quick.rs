@@ -101,10 +101,35 @@ impl MailState {
 
     /// One page of the open folder, filtered and in the list's order.
     pub(super) fn load_folder(&self, folder: FolderId, ask: u32) -> Vec<MessageSummary> {
-        self.store.list_messages_filtered(folder, &self.quick, self.list_order, ask, 0).unwrap_or_else(|e| {
-            error!(error = %e, "could not load messages");
-            Vec::new()
-        })
+        let mut found =
+            self.store.list_messages_filtered(folder, &self.quick, self.list_order, ask, 0).unwrap_or_else(|e| {
+                error!(error = %e, "could not load messages");
+                Vec::new()
+            });
+        self.keep_open_mail(folder, ask, &mut found);
+        found
+    }
+
+    /// Sorted on the flag or the read dot, a mail changes place while it is read: once
+    /// open it is not unread any more. When its new place lies past the loaded page it
+    /// would leave the list and the reading pane would go empty. It stays instead, as
+    /// the last row of the page, until more is loaded.
+    fn keep_open_mail(&self, folder: FolderId, ask: u32, found: &mut [MessageSummary]) {
+        let page = ask.saturating_sub(1) as usize;
+        let moves = matches!(self.list_order.by, SortBy::Flag | SortBy::Read) && self.quick.is_empty();
+        let Some(open) = self.selected().map(|m| m.id).filter(|_| moves && page > 0) else { return };
+        // Everything is loaded and it is not there: it left the folder.
+        if found.len() <= page || found.iter().any(|m| m.id == open) {
+            return;
+        }
+        let hidden = self.store.snoozed().is_ok_and(|all| all.iter().any(|(m, _)| m.id == open));
+        if let Ok(Some(mail)) = self.store.message_summary(open)
+            && mail.folder_id == folder
+            && !hidden
+        {
+            debug!("the open mail moved past the loaded page: kept as its last row");
+            found[page - 1] = mail;
+        }
     }
 
     /// Mail is grouped by conversation in a folder, not in search results, and only in
@@ -179,6 +204,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Review: sorted unread first, the mail being read turned read, and at the next
+    /// reload its new place was past the loaded page: the reading pane went empty.
+    #[test]
+    fn the_open_mail_stays_when_its_mark_moves_it_past_the_page() {
+        let store = Store::open_in_memory().unwrap();
+        let config = rustle_accounts::presets::preset(rustle_domain::Provider::Telenet, "me@telenet.be", "Me");
+        let acc = store.insert_account(&config).unwrap();
+        let inbox = store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let mail = |uid: u32, seen: bool| MessageHeaders {
+            uid,
+            subject: format!("Subject {uid}"),
+            from: Some(Address { name: None, email: "a@b.example".into() }),
+            to: vec![],
+            date: 1_000 + uid as i64,
+            flags: Flags { seen, ..Default::default() },
+            size: 10,
+            message_id_header: None,
+            has_attachments: false,
+            references: Vec::new(),
+        };
+        // 30 unread mails; uid 1 is the oldest.
+        store.upsert_messages(inbox, &(1..=30).map(|uid| mail(uid, false)).collect::<Vec<_>>()).unwrap();
+        let mut s = MailState::new(store.clone());
+        s.select_folder(inbox);
+        s.limit = 10;
+        s.set_list_order(ListOrder { by: SortBy::Read, ascending: true });
+        s.select_message(4);
+        let open = s.selected().unwrap().clone();
+        assert_eq!(open.subject, "Subject 26");
+
+        // It is marked read on the server side: among read mail it now sorts last of all.
+        store.upsert_messages(inbox, &[mail(open.uid, true)]).unwrap();
+        s.reload_messages();
+        assert_eq!(s.selected().map(|m| m.id), Some(open.id), "still selected");
+        assert_eq!(s.messages.len(), 10);
+        assert_eq!(s.messages.last().map(|m| m.id), Some(open.id), "as the last row of the page");
+        assert!(s.has_more);
+        s.rearrange(Some(open.id));
+        assert_eq!(s.messages.last().map(|m| m.id), Some(open.id), "arranged again it keeps that place");
+
+        // Snoozed, or gone from the folder, it does leave the list.
+        store.snooze(&[open.id], i64::MAX).unwrap();
+        s.reload_messages();
+        assert_eq!(s.selected(), None);
+        assert!(!s.messages.iter().any(|m| m.id == open.id));
+        s.select_message(0);
+        let first = s.selected().unwrap().clone();
+        store.delete_uids(inbox, &[first.uid]).unwrap();
+        s.reload_messages();
+        assert_eq!(s.selected(), None);
+        assert_eq!(s.messages.len(), 10);
+
+        // Sorted by date nothing is kept: a mail does not change place by being read.
+        s.set_list_order(ListOrder::default());
+        s.select_message(9);
+        let last = s.selected().unwrap().id;
+        s.limit = 5;
+        s.reload_messages();
+        assert_eq!(s.selected(), None);
+        assert!(!s.messages.iter().any(|m| m.id == last));
     }
 
     /// Review: in another order than newest first, a mail opened from elsewhere (a

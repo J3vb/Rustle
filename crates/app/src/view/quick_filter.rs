@@ -147,7 +147,20 @@ impl MailView {
             );
         }
         let mut sorts = div().flex().items_center().gap_1().child(div().pr_1().child("Sort"));
-        for (by, id, label) in SORTS {
+        // An order chosen by a click on a column name (flag, To...) has no chip of its
+        // own: it gets one while it is the order, so the bar always says how the list is
+        // sorted, also when that column is not shown.
+        let other = (!SORTS.iter().any(|(by, ..)| *by == order.by)).then(|| {
+            let label = match order.by {
+                SortBy::To => "To",
+                SortBy::Who => "Correspondents",
+                SortBy::Flag => "Flag",
+                SortBy::Files => "Attachment",
+                _ => "Read",
+            };
+            (order.by, "sort-other", label)
+        });
+        for (by, id, label) in SORTS.into_iter().chain(other) {
             let on = order.by == by;
             let arrow = match (on, order.ascending) {
                 (false, _) => "",
