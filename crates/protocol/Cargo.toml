@@ -12,7 +12,6 @@ rustle-accounts.workspace = true
 rustle-calendar.workspace = true
 async-imap.workspace = true
 chrono.workspace = true
-futures.workspace = true
 lettre.workspace = true
 html2text.workspace = true
 html5ever.workspace = true

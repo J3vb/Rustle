@@ -296,6 +296,8 @@ impl Render for UnlockView {
         };
         div()
             .id("unlock")
+            .role(gpui::Role::Dialog)
+            .aria_label("Unlock Rustle")
             .debug_selector(|| "unlock".into())
             .key_context("Unlock")
             .track_focus(&self.focus)
@@ -450,6 +452,8 @@ impl Render for PasswordDialog {
         let asks_new = self.ask != PasswordAsk::Remove;
         div()
             .id("password-dialog")
+            .role(gpui::Role::Dialog)
+            .aria_label(title)
             .debug_selector(|| "password-dialog".into())
             .key_context("PasswordDialog")
             .track_focus(&self.focus)

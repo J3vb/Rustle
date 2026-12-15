@@ -9,5 +9,5 @@
 2700 crates/engine/tests/sync_regression.rs
 1800 crates/storage/src/tests.rs
 1500 crates/app/src/textarea.rs
-1200 crates/engine/src/fake.rs
+1150 crates/engine/src/fake.rs
 1160 crates/engine/src/runtime.rs

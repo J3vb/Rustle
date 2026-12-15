@@ -54,6 +54,10 @@ struct Snapshot {
 /// Line height in pixels at Normal text size and Normal line spacing.
 const LINE_HEIGHT: f32 = 20.;
 const FONT_SIZE: f32 = 13.;
+/// The most text, in bytes, a screen reader gets from one text area.
+const READER_TEXT_MAX: usize = 64 * 1024;
+/// Ends a text that was cut for the screen reader.
+const CUT_NOTE: &str = "\n… (the rest of the text is left out)";
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some("TextArea");
@@ -119,6 +123,8 @@ pub struct TextArea {
     /// Marks chosen for the text typed next (B pressed with nothing selected).
     typing: Option<Marks>,
     placeholder: SharedString,
+    /// What a screen reader calls the field, when the placeholder is not a name.
+    name: Option<SharedString>,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -152,6 +158,7 @@ impl TextArea {
             spans: Spans::default(),
             typing: None,
             placeholder: placeholder.into(),
+            name: None,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -163,6 +170,25 @@ impl TextArea {
             last_lh: px(LINE_HEIGHT),
             history: History::default(),
         }
+    }
+
+    /// The name a screen reader says for the field, like the label shown beside it.
+    pub fn named(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// The text a screen reader gets. A very long text (the source of a big mail) is cut,
+    /// and says so, because the reader gets a fresh copy on every frame.
+    fn reader_text(&self) -> SharedString {
+        if self.content.len() <= READER_TEXT_MAX {
+            return self.content.clone();
+        }
+        let mut end = READER_TEXT_MAX;
+        while !self.content.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}{CUT_NOTE}", &self.content[..end]).into()
     }
 
     #[cfg(test)]
@@ -1046,8 +1072,14 @@ impl Element for AreaElement {
 }
 
 impl Render for TextArea {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let value = if window.is_a11y_active() { self.reader_text() } else { SharedString::default() };
         div()
+            .id("text-area")
+            .role(gpui::Role::MultilineTextInput)
+            .aria_label(self.name.clone().unwrap_or_else(|| self.placeholder.clone()))
+            .when(self.name.is_some(), |d| d.aria_placeholder(self.placeholder.clone()))
+            .aria_value(value)
             .key_context("TextArea")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
