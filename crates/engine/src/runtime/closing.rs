@@ -4,9 +4,30 @@ use std::sync::Arc;
 
 use tracing::{info, warn};
 
-use super::{CLOSE_TIMEOUT, Engine};
+use tracing::debug;
+
+use super::{Engine, WEB_IMAGE_KEEP_DAYS};
+
+/// How long closing waits for the servers to answer a goodbye (LOGOUT).
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl Engine {
+    /// Search indexing and cleanup at start. Holds a database connection: stopping waits
+    /// for it, so the key never outlives the engine.
+    pub(super) fn start_indexing(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = crate::search::index_pending(&me.cfg.store, &me.stopping) {
+                warn!(error = %e, "search indexing stopped");
+            }
+            let before = chrono::Utc::now().timestamp() - WEB_IMAGE_KEEP_DAYS * 86_400;
+            match me.cfg.store.web_images_forget_before(before) {
+                Ok(n) => debug!(removed = n, "old web pictures forgotten"),
+                Err(e) => warn!(error = %e, "could not forget old web pictures"),
+            }
+        })
+    }
+
     pub(super) async fn close(
         self: &Arc<Self>,
         mut busy: tokio::task::JoinSet<()>,

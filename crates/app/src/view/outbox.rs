@@ -49,6 +49,7 @@ pub fn as_draft(item: &OutboxItem) -> DraftContent {
         attachments_from: d.attachments_from,
         files: d.files.clone(),
         send_at,
+        from: d.from.clone(),
         ..Default::default()
     }
 }
