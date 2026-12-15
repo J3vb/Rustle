@@ -40,6 +40,7 @@ pub enum Icon {
     WinMaximize,
     WinRestore,
     WinClose,
+    Clip,
 }
 
 macro_rules! drawing {
@@ -138,6 +139,10 @@ impl Icon {
                 )
             }
             Icon::WinClose => drawing!("1.6", r#"<path d="M4.5 4.5l15 15M19.5 4.5l-15 15"/>"#),
+            Icon::Clip => drawing!(
+                "1.8",
+                r#"<path d="M21.4 11.1l-9.2 9.1a6 6 0 0 1-8.5-8.5l9.2-9.1a4 4 0 0 1 5.7 5.6l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/>"#
+            ),
         }
     }
 
@@ -185,7 +190,7 @@ pub fn chevron(open: bool, color: Hsla) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 31] = [
+    const ALL: [Icon; 32] = [
         Icon::Chevron,
         Icon::Envelope,
         Icon::Inbox,
@@ -217,6 +222,7 @@ mod tests {
         Icon::WinMaximize,
         Icon::WinRestore,
         Icon::WinClose,
+        Icon::Clip,
     ];
 
     #[test]

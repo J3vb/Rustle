@@ -767,17 +767,17 @@ impl Engine {
                     });
                 }
                 Command::SetFlagsMany { messages, change } => {
-                    let me = self.clone();
+                    let (me, started) = (self.clone(), self.pool.start_flags_many(&messages, change));
                     busy.spawn(async move {
-                        let report = me.pool.set_flags_many(&messages, change).await;
+                        let report = me.pool.send_flags_many(started).await;
                         let error = report.error.map(|e| e.to_string());
                         let _ = me.events.send(Event::FlagsChanged { changed: report.changed, error }).await;
                     });
                 }
                 Command::MarkFolderRead(folder) => {
-                    let me = self.clone();
+                    let (me, started) = (self.clone(), self.pool.start_mark_folder_read(folder));
                     busy.spawn(async move {
-                        let report = me.pool.mark_folder_read(folder).await;
+                        let report = me.pool.send_flags_many(started).await;
                         let error = report.error.map(|e| e.to_string());
                         let _ = me.events.send(Event::FlagsChanged { changed: report.changed, error }).await;
                     });
@@ -823,9 +823,9 @@ impl Engine {
                     });
                 }
                 Command::SetFlags { message, change } => {
-                    let me = self.clone();
+                    let (me, started) = (self.clone(), self.pool.start_flags(message, change));
                     busy.spawn(async move {
-                        match me.pool.set_flags(message, change).await {
+                        match me.pool.send_flags(started).await {
                             Ok(flags) => {
                                 let _ = me.events.send(Event::FlagsUpdated { message, flags }).await;
                             }
