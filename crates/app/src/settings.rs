@@ -174,6 +174,10 @@ pub struct Settings {
     pub calendar_week_numbers: bool,
     /// How HTML mail is shown. Each mail also has a switch.
     pub mail_look: MailLook,
+    /// With an unlock password: lock after this many minutes without keyboard or mouse. 0: never.
+    pub lock_after_minutes: u32,
+    /// With an unlock password: lock when Windows locks or the PC goes to sleep.
+    pub lock_with_windows: bool,
     /// The column the mail list is sorted on, and which way.
     pub list_order: rustle_storage::ListOrder,
     /// Seconds a sent message waits, with an Undo button, before it goes out. 0: off.
@@ -201,6 +205,8 @@ impl Default for Settings {
             calendar_reminders: true,
             calendar_week_numbers: true,
             mail_look: MailLook::default(),
+            lock_after_minutes: 15,
+            lock_with_windows: true,
             list_order: Default::default(),
             undo_send_seconds: 10,
             notice_details: NoticeDetails::default(),
@@ -210,7 +216,23 @@ impl Default for Settings {
     }
 }
 
+/// Minutes away before Rustle locks itself. 0: never.
+pub const LOCK_CHOICES: [u32; 5] = [5, 15, 30, 60, 0];
+
+pub fn lock_label(minutes: u32) -> String {
+    match minutes {
+        0 => "Never".into(),
+        60 => "1 hour".into(),
+        n => format!("{n} minutes"),
+    }
+}
+
 impl Settings {
+    /// How long without keyboard or mouse before Rustle locks itself; `None`: never.
+    pub fn lock_after(&self) -> Option<Duration> {
+        (self.lock_after_minutes > 0).then(|| Duration::from_secs(u64::from(self.lock_after_minutes) * 60))
+    }
+
     pub fn sync_interval(&self) -> Option<Duration> {
         (self.sync_minutes > 0).then(|| Duration::from_secs(u64::from(self.sync_minutes) * 60))
     }
@@ -290,6 +312,19 @@ mod tests {
         assert!(!s.ask_before_web_pictures);
     }
 
+    /// A settings file from before locking existed gets the safe choices: lock after 15 minutes and with Windows.
+    #[test]
+    fn locking_is_on_unless_the_user_turned_it_off() {
+        let old: Settings = serde_json::from_str(r#"{"sync_minutes":15}"#).unwrap();
+        assert_eq!(old.lock_after(), Some(Duration::from_secs(15 * 60)));
+        assert!(old.lock_with_windows);
+        let off: Settings = serde_json::from_str(r#"{"lock_after_minutes":0,"lock_with_windows":false}"#).unwrap();
+        assert_eq!(off.lock_after(), None);
+        assert!(!off.lock_with_windows);
+        assert_eq!(lock_label(0), "Never");
+        assert_eq!(lock_label(60), "1 hour");
+    }
+
     /// A settings file from before the original look existed has no line for it.
     #[test]
     fn mail_look_is_original_unless_the_user_chose_clean() {
@@ -317,6 +352,8 @@ mod tests {
             calendar_reminders: false,
             calendar_week_numbers: false,
             mail_look: MailLook::Clean,
+            lock_after_minutes: 60,
+            lock_with_windows: false,
             list_order: rustle_storage::ListOrder { by: rustle_storage::SortBy::Subject, ascending: true },
             undo_send_seconds: 0,
             notice_details: NoticeDetails::Show,

@@ -131,28 +131,38 @@ impl SessionPool {
 }
 
 impl Engine {
-    /// [`crate::Command::SaveDraftOnServer`]: in the background, then a sync shows the copy.
-    pub(crate) fn keep_draft(self: Arc<Self>, account: AccountId, draft: OutgoingDraft, token: String) {
+    /// [`crate::Command::SaveDraftOnServer`], then a sync shows the copy. Runs as a change
+    /// that closing lets finish. Its place in the line is taken now, in command order.
+    pub(crate) fn keep_draft(
+        self: Arc<Self>,
+        account: AccountId,
+        draft: OutgoingDraft,
+        token: String,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
         let turn = self.pool.draft_line.next();
-        tokio::spawn(async move {
+        async move {
             let _done = turn.wait().await;
             match self.pool.save_draft_on_server(account, draft, token).await {
                 Ok(()) => self.spawn_sync(account),
                 Err(e) => warn!(%account, error = %e, "could not keep the draft on the server"),
             }
-        });
+        }
     }
 
-    /// [`crate::Command::DeleteDraftOnServer`]: in the background, then a sync.
-    pub(crate) fn drop_draft(self: Arc<Self>, account: AccountId, token: String) {
+    /// [`crate::Command::DeleteDraftOnServer`], then a sync. Same line as [`Self::keep_draft`].
+    pub(crate) fn drop_draft(
+        self: Arc<Self>,
+        account: AccountId,
+        token: String,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
         let turn = self.pool.draft_line.next();
-        tokio::spawn(async move {
+        async move {
             let _done = turn.wait().await;
             match self.pool.delete_draft_on_server(account, token).await {
                 Ok(()) => self.spawn_sync(account),
                 Err(e) => warn!(%account, error = %e, "could not remove the draft from the server"),
             }
-        });
+        }
     }
 }
 
