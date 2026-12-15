@@ -3,7 +3,7 @@
 //! Reads the secret release key from `RUSTLE_UPDATE_KEY` (the whole minisign key file, no password).
 //! Used by `.github/workflows/release.yml`; see `docs/releasing.md`.
 
-use rustle_release_sign::{SHIPPED_KEY, sign_release, trusted_comment};
+use rustle_release_sign::{SHIPPED_KEY, sign_release};
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -14,6 +14,6 @@ fn main() -> Result<(), String> {
     let data = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
     let signature = sign_release(&secret, SHIPPED_KEY, &data, version)?;
     std::fs::write(format!("{file}.minisig"), signature).map_err(|e| format!("{file}.minisig: {e}"))?;
-    println!("signed {file} as {:?}", trusted_comment(version));
+    println!("signed {file} for version {version}");
     Ok(())
 }

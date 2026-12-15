@@ -151,9 +151,9 @@ pub fn check_signature(data: &[u8], sig_file: &[u8], version: &str, key: &str) -
     let text = std::str::from_utf8(sig_file).map_err(|_| "the signature is not text")?;
     let sig = Signature::decode(text).map_err(|e| format!("signature: {e}"))?;
     key.verify(data, &sig, false).map_err(|e| format!("signature: {e}"))?;
-    let want = format!("rustle {version}");
-    if sig.trusted_comment() != want {
-        return Err(format!("signed as \"{}\", not \"{want}\"", sig.trusted_comment()));
+    // The signed text comes from the download: it is compared, never echoed into a log.
+    if sig.trusted_comment() != format!("rustle {version}") {
+        return Err(format!("the signature is for another version, not {version}"));
     }
     Ok(())
 }
@@ -318,7 +318,7 @@ mod tests {
             assert!(check_signature(b"exe", &forged, "0.2.0", &public(&ours)).is_err(), "other key");
             let old = sign(&ours, b"exe", "rustle 0.1.0");
             let err = check_signature(b"exe", &old, "0.2.0", &public(&ours)).unwrap_err();
-            assert!(err.contains("not \"rustle 0.2.0\""), "an old signed exe cannot pose as a new one: {err}");
+            assert!(err.contains("another version"), "an old signed exe cannot pose as a new one");
         }
         let ours = key(KeyAlgorithm::Ed25519);
         assert!(check_signature(b"exe", b"", "0.2.0", &public(&ours)).is_err(), "empty signature");

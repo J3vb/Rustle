@@ -11,8 +11,8 @@ use minisign::{PublicKeyBox, SecretKeyBox, SignatureBox};
 /// The release key's public half, the same file the app builds in.
 pub const SHIPPED_KEY: &str = include_str!("../../engine/update-key.pub");
 
-/// The trusted comment of a release signature: the app only accepts exactly this for that version.
-pub fn trusted_comment(version: &str) -> String {
+/// The signed comment of a release: the app only accepts exactly this for that version.
+pub fn release_comment(version: &str) -> String {
     format!("rustle {version}")
 }
 
@@ -25,7 +25,7 @@ pub fn sign_release(secret: &str, public: &str, data: &[u8], version: &str) -> R
     let key = SecretKeyBox::from_string(secret)
         .and_then(SecretKeyBox::into_unencrypted_secret_key)
         .map_err(|e| format!("the secret key can't be read (it must have no password): {e}"))?;
-    let comment = trusted_comment(version);
+    let comment = release_comment(version);
     let signature = minisign::sign(None, &key, data, Some(&comment), Some("Rustle release"))
         .map_err(|e| format!("signing failed: {e}"))?
         .into_string();
@@ -40,9 +40,9 @@ fn check(public: &str, data: &[u8], signature: &str, version: &str) -> Result<()
     let signature = SignatureBox::from_string(signature).map_err(|e| format!("signature: {e}"))?;
     minisign::verify(&public, &signature, Cursor::new(data), true, false, false)
         .map_err(|e| format!("the secret key does not match the shipped key: {e}"))?;
-    let comment = signature.trusted_comment().map_err(|e| format!("signature: {e}"))?;
-    if comment != trusted_comment(version) {
-        return Err(format!("trusted comment is {comment:?}, not {:?}", trusted_comment(version)));
+    let signed = signature.trusted_comment().map_err(|e| format!("signature: {e}"))?;
+    if signed != release_comment(version) {
+        return Err(format!("the signature is not for version {version}"));
     }
     Ok(())
 }
@@ -75,9 +75,9 @@ mod tests {
         let (secret, _) = key_files(KeyAlgorithm::SlhDsa);
         let (_, other_public) = key_files(KeyAlgorithm::SlhDsa);
         let err = sign_release(&secret, &other_public, b"exe", "0.2.0").unwrap_err();
-        assert!(err.contains("does not match"), "{err}");
+        assert!(err.contains("does not match"));
         let err = sign_release(&secret, SHIPPED_KEY, b"exe", "0.2.0").unwrap_err();
-        assert!(err.contains("does not match"), "a made-up key is not the release key: {err}");
+        assert!(err.contains("does not match"), "a made-up key is not the release key");
     }
 
     #[test]
