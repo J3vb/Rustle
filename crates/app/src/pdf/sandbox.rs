@@ -144,9 +144,9 @@ pub fn spawn_confined(program: &Path, args: &[String], memory_limit: usize) -> s
     // handle array outlive CreateProcessW.
     unsafe {
         // The pipes start private; only the helper's two ends are made inheritable,
-        // and the handle list below passes just those two to the helper. Another
-        // program Rustle starts in the same instant could inherit them too; then the
-        // output never ends and `worker::run` gives up after two seconds.
+        // and the handle list below passes just those two to the helper. The spawn
+        // lock keeps every other program Rustle starts out of this moment.
+        let starting = crate::spawn::lock();
         let (mut in_read, mut in_write, mut out_read, mut out_write) =
             (HANDLE::default(), HANDLE::default(), HANDLE::default(), HANDLE::default());
         CreatePipe(&mut in_read, &mut in_write, None, 0)?;
@@ -196,6 +196,9 @@ pub fn spawn_confined(program: &Path, args: &[String], memory_limit: usize) -> s
         });
         DeleteProcThreadAttributeList(list);
         let started = made?;
+        // The helper's ends are closed here, so nothing else can inherit them now.
+        drop((in_read, out_write));
+        drop(starting);
         let (process, thread) = (Owned(started.hProcess), Owned(started.hThread));
         let job = match confine(process.0, memory_limit) {
             Ok(job) => job,

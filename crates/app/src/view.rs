@@ -1895,6 +1895,7 @@ impl MailView {
             let (path, checked) = crate::attachments::save(&store, message, att.index, &att.filename, &dir)?;
             let opened = crate::attachments::safe_to_open(&path);
             if opened {
+                let _starting = crate::spawn::lock();
                 open::that_detached(&path)?;
             } else {
                 tracing::warn!(index = att.index, "attachment can run code; saved but not opened");

@@ -81,8 +81,9 @@ pub fn decode_reply(bytes: &[u8]) -> Result<Reply, String> {
             if len > MAX_REASON * 4 {
                 return Err("bad reply".into());
             }
-            let text = String::from_utf8_lossy(r.take(len)?).chars().filter(|c| !c.is_control()).collect();
-            Err(text)
+            let text: String = String::from_utf8_lossy(r.take(len)?).chars().filter(|c| !c.is_control()).collect();
+            // No direction marks either: they could make the note read differently.
+            Err(crate::attachments::display_name(&text))
         }
         _ => return Err("bad reply".into()),
     };
@@ -178,6 +179,8 @@ mod tests {
         let reply = decode_reply(&encode_reply(false, &Err("not a PDF\u{1b}[2J".into()))).unwrap();
         assert!(!reply.sandboxed);
         assert_eq!(reply.result.err().unwrap(), "not a PDF[2J");
+        let reply = decode_reply(&encode_reply(false, &Err("safe\u{202E}fdp.exe".into()))).unwrap();
+        assert_eq!(reply.result.err().unwrap(), "safefdp.exe", "no direction marks");
     }
 
     /// The helper may be under an attacker's control: its reply must not make

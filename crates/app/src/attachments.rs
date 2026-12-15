@@ -131,7 +131,7 @@ pub fn save_to(store: &Store, message: MessageId, index: usize, filename: &str, 
     let (bytes, checked) = crate::scan::attachment_in_time(bytes, filename.to_string())?;
     std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
     mark_as_downloaded(path);
-    info!(message_id = message.0, index, bytes = bytes.len(), "attachment saved to a chosen place");
+    info!(message_id = message.0, index, bytes = bytes.len(), checked, "attachment saved to a chosen place");
     Ok(checked)
 }
 

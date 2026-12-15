@@ -236,7 +236,7 @@ pub fn in_time<T: Send + 'static>(
     if RUNNING.fetch_add(1, Ordering::SeqCst) >= MAX_RUNNING {
         RUNNING.fetch_sub(1, Ordering::SeqCst);
         warn!("the virus scanner is not answering");
-        return Err("the virus scanner is not answering");
+        return Err("the virus scanner is not answering (restart Rustle if this stays)");
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let span = tracing::Span::current();
@@ -247,8 +247,10 @@ pub fn in_time<T: Send + 'static>(
             RUNNING.fetch_sub(1, Ordering::SeqCst);
         }
     }
+    // Made before the thread: if it cannot start, dropping the closure drops this.
+    let done = Done;
     let started = std::thread::Builder::new().name("virus-check".into()).spawn(move || {
-        let _done = Done;
+        let _done = done;
         let _span = span.entered();
         let _ = tx.send(job());
     });
