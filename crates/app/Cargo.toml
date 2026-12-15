@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 
 [[bin]]
 name = "rustle"
@@ -19,6 +20,7 @@ rustle-engine.workspace = true
 rustle-protocol.workspace = true
 url.workspace = true
 rustle-webpane.workspace = true
+rustle-winshell.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
 chrono.workspace = true
