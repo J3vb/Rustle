@@ -121,9 +121,8 @@ const MORE: &str = "more-actions";
 const TIP_AFTER: Duration = Duration::from_millis(500);
 
 /// The small box that names a button and its key.
-fn tip_box(label: &'static str, key: &'static str, font: SharedString) -> gpui::Div {
+pub(super) fn tip_box(label: &'static str, key: &'static str, font: SharedString) -> gpui::Div {
     div()
-        .debug_selector(|| "action-tip".into())
         .flex()
         .flex_none()
         .items_center()
@@ -195,8 +194,8 @@ impl MailView {
         groups
     }
 
-    /// Is the pane with the row of buttons on screen?
-    fn shows_actions(&self) -> bool {
+    /// Is the pane with the open mail and its row of buttons on screen?
+    pub(super) fn shows_actions(&self) -> bool {
         self.reader
             || (self.screen == Screen::Mail
                 && self.compose.is_none()
@@ -381,7 +380,7 @@ impl MailView {
                                     gpui::anchored()
                                         .anchor(gpui::Anchor::BottomLeft)
                                         .snap_to_window_with_margin(px(4.))
-                                        .child(tip_box(b.label, b.key, font)),
+                                        .child(tip_box(b.label, b.key, font).debug_selector(|| "action-tip".into())),
                                 )),
                             )
                         })
