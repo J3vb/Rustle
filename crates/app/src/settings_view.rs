@@ -10,7 +10,8 @@ use gpui::{
 use crate::input::{Changed, TextInput};
 
 use crate::settings::{
-    BUNDLED_FONTS, LineSpacing, MailLook, NoticeDetails, SYNC_CHOICES, SYSTEM_FONTS, Settings, TextSize, sync_label,
+    Appearance, BUNDLED_FONTS, LineSpacing, MailLook, NoticeDetails, SYNC_CHOICES, SYSTEM_FONTS, Settings, TextSize,
+    sync_label,
 };
 use crate::theme::{Theme, scaled};
 
@@ -293,6 +294,13 @@ impl Render for SettingsView {
                     .on_click(cx.listener(move |t, _, _, cx| t.change(|s| s.line_spacing = spacing, cx)))
             })
             .collect();
+        let colours = Appearance::ALL
+            .into_iter()
+            .map(|look| {
+                chip(format!("colours-{look:?}"), look.label(), s.appearance == look)
+                    .on_click(cx.listener(move |t, _, _, cx| t.change(|s| s.appearance = look, cx)))
+            })
+            .collect();
         let mut fonts = vec![
             chip("font-standard".into(), "Standard", s.font.is_empty())
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.font.clear(), cx))),
@@ -445,6 +453,12 @@ impl Render for SettingsView {
         let mut entries = vec![
             entry(reading, "Text size", "For everything in the window.", sizes),
             entry(reading, "Line spacing", "Room between the lines of a message you read or write.", spacings),
+            entry(
+                reading,
+                "Colours",
+                "Dark or light. Like Windows follows the light or dark mode of Windows, also when it changes.",
+                colours,
+            ),
             entry(
                 reading,
                 "Font",

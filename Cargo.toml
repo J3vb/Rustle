@@ -11,6 +11,7 @@ default-members = [
     "crates/engine",
     "crates/cli",
     "crates/winshell",
+    "crates/repo-rules",
 ]
 
 [workspace.package]
@@ -50,6 +51,7 @@ markup5ever_rcdom = "0.40"
 oauth2 = "5"
 roxmltree = "0.21"
 rrule = "0.14"
+psl = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 imagesize = "0.15"
 open = "5"

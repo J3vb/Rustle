@@ -32,6 +32,7 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 unicode-segmentation.workspace = true
+url.workspace = true
 hayro = "0.10"
 self-replace.workspace = true
 
