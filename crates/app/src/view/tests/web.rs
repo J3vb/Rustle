@@ -23,6 +23,16 @@ struct Seen {
     zoom: f64,
     /// A click on a link in the page arrives here.
     links: Option<async_channel::Sender<String>>,
+    /// Web views that were let go.
+    dropped: usize,
+    /// Runs once while the next web view is being made, as a window message can on Windows.
+    while_making: Option<Box<dyn FnOnce()>>,
+}
+
+impl Drop for FakePane {
+    fn drop(&mut self) {
+        self.seen.borrow_mut().dropped += 1;
+    }
 }
 
 struct FakePane {
@@ -64,6 +74,10 @@ fn fake_web(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Rc<RefCell<S
     let seen = Rc::new(RefCell::new(Seen::default()));
     let for_maker = seen.clone();
     let maker: WebMaker = Rc::new(move |_: Option<RawWindowHandle>, links| {
+        let meanwhile = for_maker.borrow_mut().while_making.take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
         let mut seen = for_maker.borrow_mut();
         seen.asked += 1;
         if let Some(why) = &seen.fail {
@@ -150,6 +164,157 @@ fn an_html_mail_is_shown_in_its_original_look(cx: &mut TestAppContext) {
     assert_eq!(seen.loads.len(), 2, "loaded again now that a picture is there");
     assert_eq!(seen.loads[1], (first.0, vec!["/pic?src=https%3A%2F%2Fimg.soup.example%2Flogo.png".to_string()]));
     assert!(cx.debug_bounds("pictures-bar").is_none());
+}
+
+/// First real test: "Invalid window handle (0x80070578)" in the log at quit. The web view
+/// outlived the window it sits in.
+#[gpui::test]
+fn the_web_view_is_let_go_before_its_window_closes_and_none_is_made_after(cx: &mut TestAppContext) {
+    let (view, _rec, cx, seen, _, _) = open_shop_mail(cx);
+    assert_eq!((seen.borrow().asked, seen.borrow().dropped), (1, 0));
+
+    view.update(cx, |v, cx| v.let_go_of_web(cx));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().dropped, 1, "the web view is gone while the window is still there");
+    // The window draws once more on its way out: that must not start a new web view.
+    cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 1, "no second web view");
+    assert_eq!(drawn(cx, &["body-text", "page-slot"]), vec!["body-text"], "the mail is plain text meanwhile");
+}
+
+/// Review of the fix above: a window closed while its web view was still being made got
+/// that web view anyway, on a window that was gone. Now the window waits that fraction of
+/// a second: the web view goes first, then the window.
+#[gpui::test]
+fn a_window_that_closes_while_its_web_view_is_made_waits_for_it(cx: &mut TestAppContext) {
+    let store = store_with_mail_and_trash();
+    let (view, _rec, cx) = open_with(cx, store.clone());
+    let seen = fake_web(&view, cx);
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    store.save_body(first, SHOP_MAIL).unwrap();
+    let may_close = Rc::new(RefCell::new(None));
+    let (closing, mut app, answer) = (view.clone(), cx.cx.clone(), may_close.clone());
+    seen.borrow_mut().while_making = Some(Box::new(move || {
+        *answer.borrow_mut() = Some(closing.update(&mut app, |v, cx| v.ready_to_close(cx)));
+    }));
+
+    click(cx, "message-0");
+    assert_eq!(*may_close.borrow(), Some(false), "not while the web view is being made");
+    assert_eq!((seen.borrow().asked, seen.borrow().dropped), (1, 1), "made, and let go right away");
+    assert!(cx.windows().is_empty(), "then the window closed by itself");
+}
+
+/// Review: a web view that never comes (a broken WebView2) must not keep the window open
+/// for ever. After a few seconds the window closes without it.
+#[gpui::test]
+fn a_window_does_not_wait_for_ever_for_a_web_view_that_does_not_come(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail_and_trash());
+    view.update_in(cx, |v, window, _| {
+        v.web = super::super::web::Web::Starting;
+        v.web_window = Some(window.window_handle());
+    });
+    assert!(!view.update(cx, |v, cx| v.ready_to_close(cx)));
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1, "still waiting");
+    cx.executor().advance_clock(super::super::web::WAIT_FOR_WEB_BEFORE_CLOSING + Duration::from_millis(100));
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty(), "closed without the web view");
+}
+
+/// Review: Ctrl+Q while a web view is being made. The app waits that fraction of a second,
+/// in the main window and in a one-mail window, and stops when every web view is gone.
+#[gpui::test]
+fn quit_waits_for_a_web_view_that_is_being_made(cx: &mut TestAppContext) {
+    let store = store_with_mail_and_trash();
+    let (view, _rec, cx) = open_with(cx, store.clone());
+    let seen = fake_web(&view, cx);
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    store.save_body(first, SHOP_MAIL).unwrap();
+    let (quitting, mut app) = (view.clone(), cx.cx.clone());
+    seen.borrow_mut().while_making = Some(Box::new(move || {
+        quitting.update(&mut app, |v, cx| v.quit_app(cx));
+        assert!(!quitting.read_with(&app, |v, _| v.has_quit), "not yet: the web view is still being made");
+    }));
+    click(cx, "message-0");
+    assert_eq!((seen.borrow().asked, seen.borrow().dropped), (1, 1));
+    assert!(view.read_with(cx, |v, _| v.has_quit), "stopped once the web view was gone");
+}
+
+#[gpui::test]
+fn quit_waits_for_the_web_view_of_a_one_mail_window_too(cx: &mut TestAppContext) {
+    let (view, _rec, cx, seen, _, _) = open_shop_mail(cx);
+    let (quitting, mut app) = (view.clone(), cx.cx.clone());
+    seen.borrow_mut().while_making = Some(Box::new(move || {
+        quitting.update(&mut app, |v, cx| v.quit_app(cx));
+        assert!(!quitting.read_with(&app, |v, _| v.has_quit), "the one-mail window is not ready");
+    }));
+    double_click(cx, "message-0");
+    cx.run_until_parked();
+    assert_eq!((seen.borrow().asked, seen.borrow().dropped), (2, 2), "both web views are gone");
+    assert!(view.read_with(cx, |v, _| v.has_quit));
+}
+
+/// Review: Ctrl+Q pressed in a one-mail window skipped that very window (it cannot be
+/// reached while it handles the key), so its reply was not kept and its web view not let go.
+#[gpui::test]
+fn quit_pressed_in_a_one_mail_window_closes_that_window_properly_too(cx: &mut TestAppContext) {
+    let (view, _rec, cx, seen, _, _) = open_shop_mail(cx);
+    cx.update(|_, cx| crate::view::set_main_window(&view, cx));
+    double_click(cx, "message-0");
+    let (_, reader) = view.read_with(cx, |v, _| v.reader_windows()[0]);
+    let mut own = VisualTestContext::from_window(reader.into(), cx);
+    own.run_until_parked();
+    assert_eq!((seen.borrow().asked, seen.borrow().dropped), (2, 0));
+
+    own.update(|_, cx| crate::view::quit_from_anywhere(cx));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().dropped, 2, "both web views were let go");
+    assert!(view.read_with(cx, |v, _| v.has_quit));
+}
+
+/// The app is stopped from outside while a web view is being made: nothing can wait, it is dropped.
+#[gpui::test]
+fn a_web_view_that_is_ready_after_the_app_was_told_to_stop_is_dropped(cx: &mut TestAppContext) {
+    let store = store_with_mail_and_trash();
+    let (view, _rec, cx) = open_with(cx, store.clone());
+    let seen = fake_web(&view, cx);
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    store.save_body(first, SHOP_MAIL).unwrap();
+    let (closing, mut app) = (view.clone(), cx.cx.clone());
+    seen.borrow_mut().while_making = Some(Box::new(move || closing.update(&mut app, |v, cx| v.before_quit(cx))));
+
+    click(cx, "message-0");
+    assert_eq!((seen.borrow().asked, seen.borrow().dropped), (1, 1));
+    cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 1, "no second web view");
+    assert_eq!(drawn(cx, &["body-text", "page-slot"]), vec!["body-text"]);
+}
+
+/// Review of the fix above: Esc in a one-mail window, a mail that is deleted there, and
+/// Ctrl+Q closed windows with the web view still alive.
+#[gpui::test]
+fn quitting_and_a_one_mail_window_that_closes_itself_let_go_of_their_web_views(cx: &mut TestAppContext) {
+    let (view, _rec, cx, seen, _, _) = open_shop_mail(cx);
+    double_click(cx, "message-0");
+    let (_, reader) = view.read_with(cx, |v, _| v.reader_windows()[0]);
+    let mut own = VisualTestContext::from_window(reader.into(), cx);
+    own.run_until_parked();
+    assert_eq!((seen.borrow().asked, seen.borrow().dropped), (2, 0), "the main window and the one-mail window");
+
+    own.simulate_keystrokes("escape");
+    own.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    assert_eq!(seen.borrow().dropped, 1, "Esc lets go of the web view of the window it closes");
+
+    double_click(cx, "message-0");
+    cx.run_until_parked();
+    assert_eq!((seen.borrow().asked, cx.windows().len()), (3, 2));
+    view.update(cx, |v, cx| v.before_quit(cx));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().dropped, 3, "at quit every web view is gone before the windows are");
+    assert_eq!(cx.windows().len(), 1);
 }
 
 #[gpui::test]
@@ -380,4 +545,53 @@ fn the_page_follows_the_text_size_and_works_in_a_mail_window(cx: &mut TestAppCon
     assert!(reader_cx.debug_bounds("body-text").is_some());
     reader.read_with(reader_cx, |v, _| assert_eq!(v.look_of(first), MailLook::Clean));
     view.read_with(cx, |v, _| assert_eq!(v.look_of(first), MailLook::Original));
+}
+
+/// Review: a one-mail window whose mail was deleted had cut its link to the main window.
+/// When it then waited for its web view, Ctrl+Q waited for ever for word from it.
+#[gpui::test]
+fn quit_hears_from_a_one_mail_window_that_already_reported_its_mail_gone(cx: &mut TestAppContext) {
+    let (view, _rec, cx, _seen, _, _) = open_shop_mail(cx);
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (id, reader, own) = &mut windows[0];
+    reader.update_in(own, |r, window, cx| {
+        r.web = super::super::web::Web::Starting;
+        r.web_window = Some(window.window_handle());
+        assert!(r.state.removed_elsewhere(&[*id]));
+        r.tell_main_when_gone(cx);
+    });
+    own.run_until_parked();
+
+    view.update(cx, |v, cx| v.quit_app(cx));
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |v, _| v.has_quit), "the one-mail window still waits for its web view");
+    cx.executor().advance_clock(super::super::web::WAIT_FOR_WEB_BEFORE_CLOSING + Duration::from_millis(100));
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.has_quit), "it closed, said so, and the app stopped");
+}
+
+/// Review: a window that waits for its web view before it closes can still be typed in.
+/// What was typed in a reply in those seconds was not in the draft.
+#[gpui::test]
+fn a_reply_typed_while_the_window_waits_to_close_is_kept(cx: &mut TestAppContext) {
+    let (view, _rec, cx, _seen, _, _) = open_shop_mail(cx);
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    click(own, "reply");
+    own.simulate_input("First part.");
+    reader.update_in(own, |r, window, cx| {
+        r.web = super::super::web::Web::Starting;
+        r.web_window = Some(window.window_handle());
+        r.keep_draft(cx);
+        assert!(!r.ready_to_close(cx));
+    });
+    own.simulate_input(" Typed while it waited.");
+    cx.executor().advance_clock(super::super::web::WAIT_FOR_WEB_BEFORE_CLOSING + Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1, "the one-mail window closed");
+    let drafts = view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap());
+    assert_eq!(drafts.len(), 1);
+    assert!(drafts[0].content.body.contains("Typed while it waited."), "{:?}", drafts[0].content.body);
 }
