@@ -1,3 +1,5 @@
+//! TLS for IMAP and SMTP: rustls with the system certificate store (rustls-platform-verifier).
+
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
