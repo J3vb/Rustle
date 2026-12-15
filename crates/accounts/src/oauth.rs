@@ -194,11 +194,22 @@ const MS_GRAPH_SCOPES: &[&str] = &[
     "offline_access",
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TokenSet {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at: Option<Instant>,
+}
+
+/// Never shows the tokens, so a `?tokens` in a log line cannot leak them.
+impl std::fmt::Debug for TokenSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenSet")
+            .field("access_token", &"[hidden]")
+            .field("refresh_token", &self.refresh_token.as_ref().map(|_| "[hidden]"))
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 impl TokenSet {
@@ -251,16 +262,15 @@ pub async fn authorize_interactive(p: &OAuthProvider, login_hint: &str) -> Resul
     let (url, csrf) = req.url();
 
     info!("opening browser for sign-in");
-    if let Err(e) = open::that(url.as_str()) {
+    // Not `open::that`: on Windows it starts powershell.exe by name, and Windows looks
+    // for that next to rustle.exe first (often Downloads, where attachments land).
+    if let Err(e) = open::that_detached(url.as_str()) {
         warn!(error = %e, "could not open browser; open this URL yourself: {url}");
     }
 
-    let (code, state) = tokio::time::timeout(Duration::from_secs(300), wait_for_redirect(&listener))
+    let (code, _) = tokio::time::timeout(Duration::from_secs(300), wait_for_redirect(&listener, csrf.secret()))
         .await
         .map_err(|_| OAuthError::Timeout)??;
-    if state != *csrf.secret() {
-        return Err(OAuthError::BadRedirect("state mismatch".into()));
-    }
 
     let mut exchange = client.exchange_code(AuthorizationCode::new(code)).set_pkce_verifier(verifier);
     if !p.mail_scopes.is_empty() {
@@ -319,13 +329,19 @@ fn describe_token_error<E: std::error::Error>(e: &E) -> String {
 
 /// How long one browser connection gets to send its request line.
 const REQUEST_LINE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest request line read from a connection.
+const MAX_REQUEST_LINE: u64 = 8 * 1024;
 
-async fn wait_for_redirect(listener: &TcpListener) -> Result<(String, String), OAuthError> {
-    wait_for_redirect_with(listener, REQUEST_LINE_TIMEOUT).await
+async fn wait_for_redirect(listener: &TcpListener, state: &str) -> Result<(String, String), OAuthError> {
+    wait_for_redirect_with(listener, state, REQUEST_LINE_TIMEOUT).await
 }
 
+/// Wait for the browser to come back with our `state`. Requests without it (a
+/// favicon, or a web page or program on this computer guessing the port) get
+/// "waiting" and are otherwise ignored, so they cannot end or spoil the sign-in.
 async fn wait_for_redirect_with(
     listener: &TcpListener,
+    state: &str,
     per_connection: Duration,
 ) -> Result<(String, String), OAuthError> {
     loop {
@@ -334,7 +350,8 @@ async fn wait_for_redirect_with(
         let mut line = String::new();
         // Browsers open spare connections and send nothing on them. Waiting on one
         // would keep the real redirect, on the next connection, from being read.
-        match tokio::time::timeout(per_connection, reader.read_line(&mut line)).await {
+        let mut limited = tokio::io::AsyncReadExt::take(&mut reader, MAX_REQUEST_LINE);
+        match tokio::time::timeout(per_connection, limited.read_line(&mut line)).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 debug!(error = %e, "redirect connection dropped; waiting for the next one");
@@ -346,8 +363,14 @@ async fn wait_for_redirect_with(
             }
         }
 
-        // Browsers also ask for /favicon.ico; ignore anything without a query.
-        let result = parse_redirect(&line);
+        let result = match parse_redirect(&line) {
+            Err(OAuthError::BadRedirect(why)) => Err(OAuthError::BadRedirect(why)),
+            _ if redirect_state(&line).as_deref() != Some(state) => {
+                debug!("redirect without our state; waiting for the real one");
+                Err(OAuthError::BadRedirect("state mismatch".into()))
+            }
+            other => other,
+        };
         let body = match &result {
             Ok(_) => "Signed in. You can close this tab and go back to Rustle.",
             Err(OAuthError::BadRedirect(_)) => "Waiting for sign-in...",
@@ -366,20 +389,31 @@ async fn wait_for_redirect_with(
     }
 }
 
-/// Pull `code` and `state` out of a request line like `GET /?code=..&state=.. HTTP/1.1`.
-pub fn parse_redirect(request_line: &str) -> Result<(String, String), OAuthError> {
+/// The query of a request line like `GET /?code=..&state=.. HTTP/1.1`.
+fn redirect_url(request_line: &str) -> Result<url::Url, OAuthError> {
     let target =
-        request_line.split_whitespace().nth(1).ok_or_else(|| OAuthError::BadRedirect(request_line.trim().into()))?;
-    let url =
-        url::Url::parse(&format!("http://localhost{target}")).map_err(|e| OAuthError::BadRedirect(e.to_string()))?;
+        request_line.split_whitespace().nth(1).ok_or_else(|| OAuthError::BadRedirect("no request line".into()))?;
+    url::Url::parse(&format!("http://localhost{target}")).map_err(|e| OAuthError::BadRedirect(e.to_string()))
+}
+
+fn redirect_state(request_line: &str) -> Option<String> {
+    let url = redirect_url(request_line).ok()?;
+    url.query_pairs().find(|(key, _)| key == "state").map(|(_, v)| v.into_owned())
+}
+
+/// Pull `code` and `state` out of a request line like `GET /?code=..&state=.. HTTP/1.1`.
+/// A provider's error text is cut short: it is shown to the user.
+pub fn parse_redirect(request_line: &str) -> Result<(String, String), OAuthError> {
+    let url = redirect_url(request_line)?;
     let get = |k: &str| url.query_pairs().find(|(key, _)| key == k).map(|(_, v)| v.into_owned());
     if let Some(err) = get("error") {
         let desc = get("error_description").unwrap_or_default();
-        return Err(OAuthError::Denied(format!("{err} {desc}").trim().to_string()));
+        let text: String = format!("{err} {desc}").trim().chars().filter(|c| !c.is_control()).take(200).collect();
+        return Err(OAuthError::Denied(format!("the provider said: {text}")));
     }
     match (get("code"), get("state")) {
         (Some(code), Some(state)) => Ok((code, state)),
-        _ => Err(OAuthError::BadRedirect(format!("no code in {target}"))),
+        _ => Err(OAuthError::BadRedirect(format!("no code in {}", url.path()))),
     }
 }
 
@@ -391,6 +425,16 @@ pub fn xoauth2_string(user: &str, access_token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Security review: TokenSet printed both tokens with `{:?}`.
+    #[test]
+    fn tokens_never_show_in_debug_output() {
+        let secret = format!("tok{}", std::process::id());
+        let t = TokenSet { access_token: secret.clone(), refresh_token: Some(secret.clone()), expires_at: None };
+        let shown = format!("{t:?}");
+        assert!(!shown.contains(&secret), "{shown}");
+        assert!(shown.contains("[hidden]"));
+    }
 
     #[test]
     fn parses_good_redirect() {
@@ -407,7 +451,7 @@ mod tests {
     #[test]
     fn provider_error_is_denied() {
         let r = parse_redirect("GET /?error=access_denied&error_description=nope HTTP/1.1");
-        assert!(matches!(r, Err(OAuthError::Denied(m)) if m == "access_denied nope"));
+        assert!(matches!(r, Err(OAuthError::Denied(m)) if m == "the provider said: access_denied nope"));
     }
 
     /// Review finding: a browser's spare connection (opened, nothing sent) blocked
@@ -422,12 +466,47 @@ mod tests {
 
         let got = tokio::time::timeout(
             Duration::from_secs(10),
-            wait_for_redirect_with(&listener, Duration::from_millis(200)),
+            wait_for_redirect_with(&listener, "xyz", Duration::from_millis(200)),
         )
         .await
         .expect("the idle connection blocked the listener")
         .unwrap();
         assert_eq!(got, ("abc".to_string(), "xyz".to_string()));
+    }
+
+    /// Security review finding 10: any web page or program on this computer could
+    /// send `/?error=x` (or a wrong state) to the port and end the sign-in.
+    #[tokio::test]
+    async fn requests_without_our_state_do_not_end_the_sign_in() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let waiting =
+            tokio::spawn(async move { wait_for_redirect_with(&listener, "ours", Duration::from_millis(500)).await });
+        for request in [
+            "GET /?error=access_denied&error_description=Call%20us HTTP/1.1\r\n\r\n".to_string(),
+            "GET /?code=stolen&state=theirs HTTP/1.1\r\n\r\n".to_string(),
+            format!("GET /?{} HTTP/1.1\r\n\r\n", "a".repeat(100_000)),
+            "GET /?code=good&state=ours HTTP/1.1\r\n\r\n".to_string(),
+        ] {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let _ = s.write_all(request.as_bytes()).await;
+            let mut answer = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut answer).await;
+        }
+        let got = tokio::time::timeout(Duration::from_secs(10), waiting).await.unwrap().unwrap().unwrap();
+        assert_eq!(got.0, "good");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_with_our_state_ends_the_sign_in() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let waiting =
+            tokio::spawn(async move { wait_for_redirect_with(&listener, "ours", Duration::from_millis(500)).await });
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /?error=access_denied&state=ours HTTP/1.1\r\n\r\n").await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(10), waiting).await.unwrap().unwrap();
+        assert!(matches!(got, Err(OAuthError::Denied(_))), "{got:?}");
     }
 
     /// A token endpoint on a local port that answers every request the same way.

@@ -7,13 +7,16 @@ mod calendars;
 mod contacts;
 mod drafts;
 pub mod encrypt;
+mod flags;
 mod invites;
+mod listing;
 mod migrations;
 mod outbox;
 pub mod paths;
 mod reminders;
 mod rules;
 mod search;
+mod snooze;
 mod templates;
 mod threads;
 pub mod vault;
@@ -28,8 +31,11 @@ use rustle_domain::{
 };
 use tracing::{debug, info, instrument};
 
+pub use listing::{ListOrder, QuickFilter, SortBy};
+
 pub use calendars::DavEndpoint;
 pub use contacts::Person;
+pub use flags::LOCAL_FLAGS_WIN;
 pub use invites::InviteAnswer;
 pub use migrations::MIGRATIONS;
 pub use outbox::INTERRUPTED as OUTBOX_INTERRUPTED;
@@ -272,7 +278,7 @@ impl Store {
         let mut removed = 0;
         for f in existing.iter().filter(|f| !keep.contains(&f.path.as_str())) {
             conn.execute("DELETE FROM folders WHERE id = ?1", [f.id.0])?;
-            debug!(path = %f.path, "folder removed locally (gone on server)");
+            debug!(path = %rustle_domain::folder_label(&f.path), "folder removed locally (gone on server)");
             removed += 1;
         }
         Ok(removed)
@@ -372,27 +378,6 @@ impl Store {
         Ok(())
     }
 
-    /// Make "read" and "flagged" of the folder's mail match the server's lists of
-    /// unread and flagged UIDs. Other flags stay. Returns how many messages changed.
-    pub fn apply_unseen_and_flagged(&self, folder: FolderId, unseen: &[u32], flagged: &[u32]) -> Result<usize> {
-        let unseen: std::collections::HashSet<u32> = unseen.iter().copied().collect();
-        let flagged: std::collections::HashSet<u32> = flagged.iter().copied().collect();
-        let rows: Vec<(u32, i64)> = {
-            let conn = self.conn();
-            let mut stmt = conn.prepare("SELECT uid, flags FROM messages WHERE folder_id = ?1")?;
-            stmt.query_map([folder.0], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
-        };
-        let changes: Vec<(u32, Flags)> = rows
-            .into_iter()
-            .filter_map(|(uid, bits)| {
-                let old = Flags::from_bits(bits);
-                let new = Flags { seen: !unseen.contains(&uid), flagged: flagged.contains(&uid), ..old };
-                (new != old).then_some((uid, new))
-            })
-            .collect();
-        if changes.is_empty() { Ok(0) } else { self.update_flags(folder, &changes) }
-    }
-
     /// Has a sync of this folder ever finished? False while its first sync is still to come or running.
     pub fn folder_was_synced(&self, folder: FolderId) -> Result<bool> {
         let at: Option<i64> = self
@@ -477,22 +462,6 @@ impl Store {
         Ok(added)
     }
 
-    /// Update flags for existing messages. Unknown UIDs are ignored.
-    pub fn update_flags(&self, folder: FolderId, flags: &[(u32, Flags)]) -> Result<usize> {
-        let mut conn = self.conn();
-        let tx = write_tx(&mut conn)?;
-        let mut changed = 0;
-        {
-            let mut stmt =
-                tx.prepare("UPDATE messages SET flags = ?3 WHERE folder_id = ?1 AND uid = ?2 AND flags != ?3")?;
-            for (uid, f) in flags {
-                changed += stmt.execute(params![folder.0, *uid as i64, f.to_bits()])?;
-            }
-        }
-        tx.commit()?;
-        Ok(changed)
-    }
-
     pub fn delete_uids(&self, folder: FolderId, uids: &[u32]) -> Result<usize> {
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
@@ -516,62 +485,14 @@ impl Store {
 
     /// Newest first.
     pub fn list_messages(&self, folder: FolderId, limit: u32, offset: u32) -> Result<Vec<MessageSummary>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header,
-                    has_attachments, thread
-             FROM messages WHERE folder_id = ?1
-             ORDER BY date DESC, uid DESC LIMIT ?2 OFFSET ?3",
-        )?;
-        let rows = stmt.query_map(params![folder.0, limit, offset], |r| {
-            let from_email: Option<String> = r.get(4)?;
-            let to_json: String = r.get(5)?;
-            Ok(MessageSummary {
-                id: MessageId(r.get(0)?),
-                folder_id: folder,
-                uid: r.get::<_, i64>(1)? as u32,
-                subject: r.get(2)?,
-                from: from_email.map(|email| Address { name: r.get(3).ok().flatten(), email }),
-                to: serde_json::from_str(&to_json).unwrap_or_default(),
-                date: r.get(6)?,
-                flags: Flags::from_bits(r.get(7)?),
-                size: r.get::<_, i64>(8)? as u32,
-                message_id_header: r.get(9)?,
-                has_attachments: r.get(10)?,
-                thread: r.get(11)?,
-            })
-        })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        self.list_messages_filtered(folder, &QuickFilter::default(), ListOrder::default(), limit, offset)
     }
 
     /// One message as a list row shows it, or `None` when it is gone (deleted or moved away).
     pub fn message_summary(&self, id: MessageId) -> Result<Option<MessageSummary>> {
         let found = self
             .conn()
-            .query_row(
-                "SELECT id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header,
-                        has_attachments, thread, folder_id
-                 FROM messages WHERE id = ?1",
-                [id.0],
-                |r| {
-                    let from_email: Option<String> = r.get(4)?;
-                    let to_json: String = r.get(5)?;
-                    Ok(MessageSummary {
-                        id: MessageId(r.get(0)?),
-                        folder_id: FolderId(r.get(12)?),
-                        uid: r.get::<_, i64>(1)? as u32,
-                        subject: r.get(2)?,
-                        from: from_email.map(|email| Address { name: r.get(3).ok().flatten(), email }),
-                        to: serde_json::from_str(&to_json).unwrap_or_default(),
-                        date: r.get(6)?,
-                        flags: Flags::from_bits(r.get(7)?),
-                        size: r.get::<_, i64>(8)? as u32,
-                        message_id_header: r.get(9)?,
-                        has_attachments: r.get(10)?,
-                        thread: r.get(11)?,
-                    })
-                },
-            )
+            .query_row(&format!("SELECT {SUMMARY_COLUMNS} FROM messages WHERE id = ?1"), [id.0], summary_row)
             .optional()?;
         Ok(found)
     }
@@ -597,6 +518,15 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(format!("message#{}", id.0)))
     }
 
+    /// The size the server gave for a message, in bytes.
+    pub fn message_size(&self, id: MessageId) -> Result<u32> {
+        self.conn()
+            .query_row("SELECT size FROM messages WHERE id = ?1", [id.0], |r| r.get::<_, i64>(0))
+            .optional()?
+            .map(|n| n.clamp(0, i64::from(u32::MAX)) as u32)
+            .ok_or_else(|| StoreError::NotFound(format!("message#{}", id.0)))
+    }
+
     pub fn message_flags(&self, id: MessageId) -> Result<Flags> {
         self.conn()
             .query_row("SELECT flags FROM messages WHERE id = ?1", [id.0], |r| r.get(0))
@@ -606,7 +536,10 @@ impl Store {
     }
 
     pub fn set_message_flags(&self, id: MessageId, flags: Flags) -> Result<()> {
-        self.conn().execute("UPDATE messages SET flags = ?2 WHERE id = ?1", params![id.0, flags.to_bits()])?;
+        self.conn().execute(
+            "UPDATE messages SET flags = ?2, flags_changed_at = unixepoch() WHERE id = ?1",
+            params![id.0, flags.to_bits()],
+        )?;
         Ok(())
     }
 
@@ -708,6 +641,12 @@ impl Store {
             params![url, mime, data],
         )?;
         Ok(())
+    }
+
+    /// Forget pictures downloaded before `before` (Unix seconds), so the cache does not
+    /// grow forever. A mail opened later downloads its pictures again. Returns how many.
+    pub fn web_images_forget_before(&self, before: i64) -> Result<usize> {
+        Ok(self.conn().execute("DELETE FROM web_images WHERE fetched_at < ?1", params![before])?)
     }
 
     /// A stored picture as (mime type, bytes). Bytes are empty for one that is not shown.
@@ -886,6 +825,30 @@ pub fn sort_as_tree(folders: &mut [Folder]) {
     folders.sort_by_cached_key(key);
 }
 
+/// The columns `summary_row` reads, in its order.
+pub(crate) const SUMMARY_COLUMNS: &str = "id, uid, subject, from_name, from_email, to_json, date, flags, size, \
+     message_id_header, has_attachments, thread, folder_id";
+
+/// A message as a list row shows it, from the columns of `SUMMARY_COLUMNS`.
+pub(crate) fn summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummary> {
+    let from_email: Option<String> = r.get(4)?;
+    let to_json: String = r.get(5)?;
+    Ok(MessageSummary {
+        id: MessageId(r.get(0)?),
+        folder_id: FolderId(r.get(12)?),
+        uid: r.get::<_, i64>(1)? as u32,
+        subject: r.get(2)?,
+        from: from_email.map(|email| Address { name: r.get(3).ok().flatten(), email }),
+        to: serde_json::from_str(&to_json).unwrap_or_default(),
+        date: r.get(6)?,
+        flags: Flags::from_bits(r.get(7)?),
+        size: r.get::<_, i64>(8)? as u32,
+        message_id_header: r.get(9)?,
+        has_attachments: r.get(10)?,
+        thread: r.get(11)?,
+    })
+}
+
 /// Folders with their unread and total counts. Answered from the
 /// `messages_folder_flags` index alone, without reading the mail rows.
 const LIST_FOLDERS_SQL: &str = "SELECT f.id, f.path, f.delimiter, f.role, f.uid_validity,
@@ -896,7 +859,8 @@ const LIST_FOLDERS_SQL: &str = "SELECT f.id, f.path, f.delimiter, f.role, f.uid_
      GROUP BY f.id";
 
 /// Finds the other copies through the `messages_message_id` index.
-const COPY_FLAGS_SQL: &str = "UPDATE messages SET flags = (SELECT flags FROM messages WHERE id = ?1)
+const COPY_FLAGS_SQL: &str = "UPDATE messages SET flags = (SELECT flags FROM messages WHERE id = ?1),
+         flags_changed_at = unixepoch()
      WHERE id != ?1
        AND message_id_header IS NOT NULL
        AND message_id_header = (SELECT message_id_header FROM messages WHERE id = ?1)

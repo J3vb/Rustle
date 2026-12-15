@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use async_channel::Sender;
 use rustle_accounts::CredentialSource;
+use rustle_domain::folder_label;
 use rustle_domain::{AccountId, FolderRole};
 use rustle_storage::Store;
 use std::sync::Arc;
@@ -125,7 +126,7 @@ impl Watcher {
             session.logout().await;
             return Ok(Stop::NoIdle);
         }
-        info!(folder = %inbox.path, "watching the inbox");
+        info!(folder = %folder_label(&inbox.path), "watching the inbox");
 
         loop {
             // Look first, then wait: mail that came in while we were not waiting is not missed.

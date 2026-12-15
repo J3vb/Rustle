@@ -1,3 +1,5 @@
+//! Tests for the store: accounts, folders, messages, search, encryption and migrations.
+
 use super::*;
 
 fn test_key() -> DbKey {
@@ -141,7 +143,7 @@ fn wipe_overwrites_before_deleting() {
     encrypt::wipe_file(&p).unwrap();
 }
 
-fn sample_config(email: &str) -> AccountConfig {
+pub(crate) fn sample_config(email: &str) -> AccountConfig {
     AccountConfig {
         display_name: "Test".into(),
         email: email.into(),
@@ -346,8 +348,29 @@ fn update_flags_counts_only_real_changes() {
     let (store, _, inbox) = setup();
     store.upsert_messages(inbox, &[msg(1, 1, false), msg(2, 2, true)]).unwrap();
     let seen = Flags { seen: true, ..Default::default() };
-    let changed = store.update_flags(inbox, &[(1, seen), (2, seen), (99, seen)]).unwrap();
+    let changed = store.update_flags(inbox, &[(1, seen), (2, seen), (99, seen)], i64::MAX).unwrap();
     assert_eq!(changed, 1);
+}
+
+/// A sync that read the server's flags shortly after a change here does not undo
+/// it; one that read them well after it does follow the server.
+#[test]
+fn flags_changed_here_win_over_a_sync_for_a_short_while() {
+    let (store, _, inbox) = setup();
+    store.upsert_messages(inbox, &[msg(1, 1, false)]).unwrap();
+    let id = store.list_messages(inbox, 1, 0).unwrap()[0].id;
+    store.set_message_flags(id, Flags { flagged: true, ..Default::default() }).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let server = Flags::default();
+    assert_eq!(
+        store.update_flags(inbox, &[(1, server)], now - LOCAL_FLAGS_WIN).unwrap(),
+        0,
+        "read just after the change"
+    );
+    assert_eq!(store.apply_unseen_and_flagged(inbox, &[1], &[], now - LOCAL_FLAGS_WIN).unwrap(), 0);
+    assert!(store.message_flags(id).unwrap().flagged);
+    assert_eq!(store.update_flags(inbox, &[(1, server)], now + 2).unwrap(), 1, "read later");
+    assert!(!store.message_flags(id).unwrap().flagged);
 }
 
 #[test]
@@ -713,7 +736,7 @@ fn folder_counts_are_still_right_with_the_index() {
     store.upsert_messages(inbox, &[msg(1, 10, false), msg(2, 20, true), msg(3, 30, false)]).unwrap();
     let f = store.list_folders(acc).unwrap().into_iter().find(|f| f.id == inbox).unwrap();
     assert_eq!((f.unread, f.total), (2, 3));
-    store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })]).unwrap();
+    store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })], i64::MAX).unwrap();
     let f = store.list_folders(acc).unwrap().into_iter().find(|f| f.id == inbox).unwrap();
     assert_eq!((f.unread, f.total), (1, 3));
 }
@@ -760,7 +783,7 @@ fn writes_from_two_connections_do_not_trip_over_each_other() {
     for round in 0..20u32 {
         a.upsert_messages(inbox, &[msg(round + 1, 10, false)]).unwrap();
         assert!(!b.set_uid_validity(inbox, 7).unwrap() || round == 0);
-        b.update_flags(inbox, &[(round + 1, Flags { seen: true, ..Default::default() })]).unwrap();
+        b.update_flags(inbox, &[(round + 1, Flags { seen: true, ..Default::default() })], i64::MAX).unwrap();
     }
     assert_eq!(a.count_messages(inbox).unwrap(), 20);
     let f = a.list_folders(acc).unwrap().into_iter().find(|f| f.id == inbox).unwrap();
@@ -842,11 +865,11 @@ fn sync_mark_is_cleared_by_any_change_to_the_folders_mail() {
     assert_eq!(mark(other).as_deref(), Some("1:1:0:3"), "other folders keep theirs");
 
     set();
-    assert_eq!(store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })]).unwrap(), 1);
+    assert_eq!(store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })], i64::MAX).unwrap(), 1);
     assert_eq!(mark(inbox), None, "flags from a sync");
 
     set();
-    assert_eq!(store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })]).unwrap(), 0);
+    assert_eq!(store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })], i64::MAX).unwrap(), 0);
     assert_eq!(mark(inbox).as_deref(), Some("1:5:2:77"), "nothing really changed");
     let id = store.list_messages(inbox, 10, 0).unwrap()[0].id;
     store.set_message_flags(id, Flags { flagged: true, ..Default::default() }).unwrap();
@@ -865,7 +888,7 @@ fn unread_and_flagged_lists_update_only_those_two_flags() {
     answered.flags.answered = true;
     store.upsert_messages(inbox, &[msg(1, 100, false), msg(2, 200, true), answered]).unwrap();
     // Server: 2 is unread now, 1 is read, 3 got flagged. UID 9 is not stored here.
-    assert_eq!(store.apply_unseen_and_flagged(inbox, &[2, 9], &[3, 9]).unwrap(), 3);
+    assert_eq!(store.apply_unseen_and_flagged(inbox, &[2, 9], &[3, 9], i64::MAX).unwrap(), 3);
     let flags = |uid: u32| {
         store
             .list_messages(inbox, 10, 0)
@@ -878,7 +901,7 @@ fn unread_and_flagged_lists_update_only_those_two_flags() {
     assert_eq!(flags(1), Flags { seen: true, ..Default::default() });
     assert_eq!(flags(2), Flags::default());
     assert_eq!(flags(3), Flags { seen: true, flagged: true, answered: true, ..Default::default() });
-    assert_eq!(store.apply_unseen_and_flagged(inbox, &[2], &[3]).unwrap(), 0, "already the same");
+    assert_eq!(store.apply_unseen_and_flagged(inbox, &[2], &[3], i64::MAX).unwrap(), 0, "already the same");
 }
 
 #[test]
@@ -1606,58 +1629,131 @@ fn speed_check() {
     println!("open encrypted database: {} ms", t.elapsed().as_millis());
 }
 
-mod rules {
+mod quick_filter {
     use super::*;
-    use rustle_domain::{Rule, RuleAction, RuleField};
+    use crate::{ListOrder, QuickFilter, SortBy};
 
-    #[test]
-    fn rules_keep_their_order_change_in_place_and_go_with_their_folder() {
+    fn folder_with_mail() -> (Store, FolderId) {
         let store = Store::open_in_memory().unwrap();
-        let acc = store.insert_account(&sample_config("me@example.com")).unwrap();
-        let news = store.upsert_folder(acc, "News", Some("/"), None).unwrap();
-        let rule = |field, contains: &str, action| Rule {
-            id: None,
-            account: acc,
-            field,
-            contains: contains.into(),
-            action,
-            enabled: true,
-        };
-        let a = store.save_rule(&rule(RuleField::From, " shop.example ", RuleAction::Move(news))).unwrap();
-        let b = store.save_rule(&rule(RuleField::Subject, "invoice", RuleAction::Flag)).unwrap();
-        let rules = store.rules(acc).unwrap();
-        assert_eq!(rules.iter().map(|r| r.id).collect::<Vec<_>>(), [Some(a), Some(b)]);
-        assert_eq!(rules[0].contains, "shop.example", "trimmed");
+        let acc = store.insert_account(&sample_config("me@telenet.be")).unwrap();
+        let inbox = store.upsert_folder(acc, "INBOX", Some("/"), Some(rustle_domain::FolderRole::Inbox)).unwrap();
+        let mail =
+            |uid: u32, subject: &str, name: &str, email: &str, seen: bool, flagged: bool, files: bool, size: u32| {
+                rustle_domain::MessageHeaders {
+                    uid,
+                    subject: subject.into(),
+                    from: Some(rustle_domain::Address { name: Some(name.into()), email: email.into() }),
+                    to: vec![],
+                    date: 1_000 + uid as i64,
+                    flags: rustle_domain::Flags { seen, flagged, ..Default::default() },
+                    size,
+                    message_id_header: None,
+                    has_attachments: files,
+                    references: Vec::new(),
+                }
+            };
+        store
+            .upsert_messages(
+                inbox,
+                &[
+                    mail(1, "Invoice 100%", "Shop", "billing@shop.example", true, false, true, 300),
+                    mail(2, "Lunch?", "Anna", "anna@example.be", false, true, false, 100),
+                    mail(3, "beta_test results", "Bert", "bert@example.be", false, false, false, 200),
+                ],
+            )
+            .unwrap();
+        (store, inbox)
+    }
 
-        let changed = Rule { id: Some(a), enabled: false, action: RuleAction::Trash, ..rules[0].clone() };
-        store.save_rule(&changed).unwrap();
-        let rules = store.rules(acc).unwrap();
-        assert_eq!(rules[0], changed, "changed where it stood");
-
-        store.save_rule(&Rule { id: Some(a), action: RuleAction::Move(news), ..changed }).unwrap();
-        store.remove_folder(news).unwrap();
-        assert_eq!(store.rules(acc).unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), [Some(b)]);
-        store.delete_rule(b).unwrap();
-        assert!(store.rules(acc).unwrap().is_empty());
+    fn subjects(store: &Store, folder: FolderId, f: &QuickFilter, order: ListOrder) -> Vec<String> {
+        store.list_messages_filtered(folder, f, order, 50, 0).unwrap().into_iter().map(|m| m.subject).collect()
     }
 
     #[test]
-    fn a_rule_cannot_move_mail_to_another_accounts_folder() {
-        let store = Store::open_in_memory().unwrap();
-        let mine = store.insert_account(&sample_config("me@example.com")).unwrap();
-        let other = store.insert_account(&sample_config("other@example.com")).unwrap();
-        let theirs = store.upsert_folder(other, "News", Some("/"), None).unwrap();
-        let rule = Rule {
-            id: None,
-            account: mine,
-            field: RuleField::From,
-            contains: "x".into(),
-            action: RuleAction::Move(theirs),
-            enabled: true,
-        };
-        assert!(store.save_rule(&rule).is_err());
-        assert!(store.rules(mine).unwrap().is_empty());
+    fn snoozed_mail_stays_hidden_when_filtering_or_sorting() {
+        let (s, f) = folder_with_mail();
+        let all = s.list_messages_filtered(f, &QuickFilter::default(), ListOrder::default(), 50, 0).unwrap();
+        let lunch = all.iter().find(|m| m.subject == "Lunch?").unwrap().id;
+        s.snooze(&[lunch], i64::MAX).unwrap();
+        let by_size = ListOrder { by: SortBy::Size, ascending: true };
+        assert!(!subjects(&s, f, &QuickFilter::default(), by_size).contains(&"Lunch?".to_string()));
+        let unread = QuickFilter { unread: true, ..Default::default() };
+        assert_eq!(subjects(&s, f, &unread, ListOrder::default()), ["beta_test results"]);
     }
+
+    #[test]
+    fn each_toggle_narrows_the_list() {
+        let (s, f) = folder_with_mail();
+        let all = ListOrder::default();
+        assert_eq!(subjects(&s, f, &QuickFilter::default(), all), ["beta_test results", "Lunch?", "Invoice 100%"]);
+        assert_eq!(
+            subjects(&s, f, &QuickFilter { unread: true, ..Default::default() }, all),
+            ["beta_test results", "Lunch?"]
+        );
+        assert_eq!(subjects(&s, f, &QuickFilter { flagged: true, ..Default::default() }, all), ["Lunch?"]);
+        assert_eq!(subjects(&s, f, &QuickFilter { attachments: true, ..Default::default() }, all), ["Invoice 100%"]);
+        let both = QuickFilter { unread: true, flagged: true, ..Default::default() };
+        assert_eq!(subjects(&s, f, &both, all), ["Lunch?"]);
+    }
+
+    #[test]
+    fn text_matches_subject_or_sender_and_wildcards_are_plain_signs() {
+        let (s, f) = folder_with_mail();
+        let all = ListOrder::default();
+        let text = |t: &str| QuickFilter { text: t.into(), ..Default::default() };
+        assert_eq!(subjects(&s, f, &text("anna"), all), ["Lunch?"]);
+        assert_eq!(subjects(&s, f, &text("SHOP invoice"), all), ["Invoice 100%"]);
+        assert_eq!(subjects(&s, f, &text("100%"), all), ["Invoice 100%"]);
+        assert!(subjects(&s, f, &text("10_%"), all).is_empty(), "_ is not a wildcard");
+        assert_eq!(subjects(&s, f, &text("a_t"), all), ["beta_test results"]);
+        assert!(subjects(&s, f, &text("'; DROP TABLE messages; --"), all).is_empty());
+        assert_eq!(subjects(&s, f, &QuickFilter::default(), all).len(), 3);
+    }
+
+    #[test]
+    fn mail_from_contacts_only() {
+        let (s, f) = folder_with_mail();
+        let acc = s.list_accounts().unwrap()[0].id;
+        s.conn()
+            .execute_batch(&format!(
+                "INSERT INTO contacts (id, account_id, source, etag, name) VALUES (1, {}, 'local', '', 'Anna');
+                 INSERT INTO contact_emails (contact_id, email) VALUES (1, 'ANNA@example.be');",
+                acc.0
+            ))
+            .unwrap();
+        let only = QuickFilter { contacts: true, ..Default::default() };
+        assert_eq!(subjects(&s, f, &only, ListOrder::default()), ["Lunch?"]);
+    }
+
+    #[test]
+    fn sorted_by_each_column_both_ways() {
+        let (s, f) = folder_with_mail();
+        let none = QuickFilter::default();
+        let by = |by, ascending| ListOrder { by, ascending };
+        assert_eq!(subjects(&s, f, &none, by(SortBy::From, true)), ["Lunch?", "beta_test results", "Invoice 100%"]);
+        assert_eq!(subjects(&s, f, &none, by(SortBy::Subject, true)), ["beta_test results", "Invoice 100%", "Lunch?"]);
+        assert_eq!(subjects(&s, f, &none, by(SortBy::Size, false)), ["Invoice 100%", "beta_test results", "Lunch?"]);
+        assert_eq!(subjects(&s, f, &none, by(SortBy::Date, true)), ["Invoice 100%", "Lunch?", "beta_test results"]);
+    }
+}
+
+/// Feature list: "Own replies shown inside conversations".
+#[test]
+fn sent_answers_of_conversations_are_found() {
+    let (store, acc, inbox) = setup();
+    let sent = store.upsert_folder(acc, "Sent", Some("/"), Some(FolderRole::Sent)).unwrap();
+    let other = store.upsert_folder(acc, "Archive", Some("/"), None).unwrap();
+    store.upsert_messages(inbox, &[linked(1, "Offerte", "<a@x>", &[]), linked(2, "Lunch", "<l@x>", &[])]).unwrap();
+    store
+        .upsert_messages(sent, &[linked(1, "Re: Offerte", "<b@me>", &["<a@x>"]), linked(2, "Elders", "<e@me>", &[])])
+        .unwrap();
+    store.upsert_messages(other, &[linked(1, "Re: Offerte", "<c@x>", &["<a@x>"])]).unwrap();
+    let offerte = threads(&store, inbox)[0].1;
+    let found = store.sent_in_threads(acc, &[offerte, 0]).unwrap();
+    assert_eq!(found.len(), 1, "only mail in Sent, only of this conversation");
+    assert_eq!((found[0].subject.as_str(), found[0].folder_id), ("Re: Offerte", sent));
+    assert!(store.sent_in_threads(acc, &[]).unwrap().is_empty());
+    assert!(store.sent_in_threads(AccountId(999), &[offerte]).unwrap().is_empty(), "other accounts are left out");
 }
 
 #[test]
@@ -1675,4 +1771,15 @@ fn file_database_uses_wal_with_normal_sync() {
     assert_eq!(seen, 2, "2 = FULL while writing outbox or drafts");
     let after: i64 = store.conn().query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
     assert_eq!(after, 1, "and back to NORMAL");
+}
+
+#[test]
+fn old_web_pictures_are_forgotten() {
+    let store = Store::open_in_memory().unwrap();
+    store.save_web_image("https://a.example/old.png", "image/png", b"old").unwrap();
+    store.save_web_image("https://a.example/new.png", "image/png", b"new").unwrap();
+    store.conn().execute("UPDATE web_images SET fetched_at = 100 WHERE url LIKE '%old%'", []).unwrap();
+    assert_eq!(store.web_images_forget_before(1_000).unwrap(), 1);
+    assert!(store.web_image("https://a.example/old.png").unwrap().is_none());
+    assert!(store.web_image("https://a.example/new.png").unwrap().is_some());
 }

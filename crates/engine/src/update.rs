@@ -56,7 +56,7 @@ impl HttpGet for WebGet {
             .user_agent("Rustle-updater")
             .build()
             .map_err(|e| EngineError::Server(e.to_string()))?;
-        let resp = client
+        let mut resp = client
             .get(url)
             .header(reqwest::header::ACCEPT, "application/vnd.github+json, application/octet-stream")
             .send()
@@ -68,11 +68,15 @@ impl HttpGet for WebGet {
         if resp.content_length().is_some_and(|n| n as usize > limit) {
             return Err(EngineError::Server("download too big".into()));
         }
-        let bytes = resp.bytes().await.map_err(|e| EngineError::Server(e.to_string()))?;
-        if bytes.len() > limit {
-            return Err(EngineError::Server("download too big".into()));
+        // Read in parts: a server that sends no length must not fill the memory either.
+        let mut data = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| EngineError::Server(e.to_string()))? {
+            if data.len() + chunk.len() > limit {
+                return Err(EngineError::Server("download too big".into()));
+            }
+            data.extend_from_slice(&chunk);
         }
-        Ok(bytes.to_vec())
+        Ok(data)
     }
 }
 

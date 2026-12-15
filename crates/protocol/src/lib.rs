@@ -1,5 +1,6 @@
 //! Talking to mail servers: IMAP for reading, SMTP for sending.
 
+mod answer;
 pub mod caldav;
 pub mod contacts;
 pub mod graph;
@@ -9,10 +10,12 @@ pub mod mime;
 pub mod original;
 pub mod people;
 mod rows;
+pub mod safelink;
 pub mod smtp;
 mod timeout;
 mod tls;
 pub mod uidset;
+pub mod unsubscribe;
 
 pub use imap::{IdleEnd, ImapConnection, RemoteFolder, RemoteFolderStatus};
 
@@ -65,6 +68,32 @@ pub(crate) fn forbidden(who: &str, body: &str) -> ProtocolError {
 }
 
 impl ProtocolError {
+    /// The connection itself is gone (cut off, timed out): only a new one helps.
+    /// A plain "no" from the server is not this.
+    pub fn connection_lost(&self) -> bool {
+        use async_imap::error::Error as Imap;
+        matches!(
+            self,
+            ProtocolError::Connect { .. }
+                | ProtocolError::Tls(_)
+                | ProtocolError::Timeout(_)
+                | ProtocolError::Imap(Imap::Io(_) | Imap::ConnectionLost)
+        )
+    }
+
+    /// An answer that could not be read. Part of it may still be on the line, so the
+    /// connection is out of step and should not be used again.
+    pub fn half_read(&self) -> bool {
+        matches!(self, ProtocolError::Imap(async_imap::error::Error::Parse(_)))
+    }
+
+    /// The server did not understand the command (BAD). Mostly that is about the command,
+    /// and the connection is fine. A session that went stale on the server answers every
+    /// command like this, so a connection that keeps getting it is not kept.
+    pub fn not_understood(&self) -> bool {
+        matches!(self, ProtocolError::Imap(async_imap::error::Error::Bad(_)))
+    }
+
     /// Auth failures are worth surfacing differently: the user has to act.
     pub fn is_auth(&self) -> bool {
         matches!(self, ProtocolError::Auth(_))
@@ -74,6 +103,20 @@ impl ProtocolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review: which errors mean "take a new connection".
+    #[test]
+    fn a_no_a_bad_and_a_broken_line_are_told_apart() {
+        use async_imap::error::Error as Imap;
+        let no = ProtocolError::Imap(Imap::No("no such folder".into()));
+        assert!(!no.connection_lost() && !no.half_read() && !no.not_understood());
+        let bad = ProtocolError::Imap(Imap::Bad("User is authenticated but not connected".into()));
+        assert!(!bad.connection_lost() && !bad.half_read() && bad.not_understood());
+        let cut = ProtocolError::Imap(Imap::ConnectionLost);
+        assert!(cut.connection_lost() && !cut.not_understood());
+        let slow = ProtocolError::Imap(Imap::Io(std::io::Error::from(std::io::ErrorKind::TimedOut)));
+        assert!(slow.connection_lost());
+    }
 
     /// A switched-off API was reported as "sign in again", which cannot fix it.
     #[test]

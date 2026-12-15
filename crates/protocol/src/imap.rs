@@ -6,6 +6,7 @@ use async_imap::types::{Fetch, Flag, NameAttribute};
 use futures::TryStreamExt;
 use rustle_accounts::Credentials;
 use rustle_accounts::oauth::xoauth2_string;
+use rustle_domain::folder_label;
 use rustle_domain::{Flags, FolderRole, MessageHeaders, Security, ServerConfig};
 use tokio::net::TcpStream;
 use tracing::{debug, info, instrument, warn};
@@ -61,6 +62,17 @@ impl RemoteFolderStatus {
         }
     }
 
+    /// Two marks that differ only in their change counter: no mail came or went since `old`,
+    /// only flags can be different. Gives the counter of `old`, to ask what changed after it.
+    pub fn only_flags_since(old: &str, new: &str) -> Option<u64> {
+        let (old_rest, old_modseq) = old.rsplit_once(':')?;
+        let (new_rest, new_modseq) = new.rsplit_once(':')?;
+        let (old_modseq, new_modseq) = (old_modseq.parse::<u64>().ok()?, new_modseq.parse::<u64>().ok()?);
+        // A counter that went down (the mailbox was restored or moved) says nothing: read in
+        // full. So does zero: "changed since 0" is not a question IMAP allows.
+        (old_rest == new_rest && old_modseq > 0 && new_modseq > old_modseq).then_some(old_modseq)
+    }
+
     /// A short text that stays the same as long as no mail came or went. With
     /// `highest_modseq` it also covers flags. `None`: this server gives too little to tell.
     pub fn mark(&self) -> Option<String> {
@@ -70,11 +82,21 @@ impl RemoteFolderStatus {
     }
 }
 
+/// How long the server gets to answer "are you there".
+const ALIVE_WAIT: Duration = Duration::from_secs(5);
+/// The biggest mail Rustle downloads and opens (100 MB). A broken or hostile
+/// server could otherwise send hundreds of MB that are then unpacked to show it.
+pub const MAX_MESSAGE: u32 = 100 * 1_048_576;
+/// Room on top of the mail for the lines around it in the server's answer.
+const FETCH_SLACK: u64 = 1_048_576;
+
 pub struct ImapConnection {
     session: async_imap::Session<IdleTimeout<MaybeTls>>,
     host: String,
     /// (MOVE, UIDPLUS, IDLE) support, asked once per connection.
     caps: Option<(bool, bool, bool)>,
+    /// The server said no to "which flags changed since": not asked again on this connection.
+    changed_since_refused: bool,
     /// The folder this connection has open, so opening it again can be skipped.
     open: Option<OpenFolder>,
 }
@@ -172,7 +194,7 @@ impl ImapConnection {
                 .map_err(|(e, _)| login_error(e))?,
         };
         info!("IMAP logged in");
-        Ok(Self { session, host: server.host.clone(), caps: None, open: None })
+        Ok(Self { session, host: server.host.clone(), caps: None, changed_since_refused: false, open: None })
     }
 
     #[instrument(skip(self), fields(host = %self.host))]
@@ -199,7 +221,7 @@ impl ImapConnection {
     }
 
     /// Open a folder read-only.
-    #[instrument(skip(self), fields(host = %self.host))]
+    #[instrument(skip(self, path), fields(host = %self.host, path = %folder_label(path)))]
     pub async fn examine(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
         self.open = None;
         let mb = self.session.examine(path).await?;
@@ -235,13 +257,44 @@ impl ImapConnection {
 
     /// All UIDs in the selected folder, sorted.
     pub async fn all_uids(&mut self) -> Result<Vec<u32>, ProtocolError> {
-        let mut uids: Vec<u32> = self.session.uid_search("ALL").await?.into_iter().collect();
-        uids.sort_unstable();
-        Ok(uids)
+        self.search_uids("ALL").await
+    }
+
+    /// Send a command and look at every line of its answer, the last one too. async-imap's
+    /// own fetch and search stop before that line without reading it, so a server that
+    /// says NO or BAD looks like one with nothing to tell: "no mail in this folder",
+    /// "no flag changed". Here that is an error.
+    async fn ask(
+        &mut self,
+        command: &str,
+        mut each: impl FnMut(&async_imap::imap_proto::Response<'_>),
+    ) -> Result<(), ProtocolError> {
+        use async_imap::error::Error as Imap;
+        use async_imap::imap_proto::{Response, Status};
+        let tag = self.session.run_command(command).await?;
+        loop {
+            let line = match self.session.read_response().await {
+                Ok(Some(line)) => line,
+                Ok(None) => return Err(Imap::ConnectionLost.into()),
+                Err(e) => return Err(Imap::Io(e).into()),
+            };
+            match line.parsed() {
+                Response::Done { tag: of, status, outcome } if *of == tag => {
+                    let said = outcome.information.as_deref().unwrap_or_default().to_string();
+                    return match status {
+                        Status::Ok => Ok(()),
+                        Status::No => Err(Imap::No(said).into()),
+                        Status::Bad => Err(Imap::Bad(said).into()),
+                        other => Err(Imap::Io(std::io::Error::other(format!("{other:?}: {said}"))).into()),
+                    };
+                }
+                other => each(other),
+            }
+        }
     }
 
     /// Make a new folder and subscribe to it, so other mail programs show it too.
-    #[instrument(skip(self), fields(host = %self.host))]
+    #[instrument(skip(self, path), fields(host = %self.host, path = %folder_label(path)))]
     pub async fn create_folder(&mut self, path: &str) -> Result<(), ProtocolError> {
         self.session.create(path).await?;
         if let Err(e) = self.session.subscribe(path).await {
@@ -252,7 +305,7 @@ impl ImapConnection {
     }
 
     /// Give a folder another name or place. The server moves its subfolders along.
-    #[instrument(skip(self), fields(host = %self.host))]
+    #[instrument(skip(self, from, to), fields(host = %self.host, from = %folder_label(from), to = %folder_label(to)))]
     pub async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), ProtocolError> {
         self.open = None;
         self.session.rename(from, to).await?;
@@ -265,7 +318,7 @@ impl ImapConnection {
     }
 
     /// Delete a folder and the mail in it for good.
-    #[instrument(skip(self), fields(host = %self.host))]
+    #[instrument(skip(self, path), fields(host = %self.host, path = %folder_label(path)))]
     pub async fn delete_folder(&mut self, path: &str) -> Result<(), ProtocolError> {
         self.open = None;
         self.session.delete(path).await?;
@@ -276,8 +329,16 @@ impl ImapConnection {
 
     /// UIDs in the selected folder that match a simple search key such as `UNSEEN` or `FLAGGED`, sorted.
     pub async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, ProtocolError> {
-        let mut uids: Vec<u32> = self.session.uid_search(key).await?.into_iter().collect();
+        use async_imap::imap_proto::{MailboxDatum, Response};
+        let mut uids: Vec<u32> = Vec::new();
+        self.ask(&format!("UID SEARCH {key}"), |line| {
+            if let Response::MailboxData(MailboxDatum::Search(found)) = line {
+                uids.extend(found.iter().copied());
+            }
+        })
+        .await?;
         uids.sort_unstable();
+        uids.dedup();
         Ok(uids)
     }
 
@@ -303,15 +364,41 @@ impl ImapConnection {
     pub async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, ProtocolError> {
         let mut out = Vec::with_capacity(uids.len());
         for batch in uidset::chunks(uids, 1000) {
-            let fetches: Vec<Fetch> =
-                self.session.uid_fetch(uidset::format(batch), "(UID FLAGS)").await?.try_collect().await?;
-            out.extend(fetches.iter().filter_map(|f| Some((f.uid?, flags_of(f)))));
+            let command = format!("UID FETCH {} (UID FLAGS)", uidset::format(batch));
+            self.ask(&command, |line| out.extend(uid_and_flags(line))).await?;
         }
         Ok(out)
     }
 
-    /// Open a folder read-write (needed to change flags).
+    /// Flags of the mail in the selected folder that changed after `modseq` (CONDSTORE's
+    /// CHANGEDSINCE). On a server that counts changes for the whole account (Gmail) this is
+    /// empty for every folder the change was not in.
     #[instrument(skip(self), fields(host = %self.host))]
+    pub async fn fetch_flags_changed_since(&mut self, modseq: u64) -> Result<Vec<(u32, Flags)>, ProtocolError> {
+        if self.changed_since_refused {
+            return Err(ProtocolError::Unsupported("flags changed since"));
+        }
+        let mut out: Vec<(u32, Flags)> = Vec::new();
+        let command = format!("UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE {modseq})");
+        let asked = self.ask(&command, |line| out.extend(uid_and_flags(line)));
+        match asked.await {
+            Ok(()) => {}
+            Err(ProtocolError::Imap(e)) => {
+                // "I do not know that question" (BAD) is remembered, so a sync of many
+                // folders asks it once. A NO or an odd answer can be about this one folder.
+                // Should the BAD come from a session gone stale instead, the full read
+                // that follows on this connection gets one too, and that one counts.
+                self.changed_since_refused = matches!(e, async_imap::error::Error::Bad(_));
+                return Err(e.into());
+            }
+            Err(e) => return Err(e),
+        }
+        debug!(changed = out.len(), "flags changed since the last look");
+        Ok(out)
+    }
+
+    /// Open a folder read-write (needed to change flags).
+    #[instrument(skip(self, path), fields(host = %self.host, path = %folder_label(path)))]
     pub async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
         self.open = None;
         let mb = self.session.select(path).await?;
@@ -321,10 +408,17 @@ impl ImapConnection {
     }
 
     /// The full source of one message in the selected folder, without marking it read.
+    /// At most [`MAX_MESSAGE`] + 1 bytes are asked for, whatever size the server
+    /// claimed, so a longer mail shows as too big. A server that sends more than
+    /// asked anyway is cut off a little past that (the connection is then gone).
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, ProtocolError> {
-        let fetches: Vec<Fetch> =
-            self.session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").await?.try_collect().await?;
+        let query = format!("(UID BODY.PEEK[]<0.{}>)", u64::from(MAX_MESSAGE) + 1);
+        self.session.as_mut().set_read_budget(Some(u64::from(MAX_MESSAGE) + FETCH_SLACK));
+        let fetched =
+            async { self.session.uid_fetch(uid.to_string(), &query).await?.try_collect::<Vec<Fetch>>().await }.await;
+        self.session.as_mut().set_read_budget(None);
+        let fetches = fetched?;
         let raw = fetches.iter().find(|f| f.uid == Some(uid)).and_then(|f| f.body()).map(<[u8]>::to_vec);
         debug!(bytes = raw.as_ref().map(Vec::len), "message source fetched");
         Ok(raw)
@@ -334,17 +428,12 @@ impl ImapConnection {
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), ProtocolError> {
         let set = uidset::format(uids);
+        // Through `ask`, so a server that refuses the change is heard.
         if !add.is_empty() {
-            let _: Vec<Fetch> =
-                self.session.uid_store(&set, format!("+FLAGS.SILENT ({})", add.join(" "))).await?.try_collect().await?;
+            self.ask(&format!("UID STORE {set} +FLAGS.SILENT ({})", add.join(" ")), |_| {}).await?;
         }
         if !remove.is_empty() {
-            let _: Vec<Fetch> = self
-                .session
-                .uid_store(&set, format!("-FLAGS.SILENT ({})", remove.join(" ")))
-                .await?
-                .try_collect()
-                .await?;
+            self.ask(&format!("UID STORE {set} -FLAGS.SILENT ({})", remove.join(" ")), |_| {}).await?;
         }
         debug!(?add, ?remove, "flags stored");
         Ok(())
@@ -361,6 +450,18 @@ impl ImapConnection {
         Ok(c)
     }
 
+    /// Is the connection still there? Asks the server for nothing (NOOP).
+    pub async fn is_alive(&mut self) -> bool {
+        matches!(tokio::time::timeout(ALIVE_WAIT, self.session.noop()).await, Ok(Ok(_)))
+    }
+
+    /// Ask the server whether the connection still works.
+    #[instrument(skip(self), fields(host = %self.host))]
+    pub async fn noop(&mut self) -> Result<(), ProtocolError> {
+        self.session.noop().await?;
+        Ok(())
+    }
+
     /// Can this server tell us about new mail by itself (IMAP IDLE)?
     pub async fn can_idle(&mut self) -> Result<bool, ProtocolError> {
         Ok(self.caps().await?.2)
@@ -372,7 +473,7 @@ impl ImapConnection {
     /// it cannot be used again, which is why this takes the connection and hands it back.
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn idle(self, max: Duration) -> Result<(Self, IdleEnd), ProtocolError> {
-        let Self { session, host, caps, open } = self;
+        let Self { session, host, caps, changed_since_refused, open } = self;
         let mut handle = session.idle();
         handle.init().await?;
         // While waiting the server is meant to be silent, far longer than in a normal command.
@@ -391,12 +492,12 @@ impl ImapConnection {
         };
         let session = handle.done().await?;
         debug!(?end, "wait for news ended");
-        Ok((Self { session, host, caps, open }, end))
+        Ok((Self { session, host, caps, changed_since_refused, open }, end))
     }
 
     /// Move messages from the selected folder to `dest`. Uses MOVE when the
     /// server has it, otherwise copy, mark deleted and expunge.
-    #[instrument(skip(self, uids), fields(host = %self.host, count = uids.len()))]
+    #[instrument(skip(self, uids, dest), fields(host = %self.host, count = uids.len(), dest = %folder_label(dest)))]
     pub async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), ProtocolError> {
         if uids.is_empty() {
             return Ok(());
@@ -434,7 +535,7 @@ impl ImapConnection {
     }
 
     /// Store a message in a folder, e.g. a copy of sent mail in Sent.
-    #[instrument(skip(self, raw), fields(host = %self.host, bytes = raw.len()))]
+    #[instrument(skip(self, path, raw), fields(host = %self.host, path = %folder_label(path), bytes = raw.len()))]
     pub async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), ProtocolError> {
         let flags = (!flags.is_empty()).then(|| format!("({})", flags.join(" ")));
         self.session.append(path, flags.as_deref(), None, raw).await?;
@@ -447,6 +548,21 @@ impl ImapConnection {
             debug!(error = %e, "logout failed (ignored)");
         }
     }
+}
+
+/// The UID and flags in one line of a fetch answer, when it has both.
+fn uid_and_flags(line: &async_imap::imap_proto::Response<'_>) -> Option<(u32, Flags)> {
+    use async_imap::imap_proto::{AttributeValue, Response};
+    let Response::Fetch(_, attributes) = line else { return None };
+    let uid = attributes.iter().find_map(|a| match a {
+        AttributeValue::Uid(uid) => Some(*uid),
+        _ => None,
+    })?;
+    let flags = attributes.iter().find_map(|a| match a {
+        AttributeValue::Flags(flags) => Some(Flags::from_imap(flags.iter().map(|f| f.as_ref()))),
+        _ => None,
+    })?;
+    Some((uid, flags))
 }
 
 fn flags_of(f: &Fetch) -> Flags {
@@ -514,282 +630,4 @@ pub fn role_from_name(path: &str) -> Option<FolderRole> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn roles_from_names() {
-        assert_eq!(role_from_name("INBOX"), Some(FolderRole::Inbox));
-        assert_eq!(role_from_name("inbox"), Some(FolderRole::Inbox));
-        assert_eq!(role_from_name("INBOX.Sent"), Some(FolderRole::Sent));
-        assert_eq!(role_from_name("Verzonden items"), Some(FolderRole::Sent));
-        assert_eq!(role_from_name("[Gmail]/Spam"), Some(FolderRole::Junk));
-        assert_eq!(role_from_name("Projects/2026"), None);
-    }
-
-    /// A fake server on a local port. It sends `greeting` (if any), answers the
-    /// first command with `reply` (if any) and then stays silent with the line open.
-    async fn quiet_server(greeting: Option<&'static str>, reply: Option<&'static str>) -> ServerConfig {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut socket = BufReader::new(socket);
-            if let Some(g) = greeting {
-                socket.get_mut().write_all(g.as_bytes()).await.unwrap();
-            }
-            let mut line = String::new();
-            let _ = socket.read_line(&mut line).await;
-            if let Some(r) = reply {
-                let tag = line.split(' ').next().unwrap_or("*").to_string();
-                socket.get_mut().write_all(format!("{tag} {r}\r\n").as_bytes()).await.unwrap();
-            }
-            std::future::pending::<()>().await;
-        });
-        ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain }
-    }
-
-    async fn connect_quickly(server: &ServerConfig) -> ProtocolError {
-        let creds = Credentials::Password("pw".into());
-        let limit = Duration::from_millis(300);
-        match tokio::time::timeout(
-            Duration::from_secs(20),
-            ImapConnection::connect_with_timeout(server, "me@example.com", &creds, limit),
-        )
-        .await
-        {
-            Ok(Err(e)) => e,
-            Ok(Ok(_)) => panic!("connect should not succeed"),
-            Err(_) => panic!("connect hung: the idle timeout did not fire"),
-        }
-    }
-
-    /// Review finding: a server that accepts the connection and then says nothing
-    /// kept the sync waiting forever.
-    #[tokio::test]
-    async fn a_server_that_never_greets_times_out() {
-        let server = quiet_server(None, None).await;
-        match connect_quickly(&server).await {
-            ProtocolError::Connect { source, .. } => assert_eq!(source.kind(), std::io::ErrorKind::TimedOut),
-            other => panic!("expected a connect timeout, got {other}"),
-        }
-    }
-
-    /// A server that goes silent during login is a network problem: it must end,
-    /// and it must not ask the user to sign in again.
-    #[tokio::test]
-    async fn a_server_that_stalls_during_login_times_out_and_is_not_an_auth_error() {
-        let server = quiet_server(Some("* OK ready\r\n"), None).await;
-        let err = connect_quickly(&server).await;
-        assert!(!err.is_auth(), "{err}");
-        assert!(err.to_string().contains("did not answer"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn a_refused_login_is_an_auth_error() {
-        let server = quiet_server(Some("* OK ready\r\n"), Some("NO [AUTHENTICATIONFAILED] wrong password")).await;
-        let err = connect_quickly(&server).await;
-        assert!(err.is_auth(), "{err}");
-    }
-
-    /// What the fake server does once the client is waiting for news (IDLE).
-    #[derive(Clone, Copy)]
-    enum WhileWaiting {
-        /// A new message arrives.
-        NewMail,
-        /// Only "still here" lines, as Dovecot sends them.
-        KeepAlive,
-        /// The line goes dead: no more answers at all.
-        Dead,
-    }
-
-    /// A fake server that speaks just enough IMAP to log in, open INBOX and wait for news.
-    async fn waiting_server(mode: WhileWaiting) -> ServerConfig {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let (read, mut write) = socket.into_split();
-            let mut lines = BufReader::new(read).lines();
-            write.write_all(b"* OK ready\r\n").await.unwrap();
-            let mut idle_tag = String::new();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let mut words = line.split(' ');
-                let tag = words.next().unwrap_or_default().to_string();
-                let reply = match words.next().unwrap_or_default().to_ascii_uppercase().as_str() {
-                    "LOGIN" => format!("{tag} OK logged in\r\n"),
-                    "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK done\r\n"),
-                    "EXAMINE" => format!(
-                        "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 2] ok\r\n{tag} OK [READ-ONLY] done\r\n"
-                    ),
-                    "IDLE" => {
-                        idle_tag = tag;
-                        match mode {
-                            WhileWaiting::NewMail => "+ idling\r\n* 2 EXISTS\r\n".to_string(),
-                            WhileWaiting::KeepAlive => "+ idling\r\n* OK Still here\r\n".to_string(),
-                            WhileWaiting::Dead => {
-                                write.write_all(b"+ idling\r\n").await.unwrap();
-                                std::future::pending::<()>().await;
-                                unreachable!()
-                            }
-                        }
-                    }
-                    _ if tag.eq_ignore_ascii_case("DONE") => format!("{idle_tag} OK idle ended\r\n"),
-                    other => format!("{tag} BAD unknown command {other}\r\n"),
-                };
-                write.write_all(reply.as_bytes()).await.unwrap();
-            }
-        });
-        ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain }
-    }
-
-    async fn waiting_connection(mode: WhileWaiting) -> ImapConnection {
-        let server = waiting_server(mode).await;
-        let creds = Credentials::Password("pw".into());
-        let limit = Duration::from_millis(300);
-        let mut conn = ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, limit).await.unwrap();
-        assert!(conn.can_idle().await.unwrap());
-        conn.examine("INBOX").await.unwrap();
-        conn
-    }
-
-    #[tokio::test]
-    async fn waiting_for_news_ends_when_mail_arrives_and_the_connection_still_works() {
-        let conn = waiting_connection(WhileWaiting::NewMail).await;
-        let (mut conn, end) = conn.idle(Duration::from_secs(20)).await.unwrap();
-        assert_eq!(end, IdleEnd::Changed);
-        assert_eq!(conn.examine("INBOX").await.unwrap().uid_validity, 7);
-    }
-
-    /// The wait is far longer than the normal "server went silent" limit (300 ms here),
-    /// and "still here" lines are not news.
-    #[tokio::test]
-    async fn a_quiet_wait_ends_by_itself_and_the_connection_still_works() {
-        let conn = waiting_connection(WhileWaiting::KeepAlive).await;
-        let started = std::time::Instant::now();
-        let (mut conn, end) = conn.idle(Duration::from_millis(900)).await.unwrap();
-        assert_eq!(end, IdleEnd::Quiet);
-        assert!(started.elapsed() >= Duration::from_millis(900), "the wait ended early");
-        assert_eq!(conn.examine("INBOX").await.unwrap().exists, 1);
-    }
-
-    /// A line that died while waiting (sleeping laptop, dropped Wi-Fi) must be noticed, not waited on forever.
-    #[tokio::test]
-    async fn a_dead_line_while_waiting_is_an_error_not_a_hang() {
-        let conn = waiting_connection(WhileWaiting::Dead).await;
-        let result = tokio::time::timeout(Duration::from_secs(20), conn.idle(Duration::from_millis(400))).await;
-        match result {
-            Ok(Err(e)) => assert!(!e.is_auth(), "{e}"),
-            Ok(Ok(_)) => panic!("a dead line cannot end the wait cleanly"),
-            Err(_) => panic!("waiting on a dead line hung"),
-        }
-    }
-
-    /// A fake server that logs in, opens any folder and answers a header fetch.
-    /// Every command it gets is written to the returned list.
-    async fn recording_server() -> (ServerConfig, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let log = seen.clone();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let (read, mut write) = socket.into_split();
-            let mut lines = BufReader::new(read).lines();
-            write.write_all(b"* OK ready\r\n").await.unwrap();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let (tag, rest) = line.split_once(' ').unwrap_or((&line, ""));
-                log.lock().unwrap().push(rest.to_string());
-                let verb = rest.split(' ').next().unwrap_or_default().to_ascii_uppercase();
-                let opened = "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 2] ok\r\n";
-                let reply = match verb.as_str() {
-                    "LOGIN" => format!("{tag} OK logged in\r\n"),
-                    "EXAMINE" => format!("{opened}{tag} OK [READ-ONLY] done\r\n"),
-                    "SELECT" => format!("{opened}{tag} OK [READ-WRITE] done\r\n"),
-                    "UID" => {
-                        let head = "Subject: Hello\r\nFrom: Ann <ann@example.org>\r\n\r\n";
-                        format!(
-                            "* 1 FETCH (UID 1 FLAGS (\\Seen) RFC822.SIZE 900 BODY[HEADER.FIELDS (DATE FROM TO SUBJECT MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)] {{{}}}\r\n{head})\r\n{tag} OK done\r\n",
-                            head.len()
-                        )
-                    }
-                    other => format!("{tag} BAD unknown command {other}\r\n"),
-                };
-                write.write_all(reply.as_bytes()).await.unwrap();
-            }
-        });
-        (ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain }, seen)
-    }
-
-    async fn recorded(seen: &std::sync::Mutex<Vec<String>>, verb: &str) -> usize {
-        seen.lock().unwrap().iter().filter(|c| c.to_ascii_uppercase().starts_with(verb)).count()
-    }
-
-    /// Speed: opening a mail asked EXAMINE every time, also when the folder was open already.
-    #[tokio::test]
-    async fn an_open_folder_is_not_opened_again() {
-        let (server, seen) = recording_server().await;
-        let creds = Credentials::Password("pw".into());
-        let mut conn = ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert_eq!(conn.open_read("INBOX").await.unwrap().uid_validity, 7);
-        conn.open_read("INBOX").await.unwrap();
-        assert_eq!(recorded(&seen, "EXAMINE").await, 1);
-        // Read-only is not enough for changes; read-write is enough for both.
-        conn.open_write("INBOX").await.unwrap();
-        conn.open_write("INBOX").await.unwrap();
-        conn.open_read("INBOX").await.unwrap();
-        assert_eq!(recorded(&seen, "SELECT").await, 1);
-        assert_eq!(recorded(&seen, "EXAMINE").await, 1);
-        // Another folder, or a plain examine (the sync needs fresh numbers), always asks.
-        conn.open_read("Sent").await.unwrap();
-        conn.examine("Sent").await.unwrap();
-        assert_eq!(recorded(&seen, "EXAMINE").await, 3);
-    }
-
-    /// Speed: the list asked for the whole header block of each mail.
-    #[tokio::test]
-    async fn the_list_asks_only_for_the_header_lines_it_shows() {
-        let (server, seen) = recording_server().await;
-        let creds = Credentials::Password("pw".into());
-        let mut conn = ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5))
-            .await
-            .unwrap();
-        conn.examine("INBOX").await.unwrap();
-        let heads = conn.fetch_headers(&[1]).await.unwrap();
-        assert_eq!(heads.len(), 1);
-        assert_eq!(heads[0].subject, "Hello");
-        assert_eq!(heads[0].from.as_ref().unwrap().email, "ann@example.org");
-        let fetch = seen.lock().unwrap().iter().find(|c| c.starts_with("UID FETCH")).cloned().unwrap();
-        assert!(fetch.contains("HEADER.FIELDS ("), "{fetch}");
-        assert!(!fetch.contains("BODY.PEEK[HEADER]"), "{fetch}");
-    }
-
-    fn remote(path: &str, role: Option<FolderRole>, special_use: bool) -> RemoteFolder {
-        RemoteFolder { path: path.into(), delimiter: Some("/".into()), role, selectable: true, special_use }
-    }
-
-    /// Test report: an old Gmail "Trash" label competed with the real "[Gmail]/Prullenbak".
-    #[test]
-    fn flagged_folder_takes_the_role_from_name_guesses() {
-        let mut f = vec![
-            remote("INBOX", Some(FolderRole::Inbox), false),
-            remote("Trash", Some(FolderRole::Trash), false),
-            remote("[Gmail]/Prullenbak", Some(FolderRole::Trash), true),
-            remote("Sent", Some(FolderRole::Sent), false),
-        ];
-        settle_roles(&mut f);
-        let roles: Vec<_> = f.iter().map(|f| f.role).collect();
-        assert_eq!(roles, vec![Some(FolderRole::Inbox), None, Some(FolderRole::Trash), Some(FolderRole::Sent)]);
-    }
-
-    #[test]
-    fn special_use_wins() {
-        assert_eq!(role_from_attributes(&[NameAttribute::Marked, NameAttribute::Trash]), Some(FolderRole::Trash));
-        assert_eq!(role_from_attributes(&[NameAttribute::NoSelect]), None);
-    }
-}
+mod tests;

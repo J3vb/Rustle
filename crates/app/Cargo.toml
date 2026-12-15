@@ -17,6 +17,7 @@ rustle-storage.workspace = true
 rustle-accounts.workspace = true
 rustle-engine.workspace = true
 rustle-protocol.workspace = true
+url.workspace = true
 rustle-webpane.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true

@@ -17,6 +17,9 @@ use crate::backend::MailBackend;
 
 /// Key for the calendar server in the store's endpoint table.
 pub const CALDAV: &str = "caldav";
+/// Key for a calendar address the user typed (iCloud and other servers on
+/// another domain than the mail).
+pub const CALDAV_MANUAL: &str = "caldav-manual";
 /// After finding no calendar server, look again after this long.
 pub const RETRY_MISSING_SECS: i64 = 7 * 24 * 60 * 60;
 
@@ -96,10 +99,75 @@ impl DavSession for DavClient {
     }
 }
 
+/// Check a calendar address the user typed. Empty means "find it myself".
+/// Only https: the address gets the account's password.
+pub fn check_calendar_address(text: &str) -> Result<Option<String>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let with_scheme = if text.contains("://") { text.to_string() } else { format!("https://{text}") };
+    let url = reqwest::Url::parse(&with_scheme).map_err(|_| "That is not a web address.".to_string())?;
+    if url.scheme() != "https" {
+        return Err("The address must start with https:// so your password stays private.".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Leave the user name and password out of the address.".into());
+    }
+    match url.host_str() {
+        Some(h) if h.contains('.') || h == "localhost" => {}
+        _ => return Err("The address needs a server name, like caldav.icloud.com.".into()),
+    }
+    Ok(Some(url.to_string()))
+}
+
+/// The calendar address the user typed for this account, if any.
+pub fn calendar_address(store: &Store, account: AccountId) -> Result<Option<String>, EngineError> {
+    Ok(store.dav_endpoint(account, CALDAV_MANUAL)?.and_then(|e| e.url))
+}
+
+/// Keep (or clear, with empty text) the calendar address the user typed. The
+/// next sync looks for the calendars again from there. Returns what was stored.
+#[instrument(skip_all, fields(account = %account))]
+pub fn set_calendar_address(store: &Store, account: AccountId, text: &str) -> Result<Option<String>, String> {
+    let url = check_calendar_address(text)?;
+    let save = || -> Result<(), EngineError> {
+        if calendar_address(store, account)? == url {
+            return Ok(());
+        }
+        store.set_dav_endpoint(account, CALDAV_MANUAL, url.as_deref(), now_secs())?;
+        // Forget what discovery found and the calendars of the old server, so
+        // the next sync starts from the new address.
+        store.forget_dav_endpoint(account, CALDAV)?;
+        store.remove_calendars_except(account, &[])?;
+        Ok(())
+    };
+    save().map_err(|e| format!("Could not save the calendar address: {e}"))?;
+    info!(manual = url.is_some(), "calendar address saved");
+    Ok(url)
+}
+
 /// Where to start looking for the account's calendars. `None`: this account
 /// has no calendar Rustle can reach this way.
 pub fn start_url(account: &Account) -> Option<String> {
+    start_url_with(account, None)
+}
+
+/// Can this account use a calendar address the user typed? Not Gmail and
+/// Outlook: their calendars always come from Google and Microsoft, and their
+/// sign-in token must never go to another server.
+pub fn takes_calendar_address(account: &Account) -> bool {
+    !matches!(account.config.provider, Provider::Gmail | Provider::Microsoft)
+}
+
+/// Like `start_url`, with the address the user typed taking the lead.
+pub fn start_url_with(account: &Account, manual: Option<&str>) -> Option<String> {
     let cfg = &account.config;
+    if let Some(m) = manual
+        && takes_calendar_address(account)
+    {
+        return Some(m.to_string());
+    }
     let domain = cfg.email.rsplit_once('@').map(|(_, d)| d.trim().to_ascii_lowercase())?;
     match (cfg.provider, cfg.auth) {
         // Google's CalDAV only accepts browser sign-in, never app passwords.
@@ -115,34 +183,73 @@ pub fn start_url(account: &Account) -> Option<String> {
     }
 }
 
-/// The hosts allowed to see the account's login during calendar sync.
+/// The hosts allowed to see the account's login during calendar and contacts sync:
+/// the IMAP and SMTP servers themselves, and the hosts under the IMAP server's
+/// domain (`imap.example.org` trusts `dav.example.org`).
 ///
-/// Not the email domain's own web server: that is often run by someone else
-/// than the mail provider. Instead the mail server's domain: `imap.example.org`
-/// trusts `example.org` and its subdomains (like `dav.example.org`).
-/// Discovery that starts elsewhere follows redirects without the login.
+/// Never the email domain's own website (`example.org`, `www.example.org`), where
+/// discovery starts: that is often run by a web agency or a site builder, not by
+/// the mail provider. Discovery asks there without the login and follows the redirect.
 pub fn trusted_hosts(account: &Account) -> Vec<String> {
     match account.config.provider {
         Provider::Gmail => vec!["apidata.googleusercontent.com".into()],
-        _ => vec![base_domain(&account.config.imap.host)],
+        _ => {
+            let imap = host_name(&account.config.imap.host);
+            let mut hosts = vec![imap.clone(), host_name(&account.config.smtp.host)];
+            if let Some(base) = registrable_domain(&imap) {
+                hosts.push(format!("*.{base}"));
+            }
+            hosts.retain(|h| !h.is_empty());
+            hosts.dedup();
+            hosts
+        }
     }
 }
 
-/// `imap.mail.example.org` → `example.org`; `mail.example.co.uk` → `example.co.uk`.
-fn base_domain(host: &str) -> String {
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+/// `trusted_hosts`, plus the host of a calendar address the user typed (only
+/// an https address is ever stored) and its subdomains. Not its whole domain:
+/// on shared hosting (`me.duckdns.org`) that would trust other people's
+/// servers. iCloud is the one known exception: it sends each user on to
+/// `pNN-caldav.icloud.com`, so every host under `icloud.com` is trusted.
+pub fn trusted_hosts_with(account: &Account, manual: Option<&str>) -> Vec<String> {
+    let mut hosts = trusted_hosts(account);
+    if !takes_calendar_address(account) {
+        return hosts;
+    }
+    let typed = manual.and_then(|m| reqwest::Url::parse(m).ok()).and_then(|u| u.host_str().map(host_name));
+    if let Some(host) = typed.filter(|h| !h.is_empty()) {
+        let email_domain = account.config.email.rsplit_once('@').map(|(_, d)| host_name(d));
+        let below = if host == "icloud.com" || host.ends_with(".icloud.com") {
+            Some("*.icloud.com".to_string())
+        } else if psl::suffix_str(&host) == Some(host.as_str()) || email_domain.as_deref() == Some(host.as_str()) {
+            // A name anyone can register under (`duckdns.org`), or the mail domain's own
+            // website: only that host itself, never everything below it.
+            None
+        } else {
+            Some(format!("*.{host}"))
+        };
+        for h in std::iter::once(host).chain(below) {
+            if !hosts.contains(&h) {
+                hosts.push(h);
+            }
+        }
+    }
+    hosts
+}
+
+fn host_name(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// `imap.mail.example.org` → `example.org`; `mail.example.co.uk` → `example.co.uk`;
+/// `mail.jan.me.uk` → `jan.me.uk`. Uses the public suffix list, so a domain that
+/// anyone can register under (like `me.uk`) is never returned. None for an IP address.
+fn registrable_domain(host: &str) -> Option<String> {
     if host.parse::<std::net::IpAddr>().is_ok() {
-        return host;
+        return None;
     }
-    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
-    if labels.len() <= 2 {
-        return labels.join(".");
-    }
-    // Two-part public suffixes like co.uk, com.au, ac.be.
-    let second = labels[labels.len() - 2];
-    let short_tld = labels[labels.len() - 1].len() == 2;
-    let keep = if short_tld && matches!(second, "co" | "com" | "org" | "net" | "ac" | "gov" | "edu") { 3 } else { 2 };
-    labels[labels.len() - keep..].join(".")
+    let domain = psl::domain_str(host)?;
+    Some(domain.to_string())
 }
 
 /// Outlook events are fetched this far back and ahead (repeats come expanded).
@@ -246,14 +353,44 @@ pub async fn sync_calendars_at(
     account: &Account,
     now: i64,
 ) -> Result<Option<CalendarReport>, EngineError> {
+    // The user saved another calendar address while this round ran: start
+    // over from the new one (a few times at most).
+    for _ in 0..3 {
+        match sync_calendars_round(store, backend, credentials, account, now).await? {
+            Round::Done(report) => return Ok(report),
+            Round::AddressChanged => info!("calendar address changed during sync; starting over"),
+        }
+    }
+    Ok(None)
+}
+
+enum Round {
+    Done(Option<CalendarReport>),
+    AddressChanged,
+}
+
+async fn sync_calendars_round(
+    store: &Store,
+    backend: &dyn MailBackend,
+    credentials: &dyn CredentialSource,
+    account: &Account,
+    now: i64,
+) -> Result<Round, EngineError> {
+    let manual = calendar_address(store, account.id)?;
     let known = store.dav_endpoint(account.id, CALDAV)?;
     if let Some(e) = &known
         && e.url.is_none()
         && now - e.checked_at < RETRY_MISSING_SECS
     {
-        return Ok(None);
+        return Ok(Round::Done(None));
     }
-    let Some(start) = start_url(account) else { return Ok(None) };
+    let Some(start) = start_url_with(account, manual.as_deref()) else { return Ok(Round::Done(None)) };
+    let manual = manual.filter(|_| takes_calendar_address(account));
+    // The user may save another address while this sync waits on the network:
+    // then nothing this sync found may be stored.
+    let address_changed = || -> Result<bool, EngineError> {
+        Ok(takes_calendar_address(account) && calendar_address(store, account.id)? != manual)
+    };
     let oauth = account.config.auth == AuthKind::OAuth2;
     let creds = match credentials.calendar_credentials(account).await {
         Ok(c) => c,
@@ -261,11 +398,12 @@ pub async fn sync_calendars_at(
         Err(e) if oauth => return Err(EngineError::Auth(format!("no calendar access: {e}"))),
         Err(e) => return Err(e.into()),
     };
-    let dav = backend.dav(account, creds).await?;
+    let dav = backend.dav(account, creds, trusted_hosts_with(account, manual.as_deref())).await?;
 
     let home = match known.and_then(|e| e.url) {
         Some(url) => url,
         None => match dav.find_calendar_home(&start).await {
+            _ if address_changed()? => return Ok(Round::AddressChanged),
             Ok(Some(home)) => {
                 info!("calendar server found");
                 store.set_dav_endpoint(account.id, CALDAV, Some(&home), now)?;
@@ -273,6 +411,11 @@ pub async fn sync_calendars_at(
             }
             // Gmail and Outlook always have a calendar: a refusal means the sign-in lacks calendar access.
             Err(e) if e.is_auth() && oauth => return Err(e),
+            // The user named this server: say what went wrong, and look again next round.
+            Err(e) if manual.is_some() => return Err(e),
+            Ok(None) if manual.is_some() => {
+                return Err(EngineError::Server("no calendars found at the calendar address you typed".into()));
+            }
             other => {
                 if let Err(e) = &other {
                     debug!(error = %e, "no calendar server");
@@ -280,16 +423,22 @@ pub async fn sync_calendars_at(
                     debug!("no calendar server");
                 }
                 store.set_dav_endpoint(account.id, CALDAV, None, now)?;
-                return Ok(None);
+                return Ok(Round::Done(None));
             }
         },
     };
 
     let remote = dav.list_calendars(&home).await?;
+    if address_changed()? {
+        return Ok(Round::AddressChanged);
+    }
     let keep: Vec<&str> = remote.iter().map(|c| c.url.as_str()).collect();
     store.remove_calendars_except(account.id, &keep)?;
     let mut report = CalendarReport { calendars: remote.len(), ..Default::default() };
     for cal in &remote {
+        if address_changed()? {
+            return Ok(Round::AddressChanged);
+        }
         match sync_one_calendar(store, dav.as_ref(), account.id, cal).await {
             Ok((fetched, removed)) => {
                 report.fetched += fetched;
@@ -311,7 +460,7 @@ pub async fn sync_calendars_at(
         failed = report.failed,
         "calendars synced"
     );
-    Ok(Some(report))
+    Ok(Round::Done(Some(report)))
 }
 
 /// Bring one calendar up to date. Returns (downloaded, removed). The ctag is
@@ -377,7 +526,8 @@ async fn open_calendar(
         }
         Err(e) => return Err(e.into()),
     };
-    let dav = backend.dav(&account, creds).await?;
+    let manual = calendar_address(store, account.id)?;
+    let dav = backend.dav(&account, creds, trusted_hosts_with(&account, manual.as_deref())).await?;
     Ok((cal, dav))
 }
 
@@ -431,13 +581,90 @@ mod tests {
     use super::*;
 
     #[test]
-    fn base_domains() {
-        assert_eq!(base_domain("imap.telenet.be"), "telenet.be");
-        assert_eq!(base_domain("imap.mail.example.org"), "example.org");
-        assert_eq!(base_domain("mail.example.co.uk"), "example.co.uk");
-        assert_eq!(base_domain("example.org"), "example.org");
-        assert_eq!(base_domain("127.0.0.1"), "127.0.0.1");
-        assert_eq!(base_domain(""), "");
+    fn registrable_domains() {
+        assert_eq!(registrable_domain("imap.telenet.be").as_deref(), Some("telenet.be"));
+        assert_eq!(registrable_domain("imap.mail.example.org").as_deref(), Some("example.org"));
+        assert_eq!(registrable_domain("mail.example.co.uk").as_deref(), Some("example.co.uk"));
+        assert_eq!(registrable_domain("mail.jan.me.uk").as_deref(), Some("jan.me.uk"));
+        assert_eq!(registrable_domain("mail.gemeente.gv.at").as_deref(), Some("gemeente.gv.at"));
+        assert_eq!(registrable_domain("example.org").as_deref(), Some("example.org"));
+        assert_eq!(registrable_domain("127.0.0.1"), None);
+    }
+
+    /// Security review finding 3: with IMAP at mail.example.be, the password went
+    /// with the first discovery request to https://example.be, the company website.
+    #[test]
+    fn the_login_never_goes_to_the_email_domains_website() {
+        let mut account = rustle_accounts::preset(Provider::Custom, "jan@example.be", "Jan");
+        account.imap.host = "mail.example.be".into();
+        account.smtp.host = "smtp.example.be".into();
+        let account = Account { id: rustle_domain::AccountId(1), config: account };
+        let trusted = trusted_hosts(&account);
+        assert_eq!(trusted, ["mail.example.be", "smtp.example.be", "*.example.be"]);
+        let ok = |h: &str| rustle_protocol::caldav::host_is_trusted(h, &trusted);
+        assert!(!ok("example.be"), "where discovery starts");
+        assert!(!ok("www.example.be"));
+        assert!(ok("mail.example.be") && ok("dav.example.be"));
+        assert!(!ok("attacker.be") && !ok("example.be.attacker.be"));
+
+        let mut uk = account.clone();
+        uk.config.imap.host = "mail.jan.me.uk".into();
+        let trusted = trusted_hosts(&uk);
+        assert!(!rustle_protocol::caldav::host_is_trusted("attacker.me.uk", &trusted), "me.uk is open to anyone");
+    }
+
+    #[test]
+    fn typed_calendar_addresses_are_checked() {
+        assert_eq!(check_calendar_address("  "), Ok(None));
+        assert_eq!(check_calendar_address("caldav.icloud.com").unwrap().as_deref(), Some("https://caldav.icloud.com/"));
+        assert_eq!(
+            check_calendar_address("https://dav.example.org/cal/me/").unwrap().as_deref(),
+            Some("https://dav.example.org/cal/me/")
+        );
+        assert!(check_calendar_address("http://caldav.icloud.com/").is_err(), "no password over plain http");
+        assert!(check_calendar_address("https://me:pw@caldav.icloud.com/").is_err());
+        assert!(check_calendar_address("https://intranet/").is_err());
+        assert!(check_calendar_address("not an address at all").is_err());
+    }
+
+    #[test]
+    fn a_typed_calendar_address_is_trusted_by_its_domain_only() {
+        let account =
+            Account { id: AccountId(1), config: rustle_accounts::preset(Provider::Custom, "me@me.com", "Me") };
+        let mut account = account;
+        account.config.imap.host = "imap.mail.me.com".into();
+        let base = trusted_hosts(&account);
+        assert_eq!(trusted_hosts_with(&account, None), base);
+        let mut icloud = base.clone();
+        icloud.extend(["caldav.icloud.com".to_string(), "*.icloud.com".to_string()]);
+        assert_eq!(trusted_hosts_with(&account, Some("https://caldav.icloud.com/")), icloud);
+        // Another typed server: that host and its own subdomains, never its neighbours.
+        let mut own = base.clone();
+        own.extend(["me.duckdns.org".to_string(), "*.me.duckdns.org".to_string()]);
+        assert_eq!(trusted_hosts_with(&account, Some("https://me.duckdns.org/dav/")), own);
+        let trusted = trusted_hosts_with(&account, Some("https://me.duckdns.org/dav/"));
+        assert!(rustle_protocol::caldav::host_is_trusted("me.duckdns.org", &trusted));
+        assert!(!rustle_protocol::caldav::host_is_trusted("you.duckdns.org", &trusted));
+        // Typed the shared name itself, or the mail domain: only that one host.
+        assert_eq!(
+            trusted_hosts_with(&account, Some("https://duckdns.org/")),
+            [base.clone(), vec!["duckdns.org".to_string()]].concat()
+        );
+        assert_eq!(
+            trusted_hosts_with(&account, Some("https://me.com/")),
+            [base.clone(), vec!["me.com".to_string()]].concat()
+        );
+        assert_eq!(
+            start_url_with(&account, Some("https://caldav.icloud.com/")).as_deref(),
+            Some("https://caldav.icloud.com/")
+        );
+        let mut outlook = account.clone();
+        outlook.config.provider = Provider::Microsoft;
+        outlook.config.auth = AuthKind::OAuth2;
+        assert!(
+            start_url_with(&outlook, Some("https://x.example/")).unwrap().starts_with(GRAPH_BASE),
+            "Outlook uses Graph"
+        );
     }
 
     #[test]
