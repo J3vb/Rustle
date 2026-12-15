@@ -12,6 +12,7 @@ use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString, Window, actions,
     div, px,
 };
+use rustle_accounts::SecretStore;
 use rustle_storage::{DbKey, KeySlot, Lock, Vault, VaultError};
 use tracing::{info, warn};
 use zeroize::Zeroizing;
@@ -91,9 +92,16 @@ pub fn apply(ask: PasswordAsk, security: &Security, typed: &Typed) -> Result<&'s
     }
 }
 
+/// Account ids "start fresh" clears secrets for. The old database cannot be read,
+/// so the ids are not known; accounts get small ids, counted from 1.
+const OLD_ACCOUNT_IDS: i64 = 200;
+
 /// Move a database that cannot be opened out of the way and make a new key.
 /// The old file stays (still encrypted) as `rustle.db.unreadable-<time>`.
-pub fn start_fresh(db: &Path, slot: &dyn KeySlot) -> anyhow::Result<DbKey> {
+/// The old accounts' passwords and sign-in tokens are removed from Credential
+/// Manager: the new database gives ids from 1 again, so they would be mixed up.
+/// The new key is not behind a password: the screen says so before the click.
+pub fn start_fresh(db: &Path, slot: &dyn KeySlot, secrets: &dyn SecretStore) -> anyhow::Result<DbKey> {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let with = |suffix: &str| {
         let mut s = db.as_os_str().to_owned();
@@ -106,8 +114,13 @@ pub fn start_fresh(db: &Path, slot: &dyn KeySlot) -> anyhow::Result<DbKey> {
             std::fs::rename(&from, with(&format!(".unreadable-{stamp}{suffix}")))?;
         }
     }
+    for id in 1..=OLD_ACCOUNT_IDS {
+        if let Err(e) = secrets.delete_all(rustle_domain::AccountId(id)) {
+            warn!(error = %e, "could not remove an old account secret");
+        }
+    }
     let key = Vault::new(slot).reset()?;
-    warn!("started with an empty database; the old one was kept aside");
+    warn!("started with an empty database; the old one was kept aside, old account secrets removed");
     Ok(key)
 }
 
@@ -128,6 +141,7 @@ pub enum UnlockEvent {
 pub struct UnlockView {
     mode: UnlockMode,
     slot: Arc<dyn KeySlot>,
+    secrets: Arc<dyn SecretStore>,
     db: PathBuf,
     password: Entity<TextInput>,
     focus: FocusHandle,
@@ -140,9 +154,25 @@ pub struct UnlockView {
 impl EventEmitter<UnlockEvent> for UnlockView {}
 
 impl UnlockView {
-    pub fn new(mode: UnlockMode, slot: Arc<dyn KeySlot>, db: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        mode: UnlockMode,
+        slot: Arc<dyn KeySlot>,
+        secrets: Arc<dyn SecretStore>,
+        db: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let password = cx.new(|cx| TextInput::new("Unlock password", 1, cx).password());
-        Self { mode, slot, db, password, focus: cx.focus_handle(), problem: None, busy: false, confirm_fresh: false }
+        Self {
+            mode,
+            slot,
+            secrets,
+            db,
+            password,
+            focus: cx.focus_handle(),
+            problem: None,
+            busy: false,
+            confirm_fresh: false,
+        }
     }
 
     pub fn first_field(&self, cx: &App) -> FocusHandle {
@@ -194,7 +224,7 @@ impl UnlockView {
             cx.notify();
             return;
         }
-        match start_fresh(&self.db, &*self.slot) {
+        match start_fresh(&self.db, &*self.slot, &*self.secrets) {
             Ok(key) => {
                 info!("starting fresh after a lost key or password");
                 cx.emit(UnlockEvent::Unlocked(key));
@@ -216,7 +246,7 @@ impl Render for UnlockView {
             ),
         };
         let fresh_text = if self.confirm_fresh {
-            "Click again to start fresh: mail downloads again from the server. Drafts and unsent mail that were only on this PC are lost."
+            "Click again to start fresh: mail downloads again from the server. Drafts and unsent mail that were only on this PC are lost. Your accounts must be added again, and there is no unlock password until you set one in Settings."
         } else {
             "Forgot it? You can start fresh."
         };
@@ -483,7 +513,17 @@ mod tests {
         let old = Vault::new(&slot).open_without_password().unwrap().unwrap();
         drop(rustle_storage::Store::open(&db, &old).unwrap());
 
-        let key = start_fresh(&db, &slot).unwrap();
+        let secrets = rustle_accounts::MemorySecrets::default();
+        let (old, other) = (rustle_domain::AccountId(1), rustle_domain::AccountId(37));
+        secrets.set(old, rustle_accounts::SecretKind::Password, &made_up()).unwrap();
+        secrets.set(other, rustle_accounts::SecretKind::RefreshToken, &made_up()).unwrap();
+        let key = start_fresh(&db, &slot, &secrets).unwrap();
+        assert_eq!(
+            secrets.get(old, rustle_accounts::SecretKind::Password).unwrap(),
+            None,
+            "security review finding 13"
+        );
+        assert_eq!(secrets.get(other, rustle_accounts::SecretKind::RefreshToken).unwrap(), None);
         assert!(!db.exists());
         let kept = std::fs::read_dir(dir.path())
             .unwrap()

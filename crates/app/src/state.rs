@@ -9,6 +9,8 @@ use tracing::{debug, error, info};
 
 use crate::sidebar::{Collapsed, Order, arrange};
 
+mod all_inboxes;
+
 /// How many messages the list loads at first, and how many more each time the
 /// end of the list comes into view.
 pub const MESSAGE_PAGE: u32 = 500;
@@ -145,6 +147,8 @@ pub struct MailState {
     /// Commands that came out of handling an engine event; the view sends them.
     pending: Vec<Command>,
     syncing: HashSet<AccountId>,
+    /// Recent problems, so one is not lost when the status line moves on.
+    pub notices: crate::notices::Notices,
     /// How many messages the list may hold right now. Grows a page at a time.
     limit: u32,
     /// The store holds more messages for this list than `limit` let in.
@@ -249,6 +253,7 @@ impl MailState {
             update: Update::None,
             pending: Vec::new(),
             syncing: HashSet::new(),
+            notices: Default::default(),
             limit: MESSAGE_PAGE,
             has_more: false,
             older_on_server: 0,
@@ -295,24 +300,6 @@ impl MailState {
             }
         }
         self.reload_messages();
-    }
-
-    /// Down to one Inbox: the row is gone, so that Inbox shows on its own. True when it closed.
-    fn close_all_inboxes_if_gone(&mut self) -> bool {
-        if !self.all_inboxes || self.has_all_inboxes() {
-            return false;
-        }
-        self.all_inboxes = false;
-        self.selected_folder = self.inbox_ids().first().copied().or_else(|| self.default_folder());
-        info!(folder = ?self.selected_folder, "one inbox left: all inboxes closed");
-        // A search on top keeps its list as it is.
-        if self.search.is_none() {
-            self.opened.clear();
-            self.limit = MESSAGE_PAGE;
-            self.selected_message = None;
-            self.clear_marks();
-        }
-        true
     }
 
     fn default_folder(&self) -> Option<FolderId> {
@@ -599,52 +586,6 @@ impl MailState {
         self.reload_messages();
     }
 
-    /// "All inboxes" is offered when two or more accounts have an Inbox; with one it is just that Inbox.
-    pub fn has_all_inboxes(&self) -> bool {
-        self.accounts
-            .iter()
-            .filter(|t| t.folders.iter().any(|f| f.role == Some(FolderRole::Inbox) && f.selectable))
-            .nth(1)
-            .is_some()
-    }
-
-    /// The folders "All inboxes" shows.
-    fn inboxes(&self) -> impl Iterator<Item = &Folder> {
-        self.accounts
-            .iter()
-            .flat_map(|t| t.folders.iter())
-            .filter(|f| f.role == Some(FolderRole::Inbox) && f.selectable)
-    }
-
-    fn inbox_ids(&self) -> Vec<FolderId> {
-        self.inboxes().map(|f| f.id).collect()
-    }
-
-    /// Unread and all mail of every Inbox, for the "All inboxes" row.
-    pub fn all_inbox_counts(&self) -> (u32, u32) {
-        self.inboxes().fold((0, 0), |(unread, total), f| (unread + f.unread, total + f.total))
-    }
-
-    /// Show the Inbox of every account together, newest first.
-    pub fn select_all_inboxes(&mut self) {
-        if !self.has_all_inboxes() {
-            return;
-        }
-        let was_searching = self.search.take().is_some();
-        if self.all_inboxes && !was_searching {
-            return;
-        }
-        debug!(inboxes = self.inbox_ids().len(), "all inboxes selected");
-        self.all_inboxes = true;
-        self.labels = self.account_labels();
-        self.confirm_empty = None;
-        self.opened.clear();
-        self.selected_message = None;
-        self.clear_marks();
-        self.limit = MESSAGE_PAGE;
-        self.reload_messages();
-    }
-
     /// What the row under the last message should offer.
     pub fn footer(&self) -> ListFooter {
         if self.has_more {
@@ -834,6 +775,42 @@ impl MailState {
         Some(next)
     }
 
+    /// The next unread message below the selected one; after the last row, the
+    /// first unread one from the top. A closed conversation with unread mail inside
+    /// is opened at that mail. None when nothing else in the list is unread.
+    pub fn select_next_unread(&mut self) -> Option<usize> {
+        let n = self.messages.len();
+        let sel = self.selected_message;
+        let start = sel.map_or(0, |i| i + 1).min(n);
+        let row = sel
+            .filter(|&i| self.folded_unread(i))
+            .or_else(|| (start..n).chain(0..start).find(|&i| Some(i) != sel && self.has_unread(i)))?;
+        self.clear_marks();
+        // A closed conversation whose unread mail is inside: open it and go to that mail.
+        let found = if self.folded_unread(row) {
+            self.set_thread_open(row, true);
+            let key = thread_key(&self.messages[row]);
+            (row..self.messages.len())
+                .take_while(|&i| thread_key(&self.messages[i]) == key)
+                .find(|&i| !self.messages[i].flags.seen)
+                .unwrap_or(row)
+        } else {
+            row
+        };
+        self.select_message(found);
+        Some(found)
+    }
+
+    /// Row `i` is unread, or stands for a closed conversation with unread mail in it.
+    fn has_unread(&self, i: usize) -> bool {
+        !self.messages[i].flags.seen || self.folded_unread(i)
+    }
+
+    /// Row `i` stands for a closed conversation with unread mail folded inside.
+    fn folded_unread(&self, i: usize) -> bool {
+        self.folded.get(&self.messages[i].id).is_some_and(|rest| rest.iter().any(|m| !m.flags.seen))
+    }
+
     pub fn select_first(&mut self) -> Option<usize> {
         self.selected_message = None;
         self.clear_marks();
@@ -989,36 +966,6 @@ impl MailState {
             let closed = self.collapsed.toggle_folder(&email, &path);
             debug!(%folder, closed, "folder opened or closed in the folder list");
         }
-    }
-
-    /// Move to the folder above (-1) or below (+1) in the sidebar.
-    /// False when nothing changed (already at the end, nowhere to go).
-    pub fn move_folder(&mut self, delta: isize) -> bool {
-        let order = self.folder_order();
-        // "All inboxes" is the place above the first folder (-1) when it is there.
-        let top = if self.has_all_inboxes() { -1 } else { 0 };
-        let last = order.len() as isize - 1;
-        if last < top {
-            return false;
-        }
-        let current = if self.all_inboxes {
-            Some(-1)
-        } else {
-            self.selected_folder.and_then(|id| order.iter().position(|f| *f == id)).map(|i| i as isize)
-        };
-        let next = match current {
-            Some(i) => (i + delta).clamp(top, last),
-            // The open folder is hidden (its account is closed): up goes to the top.
-            None if delta < 0 => top,
-            None if last < 0 => return false,
-            None => 0,
-        };
-        let before = (self.all_inboxes, self.selected_folder, self.search.is_some());
-        match usize::try_from(next) {
-            Ok(next) => self.select_folder(order[next]),
-            Err(_) => self.select_all_inboxes(),
-        }
-        before != (self.all_inboxes, self.selected_folder, self.search.is_some())
     }
 
     pub fn store(&self) -> &Store {
@@ -1287,18 +1234,6 @@ impl MailState {
                 self.say_if_mixed();
                 Vec::new()
             }
-        }
-    }
-
-    /// Archive or Spam did nothing because the mail is of several accounts: say so.
-    fn say_if_mixed(&mut self) {
-        let ids = self.selection();
-        let first = self.loaded().find(|m| ids.contains(&m.id)).map(|m| m.folder_id);
-        let Some(first) = first.and_then(|f| self.folder(f)).map(|f| f.account_id) else {
-            return;
-        };
-        if !self.selection_all(|m| self.folder(m.folder_id).map(|f| f.account_id) == Some(first)) {
-            self.status = Status::Error("Messages can only move between folders of the same account".into());
         }
     }
 
@@ -1599,38 +1534,6 @@ impl MailState {
         self.accounts.iter().flat_map(|t| t.folders.iter()).find(|f| f.id == id)
     }
 
-    /// The account a new mail, reply or forward goes out from: the one of `message`, else the
-    /// one of the open folder, else the account on top. "All inboxes" is no folder of one account.
-    pub fn sender_account(&self, message: Option<&MessageSummary>) -> Option<AccountId> {
-        let owner = |folder| self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder));
-        message
-            .and_then(|m| owner(m.folder_id))
-            .or_else(|| self.selected_folder.filter(|_| !self.all_inboxes).and_then(owner))
-            .or(self.accounts.first())
-            .map(|t| t.account.id)
-    }
-
-    /// The name of the account a folder belongs to, as the folder list shows it. When
-    /// another account has the same name (it is the sender name), the mail address tells them apart.
-    #[cfg(test)]
-    fn account_name_of(&self, folder: FolderId) -> Option<String> {
-        self.account_labels().remove(&folder)
-    }
-
-    /// The account name of every folder, worked out once (the list asks for each row).
-    fn account_labels(&self) -> HashMap<FolderId, String> {
-        let mut labels = HashMap::new();
-        for tree in &self.accounts {
-            let name = &tree.account.config.display_name;
-            let same = |other: &str| other.trim().to_lowercase() == name.trim().to_lowercase();
-            let shared =
-                self.accounts.iter().any(|t| t.account.id != tree.account.id && same(&t.account.config.display_name));
-            let label = if shared || name.trim().is_empty() { tree.account.config.email.trim() } else { name.trim() };
-            labels.extend(tree.folders.iter().map(|f| (f.id, label.to_string())));
-        }
-        labels
-    }
-
     pub fn total_unread(&self) -> u32 {
         self.accounts
             .iter()
@@ -1710,63 +1613,6 @@ impl MailState {
                 Status::Ok("That mail is too old to open from the notice: it is further down this Inbox".into());
         }
         false
-    }
-
-    /// A search on top of All inboxes ends: All inboxes shows again from its first page.
-    fn end_search_on_all_inboxes(&mut self) {
-        if self.search.take().is_some() {
-            self.selected_message = None;
-            self.clear_marks();
-            self.opened.clear();
-            self.limit = MESSAGE_PAGE;
-            self.reload_messages();
-        }
-    }
-
-    /// Select the row of `message`, loading a few more pages when it is not on the list yet.
-    /// When it is not found, the list goes back to the size it had; `restore` reads it again
-    /// (not needed when another list is read next).
-    fn find_row(&mut self, message: MessageId, restore: bool) -> bool {
-        if self.open_row(message) {
-            return true;
-        }
-        if !self.has_more {
-            return false;
-        }
-        // One read of ten pages more, not ten reads.
-        let limit = self.limit;
-        self.limit = limit.saturating_add(MESSAGE_PAGE * 10);
-        self.reload_messages();
-        if self.open_row(message) {
-            return true;
-        }
-        debug!(
-            message_id = message.0,
-            folder = ?self.selected_folder,
-            all_inboxes = self.all_inboxes,
-            "mail not on the list, also not ten pages further"
-        );
-        self.limit = limit;
-        if restore {
-            self.reload_messages();
-        }
-        false
-    }
-
-    /// Select the row of `message`, opening its conversation when it is folded away.
-    fn open_row(&mut self, message: MessageId) -> bool {
-        if let Some(key) = self.folded.values().flatten().find(|m| m.id == message).map(thread_key) {
-            // It sits folded inside a conversation: open that up.
-            self.opened.insert(key);
-            self.rearrange(None);
-        }
-        match self.messages.iter().position(|m| m.id == message) {
-            Some(ix) => {
-                self.select_message(ix);
-                true
-            }
-            None => false,
-        }
     }
 
     /// Plain words for a calendar or contacts error that is about a missing
@@ -2004,9 +1850,24 @@ impl MailState {
                 self.reload();
             }
         }
-        if !self.syncing.is_empty() {
+        self.note_problem();
+        // A sync that is still running must not hide a problem: the status bar
+        // shows that it is syncing next to the message (`syncing_accounts`).
+        if !self.syncing.is_empty() && !matches!(self.status, Status::Error(_)) {
             self.status = Status::Syncing(self.syncing.len());
         }
+    }
+
+    /// Put the problem on the status line, if there is one, in the notice list.
+    pub fn note_problem(&mut self) {
+        if let Status::Error(text) = &self.status {
+            self.notices.note(text, chrono::Local::now());
+        }
+    }
+
+    /// How many accounts are syncing right now.
+    pub fn syncing_accounts(&self) -> usize {
+        self.syncing.len()
     }
 
     /// Re-read unread/total counts for the sidebar without touching the list, except that
@@ -2043,6 +1904,8 @@ impl MailState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod all_inboxes;
     use rustle_accounts::preset;
     use rustle_domain::{Address, Flags, MessageHeaders, Provider};
     use rustle_engine::SyncReport;
@@ -2079,264 +1942,6 @@ mod tests {
         assert_eq!(s.messages.len(), 2);
         assert_eq!(s.messages[0].subject, "s2");
         assert_eq!(s.total_unread(), 2);
-    }
-
-    /// Jeroen's design (Night refined): one "All inboxes" row with the Inbox of every account.
-    #[test]
-    fn all_inboxes_shows_every_inbox_together() {
-        let (store, acc, inbox, sent) = store_with_mail();
-        let mut s = MailState::new(store.clone());
-        assert!(!s.has_all_inboxes(), "one account: its Inbox is enough");
-        s.select_all_inboxes();
-        assert!(!s.all_inboxes);
-
-        let other = store.insert_account(&preset(Provider::Telenet, "you@telenet.be", "You")).unwrap();
-        let other_inbox = store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
-        let other_sent = store.upsert_folder(other, "Sent", Some("/"), Some(FolderRole::Sent)).unwrap();
-        store.upsert_messages(other_inbox, &[headers(1, 15), headers(2, 25)]).unwrap();
-        store.upsert_messages(other_sent, &[headers(3, 99)]).unwrap();
-        store.upsert_messages(sent, &[headers(4, 98)]).unwrap();
-        s.reload();
-        assert!(s.has_all_inboxes());
-        assert_eq!(s.all_inbox_counts(), (4, 4));
-
-        s.select_all_inboxes();
-        assert!(s.all_inboxes);
-        let dates: Vec<i64> = s.messages.iter().map(|m| m.date).collect();
-        assert_eq!(dates, vec![25, 20, 15, 10], "newest first, no Sent mail");
-        assert_eq!(s.account_name_of(s.messages[0].folder_id).as_deref(), Some("You"));
-        assert_eq!(s.footer(), ListFooter::None);
-        assert!(!s.can_mark_all_read(), "not one folder");
-
-        // New mail in any inbox shows up after a reload.
-        store.upsert_messages(other_inbox, &[headers(5, 30)]).unwrap();
-        s.reload();
-        assert_eq!(s.messages[0].date, 30);
-
-        // A search and back: still all inboxes.
-        s.set_search("s1");
-        s.set_search("");
-        assert!(s.all_inboxes);
-        assert_eq!(s.messages.len(), 5);
-
-        // A folder click leaves it.
-        s.select_folder(inbox);
-        assert!(!s.all_inboxes);
-        assert_eq!(s.messages.len(), 2);
-        s.select_all_inboxes();
-        s.select_folder(inbox);
-        assert_eq!(s.messages.len(), 2, "also when that folder was open before");
-
-        // New mail from All inboxes, nothing open: the account on top, not the folder from before.
-        s.select_folder(other_sent);
-        assert_eq!(s.sender_account(None), Some(other));
-        s.select_all_inboxes();
-        assert_eq!(s.sender_account(None), Some(s.accounts[0].account.id));
-        s.select_folder(inbox);
-
-        // A notice for Inbox mail opens it right here.
-        s.select_all_inboxes();
-        let newest = s.messages[2].clone();
-        assert!(s.show_message(newest.folder_id, newest.id));
-        assert!(s.all_inboxes);
-        assert_eq!(s.selected().map(|m| m.id), Some(newest.id));
-
-        // Archive, Spam and Move work on mail of one account: a mix of both is refused, nothing moves.
-        store.upsert_folder(acc, "Spam", Some("/"), Some(FolderRole::Junk)).unwrap();
-        store.upsert_folder(other, "Spam", Some("/"), Some(FolderRole::Junk)).unwrap();
-        s.reload();
-        s.select_all_inboxes();
-        s.select_message(1);
-        s.select_range_to(2);
-        let folders: HashSet<FolderId> = s.messages[1..3].iter().map(|m| m.folder_id).collect();
-        assert_eq!(folders.len(), 2, "one of each account");
-        assert_eq!(s.spam_action(), None, "no Spam button for a mix");
-        assert!(s.move_targets().is_empty(), "no Move menu for a mix");
-        assert!(s.toggle_spam().is_empty());
-        assert!(matches!(&s.status, Status::Error(e) if e.contains("same account")), "Spam says why");
-        s.status = Status::Idle;
-        assert!(s.move_selected(sent).is_empty());
-        assert!(matches!(&s.status, Status::Error(e) if e.contains("same account")));
-        assert_eq!(s.messages.len(), 5, "nothing left the list");
-        s.select_folder(inbox);
-
-        // Alt+Up from the first folder reaches the row, Alt+Down leaves it.
-        s.move_folder(-1);
-        assert!(s.all_inboxes);
-        assert!(!s.move_folder(-1), "nothing above it");
-        assert!(s.all_inboxes);
-        s.move_folder(1);
-        assert!(!s.all_inboxes);
-        // Both accounts closed: the row is still reachable, and Alt+Down has nowhere to go.
-        let ids: Vec<AccountId> = s.accounts.iter().map(|t| t.account.id).collect();
-        ids.iter().for_each(|id| s.toggle_account(*id));
-        s.move_folder(1);
-        assert!(!s.all_inboxes, "down from a hidden folder does not go up");
-        s.move_folder(-1);
-        assert!(s.all_inboxes, "up from a hidden folder");
-        s.move_folder(1);
-        assert!(s.all_inboxes);
-        ids.iter().for_each(|id| s.toggle_account(*id));
-        s.select_folder(inbox);
-
-        // The open mail stays open when the folder from before is gone.
-        s.select_folder(sent);
-        s.select_all_inboxes();
-        s.select_message(1);
-        let open = s.selected().map(|m| m.id);
-        store.remove_folder(sent).unwrap();
-        s.reload();
-        assert!(s.all_inboxes);
-        assert_eq!(s.selected().map(|m| m.id), open);
-
-        // Down to one account again: the row goes, the list is that account's Inbox,
-        // also when another folder was open before.
-        s.select_folder(other_sent);
-        s.select_all_inboxes();
-        store.delete_account(other).unwrap();
-        s.reload();
-        assert!(!s.all_inboxes);
-        assert_eq!(s.selected_folder, Some(inbox));
-        assert_eq!(s.messages.len(), 2);
-    }
-
-    /// The first account's Inbox goes away: All inboxes closes on the Inbox that is left.
-    #[test]
-    fn all_inboxes_closes_on_the_inbox_that_is_left() {
-        let (store, _, inbox, _) = store_with_mail();
-        let other = store.insert_account(&preset(Provider::Telenet, "you@telenet.be", "You")).unwrap();
-        let other_inbox = store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
-        let mut s = MailState::new(store.clone());
-        s.select_all_inboxes();
-        s.select_message(0);
-        s.select_range_to(1);
-        store.remove_folder(inbox).unwrap();
-        // A flag change re-reads the folders only: that is enough to see the row is gone.
-        let first = s.messages[0].id;
-        s.apply_event(&Event::FlagsUpdated { message: first, flags: Flags::default() });
-        assert!(!s.all_inboxes);
-        assert_eq!(s.selected_folder, Some(other_inbox));
-        assert_eq!(s.selection_len(), 0, "marks of the old list are gone");
-    }
-
-    /// Three accounts, one Inbox goes: a flag refresh takes its mail off All inboxes.
-    #[test]
-    fn all_inboxes_drops_the_mail_of_an_inbox_that_went() {
-        let (store, _, _, _) = store_with_mail();
-        let mut more = Vec::new();
-        for email in ["b@telenet.be", "c@telenet.be"] {
-            let acc = store.insert_account(&preset(Provider::Telenet, email, email)).unwrap();
-            let inbox = store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
-            store.upsert_messages(inbox, &[headers(1, 50)]).unwrap();
-            more.push(inbox);
-        }
-        let mut s = MailState::new(store.clone());
-        s.select_all_inboxes();
-        assert_eq!(s.messages.len(), 4);
-        store.remove_folder(more[1]).unwrap();
-        let first = s.messages[0].id;
-        s.apply_event(&Event::FlagsUpdated { message: first, flags: Flags::default() });
-        assert!(s.all_inboxes);
-        assert_eq!(s.messages.len(), 3, "C's mail went");
-        assert!(s.messages.iter().all(|m| m.folder_id != more[1]));
-        // A new Inbox shows up the same way.
-        // A known account gets a second Inbox (accounts themselves come with a full reload).
-        let e_inbox =
-            store.upsert_folder(s.accounts[1].account.id, "Second", Some("/"), Some(FolderRole::Inbox)).unwrap();
-        store.upsert_messages(e_inbox, &[headers(9, 70)]).unwrap();
-        s.apply_event(&Event::FlagsUpdated { message: first, flags: Flags::default() });
-        assert_eq!(s.messages[0].folder_id, e_inbox);
-    }
-
-    /// A notice for Inbox mail too far down in All inboxes: it opens in its own Inbox.
-    #[test]
-    fn a_notice_too_far_down_in_all_inboxes_opens_in_its_own_inbox() {
-        let (store, _, inbox, _) = store_with_mail();
-        let busy: Vec<MessageHeaders> =
-            (100..100 + MESSAGE_PAGE * 12).map(|uid| headers(uid, 1_000_000 + uid as i64)).collect();
-        store.upsert_messages(inbox, &busy).unwrap();
-        let other = store.insert_account(&preset(Provider::Telenet, "you@telenet.be", "You")).unwrap();
-        let quiet = store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
-        let old: Vec<MessageHeaders> = (1..=MESSAGE_PAGE * 2).map(|uid| headers(uid, uid as i64 + 100)).collect();
-        store.upsert_messages(quiet, &old).unwrap();
-        let wanted = store.list_messages(quiet, 1, MESSAGE_PAGE + MESSAGE_PAGE / 2).unwrap().remove(0);
-        let mut s = MailState::new(store);
-        s.select_all_inboxes();
-        assert!(s.show_message(quiet, wanted.id));
-        assert!(!s.all_inboxes);
-        assert_eq!(s.selected_folder, Some(quiet));
-        assert_eq!(s.selected().map(|m| m.id), Some(wanted.id));
-    }
-
-    /// Alt+Up/Down from a folder in a closed account, without the All inboxes row.
-    #[test]
-    fn folder_keys_from_a_hidden_folder_with_one_account() {
-        let (store, acc, _, sent) = store_with_mail();
-        let mut s = MailState::new(store);
-        s.select_folder(sent);
-        s.toggle_account(acc);
-        assert!(!s.move_folder(-1), "nothing on screen to go to");
-        assert!(!s.move_folder(1));
-        assert_eq!(s.selected_folder, Some(sent));
-        s.toggle_account(acc);
-        assert!(s.move_folder(-1));
-        assert_ne!(s.selected_folder, Some(sent));
-    }
-
-    /// Search results keep the store's order (date, then row) when a row leaves the list.
-    #[test]
-    fn search_results_keep_their_order_when_a_row_leaves() {
-        let (store, _, inbox, sent) = store_with_mail();
-        // Same date in two folders; the higher uid gets the lower row id.
-        store.upsert_messages(sent, &[headers(9, 50)]).unwrap();
-        store.upsert_messages(inbox, &[headers(3, 50), headers(4, 60)]).unwrap();
-        let mut s = MailState::new(store.clone());
-        s.set_search("s");
-        let wanted: Vec<MessageId> = store.search("s", 50).unwrap().iter().map(|m| m.id).collect();
-        let shown: Vec<MessageId> = s.messages.iter().map(|m| m.id).collect();
-        assert_eq!(shown, wanted);
-        s.select_message(0);
-        s.take_out(&[wanted[0]]);
-        // What opening or closing a conversation does too.
-        s.rearrange(None);
-        let after: Vec<MessageId> = s.messages.iter().map(|m| m.id).collect();
-        assert_eq!(after, wanted[1..]);
-    }
-
-    /// A notice for mail that a sync moved since: it opens where the mail is now.
-    #[test]
-    fn a_notice_follows_mail_that_moved() {
-        let (store, _, inbox, sent) = store_with_mail();
-        store.upsert_messages(sent, &[headers(7, 5)]).unwrap();
-        let mut s = MailState::new(store.clone());
-        let moved = store.list_messages(sent, 1, 0).unwrap().remove(0);
-        assert!(s.show_message(inbox, moved.id), "the notice still names the Inbox");
-        assert_eq!(s.selected_folder, Some(sent));
-        assert_eq!(s.selected().map(|m| m.id), Some(moved.id));
-        // Deleted elsewhere and now in Trash: not opened there, the status says why.
-        let trash = store.upsert_folder(s.accounts[0].account.id, "Trash", Some("/"), Some(FolderRole::Trash)).unwrap();
-        store.upsert_messages(trash, &[headers(8, 6)]).unwrap();
-        s.reload();
-        let binned = store.list_messages(trash, 1, 0).unwrap().remove(0);
-        assert!(!s.show_message(inbox, binned.id));
-        assert_eq!(s.selected_folder, Some(sent));
-        assert_eq!(s.status, Status::Ok("That mail was moved or deleted".into()));
-        // A move on the server: the row is deleted and the mail is new elsewhere. The notice's
-        // folder opens, as before, and the status says why nothing is selected.
-        assert!(!s.show_message(inbox, MessageId(99_999)));
-        assert_eq!(s.selected_folder, Some(inbox));
-        assert_eq!(s.status, Status::Ok("That mail was moved or deleted".into()));
-    }
-
-    /// Two accounts with the same sender name: All inboxes tells them apart by address.
-    #[test]
-    fn accounts_with_the_same_name_are_told_apart_by_address() {
-        let (store, _, inbox, _) = store_with_mail();
-        let other = store.insert_account(&preset(Provider::Telenet, "work@telenet.be", "Me")).unwrap();
-        let work = store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
-        let s = MailState::new(store);
-        assert_eq!(s.account_name_of(inbox).as_deref(), Some("me@telenet.be"));
-        assert_eq!(s.account_name_of(work).as_deref(), Some("work@telenet.be"));
     }
 
     fn store_with_many(count: u32) -> (Store, FolderId, FolderId) {
@@ -2663,7 +2268,7 @@ mod tests {
         s.apply_event(&Event::FlagsChanged { changed: 0, error: Some("offline".into()) });
         assert_eq!(s.total_unread(), 5);
         assert!(matches!(&s.status, Status::Error(m) if m.contains("offline")));
-        store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })]).unwrap();
+        store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })], i64::MAX).unwrap();
         s.apply_event(&Event::FlagsChanged { changed: 1, error: None });
         assert_eq!(s.total_unread(), 4);
         assert_eq!(s.status, Status::Ok("Changed 1 message".into()));
@@ -2788,6 +2393,26 @@ mod tests {
         assert!(matches!(&s.status, Status::Error(m) if m.contains("bad password")));
         s.apply_event(&Event::SyncFinished { account: acc, report: SyncReport::default() });
         assert!(!s.accounts[0].needs_sign_in);
+    }
+
+    /// Architecture review: an error that came while another account was still
+    /// syncing was replaced by "Syncing 1 account(s)" in the same call, unseen.
+    #[test]
+    fn a_problem_stays_visible_while_another_account_syncs_and_is_kept_in_the_list() {
+        let (store, acc, _, _) = store_with_mail();
+        let other = store.insert_account(&preset(Provider::Custom, "two@example.com", "Two")).unwrap();
+        let mut s = MailState::new(store);
+        s.apply_event(&Event::SyncStarted { account: acc });
+        s.apply_event(&Event::SyncStarted { account: other });
+        s.apply_event(&Event::SyncFailed { account: other, error: "server said no".into(), needs_sign_in: false });
+        assert!(matches!(&s.status, Status::Error(m) if m.contains("server said no")), "{:?}", s.status);
+        assert_eq!(s.syncing_accounts(), 1, "the bar still says one account syncs");
+        assert_eq!(s.notices.len(), 1);
+        s.apply_event(&Event::SyncStarted { account: other });
+        assert!(matches!(&s.status, Status::Error(_)), "a sync starting does not hide it");
+        s.apply_event(&Event::SyncFinished { account: acc, report: SyncReport::default() });
+        assert_eq!(s.notices.iter().next().unwrap().text, "two@example.com: server said no");
+        assert_eq!(s.notices.len(), 1, "noted once");
     }
 
     #[test]
@@ -3640,6 +3265,32 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
 
     fn subjects(s: &MailState) -> Vec<(&str, i64)> {
         s.messages.iter().map(|m| (m.subject.as_str(), m.date)).collect()
+    }
+
+    /// Review finding: N also finds unread mail folded inside a closed conversation.
+    #[test]
+    fn n_finds_unread_mail_inside_a_closed_conversation() {
+        let (store, _, _) = store_with_conversation();
+        let mut s = MailState::new(store);
+        for m in s.messages.iter_mut() {
+            m.flags.seen = true;
+        }
+        for rest in s.folded.values_mut() {
+            for m in rest.iter_mut() {
+                m.flags.seen = m.subject != "Plan";
+            }
+        }
+        s.select_message(2);
+        let plan = s.select_next_unread().expect("the unread mail inside is found");
+        assert_eq!(s.messages[plan].subject, "Plan", "the conversation opened at its unread mail");
+        assert_eq!(s.thread_row(0), ThreadRow::Lead { count: 3, unread: 0, open: true, flagged: false, files: false });
+        assert_eq!(s.select_next_unread(), None, "nothing else is unread");
+
+        // Selected while closed: N opens that one, too.
+        s.set_thread_open(0, false);
+        s.select_message(0);
+        let plan = s.select_next_unread().unwrap();
+        assert_eq!(s.messages[plan].subject, "Plan");
     }
 
     /// Review: "Conversation view. Today: every mail is its own row."
