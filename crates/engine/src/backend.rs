@@ -45,6 +45,8 @@ pub trait MailSession: Send {
     async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, EngineError>;
     async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<MessageHeaders>, EngineError>;
     async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, EngineError>;
+    /// Flags of the mail in the open folder that changed after the change counter `modseq`.
+    async fn fetch_flags_changed_since(&mut self, modseq: u64) -> Result<Vec<(u32, Flags)>, EngineError>;
     /// Open a folder read-write.
     async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError>;
     /// Open a folder for reading unless it is open already. Only `uid_validity`
@@ -70,7 +72,11 @@ pub trait MailSession: Send {
     async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), EngineError>;
     /// Delete a folder for good, with the mail still in it. It must not be the selected one.
     async fn delete_folder(&mut self, path: &str) -> Result<(), EngineError>;
+    /// Is the connection still there? A failed folder on a live connection needs no new login.
+    async fn is_alive(&mut self) -> bool;
     async fn can_idle(&mut self) -> Result<bool, EngineError>;
+    /// Is the connection still there? (IMAP NOOP.) Used before reusing a kept connection.
+    async fn noop(&mut self) -> Result<(), EngineError>;
     /// Wait until something changes in the open folder, for at most `max`.
     /// Gives the session back with `true` when the server reported a change.
     /// An error means the connection is gone.
@@ -154,6 +160,9 @@ impl MailSession for ImapConnection {
     async fn open_read(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
         Ok(ImapConnection::open_read(self, path).await?)
     }
+    async fn noop(&mut self) -> Result<(), EngineError> {
+        Ok(ImapConnection::noop(self).await?)
+    }
     async fn open_write(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
         Ok(ImapConnection::open_write(self, path).await?)
     }
@@ -168,6 +177,13 @@ impl MailSession for ImapConnection {
     }
     async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, EngineError> {
         Ok(ImapConnection::fetch_flags(self, uids).await?)
+    }
+    async fn fetch_flags_changed_since(&mut self, modseq: u64) -> Result<Vec<(u32, Flags)>, EngineError> {
+        // A server that does not know this question says BAD. Here that is an answer, and
+        // nothing against the connection: the caller reads the folder in full on it.
+        ImapConnection::fetch_flags_changed_since(self, modseq)
+            .await
+            .map_err(|e| if e.not_understood() { EngineError::Server(e.to_string()) } else { e.into() })
     }
     async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
         Ok(ImapConnection::select(self, path).await?)
@@ -195,6 +211,9 @@ impl MailSession for ImapConnection {
     }
     async fn delete_folder(&mut self, path: &str) -> Result<(), EngineError> {
         Ok(ImapConnection::delete_folder(self, path).await?)
+    }
+    async fn is_alive(&mut self) -> bool {
+        ImapConnection::is_alive(self).await
     }
     async fn can_idle(&mut self) -> Result<bool, EngineError> {
         Ok(ImapConnection::can_idle(self).await?)

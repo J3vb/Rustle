@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
+use crate::columns::ListColumns;
 use crate::sidebar::{Collapsed, Order};
 use crate::window_place::WindowPlace;
 
@@ -27,6 +28,8 @@ pub struct Layout {
     pub collapsed: Collapsed,
     /// Your own order of the folder list.
     pub order: Order,
+    /// The columns of the mail list.
+    pub columns: ListColumns,
     /// Where the main window was, and its size.
     pub window: Option<WindowPlace>,
     /// The folder that was open, so it opens again at the next start.
@@ -49,6 +52,7 @@ impl Default for Layout {
             show_activity: false,
             collapsed: Collapsed::default(),
             order: Order::default(),
+            columns: ListColumns::default(),
             window: None,
             last_folder: None,
         }

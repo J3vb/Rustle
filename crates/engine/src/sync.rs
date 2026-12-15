@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use rustle_accounts::CredentialSource;
 use rustle_domain::folder_label;
 use rustle_domain::{Account, NewMail};
+use rustle_protocol::RemoteFolderStatus;
 use rustle_storage::Store;
 use tracing::{Instrument, debug, info, info_span, warn};
 
@@ -56,12 +57,30 @@ pub struct SyncReport {
     pub flag_changes: usize,
     pub removed_messages: usize,
     pub folder_errors: Vec<(String, String)>,
+    /// Folders of a look at some folders that lost their connection: worth another try.
+    pub lost_folders: Vec<rustle_domain::FolderId>,
     pub duration: Duration,
     /// Unread mail that arrived in an Inbox since its last sync. Empty on a folder's first sync.
     pub new_mail: Vec<NewMail>,
+    /// The server did not understand a command for a folder (BAD): what it said. A
+    /// connection that keeps doing this is replaced.
+    pub not_understood: Option<String>,
 }
 
 impl SyncReport {
+    /// Add the numbers of another look at some folders.
+    pub(crate) fn merge(&mut self, r: SyncReport) {
+        self.folders += r.folders;
+        self.unchanged_folders += r.unchanged_folders;
+        self.new_messages += r.new_messages;
+        self.flag_changes += r.flag_changes;
+        self.removed_messages += r.removed_messages;
+        self.new_mail.extend(r.new_mail);
+        self.folder_errors.extend(r.folder_errors);
+        self.lost_folders.extend(r.lost_folders);
+        self.not_understood = self.not_understood.take().or(r.not_understood);
+    }
+
     /// Add one folder's numbers. Only an Inbox announces its new mail.
     fn add_folder(&mut self, folder: &rustle_domain::Folder, r: SyncReport) {
         self.folders += 1;
@@ -82,23 +101,56 @@ pub async fn sync_account(
     account: &Account,
     opts: &SyncOptions,
 ) -> Result<SyncReport, EngineError> {
+    let (result, session) = sync_account_kept(store, backend, creds, account, opts, None).await;
+    if let Some(s) = session {
+        s.logout().await;
+    }
+    result
+}
+
+/// How long a kept connection may take to say it is still there.
+const KEPT_CHECK: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Like [`sync_account`], on `kept` (the connection of the last sync) when it still
+/// works, so a timed sync does not log in again. Gives back the connection to keep
+/// for next time; `None` after a failed sync.
+pub async fn sync_account_kept(
+    store: &Store,
+    backend: &dyn MailBackend,
+    creds: &dyn CredentialSource,
+    account: &Account,
+    opts: &SyncOptions,
+    kept: Option<Box<dyn MailSession>>,
+) -> (Result<SyncReport, EngineError>, Option<Box<dyn MailSession>>) {
     let span = info_span!("sync", account = account.id.0, email = %account.config.email);
     async move {
         let started = Instant::now();
-        let credentials = creds.credentials(account).await?;
-        let mut session = match backend.connect(account, &credentials).await {
-            Ok(s) => s,
-            Err(e) => {
-                if e.is_auth() {
-                    creds.invalidate(account.id);
+        let mut session = match reuse(kept).await {
+            Some(s) => s,
+            None => {
+                let credentials = match creds.credentials(account).await {
+                    Ok(c) => c,
+                    Err(e) => return (Err(e.into()), None),
+                };
+                match backend.connect(account, &credentials).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if e.is_auth() {
+                            creds.invalidate(account.id);
+                        }
+                        return (Err(e), None);
+                    }
                 }
-                return Err(e);
             }
         };
 
-        let result = sync_folders(store, session.as_mut(), account, opts).await;
-        session.logout().await;
-        let mut report = result?;
+        let mut report = match sync_folders(store, &mut session, backend, creds, account, opts).await {
+            Ok(r) => r,
+            Err(e) => {
+                session.logout().await;
+                return (Err(e), None);
+            }
+        };
         report.duration = started.elapsed();
         info!(
             folders = report.folders,
@@ -110,44 +162,82 @@ pub async fn sync_account(
             ms = report.duration.as_millis() as u64,
             "sync finished"
         );
-        Ok(report)
+        (Ok(report), Some(session))
     }
     .instrument(span)
     .await
 }
 
-/// Sync only the given folders, without listing folders first. Used after a
-/// move, delete or send, where only the folder that received mail changed.
-pub async fn sync_some_folders(
+/// The kept connection, if it still answers.
+async fn reuse(kept: Option<Box<dyn MailSession>>) -> Option<Box<dyn MailSession>> {
+    let mut s = kept?;
+    match tokio::time::timeout(KEPT_CHECK, s.noop()).await {
+        Ok(Ok(())) => {
+            debug!("reusing the kept connection");
+            Some(s)
+        }
+        Ok(Err(e)) => {
+            debug!(error = %e, "kept connection is gone, logging in again");
+            None
+        }
+        Err(_) => {
+            debug!("kept connection did not answer, logging in again");
+            None
+        }
+    }
+}
+
+/// New connections one sync may make after losing its own.
+const MAX_RECONNECTS_PER_SYNC: u32 = 3;
+
+/// Sync only the given folders, without listing folders first, over a connection that is
+/// already open (it stays open). Used after a move, delete or send, where only the folder
+/// that received mail changed.
+///
+/// A folder the server says no to goes in the report. An error is handed back only when
+/// a new connection could help (this one is gone) or the sign-in was refused.
+pub async fn sync_folders_on(
     store: &Store,
-    backend: &dyn MailBackend,
-    creds: &dyn CredentialSource,
-    account: &Account,
+    session: &mut dyn MailSession,
     folders: &[rustle_domain::FolderId],
     opts: &SyncOptions,
 ) -> Result<SyncReport, EngineError> {
-    let span = info_span!("sync_folders", account = account.id.0, count = folders.len());
-    async move {
-        let credentials = creds.credentials(account).await?;
-        let mut session = backend.connect(account, &credentials).await?;
-        let mut report = SyncReport::default();
-        for id in folders {
-            let folder = store.folder(*id)?;
-            let span = info_span!("folder", path = %folder_label(&folder.path));
-            match sync_folder(store, session.as_mut(), folder.id, &folder.path, opts).instrument(span).await {
-                Ok(r) => report.add_folder(&folder, r),
-                Err(e) => {
-                    warn!(folder = %folder_label(&folder.path), error = %e, "folder sync failed");
-                    report.folder_errors.push((folder.path.clone(), e.to_string()));
+    let mut report = SyncReport::default();
+    for id in folders {
+        let folder = match store.folder(*id) {
+            Ok(folder) => folder,
+            // Removed here in the meantime: nothing to read, and no reason for a new connection.
+            Err(e) => {
+                warn!(folder_id = id.0, error = %e, "folder to sync is not in the store");
+                report.folder_errors.push((format!("folder {}", id.0), e.to_string()));
+                continue;
+            }
+        };
+        let span = info_span!("folder", path = %folder_label(&folder.path));
+        match sync_folder(store, session, folder.id, &folder.path, opts).instrument(span).await {
+            Ok(r) => report.add_folder(&folder, r),
+            Err(e) if e.is_auth() || e.connection_lost() => return Err(e),
+            Err(e) => {
+                warn!(folder = %folder_label(&folder.path), error = %e, "folder sync failed");
+                // The server said no. Should the connection be gone all the same, say so.
+                let from_server = matches!(e, EngineError::Server(_) | EngineError::NotUnderstood(_));
+                if from_server && !session.is_alive().await {
+                    return Err(e.into_lost());
                 }
+                if let EngineError::NotUnderstood(text) = &e {
+                    report.not_understood.get_or_insert_with(|| text.clone());
+                }
+                report.folder_errors.push((folder.path.clone(), e.to_string()));
             }
         }
-        session.logout().await;
-        debug!(folders = report.folders, new = report.new_messages, "folder sync finished");
-        Ok(report)
     }
-    .instrument(span)
-    .await
+    debug!(
+        folders = report.folders,
+        new = report.new_messages,
+        errors = report.folder_errors.len(),
+        "folder sync finished"
+    );
+    Ok(report)
 }
 
 /// What one "load older mail" request did.
@@ -218,7 +308,9 @@ async fn older_batch(
 
 async fn sync_folders(
     store: &Store,
-    session: &mut dyn MailSession,
+    session: &mut Box<dyn MailSession>,
+    backend: &dyn MailBackend,
+    creds: &dyn CredentialSource,
     account: &Account,
     opts: &SyncOptions,
 ) -> Result<SyncReport, EngineError> {
@@ -237,20 +329,78 @@ async fn sync_folders(
     }
 
     let local_folders = store.list_folders(account.id)?;
+    // New connections this round, and whether the round ended before every folder was tried.
+    let (mut connected_again, mut gave_up) = (0, false);
+    let mut reached = 0;
     for rf in remote.iter().filter(|f| f.selectable) {
+        reached += 1;
         let Some(local) = local_folders.iter().find(|f| f.path == rf.path) else { continue };
         let span = info_span!("folder", path = %folder_label(&rf.path));
-        match sync_folder(store, session, local.id, &rf.path, opts).instrument(span).await {
-            Ok(r) => report.add_folder(local, r),
+        let error = match sync_folder(store, session.as_mut(), local.id, &rf.path, opts).instrument(span).await {
+            Ok(r) => {
+                report.add_folder(local, r);
+                continue;
+            }
             Err(e) if e.is_auth() => return Err(e),
+            Err(e) => e,
+        };
+        warn!(folder = %folder_label(&rf.path), %error, "folder sync failed, skipping");
+        report.folder_errors.push((rf.path.clone(), error.to_string()));
+        // Is the connection gone? A line can break without saying so, and a server can say
+        // BAD to one folder on a connection that is fine: ask. One that said itself that it
+        // is lost (cut off, or an answer read halfway) is not used again, whatever it
+        // answers now: the rest of the old answer may still be on the line.
+        if !error.connection_lost() && session.is_alive().await {
+            continue;
+        }
+        if reached == remote.iter().filter(|f| f.selectable).count() {
+            // That was the last folder: no new connection for nothing.
+            break;
+        }
+        // This connection is of no use any more: the other folders get a new one. A few
+        // folders that each break their connection must not turn into a run of logins:
+        // after some new connections the round ends with what was read (the caller still
+        // hears about new mail). A line that is down ends it sooner: connecting fails.
+        if connected_again == MAX_RECONNECTS_PER_SYNC {
+            warn!(connected_again, "the connection keeps getting lost, the rest waits for the next sync");
+            gave_up = true;
+            break;
+        }
+        let fresh = match creds.credentials(account).await {
+            Ok(credentials) => backend.connect(account, &credentials).await,
+            Err(e) => Err(e.into()),
+        };
+        match fresh {
+            Ok(fresh) => {
+                debug!("connected again for the other folders");
+                *session = fresh;
+                connected_again += 1;
+            }
+            Err(e) if e.is_auth() => {
+                creds.invalidate(account.id);
+                return Err(e);
+            }
             Err(e) => {
-                warn!(folder = %folder_label(&rf.path), error = %e, "folder sync failed, skipping");
-                report.folder_errors.push((rf.path.clone(), e.to_string()));
+                warn!(error = %e, "could not connect again, the rest waits for the next sync");
+                gave_up = true;
+                break;
+            }
+        }
+    }
+    if gave_up {
+        // The folders that were not reached are in the report too, not silently left out.
+        for rf in remote.iter().filter(|f| f.selectable).skip(reached) {
+            if local_folders.iter().any(|f| f.path == rf.path) {
+                report.folder_errors.push((rf.path.clone(), "not read: the connection was lost".into()));
             }
         }
     }
     Ok(report)
 }
+
+/// Up to this many stored messages, a server without a change counter is asked for all their
+/// flags in one go; above it, for the unread and the flagged ones only.
+const FLAGS_IN_ONE_QUESTION: usize = 500;
 
 pub(crate) async fn sync_folder(
     store: &Store,
@@ -287,14 +437,23 @@ pub(crate) async fn sync_folder(
     }
 
     let mark = status.mark().filter(|_| opts.skip_unchanged);
-    if !renumbered && mark.is_some() && store.sync_mark(folder)? == mark {
-        if status.highest_modseq.is_none() {
-            // No mail came or went, but this server cannot say whether flags
-            // changed. Ask which mail is unread and which is flagged.
+    let stored_mark = store.sync_mark(folder)?;
+    if !renumbered && mark.is_some() && stored_mark == mark {
+        if status.highest_modseq.is_none() && status.exists > 0 {
+            // No mail came or went, but this server cannot say whether flags changed.
+            // (An empty folder has no flags to ask for.)
             let keep_after = unix_now() - opts.local_flags_seconds;
-            let unseen = session.search_uids("UNSEEN").await?;
-            let flagged = session.search_uids("FLAGGED").await?;
-            report.flag_changes = store.apply_unseen_and_flagged(folder, &unseen, &flagged, keep_after)?;
+            let local = store.list_uids(folder)?;
+            report.flag_changes = if local.len() <= FLAGS_IN_ONE_QUESTION {
+                // One question instead of two: the flags of the mail stored here.
+                let flags = session.fetch_flags(&local).await?;
+                store.update_flags(folder, &flags, keep_after)?
+            } else {
+                // A big folder: ask only which mail is unread and which is flagged.
+                let unseen = session.search_uids("UNSEEN").await?;
+                let flagged = session.search_uids("FLAGGED").await?;
+                store.apply_unseen_and_flagged(folder, &unseen, &flagged, keep_after)?
+            };
             if store.flags_changed_here_after(folder, keep_after)? {
                 // A flag kept from a change made here: the next sync must look again.
                 store.set_sync_mark(folder, None)?;
@@ -306,6 +465,51 @@ pub(crate) async fn sync_folder(
         report.unchanged_folders = 1;
         debug!(flags = report.flag_changes, "folder unchanged on the server, skipped");
         return Ok(report);
+    }
+
+    // Same mail as last time, only the server's change counter moved: flags are all that can
+    // differ. Gmail counts changes for the whole account, so one mail read anywhere moves the
+    // counter of every folder; asking "what changed since" is then one short question a folder.
+    let since = match (&stored_mark, &mark) {
+        (Some(old), Some(new)) if !renumbered => RemoteFolderStatus::only_flags_since(old, new),
+        _ => None,
+    };
+    if let Some(since) = since.filter(|_| status.exists == 0) {
+        // No mail in the folder, so no flags either: nothing to ask.
+        store.set_sync_mark(
+            folder,
+            mark.as_deref().filter(|_| store.sync_mark(folder).is_ok_and(|m| m == stored_mark)),
+        )?;
+        store.mark_folder_synced(folder)?;
+        report.unchanged_folders = 1;
+        debug!(since, "empty folder, only the change counter moved");
+        return Ok(report);
+    }
+    if let Some(since) = since {
+        match session.fetch_flags_changed_since(since).await {
+            Ok(flags) => {
+                // A change made here while the server was asked (a delete, a flag) took the
+                // mark away, so the next sync checks that it arrived. Then it stays away:
+                // the server's answer is from before that change.
+                // The same goes for a flag changed here a moment ago, which is kept.
+                let keep_after = unix_now() - opts.local_flags_seconds;
+                let untouched =
+                    store.sync_mark(folder)? == stored_mark && !store.flags_changed_here_after(folder, keep_after)?;
+                report.flag_changes = store.update_flags(folder, &flags, keep_after)?;
+                store.set_sync_mark(folder, mark.as_deref().filter(|_| untouched))?;
+                store.mark_folder_synced(folder)?;
+                report.unchanged_folders = usize::from(report.flag_changes == 0);
+                debug!(flags = report.flag_changes, "only flags could have changed, asked for those");
+                return Ok(report);
+            }
+            Err(e) if e.is_auth() => return Err(e),
+            Err(e) if e.connection_lost() => {
+                // Without a mark the next look reads the folder in full, whatever broke here.
+                store.set_sync_mark(folder, None)?;
+                return Err(e);
+            }
+            Err(e) => debug!(error = %e, "server did not answer what changed; reading the whole folder"),
+        }
     }
 
     let server_uids = session.all_uids().await?;

@@ -8,6 +8,9 @@ use html2text::config::ImageRenderMode;
 use mail_parser::{Message, MessageParser, MessagePart, PartKind};
 use rustle_domain::{AttachmentInfo, BodyImage, BodyLine, MessageBody, OutgoingAttachment, Span};
 
+mod file;
+pub use file::{eml_as_text, shown_name};
+
 /// Wide enough that html2text never wraps: the reading pane wraps to its own width.
 const NO_WRAP: usize = 4000;
 
@@ -607,6 +610,15 @@ pub fn thread_info(raw: &[u8]) -> ThreadInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mail_file_reads_as_text() {
+        let text = eml_as_text(MULTI);
+        assert!(text.starts_with("From: a@b.c\nSubject: pics\nAttachments: dragon.jpg\n\n"), "{text}");
+        assert!(text.ends_with("HTML version"), "{text}");
+        assert_eq!(eml_as_text(b""), "This file is not a mail Rustle can read.");
+        assert_eq!(shown_name("invoice\u{202E}fdp.exe\r\n"), "invoicefdp.exe");
+    }
 
     const PLAIN: &[u8] = b"From: a@b.c\r\nSubject: hi\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHallo,\r\n\r\n\r\n\r\nTot zaterdag!\r\n";
 
