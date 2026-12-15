@@ -1056,19 +1056,6 @@ impl MailView {
             cx.notify();
             return;
         };
-        // Mail sent to one of the account's other addresses is answered from that address.
-        let to_alias = message.as_ref().and_then(|m| {
-            senders
-                .iter()
-                .find(|s| {
-                    s.account == account && s.alias && m.to.iter().any(|a| a.email.eq_ignore_ascii_case(&s.email))
-                })
-                .map(|s| s.email.clone())
-        });
-        let me = to_alias
-            .clone()
-            .or_else(|| senders.iter().find(|s| s.account == account).map(|s| s.email.clone()))
-            .unwrap_or_default();
         let raw = message.as_ref().and_then(|m| self.state.store().get_body(m.id).ok().flatten());
         let (text, names) = match &raw {
             Some(r) => {
@@ -1078,7 +1065,17 @@ impl MailView {
             None => (String::new(), Vec::new()),
         };
         let thread = raw.as_deref().map(rustle_protocol::mime::thread_info).unwrap_or_default();
-        let mut seed = seed(kind, message.as_ref(), &text, &thread, names, &me);
+        // Mail sent to one of the account's other addresses (in To or Cc) is answered from that address.
+        let to_alias = message.as_ref().and_then(|m| {
+            let got = |e: &str| {
+                m.to.iter().any(|a| a.email.eq_ignore_ascii_case(e))
+                    || thread.cc.iter().any(|c| crate::compose_logic::email_of(c).eq_ignore_ascii_case(e))
+            };
+            senders.iter().find(|s| s.account == account && s.alias && got(&s.email)).map(|s| s.email.clone())
+        });
+        // All of the account's addresses stay out of reply-all.
+        let mine: Vec<&str> = senders.iter().filter(|s| s.account == account).map(|s| s.email.as_str()).collect();
+        let mut seed = seed(kind, message.as_ref(), &text, &thread, names, &mine);
         if let Some(to) = to {
             seed.to = to;
         }
