@@ -13,6 +13,9 @@ pub struct EngineLink {
     events: Receiver<Event>,
     #[cfg(test)]
     sent: Option<std::sync::Arc<std::sync::Mutex<Vec<Command>>>>,
+    /// Tests: the engine takes no command, as when it has stopped.
+    #[cfg(test)]
+    refuse: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl EngineLink {
@@ -23,19 +26,33 @@ impl EngineLink {
             events,
             #[cfg(test)]
             sent: None,
+            #[cfg(test)]
+            refuse: Default::default(),
         }
     }
 
     pub fn send(&self, cmd: Command) {
+        self.offer(cmd);
+    }
+
+    /// Like [`Self::send`], and says if the engine took the command.
+    pub fn offer(&self, cmd: Command) -> bool {
         #[cfg(test)]
         if let Some(sent) = &self.sent {
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
             sent.lock().unwrap().push(cmd.clone());
         }
-        if let Some(h) = &self.handle {
-            match h.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                Some(engine) => engine.send(cmd),
-                None => tracing::debug!("engine is stopped; command dropped"),
-            }
+        match &self.handle {
+            Some(h) => match h.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                Some(engine) => engine.offer(cmd),
+                None => {
+                    tracing::debug!("engine is stopped; command dropped");
+                    false
+                }
+            },
+            None => true,
         }
     }
 
@@ -80,6 +97,8 @@ impl EngineLink {
             events: never,
             #[cfg(test)]
             sent: self.sent.clone(),
+            #[cfg(test)]
+            refuse: self.refuse.clone(),
         }
     }
 }
@@ -101,6 +120,8 @@ pub fn wait_for_stopping_engines() {
 pub struct Recorder {
     pub events: async_channel::Sender<Event>,
     pub sent: std::sync::Arc<std::sync::Mutex<Vec<Command>>>,
+    /// Set: the engine takes no command, as when it has stopped.
+    pub refuse: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(test)]
@@ -116,7 +137,11 @@ impl EngineLink {
     pub fn recording() -> (Self, Recorder) {
         let (tx, rx) = async_channel::unbounded();
         let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        (Self { handle: None, events: rx, sent: Some(sent.clone()) }, Recorder { events: tx, sent })
+        let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (
+            Self { handle: None, events: rx, sent: Some(sent.clone()), refuse: refuse.clone() },
+            Recorder { events: tx, sent, refuse },
+        )
     }
 }
 

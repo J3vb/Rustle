@@ -22,6 +22,9 @@ use crate::backend::MailBackend;
 use crate::setup::AccountSetup;
 use crate::sync::{SyncOptions, SyncReport, sync_account_kept};
 
+#[path = "runtime/closing.rs"]
+mod closing;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     SyncAll,
@@ -356,9 +359,17 @@ pub struct EngineHandle {
 
 impl EngineHandle {
     pub fn send(&self, cmd: Command) {
-        if self.commands.try_send(cmd).is_err() {
+        self.offer(cmd);
+    }
+
+    /// Like [`Self::send`], and says if the engine took the command. `false`: it was
+    /// dropped (the engine stopped or is swamped).
+    pub fn offer(&self, cmd: Command) -> bool {
+        let taken = self.commands.try_send(cmd).is_ok();
+        if !taken {
             warn!("engine is not running; command dropped");
         }
+        taken
     }
 
     /// Stop the engine and wait for it to finish.
@@ -392,6 +403,9 @@ pub struct Engine {
     pub(crate) outbox_wake: tokio::sync::Notify,
     /// Held while a message is being sent, so closing the program can wait for it.
     pub(crate) outbox_busy: tokio::sync::Mutex<()>,
+    /// Read-held while a move or delete is at the mail server, so closing the program can
+    /// wait for it: cut off, the mail is gone here and comes back at the next sync.
+    relocating: Arc<tokio::sync::RwLock<()>>,
     /// The engine is closing: the outbox starts nothing new.
     pub(crate) stopping: std::sync::atomic::AtomicBool,
     /// When each Outlook account's calendars were last read in full, see [`outlook_calendar_due`].
@@ -435,6 +449,7 @@ impl Engine {
                     pool,
                     outbox_wake: tokio::sync::Notify::new(),
                     outbox_busy: tokio::sync::Mutex::new(()),
+                    relocating: Arc::new(tokio::sync::RwLock::new(())),
                     stopping: std::sync::atomic::AtomicBool::new(false),
                     outlook_calendar_at: Mutex::new(HashMap::new()),
                     watchers: Mutex::new(HashMap::new()),
@@ -503,34 +518,7 @@ impl Engine {
             debug!(cmd = %cmd.summary(), "engine command");
             match cmd {
                 Command::Shutdown => {
-                    // A message that is going out right now gets time to finish:
-                    // cut off, it would wait for the user at the next start.
-                    self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
-                    let until = tokio::time::Instant::now() + self.cfg.outbox.finish_on_close;
-                    if tokio::time::timeout_at(until, self.outbox_busy.lock()).await.is_err() {
-                        warn!("closing while a message is still being sent");
-                    }
-                    while busy.try_join_next().is_some() {}
-                    if !busy.is_empty() {
-                        info!(running = busy.len(), "letting running actions finish before closing");
-                        let all_done = async { while busy.join_next().await.is_some() {} };
-                        if tokio::time::timeout_at(until, all_done).await.is_err() {
-                            warn!(cut_off = busy.len(), "closing while actions are still running");
-                            busy.abort_all();
-                        }
-                    }
-                    outbox.abort();
-                    for (_, watch) in self.watchers.lock().unwrap().drain() {
-                        watch.abort();
-                    }
-                    // Indexing sees `stopping` between two mails.
-                    if indexing.await.is_err() {
-                        warn!("search indexing ended with a panic");
-                    }
-                    // Saying goodbye to a server that is gone (after sleep) would wait for the network timeout.
-                    if tokio::time::timeout(CLOSE_TIMEOUT, self.pool.close_all()).await.is_err() {
-                        warn!("servers did not answer the goodbye in time; closing anyway");
-                    }
+                    self.close(busy, outbox, indexing).await;
                     break;
                 }
                 Command::SyncAll => match self.cfg.store.list_accounts() {
@@ -650,8 +638,10 @@ impl Engine {
                 Command::Move { messages, to } => {
                     let account = self.cfg.store.folder(to).map(|f| f.account_id).ok();
                     let me = self.clone();
+                    let moving = self.relocating.clone().read_owned().await;
                     busy.spawn(async move {
                         let result = me.pool.move_messages(&messages, to).await;
+                        drop(moving);
                         me.after_relocate(account, messages.len(), vec![to], result).await;
                     });
                 }
@@ -663,8 +653,10 @@ impl Engine {
                         .and_then(|a| self.folder_with_role(a, FolderRole::Trash))
                         .filter(|t| from.as_ref().is_none_or(|l| l.folder != *t));
                     let me = self.clone();
+                    let moving = self.relocating.clone().read_owned().await;
                     busy.spawn(async move {
                         let result = me.pool.delete_messages(&messages).await;
+                        drop(moving);
                         me.after_relocate(account, messages.len(), trash.into_iter().collect(), result).await;
                     });
                 }

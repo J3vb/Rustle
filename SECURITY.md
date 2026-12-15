@@ -22,6 +22,11 @@ Rustle is in early alpha. Only the latest `main` gets fixes.
 - `layout.json` in the config folder (panel widths, folder order, folded folders) is not encrypted yet and holds account addresses and folder names.
 - Answers from servers have a size limit: 20 MB per calendar, contacts or Graph answer, 100 MB per mail.
 
+## Code Rustle is built from
+
+- Every crate it uses is checked each day and on each change (`cargo deny`, rules in `deny.toml`): known security holes, licences, and only crates.io as a source.
+- Accepted advisories are listed in `deny.toml` with the reason. Today: `chrono` and `chrono-tz` are unmaintained (no known security hole); moving off them is planned.
+
 ## What the encryption protects, and what not
 
 - Protects: a stolen or lost PC, a copied Rustle folder, a backup of it, and (with an unlock password) someone who signs in to your Windows account while Rustle is closed or locked.
