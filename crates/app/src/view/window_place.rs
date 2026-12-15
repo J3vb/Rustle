@@ -33,11 +33,10 @@ impl MailView {
 
     /// Write the layout now when something changed since the last save.
     pub fn save_layout_now(&mut self) {
-        let before = self.last_folder.clone();
-        if self.note_open_folder() && !self.save_folder_list() {
-            // Not saved: the next tick tries again.
-            self.last_folder = before;
+        if self.note_open_folder() {
+            self.folder_list_changed();
         }
+        self.save_folder_list();
         if self.layout_dirty {
             self.layout_dirty = false;
             if let Some(path) = &self.layout_file.0 {

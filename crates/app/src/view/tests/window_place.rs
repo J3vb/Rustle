@@ -56,7 +56,7 @@ fn a_folder_that_is_gone_leaves_the_inbox_open(cx: &mut TestAppContext) {
         last_folder: Some(FolderKey { account: "me@example.com".into(), path: "Old projects".into() }),
         ..FolderPrefs::default()
     };
-    prefs.save(&store);
+    prefs.save(&store).unwrap();
     let (view, _rec, cx) = open_with_layout(cx, store, LayoutFile(Some(file)));
     view.update(cx, |v, _| v.open_last_folder());
     assert_eq!(open_path(&view, cx).as_deref(), Some("INBOX"));
@@ -82,6 +82,25 @@ fn without_a_layout_file_no_folder_is_written_down(cx: &mut TestAppContext) {
     view.update(cx, |v, _| v.note_open_folder());
     view.read_with(cx, |v, _| assert!(v.last_folder.is_none()));
     assert_eq!(saved_folder_list(&view, cx), FolderPrefs::default());
+}
+
+/// Review, Dec 2026: a save that failed once was never tried again.
+#[gpui::test]
+fn a_folder_list_save_that_failed_is_tried_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("layout.json");
+    let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file)));
+    // Far too big for the store: the save fails.
+    let huge = "x".repeat(rustle_storage::UI_STATE_MAX);
+    view.update(cx, |v, _| _ = v.state.collapsed.folders.insert(huge.clone()));
+    click(cx, "folder-toggle-INBOX");
+    assert!(!saved_folder_list(&view, cx).collapsed.folder_closed("me@example.com", "INBOX"), "not saved");
+    // Once it fits again, the timer saves it without another click.
+    view.update(cx, |v, _| {
+        v.state.collapsed.folders.remove(&huge);
+        v.save_layout_now();
+    });
+    assert!(saved_folder_list(&view, cx).collapsed.folder_closed("me@example.com", "INBOX"));
 }
 
 #[gpui::test]

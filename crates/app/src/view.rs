@@ -364,6 +364,7 @@ pub struct MailView {
     layout_dirty: bool,
     /// The folder that was open last time (kept in the store with the folder list, `folder_prefs.rs`).
     last_folder: Option<FolderKey>,
+    folder_list_save: sidebar::FolderListSave,
     list_scroll: UniformListScrollHandle,
     focus: FocusHandle,
     form: Option<Entity<AccountForm>>,
@@ -574,6 +575,7 @@ impl MailView {
             list_fit: columns::Fit::default(),
             layout_dirty: false,
             last_folder,
+            folder_list_save: Default::default(),
             list_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             form: None,
@@ -4709,7 +4711,7 @@ mod tests {
         let mut prefs = FolderPrefs::default();
         prefs.collapsed.toggle_folder("me@example.com", "INBOX");
         prefs.collapsed.toggle_account("work@example.com");
-        prefs.save(&store);
+        prefs.save(&store).unwrap();
 
         let (_view, _rec, cx) = open_with_layout(cx, store, LayoutFile(Some(file)));
         assert_eq!(
@@ -4795,7 +4797,7 @@ mod tests {
         let store = store_with_folder_tree();
         let mut prefs = FolderPrefs::default();
         prefs.order.folders.insert("me@example.com\n".into(), vec!["Sent".into(), "Trash".into(), "INBOX".into()]);
-        prefs.save(&store);
+        prefs.save(&store).unwrap();
         let (view, _rec, cx) = open_with_layout(cx, store, LayoutFile(Some(file)));
         assert_eq!(folder_paths(&view, cx), ["Sent", "Trash", "INBOX", "INBOX/Jobs", "INBOX/Jobs/Old"]);
 
@@ -4880,7 +4882,7 @@ mod tests {
         let store = store_with_folder_tree();
         let mut prefs = FolderPrefs::default();
         prefs.order.accounts = vec!["work@example.com".into(), "me@example.com".into()];
-        prefs.save(&store);
+        prefs.save(&store).unwrap();
         let (view, _rec, cx) = open_with_layout(cx, store, LayoutFile(Some(file)));
         assert_eq!(account_names(&view, cx), ["Work mail", "Home"]);
         let selected = view
