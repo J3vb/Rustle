@@ -18,13 +18,15 @@ impl MailView {
     }
 
     fn search_box_text(&self, cx: &Context<Self>) -> String {
-        self.search.read(cx).text().split_whitespace().collect::<Vec<_>>().join(" ")
+        rustle_storage::saved_search_text(self.search.read(cx).text())
     }
 
-    /// The text in the search box is not saved yet.
+    /// The text in the search box is not saved yet (and not too long to keep).
     fn can_save_search(&self, cx: &Context<Self>) -> bool {
         let text = self.search_box_text(cx);
-        !text.is_empty() && !self.saved_searches.iter().any(|s| s.query.eq_ignore_ascii_case(&text))
+        !text.is_empty()
+            && text.len() <= rustle_storage::SAVED_SEARCH_MAX
+            && !self.saved_searches.iter().any(|s| s.query.eq_ignore_ascii_case(&text))
     }
 
     fn save_current_search(&mut self, cx: &mut Context<Self>) {
@@ -94,7 +96,7 @@ impl MailView {
             .child(div().px(px(6.)).pb(px(2.)).text_xs().text_color(Theme::muted()).child("Saved searches"));
         for (ix, s) in self.saved_searches.iter().enumerate() {
             let (id, query) = (s.id, s.query.clone());
-            let active = current.split_whitespace().collect::<Vec<_>>().join(" ").eq_ignore_ascii_case(&query);
+            let active = rustle_storage::saved_search_text(&current).eq_ignore_ascii_case(&query);
             col = col.child(
                 div()
                     .id(("saved-search", ix))

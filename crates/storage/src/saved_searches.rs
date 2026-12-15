@@ -3,7 +3,8 @@
 
 use crate::{Result, Store};
 
-/// Longest search text we keep; more is cut off when saving.
+/// Longest search text we keep. A longer one is not saved: cut off, it would search
+/// for something else.
 pub const SAVED_SEARCH_MAX: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,18 +23,17 @@ impl Store {
     }
 
     /// Save a search. The same text (any case) is kept once. Returns its id, or `None`
-    /// for an empty text.
+    /// for an empty text or one longer than [`SAVED_SEARCH_MAX`].
     pub fn save_search(&self, query: &str) -> Result<Option<i64>> {
-        let query: String = query.split_whitespace().collect::<Vec<_>>().join(" ");
-        let query = cut(&query, SAVED_SEARCH_MAX);
-        if query.is_empty() {
+        let query = saved_search_text(query);
+        if query.is_empty() || query.len() > SAVED_SEARCH_MAX {
             return Ok(None);
         }
         let id = self.conn().query_row(
             "INSERT INTO saved_searches (query) VALUES (?1)
              ON CONFLICT (query) DO UPDATE SET query = query
              RETURNING id",
-            [query],
+            [&query],
             |r| r.get(0),
         )?;
         Ok(Some(id))
@@ -44,16 +44,9 @@ impl Store {
     }
 }
 
-/// At most `max` bytes, cut at a character boundary.
-fn cut(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+/// The search text as it is saved: words with one space between them.
+pub fn saved_search_text(query: &str) -> String {
+    query.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -76,9 +69,7 @@ mod tests {
         assert!(store.delete_saved_search(b).unwrap());
         assert_eq!(store.list_saved_searches().unwrap().len(), 1);
 
-        let long = "é".repeat(150);
-        let id = store.save_search(&long).unwrap().unwrap();
-        let kept = store.list_saved_searches().unwrap().into_iter().find(|s| s.id == id).unwrap();
-        assert_eq!(kept.query.len(), SAVED_SEARCH_MAX, "cut at a character boundary");
+        assert_eq!(store.save_search(&"é".repeat(150)).unwrap(), None, "too long is not cut, it is not saved");
+        assert!(store.save_search(&"a".repeat(SAVED_SEARCH_MAX)).unwrap().is_some());
     }
 }

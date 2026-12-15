@@ -35,7 +35,7 @@ pub use flags::LOCAL_FLAGS_WIN;
 pub use invites::InviteAnswer;
 pub use migrations::MIGRATIONS;
 pub use outbox::INTERRUPTED as OUTBOX_INTERRUPTED;
-pub use saved_searches::{SAVED_SEARCH_MAX, SavedSearch};
+pub use saved_searches::{SAVED_SEARCH_MAX, SavedSearch, saved_search_text};
 pub use search::{SearchQuery, search_query};
 pub use templates::{TEMPLATE_BODY_MAX, TEMPLATE_NAME_MAX, Template};
 pub use vault::{DbKey, KeySlot, Lock, MemorySlot, Vault, VaultError};
