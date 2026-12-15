@@ -1,7 +1,7 @@
 //! The main window opens on the folder that was open, and its place is saved (see `view/window_place.rs`).
 
 use super::*;
-use crate::layout::FolderKey;
+use crate::folder_prefs::{FolderKey, FolderPrefs};
 use crate::window_place::WindowPlace;
 
 fn open_path(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Option<String> {
@@ -22,10 +22,20 @@ fn the_folder_that_was_open_opens_again_after_a_restart(cx: &mut TestAppContext)
     let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
     click(cx, "folder-Sent");
     assert_eq!(open_path(&view, cx).as_deref(), Some("Sent"));
-    let saved = saved_after_a_moment(&file, cx).last_folder;
+    click(cx, "folder-toggle-INBOX");
+    view.update(cx, |v, _| v.window_moved(Some(WindowPlace { x: 1.0, y: 2.0, w: 900.0, h: 600.0, maximized: false })));
+    saved_after_a_moment(&file, cx);
+    let saved = saved_folder_list(&view, cx).last_folder;
     assert_eq!(saved, Some(FolderKey { account: "me@example.com".into(), path: "Sent".into() }));
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("\"window\""), "the layout was written: {text}");
+    assert!(
+        !text.contains("example.com") && !text.contains("Sent") && !text.contains("INBOX"),
+        "names nothing: {text}"
+    );
 
-    let store = store_with_folder_tree();
+    // A restart: the same store, a new window.
+    let store = view.read_with(cx, |v, _| v.state.store().clone());
     let (link, _rec) = EngineLink::recording();
     let again = cx.update(|_, cx| {
         cx.new(|cx| {
@@ -41,12 +51,13 @@ fn the_folder_that_was_open_opens_again_after_a_restart(cx: &mut TestAppContext)
 fn a_folder_that_is_gone_leaves_the_inbox_open(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("layout.json");
-    let layout = Layout {
+    let store = store_with_folder_tree();
+    let prefs = FolderPrefs {
         last_folder: Some(FolderKey { account: "me@example.com".into(), path: "Old projects".into() }),
-        ..Layout::default()
+        ..FolderPrefs::default()
     };
-    layout.save(&file);
-    let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file)));
+    prefs.save(&store).unwrap();
+    let (view, _rec, cx) = open_with_layout(cx, store, LayoutFile(Some(file)));
     view.update(cx, |v, _| v.open_last_folder());
     assert_eq!(open_path(&view, cx).as_deref(), Some("INBOX"));
 }
@@ -69,7 +80,30 @@ fn without_a_layout_file_no_folder_is_written_down(cx: &mut TestAppContext) {
     let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(None));
     click(cx, "folder-Sent");
     view.update(cx, |v, _| v.note_open_folder());
-    view.read_with(cx, |v, _| assert!(v.layout.last_folder.is_none()));
+    view.read_with(cx, |v, _| assert!(v.last_folder.is_none()));
+    assert_eq!(saved_folder_list(&view, cx), FolderPrefs::default());
+}
+
+/// Review, Dec 2026: a save that failed once was never tried again.
+#[gpui::test]
+fn a_folder_list_save_that_failed_is_tried_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("layout.json");
+    let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file)));
+    // Far too big for the store: the save fails.
+    let huge = "x".repeat(rustle_storage::UI_STATE_MAX);
+    view.update(cx, |v, _| _ = v.state.collapsed.folders.insert(huge.clone()));
+    click(cx, "folder-toggle-INBOX");
+    assert!(!saved_folder_list(&view, cx).collapsed.folder_closed("me@example.com", "INBOX"), "not saved");
+    // The timer does not hammer the store with it...
+    view.update(cx, |v, _| v.save_layout_now());
+    assert!(!saved_folder_list(&view, cx).collapsed.folder_closed("me@example.com", "INBOX"));
+    // ...but once it fits again, closing the window saves it without another click.
+    view.update(cx, |v, _| {
+        v.state.collapsed.folders.remove(&huge);
+        v.save_before_closing();
+    });
+    assert!(saved_folder_list(&view, cx).collapsed.folder_closed("me@example.com", "INBOX"));
 }
 
 #[gpui::test]
@@ -79,5 +113,5 @@ fn closing_writes_down_a_change_the_timer_has_not_saved_yet(cx: &mut TestAppCont
     let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
     click(cx, "folder-Sent");
     view.update(cx, |v, _| v.save_layout_now());
-    assert_eq!(Layout::load(&file).last_folder.map(|k| k.path).as_deref(), Some("Sent"));
+    assert_eq!(saved_folder_list(&view, cx).last_folder.map(|k| k.path).as_deref(), Some("Sent"));
 }

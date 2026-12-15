@@ -10,6 +10,7 @@ use rustle_domain::{AccountId, FolderId, FolderRole};
 use super::{DraggedMessage, MailView, MenuAbout};
 use crate::account_form::Mode;
 use crate::compose_logic::ComposeKind;
+use crate::folder_prefs::FolderPrefs;
 use crate::icons::{Icon, chevron, icon};
 use crate::sidebar::{account_counts, folder_lines};
 use crate::theme::{Theme, scaled};
@@ -104,15 +105,56 @@ fn counts(name: String, unread: u32, total: u32) -> gpui::Div {
         .child(div().text_color(Theme::muted()).child(if total == 0 { "–".to_string() } else { total.to_string() }))
 }
 
+/// Whether the folder list's arrangement still has to reach the store.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FolderListSave {
+    #[default]
+    Saved,
+    Unsaved,
+    /// Like `Unsaved`, and the last try failed (already in the log). Tried again
+    /// at the next change and before quitting, not on every tick.
+    Failing,
+    /// The store could not be read at start: never overwrite what it holds.
+    Never,
+}
+
 impl MailView {
     /// Write down what is closed and the chosen order, so it is the same after a restart.
     pub(super) fn remember_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.layout.collapsed = self.state.collapsed.clone();
-        self.layout.order = self.state.order.clone();
-        if let Some(path) = &self.layout_file.0 {
-            self.layout.save(path);
-        }
+        self.folder_list_changed();
+        self.save_folder_list();
         cx.notify();
+    }
+
+    pub(super) fn folder_list_changed(&mut self) {
+        if self.folder_list_save == FolderListSave::Saved {
+            self.folder_list_save = FolderListSave::Unsaved;
+        }
+    }
+
+    /// Save the folder list's arrangement in the store when it changed. Not without a
+    /// layout file (demo mode, tests, the windows that show one mail): those remember
+    /// nothing. A failed save is logged once.
+    pub(super) fn save_folder_list(&mut self) {
+        if matches!(self.folder_list_save, FolderListSave::Saved | FolderListSave::Never)
+            || self.layout_file.0.is_none()
+        {
+            return;
+        }
+        let prefs = FolderPrefs {
+            collapsed: self.state.collapsed.clone(),
+            order: self.state.order.clone(),
+            last_folder: self.last_folder.clone(),
+        };
+        match prefs.save(self.state.store()) {
+            Ok(()) => self.folder_list_save = FolderListSave::Saved,
+            Err(e) => {
+                if self.folder_list_save != FolderListSave::Failing {
+                    tracing::warn!(error = %e, "could not save the folder list arrangement, trying again");
+                }
+                self.folder_list_save = FolderListSave::Failing;
+            }
+        }
     }
 
     fn toggle_account(&mut self, account: AccountId, cx: &mut Context<Self>) {

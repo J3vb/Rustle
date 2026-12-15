@@ -11,8 +11,8 @@ use gpui::{
 use crate::input::{Changed, TextInput};
 
 use crate::settings::{
-    Appearance, BUNDLED_FONTS, LineSpacing, MailLook, NoticeDetails, SYNC_CHOICES, SYSTEM_FONTS, Settings, TextSize,
-    sync_label,
+    Appearance, BUNDLED_FONTS, LOCK_CHOICES, LineSpacing, MailLook, NoticeDetails, SYNC_CHOICES, SYSTEM_FONTS,
+    Settings, TextSize, lock_label, sync_label,
 };
 use crate::theme::{Theme, scaled};
 
@@ -39,6 +39,8 @@ pub enum SettingsEvent {
     ForgetPictureSenders,
     /// Open the unlock password dialog.
     Password(crate::lock::PasswordAsk),
+    /// Lock Rustle now (only offered when an unlock password is set).
+    LockNow,
     /// Forget the order the user gave the folders.
     StandardFolderOrder,
     /// Forget the order the user gave the accounts.
@@ -510,6 +512,31 @@ impl Render for SettingsView {
             };
             entry(GROUPS[3], "Unlock password", help, chips)
         });
+        // Locking needs the password: without one the key opens by itself.
+        let away = (self.lock == Some(true)).then(|| {
+            let mut chips: Vec<_> = LOCK_CHOICES
+                .into_iter()
+                .map(|minutes| {
+                    chip(format!("lock-after-{minutes}"), lock_label(minutes), s.lock_after_minutes == minutes)
+                        .on_click(cx.listener(move |t, _, _, cx| t.change(|s| s.lock_after_minutes = minutes, cx)))
+                })
+                .collect();
+            chips.push(
+                chip("lock-with-windows".into(), "Also when Windows locks or sleeps", s.lock_with_windows)
+                    .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.lock_with_windows = !s.lock_with_windows, cx))),
+            );
+            chips.push(
+                chip("lock-now".into(), "Lock now", false)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::LockNow))),
+            );
+            entry(
+                GROUPS[3],
+                "Lock when away",
+                "After this long without keyboard or mouse, Rustle closes your mail and asks for the unlock \
+                 password again. While it is locked, no new mail comes in and calendar reminders do not show.",
+                chips,
+            )
+        });
 
         let sample = div()
             .debug_selector(|| "settings-sample".into())
@@ -609,6 +636,7 @@ impl Render for SettingsView {
         ];
         entries.extend(autostart);
         entries.extend(lock);
+        entries.extend(away);
         entries.extend([
             entry(
                 accounts,
