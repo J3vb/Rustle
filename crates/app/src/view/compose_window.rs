@@ -55,6 +55,48 @@ pub(super) struct Popped {
 }
 
 impl MailView {
+    /// What a message being written asks for, in the main window or in its own.
+    pub(super) fn compose_event(&mut self, from: &Entity<ComposeView>, ev: &ComposeEvent, cx: &mut Context<Self>) {
+        match ev {
+            ComposeEvent::Send(cmd) => {
+                // One at a time: the engine's answer does not say which message it is about.
+                // Also across windows: a reply in a one-mail window counts too.
+                let other_busy = sending_now(cx)
+                    || self
+                        .compose
+                        .iter()
+                        .chain(self.popped.iter().map(|p| &p.compose))
+                        .any(|c| c != from && c.read(cx).busy);
+                if other_busy {
+                    from.update(cx, |c, cx| {
+                        c.set_error("Another message is being sent. Press Send again in a moment.".into(), cx)
+                    });
+                    return;
+                }
+                set_sending(true, cx);
+                self.engine.send((**cmd).clone())
+            }
+            ComposeEvent::Close { kept } => {
+                if *kept {
+                    self.state.status =
+                        Status::Ok("Kept as a draft. The Drafts button at the top opens it again.".into());
+                }
+                self.close_compose_of(from, cx);
+            }
+            ComposeEvent::Discard => self.close_compose_of(from, cx),
+            ComposeEvent::DraftSaved => self.refresh_drafts(cx),
+            ComposeEvent::PopOut => self.pop_out_compose(cx),
+        }
+    }
+
+    pub(super) fn close_compose_of(&mut self, compose: &Entity<ComposeView>, cx: &mut Context<Self>) {
+        if self.compose.as_ref() == Some(compose) {
+            self.close_compose(cx);
+        } else {
+            self.close_popped(compose, cx);
+        }
+    }
+
     /// Move the message being written to a window of its own.
     pub(super) fn pop_out_compose(&mut self, cx: &mut Context<Self>) {
         let Some(compose) = self.compose.take() else { return };

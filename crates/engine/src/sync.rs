@@ -82,23 +82,56 @@ pub async fn sync_account(
     account: &Account,
     opts: &SyncOptions,
 ) -> Result<SyncReport, EngineError> {
+    let (result, session) = sync_account_kept(store, backend, creds, account, opts, None).await;
+    if let Some(s) = session {
+        s.logout().await;
+    }
+    result
+}
+
+/// How long a kept connection may take to say it is still there.
+const KEPT_CHECK: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Like [`sync_account`], on `kept` (the connection of the last sync) when it still
+/// works, so a timed sync does not log in again. Gives back the connection to keep
+/// for next time; `None` after a failed sync.
+pub async fn sync_account_kept(
+    store: &Store,
+    backend: &dyn MailBackend,
+    creds: &dyn CredentialSource,
+    account: &Account,
+    opts: &SyncOptions,
+    kept: Option<Box<dyn MailSession>>,
+) -> (Result<SyncReport, EngineError>, Option<Box<dyn MailSession>>) {
     let span = info_span!("sync", account = account.id.0, email = %account.config.email);
     async move {
         let started = Instant::now();
-        let credentials = creds.credentials(account).await?;
-        let mut session = match backend.connect(account, &credentials).await {
-            Ok(s) => s,
-            Err(e) => {
-                if e.is_auth() {
-                    creds.invalidate(account.id);
+        let mut session = match reuse(kept).await {
+            Some(s) => s,
+            None => {
+                let credentials = match creds.credentials(account).await {
+                    Ok(c) => c,
+                    Err(e) => return (Err(e.into()), None),
+                };
+                match backend.connect(account, &credentials).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if e.is_auth() {
+                            creds.invalidate(account.id);
+                        }
+                        return (Err(e), None);
+                    }
                 }
-                return Err(e);
             }
         };
 
-        let result = sync_folders(store, session.as_mut(), account, opts).await;
-        session.logout().await;
-        let mut report = result?;
+        let mut report = match sync_folders(store, session.as_mut(), account, opts).await {
+            Ok(r) => r,
+            Err(e) => {
+                session.logout().await;
+                return (Err(e), None);
+            }
+        };
         report.duration = started.elapsed();
         info!(
             folders = report.folders,
@@ -110,10 +143,29 @@ pub async fn sync_account(
             ms = report.duration.as_millis() as u64,
             "sync finished"
         );
-        Ok(report)
+        (Ok(report), Some(session))
     }
     .instrument(span)
     .await
+}
+
+/// The kept connection, if it still answers.
+async fn reuse(kept: Option<Box<dyn MailSession>>) -> Option<Box<dyn MailSession>> {
+    let mut s = kept?;
+    match tokio::time::timeout(KEPT_CHECK, s.noop()).await {
+        Ok(Ok(())) => {
+            debug!("reusing the kept connection");
+            Some(s)
+        }
+        Ok(Err(e)) => {
+            debug!(error = %e, "kept connection is gone, logging in again");
+            None
+        }
+        Err(_) => {
+            debug!("kept connection did not answer, logging in again");
+            None
+        }
+    }
 }
 
 /// Sync only the given folders, without listing folders first. Used after a

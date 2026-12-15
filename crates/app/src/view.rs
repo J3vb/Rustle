@@ -48,6 +48,7 @@ mod columns_row;
 mod compose_window;
 mod invite;
 mod keys;
+mod mail_file;
 mod message_row;
 mod outbox;
 mod pdf_big;
@@ -65,6 +66,8 @@ pub use web::WebMaker;
 actions!(
     rustle,
     [
+        OpenMailFile,
+        ViewSource,
         SyncAll,
         ToggleActivity,
         OpenSettings,
@@ -138,6 +141,8 @@ enum MenuItem {
     Delete,
     OpenWindow,
     CopyText,
+    SaveEml,
+    ViewSource,
     ToggleColumn(Column),
     MarkFolderRead(FolderId),
     NewFolder(AccountId, Option<FolderId>),
@@ -197,6 +202,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl--", ZoomOut, ctx),
         KeyBinding::new("ctrl-0", ZoomReset, ctx),
         KeyBinding::new("ctrl-n", NewMessage, ctx),
+        KeyBinding::new("ctrl-o", OpenMailFile, ctx),
+        KeyBinding::new("ctrl-u", ViewSource, ctx),
         KeyBinding::new("ctrl-r", Reply, ctx),
         KeyBinding::new("ctrl-shift-r", ReplyAll, ctx),
         KeyBinding::new("ctrl-f", Forward, ctx),
@@ -455,6 +462,8 @@ pub struct MailView {
     reader: bool,
     /// The one-mail windows that are open. The main window passes engine events on to them.
     readers: Vec<(MessageId, gpui::WindowHandle<MailView>)>,
+    /// Windows that show a mail's source or an opened mail file.
+    text_windows: Vec<gpui::WindowHandle<mail_file::TextWindow>>,
     /// In a one-mail window: the main window, to tell it when the mail was deleted or moved here.
     main: Option<gpui::WeakEntity<MailView>>,
     /// Makes the web view that shows HTML mail in its original look. `None`: clean view only.
@@ -597,6 +606,7 @@ impl MailView {
             invite_shown: RefCell::new(None),
             reader: only.is_some(),
             readers: Vec::new(),
+            text_windows: Vec::new(),
             main: None,
             web_maker: None,
             web: web::Web::default(),
@@ -938,48 +948,6 @@ impl MailView {
         self.pending_focus = Some(view.read(cx).first_field(cx));
         self.compose = Some(view);
         cx.notify();
-    }
-
-    /// What a message being written asks for, in the main window or in its own.
-    fn compose_event(&mut self, from: &Entity<ComposeView>, ev: &ComposeEvent, cx: &mut Context<Self>) {
-        match ev {
-            ComposeEvent::Send(cmd) => {
-                // One at a time: the engine's answer does not say which message it is about.
-                // Also across windows: a reply in a one-mail window counts too.
-                let other_busy = compose_window::sending_now(cx)
-                    || self
-                        .compose
-                        .iter()
-                        .chain(self.popped.iter().map(|p| &p.compose))
-                        .any(|c| c != from && c.read(cx).busy);
-                if other_busy {
-                    from.update(cx, |c, cx| {
-                        c.set_error("Another message is being sent. Press Send again in a moment.".into(), cx)
-                    });
-                    return;
-                }
-                compose_window::set_sending(true, cx);
-                self.engine.send((**cmd).clone())
-            }
-            ComposeEvent::Close { kept } => {
-                if *kept {
-                    self.state.status =
-                        Status::Ok("Kept as a draft. The Drafts button at the top opens it again.".into());
-                }
-                self.close_compose_of(from, cx);
-            }
-            ComposeEvent::Discard => self.close_compose_of(from, cx),
-            ComposeEvent::DraftSaved => self.refresh_drafts(cx),
-            ComposeEvent::PopOut => self.pop_out_compose(cx),
-        }
-    }
-
-    fn close_compose_of(&mut self, compose: &Entity<ComposeView>, cx: &mut Context<Self>) {
-        if self.compose.as_ref() == Some(compose) {
-            self.close_compose(cx);
-        } else {
-            self.close_popped(compose, cx);
-        }
     }
 
     /// Use the settings stored in this file, and save later changes there.
@@ -1371,6 +1339,8 @@ impl MailView {
                     if !self.reader {
                         items.push((MenuItem::OpenWindow, "menu-open-window", "Open in its own window"));
                     }
+                    items.push((MenuItem::SaveEml, "menu-save-eml", "Save as .eml…"));
+                    items.push((MenuItem::ViewSource, "menu-view-source", "View source"));
                 }
                 let all_read = self.state.selection_all(|m| m.flags.seen);
                 let all_flagged = self.state.selection_all(|m| m.flags.flagged);
@@ -1443,6 +1413,11 @@ impl MailView {
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
             MenuItem::OpenWindow => self.pop_out_selected(cx),
             MenuItem::CopyText => self.copy_text(&CopyText, window, cx),
+            MenuItem::SaveEml | MenuItem::ViewSource => {
+                if let Some(id) = self.state.selected().map(|m| m.id).filter(|_| self.state.selection_len() == 1) {
+                    if item == MenuItem::SaveEml { self.save_eml(id, cx) } else { self.view_source_of(id, cx) }
+                }
+            }
             MenuItem::ToggleColumn(column) => self.toggle_column(column),
             MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
@@ -2238,11 +2213,10 @@ impl MailView {
                                         },
                                         ids,
                                     };
-                                    let folder = this
-                                        .state
-                                        .search
-                                        .as_ref()
-                                        .and_then(|_| this.state.folder(m.folder_id))
+                                    // Search results and sent answers in a conversation say where they live.
+                                    let folder = (this.state.search.is_some() || this.state.lives_elsewhere(m))
+                                        .then(|| this.state.folder(m.folder_id))
+                                        .flatten()
                                         .map(|f| f.display_name());
                                     let thread = this.state.thread_row(ix);
                                     let arrow = matches!(thread, ThreadRow::Lead { .. }).then(|| {
@@ -3564,6 +3538,8 @@ impl Render for MailView {
             .on_action(cx.listener(Self::show_mail))
             .on_action(cx.listener(Self::show_calendar))
             .on_action(cx.listener(Self::show_contacts))
+            .on_action(cx.listener(Self::view_source))
+            .on_action(cx.listener(Self::pick_mail_file))
             .on_drag_move(cx.listener(Self::on_resize))
             .flex()
             .flex_col()
@@ -3597,6 +3573,12 @@ impl Render for MailView {
             .font_family(self.font_family())
             .text_color(Theme::text())
             .child(main)
+            // A mail file dropped on the window opens; other files only count in a message being written.
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                if this.compose.is_none() {
+                    this.open_mail_files(paths.paths().to_vec(), cx);
+                }
+            }))
             .children(self.render_pdf_big(f32::from(window.viewport_size().width), cx))
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
             .when(self.keys_open, |d| d.child(self.render_key_list(cx)))
@@ -8477,6 +8459,7 @@ mod tests {
     mod columns;
     mod compose;
     mod compose_window;
+    mod mail_file;
     mod notice_privacy;
     mod pdf;
     mod safe_link;
