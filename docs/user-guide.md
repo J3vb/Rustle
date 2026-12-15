@@ -57,6 +57,10 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+` | show or hide the activity log |
 | Ctrl+Q | quit |
 
+## Quick filter and sort
+
+The bar above the mail list narrows the open folder. **Unread**, **Flagged**, **Attachment** and **Contacts** (mail from people in your address book) can be combined. Type words in the box (Ctrl+Shift+K jumps there) to keep mail whose subject or sender has all of them. The filter stays when you open another folder; **Clear** takes it away. **Sort** puts the list in order of Date, From, Subject or Size; click the same one again to turn the order around. Rustle remembers the order. Conversations are grouped only in the normal view (newest first, no filter).
+
 ## The buttons above a mail
 
 Above an open mail sits one row of buttons, each with an icon, in three groups: answer (**Reply**, **Reply all**, **Forward**), mark (**Mark read**, **Flag**, **Copy text**) and file (**Archive**, **Spam**, **Move to…**, **Delete**). The row always stays on one line. When the reading pane gets narrow the words go and the icons stay, first in the mark group, then in the file group, then in the answer group. In a very narrow pane only Reply, Reply all, Forward and Delete stay, and **⋯** (More) opens a menu with all the rest. Hold the mouse over a button to see its name and its key. The flag is orange on a flagged mail. With several mails selected the row has the buttons that work on all of them.
@@ -246,6 +250,7 @@ The settings are on one page, in five groups: **Reading**, **Mail**, **Calendar*
 - **New mail**: show a notification or not.
 - **Message list**: one row per conversation (the standard) or one row per mail.
 - **Mail look**: original look (the standard) or clean view, for mail that was made as a web page. Every mail also has its own switch.
+- **Mail colours**: **Dark** turns the original look of a mail dark too, so a white mail does not light up your screen. Pictures keep their own colours. Off by default; with the light colours it does nothing.
 - **Pictures from the web**: ask first (the standard) or always show. **Forget trusted senders** empties the list of senders you chose "Always show" for.
 - **Unlock password**: set, change or remove the password Rustle asks for at start (see below).
 

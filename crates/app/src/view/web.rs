@@ -167,6 +167,7 @@ impl MailView {
             self.start_web(window, cx);
         }
         self.web_shows = None;
+        let wanted = wanted.map(|(id, html)| (id, self.dark_if_wanted(id, html)));
         let Web::Ready(pane) = &self.web else { return };
         let Some((id, html)) = wanted else {
             pane.borrow_mut().hide();
@@ -210,6 +211,23 @@ impl MailView {
                 self.web = Web::Failed(error);
             }
         }
+    }
+
+    /// The "Dark mail" setting with dark colours on screen: the page in dark colours,
+    /// made once per mail and kept while the same page is shown.
+    fn dark_if_wanted(&mut self, id: MessageId, html: Arc<str>) -> Arc<str> {
+        if !self.settings.dark_mail || crate::theme::is_light() {
+            return html;
+        }
+        if let Some((for_id, from, dark)) = &self.dark_page
+            && *for_id == id
+            && Arc::ptr_eq(from, &html)
+        {
+            return dark.clone();
+        }
+        let dark: Arc<str> = rustle_protocol::original::darkened(&html).into();
+        self.dark_page = Some((id, html, dark.clone()));
+        dark
     }
 
     fn start_web(&mut self, window: &mut Window, cx: &mut Context<Self>) {
