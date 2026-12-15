@@ -94,7 +94,9 @@ impl MailView {
             .filter(|t| t.account.config.email == key.account)
             .flat_map(|t| t.folders.iter())
             .find(|f| f.path == key.path && f.selectable)
-            .map(|f| f.id);
+            .map(|f| f.id)
+            // Hidden since: the account's first folder stays open, as without a last folder.
+            .filter(|id| self.state.on_screen(*id));
         match found {
             Some(id) => {
                 tracing::debug!(%id, "opening the folder that was open last time");

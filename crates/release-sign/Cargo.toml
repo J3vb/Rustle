@@ -1,0 +1,14 @@
+[package]
+name = "rustle-release-sign"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Signs a Rustle release with the release key. Kept apart so the key never meets the app's dependencies."
+
+[dependencies]
+minisign = { version = "0.11", default-features = false }
+
+[dev-dependencies]
+rustle-engine.workspace = true

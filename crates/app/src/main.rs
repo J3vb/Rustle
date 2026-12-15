@@ -418,6 +418,7 @@ fn update_config(paths: &AppPaths) -> Option<rustle_engine::update::UpdateConfig
         releases_url: rustle_engine::update::RELEASES_URL.into(),
         dir: paths.data_dir.join("updates"),
         interval: Duration::from_secs(24 * 60 * 60),
+        signing_key: rustle_engine::update::SIGNING_KEY.into(),
     })
 }
 

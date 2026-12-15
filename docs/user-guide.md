@@ -126,6 +126,8 @@ The folder list on the left starts with the orange **New mail** button. Under it
 
 When two or more accounts have an Inbox, **All inboxes** sits right under New mail: it shows the Inbox of every account in one list, newest first, with the unread mail of all of them in its pill. Each row says which account it came from. Archive, Spam and Move work on mail of one account at a time; Delete works on any mix. To load older mail that is only on the server, open that account's own Inbox. Click any folder to leave it.
 
+To hide a folder you don't want to see, right-click it and pick **Hide folder**. Its subfolders go with it, and its mail no longer counts in the numbers of a closed account (a hidden Inbox still counts in All inboxes and the unread number). The mail itself stays where it is. "All Mail" folders (Gmail's and others that hold every mail a second time), Gmail's "Important" and Outlook's "Sync Issues" are hidden from the start. The last folder you can open can't be hidden. To see hidden folders again, right-click the account and pick **Show hidden folders**. They show dimmed, and **Show in folder list** on one of them brings it back for good.
+
 Every folder has an icon in the colour of its kind (Inbox blue, Drafts purple, Sent green, Spam orange, Trash grey, Archive yellow, your own folders gold). Behind the name stand the unread mail in an orange pill and all mail in grey; a folder with unread mail has its name in bold. A folder with subfolders has a small arrow: click it to hide or show the subfolders. A closed folder also counts the unread mail of the folders inside it, so you do not miss anything. Alt+↑ / Alt+↓ skip what is hidden. Rustle remembers what you closed, also after a restart.
 
 Your own order: drag a folder onto a folder next to it and it takes that place (an orange line shows where it lands). Or right-click a folder and pick **Move up** or **Move down**. Subfolders move along with their folder. A folder can only change places with the folders next to it, not go into another folder. The order is Rustle's own: nothing changes on the mail server or in other mail programs. A folder made later comes after the ones you ordered. Settings, **Folder order**, brings the standard order back.
@@ -224,6 +226,8 @@ A click on the flag, the dot or the Junk mark is for that row only: it does not 
 
 Every row is one line high. A subject or a name that is too long is cut with "…"; make the list or the column wider to read more. The subject above an open mail is one line too: click it to read it whole, click again to fold it.
 
+**Sorting.** Click the name of a column to sort the folder on it; click again to turn the order around. An arrow behind the name (↑ or ↓) shows the column and the direction; a column with a picture for a name lights up instead. The first click shows what matters first: the newest mail for Date, flagged mail for the flag, mail with files for the paperclip, unread mail for the dot, A to Z for the names and the subject, small to big for Size. Junk has nothing to sort on. Rustle remembers the order. Conversations are grouped only when the list is sorted newest first; search results and **All inboxes** always come newest first.
+
 Drag the line behind **From**, **To** or **Correspondents** to make that column wider or narrower. A column stops growing where the list runs out of room; make the list wider first if you want more. When the list is too narrow for everything, the name columns shrink first; after that columns are left out one by one until there is room again: Size, Junk, the read dot, the paperclip, the flag, then To and Correspondents (one name column always stays). While the names are shrunk like that, their edges cannot be dragged. Your choice and the widths are remembered.
 
 A closed conversation shows the size of all its mails together.
@@ -287,4 +291,4 @@ What it does not stop: a program spying on you while Rustle is open and unlocked
 
 ## Updates
 
-Release builds check GitHub Releases once a day. When a newer version is out, the status bar offers it; it downloads only when you click, is checked against its SHA-256, and installs on restart. How to publish a version: [releasing.md](releasing.md).
+Release builds check GitHub Releases once a day. When a newer version is out, the status bar offers it; it downloads only when you click, must be signed with Rustle's release key, and installs on restart. How to publish a version: [releasing.md](releasing.md).

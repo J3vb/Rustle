@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use rustle_domain::{Folder, FolderRole};
 use serde::{Deserialize, Serialize};
 
+mod hidden;
+pub use hidden::Hidden;
+
 /// What is closed in the folder list. Saved in the store (`folder_prefs.rs`), so it survives a restart.
 /// Accounts are known by their mail address and folders by address plus path: folder ids
 /// change when the mail is downloaded again, these do not.
@@ -50,7 +53,7 @@ impl Collapsed {
 }
 
 /// Is `child` somewhere below `parent` in the folder tree?
-fn is_under(child: &Folder, parent: &Folder) -> bool {
+pub fn is_under(child: &Folder, parent: &Folder) -> bool {
     match parent.delimiter.as_deref().filter(|d| !d.is_empty()) {
         Some(d) => {
             child.path.len() > parent.path.len() + d.len() && child.path.starts_with(&format!("{}{d}", parent.path))
@@ -153,6 +156,7 @@ impl Order {
     }
 
     /// Move a folder one place up (-1) or down (+1) among the folders next to it.
+    #[cfg(test)]
     pub fn step_folder(&mut self, email: &str, folders: &[Folder], moved: &str, by: isize) -> bool {
         match neighbour(folders, moved, by) {
             Some(target) => self.move_folder(email, folders, moved, &target),
@@ -225,6 +229,9 @@ pub struct FolderLine<'a> {
     /// so new mail in there is not missed.
     pub unread: u32,
     pub total: u32,
+    /// Left out of the folder list (by you, or by default), on screen only while the
+    /// account shows its hidden folders. Its subfolders count as hidden too.
+    pub hidden: bool,
     /// The folder it sits in (a path, empty at the top) and its place among the folders there.
     /// Folders can only change places with the ones next to them.
     pub home: &'a str,
@@ -232,13 +239,22 @@ pub struct FolderLine<'a> {
 }
 
 /// The folder lines of one account that are on screen, in order. `folders` is in tree
-/// order (every folder right after its parent), as the store gives it.
-pub fn folder_lines<'a>(email: &str, folders: &'a [Folder], collapsed: &Collapsed) -> Vec<FolderLine<'a>> {
+/// order (every folder right after its parent), as the store gives it. Hidden folders
+/// (and what sits in them) are left out, unless `reveal` asks to see them.
+pub fn folder_lines<'a>(
+    email: &str,
+    folders: &'a [Folder],
+    collapsed: &Collapsed,
+    hidden: &Hidden,
+    reveal: bool,
+) -> Vec<FolderLine<'a>> {
     let mut lines: Vec<FolderLine<'a>> = Vec::new();
     let paths: HashSet<&str> = folders.iter().map(|f| f.path.as_str()).collect();
     let mut places: HashMap<&str, usize> = HashMap::new();
     // The closed folder whose subfolders are being skipped right now.
     let mut hiding: Option<usize> = None;
+    // The hidden folder whose subfolders are hidden with it.
+    let mut left_out: Option<&Folder> = None;
     for (ix, folder) in folders.iter().enumerate() {
         let home = home_of(folder, &paths);
         let place = {
@@ -246,6 +262,16 @@ pub fn folder_lines<'a>(email: &str, folders: &'a [Folder], collapsed: &Collapse
             *next += 1;
             *next - 1
         };
+        if left_out.is_some_and(|parent| !is_under(folder, parent)) {
+            left_out = None;
+        }
+        let is_hidden = left_out.is_some() || hidden.is_hidden(email, folder);
+        if is_hidden && left_out.is_none() {
+            left_out = Some(folder);
+        }
+        if is_hidden && !reveal {
+            continue;
+        }
         if let Some(line) = hiding {
             if is_under(folder, lines[line].folder) {
                 lines[line].unread += folder.unread;
@@ -254,7 +280,20 @@ pub fn folder_lines<'a>(email: &str, folders: &'a [Folder], collapsed: &Collapse
             }
             hiding = None;
         }
-        let has_children = folders.get(ix + 1).is_some_and(|next| is_under(next, folder));
+        // Subfolders that are all hidden (or sit in hidden ones) give nothing to open.
+        let has_children = {
+            let mut gone: Option<&Folder> = None;
+            folders[ix + 1..].iter().take_while(|next| is_under(next, folder)).any(|next| {
+                if reveal {
+                    return true;
+                }
+                if gone.is_some_and(|g| is_under(next, g)) {
+                    return false;
+                }
+                gone = hidden.is_hidden(email, next).then_some(next);
+                gone.is_none()
+            })
+        };
         let closed = has_children && collapsed.folder_closed(email, &folder.path);
         if closed {
             hiding = Some(lines.len());
@@ -263,6 +302,7 @@ pub fn folder_lines<'a>(email: &str, folders: &'a [Folder], collapsed: &Collapse
             folder,
             has_children,
             closed,
+            hidden: is_hidden,
             unread: folder.unread,
             total: folder.total,
             home,
@@ -273,10 +313,12 @@ pub fn folder_lines<'a>(email: &str, folders: &'a [Folder], collapsed: &Collapse
 }
 
 /// The numbers behind a closed account: unread and all mail of its folders. Spam, Trash,
-/// Drafts and Sent are left out, and so is Gmail's "All Mail", which holds every mail a second time.
-pub fn account_counts(folders: &[Folder]) -> (u32, u32) {
-    folders
+/// Drafts and Sent are left out, and so is Gmail's "All Mail", which holds every mail a
+/// second time, and every hidden folder.
+pub fn account_counts(email: &str, folders: &[Folder], hidden: &Hidden) -> (u32, u32) {
+    folder_lines(email, folders, &Collapsed::default(), hidden, false)
         .iter()
+        .map(|l| l.folder)
         .filter(|f| {
             !matches!(
                 f.role,
@@ -328,14 +370,14 @@ mod tests {
     fn a_closed_folder_hides_its_subfolders_and_counts_their_mail() {
         let folders = tree();
         let mut collapsed = Collapsed::default();
-        let open = folder_lines("me@example.com", &folders, &collapsed);
+        let open = folder_lines("me@example.com", &folders, &collapsed, &Hidden::default(), false);
         assert_eq!(open.len(), 7, "everything is open to start with");
         assert_eq!(shown(&open)[0], ("INBOX", true, false, 3, 11));
         assert_eq!(shown(&open)[1], ("INBOX/Jobs", true, false, 2, 82));
         assert_eq!(shown(&open)[4], ("INBOX-old", false, false, 4, 4));
 
         assert!(collapsed.toggle_folder("me@example.com", "INBOX/Jobs"));
-        let lines = folder_lines("me@example.com", &folders, &collapsed);
+        let lines = folder_lines("me@example.com", &folders, &collapsed, &Hidden::default(), false);
         assert_eq!(
             shown(&lines),
             vec![
@@ -350,16 +392,16 @@ mod tests {
 
         // Closing the Inbox hides every level below it; a folder closed inside stays closed for later.
         assert!(collapsed.toggle_folder("me@example.com", "INBOX"));
-        let lines = folder_lines("me@example.com", &folders, &collapsed);
+        let lines = folder_lines("me@example.com", &folders, &collapsed, &Hidden::default(), false);
         assert_eq!(shown(&lines)[0], ("INBOX", true, true, 6, 135));
         assert_eq!(shown(&lines)[1], ("INBOX-old", false, false, 4, 4), "a look-alike name is not a subfolder");
         assert_eq!(lines.len(), 4);
 
         // Another account with the same folder names is not touched.
-        assert_eq!(folder_lines("other@example.com", &folders, &collapsed).len(), 7);
+        assert_eq!(folder_lines("other@example.com", &folders, &collapsed, &Hidden::default(), false).len(), 7);
 
         assert!(!collapsed.toggle_folder("me@example.com", "INBOX"), "open again");
-        assert_eq!(folder_lines("me@example.com", &folders, &collapsed).len(), 6);
+        assert_eq!(folder_lines("me@example.com", &folders, &collapsed, &Hidden::default(), false).len(), 6);
     }
 
     fn paths(folders: &[Folder]) -> Vec<&str> {
@@ -471,7 +513,7 @@ mod tests {
         let now = arrange("me@example.com", tree(), &order);
         assert_eq!(&paths(&now)[4..], ["Sent", "INBOX-old", "Spam"]);
         assert!(!order.step_folder("me@example.com", &now, "Spam", 1), "already the last one");
-        let lines = folder_lines("me@example.com", &now, &Collapsed::default());
+        let lines = folder_lines("me@example.com", &now, &Collapsed::default(), &Hidden::default(), false);
         let places: Vec<(&str, &str, usize)> =
             lines.iter().map(|l| (l.folder.path.as_str(), l.home, l.place)).collect();
         assert_eq!(places[0], ("INBOX", "", 0));
@@ -495,19 +537,61 @@ mod tests {
         assert_eq!(paths(&now), vec!["Lists/Rust", "INBOX", "Sent"]);
     }
 
+    /// Jeroen: folders he does not want to see can be hidden, with what sits in them.
+    #[test]
+    fn a_hidden_folder_leaves_the_list_with_its_subfolders_and_its_mail() {
+        let folders = tree();
+        let mut hidden = Hidden::default();
+        assert!(hidden.set("me@example.com", &folders[1], true));
+        let none = Collapsed::default();
+        let lines = folder_lines("me@example.com", &folders, &none, &hidden, false);
+        assert_eq!(
+            shown(&lines),
+            vec![
+                ("INBOX", true, false, 3, 11),
+                ("INBOX/Receipts", false, false, 0, 37),
+                ("INBOX-old", false, false, 4, 4),
+                ("Sent", false, false, 0, 293),
+                ("Spam", false, false, 22, 23),
+            ]
+        );
+        assert_eq!(account_counts("me@example.com", &folders, &hidden), (7, 52), "Jobs and Jobs/Old left out");
+
+        let mut collapsed = Collapsed::default();
+        collapsed.toggle_folder("me@example.com", "INBOX");
+        let lines = folder_lines("me@example.com", &folders, &collapsed, &hidden, false);
+        assert_eq!(shown(&lines)[0], ("INBOX", true, true, 3, 48), "a closed folder does not count hidden mail");
+
+        let lines = folder_lines("me@example.com", &folders, &none, &hidden, true);
+        assert_eq!(lines.len(), 7, "shown again on request");
+        let marked: Vec<&str> = lines.iter().filter(|l| l.hidden).map(|l| l.folder.path.as_str()).collect();
+        assert_eq!(marked, vec!["INBOX/Jobs", "INBOX/Jobs/Old"]);
+
+        assert!(hidden.set("me@example.com", &folders[2], true) && hidden.set("me@example.com", &folders[1], false));
+        let lines = folder_lines("me@example.com", &folders, &none, &hidden, false);
+        let jobs = lines.iter().find(|l| l.folder.path == "INBOX/Jobs").unwrap();
+        assert!(!jobs.has_children, "its only subfolder is hidden: no arrow");
+
+        // Review finding: a subfolder inside a hidden one is no reason for an arrow either.
+        let mut hidden = Hidden::default();
+        assert!(hidden.set("me@example.com", &folders[1], true) && hidden.set("me@example.com", &folders[3], true));
+        let lines = folder_lines("me@example.com", &folders, &none, &hidden, false);
+        assert!(!lines[0].has_children, "INBOX keeps only hidden folders");
+    }
+
     #[test]
     fn a_folder_without_subfolders_cannot_be_closed() {
         let folders = tree();
         let mut collapsed = Collapsed::default();
         collapsed.toggle_folder("me@example.com", "Sent");
-        let lines = folder_lines("me@example.com", &folders, &collapsed);
+        let lines = folder_lines("me@example.com", &folders, &collapsed, &Hidden::default(), false);
         assert_eq!(lines.len(), 7);
         assert!(lines.iter().all(|l| !l.closed));
     }
 
     #[test]
     fn a_closed_account_shows_the_mail_that_matters() {
-        assert_eq!(account_counts(&tree()), (10, 139), "without Sent and Spam");
+        assert_eq!(account_counts("me@example.com", &tree(), &Hidden::default()), (10, 139), "without Sent and Spam");
         let mut collapsed = Collapsed::default();
         assert!(!collapsed.account_closed("me@example.com"));
         assert!(collapsed.toggle_account("me@example.com"));
