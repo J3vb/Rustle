@@ -1619,7 +1619,8 @@ impl MailState {
             }
         };
         // Mail of an Inbox opens in "All inboxes" when that is on screen.
-        if self.all_inboxes && self.inbox_ids().contains(&folder) {
+        let from_all_inboxes = self.all_inboxes && self.inbox_ids().contains(&folder);
+        if from_all_inboxes {
             if self.search.take().is_some() {
                 self.selected_message = None;
                 self.clear_marks();
@@ -1637,11 +1638,19 @@ impl MailState {
         if self.selected_folder != Some(folder) {
             return false;
         }
-        self.open_row(message)
+        if !from_all_inboxes {
+            return self.open_row(message);
+        }
+        // Too far down in All inboxes: its own Inbox looks further too.
+        if self.find_row(message) {
+            return true;
+        }
+        self.reload_messages();
+        false
     }
 
     /// Select the row of `message`, loading a few more pages when it is not on the list yet.
-    /// When it is not found, the list goes back to the size it had.
+    /// When it is not found, the size the list had is put back; the caller reads the list again.
     fn find_row(&mut self, message: MessageId) -> bool {
         if self.open_row(message) {
             return true;
@@ -1663,7 +1672,6 @@ impl MailState {
             "mail not on the list, also not ten pages further"
         );
         self.limit = limit;
-        self.reload_messages();
         false
     }
 
@@ -2139,6 +2147,26 @@ mod tests {
         assert!(s.all_inboxes);
         assert_eq!(s.messages.len(), 3);
         assert!(s.messages.iter().all(|m| m.folder_id != more[1]));
+    }
+
+    /// A notice for Inbox mail too far down in All inboxes: it opens in its own Inbox.
+    #[test]
+    fn a_notice_too_far_down_in_all_inboxes_opens_in_its_own_inbox() {
+        let (store, _, inbox, _) = store_with_mail();
+        let busy: Vec<MessageHeaders> =
+            (100..100 + MESSAGE_PAGE * 12).map(|uid| headers(uid, 1_000_000 + uid as i64)).collect();
+        store.upsert_messages(inbox, &busy).unwrap();
+        let other = store.insert_account(&preset(Provider::Telenet, "you@telenet.be", "You")).unwrap();
+        let quiet = store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let old: Vec<MessageHeaders> = (1..=MESSAGE_PAGE * 2).map(|uid| headers(uid, uid as i64 + 100)).collect();
+        store.upsert_messages(quiet, &old).unwrap();
+        let wanted = store.list_messages(quiet, 1, MESSAGE_PAGE + MESSAGE_PAGE / 2).unwrap().remove(0);
+        let mut s = MailState::new(store);
+        s.select_all_inboxes();
+        assert!(s.show_message(quiet, wanted.id));
+        assert!(!s.all_inboxes);
+        assert_eq!(s.selected_folder, Some(quiet));
+        assert_eq!(s.selected().map(|m| m.id), Some(wanted.id));
     }
 
     /// A notice for mail that a sync moved since: it opens where the mail is now.

@@ -2029,7 +2029,8 @@ impl MailView {
                         "messages",
                         rows,
                         cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
-                            let labels = this.state.all_inboxes.then(|| this.state.account_labels());
+                            let labels = (this.state.all_inboxes && this.state.search.is_none())
+                                .then(|| this.state.account_labels());
                             range
                                 .map(|ix| {
                                     // The row after the last message offers more mail.
