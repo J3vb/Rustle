@@ -38,6 +38,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Esc | close the message you are writing. What you typed is kept as a draft. |
 | U | mark read / unread (all selected messages) |
 | Shift+U | mark every message in the folder as read (also the **Mark all read** button above the list) |
+| 1 … 9 | put a colour tag on the selected messages, or take it off again (see Colour tags) |
 | F | flag / unflag (all selected messages) |
 | Ctrl+C | copy text from the open message: drag with the mouse to mark text first (double-click marks a word, triple-click a line, Shift+click extends). With nothing marked it copies the whole message. |
 | Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good (asks first) |
@@ -48,6 +49,12 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+, | settings |
 | Ctrl+` | show or hide the activity log |
 | Ctrl+Q | quit |
+
+## Colour tags
+
+Keys 1 to 9 put a colour tag on the selected mail; the same key takes it off again. A mail can have several tags; each shows as a small dot in the list. The tags are 1 Urgent (red), 2 Work (orange), 3 Personal (yellow), 4 ToDo (green), 5 Later (blue), 6 Waiting (purple), 7 Family (pink), 8 Money (teal), 9 Travel (brown).
+
+Tags are kept on the mail server, so they are the same on every PC. On Gmail a tag is a label with the same name: tag a mail "Work" here and Gmail on the web shows the label "Work" (and the other way round). Other mail programs that use keywords (like Thunderbird with its own tag names) see them as keywords.
 
 ## The buttons above a mail
 

@@ -872,7 +872,7 @@ async fn mark_read_reaches_server() {
     let m = s.first_inbox_message();
     let flags = s
         .pool()
-        .set_flags(m.id, rustle_engine::FlagChange { seen: Some(true), flagged: Some(true), answered: None })
+        .set_flags(m.id, rustle_engine::FlagChange { seen: Some(true), flagged: Some(true), answered: None, tag: None })
         .await
         .unwrap();
     assert!(flags.seen && flags.flagged);
@@ -2224,6 +2224,22 @@ fn watching_engine(s: &Setup) -> rustle_engine::EngineHandle {
     })
 }
 
+/// An engine without an inbox watch, so nothing but the code under test syncs.
+fn quiet_engine(s: &Setup) -> rustle_engine::EngineHandle {
+    Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+        outbox: Default::default(),
+        watch: None,
+    })
+}
+
 /// Wait (up to 10 s) until `ready` says yes.
 fn wait_until(what: &str, ready: impl Fn() -> bool) {
     let started = std::time::Instant::now();
@@ -2473,4 +2489,43 @@ async fn one_broken_calendar_does_not_stop_the_others() {
     s.server.break_calendar(broken, false);
     let r = sync_calendars_at(&s.store, &s.server, s.creds.as_ref(), &s.account, 1100).await.unwrap().unwrap();
     assert_eq!((r.fetched, r.failed), (1, 0), "the healed calendar catches up");
+}
+
+// ---- Colour tags ----
+
+mod colour_tags {
+    use super::*;
+
+    /// A tag set in Rustle lands on the server and stays when another flag changes;
+    /// a tag set elsewhere (another client, Gmail on the web) comes in with the sync.
+    #[test]
+    fn tags_go_to_the_server_and_come_back_from_it() {
+        let s = setup();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let uid = s.server.deliver("INBOX", "Trip", "anna@example.com", 100);
+        let other = s.server.deliver("INBOX", "Bill", "bank@example.com", 200);
+        rt.block_on(s.sync());
+        let m = s.store.list_messages(s.inbox().id, 10, 0).unwrap().into_iter().find(|m| m.uid == uid).unwrap();
+        let handle = quiet_engine(&s);
+        handle.send(Command::SetFlags {
+            message: m.id,
+            change: rustle_engine::FlagChange { tag: Some((8, true)), ..Default::default() },
+        });
+        events_until(&handle, |e| matches!(e, Event::FlagsUpdated { .. }));
+        assert!(s.server.flags("INBOX", uid).unwrap().has_tag(8), "Travel is on the server");
+        handle.send(Command::SetFlags {
+            message: m.id,
+            change: rustle_engine::FlagChange { seen: Some(true), ..Default::default() },
+        });
+        events_until(&handle, |e| matches!(e, Event::FlagsUpdated { .. }));
+        let on_server = s.server.flags("INBOX", uid).unwrap();
+        assert!(on_server.seen && on_server.has_tag(8), "reading it kept the tag");
+        handle.shutdown();
+
+        s.server.set_flags("INBOX", other, Flags::default().with_tag(7, true));
+        rt.block_on(s.sync());
+        let bill = s.store.list_messages(s.inbox().id, 10, 0).unwrap().into_iter().find(|m| m.uid == other).unwrap();
+        assert!(bill.flags.has_tag(7), "Money came in from the server");
+        assert_eq!(Flags::from_bits(bill.flags.to_bits()), bill.flags);
+    }
 }

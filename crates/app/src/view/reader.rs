@@ -205,7 +205,7 @@ impl MailView {
             Status::Error(text) => Some(text.clone()),
             _ => None,
         };
-        let main = div()
+        let main = Self::tag_actions(div(), cx)
             .key_context("MailView")
             .track_focus(&self.focus)
             .debug_selector(|| "reader".into())

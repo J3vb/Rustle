@@ -48,6 +48,7 @@ mod outbox;
 mod reader;
 mod reminders;
 mod sidebar;
+mod tags;
 mod web;
 mod window_place;
 
@@ -191,6 +192,9 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-3", ShowContacts, ctx),
         KeyBinding::new("ctrl-q", Quit, None),
     ]
+    .into_iter()
+    .chain(tags::key_bindings(letters))
+    .collect()
 }
 
 /// The big screens.
@@ -3090,6 +3094,7 @@ fn message_row(
                     .child("📎"),
             )
         })
+        .children(tags::tag_dots(m.flags, ix))
         .when(flagged, |d| d.child(div().flex_none().text_xs().text_color(Theme::accent()).child("⚑")))
         .child(
             div()
@@ -3300,7 +3305,7 @@ impl Render for MailView {
             self.title_unread = Some(unread);
             window.set_window_title(&window_title(unread));
         }
-        let main = div()
+        let main = Self::tag_actions(div(), cx)
             .key_context("MailView")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::sync_all))
@@ -6197,7 +6202,7 @@ mod tests {
         });
     }
 
-    fn search_text(view: &Entity<MailView>, cx: &mut VisualTestContext) -> String {
+    pub(super) fn search_text(view: &Entity<MailView>, cx: &mut VisualTestContext) -> String {
         view.read_with(cx, |v, cx| v.search.read(cx).text().to_string())
     }
 
@@ -8095,6 +8100,7 @@ mod tests {
 
     mod actions;
     mod notice_privacy;
+    mod tags;
     mod templates;
     mod web;
     mod window_place;

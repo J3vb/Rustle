@@ -74,7 +74,8 @@ pub struct ImapConnection {
     session: async_imap::Session<IdleTimeout<MaybeTls>>,
     host: String,
     /// (MOVE, UIDPLUS, IDLE) support, asked once per connection.
-    caps: Option<(bool, bool, bool)>,
+    /// MOVE, UIDPLUS, IDLE, and Gmail's own commands (X-GM-EXT-1).
+    caps: Option<(bool, bool, bool, bool)>,
     /// The folder this connection has open, so opening it again can be skipped.
     open: Option<OpenFolder>,
 }
@@ -284,11 +285,15 @@ impl ImapConnection {
     /// Header data for the given UIDs in the selected folder.
     #[instrument(skip(self, uids), fields(host = %self.host, count = uids.len()))]
     pub async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<MessageHeaders>, ProtocolError> {
+        let labels = self.label_item().await?;
         let mut out = Vec::with_capacity(uids.len());
         for batch in uidset::chunks(uids, FETCH_BATCH) {
             let fetches: Vec<Fetch> = self
                 .session
-                .uid_fetch(uidset::format(batch), format!("(UID FLAGS INTERNALDATE RFC822.SIZE {LIST_HEADER_FIELDS})"))
+                .uid_fetch(
+                    uidset::format(batch),
+                    format!("(UID FLAGS{labels} INTERNALDATE RFC822.SIZE {LIST_HEADER_FIELDS})"),
+                )
                 .await?
                 .try_collect()
                 .await?;
@@ -301,10 +306,15 @@ impl ImapConnection {
     /// Current flags for the given UIDs in the selected folder.
     #[instrument(skip(self, uids), fields(host = %self.host, count = uids.len()))]
     pub async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, ProtocolError> {
+        let labels = self.label_item().await?;
         let mut out = Vec::with_capacity(uids.len());
         for batch in uidset::chunks(uids, 1000) {
-            let fetches: Vec<Fetch> =
-                self.session.uid_fetch(uidset::format(batch), "(UID FLAGS)").await?.try_collect().await?;
+            let fetches: Vec<Fetch> = self
+                .session
+                .uid_fetch(uidset::format(batch), format!("(UID FLAGS{labels})"))
+                .await?
+                .try_collect()
+                .await?;
             out.extend(fetches.iter().filter_map(|f| Some((f.uid?, flags_of(f)))));
         }
         Ok(out)
@@ -330,33 +340,50 @@ impl ImapConnection {
         Ok(raw)
     }
 
-    /// Add and remove flags on messages in the selected folder.
+    /// Add and remove flags on messages in the selected folder. Tags (names without a
+    /// `\\`) are keywords, or labels on Gmail.
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), ProtocolError> {
         let set = uidset::format(uids);
-        if !add.is_empty() {
-            let _: Vec<Fetch> =
-                self.session.uid_store(&set, format!("+FLAGS.SILENT ({})", add.join(" "))).await?.try_collect().await?;
-        }
-        if !remove.is_empty() {
+        let gmail = self.caps().await?.3;
+        let split = |names: &[&str]| -> (Vec<String>, Vec<String>) {
+            let (system, tags): (Vec<&str>, Vec<&str>) = names.iter().partition(|n| n.starts_with('\\') || !gmail);
+            (system.into_iter().map(str::to_string).collect(), tags.into_iter().map(str::to_string).collect())
+        };
+        let (add, add_labels) = split(add);
+        let (remove, remove_labels) = split(remove);
+        for (sign, item, names) in [
+            ('+', "FLAGS.SILENT", &add),
+            ('-', "FLAGS.SILENT", &remove),
+            ('+', "X-GM-LABELS", &add_labels),
+            ('-', "X-GM-LABELS", &remove_labels),
+        ] {
+            if names.is_empty() {
+                continue;
+            }
             let _: Vec<Fetch> = self
                 .session
-                .uid_store(&set, format!("-FLAGS.SILENT ({})", remove.join(" ")))
+                .uid_store(&set, format!("{sign}{item} ({})", names.join(" ")))
                 .await?
                 .try_collect()
                 .await?;
         }
-        debug!(?add, ?remove, "flags stored");
+        debug!(?add, ?remove, labels_added = add_labels.len(), labels_removed = remove_labels.len(), "flags stored");
         Ok(())
     }
 
-    async fn caps(&mut self) -> Result<(bool, bool, bool), ProtocolError> {
+    /// " X-GM-LABELS" on Gmail, so a fetch also brings the labels (tags live there).
+    async fn label_item(&mut self) -> Result<&'static str, ProtocolError> {
+        Ok(if self.caps().await?.3 { " X-GM-LABELS" } else { "" })
+    }
+
+    async fn caps(&mut self) -> Result<(bool, bool, bool, bool), ProtocolError> {
         if let Some(c) = self.caps {
             return Ok(c);
         }
         let caps = self.session.capabilities().await?;
-        let c = (caps.has_str("MOVE"), caps.has_str("UIDPLUS"), caps.has_str("IDLE"));
-        debug!(r#move = c.0, uidplus = c.1, idle = c.2, "server capabilities");
+        let c = (caps.has_str("MOVE"), caps.has_str("UIDPLUS"), caps.has_str("IDLE"), caps.has_str("X-GM-EXT-1"));
+        debug!(r#move = c.0, uidplus = c.1, idle = c.2, gmail = c.3, "server capabilities");
         self.caps = Some(c);
         Ok(c)
     }
@@ -401,7 +428,7 @@ impl ImapConnection {
         if uids.is_empty() {
             return Ok(());
         }
-        let (has_move, _, _) = self.caps().await?;
+        let (has_move, ..) = self.caps().await?;
         for chunk in uids.chunks(500) {
             let set = uidset::format(chunk);
             if has_move {
@@ -421,7 +448,7 @@ impl ImapConnection {
         if uids.is_empty() {
             return Ok(());
         }
-        let (_, uidplus, _) = self.caps().await?;
+        let (_, uidplus, ..) = self.caps().await?;
         let set = uidset::format(uids);
         let _: Vec<Fetch> = self.session.uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect().await?;
         if uidplus {
@@ -458,8 +485,12 @@ fn flags_of(f: &Fetch) -> Flags {
             Flag::Answered => out.answered = true,
             Flag::Deleted => out.deleted = true,
             Flag::Draft => out.draft = true,
+            Flag::Custom(name) => out = out.with_tag_named(&name),
             _ => {}
         }
+    }
+    for label in f.gmail_labels().into_iter().flatten() {
+        out = out.with_tag_named(label);
     }
     out
 }
@@ -690,6 +721,14 @@ mod tests {
     /// A fake server that logs in, opens any folder and answers a header fetch.
     /// Every command it gets is written to the returned list.
     async fn recording_server() -> (ServerConfig, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        recording_server_with("IMAP4rev1", "").await
+    }
+
+    /// Like [`recording_server`], with these capabilities and these extra items in every fetch answer.
+    async fn recording_server_with(
+        caps: &'static str,
+        extra: &'static str,
+    ) -> (ServerConfig, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = seen.clone();
@@ -707,12 +746,13 @@ mod tests {
                 let opened = "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 2] ok\r\n";
                 let reply = match verb.as_str() {
                     "LOGIN" => format!("{tag} OK logged in\r\n"),
+                    "CAPABILITY" => format!("* CAPABILITY {caps}\r\n{tag} OK done\r\n"),
                     "EXAMINE" => format!("{opened}{tag} OK [READ-ONLY] done\r\n"),
                     "SELECT" => format!("{opened}{tag} OK [READ-WRITE] done\r\n"),
                     "UID" => {
                         let head = "Subject: Hello\r\nFrom: Ann <ann@example.org>\r\n\r\n";
                         format!(
-                            "* 1 FETCH (UID 1 FLAGS (\\Seen) RFC822.SIZE 900 BODY[HEADER.FIELDS (DATE FROM TO SUBJECT MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)] {{{}}}\r\n{head})\r\n{tag} OK done\r\n",
+                            "* 1 FETCH (UID 1 FLAGS (\\Seen Money){extra} RFC822.SIZE 900 BODY[HEADER.FIELDS (DATE FROM TO SUBJECT MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)] {{{}}}\r\n{head})\r\n{tag} OK done\r\n",
                             head.len()
                         )
                     }
@@ -726,6 +766,42 @@ mod tests {
 
     async fn recorded(seen: &std::sync::Mutex<Vec<String>>, verb: &str) -> usize {
         seen.lock().unwrap().iter().filter(|c| c.to_ascii_uppercase().starts_with(verb)).count()
+    }
+
+    /// Tags: a keyword on the server is a tag; on Gmail a label is too, and a tag is
+    /// written as a label (so Gmail on the web shows it), never as a keyword.
+    #[tokio::test]
+    async fn tags_are_keywords_and_on_gmail_labels() {
+        let creds = Credentials::Password("pw".into());
+        let (server, seen) = recording_server().await;
+        let mut conn = ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5))
+            .await
+            .unwrap();
+        conn.select("INBOX").await.unwrap();
+        let h = conn.fetch_headers(&[1]).await.unwrap();
+        assert!(h[0].flags.has_tag(7), "the Money keyword");
+        conn.store_flags(&[1], &["\\Seen", "Work"], &["Money"]).await.unwrap();
+        let cmds = seen.lock().unwrap().clone();
+        assert!(cmds.iter().any(|c| c.contains("+FLAGS.SILENT (\\Seen Work)")), "{cmds:?}");
+        assert!(cmds.iter().any(|c| c.contains("-FLAGS.SILENT (Money)")), "{cmds:?}");
+        assert!(!cmds.iter().any(|c| c.contains("X-GM-LABELS")), "{cmds:?}");
+
+        let (server, seen) =
+            recording_server_with("IMAP4rev1 X-GM-EXT-1", " X-GM-LABELS (\"\\\\Important\" Travel \"Old stuff\")")
+                .await;
+        let mut conn = ImapConnection::connect_with_timeout(&server, "me@gmail.com", &creds, Duration::from_secs(5))
+            .await
+            .unwrap();
+        conn.select("INBOX").await.unwrap();
+        let h = conn.fetch_headers(&[1]).await.unwrap();
+        assert!(h[0].flags.has_tag(8) && h[0].flags.has_tag(7), "the Travel label and the Money keyword");
+        conn.store_flags(&[1], &["\\Seen", "Work"], &["Money"]).await.unwrap();
+        let cmds = seen.lock().unwrap().clone();
+        assert!(cmds.iter().any(|c| c.contains("X-GM-LABELS") && c.contains("FETCH")), "labels are fetched: {cmds:?}");
+        assert!(cmds.iter().any(|c| c.contains("+FLAGS.SILENT (\\Seen)")), "{cmds:?}");
+        assert!(cmds.iter().any(|c| c.contains("+X-GM-LABELS (Work)")), "{cmds:?}");
+        assert!(cmds.iter().any(|c| c.contains("-X-GM-LABELS (Money)")), "{cmds:?}");
+        assert!(!cmds.iter().any(|c| c.contains("FLAGS.SILENT (Money)") || c.contains("(\\Seen Work)")), "{cmds:?}");
     }
 
     /// Speed: opening a mail asked EXAMINE every time, also when the folder was open already.

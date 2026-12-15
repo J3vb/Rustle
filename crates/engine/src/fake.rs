@@ -797,6 +797,11 @@ impl MailSession for FakeSession {
                         names.push(name);
                     }
                 }
+                for (_, tag) in cur.tag_list() {
+                    if !remove.contains(&tag.name) {
+                        names.push(tag.name);
+                    }
+                }
                 names.extend(add.iter().copied());
                 m.flags = Flags::from_imap(names);
             }

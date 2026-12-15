@@ -1,5 +1,7 @@
 //! UI state without any GPUI types, so it can be tested with plain unit tests.
 
+mod tags;
+
 use std::collections::{HashMap, HashSet};
 
 use rustle_domain::{Account, AccountId, Folder, FolderId, FolderRole, MessageBody, MessageId, MessageSummary};
@@ -974,7 +976,10 @@ impl MailState {
             return Vec::new();
         }
         self.set_seen_locally(id, true);
-        vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(true), flagged: None, answered: None } }]
+        vec![Command::SetFlags {
+            message: id,
+            change: FlagChange { seen: Some(true), flagged: None, answered: None, tag: None },
+        }]
     }
 
     /// Try again after a failed download.
@@ -997,13 +1002,16 @@ impl MailState {
             info!(count = ids.len(), seen, "bulk read change requested");
             return vec![Command::SetFlagsMany {
                 messages: ids,
-                change: FlagChange { seen: Some(seen), flagged: None, answered: None },
+                change: FlagChange { seen: Some(seen), flagged: None, answered: None, tag: None },
             }];
         }
         let Some(ix) = self.selected_message else { return Vec::new() };
         let (id, seen) = (self.messages[ix].id, self.messages[ix].flags.seen);
         self.set_seen_locally(id, !seen);
-        vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(!seen), flagged: None, answered: None } }]
+        vec![Command::SetFlags {
+            message: id,
+            change: FlagChange { seen: Some(!seen), flagged: None, answered: None, tag: None },
+        }]
     }
 
     /// Flag or unflag. With several selected: flag all if any is unflagged, otherwise unflag all.
@@ -1017,7 +1025,7 @@ impl MailState {
             info!(count = ids.len(), flagged, "bulk flag change requested");
             return vec![Command::SetFlagsMany {
                 messages: ids,
-                change: FlagChange { seen: None, flagged: Some(flagged), answered: None },
+                change: FlagChange { seen: None, flagged: Some(flagged), answered: None, tag: None },
             }];
         }
         let Some(ix) = self.selected_message else { return Vec::new() };
@@ -1025,7 +1033,7 @@ impl MailState {
         m.flags.flagged = !m.flags.flagged;
         vec![Command::SetFlags {
             message: m.id,
-            change: FlagChange { seen: None, flagged: Some(m.flags.flagged), answered: None },
+            change: FlagChange { seen: None, flagged: Some(m.flags.flagged), answered: None, tag: None },
         }]
     }
 
@@ -2049,7 +2057,7 @@ mod tests {
             s.toggle_read(),
             vec![Command::SetFlagsMany {
                 messages: chosen.clone(),
-                change: FlagChange { seen: Some(true), flagged: None, answered: None }
+                change: FlagChange { seen: Some(true), flagged: None, answered: None, tag: None }
             }]
         );
         assert_eq!(s.total_unread(), 2);
@@ -2063,7 +2071,7 @@ mod tests {
             s.toggle_flag(),
             vec![Command::SetFlagsMany {
                 messages: chosen,
-                change: FlagChange { seen: None, flagged: Some(true), answered: None }
+                change: FlagChange { seen: None, flagged: Some(true), answered: None, tag: None }
             }]
         );
         assert!(s.messages[..3].iter().all(|m| m.flags.flagged) && !s.messages[3].flags.flagged);
@@ -3160,7 +3168,7 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
             s.toggle_read(),
             vec![Command::SetFlagsMany {
                 messages: plan.clone(),
-                change: FlagChange { seen: Some(true), flagged: None, answered: None }
+                change: FlagChange { seen: Some(true), flagged: None, answered: None, tag: None }
             }]
         );
         assert_eq!(unread(&s), 2);
