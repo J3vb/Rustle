@@ -1438,7 +1438,13 @@ impl MailState {
                 }
             };
             if let Some((mime, data)) = found {
-                pictures.insert(src, Picture { mime, data: std::sync::Arc::new(data) });
+                // The same bytes keep their Arc: the view keeps their virus check
+                // and decoded image instead of doing both again.
+                let picture = match self.pictures.get(&src) {
+                    Some(old) if old.mime == mime && *old.data == data => old.clone(),
+                    _ => Picture { mime, data: std::sync::Arc::new(data) },
+                };
+                pictures.insert(src, picture);
             }
         }
         self.pictures = pictures;
@@ -2670,6 +2676,21 @@ mod tests {
         s.apply_event(&Event::ImagesReady { message: id });
         assert_eq!(s.pictures["https://img.x.be/banner.png"].mime, "image/png");
         assert!(s.take_pending().is_empty());
+    }
+
+    /// Review finding: every arriving web picture made new copies of the ones
+    /// already there, so the view checked them for viruses and decoded them again.
+    #[test]
+    fn web_pictures_already_there_keep_their_bytes_when_more_arrive() {
+        let (store, _, inbox, _) = store_with_mail();
+        let (mut s, id) = open_with_pictures(&store, inbox);
+        s.ask_before_web_pictures = false;
+        s.open_selected();
+        store.save_web_image("https://img.x.be/banner.png", "image/png", b"png").unwrap();
+        s.apply_event(&Event::ImagesReady { message: id });
+        let before = s.pictures["https://img.x.be/banner.png"].data.clone();
+        s.apply_event(&Event::ImagesReady { message: id });
+        assert!(std::sync::Arc::ptr_eq(&before, &s.pictures["https://img.x.be/banner.png"].data));
     }
 
     /// Review finding: showing a mail read it from disk twice and unpacked it again

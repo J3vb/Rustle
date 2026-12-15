@@ -73,6 +73,13 @@ impl MailView {
                     });
                     return;
                 }
+                if let Command::Send { draft, .. } = &**cmd
+                    && let Some(original) = draft.attachments_from
+                    && let Some(why) = self.forward_not_cleared(original, cx)
+                {
+                    from.update(cx, |c, cx| c.set_error(why, cx));
+                    return;
+                }
                 set_sending(true, cx);
                 let cmd = self.with_undo_delay((**cmd).clone());
                 self.engine.send(cmd)
