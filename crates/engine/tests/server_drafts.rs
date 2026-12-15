@@ -1,0 +1,95 @@
+//! Feature list: "Drafts saved to the server Drafts folder". A draft kept on this
+//! computer also goes to the server's Drafts folder; a newer version replaces the
+//! old copy, and sending or discarding removes it.
+
+use std::sync::Arc;
+
+use rustle_accounts::{MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials, preset};
+use rustle_domain::{FolderRole, OutgoingDraft, Provider};
+use rustle_engine::fake::FakeBackend;
+use rustle_engine::{SessionPool, SyncOptions, sync_account};
+use rustle_storage::Store;
+
+struct Setup {
+    store: Store,
+    server: FakeBackend,
+    pool: SessionPool,
+    account: rustle_domain::Account,
+    creds: Arc<StoredCredentials>,
+}
+
+async fn setup(with_drafts: bool) -> Setup {
+    let _ = tracing_subscriber::fmt().with_test_writer().with_env_filter("debug").try_init();
+    let store = Store::open_in_memory().unwrap();
+    let id = store.insert_account(&preset(Provider::Telenet, "me@telenet.be", "Me")).unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets.set(id, SecretKind::Password, "pw").unwrap();
+    let server = FakeBackend::new();
+    server.add_folder("INBOX", Some(FolderRole::Inbox));
+    if with_drafts {
+        server.add_folder("Drafts", Some(FolderRole::Drafts));
+    }
+    let creds = Arc::new(StoredCredentials::new(secrets, OAuthClients::default()));
+    let account = store.get_account(id).unwrap();
+    sync_account(&store, &server, creds.as_ref(), &account, &SyncOptions::default()).await.unwrap();
+    let pool = SessionPool::new(store.clone(), Arc::new(server.clone()), creds.clone());
+    Setup { store, server, pool, account, creds }
+}
+
+fn draft(subject: &str) -> OutgoingDraft {
+    OutgoingDraft { subject: subject.into(), body: "Half written".into(), ..Default::default() }
+}
+
+fn subjects(s: &Setup) -> Vec<String> {
+    s.server
+        .uids("Drafts")
+        .into_iter()
+        .map(|u| {
+            let raw = s.server.raw("Drafts", u).unwrap();
+            rustle_protocol::headers::parse(&raw).subject
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_draft_goes_to_the_drafts_folder_and_a_newer_version_replaces_it() {
+    let s = setup(true).await;
+    let id = s.account.id;
+    s.pool.save_draft_on_server(id, draft("Plans"), "tok12345".into()).await.unwrap();
+    assert_eq!(subjects(&s), ["Plans"], "no recipients yet is fine for a draft");
+    let uid = s.server.uids("Drafts")[0];
+    let flags = s.server.flags("Drafts", uid).unwrap();
+    assert!(flags.draft && flags.seen, "{flags:?}");
+
+    s.pool.save_draft_on_server(id, draft("Plans for Friday"), "tok12345".into()).await.unwrap();
+    assert_eq!(subjects(&s), ["Plans for Friday"], "the old copy is gone");
+
+    // Another draft has a mark of its own and stays.
+    let other = OutgoingDraft { to: vec!["anna@example.be".into()], ..draft("Other") };
+    s.pool.save_draft_on_server(id, other, "other999".into()).await.unwrap();
+    assert_eq!(subjects(&s), ["Plans for Friday", "Other"]);
+
+    // Sent or thrown away: its copy goes.
+    s.pool.delete_draft_on_server(id, "tok12345".into()).await.unwrap();
+    assert_eq!(subjects(&s), ["Other"]);
+    s.pool.delete_draft_on_server(id, "tok12345".into()).await.unwrap();
+
+    // A sync shows the copy in the Drafts folder here too.
+    sync_account(&s.store, &s.server, s.creds.as_ref(), &s.account, &SyncOptions::default()).await.unwrap();
+    let drafts = s.store.list_folders(id).unwrap().into_iter().find(|f| f.path == "Drafts").unwrap();
+    let here = s.store.list_messages(drafts.id, 10, 0).unwrap();
+    assert_eq!(here.iter().map(|m| m.subject.as_str()).collect::<Vec<_>>(), ["Other"]);
+}
+
+#[tokio::test]
+async fn without_a_drafts_folder_or_with_a_strange_mark_nothing_goes_out() {
+    let s = setup(false).await;
+    s.pool.save_draft_on_server(s.account.id, draft("Plans"), "tok12345".into()).await.unwrap();
+    assert!(!s.server.has_folder("Drafts"));
+
+    let s = setup(true).await;
+    let sneaky = "x\" OR ALL".to_string();
+    assert!(s.pool.save_draft_on_server(s.account.id, draft("Plans"), sneaky.clone()).await.is_err());
+    assert!(s.pool.delete_draft_on_server(s.account.id, sneaky).await.is_err());
+    assert!(s.server.uids("Drafts").is_empty());
+}

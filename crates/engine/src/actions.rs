@@ -24,7 +24,7 @@ use flags::FlagChanges;
 pub use flags::{BulkFlagReport, FlagChange};
 
 pub struct SessionPool {
-    store: Store,
+    pub(crate) store: Store,
     backend: Arc<dyn MailBackend>,
     credentials: Arc<dyn CredentialSource>,
     waiting: Mutex<Waiting>,
@@ -176,7 +176,7 @@ impl SessionPool {
     /// With both connections of the account in use this waits for one. That wait ends: a
     /// read or write that makes no progress fails after the connection's time limit
     /// (`rustle_protocol::timeout::IdleTimeout`), and the turn is given back.
-    async fn run<T, F>(&self, account: AccountId, op: F) -> Result<T, EngineError>
+    pub(crate) async fn run<T, F>(&self, account: AccountId, op: F) -> Result<T, EngineError>
     where
         F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
     {
@@ -718,7 +718,7 @@ fn too_big(bytes: usize) -> EngineError {
 pub const MAX_ATTACHMENTS: usize = 18 * 1_048_576;
 
 /// Read the files picked in the compose screen.
-async fn read_files(paths: &[std::path::PathBuf]) -> Result<Vec<OutgoingAttachment>, EngineError> {
+pub(crate) async fn read_files(paths: &[std::path::PathBuf]) -> Result<Vec<OutgoingAttachment>, EngineError> {
     let mut out = Vec::new();
     for path in paths {
         let filename =
