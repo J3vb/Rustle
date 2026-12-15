@@ -31,6 +31,8 @@ pub(super) const WHAT_KEYS_DO: &[(&str, &str)] = &[
     ("Forward", "forward"),
     ("DeleteMessage", "delete (inside Trash: for good, after asking)"),
     ("UndoDelete", "bring back what you just deleted (5 seconds)"),
+    ("AnswerDeleteYes", "question before a delete for good: yes, delete"),
+    ("AnswerDeleteNo", "question before a delete for good: no, keep it"),
     ("ArchiveMessage", "archive"),
     ("OpenMoveMenu", "move to a folder"),
     ("CloseMenu", "close a list or menu"),

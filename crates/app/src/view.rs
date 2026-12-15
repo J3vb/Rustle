@@ -94,6 +94,8 @@ actions!(
         Forward,
         DeleteMessage,
         UndoDelete,
+        AnswerDeleteYes,
+        AnswerDeleteNo,
         ArchiveMessage,
         OpenMoveMenu,
         CloseMenu,
@@ -176,6 +178,9 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some("MailView");
     // Plain letters must not fire while typing in a text field.
     let letters = Some("MailView && !TextInput && !TextArea");
+    // Keys that write, delete or move mail: only where the mail is on screen, not on the
+    // Calendar or Contacts screen. (`MailScreen` is set by `MailView::key_context`.)
+    let mail = Some("MailView && MailScreen && !TextInput && !TextArea");
     vec![
         KeyBinding::new("f5", SyncAll, ctx),
         KeyBinding::new("ctrl-`", ToggleActivity, ctx),
@@ -207,17 +212,19 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-n", NewMessage, ctx),
         KeyBinding::new("ctrl-o", OpenMailFile, ctx),
         KeyBinding::new("ctrl-u", ViewSource, ctx),
-        KeyBinding::new("c", NewMessage, letters),
+        KeyBinding::new("c", NewMessage, mail),
         KeyBinding::new("ctrl-r", Reply, ctx),
-        KeyBinding::new("r", Reply, letters),
+        KeyBinding::new("r", Reply, mail),
         KeyBinding::new("ctrl-shift-r", ReplyAll, ctx),
         KeyBinding::new("ctrl-f", Forward, ctx),
         KeyBinding::new("ctrl-z", UndoDelete, letters),
-        KeyBinding::new("delete", DeleteMessage, letters),
-        KeyBinding::new("ctrl-d", DeleteMessage, letters),
-        KeyBinding::new("a", ArchiveMessage, letters),
-        KeyBinding::new("e", ArchiveMessage, letters),
-        KeyBinding::new("m", OpenMoveMenu, letters),
+        KeyBinding::new("delete", DeleteMessage, mail),
+        KeyBinding::new("ctrl-d", DeleteMessage, mail),
+        KeyBinding::new("a", ArchiveMessage, mail),
+        KeyBinding::new("enter", AnswerDeleteYes, Some("DeleteQuestion && !TextInput && !TextArea")),
+        KeyBinding::new("escape", AnswerDeleteNo, Some("DeleteQuestion")),
+        KeyBinding::new("e", ArchiveMessage, mail),
+        KeyBinding::new("m", OpenMoveMenu, mail),
         KeyBinding::new("escape", CloseMenu, letters),
         KeyBinding::new("ctrl-c", CopyText, letters),
         KeyBinding::new("ctrl-e", FocusSearch, ctx),
@@ -1600,7 +1607,6 @@ impl MailView {
     fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
         if self.link_warning.is_some() {
             self.close_link_warning(false, cx);
-        } else if self.answer_delete_question(false, cx) {
         } else if self.keys_open {
             self.keys_open = false;
             cx.notify();
@@ -3537,8 +3543,9 @@ impl Render for MailView {
             window.set_window_title(&window_title(unread));
         }
         let main = div()
-            .key_context("MailView")
-            .on_key_down(cx.listener(Self::delete_question_key))
+            .key_context(self.key_context())
+            .on_action(cx.listener(Self::answer_delete_yes))
+            .on_action(cx.listener(Self::answer_delete_no))
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::sync_all))
             .on_action(cx.listener(Self::toggle_activity))

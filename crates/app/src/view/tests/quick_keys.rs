@@ -29,3 +29,29 @@ fn gmail_style_letters_reply_archive_and_start_a_new_mail_but_not_while_typing(c
     let moved = moves_and_deletes(&rec);
     assert!(matches!(&moved[..], [Command::Move { messages, .. }] if messages == &vec![first]), "{moved:?}");
 }
+
+/// Review: on the Calendar and Contacts screens the mail list is not on screen, but E
+/// still archived the mail that was chosen there, and R and C opened a mail to write.
+#[gpui::test]
+fn keys_that_change_mail_do_nothing_on_the_other_screens(cx: &mut TestAppContext) {
+    let (store, ..) = store_with_archive_and_junk();
+    let (view, rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("down");
+    rec.take();
+    for screen in [Screen::Calendar, Screen::Contacts] {
+        view.update(cx, |v, cx| v.show_screen(screen, cx));
+        cx.run_until_parked();
+        rec.take();
+        cx.simulate_keystrokes("e a r c m delete ctrl-d");
+        assert_eq!(moves_and_deletes(&rec), vec![], "{screen:?}");
+        view.read_with(cx, |v, _| {
+            assert!(v.compose.is_none() && !v.move_menu, "{screen:?}");
+            assert_eq!(v.state.delete_question(), None);
+            assert_eq!(v.state.messages.len(), 30);
+        });
+    }
+    view.update(cx, |v, cx| v.show_screen(Screen::Mail, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("e");
+    assert!(matches!(&moves_and_deletes(&rec)[..], [Command::Move { .. }]), "back on Mail the key works");
+}

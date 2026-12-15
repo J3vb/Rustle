@@ -145,21 +145,6 @@ fn the_buttons_of_the_question_answer_it_and_it_counts_the_mail(cx: &mut TestApp
     );
 }
 
-#[gpui::test]
-fn the_question_goes_away_when_another_mail_is_chosen(cx: &mut TestAppContext) {
-    let (view, rec, cx) = open_with(cx, store_with_mail());
-    cx.simulate_keystrokes("down");
-    rec.take();
-    cx.simulate_keystrokes("delete");
-    assert!(cx.debug_bounds("delete-question").is_some());
-    cx.simulate_keystrokes("down");
-    assert!(cx.debug_bounds("delete-question").is_none(), "the question was about the other mail");
-    cx.simulate_keystrokes("enter");
-    undo_time_passes(cx);
-    assert_eq!(moves_and_deletes(&rec), vec![]);
-    view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 30));
-}
-
 /// With a Trash folder, a plain delete only moves the mail there: no question.
 #[gpui::test]
 fn a_delete_that_goes_to_trash_does_not_ask(cx: &mut TestAppContext) {
@@ -239,20 +224,6 @@ fn search_results_can_be_deleted(cx: &mut TestAppContext) {
     undo_time_passes(cx);
     assert!(matches!(moves_and_deletes(&rec)[..], [Command::Delete(_)]));
     view.read_with(cx, |v, _| assert!(v.state.messages.is_empty()));
-}
-
-/// Review: the question came back by itself when the same mail was chosen again.
-#[gpui::test]
-fn a_question_that_went_away_does_not_come_back_with_the_mail(cx: &mut TestAppContext) {
-    let (view, rec, cx) = open_with(cx, store_with_mail());
-    cx.simulate_keystrokes("down");
-    rec.take();
-    cx.simulate_keystrokes("delete down up");
-    assert!(cx.debug_bounds("delete-question").is_none(), "back on the mail: no question without a Delete press");
-    cx.simulate_keystrokes("enter");
-    undo_time_passes(cx);
-    assert_eq!(moves_and_deletes(&rec), vec![]);
-    view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 30));
 }
 
 /// Review: Ctrl+Q within the five seconds lost the delete: the mail was back at the next start.
@@ -342,4 +313,94 @@ fn mail_is_not_kept_hidden_after_its_delete_is_done(cx: &mut TestAppContext) {
         assert_eq!(v.state.hidden_for_a_delete(), 0);
         assert_eq!(v.state.messages.len(), 29);
     });
+}
+
+/// Review: with the question on screen, E archived the mail behind it (no undo for that).
+#[gpui::test]
+fn no_key_reaches_the_mail_behind_the_question(cx: &mut TestAppContext) {
+    let (store, ..) = store_with_archive_and_junk();
+    let (view, rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("down");
+    let first = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
+    rec.take();
+    cx.simulate_keystrokes("delete");
+    assert!(cx.debug_bounds("delete-question").is_some(), "this account has no Trash");
+    cx.simulate_keystrokes("e a m r c u f j down ctrl-r");
+    assert_eq!(rec.take(), vec![], "nothing was archived, moved, marked or opened");
+    view.read_with(cx, |v, _| {
+        assert!(v.compose.is_none() && !v.move_menu);
+        assert_eq!(v.state.selected().unwrap().id, first, "the same mail is still chosen");
+    });
+    assert!(cx.debug_bounds("delete-question").is_some(), "and the question still waits");
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("delete-question").is_none());
+    // The keys are back.
+    cx.simulate_keystrokes("e");
+    assert!(matches!(&moves_and_deletes(&rec)[..], [Command::Move { .. }]));
+}
+
+/// Review: when the engine did not take the delete, no answer ever came and the mail
+/// stayed hidden until Rustle was started again.
+#[gpui::test]
+fn a_delete_the_engine_did_not_take_shows_the_mail_again(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    cx.simulate_keystrokes("down delete");
+    view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 29));
+    rec.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    undo_time_passes(cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.messages.len(), 30, "back in the list");
+        assert_eq!(v.state.hidden_for_a_delete(), 0);
+        assert!(matches!(&v.state.status, Status::Error(m) if m.contains("Could not delete")), "{:?}", v.state.status);
+    });
+}
+
+/// Review: Ctrl+Z said "1 message is back" for mail that had gone another way meanwhile.
+#[gpui::test]
+fn undo_does_not_say_mail_is_back_when_it_is_gone(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail_and_trash());
+    cx.simulate_keystrokes("down");
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    cx.simulate_keystrokes("delete");
+    view.read_with(cx, |v, _| {
+        let at = v.state.store().message_location(first).unwrap();
+        v.state.store().delete_uids(at.folder, &[at.uid]).unwrap();
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.messages.len(), 29);
+        assert!(
+            matches!(&v.state.status, Status::Error(m) if m.contains("Nothing to bring back")),
+            "{:?}",
+            v.state.status
+        );
+    });
+}
+
+/// The keys cannot choose another mail while the question waits, but the list can change
+/// under it (a sync, a click in another window). Then the question is over: it does not
+/// come back with the mail (review), and the status bar forgets it too (review).
+#[gpui::test]
+fn the_question_is_over_when_other_mail_is_chosen_and_does_not_come_back(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("down");
+    rec.take();
+    cx.simulate_keystrokes("delete");
+    assert!(cx.debug_bounds("delete-question").is_some());
+    view.read_with(cx, |v, _| assert!(matches!(&v.state.status, Status::Error(m) if m.contains("for good"))));
+
+    view.update(cx, |v, cx| {
+        v.state.select_message(1);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("delete-question").is_none(), "the question was about the other mail");
+    view.read_with(cx, |v, _| assert!(!matches!(&v.state.status, Status::Error(_)), "{:?}", v.state.status));
+
+    cx.simulate_keystrokes("up");
+    assert!(cx.debug_bounds("delete-question").is_none(), "back on the mail: no question without a Delete press");
+    cx.simulate_keystrokes("enter");
+    undo_time_passes(cx);
+    assert_eq!(moves_and_deletes(&rec), vec![]);
+    view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 30));
 }

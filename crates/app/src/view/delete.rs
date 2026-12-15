@@ -5,11 +5,11 @@
 use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{Context, FontWeight, KeyDownEvent, Window, div, px};
+use gpui::{Context, FontWeight, KeyContext, Window, div, px};
 use rustle_domain::MessageId;
 use rustle_engine::Command;
 
-use super::{DeleteMessage, MailView, UndoDelete};
+use super::{AnswerDeleteNo, AnswerDeleteYes, DeleteMessage, MailView, Screen, UndoDelete};
 use crate::account_form::button;
 use crate::state::Status;
 use crate::theme::{Theme, scaled};
@@ -87,7 +87,17 @@ impl MailView {
             })
             .collect();
         tracing::debug!(asked = held.ids.len(), commands = cmds.len(), "held delete sent");
-        self.send_all(cmds);
+        let mut taken = true;
+        for cmd in cmds {
+            taken &= self.engine.offer(cmd);
+        }
+        if !taken {
+            // No answer will come for it: show the mail again instead of hiding it for good.
+            tracing::warn!("held delete was not taken by the engine");
+            self.a_delete_ended(true);
+            self.state.reload();
+            self.state.status = Status::Error("Could not delete: Rustle's mail engine is not running".into());
+        }
     }
 
     /// The engine finished a move or delete, or gave up on one.
@@ -116,15 +126,28 @@ impl MailView {
         true
     }
 
-    /// Enter says yes to the question. (Escape says no: see `close_menu` and `reader_escape`.)
-    pub(super) fn delete_question_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key == "enter"
-            && !event.keystroke.modifiers.modified()
-            && self.focus.is_focused(window)
-            && self.answer_delete_question(true, cx)
-        {
-            cx.stop_propagation();
+    pub(super) fn answer_delete_yes(&mut self, _: &AnswerDeleteYes, _: &mut Window, cx: &mut Context<Self>) {
+        self.answer_delete_question(true, cx);
+    }
+
+    pub(super) fn answer_delete_no(&mut self, _: &AnswerDeleteNo, _: &mut Window, cx: &mut Context<Self>) {
+        self.answer_delete_question(false, cx);
+    }
+
+    /// Which keys work now. While the question before a delete for good is on screen,
+    /// only its own two keys do: no key reaches the mail behind it. The keys that write,
+    /// delete or move mail need the Mail screen (`MailScreen`).
+    pub(super) fn key_context(&self) -> KeyContext {
+        let mut keys = KeyContext::default();
+        if self.state.delete_question().is_some() {
+            keys.add("DeleteQuestion");
+            return keys;
         }
+        keys.add("MailView");
+        if self.screen == Screen::Mail {
+            keys.add("MailScreen");
+        }
+        keys
     }
 
     pub(super) fn render_undo_button(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {

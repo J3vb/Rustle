@@ -21,8 +21,13 @@ impl MailState {
         if let Some(ix) = ids.first().and_then(|id| self.messages.iter().position(|m| m.id == *id)) {
             self.selected_message = Some(ix);
         }
-        let noun = if ids.len() == 1 { "message is" } else { "messages are" };
-        self.status = Status::Ok(format!("{} {noun} back", ids.len()));
+        // Counted in the store: mail that went another way meanwhile is not back.
+        let back = ids.iter().filter(|id| self.store.message_location(**id).is_ok()).count();
+        self.status = match back {
+            0 => Status::Error("Nothing to bring back: the mail was deleted or moved somewhere else".into()),
+            1 => Status::Ok("1 message is back".into()),
+            n => Status::Ok(format!("{n} messages are back")),
+        };
     }
 
     /// A move or delete ended. Mail whose delete still `waiting` for an undo stays hidden.
@@ -44,7 +49,10 @@ impl MailState {
     pub fn settle_delete_question(&mut self) {
         if self.confirm_delete.as_ref().is_some_and(|(asked, _)| *asked != self.selection()) {
             info!("delete for good: the selection changed, question dropped");
-            self.confirm_delete = None;
+            let (_, question) = self.confirm_delete.take().unwrap_or_default();
+            if self.status == Status::Error(question) {
+                self.status = Status::Idle;
+            }
         }
     }
 

@@ -284,7 +284,6 @@ impl MailView {
     fn reader_escape(&mut self, _: &CloseMenu, window: &mut Window, cx: &mut Context<Self>) {
         if self.link_warning.is_some() {
             self.close_link_warning(false, cx);
-        } else if self.answer_delete_question(false, cx) {
         } else if self.menu.take().is_some() || std::mem::take(&mut self.move_menu) || self.text_sel.take().is_some() {
             cx.notify();
         } else if self.compose.is_none() && self.ready_to_close(cx) {
@@ -302,8 +301,9 @@ impl MailView {
             _ => None,
         };
         let main = div()
-            .key_context("MailView")
-            .on_key_down(cx.listener(Self::delete_question_key))
+            .key_context(self.key_context())
+            .on_action(cx.listener(Self::answer_delete_yes))
+            .on_action(cx.listener(Self::answer_delete_no))
             .track_focus(&self.focus)
             .debug_selector(|| "reader".into())
             .on_action(cx.listener(Self::toggle_read))

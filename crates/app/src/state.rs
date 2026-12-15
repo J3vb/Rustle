@@ -342,6 +342,10 @@ impl MailState {
         let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
         found.truncate(self.limit as usize);
         self.add_own_replies(&mut found);
+        if !self.held.is_empty() {
+            // Own answers come from other folders: one of them can be held too.
+            found.retain(|m| !self.held.contains(&m.id));
+        }
         // The open message stays on screen: when newer mail of its conversation
         // came in and would fold it away, the conversation is shown opened.
         if let Some(open) = selected_uid.and_then(|id| found.iter().find(|m| m.id == id))
