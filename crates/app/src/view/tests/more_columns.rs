@@ -1,0 +1,356 @@
+//! The mark columns of the mail list (flag, paperclip, read dot, Junk), Correspondents,
+//! "Restore default columns", and text that stays on one line (see `view/message_row.rs`,
+//! `view/columns_row.rs` and `view/subject_line.rs`).
+
+use super::*;
+use crate::columns::ListColumns;
+use rustle_engine::FlagChange;
+
+fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> gpui::Bounds<gpui::Pixels> {
+    cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} not drawn"))
+}
+
+fn every_column() -> ListColumns {
+    ListColumns {
+        flag: true,
+        files: true,
+        from: true,
+        to: true,
+        who: true,
+        read: true,
+        junk: true,
+        size: true,
+        date: true,
+        ..ListColumns::default()
+    }
+}
+
+/// A big window with a list 900 wide and these columns.
+fn open_wide_with(
+    cx: &mut TestAppContext,
+    store: Store,
+    columns: ListColumns,
+) -> (Entity<MailView>, crate::link::Recorder, &mut VisualTestContext) {
+    let (view, rec, cx) = open_with(cx, store);
+    cx.simulate_resize(gpui::size(px(1900.), px(700.)));
+    view.update(cx, |v, cx| {
+        v.layout.list_w = 900.;
+        v.layout.columns = columns;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    rec.take();
+    (view, rec, cx)
+}
+
+fn flag_commands(rec: &crate::link::Recorder) -> Vec<Command> {
+    rec.take().into_iter().filter(|c| matches!(c, Command::SetFlags { .. } | Command::SetFlagsMany { .. })).collect()
+}
+
+/// Jeroen: "need to add more columns like these so you can sort on them" (the list of
+/// Thunderbird: star, attachment, subject, read dot, correspondents, junk, date).
+#[gpui::test]
+fn every_column_has_a_name_above_it_in_the_same_place(cx: &mut TestAppContext) {
+    let (store, ..) = store_with_archive_and_junk();
+    let (_view, _rec, cx) = open_wide_with(cx, store, every_column());
+    let pairs = [
+        ("column-flag", "flag-0"),
+        ("column-from", "from-0"),
+        ("column-to", "to-0"),
+        ("column-who", "who-0"),
+        ("column-subject", "subject-0"),
+        ("column-read", "read-0"),
+        ("column-junk", "junk-0"),
+        ("column-size", "size-0"),
+        ("column-date", "date-0"),
+    ];
+    let mut end = 0.;
+    for (name, cell) in pairs {
+        let (name_at, cell_at) = (bounds(cx, name), bounds(cx, cell));
+        assert_eq!(name_at.left(), cell_at.left(), "{name} starts where its column starts");
+        assert_eq!(name_at.size.width, cell_at.size.width, "{name} is as wide as its column");
+        assert!(f32::from(name_at.left()) >= end, "{name} comes after the column before it");
+        end = f32::from(name_at.right());
+    }
+    // The paperclip has a name too; this mail has no files, so its place is empty.
+    assert!(cx.debug_bounds("column-files").is_some());
+    assert!(cx.debug_bounds("files-0").is_none());
+}
+
+#[gpui::test]
+fn the_menu_offers_every_column_and_brings_back_the_default(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("layout.json");
+    let (view, _rec, cx) = open_with_layout(cx, store_with_mail(), LayoutFile(Some(file.clone())));
+    click(cx, "choose-columns");
+    let lines = [
+        "menu-column-flag",
+        "menu-column-files",
+        "menu-column-from",
+        "menu-column-to",
+        "menu-column-who",
+        "menu-column-read",
+        "menu-column-junk",
+        "menu-column-size",
+        "menu-column-date",
+        "menu-columns-default",
+    ];
+    assert_eq!(drawn(cx, &lines), lines);
+    assert!(cx.debug_bounds("menu-column-subject").is_none(), "the subject is always shown");
+
+    click(cx, "menu-column-flag");
+    for line in ["menu-column-read", "menu-column-who", "menu-column-date"] {
+        click(cx, "choose-columns");
+        click(cx, line);
+    }
+    view.update(cx, |v, cx| {
+        v.layout.columns.set_width(Column::From, 200.);
+        cx.notify();
+    });
+    let chosen = view.read_with(cx, |v, _| v.layout.columns.clone());
+    assert!(chosen.flag && chosen.read && chosen.who && !chosen.date);
+
+    click(cx, "choose-columns");
+    let marks = ["menu-column-flag-on", "menu-column-read-on", "menu-column-who-on", "menu-column-date-on"];
+    assert_eq!(drawn(cx, &marks), ["menu-column-flag-on", "menu-column-read-on", "menu-column-who-on"]);
+    click(cx, "menu-columns-default");
+    assert!(cx.debug_bounds("context-menu").is_none());
+    assert_eq!(view.read_with(cx, |v, _| v.layout.columns.clone()), ListColumns::default());
+    assert_eq!(drawn(cx, &["flag-0", "from-0", "who-0", "read-0", "date-0"]), ["from-0", "date-0"]);
+
+    // The default is what is remembered.
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(Layout::load(&file).columns, ListColumns::default());
+}
+
+#[gpui::test]
+fn a_click_on_the_flag_flags_that_row_and_leaves_the_selection(cx: &mut TestAppContext) {
+    let columns = ListColumns { flag: true, ..ListColumns::default() };
+    let (view, rec, cx) = open_wide_with(cx, store_with_mail(), columns);
+    click(cx, "message-0");
+    rec.take();
+    let (open, third) = view.read_with(cx, |v, _| (v.state.selected().unwrap().id, v.state.messages[2].id));
+
+    click(cx, "flag-2");
+    let flag = |flagged| FlagChange { seen: None, flagged: Some(flagged), answered: None };
+    assert_eq!(flag_commands(&rec), vec![Command::SetFlags { message: third, change: flag(true) }]);
+    view.read_with(cx, |v, _| {
+        assert!(v.state.messages[2].flags.flagged);
+        assert_eq!(v.state.selected().unwrap().id, open, "the open mail stays open");
+        assert_eq!(v.state.selection(), vec![open]);
+    });
+
+    click(cx, "flag-2");
+    assert_eq!(flag_commands(&rec), vec![Command::SetFlags { message: third, change: flag(false) }]);
+    view.read_with(cx, |v, _| assert!(!v.state.messages[2].flags.flagged));
+}
+
+#[gpui::test]
+fn a_click_on_the_dot_marks_read_or_unread(cx: &mut TestAppContext) {
+    let columns = ListColumns { read: true, ..ListColumns::default() };
+    let (view, rec, cx) = open_wide_with(cx, store_with_mail(), columns);
+    let unread =
+        |v: &MailView| v.state.accounts[0].folders.iter().find(|f| f.role == Some(FolderRole::Inbox)).unwrap().unread;
+    // The newest mail (uid 30) is read, the one under it is not.
+    let (first, second, before) =
+        view.read_with(cx, |v, _| (v.state.messages[0].id, v.state.messages[1].id, unread(v)));
+    view.read_with(cx, |v, _| assert!(v.state.messages[0].flags.seen && !v.state.messages[1].flags.seen));
+
+    click(cx, "read-0");
+    let seen = |seen| FlagChange { seen: Some(seen), flagged: None, answered: None };
+    assert_eq!(flag_commands(&rec), vec![Command::SetFlags { message: first, change: seen(false) }]);
+    click(cx, "read-1");
+    assert_eq!(flag_commands(&rec), vec![Command::SetFlags { message: second, change: seen(true) }]);
+    view.read_with(cx, |v, _| {
+        assert!(!v.state.messages[0].flags.seen && v.state.messages[1].flags.seen);
+        assert_eq!(unread(v), before, "one more and one less unread in the folder");
+        assert_eq!(v.state.selected_message, None, "no mail was opened by it");
+    });
+    assert!(rec.take().is_empty(), "nothing else was asked of the engine");
+}
+
+#[gpui::test]
+fn a_click_on_the_junk_mark_moves_the_row_to_junk_and_back(cx: &mut TestAppContext) {
+    let (store, inbox, _, junk) = store_with_archive_and_junk();
+    let columns = ListColumns { junk: true, ..ListColumns::default() };
+    let (view, rec, cx) = open_wide_with(cx, store, columns);
+    click(cx, "message-0");
+    rec.take();
+    let (open, second) = view.read_with(cx, |v, _| (v.state.selected().unwrap().id, v.state.messages[1].id));
+
+    click(cx, "junk-1");
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Move { messages: vec![second], to: junk }]);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.messages.len(), 29);
+        assert_eq!(v.state.selected().unwrap().id, open, "the open mail stays open");
+    });
+
+    // The open mail itself: the one that takes its place is opened.
+    click(cx, "junk-0");
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Move { messages: vec![open], to: junk }]);
+    view.read_with(cx, |v, _| {
+        let now = v.state.selected().unwrap().id;
+        assert!(now != open && matches!(&v.state.body, BodyView::Loading(id) | BodyView::Ready(id, _) if *id == now));
+    });
+
+    // In Junk the mark brings a mail back to the Inbox.
+    view.update(cx, |v, cx| {
+        v.state.select_folder(junk);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    rec.take();
+    let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+    click(cx, "junk-0");
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Move { messages: vec![id], to: inbox }]);
+}
+
+#[gpui::test]
+fn without_a_junk_folder_the_junk_column_is_empty(cx: &mut TestAppContext) {
+    let columns = ListColumns { junk: true, ..ListColumns::default() };
+    let (view, rec, cx) = open_wide_with(cx, store_with_mail(), columns);
+    assert!(cx.debug_bounds("column-junk").is_some());
+    assert!(cx.debug_bounds("junk-0").is_none());
+    assert!(view.update(cx, |v, _| v.state.toggle_spam_at(0)).is_empty());
+    assert!(rec.take().is_empty());
+}
+
+/// A closed conversation is one row: its marks speak for, and change, all its mail.
+#[gpui::test]
+fn the_marks_of_a_closed_conversation_are_for_all_its_mail(cx: &mut TestAppContext) {
+    let columns = ListColumns { flag: true, read: true, ..ListColumns::default() };
+    let (view, rec, cx) = open_wide_with(cx, store_with_conversation(), columns);
+    let ids = view.read_with(cx, |v, _| v.state.drag_ids(0));
+    assert_eq!(ids.len(), 3);
+
+    click(cx, "flag-0");
+    let change = FlagChange { seen: None, flagged: Some(true), answered: None };
+    assert_eq!(flag_commands(&rec), vec![Command::SetFlagsMany { messages: ids.clone(), change }]);
+    assert!(matches!(view.read_with(cx, |v, _| v.state.thread_row(0)), ThreadRow::Lead { flagged: true, .. }));
+
+    // One of the three is unread: the dot marks all read, the next click all unread.
+    click(cx, "read-0");
+    let change = FlagChange { seen: Some(true), flagged: None, answered: None };
+    assert_eq!(flag_commands(&rec), vec![Command::SetFlagsMany { messages: ids.clone(), change }]);
+    click(cx, "read-0");
+    let change = FlagChange { seen: Some(false), flagged: None, answered: None };
+    assert_eq!(flag_commands(&rec), vec![Command::SetFlagsMany { messages: ids, change }]);
+    assert!(matches!(view.read_with(cx, |v, _| v.state.thread_row(0)), ThreadRow::Lead { unread: 3, open: false, .. }));
+}
+
+/// With a mark column in front, an older mail of an open conversation keeps its marks
+/// in line: only its first text starts a step to the right.
+#[gpui::test]
+fn in_an_open_conversation_the_marks_stay_in_line(cx: &mut TestAppContext) {
+    let (_view, _rec, cx) = open_wide_with(cx, store_with_conversation(), every_column());
+    click(cx, "thread-arrow-0");
+    for (older, first) in [("flag-1", "flag-0"), ("from-1", "from-0"), ("to-1", "to-0"), ("read-1", "read-0")] {
+        let (older_at, first_at) = (bounds(cx, older), bounds(cx, first));
+        assert_eq!(older_at.left(), first_at.left(), "{older} starts where {first} starts");
+        assert_eq!(older_at.right(), first_at.right(), "{older} ends where {first} ends");
+    }
+    assert!(bounds(cx, "subject-1").left() == bounds(cx, "subject-0").left(), "the subject too");
+    assert_eq!(bounds(cx, "date-1").right(), bounds(cx, "column-date").right());
+}
+
+/// The paperclip and the flag follow the subject, until they have a column of their own.
+#[gpui::test]
+fn a_mark_is_drawn_once(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let inbox = store.list_folders(store.list_accounts().unwrap()[0].id).unwrap()[0].id;
+    let mut with_file = store_headers(1);
+    with_file[0].uid = 40;
+    with_file[0].date = 1_797_000_900;
+    with_file[0].has_attachments = true;
+    store.upsert_messages(inbox, &with_file).unwrap();
+    let (view, _rec, cx) = open_wide_with(cx, store, ListColumns::default());
+    assert_eq!(drawn(cx, &["clip-0", "files-0"]), ["clip-0"]);
+
+    view.update(cx, |v, cx| {
+        v.layout.columns.files = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(drawn(cx, &["clip-0", "files-0", "files-1"]), ["files-0"]);
+    assert_eq!(bounds(cx, "files-0").center().x, bounds(cx, "column-files").center().x);
+}
+
+fn store_with_long_subjects() -> Store {
+    let store = store_with_mail();
+    let inbox = store.list_folders(store.list_accounts().unwrap()[0].id).unwrap()[0].id;
+    let mut long = store_headers(2);
+    long[0].uid = 40;
+    long[0].date = 1_797_000_900;
+    long[0].subject = "A very long subject that goes on and on about nothing at all. ".repeat(12);
+    long[0].from =
+        Some(Address { name: Some("Somebody With A Very Long Name ".repeat(6)), email: "s@example.be".into() });
+    long[1].uid = 41;
+    long[1].date = 1_797_000_901;
+    long[1].subject = "First line\r\nsecond line\nthird\tline\u{2028}fourth".into();
+    long[1].to = vec![Address { name: Some("Line\nbreak".into()), email: "l@example.be".into() }];
+    store.upsert_messages(inbox, &long).unwrap();
+    store
+}
+
+/// Jeroen: "need to also make sure that the mail titles or subjects dont make the UI
+/// get pushed to a new line".
+#[gpui::test]
+fn a_long_subject_stays_on_one_line_in_the_list(cx: &mut TestAppContext) {
+    for columns in [ListColumns::default(), every_column()] {
+        let (_view, _rec, cx) = open_wide_with(cx, store_with_long_subjects(), columns);
+        let plain = bounds(cx, "message-2");
+        let line = bounds(cx, "subject-2").size.height;
+        for (row, subject, date) in [("message-0", "subject-0", "date-0"), ("message-1", "subject-1", "date-1")] {
+            let (row, subject, date) = (bounds(cx, row), bounds(cx, subject), bounds(cx, date));
+            assert_eq!(row.size, plain.size, "the row is as high and as wide as any other");
+            assert_eq!(subject.size.height, line, "the subject takes one line");
+            assert!(subject.right() <= date.left(), "and ends before the date");
+            assert_eq!(date.right(), bounds(cx, "date-2").right(), "the date stays where it is");
+        }
+        assert_eq!(bounds(cx, "list-columns").size.width, plain.size.width);
+    }
+}
+
+#[gpui::test]
+fn a_long_subject_above_the_mail_takes_one_line_until_it_is_clicked(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_wide_with(cx, store_with_long_subjects(), ListColumns::default());
+    let window_w = cx.update(|window, _| window.viewport_size().width);
+    click(cx, "message-2");
+    let line = bounds(cx, "mail-subject").size.height;
+
+    for row in ["message-1", "message-0"] {
+        click(cx, row);
+        let subject = bounds(cx, "mail-subject");
+        assert_eq!(subject.size.height, line, "{row}: one line, like a short subject");
+        assert!(subject.right() <= window_w, "{row}: cut where the window ends");
+    }
+
+    // A click shows it whole, a second click folds it again.
+    click(cx, "mail-subject");
+    let whole = bounds(cx, "mail-subject");
+    assert!(whole.size.height > line * 2., "the whole subject takes the lines it needs");
+    assert!(whole.right() <= window_w);
+    click(cx, "mail-subject");
+    assert_eq!(bounds(cx, "mail-subject").size.height, line);
+
+    // Another mail starts on one line again, also when the first is opened later.
+    click(cx, "mail-subject");
+    click(cx, "message-1");
+    assert_eq!(bounds(cx, "mail-subject").size.height, line);
+    click(cx, "message-0");
+    assert!(bounds(cx, "mail-subject").size.height > line * 2., "it was left whole");
+    view.read_with(cx, |v, _| assert!(v.whole_subject.is_some()));
+}
+
+/// A column that has a picture for a name says what it is when the mouse rests on it.
+#[gpui::test]
+fn a_mark_column_says_its_name_in_a_tip(cx: &mut TestAppContext) {
+    let (_view, _rec, cx) = open_wide_with(cx, store_with_mail(), every_column());
+    let name = center(cx, "column-flag");
+    cx.simulate_mouse_move(name, None, Modifiers::none());
+    cx.executor().advance_clock(Duration::from_millis(1200));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("column-tip").is_some());
+    assert!(cx.debug_bounds("columns-tip").is_none() && cx.debug_bounds("action-tip").is_none());
+}

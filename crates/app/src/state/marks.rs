@@ -1,0 +1,116 @@
+//! Flag, read and Junk. For the selection (keys, buttons, menu), and for one row when
+//! its mark is clicked in the mail list: that changes the row (a closed conversation:
+//! all its mail) and leaves the selection alone.
+
+use rustle_domain::{FolderId, FolderRole, MessageId};
+use rustle_engine::{Command, FlagChange};
+use tracing::info;
+
+use super::{MailState, SpamAction};
+
+impl MailState {
+    /// Mark read or unread. With several selected: all read if any is unread, otherwise all unread.
+    pub fn toggle_read(&mut self) -> Vec<Command> {
+        let ids = self.selection();
+        if ids.len() > 1 {
+            let seen = !self.selection_all(|m| m.flags.seen);
+            for id in &ids {
+                self.set_seen_locally(*id, seen);
+            }
+            info!(count = ids.len(), seen, "bulk read change requested");
+            return vec![Command::SetFlagsMany {
+                messages: ids,
+                change: FlagChange { seen: Some(seen), flagged: None, answered: None },
+            }];
+        }
+        let Some(ix) = self.selected_message else { return Vec::new() };
+        let (id, seen) = (self.messages[ix].id, self.messages[ix].flags.seen);
+        self.set_seen_locally(id, !seen);
+        vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(!seen), flagged: None, answered: None } }]
+    }
+
+    /// Flag or unflag. With several selected: flag all if any is unflagged, otherwise unflag all.
+    pub fn toggle_flag(&mut self) -> Vec<Command> {
+        let ids = self.selection();
+        if ids.len() > 1 {
+            let flagged = !self.selection_all(|m| m.flags.flagged);
+            for m in self.loaded_mut().filter(|m| ids.contains(&m.id)) {
+                m.flags.flagged = flagged;
+            }
+            info!(count = ids.len(), flagged, "bulk flag change requested");
+            return vec![Command::SetFlagsMany {
+                messages: ids,
+                change: FlagChange { seen: None, flagged: Some(flagged), answered: None },
+            }];
+        }
+        let Some(ix) = self.selected_message else { return Vec::new() };
+        let m = &mut self.messages[ix];
+        m.flags.flagged = !m.flags.flagged;
+        vec![Command::SetFlags {
+            message: m.id,
+            change: FlagChange { seen: None, flagged: Some(m.flags.flagged), answered: None },
+        }]
+    }
+
+    /// The mail that row `index` stands for: itself and what is folded under it.
+    fn row_ids(&self, index: usize) -> Vec<MessageId> {
+        self.with_folded(self.messages.get(index).map(|m| m.id).into_iter().collect())
+    }
+
+    fn flags_command(ids: Vec<MessageId>, change: FlagChange) -> Vec<Command> {
+        match ids[..] {
+            [] => Vec::new(),
+            [message] => vec![Command::SetFlags { message, change }],
+            _ => vec![Command::SetFlagsMany { messages: ids, change }],
+        }
+    }
+
+    /// Flag the mail of this row, or take the flag off when all of it is flagged.
+    pub fn toggle_flag_at(&mut self, index: usize) -> Vec<Command> {
+        let ids = self.row_ids(index);
+        let flagged = !self.loaded().filter(|m| ids.contains(&m.id)).all(|m| m.flags.flagged);
+        for m in self.loaded_mut().filter(|m| ids.contains(&m.id)) {
+            m.flags.flagged = flagged;
+        }
+        info!(count = ids.len(), flagged, "flag changed from the list column");
+        Self::flags_command(ids, FlagChange { seen: None, flagged: Some(flagged), answered: None })
+    }
+
+    /// Mark the mail of this row read, or unread when all of it is read.
+    pub fn toggle_read_at(&mut self, index: usize) -> Vec<Command> {
+        let ids = self.row_ids(index);
+        let seen = !self.loaded().filter(|m| ids.contains(&m.id)).all(|m| m.flags.seen);
+        for id in &ids {
+            self.set_seen_locally(*id, seen);
+        }
+        info!(count = ids.len(), seen, "read state changed from the list column");
+        Self::flags_command(ids, FlagChange { seen: Some(seen), flagged: None, answered: None })
+    }
+
+    /// What a click on the Junk mark of this row does, if anything: to Junk, or from
+    /// Junk back to the Inbox. Nothing without such a folder in the mail's account.
+    pub fn spam_action_at(&self, index: usize) -> Option<SpamAction> {
+        let from = self.messages.get(index)?.folder_id;
+        let tree = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == from))?;
+        let in_junk = tree.folders.iter().any(|f| f.id == from && f.role == Some(FolderRole::Junk));
+        let wanted = if in_junk { FolderRole::Inbox } else { FolderRole::Junk };
+        let to: FolderId = tree.folders.iter().find(|f| f.role == Some(wanted) && f.selectable)?.id;
+        Some(if in_junk { SpamAction::NotSpam(to) } else { SpamAction::Spam(to) })
+    }
+
+    /// Move the mail of this row to Junk, or from Junk back to the Inbox.
+    pub fn toggle_spam_at(&mut self, index: usize) -> Vec<Command> {
+        match self.spam_action_at(index) {
+            Some(SpamAction::Spam(to) | SpamAction::NotSpam(to)) => {
+                let ids = self.row_ids(index);
+                self.move_messages(&ids, to)
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Mail in this folder goes out: its list shows who it is to, not who it is from.
+    pub fn is_outgoing(&self, folder: FolderId) -> bool {
+        self.folder(folder).is_some_and(|f| matches!(f.role, Some(FolderRole::Sent | FolderRole::Drafts)))
+    }
+}

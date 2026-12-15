@@ -176,9 +176,25 @@ Click the small wheel behind an account's name in the folder list, type the text
 
 ## Columns of the mail list
 
-Above the mail list is a row with the names of its columns: **From**, **Subject** and **Date**. Click the small button at the left of that row (or right-click the row) to choose the columns: **From**, **To**, **Size** and **Date** can be switched on and off; a check mark shows what is on. The subject is always there. **To** is handy in the Sent folder.
+Above the mail list is a row with the names of its columns: **From**, **Subject** and **Date**. Click the small button at the left of that row (or right-click the row) to choose the columns; a check mark shows what is on. The subject is always there. **Restore default columns** at the bottom of that list brings back From, Subject and Date at their first widths.
 
-Drag the line behind **From** or **To** to make that column wider or narrower. A column stops growing where the list runs out of room; make the list wider first if you want more. When the list is too narrow for everything, the name columns shrink first; after that Size is left out, and then To (unless From is switched off), until there is room again. While the names are shrunk like that, their edges cannot be dragged. Your choice and the widths are remembered.
+| Column | What it shows |
+| --- | --- |
+| **Flag** | A small flag. Click it to flag the mail, click again to take the flag off. |
+| **Attachment** | A paperclip on mail that carries files. |
+| **From** | Who sent the mail. |
+| **To** | Who the mail is to. Handy in the Sent folder. |
+| **Correspondents** | Who the mail is with: the sender, and in Sent and Drafts the people it is to. One column that fits every folder. |
+| **Read or unread** | A dot: filled for unread mail. Click it to mark the mail read or unread. |
+| **Junk** | Click the mark to move the mail to Junk. In the Junk folder it moves the mail back to the Inbox. Empty when the account has no Junk folder. |
+| **Size** | How big the mail is. |
+| **Date** | When it came. |
+
+A click on the flag, the dot or the Junk mark is for that row only: it does not open the mail and your selection stays as it is. On a closed conversation it is for all its mail. The columns with a small picture for a name say what they are when the mouse rests on the picture.
+
+Every row is one line high. A subject or a name that is too long is cut with "…"; make the list or the column wider to read more. The subject above an open mail is one line too: click it to read it whole, click again to fold it.
+
+Drag the line behind **From**, **To** or **Correspondents** to make that column wider or narrower. A column stops growing where the list runs out of room; make the list wider first if you want more. When the list is too narrow for everything, the name columns shrink first; after that columns are left out one by one until there is room again: Size, Junk, the read dot, the paperclip, the flag, then To and Correspondents (one name column always stays). While the names are shrunk like that, their edges cannot be dragged. Your choice and the widths are remembered.
 
 A closed conversation shows the size of all its mails together.
 

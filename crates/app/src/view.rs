@@ -58,12 +58,13 @@ mod reminders;
 mod safe_link;
 mod sidebar;
 mod snooze;
+mod subject_line;
 mod unsubscribe;
 mod web;
 mod window_place;
 mod zoom;
 
-use message_row::{MEMBER_STEP, message_row};
+use message_row::{message_row, one_line};
 pub use web::WebMaker;
 
 actions!(
@@ -149,6 +150,7 @@ enum MenuItem {
     SaveEml,
     ViewSource,
     ToggleColumn(Column),
+    DefaultColumns,
     MarkFolderRead(FolderId),
     NewFolder(AccountId, Option<FolderId>),
     RenameFolder(FolderId),
@@ -359,6 +361,8 @@ pub struct MailView {
     fitted: (f32, f32),
     /// The columns of the mail list that fit the list as it is now.
     list_fit: columns::Fit,
+    /// The mail whose subject is shown whole above it (see `view/subject_line.rs`).
+    whole_subject: Option<MessageId>,
     layout_file: LayoutFile,
     layout_dirty: bool,
     list_scroll: UniformListScrollHandle,
@@ -566,6 +570,7 @@ impl MailView {
             layout,
             layout_file,
             list_fit: columns::Fit::default(),
+            whole_subject: None,
             layout_dirty: false,
             list_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -1424,10 +1429,9 @@ impl MailView {
                 }
             }
             MenuAbout::Columns => {
-                items.push((MenuItem::ToggleColumn(Column::From), "menu-column-from", "From"));
-                items.push((MenuItem::ToggleColumn(Column::To), "menu-column-to", "To"));
-                items.push((MenuItem::ToggleColumn(Column::Size), "menu-column-size", "Size"));
-                items.push((MenuItem::ToggleColumn(Column::Date), "menu-column-date", "Date"));
+                let chosen = columns::ALL.into_iter().filter(|c| *c != Column::Subject);
+                items.extend(chosen.map(|c| (MenuItem::ToggleColumn(c), c.menu_name(), c.title())));
+                items.push((MenuItem::DefaultColumns, "menu-columns-default", "Restore default columns"));
             }
             MenuAbout::Account(id) => {
                 items.push((MenuItem::NewFolder(id, None), "menu-new-folder", "New folder…"));
@@ -1465,6 +1469,7 @@ impl MailView {
                 }
             }
             MenuItem::ToggleColumn(column) => self.toggle_column(column),
+            MenuItem::DefaultColumns => self.default_columns(),
             MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
             MenuItem::StepAccount(account, by) => self.step_account(account, by, cx),
@@ -2250,7 +2255,6 @@ impl MailView {
                                         return footer_row(ix, footer)
                                             .on_click(cx.listener(|this, _, _, cx| this.load_older(cx)));
                                     }
-                                    let selected = this.state.is_selected(ix);
                                     let m = &this.state.messages[ix];
                                     let ids = this.state.drag_ids(ix);
                                     let dragged = DraggedMessage {
@@ -2259,42 +2263,11 @@ impl MailView {
                                         } else if m.subject.is_empty() {
                                             "(no subject)".into()
                                         } else {
-                                            m.subject.clone().into()
+                                            one_line(&m.subject).into()
                                         },
                                         ids,
                                     };
-                                    // Search results and sent answers in a conversation say where they live.
-                                    let folder = (this.state.search.is_some() || this.state.lives_elsewhere(m))
-                                        .then(|| this.state.folder(m.folder_id))
-                                        .flatten()
-                                        .map(|f| f.display_name());
-                                    let thread = this.state.thread_row(ix);
-                                    let arrow = matches!(thread, ThreadRow::Lead { .. }).then(|| {
-                                        let open = matches!(thread, ThreadRow::Lead { open: true, .. });
-                                        div()
-                                            .id(("thread-arrow", ix))
-                                            .debug_selector(move || format!("thread-arrow-{ix}"))
-                                            .flex()
-                                            .flex_none()
-                                            .items_center()
-                                            .justify_center()
-                                            .size_full()
-                                            .rounded(px(3.))
-                                            .text_xs()
-                                            .hover(|s| s.bg(Theme::hover()).text_color(Theme::bright()))
-                                            .child(if open { "▾" } else { "▸" })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.toggle_thread(ix, cx);
-                                            }))
-                                            .into_any_element()
-                                    });
-                                    let columns = if thread == ThreadRow::Member {
-                                        this.list_fit.stepped(MEMBER_STEP * this.text_scale())
-                                    } else {
-                                        this.list_fit
-                                    };
-                                    message_row(m, ix, selected, folder, thread, arrow, columns)
+                                    message_row(this, ix, cx)
                                         .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
                                         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                                             this.click_row(ix, ev.modifiers(), window, cx);
@@ -2469,13 +2442,7 @@ impl MailView {
             .gap_4()
             .px(px(28.))
             .py(px(22.))
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(Theme::bright())
-                    .child(if m.subject.is_empty() { "(no subject)".to_string() } else { m.subject.clone() }),
-            )
+            .child(self.render_subject(m, cx))
             .child(
                 div()
                     .flex()
@@ -8434,6 +8401,7 @@ mod tests {
     mod compose;
     mod compose_window;
     mod mail_file;
+    mod more_columns;
     mod notice_privacy;
     mod pdf;
     mod safe_link;
