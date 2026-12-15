@@ -600,9 +600,7 @@ impl MailView {
             None => {
                 let (FolderPrefs { collapsed, order, last_folder, hidden }, can_save) =
                     FolderPrefs::load(&store, layout_file.0.as_deref());
-                let mut state = MailState::arranged(store.clone(), collapsed, order);
-                state.hidden = hidden;
-                (state, last_folder, can_save)
+                (MailState::arranged(store.clone(), collapsed, order, hidden), last_folder, can_save)
             }
         };
         Self {
@@ -722,7 +720,12 @@ impl MailView {
                         let failed = matches!(event, rustle_engine::Event::RelocateFailed { .. });
                         view.a_delete_ended(failed);
                     }
+                    let hidden =
+                        matches!(event, rustle_engine::Event::FolderEdited { .. }).then(|| view.state.hidden.clone());
                     view.state.apply_event(&event);
+                    if hidden.is_some_and(|before| before != view.state.hidden) {
+                        view.remember_sidebar(cx);
+                    }
                     let cmds = view.state.take_pending();
                     view.send_all(cmds);
                     view.form_sees(&event, cx);
@@ -1485,9 +1488,11 @@ impl MailView {
                 if self.state.can_step_folder(id, 1) {
                     items.push((MenuItem::StepFolder(id, 1), "menu-folder-down", "Move down"));
                 }
-                if self.state.is_hidden(id) {
+                if self.state.in_hidden_folder(id) {
+                    // The folder it sits in is the one to show again.
+                } else if self.state.is_hidden(id) {
                     items.push((MenuItem::HideFolder(id, false), "menu-show-folder", "Show in folder list"));
-                } else if !self.state.in_hidden_folder(id) {
+                } else {
                     items.push((MenuItem::HideFolder(id, true), "menu-hide-folder", "Hide folder"));
                 }
             }

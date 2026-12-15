@@ -10,6 +10,8 @@ use super::folder_key;
 
 /// Gmail's folders that hold mail a second time.
 const GMAIL_PARENTS: [&str; 2] = ["[Gmail]", "[Google Mail]"];
+/// Gmail's "Important" in the languages Rustle is most likely used in: Gmail names its folders in the account's language.
+const IMPORTANT: [&str; 4] = ["Important", "Belangrijk", "Wichtig", "Importante"];
 /// Outlook's folder of sync problems, in the languages Rustle is most likely used in.
 const SYNC_ISSUES: [&str; 4] =
     ["sync issues", "synchronisatieproblemen", "synchronisierungsprobleme", "problèmes de synchronisation"];
@@ -36,14 +38,17 @@ pub fn hidden_by_default(folder: &Folder) -> bool {
         None => &folder.path,
     };
     if let Some(d) = delimiter
-        && GMAIL_PARENTS.iter().any(|g| folder.path == format!("{g}{d}Important"))
+        && let Some((parent, name)) = folder.path.split_once(d)
+        && GMAIL_PARENTS.contains(&parent)
+        && IMPORTANT.contains(&name)
     {
         return true;
     }
-    // Only at the top of the account: its subfolders go with it.
+    // Only at the top of the account: its subfolders go with it. Outlook may add
+    // "(This computer only)" to the name.
     top == folder.path && {
         let name = folder.path.to_lowercase();
-        SYNC_ISSUES.iter().any(|s| name.starts_with(s))
+        SYNC_ISSUES.iter().any(|s| name == *s || name.starts_with(&format!("{s} (")))
     }
 }
 
@@ -52,6 +57,26 @@ impl Hidden {
     pub fn is_hidden(&self, email: &str, folder: &Folder) -> bool {
         let key = folder_key(email, &folder.path);
         self.folders.contains(&key) || (!self.shown.contains(&key) && hidden_by_default(folder))
+    }
+
+    /// A folder was renamed: the settings of it and of what sits in it follow. Says whether any did.
+    pub fn rename(&mut self, email: &str, old: &str, new: &str, delimiter: &str) -> bool {
+        let before = folder_key(email, old);
+        let under = format!("{before}{delimiter}");
+        let mut changed = false;
+        for set in [&mut self.folders, &mut self.shown] {
+            let moved: Vec<String> = set
+                .iter()
+                .filter(|k| **k == before || (!delimiter.is_empty() && k.starts_with(&under)))
+                .cloned()
+                .collect();
+            for key in moved {
+                set.remove(&key);
+                set.insert(format!("{}{}", folder_key(email, new), &key[before.len()..]));
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Leave a folder out of the folder list (true) or put it back (false). Says whether anything changed.
@@ -105,6 +130,8 @@ mod tests {
         assert!(hidden_by_default(&folder("Sync Issues", None)));
         assert!(hidden_by_default(&folder("Synchronisatieproblemen", None)));
         assert!(hidden_by_default(&folder("Sync Issues (This computer only)", None)));
+        assert!(hidden_by_default(&folder("[Gmail]/Belangrijk", None)), "Gmail in Dutch");
+        assert!(!hidden_by_default(&folder("Sync issues backlog", None)), "a folder of your own");
         assert!(!hidden_by_default(&folder("Sync Issues/Conflicts", None)), "goes with its parent instead");
         assert!(!hidden_by_default(&folder("Projects/Important", None)));
         assert!(!hidden_by_default(&folder("INBOX", Some(FolderRole::Inbox))));
@@ -127,6 +154,18 @@ mod tests {
 
         assert!(hidden.set("me@x", &jobs, false) && hidden.set("me@x", &all, true));
         assert_eq!(hidden, Hidden::default(), "back to the start: nothing to remember");
+
+        // Review finding: a rename keeps the folder (and what is in it) hidden.
+        assert!(hidden.set("me@x", &jobs, true));
+        hidden.folders.insert(folder_key("me@x", "Jobs/Old"));
+        hidden.folders.insert(folder_key("me@x", "Jobsite"));
+        assert!(hidden.rename("me@x", "Jobs", "Work", "/"));
+        assert!(hidden.is_hidden("me@x", &folder("Work", None)) && !hidden.is_hidden("me@x", &jobs));
+        assert!(hidden.folders.contains(&folder_key("me@x", "Work/Old")));
+        assert!(hidden.folders.contains(&folder_key("me@x", "Jobsite")), "only what sits in it");
+        assert!(!hidden.rename("other@x", "Work", "Jobs", "/"));
+        hidden.folders.clear();
+
         let text = serde_json::to_string(&hidden).unwrap();
         assert_eq!(serde_json::from_str::<Hidden>(&text).unwrap(), hidden);
     }

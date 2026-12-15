@@ -192,13 +192,13 @@ fn thread_key(m: &MessageSummary) -> i64 {
 impl MailState {
     #[cfg(test)]
     pub fn new(store: Store) -> Self {
-        Self::arranged(store, Collapsed::default(), Order::default())
+        Self::arranged(store, Collapsed::default(), Order::default(), Hidden::default())
     }
 
     /// The state behind a window that shows one mail. The message is selected; `open_selected`
     /// shows it. When it is deleted or moved away the list is empty and nothing is selected.
     pub fn single(store: Store, message: MessageId) -> Self {
-        let mut s = Self::arranged(store, Collapsed::default(), Order::default());
+        let mut s = Self::arranged(store, Collapsed::default(), Order::default(), Hidden::default());
         s.single = Some(message);
         s.conversations = false;
         s.selected_folder = s.store.message_summary(message).ok().flatten().map(|m| m.folder_id);
@@ -240,13 +240,13 @@ impl MailState {
 
     /// Start with what the user closed and the order they chose, so the first folder
     /// that opens is the Inbox of the account they put on top.
-    pub fn arranged(store: Store, collapsed: Collapsed, order: Order) -> Self {
+    pub fn arranged(store: Store, collapsed: Collapsed, order: Order, hidden: Hidden) -> Self {
         let mut s = Self {
             store,
             accounts: Vec::new(),
             collapsed,
             order,
-            hidden: Hidden::default(),
+            hidden,
             revealed: HashSet::new(),
             single: None,
             selected_folder: None,
@@ -327,7 +327,11 @@ impl MailState {
 
     fn default_folder(&self) -> Option<FolderId> {
         let first = self.accounts.first()?;
-        first.folders.iter().find(|f| f.role == Some(FolderRole::Inbox)).or(first.folders.first()).map(|f| f.id)
+        let is_inbox = |f: &&Folder| f.role == Some(FolderRole::Inbox);
+        // A folder on screen if there is one: not one you hid.
+        let shown: Vec<&Folder> = self.shown_folders(first).collect();
+        let pick = shown.iter().copied().find(is_inbox).or(shown.first().copied());
+        pick.or_else(|| first.folders.iter().find(is_inbox)).or(first.folders.first()).map(|f| f.id)
     }
 
     fn reload_messages(&mut self) {
@@ -1757,6 +1761,12 @@ impl MailState {
                 self.reload();
             }
             Event::FolderEdited { edit, .. } => {
+                let renamed = match edit {
+                    FolderEdit::Renamed { folder, .. } => self
+                        .place_of(*folder)
+                        .map(|(ix, path)| (self.accounts[ix].account.config.email.clone(), path, *folder)),
+                    _ => None,
+                };
                 self.status = Status::Ok(match edit {
                     FolderEdit::Created { name, .. } => format!("Folder \"{name}\" created"),
                     FolderEdit::Renamed { name, .. } => format!("Folder renamed to \"{name}\""),
@@ -1774,6 +1784,9 @@ impl MailState {
                 });
                 // If the open folder was the deleted one, this goes back to the Inbox.
                 self.reload();
+                if let Some((email, old, folder)) = renamed {
+                    self.follow_rename(&email, &old, folder);
+                }
             }
             Event::FolderEditFailed { error } => {
                 self.status = Status::Error(format!("Folder not changed: {error}"));

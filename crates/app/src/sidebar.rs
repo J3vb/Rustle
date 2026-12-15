@@ -53,7 +53,7 @@ impl Collapsed {
 }
 
 /// Is `child` somewhere below `parent` in the folder tree?
-fn is_under(child: &Folder, parent: &Folder) -> bool {
+pub fn is_under(child: &Folder, parent: &Folder) -> bool {
     match parent.delimiter.as_deref().filter(|d| !d.is_empty()) {
         Some(d) => {
             child.path.len() > parent.path.len() + d.len() && child.path.starts_with(&format!("{}{d}", parent.path))

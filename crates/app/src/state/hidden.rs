@@ -3,8 +3,8 @@
 use rustle_domain::{AccountId, Folder, FolderId, FolderRole};
 use tracing::info;
 
-use super::MailState;
-use crate::sidebar::{Collapsed, folder_lines, neighbour};
+use super::{AccountTree, MailState};
+use crate::sidebar::{Collapsed, folder_lines, is_under, neighbour};
 
 impl MailState {
     /// Leave a folder (and what sits in it) out of the folder list, or put it back.
@@ -24,35 +24,53 @@ impl MailState {
     }
 
     /// The open folder went out of the folder list: open one that is still on screen,
-    /// the account's Inbox if it can. All inboxes and a search stay as they are.
+    /// the account's Inbox if it can. On top of All inboxes or a search, only the folder
+    /// that shows when they end changes.
     fn leave_hidden_folder(&mut self, account: AccountId) {
         let Some(open) = self.selected_folder else { return };
-        if self.all_inboxes || self.search.is_some() || self.single.is_some() || self.on_screen(open) {
+        if self.single.is_some() || self.on_screen(open) {
             return;
         }
-        let order = self.folder_order();
-        let of_account = |id: &&FolderId| self.folder(**id).is_some_and(|f| f.account_id == account);
-        let is_inbox = |id: &&FolderId| self.folder(**id).is_some_and(|f| f.role == Some(FolderRole::Inbox));
-        let next = order
+        let is_inbox = |f: &&Folder| f.role == Some(FolderRole::Inbox);
+        let own: Vec<&Folder> =
+            self.accounts.iter().filter(|t| t.account.id == account).flat_map(|t| self.shown_folders(t)).collect();
+        let next = own
             .iter()
-            .find(|id| of_account(id) && is_inbox(id))
-            .or_else(|| order.iter().find(of_account))
-            .or(order.first())
-            .copied();
-        if let Some(next) = next {
-            info!(from = %open, to = %next, "the open folder was hidden, another one opens");
+            .copied()
+            .find(is_inbox)
+            .or(own.first().copied())
+            .map(|f| f.id)
+            .or_else(|| self.default_folder())
+            .filter(|next| *next != open);
+        let Some(next) = next else { return };
+        info!(from = %open, to = %next, "the open folder was hidden, another one opens");
+        if self.all_inboxes || self.search.is_some() {
+            self.selected_folder = Some(next);
+        } else {
             self.select_folder(next);
         }
     }
 
+    /// The account's folders that are lines of the folder list, closed folders aside.
+    pub(super) fn shown_folders<'a>(&self, t: &'a AccountTree) -> impl Iterator<Item = &'a Folder> + use<'a> {
+        let reveal = self.reveals_hidden(t.account.id);
+        folder_lines(&t.account.config.email, &t.folders, &Collapsed::default(), &self.hidden, reveal)
+            .into_iter()
+            .map(|l| l.folder)
+    }
+
     /// Is the folder a line of the folder list right now (closed accounts and folders aside)?
     pub fn on_screen(&self, folder: FolderId) -> bool {
-        self.accounts.iter().any(|t| {
-            let reveal = self.reveals_hidden(t.account.id);
-            folder_lines(&t.account.config.email, &t.folders, &Collapsed::default(), &self.hidden, reveal)
-                .iter()
-                .any(|l| l.folder.id == folder)
-        })
+        self.accounts.iter().any(|t| self.shown_folders(t).any(|f| f.id == folder))
+    }
+
+    /// After a folder was renamed: what was hidden under its old name stays hidden.
+    pub(super) fn follow_rename(&mut self, email: &str, old: &str, folder: FolderId) {
+        let Some(f) = self.folder(folder) else { return };
+        let (new, delimiter) = (f.path.clone(), f.delimiter.clone().unwrap_or_default());
+        if self.hidden.rename(email, old, &new, &delimiter) {
+            info!(%folder, "hidden folder settings follow the new name");
+        }
     }
 
     /// Is this folder itself hidden (not only because the folder it sits in is)?
@@ -62,14 +80,14 @@ impl MailState {
             .any(|t| t.folders.iter().any(|f| f.id == folder && self.hidden.is_hidden(&t.account.config.email, f)))
     }
 
-    /// Is this folder hidden only because a folder it sits in is?
+    /// Does this folder sit in a hidden folder? Then that one is to show or hide, not this one.
     pub fn in_hidden_folder(&self, folder: FolderId) -> bool {
-        !self.is_hidden(folder)
-            && self.accounts.iter().any(|t| {
-                folder_lines(&t.account.config.email, &t.folders, &Collapsed::default(), &self.hidden, true)
-                    .iter()
-                    .any(|l| l.folder.id == folder && l.hidden)
+        self.accounts.iter().any(|t| {
+            let email = &t.account.config.email;
+            t.folders.iter().find(|f| f.id == folder).is_some_and(|f| {
+                t.folders.iter().any(|parent| is_under(f, parent) && self.hidden.is_hidden(email, parent))
             })
+        })
     }
 
     /// The folder one place above (-1) or below (+1) among the ones next to it on screen:
