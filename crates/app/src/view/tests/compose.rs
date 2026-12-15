@@ -170,7 +170,10 @@ fn a_scheduled_message_taken_back_keeps_its_time(cx: &mut TestAppContext) {
     let now = center(cx, "compose-send-now");
     cx.simulate_click(now, Modifiers::none());
     match &rec.take()[..] {
-        [Command::Send { draft, .. }] => assert_eq!(draft.send_at, None),
+        // At once: only the few seconds to undo it.
+        [Command::Send { draft, .. }] => {
+            assert!(draft.send_at.is_none_or(|t| t < chrono::Utc::now().timestamp_millis() + 11_000))
+        }
         other => panic!("{other:?}"),
     }
 }
