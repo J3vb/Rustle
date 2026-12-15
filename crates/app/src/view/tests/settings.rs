@@ -209,3 +209,27 @@ fn a_tab_empties_a_search_box_with_only_spaces(cx: &mut TestAppContext) {
     assert_eq!(open_tab(&view, cx), 1, "spaces are no search: the keys still go to the next tab");
     assert_eq!(text(&view, cx), "");
 }
+
+/// Jeroen, after the first try: the dialog used about half the window and the settings needed a
+/// lot of scrolling. It fills most of the window now, but not wider than reads well.
+#[gpui::test]
+fn the_dialog_fills_most_of_the_window(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_resize(gpui::size(px(1300.), px(900.)));
+    open_settings_dialog(&view, cx);
+    let dialog = cx.debug_bounds("settings").unwrap();
+    assert!(f32::from(dialog.size.height) >= 800., "tall: {dialog:?}");
+    assert!(f32::from(dialog.size.width) >= 1100., "wide: {dialog:?}");
+
+    // The whole Reading tab fits without scrolling in a window this size.
+    let body = cx.debug_bounds("settings-body").unwrap();
+    let group = cx.debug_bounds("settings-group-reading").unwrap();
+    assert!(group.bottom() <= body.bottom(), "Reading fits: {group:?} in {body:?}");
+
+    // On a very wide screen it stops growing sideways.
+    cx.simulate_resize(gpui::size(px(2400.), px(1300.)));
+    cx.run_until_parked();
+    let dialog = cx.debug_bounds("settings").unwrap();
+    assert!(f32::from(dialog.size.width) <= 1280., "{dialog:?}");
+    assert!(f32::from(dialog.size.height) >= 1100.);
+}

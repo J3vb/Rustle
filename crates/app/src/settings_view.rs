@@ -5,7 +5,7 @@
 use gpui::prelude::*;
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, ScrollHandle, SharedString,
-    Subscription, Window, actions, div, px,
+    Subscription, Window, actions, div, px, relative,
 };
 
 use crate::input::{Changed, TextInput};
@@ -714,9 +714,11 @@ impl Render for SettingsView {
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::prev_tab))
             .on_action(cx.listener(Self::open_first_hit))
-            .w(scaled(980.))
-            .h(scaled(660.))
-            .max_w_full()
+            // Most of the main window, so a whole tab fits without much scrolling; not wider
+            // than reads well on a big screen.
+            .w(relative(0.9))
+            .h(relative(0.95))
+            .max_w(scaled(1280.))
             .max_h_full()
             .flex()
             .flex_col()

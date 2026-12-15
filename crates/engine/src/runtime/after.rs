@@ -12,6 +12,7 @@ use crate::FolderEdit;
 impl Engine {
     pub(super) async fn after_folder_edit(
         self: Arc<Self>,
+        folder: Option<FolderId>,
         result: Result<(AccountId, FolderEdit, Option<FolderId>), crate::EngineError>,
     ) {
         match result {
@@ -22,7 +23,7 @@ impl Engine {
             }
             Err(e) => {
                 warn!(error = %e, "folder change failed");
-                let _ = self.events.send(Event::FolderEditFailed { error: e.to_string() }).await;
+                let _ = self.events.send(Event::FolderEditFailed { folder, error: e.to_string() }).await;
             }
         }
     }

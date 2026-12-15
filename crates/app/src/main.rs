@@ -34,6 +34,7 @@ mod notify;
 mod pdf;
 mod reminders;
 mod rich;
+mod rules_dialog;
 mod scan;
 mod selection;
 mod settings;
@@ -113,6 +114,7 @@ fn main() -> Result<()> {
         cx.bind_keys(textarea::key_bindings());
         cx.bind_keys(settings_view::key_bindings());
         cx.bind_keys(folder_dialog::key_bindings());
+        cx.bind_keys(rules_dialog::key_bindings());
         cx.bind_keys(lock::key_bindings());
         cx.on_action(|_: &Quit, cx| view::quit_from_anywhere(cx));
         theme::add_bundled_fonts(cx);
@@ -412,6 +414,7 @@ fn update_config(paths: &AppPaths) -> Option<rustle_engine::update::UpdateConfig
         releases_url: rustle_engine::update::RELEASES_URL.into(),
         dir: paths.data_dir.join("updates"),
         interval: Duration::from_secs(24 * 60 * 60),
+        signing_key: rustle_engine::update::SIGNING_KEY.into(),
     })
 }
 

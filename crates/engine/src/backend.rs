@@ -82,6 +82,10 @@ pub trait MailSession: Send {
     /// Is the connection still there? A failed folder on a live connection needs no new login.
     async fn is_alive(&mut self) -> bool;
     async fn can_idle(&mut self) -> Result<bool, EngineError>;
+    /// Can `expunge_messages` remove just those messages (IMAP UIDPLUS)?
+    async fn can_expunge_some(&mut self) -> Result<bool, EngineError> {
+        Ok(true)
+    }
     /// Is the connection still there? (IMAP NOOP.) Used before reusing a kept connection.
     async fn noop(&mut self) -> Result<(), EngineError>;
     /// Wait until something changes in the open folder, for at most `max`.
@@ -232,6 +236,9 @@ impl MailSession for ImapConnection {
     }
     async fn can_idle(&mut self) -> Result<bool, EngineError> {
         Ok(ImapConnection::can_idle(self).await?)
+    }
+    async fn can_expunge_some(&mut self) -> Result<bool, EngineError> {
+        Ok(ImapConnection::can_expunge_some(self).await?)
     }
     async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, bool), EngineError> {
         let (conn, end) = ImapConnection::idle(*self, max).await?;

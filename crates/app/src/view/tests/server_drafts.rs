@@ -26,6 +26,7 @@ fn a_kept_draft_goes_to_the_server_and_its_copy_goes_when_sent(cx: &mut TestAppC
     }
     let saved = stored_drafts(&view, cx).remove(0);
     assert_eq!(saved.content.server_token.as_deref(), Some(token.as_str()), "the local draft remembers its copy");
+    assert_eq!(saved.content.server_account, Some(account), "and where it is");
 
     // Opened again and closed: the same mark, so the new copy replaces the old one.
     view.update(cx, |v, cx| v.resume_draft(saved.id, cx));
@@ -90,6 +91,54 @@ fn discarding_or_deleting_a_draft_removes_its_server_copy(cx: &mut TestAppContex
     assert!(stored_drafts(&view, cx).is_empty());
     match &rec.take()[..] {
         [Command::DeleteDraftOnServer { token, .. }] => assert_eq!(token, &tokens[1]),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Review finding: the copy's account was taken from the draft's current sender. A
+/// draft saved here under another account (the sender changed, Rustle closed before the
+/// message was) left its copy behind on the first account.
+#[gpui::test]
+fn the_copy_is_removed_from_the_account_that_has_it(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    cx.simulate_keystrokes("escape");
+    let (account, token) = server_token(&rec.take());
+    let mut saved = stored_drafts(&view, cx).remove(0);
+    let elsewhere = AccountId(account.0 + 40);
+    saved.content.server_account = Some(elsewhere);
+    view.update(cx, |v, cx| {
+        v.state.store().save_draft(Some(saved.id), account, &saved.content).unwrap();
+        v.refresh_drafts(cx);
+    });
+
+    // Opened and closed again: the copy moves from where it is to the sender's account.
+    view.update(cx, |v, cx| v.resume_draft(saved.id, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    match &rec.take()[..] {
+        [Command::DeleteDraftOnServer { account: old, .. }, Command::SaveDraftOnServer { account: new, .. }] => {
+            assert_eq!((*old, *new), (elsewhere, account))
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(stored_drafts(&view, cx)[0].content.server_account, Some(account));
+
+    // Deleted from the Drafts list: from the account that has the copy.
+    let mut saved = stored_drafts(&view, cx).remove(0);
+    saved.content.server_account = Some(elsewhere);
+    view.update(cx, |v, cx| {
+        v.state.store().save_draft(Some(saved.id), account, &saved.content).unwrap();
+        v.refresh_drafts(cx);
+    });
+    let button = center(cx, "drafts-button");
+    cx.simulate_click(button, Modifiers::none());
+    let delete = center(cx, "draft-delete-0");
+    cx.simulate_click(delete, Modifiers::none());
+    cx.simulate_click(delete, Modifiers::none());
+    match &rec.take()[..] {
+        [Command::DeleteDraftOnServer { account: a, token: t }] => assert_eq!((a, t), (&elsewhere, &token)),
         other => panic!("{other:?}"),
     }
 }

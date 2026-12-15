@@ -326,7 +326,10 @@ fn draft_with(seed: &Seed, typed: &Typed, to: Vec<String>, cc: Vec<String>, bcc:
 /// What the server's Drafts folder gets: like [`to_draft`], but nothing has to be
 /// finished yet. Recipients that are not an address yet are left out of that copy.
 pub fn to_server_draft(seed: &Seed, typed: &Typed) -> OutgoingDraft {
-    let usable = |text: &str| split_recipients(text).into_iter().filter(|e| is_address(e)).collect::<Vec<_>>();
+    // Only what the mail builder takes: one half-typed address ("anna@example.") must
+    // not cost the whole copy.
+    let ok = |e: &String| is_address(e) && rustle_protocol::smtp::parse_recipient(e).is_ok();
+    let usable = |text: &str| split_recipients(text).into_iter().filter(ok).collect::<Vec<_>>();
     draft_with(seed, typed, usable(&typed.to), usable(&typed.cc), usable(&typed.bcc))
 }
 
@@ -614,6 +617,10 @@ mod tests {
         let half = to_server_draft(&seed, &typed("anna, a@x.be", "", "boss"));
         assert_eq!((half.to, half.bcc, half.subject), (vec!["a@x.be".to_string()], vec![], "Hi".to_string()));
         assert!(to_server_draft(&seed, &typed("", "", "")).to.is_empty());
+        // Review finding: a half-typed address made the whole copy fail.
+        assert!(rustle_protocol::smtp::parse_recipient("anna@example.").is_err());
+        let half = to_server_draft(&seed, &typed("anna@example., a@x.be", "", ""));
+        assert_eq!(half.to, vec!["a@x.be".to_string()]);
         assert_eq!(d.subject, "Hi");
         assert!(to_draft(&seed, &typed("", "", "d@z.be")).is_ok(), "only Bcc is enough");
     }
