@@ -32,6 +32,8 @@ struct FakeFolder {
 struct State {
     folders: BTreeMap<String, FakeFolder>,
     reject_login: bool,
+    /// Logging in gets no answer, as with the line down.
+    unreachable: bool,
     panic_on_connect: bool,
     connects: u32,
     fail_folder: Option<String>,
@@ -414,6 +416,11 @@ impl FakeBackend {
         self.state.lock().unwrap().reject_login = reject;
     }
 
+    /// Logging in fails as with the line down (connections open now keep working).
+    pub fn unreachable(&self, down: bool) {
+        self.state.lock().unwrap().unreachable = down;
+    }
+
     /// Make connecting crash, to test that a bug in sync can't leave an account stuck.
     pub fn panic_on_connect(&self, panic: bool) {
         self.state.lock().unwrap().panic_on_connect = panic;
@@ -669,6 +676,9 @@ impl MailBackend for FakeBackend {
         }
         if st.reject_login {
             return Err(EngineError::Auth("fake server rejected login".into()));
+        }
+        if st.unreachable {
+            return Err(EngineError::Lost("simulated: no route to the server".into()));
         }
         st.open_connections += 1;
         Ok(Box::new(FakeSession { state: self.state.clone(), selected: None, generation: st.generation }))

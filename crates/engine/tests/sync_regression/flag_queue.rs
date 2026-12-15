@@ -61,7 +61,7 @@ async fn flag_clicks_waiting_behind_one_that_cannot_reach_the_server_are_taken_b
     s.sync().await;
     let ids: Vec<_> = s.store.list_messages(s.inbox().id, 10, 0).unwrap().iter().map(|m| m.id).collect();
     let pool = s.pool();
-    s.server.lose_connection_on("INBOX", 1);
+    s.server.unreachable(true);
     let before = s.server.connect_count();
     let started: Vec<_> = ids.iter().map(|id| pool.start_flags(*id, read()).unwrap()).collect();
     assert!(ids.iter().all(|id| s.store.message_flags(*id).unwrap().seen), "shown at once");
@@ -73,10 +73,53 @@ async fn flag_clicks_waiting_behind_one_that_cannot_reach_the_server_are_taken_b
         assert_eq!(pool.flag_changes_on_their_way(*id), 0);
     }
     // A click made after that tries again, and the server is back.
+    s.server.unreachable(false);
     let after = pool.set_flags(ids[0], read()).await.unwrap();
     assert!(after.seen);
     let uid = s.store.message_location(ids[0]).unwrap().uid;
     assert!(s.server.flags("INBOX", uid).unwrap().seen);
+}
+
+/// Review: one connection that broke took back every click waiting behind it, although
+/// a new connection would have worked.
+#[tokio::test]
+async fn one_broken_connection_does_not_take_back_the_clicks_behind_it() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    let ids: Vec<_> = s.store.list_messages(s.inbox().id, 10, 0).unwrap().iter().map(|m| m.id).collect();
+    let pool = s.pool();
+    s.server.lose_connection_on("INBOX", 1);
+    let first = pool.start_flags(ids[0], read()).unwrap();
+    let second = pool.start_flags(ids[1], read()).unwrap();
+    let (a, b) = tokio::join!(pool.send_flags(first), pool.send_flags(second));
+    assert!(a.is_err_and(|e| e.connection_lost()));
+    assert!(b.unwrap().seen, "tried on a new connection");
+}
+
+/// A refused sign-in is the same: the clicks behind it do not each try to log in, which
+/// looks like an attack to a mail server. After a new sign-in they try again.
+#[tokio::test]
+async fn flag_clicks_behind_a_refused_sign_in_do_not_each_log_in() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    let ids: Vec<_> = s.store.list_messages(s.inbox().id, 10, 0).unwrap().iter().map(|m| m.id).collect();
+    let pool = s.pool();
+    s.server.reject_login(true);
+    let before = s.server.connect_count();
+    let first = pool.start_flags(ids[0], read()).unwrap();
+    let second = pool.start_flags(ids[1], read()).unwrap();
+    let waiting = pool.start_flags(ids[1], unread()).unwrap();
+    assert!(pool.send_flags(first).await.is_err_and(|e| e.is_auth()));
+    assert!(pool.send_flags(second).await.is_err_and(|e| e.is_auth()));
+    assert_eq!(s.server.connect_count() - before, 1);
+    // Signed in again: what still waited tries the server.
+    s.server.reject_login(false);
+    pool.forget(s.account.id).await;
+    pool.send_flags(waiting).await.unwrap();
 }
 
 /// The same for "mark as read" over two folders: the second folder of the account does
@@ -91,14 +134,53 @@ async fn a_bulk_change_gives_up_on_the_other_folders_of_a_server_it_cannot_reach
     let a = s.first_inbox_message().id;
     let x = s.store.list_messages(folder_id(&s, "Archive"), 10, 0).unwrap()[0].id;
     let pool = s.pool();
-    s.server.lose_connection_on("INBOX", 1);
-    s.server.lose_connection_on("Archive", 1);
+    s.server.unreachable(true);
     let before = s.server.connect_count();
     let report = pool.set_flags_many(&[a, x], read()).await;
     assert_eq!(report.changed, 0);
     assert!(report.error.as_ref().is_some_and(|e| e.connection_lost()), "{:?}", report.error);
     assert_eq!(s.server.connect_count() - before, 1);
     assert!(!s.store.message_flags(a).unwrap().seen && !s.store.message_flags(x).unwrap().seen);
+}
+
+/// Review: a bulk change now looks at its mails in its own task, after a newer click on
+/// one of them may be shown already. That click stays shown, and a failed bulk change
+/// takes back only its own flag.
+#[tokio::test]
+async fn a_click_shown_before_the_bulk_change_looked_at_its_mails_stays() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    let pool = s.pool();
+    let star = rustle_engine::FlagChange { flagged: Some(true), ..Default::default() };
+    let bulk = pool.start_flags_many(&[m.id], read());
+    let click = pool.start_flags(m.id, star).unwrap();
+    s.server.fail_actions(true);
+    assert!(pool.send_flags_many(bulk).await.error.is_some());
+    let shown = s.store.message_flags(m.id).unwrap();
+    assert!(!shown.seen && shown.flagged, "unread again, the star stays: {shown:?}");
+    s.server.fail_actions(false);
+    assert!(pool.send_flags(click).await.unwrap().flagged);
+}
+
+/// Review: "unread" on a mail that a bulk "read" (not yet shown here) was about to change
+/// looked like no change and was dropped; the mail ended read. And when both fail, the
+/// mail goes back to how it was before either.
+#[tokio::test]
+async fn a_click_against_a_bulk_change_not_shown_yet_still_counts() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    let pool = s.pool();
+    let bulk = pool.start_flags_many(&[m.id], read());
+    let click = pool.start_flags(m.id, unread()).unwrap();
+    s.server.fail_actions(true);
+    let (report, clicked) = tokio::join!(pool.send_flags_many(bulk), pool.send_flags(click));
+    assert!(report.error.is_some() && clicked.is_err());
+    assert!(!s.store.message_flags(m.id).unwrap().seen, "unread, as on the server");
+    assert_eq!(pool.flag_changes_on_their_way(m.id), 0);
 }
 
 /// A plain no from the server is about that mail: the next click still tries.

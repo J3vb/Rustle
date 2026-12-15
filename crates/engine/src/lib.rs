@@ -79,12 +79,6 @@ impl EngineError {
         matches!(self, EngineError::Lost(_))
     }
 
-    /// The server could not be reached, or would not let us in: trying again at once,
-    /// for the next mail, ends the same way.
-    pub(crate) fn server_unreachable(&self) -> bool {
-        self.connection_lost() || self.needs_sign_in()
-    }
-
     /// The same kind of error, for a second step that ends because of the first.
     pub(crate) fn clone_reason(&self) -> Self {
         match self {
