@@ -84,6 +84,12 @@ pub fn compose(
 /// The header that marks a copy kept in the server's Drafts folder.
 pub const DRAFT_HEADER: &str = "X-Rustle-Draft";
 
+/// The Message-ID every copy of one draft gets. Servers search Message-ID even when
+/// they ignore other headers (Gmail does), so this is what finds the old copy.
+pub fn draft_message_id(token: &str) -> String {
+    format!("<{token}@rustle.invalid>")
+}
+
 /// A message still being written, for the server's Drafts folder: it may have no
 /// recipients yet, and carries `X-Rustle-Draft: token` so a newer copy can replace it.
 pub fn compose_draft(
@@ -121,8 +127,14 @@ fn compose_inner(
         })
         .map_err(|e| bad(from_email, &e))?;
     let own = from.email.clone();
-    let mut b =
-        Message::builder().from(from).subject(d.subject.trim()).message_id(Some(message_id_for(from_email))).date_now();
+    let mut b = Message::builder()
+        .from(from)
+        .subject(d.subject.trim())
+        .message_id(Some(match draft_token {
+            Some(t) => draft_message_id(t),
+            None => message_id_for(from_email),
+        }))
+        .date_now();
     if d.to.is_empty() && d.cc.is_empty() && d.bcc.is_empty() {
         if draft_token.is_none() {
             return Err(ProtocolError::Smtp("no recipients".into()));
@@ -360,6 +372,7 @@ mod tests {
         assert!(compose("", "me@example.com", &empty, &[]).is_err(), "never sent like this");
         let raw = String::from_utf8(compose_draft("Me", "me@example.com", &empty, &[], "abc123").unwrap()).unwrap();
         assert!(raw.contains("X-Rustle-Draft: abc123\r\n"), "{raw}");
+        assert!(raw.contains("Message-ID: <abc123@rustle.invalid>\r\n"), "{raw}");
         assert!(raw.contains("Subject: Half done"), "{raw}");
         assert!(!raw.contains("To:"), "{raw}");
         let with_bcc = OutgoingDraft { bcc: vec!["boss@example.com".into()], ..draft() };

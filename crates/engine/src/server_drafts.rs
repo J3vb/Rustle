@@ -1,6 +1,7 @@
 //! A copy of a message being written in the server's Drafts folder, so it can be
-//! picked up in webmail or on the phone. The copy carries `X-Rustle-Draft: <token>`;
-//! a newer copy replaces the old one, and sending or discarding removes it.
+//! picked up in webmail or on the phone. Every copy of one draft has the Message-ID
+//! `<token@rustle.invalid>` (and `X-Rustle-Draft: <token>`); a newer copy replaces
+//! the old one, and sending or discarding removes it.
 
 use rustle_domain::{AccountId, FolderRole, OutgoingDraft};
 use tracing::{Instrument, debug, info, info_span};
@@ -14,7 +15,7 @@ pub fn valid_token(token: &str) -> bool {
 }
 
 fn search_key(token: &str) -> String {
-    format!("HEADER {} \"{token}\"", rustle_protocol::smtp::DRAFT_HEADER)
+    format!("HEADER Message-ID \"{}\"", rustle_protocol::smtp::draft_message_id(token))
 }
 
 impl SessionPool {
@@ -124,6 +125,6 @@ mod tests {
         for bad in ["short", "has space 12345", "quote\"12345678", "a1b2c3d4\r\nX: y", &"a".repeat(65)] {
             assert!(!valid_token(bad), "{bad}");
         }
-        assert_eq!(search_key("abcdef12"), "HEADER X-Rustle-Draft \"abcdef12\"");
+        assert_eq!(search_key("abcdef12"), "HEADER Message-ID \"<abcdef12@rustle.invalid>\"");
     }
 }

@@ -782,7 +782,7 @@ impl MailSession for FakeSession {
 
     async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, EngineError> {
         self.state.lock().unwrap().searches += 1;
-        // A mail carrying one header with one value, like a draft's X-Rustle-Draft mark.
+        // A mail carrying one header with one value, like a draft's own Message-ID.
         if let Some((name, value)) = key.strip_prefix("HEADER ").and_then(|k| k.split_once(' ')) {
             let line = format!("{name}: {}\r\n", value.trim_matches('"'));
             return self.with_selected(|f| {
