@@ -1713,13 +1713,12 @@ mod quick_filter {
     #[test]
     fn mail_from_contacts_only() {
         let (s, f) = folder_with_mail();
-        let acc = s.list_accounts().unwrap()[0].id;
         s.conn()
-            .execute_batch(&format!(
-                "INSERT INTO contacts (id, account_id, source, etag, name) VALUES (1, {}, 'local', '', 'Anna');
+            .execute_batch(
+                "INSERT INTO contacts (id, account_id, source, etag, name)
+                     SELECT 1, id, 'local', '', 'Anna' FROM accounts;
                  INSERT INTO contact_emails (contact_id, email) VALUES (1, 'ANNA@example.be');",
-                acc.0
-            ))
+            )
             .unwrap();
         let only = QuickFilter { contacts: true, ..Default::default() };
         assert_eq!(subjects(&s, f, &only, ListOrder::default()), ["Lunch?"]);
