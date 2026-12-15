@@ -334,11 +334,12 @@ impl MailState {
 
     /// Put a freshly read list on screen: at most `limit` messages, one more tells there are more.
     fn show_messages(&mut self, mut found: Vec<MessageSummary>) {
+        // Counted before held mail is taken out: the one extra row may be a held one.
+        self.has_more = found.len() > self.limit as usize;
         if !self.held.is_empty() {
             found.retain(|m| !self.held.contains(&m.id));
         }
         let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
-        self.has_more = found.len() > self.limit as usize;
         found.truncate(self.limit as usize);
         self.add_own_replies(&mut found);
         // The open message stays on screen: when newer mail of its conversation

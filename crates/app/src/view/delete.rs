@@ -26,13 +26,17 @@ pub(super) struct HeldDelete {
 }
 
 impl MailView {
-    pub(super) fn delete_message(&mut self, _: &DeleteMessage, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn delete_message(&mut self, _: &DeleteMessage, window: &mut Window, cx: &mut Context<Self>) {
         self.move_menu = false;
         if self.state.delete_question().is_some() {
             // The question is on screen: only its buttons, Enter or Escape answer it.
             return;
         }
         self.delete_now(cx);
+        if self.state.delete_question().is_some() {
+            // Enter answers the question only from here, not from a text field that had the keys.
+            window.focus(&self.focus, cx);
+        }
     }
 
     fn delete_now(&mut self, cx: &mut Context<Self>) {
@@ -67,10 +71,29 @@ impl MailView {
 
     /// Send the delete that waits for a possible undo, if there is one. Also called when the window closes.
     pub fn send_held_delete(&mut self) {
-        if let Some(held) = self.held_delete.take() {
-            tracing::debug!(count = held.ids.len(), "held delete sent");
-            self.send_all(held.cmds);
-        }
+        let Some(held) = self.held_delete.take() else { return };
+        // Mail that went another way meanwhile (deleted in its own window, Trash emptied)
+        // is left out: one unknown mail would make the engine refuse the whole delete.
+        let store = self.state.store();
+        let cmds: Vec<Command> = held
+            .cmds
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                Command::Delete(mut ids) => {
+                    ids.retain(|id| store.message_location(*id).is_ok());
+                    (!ids.is_empty()).then_some(Command::Delete(ids))
+                }
+                other => Some(other),
+            })
+            .collect();
+        tracing::debug!(asked = held.ids.len(), commands = cmds.len(), "held delete sent");
+        self.send_all(cmds);
+    }
+
+    /// The engine finished a move or delete, or gave up on one.
+    pub(super) fn a_delete_ended(&mut self, failed: bool) {
+        let waiting = self.held_delete.as_ref().map(|h| h.ids.as_slice()).unwrap_or_default();
+        self.state.a_delete_ended(failed, waiting);
     }
 
     pub(super) fn undo_delete(&mut self, _: &UndoDelete, _: &mut Window, cx: &mut Context<Self>) {
@@ -94,9 +117,10 @@ impl MailView {
     }
 
     /// Enter says yes to the question. (Escape says no: see `close_menu` and `reader_escape`.)
-    pub(super) fn delete_question_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn delete_question_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key == "enter"
             && !event.keystroke.modifiers.modified()
+            && self.focus.is_focused(window)
             && self.answer_delete_question(true, cx)
         {
             cx.stop_propagation();

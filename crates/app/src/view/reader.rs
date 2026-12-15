@@ -174,6 +174,8 @@ impl MailView {
     /// window; one that is being made at this moment is waited for, a fraction of a second.
     pub fn quit_app(&mut self, cx: &mut Context<Self>) {
         self.quit_wanted = true;
+        // A delete that still waits for an undo goes to the engine before it stops.
+        self.send_held_delete();
         self.quit_if_ready(cx);
     }
 
@@ -218,6 +220,7 @@ impl MailView {
     /// The app is about to stop, or this window is about to close: the one-mail windows
     /// close first, and every web view is let go before the window it sits in.
     pub fn before_quit(&mut self, cx: &mut Context<Self>) {
+        self.send_held_delete();
         self.close_readers(cx);
         self.let_go_of_web(cx);
     }
@@ -293,6 +296,7 @@ impl MailView {
         if self.reader_is_done() && self.ready_to_close(cx) {
             window.remove_window();
         }
+        self.state.settle_delete_question();
         let trouble = match &self.state.status {
             Status::Error(text) => Some(text.clone()),
             _ => None,

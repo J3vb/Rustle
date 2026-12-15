@@ -25,9 +25,27 @@ impl MailState {
         self.status = Status::Ok(format!("{} {noun} back", ids.len()));
     }
 
-    /// A delete or move failed: everything shows again, except mail whose delete still waits.
-    pub fn stop_holding_except(&mut self, waiting: &[MessageId]) {
-        self.held.retain(|id| waiting.contains(id));
+    /// A move or delete ended. Mail whose delete still `waiting` for an undo stays hidden.
+    /// Of the rest: after a failure all of it shows again; after a success only what is
+    /// still in the store stays hidden (another delete is on its way). What is gone from
+    /// the store is forgotten, or a new mail that gets its row number would never show.
+    pub fn a_delete_ended(&mut self, failed: bool, waiting: &[MessageId]) {
+        let store = &self.store;
+        self.held.retain(|id| waiting.contains(id) || (!failed && store.message_location(*id).is_ok()));
+    }
+
+    #[cfg(test)]
+    pub fn hidden_for_a_delete(&self) -> usize {
+        self.held.len()
+    }
+
+    /// The question was about other mail than what is chosen now: it is over, and does
+    /// not come back when that mail is chosen again.
+    pub fn settle_delete_question(&mut self) {
+        if self.confirm_delete.as_ref().is_some_and(|(asked, _)| *asked != self.selection()) {
+            info!("delete for good: the selection changed, question dropped");
+            self.confirm_delete = None;
+        }
     }
 
     /// Delete the selected message: it leaves the list now and the next one is selected.

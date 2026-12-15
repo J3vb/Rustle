@@ -240,3 +240,106 @@ fn search_results_can_be_deleted(cx: &mut TestAppContext) {
     assert!(matches!(moves_and_deletes(&rec)[..], [Command::Delete(_)]));
     view.read_with(cx, |v, _| assert!(v.state.messages.is_empty()));
 }
+
+/// Review: the question came back by itself when the same mail was chosen again.
+#[gpui::test]
+fn a_question_that_went_away_does_not_come_back_with_the_mail(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("down");
+    rec.take();
+    cx.simulate_keystrokes("delete down up");
+    assert!(cx.debug_bounds("delete-question").is_none(), "back on the mail: no question without a Delete press");
+    cx.simulate_keystrokes("enter");
+    undo_time_passes(cx);
+    assert_eq!(moves_and_deletes(&rec), vec![]);
+    view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 30));
+}
+
+/// Review: Ctrl+Q within the five seconds lost the delete: the mail was back at the next start.
+#[gpui::test]
+fn a_delete_that_waits_for_an_undo_is_sent_when_the_app_quits(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    cx.simulate_keystrokes("down");
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    rec.take();
+    cx.simulate_keystrokes("delete");
+    assert_eq!(moves_and_deletes(&rec), vec![]);
+    view.update(cx, |v, cx| v.quit_app(cx));
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![first])]);
+    assert!(view.read_with(cx, |v, _| v.has_quit));
+
+    // The restart after an update goes through `before_quit`.
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    cx.simulate_keystrokes("down");
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    rec.take();
+    cx.simulate_keystrokes("delete");
+    view.update(cx, |v, cx| v.before_quit(cx));
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![first])]);
+}
+
+/// Review: mail that was deleted another way during the five seconds made the engine
+/// refuse the whole held delete, and the rest came back undeleted.
+#[gpui::test]
+fn mail_that_is_gone_already_is_left_out_of_a_delete_that_waited(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    cx.simulate_keystrokes("down shift-down");
+    let (first, second) = view.read_with(cx, |v, _| (v.state.messages[0].id, v.state.messages[1].id));
+    rec.take();
+    cx.simulate_keystrokes("delete");
+    // The first one is deleted elsewhere meanwhile.
+    let gone = |view: &Entity<MailView>, cx: &mut VisualTestContext, id: MessageId| {
+        view.read_with(cx, |v, _| {
+            let at = v.state.store().message_location(id).unwrap();
+            v.state.store().delete_uids(at.folder, &[at.uid]).unwrap();
+        })
+    };
+    gone(&view, cx, first);
+    undo_time_passes(cx);
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![second])]);
+
+    // All of it gone: nothing is sent.
+    let third = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
+    cx.simulate_keystrokes("delete");
+    gone(&view, cx, third);
+    undo_time_passes(cx);
+    assert_eq!(moves_and_deletes(&rec), vec![]);
+}
+
+/// Review: a deleted mail stayed on a hidden list for the whole session, so a new mail
+/// that got the same row number in the store never showed.
+#[gpui::test]
+fn mail_is_not_kept_hidden_after_its_delete_is_done(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    cx.simulate_keystrokes("down");
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    cx.simulate_keystrokes("delete");
+    undo_time_passes(cx);
+    assert_eq!(moves_and_deletes(&rec).len(), 1);
+    // On its way: a reload in between does not show it again.
+    view.update(cx, |v, _| v.state.reload());
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.messages.len(), 29);
+        assert_eq!(v.state.hidden_for_a_delete(), 1);
+    });
+    // The engine takes the row away and says it is done.
+    view.read_with(cx, |v, _| {
+        let at = v.state.store().message_location(first).unwrap();
+        v.state.store().delete_uids(at.folder, &[at.uid]).unwrap();
+    });
+    rec.events.try_send(Event::Relocated { account, count: 1 }).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert_eq!(v.state.hidden_for_a_delete(), 0));
+
+    // A delete the server refused: the mail shows again.
+    cx.simulate_keystrokes("delete");
+    undo_time_passes(cx);
+    view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 28));
+    rec.events.try_send(Event::RelocateFailed { error: "offline".into() }).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.hidden_for_a_delete(), 0);
+        assert_eq!(v.state.messages.len(), 29);
+    });
+}

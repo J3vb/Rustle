@@ -651,10 +651,10 @@ impl MailView {
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 let alive = this.update(cx, |view, cx| {
-                    if matches!(event, rustle_engine::Event::RelocateFailed { .. }) {
-                        // The mail is still on the server: show it again (not what still waits for an undo).
-                        let waiting = view.held_delete.as_ref().map(|h| h.ids.clone()).unwrap_or_default();
-                        view.state.stop_holding_except(&waiting);
+                    if let rustle_engine::Event::Relocated { .. } | rustle_engine::Event::RelocateFailed { .. } = &event
+                    {
+                        let failed = matches!(event, rustle_engine::Event::RelocateFailed { .. });
+                        view.a_delete_ended(failed);
                     }
                     view.state.apply_event(&event);
                     let cmds = view.state.take_pending();
@@ -3500,6 +3500,7 @@ impl Focusable for MailView {
 impl Render for MailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_pdf_big();
+        self.state.settle_delete_question();
         self.body_layouts.borrow_mut().clear();
         // Problems the view itself put on the status line (an attachment that would
         // not save, a link that would not open) go in the notice list too.
