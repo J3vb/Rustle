@@ -91,6 +91,8 @@ pub enum Command {
         message: MessageId,
         urls: Vec<String>,
     },
+    /// Run the account's mail rules on everything in this folder.
+    RunRules(FolderId),
     /// Create or change a calendar event.
     SaveEvent(crate::calendar::EventDraft),
     DeleteEvent {
@@ -134,6 +136,7 @@ impl Command {
             Command::Move { messages, to } => format!("Move count={} to={to}", messages.len()),
             Command::Delete(messages) => format!("Delete count={}", messages.len()),
             Command::FetchImages { message, urls } => format!("FetchImages message={} count={}", message.0, urls.len()),
+            Command::RunRules(folder) => format!("RunRules folder={}", folder.0),
             Command::SaveEvent(d) => format!("SaveEvent calendar={} new={}", d.calendar.0, d.url.is_none()),
             Command::DeleteEvent { calendar, .. } => format!("DeleteEvent calendar={}", calendar.0),
             Command::Shutdown => "Shutdown".into(),
@@ -263,6 +266,12 @@ pub enum Event {
     /// The server (or a check before it) said no; nothing changed.
     FolderEditFailed {
         error: String,
+    },
+    /// `RunRules` is done: how many mails a rule did something with.
+    RulesRan {
+        folder: FolderId,
+        acted: usize,
+        error: Option<String>,
     },
     /// The pictures asked for with `FetchImages` are stored (or known not to load).
     ImagesReady {
@@ -634,6 +643,19 @@ impl Engine {
                         me.after_event_write(result, true).await;
                     });
                 }
+                Command::RunRules(folder) => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let ev = match crate::rules::on_folder(&me.cfg.store, &me.pool, folder).await {
+                            Ok(r) => Event::RulesRan { folder, acted: r.acted, error: None },
+                            Err(e) => {
+                                warn!(%folder, error = %e, "running the rules failed");
+                                Event::RulesRan { folder, acted: 0, error: Some(e.to_string()) }
+                            }
+                        };
+                        let _ = me.events.send(ev).await;
+                    });
+                }
                 Command::FetchImages { message, urls } => {
                     let me = self.clone();
                     tokio::spawn(async move {
@@ -844,6 +866,11 @@ impl Engine {
             sync_options: self.cfg.sync_options.clone(),
             options,
             events: self.events.clone(),
+            rules: crate::actions::SessionPool::new(
+                self.cfg.store.clone(),
+                self.cfg.backend.clone(),
+                self.cfg.credentials.clone(),
+            ),
         };
         watchers.insert(account, tokio::spawn(watcher.run(account)));
     }
@@ -985,6 +1012,13 @@ impl Engine {
         };
         let mail_ok = matches!(event, Event::SyncFinished { .. });
         let _ = self.events.send(event).await;
+        if !new_mail.is_empty() {
+            let (keep, report) = crate::rules::on_new_mail(&self.cfg.store, &self.pool, account, new_mail).await;
+            if report.acted > 0 {
+                let _ = self.events.send(Event::FoldersRefreshed { account }).await;
+            }
+            new_mail = keep;
+        }
         if !new_mail.is_empty() {
             let _ = self.events.send(Event::NewMail { account, mail: new_mail }).await;
         }

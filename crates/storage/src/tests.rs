@@ -1605,3 +1605,57 @@ fn speed_check() {
     drop(Store::open(dir.path().join("enc.db"), &test_key()).unwrap());
     println!("open encrypted database: {} ms", t.elapsed().as_millis());
 }
+
+mod rules {
+    use super::*;
+    use rustle_domain::{Rule, RuleAction, RuleField};
+
+    #[test]
+    fn rules_keep_their_order_change_in_place_and_go_with_their_folder() {
+        let store = Store::open_in_memory().unwrap();
+        let acc = store.insert_account(&sample_config("me@example.com")).unwrap();
+        let news = store.upsert_folder(acc, "News", Some("/"), None).unwrap();
+        let rule = |field, contains: &str, action| Rule {
+            id: None,
+            account: acc,
+            field,
+            contains: contains.into(),
+            action,
+            enabled: true,
+        };
+        let a = store.save_rule(&rule(RuleField::From, " shop.example ", RuleAction::Move(news))).unwrap();
+        let b = store.save_rule(&rule(RuleField::Subject, "invoice", RuleAction::Flag)).unwrap();
+        let rules = store.rules(acc).unwrap();
+        assert_eq!(rules.iter().map(|r| r.id).collect::<Vec<_>>(), [Some(a), Some(b)]);
+        assert_eq!(rules[0].contains, "shop.example", "trimmed");
+
+        let changed = Rule { id: Some(a), enabled: false, action: RuleAction::Trash, ..rules[0].clone() };
+        store.save_rule(&changed).unwrap();
+        let rules = store.rules(acc).unwrap();
+        assert_eq!(rules[0], changed, "changed where it stood");
+
+        store.save_rule(&Rule { id: Some(a), action: RuleAction::Move(news), ..changed }).unwrap();
+        store.remove_folder(news).unwrap();
+        assert_eq!(store.rules(acc).unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), [Some(b)]);
+        store.delete_rule(b).unwrap();
+        assert!(store.rules(acc).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_rule_cannot_move_mail_to_another_accounts_folder() {
+        let store = Store::open_in_memory().unwrap();
+        let mine = store.insert_account(&sample_config("me@example.com")).unwrap();
+        let other = store.insert_account(&sample_config("other@example.com")).unwrap();
+        let theirs = store.upsert_folder(other, "News", Some("/"), None).unwrap();
+        let rule = Rule {
+            id: None,
+            account: mine,
+            field: RuleField::From,
+            contains: "x".into(),
+            action: RuleAction::Move(theirs),
+            enabled: true,
+        };
+        assert!(store.save_rule(&rule).is_err());
+        assert!(store.rules(mine).unwrap().is_empty());
+    }
+}

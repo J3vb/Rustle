@@ -12,6 +12,7 @@ mod migrations;
 mod outbox;
 pub mod paths;
 mod reminders;
+mod rules;
 mod search;
 mod threads;
 pub mod vault;

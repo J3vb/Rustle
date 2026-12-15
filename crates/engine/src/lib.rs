@@ -11,6 +11,7 @@ pub mod fake;
 pub mod images;
 pub mod outbox;
 mod runtime;
+pub mod rules;
 pub mod search;
 pub mod setup;
 pub mod sync;

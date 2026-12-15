@@ -59,6 +59,8 @@ pub(crate) struct Watcher {
     pub sync_options: SyncOptions,
     pub options: WatchOptions,
     pub events: Sender<Event>,
+    /// Connections for what the mail rules do to new mail, apart from the watch's own.
+    pub rules: crate::actions::SessionPool,
 }
 
 impl Watcher {
@@ -139,7 +141,14 @@ impl Watcher {
                 let _ = self.events.send(Event::FoldersRefreshed { account }).await;
             }
             if !report.new_mail.is_empty() {
-                let _ = self.events.send(Event::NewMail { account, mail: std::mem::take(&mut report.new_mail) }).await;
+                let new = std::mem::take(&mut report.new_mail);
+                let (keep, done) = crate::rules::on_new_mail(&self.store, &self.rules, account, new).await;
+                if done.acted > 0 {
+                    let _ = self.events.send(Event::FoldersRefreshed { account }).await;
+                }
+                if !keep.is_empty() {
+                    let _ = self.events.send(Event::NewMail { account, mail: keep }).await;
+                }
             }
             *pause = self.options.retry;
 

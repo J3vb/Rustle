@@ -1,5 +1,8 @@
 //! Plain data types shared by every Rustle crate. No I/O lives here.
 
+mod rules;
+pub use rules::{Rule, RuleAction, RuleField, RuleId, actions_for};
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
