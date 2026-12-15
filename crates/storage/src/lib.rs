@@ -3,12 +3,14 @@
 //! The engine writes, the UI reads. Each side opens its own [`Store`]; SQLite in
 //! WAL mode lets readers and one writer work at the same time.
 
+mod account_edits;
 mod calendars;
 mod contacts;
 mod drafts;
 pub mod encrypt;
 mod flags;
 mod invites;
+mod listing;
 mod migrations;
 mod outbox;
 pub mod paths;
@@ -29,6 +31,8 @@ use rustle_domain::{
     MessageId, MessageLocation, MessageSummary, Provider, Security, ServerConfig,
 };
 use tracing::{debug, info, instrument};
+
+pub use listing::{ListOrder, QuickFilter, SortBy};
 
 pub use calendars::DavEndpoint;
 pub use contacts::Person;
@@ -208,28 +212,6 @@ impl Store {
             return Err(StoreError::NotFound(id.to_string()));
         }
         info!(chars = text.trim().chars().count(), "signature saved");
-        Ok(())
-    }
-
-    /// Other addresses this account can send as.
-    pub fn aliases(&self, id: AccountId) -> Result<Vec<Address>> {
-        let json: Option<String> =
-            self.conn().query_row("SELECT aliases FROM accounts WHERE id = ?1", [id.0], |r| r.get(0)).optional()?;
-        let json = json.unwrap_or_default();
-        if json.is_empty() {
-            return Ok(Vec::new());
-        }
-        serde_json::from_str(&json).map_err(|_| StoreError::Corrupt { column: "aliases", value: String::new() })
-    }
-
-    pub fn set_aliases(&self, id: AccountId, aliases: &[Address]) -> Result<()> {
-        let json = serde_json::to_string(aliases)
-            .map_err(|e| StoreError::Corrupt { column: "aliases", value: e.to_string() })?;
-        let n = self.conn().execute("UPDATE accounts SET aliases = ?2 WHERE id = ?1", params![id.0, json])?;
-        if n == 0 {
-            return Err(StoreError::NotFound(id.to_string()));
-        }
-        info!(count = aliases.len(), "send-as addresses saved");
         Ok(())
     }
 
@@ -505,32 +487,7 @@ impl Store {
 
     /// Newest first.
     pub fn list_messages(&self, folder: FolderId, limit: u32, offset: u32) -> Result<Vec<MessageSummary>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header,
-                    has_attachments, thread
-             FROM messages WHERE folder_id = ?1 AND id NOT IN (SELECT message_id FROM snoozed)
-             ORDER BY date DESC, uid DESC LIMIT ?2 OFFSET ?3",
-        )?;
-        let rows = stmt.query_map(params![folder.0, limit, offset], |r| {
-            let from_email: Option<String> = r.get(4)?;
-            let to_json: String = r.get(5)?;
-            Ok(MessageSummary {
-                id: MessageId(r.get(0)?),
-                folder_id: folder,
-                uid: r.get::<_, i64>(1)? as u32,
-                subject: r.get(2)?,
-                from: from_email.map(|email| Address { name: r.get(3).ok().flatten(), email }),
-                to: serde_json::from_str(&to_json).unwrap_or_default(),
-                date: r.get(6)?,
-                flags: Flags::from_bits(r.get(7)?),
-                size: r.get::<_, i64>(8)? as u32,
-                message_id_header: r.get(9)?,
-                has_attachments: r.get(10)?,
-                thread: r.get(11)?,
-            })
-        })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        self.list_messages_filtered(folder, &QuickFilter::default(), ListOrder::default(), limit, offset)
     }
 
     /// The newest mail of several folders together, newest first: what "All inboxes" shows.

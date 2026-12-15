@@ -11,7 +11,7 @@ use futures::FutureExt;
 use rustle_accounts::{Authorizer, CredentialSource, SecretStore};
 use rustle_domain::{
     AccountConfig, AccountId, CalendarId, DraftContent, Flags, FolderId, FolderRole, MessageId, NewMail, OutboxId,
-    OutgoingDraft, Secret,
+    OutgoingDraft, Secret, ServerConfig,
 };
 use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
@@ -70,6 +70,8 @@ pub enum Command {
     SignIn {
         account: AccountId,
         password: Option<Secret>,
+        /// New incoming and outgoing server, for an account with its own servers.
+        servers: Option<(ServerConfig, ServerConfig)>,
     },
     RemoveAccount(AccountId),
     /// Check a written message and put it in the outbox; it is sent from there.
@@ -81,6 +83,17 @@ pub enum Command {
     },
     /// Look at the outbox now: "Send now" was pressed on something in it.
     SendOutbox,
+    /// Keep this version of a draft in the server's Drafts folder, in place of the last one.
+    SaveDraftOnServer {
+        account: AccountId,
+        draft: Box<OutgoingDraft>,
+        token: String,
+    },
+    /// Remove a draft's copy from the server's Drafts folder.
+    DeleteDraftOnServer {
+        account: AccountId,
+        token: String,
+    },
     /// Move messages to another folder of the same account.
     Move {
         messages: Vec<MessageId>,
@@ -128,9 +141,13 @@ impl Command {
             Command::RenameFolder { folder, .. } => format!("RenameFolder folder={folder}"),
             Command::DeleteFolder(f) => format!("DeleteFolder folder={f}"),
             Command::AddAccount { .. } => "AddAccount".into(),
-            Command::SignIn { account, .. } => format!("SignIn {account}"),
+            Command::SignIn { account, servers, .. } => format!("SignIn {account} new_servers={}", servers.is_some()),
             Command::RemoveAccount(a) => format!("RemoveAccount {a}"),
             Command::SendOutbox => "SendOutbox".into(),
+            Command::SaveDraftOnServer { account, draft, .. } => {
+                format!("SaveDraftOnServer {account} files={}", draft.files.len())
+            }
+            Command::DeleteDraftOnServer { account, .. } => format!("DeleteDraftOnServer {account}"),
             Command::Send { account, draft, .. } => {
                 format!(
                     "Send {account} recipients={} attachments_from={:?} files={}",
@@ -584,11 +601,11 @@ impl Engine {
                         }
                     });
                 }
-                Command::SignIn { account, password } => {
+                Command::SignIn { account, password, servers } => {
                     let me = self.clone();
                     let attempt = self.next_setup_attempt();
                     tokio::spawn(async move {
-                        let result = me.setup().sign_in(account, password).await;
+                        let result = me.setup().sign_in(account, password, servers).await;
                         match result {
                             Ok(()) => {
                                 me.forget_connections(account).await;
@@ -646,6 +663,8 @@ impl Engine {
                     });
                 }
                 Command::SendOutbox => self.outbox_wake.notify_one(),
+                Command::SaveDraftOnServer { account, draft, token } => self.clone().keep_draft(account, *draft, token),
+                Command::DeleteDraftOnServer { account, token } => self.clone().drop_draft(account, token),
                 Command::Move { messages, to } => {
                     let account = self.cfg.store.folder(to).map(|f| f.account_id).ok();
                     let me = self.clone();
@@ -882,19 +901,6 @@ impl Engine {
         }
     }
 
-    /// A message sent as another address must use one the user set up for this account.
-    pub(crate) fn check_sender(&self, account: AccountId, draft: &OutgoingDraft) -> Result<(), crate::EngineError> {
-        let Some(from) = &draft.from else { return Ok(()) };
-        let known = self.cfg.store.aliases(account)?;
-        if known.iter().any(|a| a.email.eq_ignore_ascii_case(from.email.trim())) {
-            Ok(())
-        } else {
-            Err(crate::EngineError::Invalid(
-                "That sender address is not one of this account's addresses. Add it in the account's settings.".into(),
-            ))
-        }
-    }
-
     pub(crate) fn folder_with_role(&self, account: AccountId, role: FolderRole) -> Option<FolderId> {
         self.cfg.store.list_folders(account).ok()?.into_iter().find(|f| f.role == Some(role)).map(|f| f.id)
     }
@@ -1066,7 +1072,7 @@ impl Engine {
         self.outlook_calendar_at.lock().unwrap().remove(&account);
     }
 
-    fn spawn_sync(self: Arc<Self>, account: AccountId) {
+    pub(crate) fn spawn_sync(self: Arc<Self>, account: AccountId) {
         if !self.running.lock().unwrap().insert(account) {
             debug!(%account, "sync already running, skipped");
             return;

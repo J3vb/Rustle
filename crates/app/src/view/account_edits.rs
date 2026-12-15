@@ -8,6 +8,23 @@ use crate::compose::Sender;
 use crate::state::Status;
 
 impl MailView {
+    pub(super) fn save_account_name(&mut self, account: rustle_domain::AccountId, name: &str, cx: &mut Context<Self>) {
+        match self.state.store().set_display_name(account, name) {
+            Ok(()) => {
+                self.state.status = Status::Ok("Name saved".into());
+                self.state.reload();
+                if let Some(form) = &self.form {
+                    form.update(cx, |f, cx| f.name_was_saved(cx));
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "could not save the account name");
+                self.state.status = Status::Error(format!("Could not save the name: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn save_aliases(
         &mut self,
         account: rustle_domain::AccountId,
