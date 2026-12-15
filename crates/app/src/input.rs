@@ -143,7 +143,7 @@ impl TextInput {
     }
 
     /// Empty the box from outside, as one step Ctrl+Z can take back.
-    pub fn clear(&mut self, cx: &mut Context<Self>) {
+    pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.content.is_empty() {
             return;
         }
@@ -159,6 +159,7 @@ impl TextInput {
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
         cx.emit(Changed);
         cx.notify();
     }

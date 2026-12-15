@@ -7666,7 +7666,9 @@ mod tests {
         // A setting sits on one tab of the Settings dialog: open its tab first, as a user would.
         if cx.debug_bounds(chip).is_none() && cx.debug_bounds("settings-tabs").is_some() {
             // A tab ends a search: a test that searched must find its chip among the results.
-            assert!(cx.debug_bounds("settings-search-results").is_none(), "{chip} is not among the search results");
+            let searching = cx.debug_bounds("settings-search-results").is_some()
+                || cx.debug_bounds("settings-nothing-found").is_some();
+            assert!(!searching, "{chip} is not among the search results");
             for group in crate::settings_view::GROUPS {
                 let selector = format!("settings-tab-{}", crate::settings_view::selector_of(group));
                 let tab = center(cx, Box::leak(selector.into_boxed_str()));

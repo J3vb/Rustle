@@ -140,6 +140,10 @@ fn settings_search_looks_through_every_tab(cx: &mut TestAppContext) {
     settings_search(&view, cx, "font");
     assert!(cx.debug_bounds("settings-sample").is_some(), "the preview still shows with Font");
     assert!(cx.debug_bounds("settings-tab-reading-2").is_some(), "Font and Mail look count, the preview not");
+    // Review finding: the preview alone is no hit, so nothing is found and Enter stays put.
+    settings_search(&view, cx, "preview");
+    assert!(cx.debug_bounds("settings-nothing-found").is_some());
+    assert!(cx.debug_bounds("settings-search-results").is_none());
     settings_search(&view, cx, "notification");
 
     // A tab opens its whole group and ends the search.

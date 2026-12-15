@@ -144,44 +144,43 @@ impl SettingsView {
 
     /// Open the tab of the group with this place in `GROUPS`. A search that was going on
     /// ends, so the whole group shows; Ctrl+Z in the search box brings it back.
-    pub fn open_tab(&mut self, tab: usize, cx: &mut Context<Self>) {
+    pub fn open_tab(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(group) = GROUPS.get(tab) else { return };
         tracing::debug!(group, "settings: open a tab");
         self.tab = tab;
-        if !self.searched(cx).is_empty() {
-            // Clearing the box sends Changed, which scrolls back to the top as well.
-            self.search.update(cx, |input, cx| input.clear(cx));
-        }
+        // Also a box with only spaces in it is emptied. Clearing sends Changed, which
+        // scrolls back to the top as well.
+        self.search.update(cx, |input, cx| input.clear(window, cx));
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         cx.notify();
     }
 
     /// The next or previous tab, going round at the ends. Not while searching: then the
     /// arrow keys belong to the search box and the results show every tab.
-    fn step_tab(&mut self, forward: bool, cx: &mut Context<Self>) {
+    fn step_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.searched(cx).is_empty() {
             return;
         }
         let n = GROUPS.len();
         let tab = if forward { (self.tab + 1) % n } else { (self.tab + n - 1) % n };
-        self.open_tab(tab, cx);
+        self.open_tab(tab, window, cx);
     }
 
-    fn next_tab(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
-        self.step_tab(true, cx);
+    fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_tab(true, window, cx);
     }
 
-    fn prev_tab(&mut self, _: &PrevTab, _: &mut Window, cx: &mut Context<Self>) {
-        self.step_tab(false, cx);
+    fn prev_tab(&mut self, _: &PrevTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_tab(false, window, cx);
     }
 
     /// Enter in the search: open the tab of the first setting that fits.
-    fn open_first_hit(&mut self, _: &OpenFirstHit, _: &mut Window, cx: &mut Context<Self>) {
+    fn open_first_hit(&mut self, _: &OpenFirstHit, window: &mut Window, cx: &mut Context<Self>) {
         if self.searched(cx).is_empty() {
             return;
         }
         if let Some(tab) = self.first_hit {
-            self.open_tab(tab, cx);
+            self.open_tab(tab, window, cx);
         }
     }
 
@@ -610,7 +609,9 @@ impl Render for SettingsView {
                 }
             }
             entries = rest;
-            if (searching || place == self.tab)
+            // While searching, a group shows only when a real setting of it fits, not for
+            // the preview box alone: the counts on the tabs, Enter and the results agree.
+            if (if searching { hits[place] > 0 } else { place == self.tab })
                 && let Some(first) = rows.first_mut()
             {
                 // The first row sits right under the title: no line above it.
@@ -624,7 +625,7 @@ impl Render for SettingsView {
         let tabs = GROUPS.into_iter().enumerate().map(|(place, group)| {
             let count = searching.then_some(hits[place]);
             tab(group, !searching && place == self.tab, count)
-                .on_click(cx.listener(move |t, _, _, cx| t.open_tab(place, cx)))
+                .on_click(cx.listener(move |t, _, w, cx| t.open_tab(place, w, cx)))
         });
 
         div()
