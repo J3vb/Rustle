@@ -11,4 +11,3 @@
 1500 crates/app/src/textarea.rs
 1200 crates/engine/src/fake.rs
 1200 crates/engine/src/runtime.rs
-1200 crates/storage/src/lib.rs

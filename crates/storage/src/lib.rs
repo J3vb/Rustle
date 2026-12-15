@@ -7,6 +7,7 @@ mod calendars;
 mod contacts;
 mod drafts;
 pub mod encrypt;
+mod flags;
 mod invites;
 mod migrations;
 mod outbox;
@@ -29,6 +30,7 @@ use tracing::{debug, info, instrument};
 
 pub use calendars::DavEndpoint;
 pub use contacts::Person;
+pub use flags::LOCAL_FLAGS_WIN;
 pub use invites::InviteAnswer;
 pub use migrations::MIGRATIONS;
 pub use outbox::INTERRUPTED as OUTBOX_INTERRUPTED;
@@ -371,34 +373,6 @@ impl Store {
         Ok(())
     }
 
-    /// Make "read" and "flagged" of the folder's mail match the server's lists of
-    /// unread and flagged UIDs. Other flags stay. Returns how many messages changed.
-    /// `keep_after`: see [`Store::update_flags`].
-    pub fn apply_unseen_and_flagged(
-        &self,
-        folder: FolderId,
-        unseen: &[u32],
-        flagged: &[u32],
-        keep_after: i64,
-    ) -> Result<usize> {
-        let unseen: std::collections::HashSet<u32> = unseen.iter().copied().collect();
-        let flagged: std::collections::HashSet<u32> = flagged.iter().copied().collect();
-        let rows: Vec<(u32, i64)> = {
-            let conn = self.conn();
-            let mut stmt = conn.prepare("SELECT uid, flags FROM messages WHERE folder_id = ?1")?;
-            stmt.query_map([folder.0], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
-        };
-        let changes: Vec<(u32, Flags)> = rows
-            .into_iter()
-            .filter_map(|(uid, bits)| {
-                let old = Flags::from_bits(bits);
-                let new = Flags { seen: !unseen.contains(&uid), flagged: flagged.contains(&uid), ..old };
-                (new != old).then_some((uid, new))
-            })
-            .collect();
-        if changes.is_empty() { Ok(0) } else { self.update_flags(folder, &changes, keep_after) }
-    }
-
     /// Has a sync of this folder ever finished? False while its first sync is still to come or running.
     pub fn folder_was_synced(&self, folder: FolderId) -> Result<bool> {
         let at: Option<i64> = self
@@ -481,36 +455,6 @@ impl Store {
         }
         tx.commit()?;
         Ok(added)
-    }
-
-    /// Update flags for existing messages. Unknown UIDs are ignored.
-    /// Store the flags a sync read from the server. A message whose flags were changed
-    /// here after `keep_after` (Unix seconds) keeps them: the change may not have
-    /// reached the server yet when it answered. Returns how many messages changed.
-    pub fn update_flags(&self, folder: FolderId, flags: &[(u32, Flags)], keep_after: i64) -> Result<usize> {
-        let mut conn = self.conn();
-        let tx = write_tx(&mut conn)?;
-        let mut changed = 0;
-        {
-            let mut stmt = tx.prepare(
-                "UPDATE messages SET flags = ?3
-                 WHERE folder_id = ?1 AND uid = ?2 AND flags != ?3 AND flags_changed_at <= ?4",
-            )?;
-            for (uid, f) in flags {
-                changed += stmt.execute(params![folder.0, *uid as i64, f.to_bits(), keep_after])?;
-            }
-        }
-        tx.commit()?;
-        Ok(changed)
-    }
-
-    /// Were flags of this folder's mail changed here after `after` (Unix seconds)?
-    pub fn flags_changed_here_after(&self, folder: FolderId, after: i64) -> Result<bool> {
-        Ok(self.conn().query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE folder_id = ?1 AND flags_changed_at > ?2)",
-            params![folder.0, after],
-            |r| r.get(0),
-        )?)
     }
 
     pub fn delete_uids(&self, folder: FolderId, uids: &[u32]) -> Result<usize> {
@@ -926,11 +870,6 @@ const LIST_FOLDERS_SQL: &str = "SELECT f.id, f.path, f.delimiter, f.role, f.uid_
      FROM folders f LEFT JOIN messages m ON m.folder_id = f.id
      WHERE f.account_id = ?1
      GROUP BY f.id";
-
-/// How long (seconds) a flag changed here wins over what a sync read from the
-/// server: long enough for the change to reach the server, short enough that a
-/// change made in another mail app still arrives with the next sync.
-pub const LOCAL_FLAGS_WIN: i64 = 60;
 
 /// Finds the other copies through the `messages_message_id` index.
 const COPY_FLAGS_SQL: &str = "UPDATE messages SET flags = (SELECT flags FROM messages WHERE id = ?1),

@@ -754,20 +754,39 @@ impl MailState {
     }
 
     /// The next unread message below the selected one; after the last row, the
-    /// first unread one from the top. None when nothing else in the list is unread.
+    /// first unread one from the top. A closed conversation with unread mail inside
+    /// is opened at that mail. None when nothing else in the list is unread.
     pub fn select_next_unread(&mut self) -> Option<usize> {
         let n = self.messages.len();
-        let start = self.selected_message.map_or(0, |i| i + 1).min(n);
-        let found = (start..n).chain(0..start).find(|&i| Some(i) != self.selected_message && self.has_unread(i))?;
+        let sel = self.selected_message;
+        let start = sel.map_or(0, |i| i + 1).min(n);
+        let row = sel
+            .filter(|&i| self.folded_unread(i))
+            .or_else(|| (start..n).chain(0..start).find(|&i| Some(i) != sel && self.has_unread(i)))?;
         self.clear_marks();
+        // A closed conversation whose unread mail is inside: open it and go to that mail.
+        let found = if self.folded_unread(row) {
+            self.set_thread_open(row, true);
+            let key = thread_key(&self.messages[row]);
+            (row..self.messages.len())
+                .take_while(|&i| thread_key(&self.messages[i]) == key)
+                .find(|&i| !self.messages[i].flags.seen)
+                .unwrap_or(row)
+        } else {
+            row
+        };
         self.select_message(found);
         Some(found)
     }
 
     /// Row `i` is unread, or stands for a closed conversation with unread mail in it.
     fn has_unread(&self, i: usize) -> bool {
-        let m = &self.messages[i];
-        !m.flags.seen || self.folded.get(&m.id).is_some_and(|rest| rest.iter().any(|r| !r.flags.seen))
+        !self.messages[i].flags.seen || self.folded_unread(i)
+    }
+
+    /// Row `i` stands for a closed conversation with unread mail folded inside.
+    fn folded_unread(&self, i: usize) -> bool {
+        self.folded.get(&self.messages[i].id).is_some_and(|rest| rest.iter().any(|m| !m.flags.seen))
     }
 
     pub fn select_first(&mut self) -> Option<usize> {
@@ -3166,8 +3185,16 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
             }
         }
         s.select_message(2);
-        assert_eq!(s.select_next_unread(), Some(0), "the conversation row stands for its unread older mail");
+        let plan = s.select_next_unread().expect("the unread mail inside is found");
+        assert_eq!(s.messages[plan].subject, "Plan", "the conversation opened at its unread mail");
+        assert_eq!(s.thread_row(0), ThreadRow::Lead { count: 3, unread: 0, open: true, flagged: false, files: false });
         assert_eq!(s.select_next_unread(), None, "nothing else is unread");
+
+        // Selected while closed: N opens that one, too.
+        s.set_thread_open(0, false);
+        s.select_message(0);
+        let plan = s.select_next_unread().unwrap();
+        assert_eq!(s.messages[plan].subject, "Plan");
     }
 
     /// Review: "Conversation view. Today: every mail is its own row."
