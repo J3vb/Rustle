@@ -92,7 +92,7 @@ fn main() -> Result<()> {
         cx.bind_keys(settings_view::key_bindings());
         cx.bind_keys(folder_dialog::key_bindings());
         cx.bind_keys(lock::key_bindings());
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Quit, cx| view::quit_from_anywhere(cx));
         theme::add_bundled_fonts(cx);
         notify::identify(cx);
 
@@ -220,15 +220,17 @@ fn open_main(
         });
         window.focus(&view.read(cx).focus_handle_clone(), cx);
         notify::open_on_click(window, &view, cx);
+        view::set_main_window(&view, cx);
         // The windows that show one mail close together with the main window.
         let main = view.downgrade();
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = main.update(cx, |view, cx| {
+            // Not while a web view is being made: then the window closes right after.
+            main.update(cx, |view, cx| {
                 view.save_layout_now();
                 view.close_readers(cx);
-                view.close_popped_all(cx);
-            });
-            true
+                view.ready_to_close(cx)
+            })
+            .unwrap_or(true)
         });
         view
     })
