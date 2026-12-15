@@ -54,6 +54,7 @@ mod mail_file;
 mod message_row;
 mod outbox;
 mod pdf_big;
+mod quick_filter;
 mod reader;
 pub use reader::{quit_from_anywhere, set_main_window};
 mod reminders;
@@ -236,6 +237,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("escape", CloseMenu, letters),
         KeyBinding::new("ctrl-c", CopyText, letters),
         KeyBinding::new("ctrl-e", FocusSearch, ctx),
+        KeyBinding::new("ctrl-shift-k", quick_filter::FocusQuickFilter, ctx),
         KeyBinding::new("/", FocusSearch, letters),
         KeyBinding::new("escape", ClearSearch, Some("SearchBox")),
         KeyBinding::new("enter", SearchToList, Some("SearchBox")),
@@ -438,6 +440,9 @@ pub struct MailView {
     pdf_big_focus: FocusHandle,
     search: Entity<TextInput>,
     _search_sub: Subscription,
+    /// The words box of the quick filter bar.
+    quick_text: Entity<TextInput>,
+    _quick_sub: Subscription,
     _quit_sub: Subscription,
     /// Quit was asked for while a web view was still being made: the app stops right after.
     quit_wanted: bool,
@@ -518,6 +523,8 @@ pub struct MailView {
     held_delete: Option<delete::HeldDelete>,
     /// The mail the web view shows in this frame (the reading pane then draws no text for it).
     web_shows: Option<MessageId>,
+    /// The dark version of the page last shown, made once: (mail, page it came from, dark page).
+    dark_page: Option<(MessageId, std::sync::Arc<str>, std::sync::Arc<str>)>,
     /// The look the user picked on the open mail itself; it counts for that mail only.
     look_choice: Option<(MessageId, crate::settings::MailLook)>,
 }
@@ -546,6 +553,7 @@ impl MailView {
         }
         let layout = layout_file.0.as_deref().map(Layout::load).unwrap_or_default();
         let search = cx.new(|cx| TextInput::new("Search all mail   Ctrl E", 0, cx));
+        let (quick_text, quick_sub) = quick_filter::text_box(cx);
         let search_sub = cx.subscribe(&search, |this: &mut Self, input, _: &Changed, cx| {
             let query = input.read(cx).text().to_string();
             this.move_menu = false;
@@ -628,6 +636,8 @@ impl MailView {
             pdf_big_focus: cx.focus_handle(),
             search,
             _search_sub: search_sub,
+            quick_text,
+            _quick_sub: quick_sub,
             _quit_sub: quit_sub,
             quit_wanted: false,
             web_window: None,
@@ -680,6 +690,7 @@ impl MailView {
             web: web::Web::default(),
             held_delete: None,
             web_shows: None,
+            dark_page: None,
             look_choice: None,
         }
     }
@@ -1016,6 +1027,7 @@ impl MailView {
         let cmds = self.state.set_ask_before_web_pictures(self.settings.ask_before_web_pictures);
         self.send_all(cmds);
         self.state.set_conversations(self.settings.conversations);
+        self.state.set_list_order(self.settings.list_order);
         let (mode, week_numbers) = (self.settings.calendar_mode, self.settings.calendar_week_numbers);
         self.calendar.update(cx, |c, cx| {
             c.use_mode(mode, cx);
@@ -1096,6 +1108,7 @@ impl MailView {
         let cmds = self.state.set_ask_before_web_pictures(new.ask_before_web_pictures);
         self.send_all(cmds);
         self.state.set_conversations(new.conversations);
+        self.state.set_list_order(new.list_order);
         self.settings_file.save(&new);
         let reminders_on = new.calendar_reminders && !self.settings.calendar_reminders;
         let week_numbers = new.calendar_week_numbers;
@@ -1229,6 +1242,7 @@ impl MailView {
         if !self.search.read(cx).text().is_empty() {
             self.search.update(cx, |input, cx| input.set_text("", cx));
         }
+        self.clear_quick_filter_for(cx);
         self.state.reload();
         if self.state.show_message(mail.folder, mail.message) {
             let ix = self.state.selected_message;
@@ -2263,19 +2277,9 @@ impl MailView {
             .w(px(self.fitted.1))
             .h_full()
             .child(header)
+            .children(self.render_quick_filter(cx))
             .child(self.render_columns_row(cx))
-            .when(rows == 0, |d| {
-                d.child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_sm()
-                        .text_color(Theme::muted())
-                        .child(if self.state.search.is_some() { "Nothing found" } else { "No messages" }),
-                )
-            })
+            .children((rows == 0).then(|| self.render_empty_list()))
             .when(rows > 0, |d| {
                 d.child(
                     uniform_list(
@@ -3639,6 +3643,7 @@ impl Render for MailView {
             .on_action(cx.listener(Self::close_menu))
             .on_action(cx.listener(Self::copy_text))
             .on_action(cx.listener(Self::focus_search))
+            .on_action(cx.listener(Self::focus_quick_filter))
             .on_action(cx.listener(Self::show_mail))
             .on_action(cx.listener(Self::show_calendar))
             .on_action(cx.listener(Self::show_contacts))
@@ -8486,6 +8491,7 @@ mod tests {
     mod mail_file;
     mod notice_privacy;
     mod pdf;
+    mod quick_filter;
     mod quick_keys;
     mod safe_link;
     mod server_drafts;
