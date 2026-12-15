@@ -143,7 +143,9 @@ pub fn spawn_confined(program: &Path, args: &[String], memory_limit: usize) -> s
     // handle array outlive CreateProcessW.
     unsafe {
         // The pipes start private; only the helper's two ends are made inheritable,
-        // and the handle list below passes just those two to the helper.
+        // and the handle list below passes just those two to the helper. Another
+        // program Rustle starts in the same instant could inherit them too; then the
+        // output never ends and `worker::run` gives up after two seconds.
         let (mut in_read, mut in_write, mut out_read, mut out_write) =
             (HANDLE::default(), HANDLE::default(), HANDLE::default(), HANDLE::default());
         CreatePipe(&mut in_read, &mut in_write, None, 0)?;

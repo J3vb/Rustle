@@ -203,8 +203,9 @@ pub fn run(
     let Running { mut stdin, mut stdout, process: mut child } =
         start(cmd).map_err(|e| RunError::Start(e.to_string()))?;
 
-    let writer = std::thread::spawn(move || {
-        // The helper may stop before reading it all; that shows in its reply.
+    // Not joined: the helper may stop before reading it all (that shows in its
+    // reply), and the write then ends when the pipe closes.
+    std::thread::spawn(move || {
         let _ = stdin.write_all(&input);
     });
     let mut reader = Some(std::thread::spawn(move || {
@@ -257,7 +258,6 @@ pub fn run(
         }
         (None, None) => Vec::new(),
     };
-    let _ = writer.join();
     if out.len() > max_out {
         return Err(RunError::TooMuch);
     }

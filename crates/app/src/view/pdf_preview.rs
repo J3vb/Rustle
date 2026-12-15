@@ -80,7 +80,7 @@ impl MailView {
                     rustle_protocol::mime::attachment_bytes(&raw, index)
                         .ok_or_else(|| Drawn::Failed("attachment not found".into()))?
                 };
-                let (data, verdict) = crate::scan::scan_in_time(data, name, crate::scan::TIME_LIMIT, &flag)
+                let (data, verdict) = crate::scan::scan_in_time(data, name, crate::scan::TIME_LIMIT)
                     .map_err(|e| Drawn::Failed(e.into()))?;
                 if let crate::scan::Verdict::Flagged { by } = verdict {
                     return Err(Drawn::Flagged(by));

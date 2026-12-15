@@ -92,14 +92,44 @@ pub fn refuse_if_flagged(bytes: &[u8], name: &str) -> Result<(), Flagged> {
 /// may not look inside a mail.
 pub fn refuse_attachment(bytes: &[u8], name: &str) -> Result<(), Flagged> {
     refuse_if_flagged(bytes, name)?;
-    // Anything that reads as a mail is unpacked; a part that is the file itself
-    // (a file that is not a mail) was checked just above.
-    for (inner, part) in rustle_protocol::mime::every_file_part(bytes) {
-        if part.as_slice() != bytes {
+    if is_a_mail(bytes, name) {
+        for (inner, part) in rustle_protocol::mime::every_file_part(bytes) {
             refuse_if_flagged(&part, &inner)?;
         }
     }
     Ok(())
+}
+
+/// A `.eml` name, or a header block that starts the file: only `Name: value`
+/// lines (and their folded lines) up to the first empty line, with at least one
+/// header every mail has. A PDF, zip or video never looks like that.
+fn is_a_mail(bytes: &[u8], name: &str) -> bool {
+    const KNOWN: &[&str] =
+        &["from", "to", "subject", "date", "received", "return-path", "mime-version", "message-id", "content-type"];
+    if name.to_ascii_lowercase().ends_with(".eml") {
+        return true;
+    }
+    let head = &bytes[..bytes.len().min(16 * 1024)];
+    let mut known = false;
+    for (n, line) in head.split(|b| *b == b'\n').enumerate() {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            return known && n > 0;
+        }
+        if line[0] == b' ' || line[0] == b'\t' {
+            if n == 0 {
+                return false;
+            }
+            continue;
+        }
+        let Some(colon) = line.iter().position(|b| *b == b':') else { return false };
+        let field = &line[..colon];
+        if field.is_empty() || !field.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
+            return false;
+        }
+        known |= KNOWN.iter().any(|k| field.eq_ignore_ascii_case(k.as_bytes()));
+    }
+    false
 }
 
 /// [`refuse_attachment`] with a time limit; gives the bytes back when they may be used.
@@ -152,20 +182,17 @@ pub fn on_own_thread<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static
 /// Longest a virus check may take before Rustle gives up on the file.
 pub const TIME_LIMIT: Duration = Duration::from_secs(60);
 
-/// Check `bytes` on a thread of its own, within `limit`; gives them back with the answer.
-pub fn scan_in_time(
-    bytes: Vec<u8>,
-    name: String,
-    limit: Duration,
-    cancel: &AtomicBool,
-) -> Result<(Vec<u8>, Verdict), &'static str> {
+/// Check `bytes` on a thread of its own, within `limit`; gives them back with the
+/// answer. It is not given up when the mail closes: the preview pool waits for
+/// it, so no more than the pool's few checks (and copies of PDFs) run at once.
+pub fn scan_in_time(bytes: Vec<u8>, name: String, limit: Duration) -> Result<(Vec<u8>, Verdict), &'static str> {
     in_time(
         move || {
             let verdict = scan(&bytes, &name);
             (bytes, verdict)
         },
         limit,
-        Some(cancel),
+        None,
     )
 }
 
@@ -397,10 +424,21 @@ pub mod tests {
 
     #[test]
     fn a_scan_in_time_gives_the_bytes_back() {
-        let no = AtomicBool::new(false);
-        let (bytes, verdict) = scan_in_time(eicar(), "x.pdf".into(), TIME_LIMIT, &no).unwrap();
+        let (bytes, verdict) = scan_in_time(eicar(), "x.pdf".into(), TIME_LIMIT).unwrap();
         assert_eq!(bytes, eicar());
         assert!(verdict.is_flagged());
+    }
+
+    /// Review finding: every attachment was unpacked as if it were a mail, which
+    /// doubled the work for big files.
+    #[test]
+    fn only_mails_are_unpacked() {
+        assert!(is_a_mail(b"anything", "Fwd.EML"));
+        assert!(is_a_mail(b"Received: from x\r\n\tby y\r\nFrom: a@b.c\r\n\r\nhi", "attachment"));
+        assert!(!is_a_mail(b"%PDF-1.4\n%\xe2\xe3\n1 0 obj", "a.pdf"));
+        assert!(!is_a_mail(b"PK\x03\x04 zip data", "a.zip"));
+        assert!(!is_a_mail(b"INFO: started\nWARN: slow\n\nrest", "server.log"), "no header every mail has");
+        assert!(!is_a_mail(b"From: a@b.c\nno colon here\n\n", "note.txt"));
     }
 
     /// Review finding: a forwarded mail of one base64 part was not unpacked.
