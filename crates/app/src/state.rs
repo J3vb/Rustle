@@ -1678,10 +1678,16 @@ impl MailState {
         let from_all_inboxes = self.all_inboxes && self.inbox_ids().contains(&folder);
         if from_all_inboxes {
             self.end_search_on_all_inboxes();
+            let more_to_load = self.has_more;
             // An older mail may not be on the list yet: a few more pages are loaded. Too far down,
             // it opens in its own Inbox below (which reads its list anyway).
             if self.find_row(message, false) {
                 return true;
+            }
+            if !more_to_load {
+                // The whole list is there and the mail is not: it went (as far as this list knows).
+                self.status = Status::Ok("That mail was moved or deleted".into());
+                return false;
             }
         }
         self.select_folder(folder);
@@ -2253,6 +2259,21 @@ mod tests {
         assert!(!s.all_inboxes);
         assert_eq!(s.selected_folder, Some(quiet));
         assert_eq!(s.selected().map(|m| m.id), Some(wanted.id));
+    }
+
+    /// Alt+Up/Down from a folder in a closed account, without the All inboxes row.
+    #[test]
+    fn folder_keys_from_a_hidden_folder_with_one_account() {
+        let (store, acc, _, sent) = store_with_mail();
+        let mut s = MailState::new(store);
+        s.select_folder(sent);
+        s.toggle_account(acc);
+        assert!(!s.move_folder(-1), "nothing on screen to go to");
+        assert!(!s.move_folder(1));
+        assert_eq!(s.selected_folder, Some(sent));
+        s.toggle_account(acc);
+        assert!(s.move_folder(-1));
+        assert_ne!(s.selected_folder, Some(sent));
     }
 
     /// Search results keep the store's order (date, then row) when a row leaves the list.
