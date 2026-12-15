@@ -4,6 +4,15 @@ use rustle_domain::{AccountId, Folder, FolderId, FolderRole};
 use tracing::info;
 
 use super::{AccountTree, MailState};
+
+/// A folder as it was before a rename or delete.
+pub(super) struct EditNote {
+    email: String,
+    path: String,
+    delimiter: String,
+    /// It was hidden itself (by you or by default).
+    hidden: bool,
+}
 use crate::sidebar::{Collapsed, folder_lines, is_under, neighbour};
 
 impl MailState {
@@ -31,17 +40,7 @@ impl MailState {
         if self.single.is_some() || self.on_screen(open) {
             return;
         }
-        let is_inbox = |f: &&Folder| f.role == Some(FolderRole::Inbox);
-        let own: Vec<&Folder> =
-            self.accounts.iter().filter(|t| t.account.id == account).flat_map(|t| self.shown_folders(t)).collect();
-        let next = own
-            .iter()
-            .copied()
-            .find(is_inbox)
-            .or(own.first().copied())
-            .map(|f| f.id)
-            .or_else(|| self.default_folder())
-            .filter(|next| *next != open);
+        let next = self.first_shown(Some(account)).or_else(|| self.first_shown(None)).filter(|next| *next != open);
         let Some(next) = next else { return };
         info!(from = %open, to = %next, "the open folder was hidden, another one opens");
         if self.all_inboxes || self.search.is_some() {
@@ -49,6 +48,19 @@ impl MailState {
         } else {
             self.select_folder(next);
         }
+    }
+
+    /// The first folder on screen that can be opened, an Inbox if there is one: of this
+    /// account, or of any account (`None`).
+    pub(super) fn first_shown(&self, account: Option<AccountId>) -> Option<FolderId> {
+        let shown: Vec<&Folder> = self
+            .accounts
+            .iter()
+            .filter(|t| account.is_none_or(|a| t.account.id == a))
+            .flat_map(|t| self.shown_folders(t))
+            .filter(|f| f.selectable)
+            .collect();
+        shown.iter().find(|f| f.role == Some(FolderRole::Inbox)).or(shown.first()).map(|f| f.id)
     }
 
     /// The account's folders that are lines of the folder list, closed folders aside.
@@ -64,12 +76,43 @@ impl MailState {
         self.accounts.iter().any(|t| self.shown_folders(t).any(|f| f.id == folder))
     }
 
-    /// After a folder was renamed: what was hidden under its old name stays hidden.
-    pub(super) fn follow_rename(&mut self, email: &str, old: &str, folder: FolderId) {
-        let Some(f) = self.folder(folder) else { return };
-        let (new, delimiter) = (f.path.clone(), f.delimiter.clone().unwrap_or_default());
-        if self.hidden.rename(email, old, &new, &delimiter) {
-            info!(%folder, "hidden folder settings follow the new name");
+    /// A folder is about to be renamed or deleted: note how it is now, so what was
+    /// hidden can follow it when the engine is done (`settle_folder_edits`).
+    pub fn note_folder_edit(&mut self, folder: FolderId) {
+        let Some(t) = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder)) else { return };
+        let Some(f) = t.folders.iter().find(|f| f.id == folder) else { return };
+        let email = t.account.config.email.clone();
+        let note = EditNote {
+            hidden: self.hidden.is_hidden(&email, f),
+            email,
+            path: f.path.clone(),
+            delimiter: f.delimiter.clone().unwrap_or_default(),
+        };
+        self.folder_edits.insert(folder, note);
+    }
+
+    /// After a folder edit: a renamed folder stays hidden under its new name, and a
+    /// deleted one is forgotten, so a new folder with its name is not hidden at once.
+    /// Folders whose edit is still under way (or failed) are kept for later.
+    pub(super) fn settle_folder_edits(&mut self) {
+        let notes: Vec<(FolderId, EditNote)> = self.folder_edits.drain().collect();
+        for (folder, note) in notes {
+            match self.folder(folder).cloned() {
+                None => {
+                    if self.hidden.rename(&note.email, &note.path, None, &note.delimiter) {
+                        info!(%folder, "a deleted folder's hidden settings forgotten");
+                    }
+                }
+                Some(f) if f.path != note.path => {
+                    self.hidden.rename(&note.email, &note.path, Some(&f.path), &note.delimiter);
+                    if note.hidden {
+                        // Hidden by default under its old name, maybe not under the new one.
+                        self.hidden.set(&note.email, &f, true);
+                    }
+                    info!(%folder, "hidden folder settings follow the new name");
+                }
+                Some(_) => _ = self.folder_edits.insert(folder, note),
+            }
         }
     }
 

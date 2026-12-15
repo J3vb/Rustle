@@ -87,21 +87,72 @@ fn a_folder_inside_a_hidden_one_is_shown_with_its_parent() {
     assert!(s.in_hidden_folder(all) && !s.in_hidden_folder(gmail));
 }
 
-/// Review finding: a hidden folder came back under its new name after a rename.
+/// Review findings: a hidden folder came back under its new name after a rename, also
+/// when the folders were read again before the rename was reported.
 #[test]
 fn a_renamed_folder_stays_hidden() {
+    use rustle_engine::FolderEdit;
+    let (store, acc, _, _) = store_with_mail();
+    let jobs = store.upsert_folder(acc, "Jobs", Some("/"), None).unwrap();
+    let issues = store.upsert_folder(acc, "Sync Issues", Some("/"), None).unwrap();
+    let mut s = MailState::new(store.clone());
+    s.reload();
+    assert!(s.hide_folder(jobs, true) && s.is_hidden(issues));
+    s.note_folder_edit(jobs);
+    s.note_folder_edit(issues);
+    store.rename_folder(acc, "Jobs", "Work", "/").unwrap();
+    // A sync of another account reads the folders again before the rename is reported.
+    s.reload();
+    let renamed = |folder, name: &str| Event::FolderEdited {
+        account: acc,
+        edit: FolderEdit::Renamed { folder, name: name.into() },
+    };
+    s.apply_event(&renamed(jobs, "Work"));
+    assert_eq!(s.folder(jobs).map(|f| f.path.as_str()), Some("Work"));
+    assert!(s.is_hidden(jobs));
+    assert!(s.hidden.folders.iter().all(|k| !k.ends_with("\nJobs")), "the old name is forgotten");
+    assert!(s.is_hidden(issues), "the other edit is still under way");
+
+    // Hidden by default: still hidden under a name that would not be.
+    store.rename_folder(acc, "Sync Issues", "Old trouble", "/").unwrap();
+    s.apply_event(&renamed(issues, "Old trouble"));
+    assert_eq!(s.folder(issues).map(|f| f.path.as_str()), Some("Old trouble"));
+    assert!(s.is_hidden(issues));
+}
+
+/// Review finding: a new folder with the name of a deleted hidden one was hidden at once.
+#[test]
+fn a_deleted_hidden_folder_is_forgotten() {
     use rustle_engine::FolderEdit;
     let (store, acc, _, _) = store_with_mail();
     let jobs = store.upsert_folder(acc, "Jobs", Some("/"), None).unwrap();
     let mut s = MailState::new(store.clone());
     s.reload();
     assert!(s.hide_folder(jobs, true));
-    store.rename_folder(acc, "Jobs", "Work", "/").unwrap();
-    s.apply_event(&Event::FolderEdited {
-        account: acc,
-        edit: FolderEdit::Renamed { folder: jobs, name: "Work".into() },
-    });
-    assert_eq!(s.folder(jobs).map(|f| f.path.as_str()), Some("Work"));
-    assert!(s.is_hidden(jobs));
-    assert!(s.hidden.folders.iter().all(|k| !k.ends_with("\nJobs")), "the old name is forgotten");
+    s.note_folder_edit(jobs);
+    store.remove_folder(jobs).unwrap();
+    let deleted = FolderEdit::Deleted { name: "Jobs".into(), messages: 0, to_trash: false };
+    s.apply_event(&Event::FolderEdited { account: acc, edit: deleted });
+    assert!(s.hidden.folders.is_empty());
+    let again = store.upsert_folder(acc, "Jobs", Some("/"), None).unwrap();
+    s.reload();
+    assert!(!s.is_hidden(again));
+}
+
+/// Review findings: the folder that opens instead must be one that can be opened, and may
+/// be of another account when this one has nothing left on screen.
+#[test]
+fn the_folder_that_opens_instead_can_be_opened() {
+    let (store, acc, inbox, sent) = store_with_mail();
+    let other = store.insert_account(&preset(Provider::Telenet, "you@telenet.be", "You")).unwrap();
+    let other_inbox = store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    store.upsert_folder(acc, "[Gmail]", Some("/"), None).unwrap();
+    store.set_folder_selectable(acc, "[Gmail]", false).unwrap();
+    let mut s = MailState::new(store);
+    s.reload();
+    assert!(s.hide_folder(sent, true));
+    s.select_folder(inbox);
+    assert!(s.hide_folder(inbox, true));
+    assert_eq!(s.selected_folder, Some(other_inbox), "[Gmail] cannot be opened, the other account's Inbox can");
+    assert_eq!(s.default_folder(), Some(other_inbox));
 }

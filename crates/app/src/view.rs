@@ -1612,6 +1612,9 @@ impl MailView {
         let dialog = cx.new(|cx| FolderDialog::new(ask, cx));
         self._folder_dialog_sub = Some(cx.subscribe(&dialog, |this: &mut Self, _, ev: &FolderDialogEvent, cx| {
             if let FolderDialogEvent::Do(command) = ev {
+                if let Command::RenameFolder { folder, .. } | Command::DeleteFolder(folder) = command.as_ref() {
+                    this.state.note_folder_edit(*folder);
+                }
                 this.engine.send(command.as_ref().clone());
             }
             this.close_folder_dialog(cx);

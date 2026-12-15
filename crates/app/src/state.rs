@@ -116,6 +116,8 @@ pub struct MailState {
     pub hidden: Hidden,
     /// The accounts that show their hidden folders for now (not saved).
     revealed: HashSet<AccountId>,
+    /// Folders being renamed or deleted, as they were: what was hidden follows them.
+    folder_edits: HashMap<FolderId, hidden::EditNote>,
     /// A window for one mail: the list holds only this message, whatever folder or search is open elsewhere.
     single: Option<MessageId>,
     pub selected_folder: Option<FolderId>,
@@ -248,6 +250,7 @@ impl MailState {
             order,
             hidden,
             revealed: HashSet::new(),
+            folder_edits: HashMap::new(),
             single: None,
             selected_folder: None,
             all_inboxes: false,
@@ -327,11 +330,10 @@ impl MailState {
 
     fn default_folder(&self) -> Option<FolderId> {
         let first = self.accounts.first()?;
-        let is_inbox = |f: &&Folder| f.role == Some(FolderRole::Inbox);
         // A folder on screen if there is one: not one you hid.
-        let shown: Vec<&Folder> = self.shown_folders(first).collect();
-        let pick = shown.iter().copied().find(is_inbox).or(shown.first().copied());
-        pick.or_else(|| first.folders.iter().find(is_inbox)).or(first.folders.first()).map(|f| f.id)
+        self.first_shown(Some(first.account.id)).or_else(|| self.first_shown(None)).or_else(|| {
+            first.folders.iter().find(|f| f.role == Some(FolderRole::Inbox)).or(first.folders.first()).map(|f| f.id)
+        })
     }
 
     fn reload_messages(&mut self) {
@@ -1761,12 +1763,6 @@ impl MailState {
                 self.reload();
             }
             Event::FolderEdited { edit, .. } => {
-                let renamed = match edit {
-                    FolderEdit::Renamed { folder, .. } => self
-                        .place_of(*folder)
-                        .map(|(ix, path)| (self.accounts[ix].account.config.email.clone(), path, *folder)),
-                    _ => None,
-                };
                 self.status = Status::Ok(match edit {
                     FolderEdit::Created { name, .. } => format!("Folder \"{name}\" created"),
                     FolderEdit::Renamed { name, .. } => format!("Folder renamed to \"{name}\""),
@@ -1784,9 +1780,7 @@ impl MailState {
                 });
                 // If the open folder was the deleted one, this goes back to the Inbox.
                 self.reload();
-                if let Some((email, old, folder)) = renamed {
-                    self.follow_rename(&email, &old, folder);
-                }
+                self.settle_folder_edits();
             }
             Event::FolderEditFailed { error } => {
                 self.status = Status::Error(format!("Folder not changed: {error}"));

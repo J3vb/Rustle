@@ -59,8 +59,9 @@ impl Hidden {
         self.folders.contains(&key) || (!self.shown.contains(&key) && hidden_by_default(folder))
     }
 
-    /// A folder was renamed: the settings of it and of what sits in it follow. Says whether any did.
-    pub fn rename(&mut self, email: &str, old: &str, new: &str, delimiter: &str) -> bool {
+    /// A folder was renamed (`new`) or deleted (`None`): the settings of it and of what
+    /// sits in it follow it, or are forgotten. Says whether any did.
+    pub fn rename(&mut self, email: &str, old: &str, new: Option<&str>, delimiter: &str) -> bool {
         let before = folder_key(email, old);
         let under = format!("{before}{delimiter}");
         let mut changed = false;
@@ -72,7 +73,9 @@ impl Hidden {
                 .collect();
             for key in moved {
                 set.remove(&key);
-                set.insert(format!("{}{}", folder_key(email, new), &key[before.len()..]));
+                if let Some(new) = new {
+                    set.insert(format!("{}{}", folder_key(email, new), &key[before.len()..]));
+                }
                 changed = true;
             }
         }
@@ -159,11 +162,16 @@ mod tests {
         assert!(hidden.set("me@x", &jobs, true));
         hidden.folders.insert(folder_key("me@x", "Jobs/Old"));
         hidden.folders.insert(folder_key("me@x", "Jobsite"));
-        assert!(hidden.rename("me@x", "Jobs", "Work", "/"));
+        assert!(hidden.rename("me@x", "Jobs", Some("Work"), "/"));
         assert!(hidden.is_hidden("me@x", &folder("Work", None)) && !hidden.is_hidden("me@x", &jobs));
         assert!(hidden.folders.contains(&folder_key("me@x", "Work/Old")));
         assert!(hidden.folders.contains(&folder_key("me@x", "Jobsite")), "only what sits in it");
-        assert!(!hidden.rename("other@x", "Work", "Jobs", "/"));
+        assert!(!hidden.rename("other@x", "Work", Some("Jobs"), "/"));
+        assert!(hidden.rename("me@x", "Work", None, "/"));
+        assert!(
+            !hidden.is_hidden("me@x", &folder("Work", None))
+                && !hidden.folders.contains(&folder_key("me@x", "Work/Old"))
+        );
         hidden.folders.clear();
 
         let text = serde_json::to_string(&hidden).unwrap();
