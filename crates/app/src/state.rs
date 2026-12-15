@@ -631,6 +631,7 @@ impl MailState {
         }
         debug!(inboxes = self.inbox_ids().len(), "all inboxes selected");
         self.all_inboxes = true;
+        self.labels = self.account_labels();
         self.confirm_empty = None;
         self.opened.clear();
         self.selected_message = None;
@@ -1277,7 +1278,21 @@ impl MailState {
     pub fn archive_selected(&mut self) -> Vec<Command> {
         match self.archive_target() {
             Some(to) => self.move_selected(to),
-            None => Vec::new(),
+            None => {
+                self.say_if_mixed();
+                Vec::new()
+            }
+        }
+    }
+
+    /// Archive or Spam did nothing because the mail is of several accounts: say so.
+    fn say_if_mixed(&mut self) {
+        let Some(first) = self.selected().map(|m| m.folder_id).and_then(|f| self.folder(f)).map(|f| f.account_id)
+        else {
+            return;
+        };
+        if !self.selection_all(|m| self.folder(m.folder_id).map(|f| f.account_id) == Some(first)) {
+            self.status = Status::Error("Messages can only move between folders of the same account".into());
         }
     }
 
@@ -1299,7 +1314,10 @@ impl MailState {
     pub fn toggle_spam(&mut self) -> Vec<Command> {
         match self.spam_action() {
             Some(SpamAction::Spam(to) | SpamAction::NotSpam(to)) => self.move_selected(to),
-            None => Vec::new(),
+            None => {
+                self.say_if_mixed();
+                Vec::new()
+            }
         }
     }
 
@@ -1618,9 +1636,12 @@ impl MailState {
 
     /// Show one message: open its folder and select it. False when it is not there (any more).
     pub fn show_message(&mut self, folder: FolderId, message: MessageId) -> bool {
-        // Where the mail is now: a sync may have moved it since the notice.
+        // Where the mail is now: a sync may have moved it since the notice (out of an Inbox too:
+        // then that folder opens, as the user wants to see the mail). A folder not known here yet
+        // (made in the same sync) waits for the next reload: the notice's folder is used.
         let folder = match self.store.message_summary(message) {
-            Ok(Some(m)) => m.folder_id,
+            Ok(Some(m)) if self.folder(m.folder_id).is_some() => m.folder_id,
+            Ok(Some(_)) => folder,
             // Gone (a move on the server is a delete here and a new mail there): open the folder
             // the notice named, as before, and say why nothing is selected.
             Ok(None) => {
@@ -2104,6 +2125,8 @@ mod tests {
         assert_eq!(s.spam_action(), None, "no Spam button for a mix");
         assert!(s.move_targets().is_empty(), "no Move menu for a mix");
         assert!(s.toggle_spam().is_empty());
+        assert!(matches!(&s.status, Status::Error(e) if e.contains("same account")), "Spam says why");
+        s.status = Status::Idle;
         assert!(s.move_selected(sent).is_empty());
         assert!(matches!(&s.status, Status::Error(e) if e.contains("same account")));
         assert_eq!(s.messages.len(), 5, "nothing left the list");
