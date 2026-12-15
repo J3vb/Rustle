@@ -133,6 +133,15 @@ fn settings_search_looks_through_every_tab(cx: &mut TestAppContext) {
     let privacy = cx.debug_bounds("settings-group-privacy-and-security").unwrap();
     assert!(privacy.top() >= calendar.bottom(), "the groups are under each other, in tab order");
 
+    assert!(cx.debug_bounds("settings-tab-calendar-1").is_some(), "a count on the tab: one setting fits");
+    assert!(cx.debug_bounds("settings-tab-mail-0").is_none(), "no count where nothing fits");
+
+    // Review finding: the preview box is no setting and is not counted.
+    settings_search(&view, cx, "font");
+    assert!(cx.debug_bounds("settings-sample").is_some(), "the preview still shows with Font");
+    assert!(cx.debug_bounds("settings-tab-reading-2").is_some(), "Font and Mail look count, the preview not");
+    settings_search(&view, cx, "notification");
+
     // A tab opens its whole group and ends the search.
     let tab = center(cx, "settings-tab-calendar");
     cx.simulate_click(tab, Modifiers::none());
@@ -141,6 +150,12 @@ fn settings_search_looks_through_every_tab(cx: &mut TestAppContext) {
     assert!(view.read_with(cx, |v, cx| v.settings_view.as_ref().unwrap().read(cx).searched(cx).is_empty()));
     assert!(cx.debug_bounds("reminders-on").is_some() && cx.debug_bounds("week-numbers-on").is_some());
     assert!(cx.debug_bounds("notice-details-show").is_none());
+    // Review finding: Ctrl+Z in the search box brings the search back.
+    let search = center(cx, "settings-search");
+    cx.simulate_click(search, Modifiers::none());
+    cx.simulate_keystrokes("ctrl-z");
+    assert!(view.read_with(cx, |v, cx| v.settings_view.as_ref().unwrap().read(cx).searched(cx) == "notification"));
+    assert!(cx.debug_bounds("notice-details-show").is_some());
 
     settings_search(&view, cx, "no such thing");
     assert!(cx.debug_bounds("settings-nothing-found").is_some());

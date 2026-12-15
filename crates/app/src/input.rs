@@ -142,6 +142,27 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Empty the box from outside, as one step Ctrl+Z can take back.
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        if self.content.is_empty() {
+            return;
+        }
+        let cursor = self.cursor_offset();
+        self.history.record(
+            (self.content.clone(), self.selected_range.clone()),
+            Edit::Other,
+            cursor,
+            0,
+            Instant::now(),
+        );
+        self.content = SharedString::default();
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.emit(Changed);
+        cx.notify();
+    }
+
     /// Jumps by word see a password as one word, so they tell nothing about it.
     fn word_before(&self, offset: usize) -> usize {
         if self.masked { 0 } else { word_left(&self.content, offset) }

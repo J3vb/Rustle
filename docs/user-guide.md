@@ -206,7 +206,9 @@ When something goes wrong (a server says no, a sign-in ran out, a file would not
 
 Open it with the **Settings** button at the top, or Ctrl+,. Every choice applies right away and is remembered.
 
-The settings are on one page, in five groups: **Reading**, **Mail**, **Calendar**, **Privacy and security**, **Accounts and folders**. In a wide window two groups stand next to each other. Type in **Search settings** to keep only the settings that fit (a word from the name, the help line or the group); the round chips after **Jump to** bring a group into view. Esc or **Close** closes the page.
+The settings are in five tabs down the left: **Reading**, **Mail**, **Calendar**, **Privacy and security**, **Accounts and folders**. Click a tab to see its settings on the right. Ctrl+Tab, Ctrl+Page Down or ↓ goes to the next tab; Ctrl+Shift+Tab, Ctrl+Page Up or ↑ to the one before.
+
+Type in **Search settings** to look through every tab at once: the settings that fit (a word from the name, the help line or the group) show together, and each tab shows how many of its settings fit. Enter opens the tab of the first one; clicking a tab opens that whole tab. Both end the search; Ctrl+Z in the search box brings it back. Esc or **Close** closes Settings.
 
 - **Text size**: Small, Normal, Large or Extra large, for everything in the window. Rows and buttons grow with the text.
 - **Colours**: Dark, Light, or Like Windows (follows the light or dark mode of Windows, also when it changes).

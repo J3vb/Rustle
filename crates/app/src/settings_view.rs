@@ -135,14 +135,14 @@ impl SettingsView {
     }
 
     /// Open the tab of the group with this place in `GROUPS`. A search that was going on
-    /// ends, so the whole group shows.
+    /// ends, so the whole group shows; Ctrl+Z in the search box brings it back.
     pub fn open_tab(&mut self, tab: usize, cx: &mut Context<Self>) {
         let Some(group) = GROUPS.get(tab) else { return };
         tracing::debug!(group, "settings: open a tab");
         self.tab = tab;
         if !self.searched(cx).is_empty() {
             // Clearing the box sends Changed, which scrolls back to the top as well.
-            self.search.update(cx, |input, cx| input.set_text(String::new(), cx));
+            self.search.update(cx, |input, cx| input.clear(cx));
         }
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         cx.notify();
@@ -271,10 +271,12 @@ struct Entry {
     name: &'static str,
     help: &'static str,
     element: gpui::Div,
+    /// A real setting, counted on the tabs while searching (the preview box is not).
+    setting: bool,
 }
 
 fn entry(group: &'static str, name: &'static str, help: &'static str, chips: Vec<gpui::Stateful<gpui::Div>>) -> Entry {
-    Entry { group, name, help, element: row(name, help, chips) }
+    Entry { group, name, help, element: row(name, help, chips), setting: true }
 }
 
 /// One group of settings: its title in the accent colour, then its rows.
@@ -472,7 +474,13 @@ impl Render for SettingsView {
                 "OpenDyslexic and Atkinson Hyperlegible come with Rustle and are made to be easy to read.",
                 fonts,
             ),
-            Entry { group: reading, name: "Preview", help: "text size line spacing font", element: sample },
+            Entry {
+                group: reading,
+                name: "Preview",
+                help: "text size line spacing font",
+                element: sample,
+                setting: false,
+            },
             entry(
                 reading,
                 "Mail look",
@@ -551,11 +559,11 @@ impl Render for SettingsView {
                 if e.group != group {
                     rest.push(e);
                 } else if fits_search(&typed, e.group, e.name, e.help) {
+                    hits[place] += usize::from(e.setting);
                     rows.push(e.element);
                 }
             }
             entries = rest;
-            hits[place] = rows.len();
             if (searching || place == self.tab)
                 && let Some(first) = rows.first_mut()
             {
@@ -659,6 +667,15 @@ impl Render for SettingsView {
                             .px_4()
                             .py_3()
                             .text_sm()
+                            .when(searching && !nothing_found, |d| {
+                                d.child(
+                                    div()
+                                        .debug_selector(|| "settings-search-results".into())
+                                        .text_xs()
+                                        .text_color(Theme::muted())
+                                        .child("Settings from every tab that fit the search. A tab on the left shows its whole group."),
+                                )
+                            })
                             .children(cards)
                             .when(nothing_found, |d| {
                                 d.child(
@@ -678,6 +695,7 @@ impl Render for SettingsView {
 /// fit, and a tab without any is dimmed.
 fn tab(group: &'static str, chosen: bool, hits: Option<usize>) -> gpui::Stateful<gpui::Div> {
     let selector = format!("settings-tab-{}", selector_of(group));
+    let count_selector = format!("{selector}-{}", hits.unwrap_or(0));
     let empty = hits == Some(0);
     div()
         .id(SharedString::from(selector.clone()))
@@ -705,7 +723,13 @@ fn tab(group: &'static str, chosen: bool, hits: Option<usize>) -> gpui::Stateful
         })
         .child(group)
         .when_some(hits.filter(|&n| n > 0), |d, n| {
-            d.child(div().text_xs().text_color(Theme::accent()).child(n.to_string()))
+            d.child(
+                div()
+                    .debug_selector(move || count_selector.clone())
+                    .text_xs()
+                    .text_color(Theme::accent())
+                    .child(n.to_string()),
+            )
         })
 }
 
