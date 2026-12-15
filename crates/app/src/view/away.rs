@@ -63,11 +63,10 @@ impl MailView {
         self.away.away.password_set = security.password_set();
         self.away.started = true;
         tracing::info!(password_set = self.away.away.password_set, "watching for the user going away");
-        if (self.away.away.probes.idle)().is_none() {
-            // Not on Windows: only key presses in Rustle's own windows count as "here".
-            self.away._keys =
-                Some(cx.observe_keystrokes(|view, _, _, _| view.away.away.last_key = std::time::Instant::now()));
-        }
+        // Where Windows cannot say (other systems, or a failed call), key presses in Rustle's
+        // own windows count as "here", like mouse moves over them.
+        self.away._keys =
+            Some(cx.observe_keystrokes(|view, _, _, _| view.away.away.last_key = std::time::Instant::now()));
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(CHECK_EVERY).await;

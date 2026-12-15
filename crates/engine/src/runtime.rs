@@ -862,11 +862,12 @@ impl Engine {
     /// Start the account's inbox watch unless one is running.
     fn ensure_watching(&self, account: AccountId) {
         let Some(options) = self.cfg.watch.clone() else { return };
+        let mut watchers = self.watchers.lock().unwrap();
         // A sync that ends while closing must not start a new watch (with its own connection).
+        // Checked under the lock: closing sets the flag before it empties this list.
         if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        let mut watchers = self.watchers.lock().unwrap();
         if watchers.get(&account).is_some_and(|w| !w.is_finished()) {
             return;
         }

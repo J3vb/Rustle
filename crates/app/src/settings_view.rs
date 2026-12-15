@@ -397,7 +397,7 @@ impl Render for SettingsView {
                 GROUPS[3],
                 "Lock when away",
                 "After this long without keyboard or mouse, Rustle closes your mail and asks for the unlock \
-                 password again. While it is locked, no new mail comes in.",
+                 password again. While it is locked, no new mail comes in and calendar reminders do not show.",
                 chips,
             )
         });

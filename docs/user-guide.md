@@ -175,7 +175,7 @@ Everything Rustle keeps on your PC (mail, pictures, attachments, the search inde
 
 Without an unlock password, anyone who can sign in to your Windows account can open Rustle. With one (Settings → **Unlock password**), Rustle asks for it every time it starts. Pick at least 8 characters; a short sentence works well. There is no way to get a forgotten password back: **Start fresh** on the unlock screen keeps the old file aside and downloads your mail again, but drafts and unsent mail that were only on this PC are lost.
 
-With an unlock password, Rustle also locks itself when you are away: after 15 minutes without keyboard or mouse, and when Windows locks or the PC goes to sleep (change both in Settings → **Lock when away**). A mail you were writing is kept as a draft. While Rustle is locked no new mail comes in; type the password to go on. Forgot it? Close Rustle and open it again: the start screen has **Start fresh**.
+With an unlock password, Rustle also locks itself when you are away: after 15 minutes without keyboard or mouse, and when Windows locks or the PC goes to sleep (change both in Settings → **Lock when away**). A mail you were writing is kept as a draft. While Rustle is locked no new mail comes in and calendar reminders do not show; type the password to go on. Forgot it? Close Rustle and open it again: the start screen has **Start fresh**.
 
 What it does not stop: a program spying on you while Rustle is open and unlocked. More in [SECURITY.md](../SECURITY.md).
 

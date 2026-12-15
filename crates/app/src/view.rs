@@ -4692,11 +4692,19 @@ mod tests {
     fn new_event_from_the_day_pane(cx: &mut TestAppContext) {
         let (view, rec, cx) = open_calendar(cx);
         select_day(&view, cx, 15);
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let usual_hour = || {
+            let now = crate::event_draft::now_in(&rustle_calendar::DisplayZone::Local);
+            let usual = crate::event_draft::FormValues::for_new(day, now);
+            usual.start_time[..2].parse::<u32>().unwrap()
+        };
+        let hour_before = usual_hour();
         {
             let at = center(cx, "new-event");
             cx.simulate_click(at, Modifiers::none());
         }
         assert!(event_form_of(&view, cx).is_some());
+        let hour_after = usual_hour();
         // Letters that are calendar shortcuts (t = today, n = new) go into the title.
         cx.simulate_input("Lunch with Tom");
         cx.simulate_keystrokes("tab tab");
@@ -4712,18 +4720,17 @@ mod tests {
                 assert_eq!(d.url, None);
                 assert!(d.change_times);
                 assert_eq!(d.fields.reminder, rustle_calendar::ReminderChoice::Off, "none chosen, none asked");
-                // 9:00, or the next full hour when the computer's clock says the 15th is today.
-                let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
-                let usual = crate::event_draft::FormValues::for_new(
-                    day,
-                    crate::event_draft::now_in(&rustle_calendar::DisplayZone::Local),
-                );
-                let hour: u32 = usual.start_time[..2].parse().unwrap();
-                let at = day.and_hms_opt(hour, 0, 0).unwrap();
-                let start = rustle_calendar::DisplayZone::Local.to_utc(at).unwrap();
-                assert_eq!(
-                    d.fields.when,
+                // 9:00, or the next full hour when the computer's clock says the 15th is today
+                // (read before and after opening, in case an hour turned in between).
+                let timed = |hour: u32| {
+                    let start =
+                        rustle_calendar::DisplayZone::Local.to_utc(day.and_hms_opt(hour, 0, 0).unwrap()).unwrap();
                     rustle_calendar::When::Timed { start, end: start + chrono::Duration::hours(1) }
+                };
+                assert!(
+                    d.fields.when == timed(hour_before) || d.fields.when == timed(hour_after),
+                    "{:?}",
+                    d.fields.when
                 );
             }
             other => panic!("{other:?}"),
