@@ -265,6 +265,25 @@ fn the_web_view_is_out_of_sight_while_something_covers_the_mail(cx: &mut TestApp
     cx.simulate_keystrokes("escape");
     assert!(visible(&seen));
 
+    // The list of keys (?) and the list of problems lie over the mail too.
+    cx.simulate_keystrokes("?");
+    assert!(cx.debug_bounds("key-list").is_some());
+    assert!(!visible(&seen));
+    cx.simulate_keystrokes("escape");
+    assert!(visible(&seen));
+    view.update(cx, |v, cx| {
+        v.notices_open = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(!visible(&seen));
+    view.update(cx, |v, cx| {
+        v.notices_open = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(visible(&seen));
+
     // Another screen, and back.
     view.update(cx, |v, cx| v.show_screen(Screen::Calendar, cx));
     cx.run_until_parked();
@@ -340,6 +359,10 @@ fn the_page_follows_the_text_size_and_works_in_a_mail_window(cx: &mut TestAppCon
         v.apply_settings(Settings { text_size: crate::settings::TextSize::Large, ..Settings::default() }, cx)
     });
     cx.run_until_parked();
+    assert_eq!(seen.borrow().zoom, 18. / 16.);
+    cx.simulate_keystrokes("ctrl-=");
+    assert_eq!(seen.borrow().zoom, f64::from(18. / 16. * 1.1_f32), "the mail zoom comes on top");
+    cx.simulate_keystrokes("ctrl-0");
     assert_eq!(seen.borrow().zoom, 18. / 16.);
 
     double_click(cx, "message-0");
