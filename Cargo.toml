@@ -12,6 +12,7 @@ default-members = [
     "crates/cli",
     "crates/winshell",
     "crates/repo-rules",
+    "crates/release-sign",
 ]
 
 [workspace.package]
