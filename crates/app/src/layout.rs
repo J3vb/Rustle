@@ -7,6 +7,7 @@ use tracing::{debug, warn};
 
 use crate::columns::ListColumns;
 use crate::sidebar::{Collapsed, Order};
+use crate::window_place::WindowPlace;
 
 pub const HANDLE: f32 = 5.0;
 pub const MIN_SIDEBAR: f32 = 140.0;
@@ -29,6 +30,17 @@ pub struct Layout {
     pub order: Order,
     /// The columns of the mail list.
     pub columns: ListColumns,
+    /// Where the main window was, and its size.
+    pub window: Option<WindowPlace>,
+    /// The folder that was open, so it opens again at the next start.
+    pub last_folder: Option<FolderKey>,
+}
+
+/// A folder by account address and path: folder ids change when the local database is new.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderKey {
+    pub account: String,
+    pub path: String,
 }
 
 impl Default for Layout {
@@ -41,6 +53,8 @@ impl Default for Layout {
             collapsed: Collapsed::default(),
             order: Order::default(),
             columns: ListColumns::default(),
+            window: None,
+            last_folder: None,
         }
     }
 }
