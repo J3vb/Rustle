@@ -166,7 +166,7 @@ pub async fn sync_folders_on(
                 // The server said no. Should the connection be gone all the same, say so.
                 let from_server = matches!(e, EngineError::Server(_) | EngineError::NotUnderstood(_));
                 if from_server && !session.is_alive().await {
-                    return Err(EngineError::Lost(e.to_string()));
+                    return Err(e.into_lost());
                 }
                 if let EngineError::NotUnderstood(text) = &e {
                     report.not_understood.get_or_insert_with(|| text.clone());
@@ -290,8 +290,10 @@ async fn sync_folders(
         warn!(folder = %rf.path, %error, "folder sync failed, skipping");
         report.folder_errors.push((rf.path.clone(), error.to_string()));
         // Is the connection gone? A line can break without saying so, and a server can say
-        // BAD to one folder on a connection that is fine: ask, whatever the error was.
-        if session.is_alive().await {
+        // BAD to one folder on a connection that is fine: ask. One that said itself that it
+        // is lost (cut off, or an answer read halfway) is not used again, whatever it
+        // answers now: the rest of the old answer may still be on the line.
+        if !error.connection_lost() && session.is_alive().await {
             lost_in_a_row = 0;
             continue;
         }

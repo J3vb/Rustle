@@ -1127,6 +1127,113 @@ async fn flag_changes_reach_the_server_in_the_order_they_were_asked_for() {
     assert!(!s.store.message_flags(m.id).unwrap().seen);
 }
 
+/// Review: "mark all read" over two folders gave its turn back between the folders, so
+/// a later click on one of the mails went to the server first and was overruled.
+#[tokio::test]
+async fn a_click_after_a_bulk_flag_change_over_two_folders_has_the_last_word() {
+    let s = setup();
+    s.server.add_folder("Archive", None);
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("Archive", "X", "a@example.com", 200);
+    s.sync().await;
+    let a = s.first_inbox_message().id;
+    let x = s.store.list_messages(folder_id(&s, "Archive"), 10, 0).unwrap()[0].id;
+    let pool = s.pool();
+    let read = rustle_engine::FlagChange { seen: Some(true), ..Default::default() };
+    s.server.slow_open(Some(Duration::from_millis(20)));
+    let ids = [a, x];
+    let unread = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        pool.set_flags(x, rustle_engine::FlagChange { seen: Some(false), ..Default::default() }).await
+    };
+    let (bulk, unread) = tokio::join!(pool.set_flags_many(&ids, read), unread);
+    assert_eq!(bulk.changed, 2);
+    unread.unwrap();
+    let uid = s.store.message_location(x).unwrap().uid;
+    assert!(!s.server.flags("Archive", uid).unwrap().seen, "the last click was unread");
+    assert!(!s.store.message_flags(x).unwrap().seen);
+}
+
+/// Review: read, then unread, and the server refuses both. The second one went back to
+/// its own "before", which was the first one's change: the mail showed as read.
+#[tokio::test]
+async fn two_flag_changes_that_both_fail_leave_the_mail_as_the_server_has_it() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    let pool = s.pool();
+    s.server.slow_open(Some(Duration::from_millis(20)));
+    s.server.fail_actions(true);
+    let read = pool.set_flags(m.id, rustle_engine::FlagChange { seen: Some(true), ..Default::default() });
+    let unread = async {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        pool.set_flags(m.id, rustle_engine::FlagChange { seen: Some(false), ..Default::default() }).await
+    };
+    let (read, unread) = tokio::join!(read, unread);
+    assert!(read.is_err() && unread.is_err());
+    assert!(!s.store.message_flags(m.id).unwrap().seen, "unread, as on the server");
+    assert_eq!(pool.flag_changes_on_their_way(m.id), 0);
+}
+
+/// Review: "two in a row" counted a "not understood" from long ago. A no that made sense
+/// in between shows the connection is in step.
+#[tokio::test]
+async fn two_not_understood_with_a_plain_no_in_between_keep_the_connection() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    let msgs = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+    let pool = s.pool();
+    pool.fetch_body(msgs[0].id).await.unwrap();
+    let before = s.server.connect_count();
+    s.server.fail_actions(true);
+    for not_understood in [true, false, true] {
+        s.server.fail_as_not_understood(not_understood);
+        assert!(pool.fetch_body(msgs[1].id).await.is_err());
+    }
+    s.server.fail_actions(false);
+    pool.fetch_body(msgs[1].id).await.unwrap();
+    assert_eq!(s.server.connect_count(), before, "the same connection all along");
+}
+
+/// Review: a folder delete whose first try never reached the server (dead connection)
+/// took "the folder is not there" for its own work. It was renamed in another program.
+#[tokio::test]
+async fn a_folder_delete_that_was_never_sent_does_not_count_as_done() {
+    let s = setup();
+    s.server.add_folder("Old", None);
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let pool = s.pool();
+    pool.fetch_body(s.first_inbox_message().id).await.unwrap();
+    let old = folder_id(&s, "Old");
+    s.server.remove_folder("Old");
+    s.server.add_folder("Old2", None);
+    s.server.drop_connections();
+    assert!(pool.delete_folder(old).await.is_err());
+    assert!(s.store.folder(old).is_ok(), "still here");
+}
+
+/// Review: a sync went on with a connection whose answer could not be read, because it
+/// still said "yes, I am here". The rest of that answer may still be on the line.
+#[tokio::test]
+async fn a_sync_does_not_go_on_with_a_connection_that_is_out_of_step() {
+    let s = setup();
+    s.server.add_folder("Archive", None);
+    s.server.add_folder("Work", None);
+    s.server.deliver("Work", "W", "a@example.com", 100);
+    s.sync().await;
+    s.server.deliver("Work", "W2", "a@example.com", 200);
+    let before = s.server.connect_count();
+    s.server.half_read_answer_on("Archive");
+    let report = s.sync().await;
+    assert_eq!(report.folder_errors.len(), 1);
+    assert_eq!(s.server.connect_count(), before + 2, "the sync's own login and one more for the rest");
+    assert_eq!(s.store.count_messages(folder_id(&s, "Work")).unwrap(), 2, "the other folders were still read");
+}
+
 /// Review: a rename whose first try never reached the server (dead connection) took a
 /// folder with the new name, made elsewhere, for its own work.
 #[tokio::test]

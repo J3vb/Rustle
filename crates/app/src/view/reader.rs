@@ -203,6 +203,8 @@ impl MailView {
             return;
         }
         self.close_readers(cx);
+        // The window stayed usable while it waited: what was typed since is kept too.
+        self.keep_draft(cx);
         window.remove_window();
         if let Some(main) = self.main.clone() {
             cx.defer(move |cx| {
@@ -224,7 +226,7 @@ impl MailView {
         self.readers.clone()
     }
 
-    fn keep_draft(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn keep_draft(&mut self, cx: &mut Context<Self>) {
         if let Some(compose) = self.compose.clone() {
             compose.update(cx, |c, cx| {
                 if !c.busy {
@@ -259,7 +261,11 @@ impl MailView {
         if !self.reader || !self.state.single_is_gone() {
             return;
         }
-        let (Some(main), Some(id)) = (self.main.take(), self.state.single_id()) else { return };
+        if std::mem::replace(&mut self.told_main, true) {
+            return;
+        }
+        // The link to the main window stays: this window still tells it when it has closed.
+        let (Some(main), Some(id)) = (self.main.clone(), self.state.single_id()) else { return };
         cx.defer(move |cx| {
             let _ = main.update(cx, |main, cx| {
                 if main.state.removed_elsewhere(&[id]) {

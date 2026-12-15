@@ -341,6 +341,8 @@ impl ImapConnection {
             Err(e) => {
                 // "I do not know that question" (BAD) is remembered, so a sync of many
                 // folders asks it once. A NO or an odd answer can be about this one folder.
+                // Should the BAD come from a session gone stale instead, the full read
+                // that follows on this connection gets one too, and that one counts.
                 self.changed_since_refused = matches!(e, async_imap::error::Error::Bad(_));
                 return Err(e.into());
             }

@@ -37,6 +37,7 @@ struct State {
     raw_fetches: u32,
     fail_actions: bool,
     fail_as_not_understood: bool,
+    half_read: Option<String>,
     generation: u32,
     sent: Vec<Vec<u8>>,
     sent_to: Vec<Vec<String>>,
@@ -338,6 +339,12 @@ impl FakeBackend {
     /// Make body fetches and flag changes fail, to test error handling.
     pub fn fail_actions(&self, fail: bool) {
         self.state.lock().unwrap().fail_actions = fail;
+    }
+
+    /// The next look at this folder gets an answer that cannot be read. The connection
+    /// still answers afterwards, but is out of step.
+    pub fn half_read_answer_on(&self, path: &str) {
+        self.state.lock().unwrap().half_read = Some(path.to_string());
     }
 
     /// Make those failures a "BAD" (the server did not understand) instead of a plain no.
@@ -825,6 +832,10 @@ impl MailSession for FakeSession {
             // This connection is gone for good, as a real one would be.
             self.generation = u32::MAX;
             return Err(EngineError::Lost("simulated: connection cut off".into()));
+        }
+        if st.half_read.as_deref() == Some(path) {
+            st.half_read = None;
+            return Err(EngineError::Lost("simulated: answer could not be read".into()));
         }
         if st.fail_folder.as_deref() == Some(path) {
             return Err(st.failure(&format!("simulated failure on {path}")));

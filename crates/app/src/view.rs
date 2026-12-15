@@ -414,6 +414,8 @@ pub struct MailView {
     readers: Vec<(MessageId, gpui::WindowHandle<MailView>)>,
     /// In a one-mail window: the main window, to tell it when the mail was deleted or moved here.
     main: Option<gpui::WeakEntity<MailView>>,
+    /// This one-mail window has told the main window that its mail is gone.
+    told_main: bool,
     /// Makes the web view that shows HTML mail in its original look. `None`: clean view only.
     web_maker: Option<WebMaker>,
     web: web::Web,
@@ -554,6 +556,7 @@ impl MailView {
             reader: only.is_some(),
             readers: Vec::new(),
             main: None,
+            told_main: false,
             web_maker: None,
             web: web::Web::default(),
             web_shows: None,

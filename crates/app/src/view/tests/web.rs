@@ -523,3 +523,52 @@ fn the_page_follows_the_text_size_and_works_in_a_mail_window(cx: &mut TestAppCon
     reader.read_with(reader_cx, |v, _| assert_eq!(v.look_of(first), MailLook::Clean));
     view.read_with(cx, |v, _| assert_eq!(v.look_of(first), MailLook::Original));
 }
+
+/// Review: a one-mail window whose mail was deleted had cut its link to the main window.
+/// When it then waited for its web view, Ctrl+Q waited for ever for word from it.
+#[gpui::test]
+fn quit_hears_from_a_one_mail_window_that_already_reported_its_mail_gone(cx: &mut TestAppContext) {
+    let (view, _rec, cx, _seen, _, _) = open_shop_mail(cx);
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (id, reader, own) = &mut windows[0];
+    reader.update_in(own, |r, window, cx| {
+        r.web = super::super::web::Web::Starting;
+        r.web_window = Some(window.window_handle());
+        assert!(r.state.removed_elsewhere(&[*id]));
+        r.tell_main_when_gone(cx);
+    });
+    own.run_until_parked();
+
+    view.update(cx, |v, cx| v.quit_app(cx));
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |v, _| v.has_quit), "the one-mail window still waits for its web view");
+    cx.executor().advance_clock(super::super::web::WAIT_FOR_WEB_BEFORE_CLOSING + Duration::from_millis(100));
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.has_quit), "it closed, said so, and the app stopped");
+}
+
+/// Review: a window that waits for its web view before it closes can still be typed in.
+/// What was typed in a reply in those seconds was not in the draft.
+#[gpui::test]
+fn a_reply_typed_while_the_window_waits_to_close_is_kept(cx: &mut TestAppContext) {
+    let (view, _rec, cx, _seen, _, _) = open_shop_mail(cx);
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    click(own, "reply");
+    own.simulate_input("First part.");
+    reader.update_in(own, |r, window, cx| {
+        r.web = super::super::web::Web::Starting;
+        r.web_window = Some(window.window_handle());
+        r.keep_draft(cx);
+        assert!(!r.ready_to_close(cx));
+    });
+    own.simulate_input(" Typed while it waited.");
+    cx.executor().advance_clock(super::super::web::WAIT_FOR_WEB_BEFORE_CLOSING + Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1, "the one-mail window closed");
+    let drafts = view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap());
+    assert_eq!(drafts.len(), 1);
+    assert!(drafts[0].content.body.contains("Typed while it waited."), "{:?}", drafts[0].content.body);
+}

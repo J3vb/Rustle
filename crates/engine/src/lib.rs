@@ -62,6 +62,14 @@ impl From<rustle_protocol::ProtocolError> for EngineError {
 }
 
 impl EngineError {
+    /// The same error, now known to be a connection that is gone.
+    pub(crate) fn into_lost(self) -> Self {
+        match self {
+            EngineError::Server(text) | EngineError::NotUnderstood(text) => EngineError::Lost(text),
+            other => EngineError::Lost(other.to_string()),
+        }
+    }
+
     /// The connection is gone or cannot be trusted: a new one is needed. A plain no from the
     /// server is not this.
     pub fn connection_lost(&self) -> bool {
