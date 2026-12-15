@@ -8,7 +8,7 @@ use rustle_domain::{Account, MessageBody, MessageId};
 use rustle_engine::Command;
 
 use super::{MailView, Screen};
-use crate::invite::{InviteCard, answer_draft, answer_word, card, current_answer};
+use crate::invite::{InviteCard, answer_draft, answer_word, card, current_answer, sender_differs};
 use crate::state::Status;
 use crate::theme::{Theme, scaled};
 
@@ -20,6 +20,8 @@ pub(super) struct InviteShown {
     /// The answer given before, with the version of the meeting it was for.
     pub(super) answered: Option<(Answer, u32)>,
     pub(super) in_calendar: bool,
+    /// The mail came from this address, not from the organizer the answer goes to.
+    pub(super) other_sender: Option<String>,
 }
 
 impl MailView {
@@ -40,7 +42,8 @@ impl MailView {
             .and_then(|a| store.invite_answer(a, &card.event.uid).ok().flatten())
             .and_then(|a| Some((Answer::from_name(&a.answer)?, a.sequence)));
         let in_calendar = account.is_some_and(|a| store.calendar_has_uid(a, &card.event.uid).unwrap_or(false));
-        Some(InviteShown { card, answered, in_calendar })
+        let other_sender = if card.can_answer { self.other_sender(id, &card) } else { None };
+        Some(InviteShown { card, answered, in_calendar, other_sender })
     }
 
     fn invite_shown(&self, id: MessageId, body: &MessageBody, cx: &gpui::App) -> Option<InviteShown> {
@@ -62,6 +65,29 @@ impl MailView {
         }
     }
 
+    /// The mail's sender, when it is not the organizer the answer goes to.
+    fn other_sender(&self, id: MessageId, card: &InviteCard) -> Option<String> {
+        let sender = self.state.messages.iter().find(|m| m.id == id).and_then(|m| m.from.as_ref());
+        sender_differs(card, sender.map(|a| a.email.as_str()))
+    }
+
+    /// A button was pressed. When the mail is not from the organizer, only
+    /// ask: the answer would go to an address the sender chose. Decided from
+    /// the card itself, never from what was drawn last.
+    fn press_answer(&mut self, id: MessageId, invite: &InviteCard, answer: Answer, cx: &mut Context<Self>) {
+        if self.other_sender(id, invite).is_some() {
+            self.invite_confirm = Some((id, answer));
+            cx.notify();
+        } else {
+            self.answer_invite(id, invite, answer, cx);
+        }
+    }
+
+    fn cancel_answer(&mut self, cx: &mut Context<Self>) {
+        self.invite_confirm = None;
+        cx.notify();
+    }
+
     /// Send the answer to the organizer and remember it.
     fn answer_invite(&mut self, id: MessageId, invite: &InviteCard, answer: Answer, cx: &mut Context<Self>) {
         let Some(account) = self.account_of_message(id).cloned() else { return };
@@ -81,6 +107,7 @@ impl MailView {
             tracing::error!(error = %e, "could not save the answer to the invitation");
         }
         self.state.status = Status::Ok(format!("You {}. Your answer goes to {organizer}.", answer_word(answer)));
+        self.invite_confirm = None;
         self.invite_shown.take();
         cx.notify();
     }
@@ -95,7 +122,8 @@ impl MailView {
 
     /// The card above the mail text. `None` for a mail without an invitation.
     pub(super) fn render_invite(&self, id: MessageId, body: &MessageBody, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let InviteShown { card: invite, answered, in_calendar } = self.invite_shown(id, body, cx)?;
+        let InviteShown { card: invite, answered, in_calendar, other_sender } = self.invite_shown(id, body, cx)?;
+        let confirm = self.invite_confirm.filter(|(waiting, _)| *waiting == id).map(|(_, answer)| answer);
 
         let line = |label: &'static str, text: String| {
             div()
@@ -124,6 +152,20 @@ impl MailView {
         }
         if !invite.place.is_empty() {
             box_ = box_.child(line("Where", invite.place.clone()));
+        }
+        if let Some(organizer) = &invite.organizer {
+            box_ = box_.child(line("Organizer", organizer.clone()).debug_selector(|| "invite-organizer".into()));
+        }
+        if let (true, Some(sender)) = (invite.can_answer, &other_sender) {
+            box_ = box_.child(
+                div()
+                    .debug_selector(|| "invite-other-sender".into())
+                    .text_xs()
+                    .text_color(Theme::error())
+                    .child(format!(
+                        "⚠ This mail came from {sender}, not from the organizer. An answer goes to the organizer's address above."
+                    )),
+            );
         }
         if invite.method == Method::Request && invite.guests > 1 {
             box_ = box_.child(line("Guests", format!("{} people are invited", invite.guests)));
@@ -158,7 +200,29 @@ impl MailView {
                             d.child(div().debug_selector(move || format!("{name}-chosen")).pr_1().child("✓"))
                         })
                         .child(label)
-                        .on_click(cx.listener(move |this, _, _, cx| this.answer_invite(id, &invite, answer, cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| this.press_answer(id, &invite, answer, cx))),
+                );
+            }
+            if let (Some(answer), Some(organizer)) = (confirm, &invite.organizer) {
+                let send = invite.clone();
+                actions = actions.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().child(format!("Send \"{}\" to {organizer}?", answer_word(answer))))
+                        .child(
+                            crate::account_form::button("invite-confirm", "Send anyway", true)
+                                .debug_selector(|| "invite-confirm".into())
+                                .on_click(cx.listener(move |this, _, _, cx| this.answer_invite(id, &send, answer, cx))),
+                        )
+                        .child(
+                            crate::account_form::button("invite-cancel", "Don't send", false)
+                                .debug_selector(|| "invite-cancel".into())
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_answer(cx))),
+                        ),
                 );
             }
             let note = match current {

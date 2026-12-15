@@ -49,6 +49,9 @@ pub struct DraftContent {
     pub from: Option<Address>,
     /// When it was set to go out (Unix milliseconds), for a message taken back from the outbox.
     pub send_at: Option<i64>,
+    /// Marks the copy of this draft in the server's Drafts folder (a header of that copy),
+    /// so a newer copy can replace it and sending or discarding can remove it.
+    pub server_token: Option<String>,
 }
 
 /// A draft as kept on this computer.

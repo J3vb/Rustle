@@ -501,6 +501,8 @@ pub struct MailView {
     pub fixed_now: Option<chrono::NaiveDateTime>,
     /// The invitation card of the open mail, read once per mail.
     invite_shown: RefCell<Option<(MessageId, Option<invite::InviteShown>)>>,
+    /// An answer waiting for "Send anyway": the mail is not from the organizer.
+    invite_confirm: Option<(MessageId, rustle_calendar::Answer)>,
     /// This is a window for one mail (opened with a double-click), not the main window.
     reader: bool,
     /// The one-mail windows that are open. The main window passes engine events on to them.
@@ -668,6 +670,7 @@ impl MailView {
             reminder_checks: 0,
             fixed_now: None,
             invite_shown: RefCell::new(None),
+            invite_confirm: None,
             reader: only.is_some(),
             readers: Vec::new(),
             text_windows: Vec::new(),
@@ -974,9 +977,19 @@ impl MailView {
             cx.notify();
             return;
         }
-        if let Err(e) = self.state.store().delete_draft(id) {
-            tracing::error!(error = %e, "could not delete the draft");
-            self.state.status = Status::Error(format!("Could not delete the draft: {e}"));
+        // Its copy in the server's Drafts folder goes too.
+        let copy =
+            self.state.store().get_draft(id).ok().flatten().and_then(|d| Some((d.account, d.content.server_token?)));
+        match self.state.store().delete_draft(id) {
+            Ok(()) => {
+                if let Some((account, token)) = copy {
+                    self.engine.send(Command::DeleteDraftOnServer { account, token });
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "could not delete the draft");
+                self.state.status = Status::Error(format!("Could not delete the draft: {e}"));
+            }
         }
         self.refresh_drafts(cx);
     }
@@ -1250,7 +1263,9 @@ impl MailView {
         match event {
             Event::SendQueued { .. } => {
                 // It is in the outbox now and goes out from there; the draft has done its job.
-                view.update(cx, |v, _| v.drop_draft());
+                if let Some(cmd) = view.update(cx, |v, _| v.drop_draft()) {
+                    self.engine.send(cmd);
+                }
                 self.close_compose_of(&view, cx);
             }
             // It did not pass the checks: the screen stays open to put it right.
@@ -3780,6 +3795,11 @@ mod tests {
     }
 
     fn store_with_mail() -> Store {
+        store_with_mail_from("anna@example.be")
+    }
+
+    /// The usual test mail, sent by `sender`.
+    fn store_with_mail_from(sender: &str) -> Store {
         let store = Store::open_in_memory().unwrap();
         let acc = store.insert_account(&preset(Provider::Telenet, "me@telenet.be", "Me")).unwrap();
         let inbox = store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
@@ -3788,7 +3808,7 @@ mod tests {
             .map(|uid| MessageHeaders {
                 uid,
                 subject: format!("Subject {uid}"),
-                from: Some(Address { name: Some("Anna".into()), email: "anna@example.be".into() }),
+                from: Some(Address { name: Some("Anna".into()), email: sender.into() }),
                 to: vec![Address { name: None, email: "me@telenet.be".into() }],
                 date: 1_797_000_000 + uid as i64,
                 flags: Flags { seen: uid % 2 == 0, ..Default::default() },
@@ -4336,11 +4356,16 @@ mod tests {
 
     const MEETING: &str = "meet-1@example.org";
 
+    /// Mail sent by Ann, the organizer of the test meeting.
+    fn store_with_invites() -> Store {
+        store_with_mail_from("ann@example.org")
+    }
+
     /// Review: "Meeting invites: the .ics in a mail is only an attachment."
     #[gpui::test]
     fn an_invitation_in_a_mail_shows_a_card_and_accept_sends_the_answer(cx: &mut TestAppContext) {
         use rustle_calendar::Answer;
-        let store = store_with_mail();
+        let store = store_with_invites();
         let account = store.list_accounts().unwrap()[0].id;
         let (view, rec, cx) = open_with(cx, store.clone());
         let id = open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
@@ -4418,7 +4443,7 @@ mod tests {
 
     #[gpui::test]
     fn a_changed_meeting_asks_again_and_cancelled_or_answer_mails_have_no_buttons(cx: &mut TestAppContext) {
-        let store = store_with_mail();
+        let store = store_with_invites();
         let account = store.list_accounts().unwrap()[0].id;
         store.set_invite_answer(account, MEETING, 1, "accepted", 100).unwrap();
         let (view, _rec, cx) = open_with(cx, store.clone());
@@ -4457,7 +4482,7 @@ mod tests {
 
     #[gpui::test]
     fn a_meeting_that_is_in_the_calendar_can_be_shown_from_the_mail(cx: &mut TestAppContext) {
-        let store = store_with_mail();
+        let store = store_with_invites();
         let account = store.list_accounts().unwrap()[0].id;
         let (view, rec, cx) = open_with(cx, store.clone());
         open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
@@ -7226,6 +7251,7 @@ mod tests {
         cx.run_until_parked();
         let compose = compose_of(&view, cx).expect("draft opened");
         compose.update(cx, |c, cx| c.set_body_for_test("The whole message", cx));
+        rec.take(); // the copy for the server's Drafts folder, made on closing
         cx.simulate_keystrokes("ctrl-enter");
         match &rec.take()[..] {
             [Command::Send { draft, .. }] => {
@@ -7275,6 +7301,7 @@ mod tests {
         let compose = compose_of(&view, cx).expect("draft opened");
         assert_eq!(compose.read_with(cx, |c, cx| c.typed(cx).marks.to_saved()), vec![(6, 13, 1)]);
 
+        rec.take(); // the copy for the server's Drafts folder, made on closing
         cx.simulate_keystrokes("ctrl-enter");
         match &rec.take()[..] {
             [Command::Send { draft, .. }] => {
@@ -7510,6 +7537,7 @@ mod tests {
         assert_eq!(compose.read_with(cx, |c, cx| c.typed(cx)), before, "exactly as it was left, one signature");
         assert!(cx.debug_bounds("compose-bcc").is_some(), "the Bcc line shows because it holds an address");
         assert_eq!(before.body.matches("-- \nJeroen").count(), 1);
+        rec.take(); // the copy for the server's Drafts folder, made on closing
         cx.simulate_keystrokes("ctrl-enter");
         match &rec.take()[..] {
             [Command::Send { draft, .. }] => {
@@ -8460,12 +8488,14 @@ mod tests {
     mod compose;
     mod compose_window;
     mod delete;
+    mod invite_sender;
     mod mail_file;
     mod notice_privacy;
     mod pdf;
     mod quick_filter;
     mod quick_keys;
     mod safe_link;
+    mod server_drafts;
     mod sidebar;
     mod snooze;
     mod templates;
