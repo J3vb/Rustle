@@ -1612,8 +1612,15 @@ impl MailState {
         // Where the mail is now: a sync may have moved it since the notice.
         let folder = match self.store.message_summary(message) {
             Ok(Some(m)) => m.folder_id,
-            // Not stored (any more): nothing to open, so the list stays as it is.
-            Ok(None) => return false,
+            // Gone (a move on the server is a delete here and a new mail there): open the folder
+            // the notice named, as before, and say why nothing is selected.
+            Ok(None) => {
+                self.status = Status::Ok("That mail was moved or deleted".into());
+                if !(self.all_inboxes && self.inbox_ids().contains(&folder)) {
+                    self.select_folder(folder);
+                }
+                return false;
+            }
             Err(e) => {
                 error!(error = %e, message = message.0, %folder, "could not look up the mail of a notice");
                 folder
@@ -1643,15 +1650,11 @@ impl MailState {
             return self.open_row(message);
         }
         // Too far down in All inboxes: its own Inbox looks further too.
-        if self.find_row(message) {
-            return true;
-        }
-        self.reload_messages();
-        false
+        self.find_row(message)
     }
 
     /// Select the row of `message`, loading a few more pages when it is not on the list yet.
-    /// When it is not found, the size the list had is put back; the caller reads the list again.
+    /// When it is not found, the list goes back to the size it had.
     fn find_row(&mut self, message: MessageId) -> bool {
         if self.open_row(message) {
             return true;
@@ -1673,6 +1676,7 @@ impl MailState {
             "mail not on the list, also not ten pages further"
         );
         self.limit = limit;
+        self.reload_messages();
         false
     }
 
@@ -1932,9 +1936,8 @@ impl MailState {
         }
     }
 
-    /// Re-read unread/total counts for the sidebar without touching the list. Only when the
-    /// inboxes of "All inboxes" changed (one went away) is its list read again, as a full
-    /// reload would; mail taken out before the server answered can come back until it does.
+    /// Re-read unread/total counts for the sidebar without touching the list, except that
+    /// "All inboxes" lets go of the mail of an Inbox that went away (or closes when one is left).
     fn refresh_counts(&mut self) {
         let inboxes_before = self.inbox_ids();
         for t in &mut self.accounts {
@@ -1942,8 +1945,20 @@ impl MailState {
                 t.folders = arrange(&t.account.config.email, folders, &self.order);
             }
         }
-        if self.close_all_inboxes_if_gone() || (self.all_inboxes && self.inbox_ids() != inboxes_before) {
+        if self.close_all_inboxes_if_gone() {
             self.reload_messages();
+        } else if self.all_inboxes && self.search.is_none() {
+            // An Inbox went away: its mail leaves the list. No re-read, so mail taken out
+            // before the server answered does not come back.
+            let now = self.inbox_ids();
+            let gone: Vec<MessageId> = self
+                .loaded()
+                .filter(|m| inboxes_before.contains(&m.folder_id) && !now.contains(&m.folder_id))
+                .map(|m| m.id)
+                .collect();
+            if !gone.is_empty() {
+                self.take_out(&gone);
+            }
         }
     }
 
@@ -2144,11 +2159,15 @@ mod tests {
         let mut s = MailState::new(store.clone());
         s.select_all_inboxes();
         assert_eq!(s.messages.len(), 4);
+        // A delete waits for the server: that mail must not come back meanwhile.
+        let deleted = s.messages.iter().position(|m| m.folder_id == more[0]).unwrap();
+        s.select_message(deleted);
+        assert_eq!(s.delete_selected().len(), 1);
         store.remove_folder(more[1]).unwrap();
         let first = s.messages[0].id;
         s.apply_event(&Event::FlagsUpdated { message: first, flags: Flags::default() });
         assert!(s.all_inboxes);
-        assert_eq!(s.messages.len(), 3);
+        assert_eq!(s.messages.len(), 2, "C's mail went, the deleted mail stays away");
         assert!(s.messages.iter().all(|m| m.folder_id != more[1]));
     }
 
@@ -2182,8 +2201,11 @@ mod tests {
         assert!(s.show_message(inbox, moved.id), "the notice still names the Inbox");
         assert_eq!(s.selected_folder, Some(sent));
         assert_eq!(s.selected().map(|m| m.id), Some(moved.id));
-        assert!(!s.show_message(inbox, MessageId(99_999)), "gone: nothing to open");
-        assert_eq!(s.selected_folder, Some(sent), "and the list stays");
+        // A move on the server: the row is deleted and the mail is new elsewhere. The notice's
+        // folder opens, as before, and the status says why nothing is selected.
+        assert!(!s.show_message(inbox, MessageId(99_999)));
+        assert_eq!(s.selected_folder, Some(inbox));
+        assert_eq!(s.status, Status::Ok("That mail was moved or deleted".into()));
     }
 
     /// Two accounts with the same sender name: All inboxes tells them apart by address.
