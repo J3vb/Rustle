@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustle_domain::{FolderRole, OutboxItem, OutboxState};
+use rustle_domain::{AccountId, FolderRole, OutboxItem, OutboxState, OutgoingDraft};
 use tracing::{debug, error, info, warn};
 
 use crate::EngineError;
@@ -54,6 +54,19 @@ pub(crate) fn after_failure(e: &EngineError) -> (OutboxState, Kept) {
 }
 
 impl Engine {
+    /// A message sent as another address must use one the user set up for this account.
+    pub(crate) fn check_sender(&self, account: AccountId, draft: &OutgoingDraft) -> Result<(), crate::EngineError> {
+        let Some(from) = &draft.from else { return Ok(()) };
+        let known = self.cfg.store.aliases(account)?;
+        if known.iter().any(|a| a.email.eq_ignore_ascii_case(from.email.trim())) {
+            Ok(())
+        } else {
+            Err(crate::EngineError::Invalid(
+                "That sender address is not one of this account's addresses. Add it in the account's settings.".into(),
+            ))
+        }
+    }
+
     /// Runs as long as the engine: sends what is due, then sleeps until the
     /// next message is due or somebody calls.
     pub(crate) async fn run_outbox(self: Arc<Self>) {

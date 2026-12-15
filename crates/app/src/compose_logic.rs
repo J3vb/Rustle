@@ -292,13 +292,20 @@ pub fn to_draft(seed: &Seed, typed: &Typed) -> Result<OutgoingDraft, String> {
     if to.is_empty() && cc.is_empty() && bcc.is_empty() {
         return Err("Add at least one recipient.".into());
     }
-    if let Some(bad) = to.iter().chain(&cc).chain(&bcc).find(|e| {
-        let addr = email_of(e);
-        !matches!(addr.split_once('@'), Some((u, d)) if !u.is_empty() && !d.is_empty() && !addr.contains(' '))
-    }) {
+    if let Some(bad) = to.iter().chain(&cc).chain(&bcc).find(|e| !is_address(e)) {
         return Err(format!("\"{bad}\" is not an email address."));
     }
-    Ok(OutgoingDraft {
+    Ok(draft_with(seed, typed, to, cc, bcc))
+}
+
+/// `name@domain`, with or without a name in front.
+fn is_address(entry: &str) -> bool {
+    let addr = email_of(entry);
+    matches!(addr.split_once('@'), Some((u, d)) if !u.is_empty() && !d.is_empty() && !addr.contains(' '))
+}
+
+fn draft_with(seed: &Seed, typed: &Typed, to: Vec<String>, cc: Vec<String>, bcc: Vec<String>) -> OutgoingDraft {
+    OutgoingDraft {
         to,
         cc,
         bcc,
@@ -313,7 +320,14 @@ pub fn to_draft(seed: &Seed, typed: &Typed) -> Result<OutgoingDraft, String> {
         calendar: None,
         send_at: None,
         from: None,
-    })
+    }
+}
+
+/// What the server's Drafts folder gets: like [`to_draft`], but nothing has to be
+/// finished yet. Recipients that are not an address yet are left out of that copy.
+pub fn to_server_draft(seed: &Seed, typed: &Typed) -> OutgoingDraft {
+    let usable = |text: &str| split_recipients(text).into_iter().filter(|e| is_address(e)).collect::<Vec<_>>();
+    draft_with(seed, typed, usable(&typed.to), usable(&typed.cc), usable(&typed.bcc))
 }
 
 /// The line a forwarded mail starts with.
@@ -594,6 +608,12 @@ mod tests {
         assert_eq!(d.to, vec!["a@x.be", "B <b@y.be>"]);
         assert_eq!(d.cc, vec!["c@z.be"]);
         assert_eq!(d.bcc, vec!["d@z.be", "e@z.be"]);
+
+        // The copy for the server's Drafts folder needs nothing finished: what is not
+        // an address yet stays out of it.
+        let half = to_server_draft(&seed, &typed("anna, a@x.be", "", "boss"));
+        assert_eq!((half.to, half.bcc, half.subject), (vec!["a@x.be".to_string()], vec![], "Hi".to_string()));
+        assert!(to_server_draft(&seed, &typed("", "", "")).to.is_empty());
         assert_eq!(d.subject, "Hi");
         assert!(to_draft(&seed, &typed("", "", "d@z.be")).is_ok(), "only Bcc is enough");
     }
