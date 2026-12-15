@@ -28,6 +28,10 @@ impl DavSession for FakeBackend {
     }
 
     async fn list_calendars(&self, _home: &str) -> Result<Vec<RemoteCalendar>, EngineError> {
+        let hook = self.during_calendar_list.lock().unwrap().take();
+        if let Some(f) = hook {
+            f();
+        }
         self.dav_state(|d| {
             Ok(d.calendars
                 .iter()
