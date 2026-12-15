@@ -209,6 +209,7 @@ impl MailState {
                 t.folders = arrange(&t.account.config.email, folders, &self.order);
             }
         }
+        self.uncount_held();
         // The inboxes of "All inboxes" changed: its list is read again, as a full reload does.
         let closed = self.close_all_inboxes_if_gone() && self.search.is_none();
         let mut now = self.inbox_ids();

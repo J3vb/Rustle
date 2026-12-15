@@ -22,7 +22,7 @@ impl ComposeView {
     /// The "Send later" button: show the choices, or hide them again.
     pub fn toggle_later(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.later.take().is_none() {
-            let input = cx.new(|cx| TextInput::new("2026-12-24 08:30, or 14:00", 7, cx));
+            let input = cx.new(|cx| TextInput::new("2026-12-24 08:30, or 14:00", 7, cx).named("Send at"));
             let focus = input.read(cx).focus_handle(cx);
             self.later = Some(input);
             window.focus(&focus, cx);

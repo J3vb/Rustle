@@ -83,6 +83,8 @@ pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
+    /// What a screen reader calls the field, when the placeholder is not a name.
+    name: Option<SharedString>,
     masked: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -102,6 +104,7 @@ impl TextInput {
             focus_handle: cx.focus_handle().tab_index(tab_index).tab_stop(true),
             content: SharedString::default(),
             placeholder: placeholder.into(),
+            name: None,
             masked: false,
             selected_range: 0..0,
             selection_reversed: false,
@@ -111,6 +114,12 @@ impl TextInput {
             is_selecting: false,
             history: History::default(),
         }
+    }
+
+    /// The name a screen reader says for the field, like the label shown beside it.
+    pub fn named(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 
     /// Show dots instead of the text, and refuse to copy it.
@@ -763,7 +772,17 @@ impl Element for TextElement {
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
+        let role = if self.masked { gpui::Role::PasswordInput } else { gpui::Role::TextInput };
         div()
+            .id("text-input")
+            .role(role)
+            .aria_label(self.name.clone().unwrap_or_else(|| self.placeholder.clone()))
+            .when(self.name.is_some(), |d| d.aria_placeholder(self.placeholder.clone()))
+            .aria_value(if self.masked || !window.is_a11y_active() {
+                SharedString::default()
+            } else {
+                self.content.clone()
+            })
             .flex()
             .items_center()
             .key_context("TextInput")

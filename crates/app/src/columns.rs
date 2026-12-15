@@ -6,12 +6,36 @@ use serde::{Deserialize, Serialize};
 /// A column of the mail list, in the order they are drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Column {
+    /// A flag to click on and off.
+    Flag,
+    /// A paperclip on mail that carries files.
+    Files,
     From,
     To,
+    /// Who the mail is with: the sender, or in Sent and Drafts the people it goes to.
+    Who,
     Subject,
+    /// A dot to click: unread or read.
+    Read,
+    /// A mark to click: move to Junk, or out of it.
+    Junk,
     Size,
     Date,
 }
+
+/// Every column, in the order they are drawn.
+pub const ALL: [Column; 10] = [
+    Column::Flag,
+    Column::Files,
+    Column::From,
+    Column::To,
+    Column::Who,
+    Column::Subject,
+    Column::Read,
+    Column::Junk,
+    Column::Size,
+    Column::Date,
+];
 
 /// Sizes in pixels at Normal text size.
 pub const MIN_NAME: f32 = 60.;
@@ -19,6 +43,8 @@ pub const MAX_NAME: f32 = 360.;
 const NAME: f32 = 116.;
 const SIZE: f32 = 56.;
 const DATE: f32 = 64.;
+/// A column that holds one small mark.
+pub const MARK: f32 = 16.;
 /// The room the subject keeps, whatever else is shown.
 const MIN_SUBJECT: f32 = 60.;
 /// The room left and right of a row.
@@ -31,9 +57,14 @@ pub const GAP: f32 = 10.;
 impl Column {
     pub fn title(self) -> &'static str {
         match self {
+            Column::Flag => "Flag",
+            Column::Files => "Attachment",
             Column::From => "From",
             Column::To => "To",
+            Column::Who => "Correspondents",
             Column::Subject => "Subject",
+            Column::Read => "Read or unread",
+            Column::Junk => "Junk",
             Column::Size => "Size",
             Column::Date => "Date",
         }
@@ -42,12 +73,43 @@ impl Column {
     /// The name of the column in tests.
     pub fn name(self) -> &'static str {
         match self {
+            Column::Flag => "flag",
+            Column::Files => "files",
             Column::From => "from",
             Column::To => "to",
+            Column::Who => "who",
             Column::Subject => "subject",
+            Column::Read => "read",
+            Column::Junk => "junk",
             Column::Size => "size",
             Column::Date => "date",
         }
+    }
+
+    /// The name of its line in the menu that chooses the columns.
+    pub fn menu_name(self) -> &'static str {
+        match self {
+            Column::Flag => "menu-column-flag",
+            Column::Files => "menu-column-files",
+            Column::From => "menu-column-from",
+            Column::To => "menu-column-to",
+            Column::Who => "menu-column-who",
+            Column::Subject => "menu-column-subject",
+            Column::Read => "menu-column-read",
+            Column::Junk => "menu-column-junk",
+            Column::Size => "menu-column-size",
+            Column::Date => "menu-column-date",
+        }
+    }
+
+    /// A column of names: its width is the user's to choose.
+    pub fn is_name(self) -> bool {
+        matches!(self, Column::From | Column::To | Column::Who)
+    }
+
+    /// A column that holds one small mark and has a picture for a name.
+    pub fn is_mark(self) -> bool {
+        matches!(self, Column::Flag | Column::Files | Column::Read | Column::Junk)
     }
 }
 
@@ -55,18 +117,37 @@ impl Column {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ListColumns {
+    pub flag: bool,
+    pub files: bool,
     pub from: bool,
     pub to: bool,
+    pub who: bool,
+    pub read: bool,
+    pub junk: bool,
     pub size: bool,
     pub date: bool,
-    /// Width of the From and To columns at Normal text size.
+    /// Width of the name columns at Normal text size.
     pub from_w: f32,
     pub to_w: f32,
+    pub who_w: f32,
 }
 
 impl Default for ListColumns {
     fn default() -> Self {
-        Self { from: true, to: false, size: false, date: true, from_w: NAME, to_w: NAME }
+        Self {
+            flag: false,
+            files: false,
+            from: true,
+            to: false,
+            who: false,
+            read: false,
+            junk: false,
+            size: false,
+            date: true,
+            from_w: NAME,
+            to_w: NAME,
+            who_w: NAME,
+        }
     }
 }
 
@@ -74,8 +155,13 @@ impl Default for ListColumns {
 /// `None`: the column is switched off, or the list is too narrow for it.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Fit {
+    pub flag: Option<f32>,
+    pub files: Option<f32>,
     pub from: Option<f32>,
     pub to: Option<f32>,
+    pub who: Option<f32>,
+    pub read: Option<f32>,
+    pub junk: Option<f32>,
     pub size: Option<f32>,
     pub date: Option<f32>,
 }
@@ -83,8 +169,13 @@ pub struct Fit {
 impl Fit {
     pub fn width(&self, column: Column) -> Option<f32> {
         match column {
+            Column::Flag => self.flag,
+            Column::Files => self.files,
             Column::From => self.from,
             Column::To => self.to,
+            Column::Who => self.who,
+            Column::Read => self.read,
+            Column::Junk => self.junk,
             Column::Size => self.size,
             Column::Date => self.date,
             Column::Subject => None,
@@ -95,14 +186,21 @@ impl Fit {
     /// an open conversation): its first name column is that much narrower, so the
     /// columns after it stay in line with the other rows.
     pub fn stepped(mut self, step: f32) -> Fit {
-        if let Some(first) = self.from.as_mut().or(self.to.as_mut()) {
+        if let Some(first) = self.from.as_mut().or(self.to.as_mut()).or(self.who.as_mut()) {
             *first = (*first - step).max(0.);
         }
         self
     }
 
+    /// How far a column starts from the end of the row's first place (the dot or
+    /// arrow): the columns drawn before it, each with the gap in front of it.
+    pub fn left_of(&self, column: Column) -> f32 {
+        let before = ALL.iter().take_while(|c| **c != column).filter_map(|c| self.width(*c));
+        GAP + before.map(|w| w + GAP).sum::<f32>()
+    }
+
     fn widths(&self) -> impl Iterator<Item = f32> {
-        [self.from, self.to, self.size, self.date].into_iter().flatten()
+        ALL.into_iter().filter_map(|c| self.width(c))
     }
 
     /// The width of a row that gives the subject its least room.
@@ -115,8 +213,13 @@ impl Fit {
 impl ListColumns {
     pub fn shows(&self, column: Column) -> bool {
         match column {
+            Column::Flag => self.flag,
+            Column::Files => self.files,
             Column::From => self.from,
             Column::To => self.to,
+            Column::Who => self.who,
+            Column::Read => self.read,
+            Column::Junk => self.junk,
             Column::Size => self.size,
             Column::Date => self.date,
             Column::Subject => true,
@@ -124,13 +227,30 @@ impl ListColumns {
     }
 
     pub fn toggle(&mut self, column: Column) {
-        match column {
-            Column::From => self.from = !self.from,
-            Column::To => self.to = !self.to,
-            Column::Size => self.size = !self.size,
-            Column::Date => self.date = !self.date,
-            Column::Subject => {}
-        }
+        let on = match column {
+            Column::Flag => &mut self.flag,
+            Column::Files => &mut self.files,
+            Column::From => &mut self.from,
+            Column::To => &mut self.to,
+            Column::Who => &mut self.who,
+            Column::Read => &mut self.read,
+            Column::Junk => &mut self.junk,
+            Column::Size => &mut self.size,
+            Column::Date => &mut self.date,
+            Column::Subject => return,
+        };
+        *on = !*on;
+    }
+
+    /// The width the user chose for a name column (at Normal text size), kept in range.
+    pub fn chosen(&self, column: Column) -> f32 {
+        let width = match column {
+            Column::From => self.from_w,
+            Column::To => self.to_w,
+            Column::Who => self.who_w,
+            _ => return 0.,
+        };
+        width.clamp(MIN_NAME, MAX_NAME)
     }
 
     /// Set the width of a name column (at Normal text size). Other columns have one width.
@@ -139,31 +259,50 @@ impl ListColumns {
         match column {
             Column::From => self.from_w = width,
             Column::To => self.to_w = width,
+            Column::Who => self.who_w = width,
             _ => {}
         }
     }
 
     /// What fits in a list `list_w` pixels wide. `scale` is the text size compared to
     /// Normal. In a narrow list the name columns shrink first. When that is not enough
-    /// Size is left out, then To when From is shown too, and the names get back the
-    /// room that gives. One name column, the subject and Date always stay: in the
-    /// narrowest list the subject gives way.
+    /// columns are left out one by one, and the names get back the room that gives:
+    /// Size, Junk, the read dot, the paperclip, the flag, then To and Correspondents
+    /// while another name column is shown. One name column, the subject and Date
+    /// always stay: in the narrowest list the subject gives way.
     pub fn fit(&self, list_w: f32, scale: f32) -> Fit {
-        let name = |on: bool, width: f32| on.then(|| width.clamp(MIN_NAME, MAX_NAME) * scale);
+        let name = |on: bool, column: Column| on.then(|| self.chosen(column) * scale);
+        let mark = |on: bool| on.then_some(MARK * scale);
         let least = MIN_NAME * scale;
+        let mut on = self.clone();
         let mut fit = Fit::default();
-        for (size, to) in [(self.size, self.to), (false, self.to), (false, self.to && !self.from)] {
+        for step in 0..=7 {
+            match step {
+                1 => on.size = false,
+                2 => on.junk = false,
+                3 => on.read = false,
+                4 => on.files = false,
+                5 => on.flag = false,
+                6 => on.to = on.to && !(on.from || on.who),
+                7 => on.who = on.who && !on.from,
+                _ => {}
+            }
             fit = Fit {
-                from: name(self.from, self.from_w),
-                to: name(to, self.to_w),
-                size: size.then_some(SIZE * scale),
-                date: self.date.then_some(DATE * scale),
+                flag: mark(on.flag),
+                files: mark(on.files),
+                from: name(on.from, Column::From),
+                to: name(on.to, Column::To),
+                who: name(on.who, Column::Who),
+                read: mark(on.read),
+                junk: mark(on.junk),
+                size: on.size.then_some(SIZE * scale),
+                date: on.date.then_some(DATE * scale),
             };
             let over = fit.needs(scale) - list_w;
-            let spare: f32 = [fit.from, fit.to].into_iter().flatten().map(|w| w - least).sum();
+            let spare: f32 = [fit.from, fit.to, fit.who].into_iter().flatten().map(|w| w - least).sum();
             if over > 0. && spare > 0. {
                 let part = (over / spare).min(1.);
-                for width in [&mut fit.from, &mut fit.to].into_iter().flatten() {
+                for width in [&mut fit.from, &mut fit.to, &mut fit.who].into_iter().flatten() {
                     *width -= (*width - least) * part;
                 }
             }
@@ -176,24 +315,18 @@ impl ListColumns {
 
     /// Are the name columns drawn narrower than chosen, for lack of room?
     pub fn names_are_shrunk(&self, fit: &Fit, scale: f32) -> bool {
-        let shrunk = |drawn: Option<f32>, chosen: f32| {
-            drawn.is_some_and(|w| w + 0.01 < chosen.clamp(MIN_NAME, MAX_NAME) * scale)
-        };
-        shrunk(fit.from, self.from_w) || shrunk(fit.to, self.to_w)
+        [Column::From, Column::To, Column::Who]
+            .into_iter()
+            .any(|c| fit.width(c).is_some_and(|w| w + 0.01 < self.chosen(c) * scale))
     }
 
     /// The widest a name column can be made (at Normal text size) in a list `list_w`
     /// wide that draws `fit` now, so the other columns and the subject keep their room.
     /// For names that are not shrunk: the width a column has now always fits.
     pub fn widest(&self, column: Column, fit: &Fit, list_w: f32, scale: f32) -> f32 {
-        let chosen = match column {
-            Column::From => self.from_w,
-            Column::To => self.to_w,
-            _ => 0.,
-        };
         let drawn = fit.width(column).unwrap_or(0.);
         let spare = (list_w - fit.needs(scale)).max(0.);
-        ((drawn + spare) / scale).floor().max(chosen).clamp(MIN_NAME, MAX_NAME)
+        ((drawn + spare) / scale).floor().max(self.chosen(column)).clamp(MIN_NAME, MAX_NAME)
     }
 }
 
@@ -204,7 +337,7 @@ mod tests {
     #[test]
     fn a_new_list_shows_from_subject_and_date() {
         let fit = ListColumns::default().fit(470., 1.);
-        assert_eq!(fit, Fit { from: Some(116.), to: None, size: None, date: Some(64.) });
+        assert_eq!(fit, Fit { from: Some(116.), to: None, size: None, date: Some(64.), ..Fit::default() });
     }
 
     #[test]
@@ -217,7 +350,7 @@ mod tests {
         assert!(columns.shows(Column::To) && columns.shows(Column::Size) && !columns.shows(Column::Date));
         assert!(columns.shows(Column::Subject));
         let fit = columns.fit(900., 1.);
-        assert_eq!(fit, Fit { from: Some(116.), to: Some(116.), size: Some(56.), date: None });
+        assert_eq!(fit, Fit { from: Some(116.), to: Some(116.), size: Some(56.), date: None, ..Fit::default() });
     }
 
     #[test]
@@ -235,9 +368,17 @@ mod tests {
 
     #[test]
     fn in_a_narrow_list_names_shrink_first_and_then_columns_go() {
-        let all = ListColumns { from: true, to: true, size: true, date: true, from_w: 200., to_w: 100. };
+        let all = ListColumns {
+            from: true,
+            to: true,
+            size: true,
+            date: true,
+            from_w: 200.,
+            to_w: 100.,
+            ..ListColumns::default()
+        };
         let wide = all.fit(1000., 1.);
-        assert_eq!(wide, Fit { from: Some(200.), to: Some(100.), size: Some(56.), date: Some(64.) });
+        assert_eq!(wide, Fit { from: Some(200.), to: Some(100.), size: Some(56.), date: Some(64.), ..Fit::default() });
 
         // 20 pixels short: the names give them up, the wider one more.
         let needs = wide.needs(1.);
@@ -247,7 +388,8 @@ mod tests {
         assert_eq!((fit.size, fit.date), (Some(56.), Some(64.)));
 
         // Names at their least and still too wide: Size goes, and the names get its room.
-        let least = Fit { from: Some(MIN_NAME), to: Some(MIN_NAME), size: Some(56.), date: Some(64.) };
+        let least =
+            Fit { from: Some(MIN_NAME), to: Some(MIN_NAME), size: Some(56.), date: Some(64.), ..Fit::default() };
         assert_eq!(all.fit(least.needs(1.), 1.), least);
         let fit = all.fit(least.needs(1.) - 1., 1.);
         assert_eq!(fit.size, None);
@@ -262,7 +404,102 @@ mod tests {
         assert!((fit.from.unwrap() - (2. * MIN_NAME + GAP - 1.)).abs() < 0.01, "{fit:?}");
 
         // From and Date never go: in the narrowest list the subject gives way.
-        assert_eq!(all.fit(100., 1.), Fit { from: Some(MIN_NAME), to: None, size: None, date: Some(64.) });
+        assert_eq!(
+            all.fit(100., 1.),
+            Fit { from: Some(MIN_NAME), to: None, size: None, date: Some(64.), ..Fit::default() }
+        );
+    }
+
+    fn every_column() -> ListColumns {
+        ListColumns {
+            flag: true,
+            files: true,
+            from: true,
+            to: true,
+            who: true,
+            read: true,
+            junk: true,
+            size: true,
+            date: true,
+            ..ListColumns::default()
+        }
+    }
+
+    fn shown(fit: &Fit) -> Vec<&'static str> {
+        ALL.into_iter().filter(|c| fit.width(*c).is_some()).map(Column::name).collect()
+    }
+
+    #[test]
+    fn in_a_narrow_list_the_marks_go_before_the_names() {
+        let all = every_column();
+        let mut seen = vec![shown(&all.fit(2000., 1.))];
+        // Make the list narrower pixel by pixel and note each new set of columns.
+        for list_w in (100..=900).rev() {
+            let now = shown(&all.fit(list_w as f32, 1.));
+            if seen.last() != Some(&now) {
+                seen.push(now);
+            }
+        }
+        assert_eq!(
+            seen,
+            [
+                vec!["flag", "files", "from", "to", "who", "read", "junk", "size", "date"],
+                vec!["flag", "files", "from", "to", "who", "read", "junk", "date"],
+                vec!["flag", "files", "from", "to", "who", "read", "date"],
+                vec!["flag", "files", "from", "to", "who", "date"],
+                vec!["flag", "from", "to", "who", "date"],
+                vec!["from", "to", "who", "date"],
+                vec!["from", "who", "date"],
+                vec!["from", "date"],
+            ]
+        );
+
+        // Correspondents alone is the name column that stays.
+        let who = ListColumns { from: false, to: true, ..every_column() };
+        assert_eq!(shown(&who.fit(100., 1.)), ["who", "date"]);
+        let to = ListColumns { from: false, who: false, ..every_column() };
+        assert_eq!(shown(&to.fit(100., 1.)), ["to", "date"]);
+    }
+
+    #[test]
+    fn a_mark_column_is_small_and_grows_with_the_text() {
+        let fit = every_column().fit(2000., 1.25);
+        assert_eq!((fit.flag, fit.files, fit.read, fit.junk), (Some(20.), Some(20.), Some(20.), Some(20.)));
+        assert_eq!(fit.who, Some(145.));
+    }
+
+    #[test]
+    fn a_column_starts_after_the_ones_before_it() {
+        let fit = every_column().fit(2000., 1.);
+        assert_eq!(fit.left_of(Column::Flag), GAP);
+        assert_eq!(fit.left_of(Column::From), GAP + 2. * (MARK + GAP));
+        assert_eq!(fit.left_of(Column::Who), fit.left_of(Column::From) + 2. * (116. + GAP));
+        // A column that is not drawn takes no room.
+        let fit = ListColumns { who: true, ..ListColumns::default() }.fit(2000., 1.);
+        assert_eq!(fit.left_of(Column::Who), GAP + 116. + GAP);
+    }
+
+    #[test]
+    fn the_width_of_correspondents_is_kept_and_stays_in_range() {
+        let mut columns = ListColumns::default();
+        columns.set_width(Column::Who, 250.2);
+        assert_eq!(columns.who_w, 250.);
+        let odd = ListColumns { who_w: 9000., ..ListColumns::default() };
+        assert_eq!(odd.chosen(Column::Who), MAX_NAME);
+        assert_eq!(columns.chosen(Column::Flag), 0., "a mark column has one width");
+    }
+
+    /// A `layout.json` written before the new columns: they are off, nothing else changes.
+    #[test]
+    fn an_older_file_without_the_new_columns_still_loads() {
+        let old = r#"{"from":false,"to":true,"size":true,"date":true,"from_w":150.0,"to_w":90.0}"#;
+        let columns: ListColumns = serde_json::from_str(old).unwrap();
+        let expected =
+            ListColumns { from: false, to: true, size: true, from_w: 150., to_w: 90., ..ListColumns::default() };
+        assert_eq!(columns, expected);
+        assert!(!columns.flag && !columns.files && !columns.who && !columns.read && !columns.junk);
+        let again: ListColumns = serde_json::from_str(&serde_json::to_string(&every_column()).unwrap()).unwrap();
+        assert_eq!(again, every_column());
     }
 
     #[test]
@@ -288,7 +525,10 @@ mod tests {
                 assert_eq!(fit.date, Some(64. * scale));
             }
         }
-        assert_eq!(sent.fit(100., 1.), Fit { from: None, to: Some(MIN_NAME), size: None, date: Some(64.) });
+        assert_eq!(
+            sent.fit(100., 1.),
+            Fit { from: None, to: Some(MIN_NAME), size: None, date: Some(64.), ..Fit::default() }
+        );
     }
 
     /// Review: a width from the file that is out of range counted as "shrunk" for
@@ -338,7 +578,13 @@ mod tests {
         for scale in [0.9, 1., 1.1, 1.3] {
             for chosen in 60..=360 {
                 let columns = ListColumns { from_w: chosen as f32, ..ListColumns::default() };
-                let exact = Fit { from: Some(chosen as f32 * scale), to: None, size: None, date: Some(64. * scale) };
+                let exact = Fit {
+                    from: Some(chosen as f32 * scale),
+                    to: None,
+                    size: None,
+                    date: Some(64. * scale),
+                    ..Fit::default()
+                };
                 let widest = columns.widest(Column::From, &exact, exact.needs(scale), scale);
                 assert_eq!(widest, chosen as f32, "{chosen} at {scale}");
             }
@@ -364,18 +610,18 @@ mod tests {
 
     #[test]
     fn a_row_that_starts_further_right_has_a_narrower_first_name() {
-        let both = Fit { from: Some(116.), to: Some(100.), size: None, date: Some(64.) };
+        let both = Fit { from: Some(116.), to: Some(100.), size: None, date: Some(64.), ..Fit::default() };
         assert_eq!(both.stepped(16.), Fit { from: Some(100.), ..both });
         let only_to = Fit { from: None, ..both };
         assert_eq!(only_to.stepped(16.), Fit { to: Some(84.), ..only_to });
-        let none = Fit { from: None, to: None, size: None, date: Some(64.) };
+        let none = Fit { from: None, to: None, size: None, date: Some(64.), ..Fit::default() };
         assert_eq!(none.stepped(16.), none);
     }
 
     #[test]
     fn bigger_text_makes_wider_columns() {
         let fit = ListColumns::default().fit(2000., 1.25);
-        assert_eq!(fit, Fit { from: Some(145.), to: None, size: None, date: Some(80.) });
+        assert_eq!(fit, Fit { from: Some(145.), to: None, size: None, date: Some(80.), ..Fit::default() });
     }
 
     #[test]

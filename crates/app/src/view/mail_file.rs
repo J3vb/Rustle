@@ -23,15 +23,16 @@ pub const MAX_SOURCE: usize = 2 * 1024 * 1024;
 
 /// A window with text to read and copy from. Esc closes it.
 pub struct TextWindow {
+    title: SharedString,
     text: Entity<TextArea>,
     focus: FocusHandle,
 }
 
 impl TextWindow {
-    pub fn new(text: String, cx: &mut Context<Self>) -> Self {
-        let area = cx.new(|cx| TextArea::new("", 0, cx));
+    pub fn new(title: SharedString, text: String, cx: &mut Context<Self>) -> Self {
+        let area = cx.new(|cx| TextArea::new("", 0, cx).named(title.clone()));
         area.update(cx, |a, cx| a.set_text(text, 0, cx));
-        Self { text: area, focus: cx.focus_handle() }
+        Self { title, text: area, focus: cx.focus_handle() }
     }
 
     #[cfg(test)]
@@ -50,6 +51,8 @@ impl Render for TextWindow {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("text-window")
+            .role(gpui::Role::Document)
+            .aria_label(self.title.clone())
             .track_focus(&self.focus)
             .on_key_down(|ev: &gpui::KeyDownEvent, window, _| {
                 if ev.keystroke.key == "escape" {
@@ -131,19 +134,27 @@ impl MailView {
         let subject = self.state.store().message_summary(id).ok().flatten().map(|m| m.subject).unwrap_or_default();
         let dir = crate::attachments::download_dir().unwrap_or_default();
         let chosen = cx.prompt_for_new_path(&dir, Some(&eml_name(&subject)));
+        let span = self.attachment_span("save_eml", id, None);
         cx.spawn(async move |this, cx| {
             let result = match chosen.await {
                 Ok(Ok(Some(path))) => {
-                    cx.background_spawn(async move { std::fs::write(&path, &raw).map(|()| path) }).await
+                    crate::scan::on_own_thread(move || {
+                        let _span = span.entered();
+                        // A flagged attachment must not reach the disk inside the mail either.
+                        let (raw, checked) = crate::scan::whole_mail_in_time(raw).map_err(std::io::Error::other)?;
+                        std::fs::write(&path, &raw).map(|()| (path, checked))
+                    })
+                    .await
+                    .unwrap_or_else(|| Err(std::io::Error::other("the save stopped")))
                 }
                 Ok(Ok(None)) | Err(_) => return,
                 Ok(Err(e)) => Err(std::io::Error::other(e)),
             };
             let _ = this.update(cx, |view, cx| {
                 view.state.status = match result {
-                    Ok(path) => {
-                        tracing::info!("mail saved as a file");
-                        Status::Ok(format!("Saved {}", path.display()))
+                    Ok((path, checked)) => {
+                        tracing::info!(checked, "mail saved as a file");
+                        Status::Ok(crate::scan::saved_status(&path, checked))
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "could not save the mail as a file");
@@ -226,11 +237,11 @@ impl MailView {
             let opened = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions { title: Some(title), ..Default::default() }),
+                    titlebar: Some(TitlebarOptions { title: Some(title.clone()), ..Default::default() }),
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let view = cx.new(|cx| TextWindow::new(text, cx));
+                    let view = cx.new(|cx| TextWindow::new(title, text, cx));
                     window.focus(&view.read(cx).focus_handle(cx), cx);
                     view
                 },

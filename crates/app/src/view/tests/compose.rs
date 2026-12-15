@@ -443,3 +443,54 @@ fn reply_all_from_an_alias_in_cc_leaves_out_all_my_addresses(cx: &mut TestAppCon
         other => panic!("{other:?}"),
     }
 }
+
+/// Coordinator, after PR 102: a forward carries the original attachments
+/// along, so a flagged one stops the send with a clear reason.
+#[gpui::test]
+fn a_forward_with_a_flagged_attachment_is_not_sent(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+    let mut raw = b"From: Anna <anna@example.be>\r\nSubject: Subject 30\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nThe invoice.\r\n--b\r\nContent-Type: application/octet-stream; name=\"invoice.zip\"\r\nContent-Disposition: attachment; filename=\"invoice.zip\"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n".to_vec();
+    raw.extend(crate::scan::tests::eicar());
+    raw.extend_from_slice(b"\r\n--b--\r\n");
+    view.read_with(cx, |v, _| v.state.store().save_body(id, &raw).unwrap());
+    cx.simulate_keystrokes("down");
+    rec.take();
+    let fwd = center(cx, "forward");
+    cx.simulate_click(fwd, Modifiers::none());
+    cx.simulate_input("bookkeeper@example.be");
+    cx.simulate_keystrokes("ctrl-enter");
+    assert!(rec.take().is_empty(), "nothing goes to the engine");
+    assert!(cx.debug_bounds("compose-error").is_some(), "the reason is shown");
+    let error = view.read_with(cx, |v, cx| v.compose.as_ref().and_then(|c| c.read(cx).error.clone()));
+    assert!(error.as_deref().is_some_and(|e| e.contains("\"invoice.zip\" is dangerous")), "{error:?}");
+    cx.update(|_, cx| assert!(!super::super::compose_window::sending_now(cx), "a new send may start"));
+}
+
+/// Review finding: the send waited for the check in the background, so a forward
+/// closed (or matched to another send's answer) in that time could go astray.
+/// Now Send only goes out once the check is done; until then it says so.
+#[gpui::test]
+fn a_forward_still_being_checked_waits(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+    view.read_with(cx, |v, _| v.state.store().save_body(id, RAW_WITH_ATTACHMENT).unwrap());
+    cx.simulate_keystrokes("down");
+    let fwd = center(cx, "forward");
+    cx.simulate_click(fwd, Modifiers::none());
+    cx.simulate_input("bookkeeper@example.be");
+    rec.take();
+    view.update(cx, |v, _| {
+        v.forward_checks.insert(id, super::super::forward_check::ForwardCheck::Running);
+    });
+    cx.simulate_keystrokes("ctrl-enter");
+    assert!(rec.take().is_empty(), "nothing goes out while the check runs");
+    let error = view.read_with(cx, |v, cx| v.compose.as_ref().and_then(|c| c.read(cx).error.clone()));
+    assert!(error.as_deref().is_some_and(|e| e.contains("still checking")), "{error:?}");
+    cx.update(|_, cx| assert!(!super::super::compose_window::sending_now(cx)));
+    view.update(cx, |v, _| {
+        v.forward_checks.insert(id, super::super::forward_check::ForwardCheck::Passed);
+    });
+    cx.simulate_keystrokes("ctrl-enter");
+    assert_eq!(rec.take().len(), 1, "sent once the check passed");
+}

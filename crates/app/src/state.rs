@@ -11,10 +11,12 @@ use crate::sidebar::{Collapsed, Order, arrange};
 
 mod all_inboxes;
 mod delete;
+mod marks;
 mod notice;
 mod outbox;
 mod own_replies;
 mod quick;
+mod rules;
 mod snooze;
 mod unsubscribe;
 
@@ -144,6 +146,8 @@ pub struct MailState {
     /// An unread message that was opened: it becomes read once it stayed open for
     /// a moment (see `mark_read_if_still_open`), not while arrowing past it.
     pub read_later: Option<MessageId>,
+    /// The open mail, when the user marked it unread by hand: it is not marked read by itself.
+    left_unread: Option<MessageId>,
     pub update: Update,
     /// Deleting from Trash is for good, so the first Delete press only asks.
     confirm_delete: Option<(Vec<MessageId>, String)>,
@@ -152,7 +156,9 @@ pub struct MailState {
     marked: HashSet<MessageId>,
     /// Mail the user just deleted. The delete is held back for a few seconds so it can be
     /// undone; meanwhile these stay out of the list, whatever a reload reads from the store.
-    held: HashSet<MessageId>,
+    held: HashMap<delete::HeldPlace, MessageId>,
+    /// Read or not on screen, of the mail the last delete took out of the list.
+    taken_seen: HashMap<MessageId, bool>,
     /// The row a Shift selection stretches from.
     anchor: Option<MessageId>,
     /// Emptying Trash or Junk is for good, so the first click only asks.
@@ -262,10 +268,12 @@ impl MailState {
             ask_before_web_pictures: true,
             confirm_delete: None,
             marked: HashSet::new(),
-            held: HashSet::new(),
+            held: HashMap::new(),
+            taken_seen: HashMap::new(),
             anchor: None,
             confirm_empty: None,
             read_later: None,
+            left_unread: None,
             update: Update::None,
             pending: Vec::new(),
             syncing: HashSet::new(),
@@ -304,6 +312,7 @@ impl MailState {
             .collect();
         // Stable: accounts without a chosen place keep the order they were added in, after the others.
         self.accounts.sort_by_key(|t| self.order.account_place(&t.account.config.email));
+        self.uncount_held();
         self.labels = self.account_labels();
 
         let still_exists =
@@ -358,14 +367,14 @@ impl MailState {
         // Counted before held mail is taken out: the one extra row may be a held one.
         self.has_more = found.len() > self.limit as usize;
         if !self.held.is_empty() {
-            found.retain(|m| !self.held.contains(&m.id));
+            found.retain(|m| !self.is_held(m));
         }
         let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
         found.truncate(self.limit as usize);
         self.add_own_replies(&mut found);
         if !self.held.is_empty() {
             // Own answers come from other folders: one of them can be held too.
-            found.retain(|m| !self.held.contains(&m.id));
+            found.retain(|m| !self.is_held(m));
         }
         // The open message stays on screen: when newer mail of its conversation
         // came in and would fold it away, the conversation is shown opened.
@@ -1023,6 +1032,7 @@ impl MailState {
         let mut cmds = Vec::new();
         let already_shown = matches!(&self.body, BodyView::Ready(b, _) | BodyView::Loading(b) if *b == id);
         if !already_shown {
+            self.left_unread = None;
             if self.show_cached(id) {
                 cmds.extend(self.load_pictures(false));
             } else {
@@ -1051,7 +1061,7 @@ impl MailState {
         if self.read_later == Some(id) {
             self.read_later = None;
         }
-        if self.messages[ix].flags.seen {
+        if self.messages[ix].flags.seen || self.left_unread == Some(id) {
             return Vec::new();
         }
         self.set_seen_locally(id, true);
@@ -1065,49 +1075,6 @@ impl MailState {
             return vec![Command::FetchBody(id)];
         }
         Vec::new()
-    }
-
-    /// Mark read or unread. With several selected: all read if any is unread, otherwise all unread.
-    pub fn toggle_read(&mut self) -> Vec<Command> {
-        let ids = self.selection();
-        if ids.len() > 1 {
-            let seen = !self.selection_all(|m| m.flags.seen);
-            for id in &ids {
-                self.set_seen_locally(*id, seen);
-            }
-            info!(count = ids.len(), seen, "bulk read change requested");
-            return vec![Command::SetFlagsMany {
-                messages: ids,
-                change: FlagChange { seen: Some(seen), flagged: None, answered: None },
-            }];
-        }
-        let Some(ix) = self.selected_message else { return Vec::new() };
-        let (id, seen) = (self.messages[ix].id, self.messages[ix].flags.seen);
-        self.set_seen_locally(id, !seen);
-        vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(!seen), flagged: None, answered: None } }]
-    }
-
-    /// Flag or unflag. With several selected: flag all if any is unflagged, otherwise unflag all.
-    pub fn toggle_flag(&mut self) -> Vec<Command> {
-        let ids = self.selection();
-        if ids.len() > 1 {
-            let flagged = !self.selection_all(|m| m.flags.flagged);
-            for m in self.loaded_mut().filter(|m| ids.contains(&m.id)) {
-                m.flags.flagged = flagged;
-            }
-            info!(count = ids.len(), flagged, "bulk flag change requested");
-            return vec![Command::SetFlagsMany {
-                messages: ids,
-                change: FlagChange { seen: None, flagged: Some(flagged), answered: None },
-            }];
-        }
-        let Some(ix) = self.selected_message else { return Vec::new() };
-        let m = &mut self.messages[ix];
-        m.flags.flagged = !m.flags.flagged;
-        vec![Command::SetFlags {
-            message: m.id,
-            change: FlagChange { seen: None, flagged: Some(m.flags.flagged), answered: None },
-        }]
     }
 
     /// The open folder, when the list shows a folder and not search results.
@@ -1472,7 +1439,13 @@ impl MailState {
                 }
             };
             if let Some((mime, data)) = found {
-                pictures.insert(src, Picture { mime, data: std::sync::Arc::new(data) });
+                // The same bytes keep their Arc: the view keeps their virus check
+                // and decoded image instead of doing both again.
+                let picture = match self.pictures.get(&src) {
+                    Some(old) if old.mime == mime && *old.data == data => old.clone(),
+                    _ => Picture { mime, data: std::sync::Arc::new(data) },
+                };
+                pictures.insert(src, picture);
             }
         }
         self.pictures = pictures;
@@ -1596,7 +1569,10 @@ impl MailState {
                 }
                 self.status = Status::Error(format!("Update: {error}"));
             }
-            Event::CalendarSynced { .. } | Event::ContactsSynced { .. } => {}
+            Event::CalendarSynced { .. }
+            | Event::ContactsSynced { .. }
+            | Event::WebCalendarAdded { .. }
+            | Event::WebCalendarFailed { .. } => {}
             Event::ContactsFailed { account, error, needs_sign_in } => {
                 let email = self
                     .accounts
@@ -1737,13 +1713,14 @@ impl MailState {
                 self.status = Status::Ok(format!("Moved {count} {noun}"));
                 self.refresh_counts();
             }
+            Event::RulesRan { acted, error, .. } => self.rules_ran(*acted, error.as_deref()),
             Event::Unsubscribed { error, .. } => self.status = unsubscribe::status(error.as_deref()),
             Event::ImagesReady { message } => {
                 if matches!(&self.body, BodyView::Ready(id, _) if id == message) {
                     self.load_pictures(false);
                 }
             }
-            Event::RelocateFailed { error } => {
+            Event::RelocateFailed { error, .. } => {
                 self.status = Status::Error(format!("Could not move or delete: {error}"));
                 self.reload();
             }
@@ -2625,7 +2602,7 @@ mod tests {
         s.apply_event(&Event::Relocated { account: acc, count: 1 });
         assert_eq!(s.status, Status::Ok("Moved 1 message".into()));
         // The engine never removed it locally in this test, so a failure brings it back.
-        s.apply_event(&Event::RelocateFailed { error: "offline".into() });
+        s.apply_event(&Event::RelocateFailed { error: "offline".into(), messages: Vec::new() });
         assert!(matches!(&s.status, Status::Error(e) if e.contains("offline")));
         assert_eq!(s.messages.len(), 2);
     }
@@ -2704,6 +2681,21 @@ mod tests {
         s.apply_event(&Event::ImagesReady { message: id });
         assert_eq!(s.pictures["https://img.x.be/banner.png"].mime, "image/png");
         assert!(s.take_pending().is_empty());
+    }
+
+    /// Review finding: every arriving web picture made new copies of the ones
+    /// already there, so the view checked them for viruses and decoded them again.
+    #[test]
+    fn web_pictures_already_there_keep_their_bytes_when_more_arrive() {
+        let (store, _, inbox, _) = store_with_mail();
+        let (mut s, id) = open_with_pictures(&store, inbox);
+        s.ask_before_web_pictures = false;
+        s.open_selected();
+        store.save_web_image("https://img.x.be/banner.png", "image/png", b"png").unwrap();
+        s.apply_event(&Event::ImagesReady { message: id });
+        let before = s.pictures["https://img.x.be/banner.png"].data.clone();
+        s.apply_event(&Event::ImagesReady { message: id });
+        assert!(std::sync::Arc::ptr_eq(&before, &s.pictures["https://img.x.be/banner.png"].data));
     }
 
     /// Review finding: showing a mail read it from disk twice and unpacked it again

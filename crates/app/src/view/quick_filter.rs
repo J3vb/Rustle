@@ -14,7 +14,7 @@ gpui::actions!(quick_filter, [FocusQuickFilter]);
 
 /// The text box of the bar, made once per window.
 pub(super) fn text_box(cx: &mut Context<MailView>) -> (Entity<TextInput>, Subscription) {
-    let input = cx.new(|cx| TextInput::new("Filter this folder   Ctrl Shift K", 0, cx));
+    let input = cx.new(|cx| TextInput::new("Filter this folder   Ctrl Shift K", 0, cx).named("Filter this folder"));
     let sub = cx.subscribe(&input, |this: &mut MailView, input, _: &Changed, cx| {
         let text = input.read(cx).text().to_string();
         let filter = QuickFilter { text, ..this.state.quick_filter().clone() };
