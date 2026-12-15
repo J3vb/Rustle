@@ -1039,13 +1039,24 @@ impl MailView {
         if !self.settings.notify_new_mail {
             return;
         }
-        let label = (self.state.accounts.len() > 1).then(|| self.state.account_email(*account));
-        let Some(notice) = crate::notify::notice(*account, label.as_deref(), mail) else { return };
+        let notice = if self.hide_notice_details() {
+            crate::notify::private_notice(*account, mail.len())
+        } else {
+            let label = (self.state.accounts.len() > 1).then(|| self.state.account_email(*account));
+            crate::notify::notice(*account, label.as_deref(), mail)
+        };
+        let Some(notice) = notice else { return };
         if let Some(newest) = mail.last() {
             self.noticed.insert(notice.tag.to_string(), newest.clone());
         }
         tracing::info!(account = account.0, count = mail.len(), "new mail notice shown");
         cx.show_system_notification(notice);
+    }
+
+    /// Sender, subject and event titles stay out of notices (see `NoticeDetails`).
+    fn hide_notice_details(&self) -> bool {
+        let password_set = self.security.as_ref().is_some_and(Security::password_set);
+        self.settings.notice_details.hide(password_set)
     }
 
     /// The user clicked a "new mail" notice: show that mail.
@@ -8082,6 +8093,7 @@ mod tests {
     }
 
     mod actions;
+    mod notice_privacy;
     mod templates;
     mod web;
     mod window_place;
