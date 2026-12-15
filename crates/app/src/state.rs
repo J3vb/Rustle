@@ -1251,7 +1251,7 @@ impl MailState {
     /// unless the selection is already in it.
     fn role_target(&self, roles: &[FolderRole]) -> Option<FolderId> {
         let first = *self.selection().first()?;
-        let from = self.messages.iter().find(|m| m.id == first)?.folder_id;
+        let from = self.loaded().find(|m| m.id == first)?.folder_id;
         let tree = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == from))?;
         // Mail of several accounts (All inboxes, search) can't go to one folder.
         if !self.selection_all(|m| tree.folders.iter().any(|f| f.id == m.folder_id)) {
@@ -1615,10 +1615,17 @@ impl MailState {
             // Gone (a move on the server is a delete here and a new mail there): open the folder
             // the notice named, as before, and say why nothing is selected.
             Ok(None) => {
-                self.status = Status::Ok("That mail was moved or deleted".into());
-                if !(self.all_inboxes && self.inbox_ids().contains(&folder)) {
+                if self.all_inboxes && self.inbox_ids().contains(&folder) {
+                    // All inboxes holds that Inbox already: only a search on top goes.
+                    if self.search.take().is_some() {
+                        self.selected_message = None;
+                        self.clear_marks();
+                        self.reload_messages();
+                    }
+                } else {
                     self.select_folder(folder);
                 }
+                self.status = Status::Ok("That mail was moved or deleted".into());
                 return false;
             }
             Err(e) => {
@@ -1945,9 +1952,9 @@ impl MailState {
                 t.folders = arrange(&t.account.config.email, folders, &self.order);
             }
         }
-        if self.close_all_inboxes_if_gone() {
-            self.reload_messages();
-        } else if self.all_inboxes && self.search.is_none() {
+        let was_all_inboxes = self.all_inboxes;
+        self.close_all_inboxes_if_gone();
+        if was_all_inboxes && self.search.is_none() {
             // An Inbox went away: its mail leaves the list. No re-read, so mail taken out
             // before the server answered does not come back.
             let now = self.inbox_ids();
