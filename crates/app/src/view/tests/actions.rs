@@ -3,8 +3,19 @@
 use super::*;
 use crate::view::actions::Shape;
 
-const ALL: [&str; 10] =
-    ["reply", "reply-all", "forward", "toggle-read", "toggle-flag", "copy-text", "archive", "spam", "move", "delete"];
+const ALL: [&str; 11] = [
+    "reply",
+    "reply-all",
+    "forward",
+    "toggle-read",
+    "toggle-flag",
+    "copy-text",
+    "archive",
+    "spam",
+    "snooze",
+    "move",
+    "delete",
+];
 
 /// Open the first mail in a window `width` wide. The account has Archive and Junk
 /// folders, so every button there is can be shown.
@@ -28,6 +39,7 @@ fn with_words(cx: &mut VisualTestContext) -> Vec<&'static str> {
         "copy-text-words",
         "archive-words",
         "spam-words",
+        "snooze-words",
         "move-words",
         "delete-words",
     ];
@@ -57,7 +69,7 @@ fn in_a_wide_window_every_button_shows_its_icon_and_its_words(cx: &mut TestAppCo
     let (view, _rec, cx) = open_at(cx, 2000.);
     view.read_with(cx, |v, _| assert_eq!(v.action_shape, Shape::Words(3)));
     assert_eq!(drawn(cx, &ALL), ALL);
-    assert_eq!(with_words(cx).len(), 10);
+    assert_eq!(with_words(cx).len(), 11);
     assert!(cx.debug_bounds("more-actions").is_none());
     assert_one_line(cx, "message-actions", &ALL);
 
@@ -90,7 +102,7 @@ fn in_a_narrower_window_the_words_go_group_by_group_and_nothing_wraps(cx: &mut T
                 let words = with_words(cx);
                 let expected: &[&str] = match worded {
                     3 => &ALL,
-                    2 => &["reply", "reply-all", "forward", "archive", "spam", "move", "delete"],
+                    2 => &["reply", "reply-all", "forward", "archive", "spam", "snooze", "move", "delete"],
                     1 => &["reply", "reply-all", "forward"],
                     _ => &[],
                 };
@@ -102,7 +114,10 @@ fn in_a_narrower_window_the_words_go_group_by_group_and_nothing_wraps(cx: &mut T
             Shape::Folded => {
                 assert_one_line(cx, "message-actions", &["reply", "reply-all", "forward", "delete", "more-actions"]);
                 assert!(with_words(cx).is_empty());
-                assert!(drawn(cx, &["toggle-read", "toggle-flag", "copy-text", "archive", "spam", "move"]).is_empty());
+                assert!(
+                    drawn(cx, &["toggle-read", "toggle-flag", "copy-text", "archive", "spam", "snooze", "move"])
+                        .is_empty()
+                );
             }
         }
     }
@@ -188,15 +203,15 @@ fn several_selected_mails_get_the_same_row_without_reply(cx: &mut TestAppContext
     cx.simulate_click(third, Modifiers::shift());
     cx.run_until_parked();
     assert_eq!(view.read_with(cx, |v, _| v.state.selection_len()), 3);
-    let shown = ["toggle-read", "toggle-flag", "archive", "spam", "move", "delete"];
+    let shown = ["toggle-read", "toggle-flag", "archive", "spam", "snooze", "move", "delete"];
     assert_eq!(drawn(cx, &ALL), shown);
     assert_one_line(cx, "selection-actions", &shown);
-    assert_eq!(with_words(cx).len(), 6, "all words in a wide window");
+    assert_eq!(with_words(cx).len(), 7, "all words in a wide window");
 
-    cx.simulate_resize(gpui::size(px(700.), px(700.)));
+    cx.simulate_resize(gpui::size(px(1100.), px(700.)));
     cx.run_until_parked();
     assert_one_line(cx, "selection-actions", &shown);
-    assert!(with_words(cx).is_empty(), "icons only in a narrow one; six of them still fit");
+    assert!(with_words(cx).is_empty(), "icons only in a narrower one; all seven still fit");
 }
 
 #[gpui::test]

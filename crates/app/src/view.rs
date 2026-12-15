@@ -57,6 +57,7 @@ pub use reader::{quit_from_anywhere, set_main_window};
 mod reminders;
 mod safe_link;
 mod sidebar;
+mod snooze;
 mod web;
 mod window_place;
 mod zoom;
@@ -94,6 +95,7 @@ actions!(
         DeleteMessage,
         ArchiveMessage,
         OpenMoveMenu,
+        OpenSnoozeMenu,
         CloseMenu,
         CopyText,
         FocusSearch,
@@ -138,6 +140,7 @@ enum MenuItem {
     ToggleFlag,
     Archive,
     Spam,
+    Snooze,
     Move,
     Delete,
     OpenWindow,
@@ -212,6 +215,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-d", DeleteMessage, letters),
         KeyBinding::new("a", ArchiveMessage, letters),
         KeyBinding::new("m", OpenMoveMenu, letters),
+        KeyBinding::new("b", OpenSnoozeMenu, letters),
         KeyBinding::new("escape", CloseMenu, letters),
         KeyBinding::new("ctrl-c", CopyText, letters),
         KeyBinding::new("ctrl-e", FocusSearch, ctx),
@@ -374,6 +378,12 @@ pub struct MailView {
     action_tip: Option<&'static str>,
     /// The rest of the mouse on a button that ends with its tip. Dropping it ends the wait.
     action_tip_wait: Option<gpui::Task<()>>,
+    /// The Snooze button's list of return times is open.
+    snooze_menu: bool,
+    /// Snoozed mail and when each comes back (Unix seconds), soonest first.
+    snoozed: Vec<(MessageSummary, i64)>,
+    /// The reading pane shows the snoozed mail.
+    show_snoozed: bool,
     /// The next page of the list is asked for and not shown yet.
     more_scheduled: bool,
     /// Messages started and not sent, newest first.
@@ -567,6 +577,9 @@ impl MailView {
             action_hover: None,
             action_tip: None,
             action_tip_wait: None,
+            snooze_menu: false,
+            snoozed: store.snoozed().unwrap_or_default(),
+            show_snoozed: false,
             more_scheduled: false,
             drafts: store.list_drafts().unwrap_or_default(),
             show_drafts: false,
@@ -689,7 +702,11 @@ impl MailView {
             loop {
                 cx.background_executor().timer(wait).await;
                 wait = REMINDER_CHECK;
-                if this.update(cx, |view, cx| view.reminder_beat(cx)).is_err() {
+                let beat = this.update(cx, |view, cx| {
+                    view.reminder_beat(cx);
+                    view.wake_snoozed(cx);
+                });
+                if beat.is_err() {
                     break;
                 }
             }
@@ -1327,6 +1344,7 @@ impl MailView {
     fn open_move_menu(&mut self, _: &OpenMoveMenu, _: &mut Window, cx: &mut Context<Self>) {
         if self.state.selection_len() > 0 {
             self.move_menu = !self.move_menu;
+            self.snooze_menu = false;
             cx.notify();
         }
     }
@@ -1379,6 +1397,7 @@ impl MailView {
                     Some(SpamAction::NotSpam(_)) => items.push((MenuItem::Spam, "menu-spam", "Not spam")),
                     None => {}
                 }
+                items.push((MenuItem::Snooze, "menu-snooze", "Snooze…"));
                 items.push((MenuItem::Move, "menu-move", "Move to…"));
                 items.push((MenuItem::Delete, "menu-delete", "Delete"));
             }
@@ -1431,6 +1450,7 @@ impl MailView {
             MenuItem::ToggleFlag => self.toggle_flag(&ToggleFlag, window, cx),
             MenuItem::Archive => self.archive_message(&ArchiveMessage, window, cx),
             MenuItem::Spam => self.toggle_spam(cx),
+            MenuItem::Snooze => self.snooze_menu = true,
             MenuItem::Move => self.move_menu = true,
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
             MenuItem::OpenWindow => self.pop_out_selected(cx),
@@ -1599,8 +1619,9 @@ impl MailView {
             cx.notify();
         } else if self.menu.take().is_some() {
             cx.notify();
-        } else if self.move_menu {
+        } else if self.move_menu || self.snooze_menu {
             self.move_menu = false;
+            self.snooze_menu = false;
             cx.notify();
         } else if self.text_sel.take().is_some() {
             cx.notify();
@@ -2077,6 +2098,7 @@ impl MailView {
                         .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::New, cx))),
                 )
             })
+            .children(self.snoozed_button(cx))
             .when(!self.drafts.is_empty(), |d| {
                 d.child(
                     hint_button("drafts-button", "Drafts", "")
@@ -2296,6 +2318,7 @@ impl MailView {
             Some(c) => div().flex().flex_col().flex_1().min_w_0().h_full().child(c.clone()).into_any_element(),
             None if self.show_drafts => self.render_drafts(cx).into_any_element(),
             None if self.show_outbox => self.render_outbox(cx).into_any_element(),
+            None if self.show_snoozed => self.render_snoozed(cx).into_any_element(),
             None => self.render_message_pane(cx).into_any_element(),
         }
     }
@@ -2405,6 +2428,7 @@ impl MailView {
                 )
                 .child(self.render_actions("selection-actions", cx))
                 .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
+                .when(self.snooze_menu, |d| d.child(self.render_snooze_menu(cx)))
                 .child(
                     div()
                         .text_xs()
@@ -2493,6 +2517,7 @@ impl MailView {
             )
             .child(self.render_actions("message-actions", cx))
             .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
+            .when(self.snooze_menu, |d| d.child(self.render_snooze_menu(cx)))
             .children(self.render_thread_note(cx))
             .child(self.render_body(m.id, cx));
         if !self.shows_page(m.id) {
@@ -3559,6 +3584,7 @@ impl Render for MailView {
             .on_action(cx.listener(Self::delete_message))
             .on_action(cx.listener(Self::archive_message))
             .on_action(cx.listener(Self::open_move_menu))
+            .on_action(cx.listener(Self::open_snooze_menu))
             .on_action(cx.listener(Self::close_menu))
             .on_action(cx.listener(Self::copy_text))
             .on_action(cx.listener(Self::focus_search))
@@ -8176,75 +8202,6 @@ mod tests {
         rec.take().into_iter().filter(|c| matches!(c, Command::FetchImages { .. })).collect()
     }
 
-    /// Review finding: web pictures loaded by themselves, which tells the sender the mail was opened.
-    #[gpui::test]
-    fn web_pictures_wait_for_a_click_and_a_sender_can_be_trusted(cx: &mut TestAppContext) {
-        let store = store_with_mail();
-        let (view, rec, cx) = open_with(cx, store.clone());
-        let (first, second) = view.read_with(cx, |v, _| (v.state.messages[0].id, v.state.messages[1].id));
-        store.save_body(first, RAW_WITH_WEB_PICTURE).unwrap();
-        store.save_body(second, RAW_WITH_WEB_PICTURE).unwrap();
-        let banner =
-            |id| vec![Command::FetchImages { message: id, urls: vec!["https://img.example.be/banner.png".into()] }];
-
-        let row = center(cx, "message-0");
-        cx.simulate_click(row, Modifiers::none());
-        assert!(fetches(&rec).is_empty(), "nothing is asked from the web");
-        assert!(cx.debug_bounds("pictures-bar").is_some());
-        let show = center(cx, "show-pictures");
-        cx.simulate_click(show, Modifiers::none());
-        assert_eq!(fetches(&rec), banner(first));
-        assert!(cx.debug_bounds("pictures-bar").is_none());
-
-        // The next mail of the same sender asks again, until the sender is trusted.
-        let row = center(cx, "message-1");
-        cx.simulate_click(row, Modifiers::none());
-        assert!(fetches(&rec).is_empty());
-        let always = center(cx, "always-show-pictures");
-        cx.simulate_click(always, Modifiers::none());
-        assert_eq!(fetches(&rec), banner(second));
-        assert!(cx.debug_bounds("pictures-bar").is_none());
-        assert!(store.pictures_allowed_from("anna@example.be").unwrap());
-
-        // Settings can forget the trusted senders again.
-        open_settings_dialog(&view, cx);
-        pick(cx, "pictures-forget");
-        assert!(cx.debug_bounds("pictures-forget").is_none());
-        assert_eq!(store.picture_sender_count().unwrap(), 0);
-    }
-
-    #[gpui::test]
-    fn the_setting_always_show_loads_web_pictures_without_asking_and_is_saved(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let file = SettingsFile(Some(dir.path().join("settings.json")));
-        let store = store_with_mail();
-        let (view, rec, cx) = open_with(cx, store.clone());
-        view.update(cx, |v, cx| v.use_settings(file.clone(), cx));
-        let first = view.read_with(cx, |v, _| v.state.messages[0].id);
-        store.save_body(first, RAW_WITH_WEB_PICTURE).unwrap();
-        let row = center(cx, "message-0");
-        cx.simulate_click(row, Modifiers::none());
-        assert!(fetches(&rec).is_empty());
-        assert!(cx.debug_bounds("pictures-forget").is_none(), "no trusted senders, nothing to forget");
-
-        // Choosing "Always show" loads the pictures of the open mail right away.
-        open_settings_dialog(&view, cx);
-        pick(cx, "pictures-always");
-        assert_eq!(fetches(&rec).len(), 1);
-        assert!(!file.load().ask_before_web_pictures);
-        cx.simulate_keystrokes("escape");
-        assert!(cx.debug_bounds("pictures-bar").is_none());
-
-        // The saved choice is used at the next start.
-        let again = MailState::new(store.clone());
-        assert!(again.ask_before_web_pictures, "a fresh state asks first");
-        view.update(cx, |v, cx| {
-            v.state.ask_before_web_pictures = true;
-            v.use_settings(file.clone(), cx);
-        });
-        view.read_with(cx, |v, _| assert!(!v.state.ask_before_web_pictures));
-    }
-
     /// Review finding: an attachment could only be saved to Downloads and was opened at once.
     #[gpui::test]
     fn save_as_writes_the_attachment_where_the_user_chose_and_does_not_open_it(cx: &mut TestAppContext) {
@@ -8490,7 +8447,9 @@ mod tests {
     mod notice_privacy;
     mod pdf;
     mod safe_link;
+    mod snooze;
     mod templates;
     mod web;
+    mod web_pictures;
     mod window_place;
 }

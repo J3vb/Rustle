@@ -10,6 +10,7 @@ use tracing::{debug, error, info};
 use crate::sidebar::{Collapsed, Order, arrange};
 
 mod own_replies;
+mod snooze;
 
 /// How many messages the list loads at first, and how many more each time the
 /// end of the list comes into view.

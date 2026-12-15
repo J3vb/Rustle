@@ -31,6 +31,7 @@ pub(super) enum Act {
     CopyText,
     Archive,
     Spam,
+    Snooze,
     Move,
     Delete,
     /// Opens the menu with everything that can be done.
@@ -186,6 +187,7 @@ impl MailView {
             Some(SpamAction::NotSpam(_)) => file.push(Button::new(Act::Spam, "spam", Icon::NotSpam, "Not spam", "")),
             None => {}
         }
+        file.push(Button::new(Act::Snooze, "snooze", Icon::Clock, "Snooze", "B"));
         file.push(Button::new(Act::Move, "move", Icon::MoveTo, "Move to…", "M"));
         file.push(Button::new(Act::Delete, "delete", Icon::Trash, "Delete", "Del").main());
         groups.push(Group { keeps_words: 1, buttons: file });
@@ -194,7 +196,12 @@ impl MailView {
 
     /// Is the pane with the open mail and its row of buttons on screen?
     pub(super) fn shows_actions(&self) -> bool {
-        self.reader || (self.screen == Screen::Mail && self.compose.is_none() && !self.show_drafts && !self.show_outbox)
+        self.reader
+            || (self.screen == Screen::Mail
+                && self.compose.is_none()
+                && !self.show_drafts
+                && !self.show_outbox
+                && !self.show_snoozed)
     }
 
     /// Once per frame, before drawing: build the row and see how much of it fits in
@@ -288,6 +295,7 @@ impl MailView {
             Act::CopyText => self.copy_text(&CopyText, window, cx),
             Act::Archive => self.archive_message(&ArchiveMessage, window, cx),
             Act::Spam => self.toggle_spam(cx),
+            Act::Snooze => self.open_snooze_menu(&OpenSnoozeMenu, window, cx),
             Act::Move => self.open_move_menu(&OpenMoveMenu, window, cx),
             Act::Delete => self.delete_message(&DeleteMessage, window, cx),
             Act::More => self.open_menu(at, MenuAbout::Messages, cx),
@@ -355,6 +363,7 @@ impl MailView {
                         .cursor_pointer()
                         .hover(|s| s.bg(Theme::hover()))
                         .when(b.act == Act::Move && self.move_menu, |d| d.bg(Theme::selected()))
+                        .when(b.act == Act::Snooze && self.snooze_menu, |d| d.bg(Theme::selected()))
                         .child(icon(b.icon, ICON, if b.lit { Theme::accent() } else { Theme::text() }))
                         .when(words, |d| {
                             d.child(
