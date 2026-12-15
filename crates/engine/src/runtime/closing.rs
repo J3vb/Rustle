@@ -1,10 +1,9 @@
-//! Closing the engine: running changes get time to finish, then everything stops.
+//! Starting and closing the engine's background work: indexing at start; on close, running
+//! changes get time to finish, then everything stops.
 
 use std::sync::Arc;
 
-use tracing::{info, warn};
-
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 use super::{Engine, WEB_IMAGE_KEEP_DAYS};
 
