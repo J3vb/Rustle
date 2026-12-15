@@ -74,7 +74,8 @@ impl MailView {
                     return;
                 }
                 set_sending(true, cx);
-                self.engine.send((**cmd).clone())
+                let cmd = self.with_undo_delay((**cmd).clone());
+                self.engine.send(cmd)
             }
             ComposeEvent::Close { kept } => {
                 if *kept {
@@ -86,6 +87,7 @@ impl MailView {
             ComposeEvent::Discard => self.close_compose_of(from, cx),
             ComposeEvent::DraftSaved => self.refresh_drafts(cx),
             ComposeEvent::PopOut => self.pop_out_compose(cx),
+            ComposeEvent::Engine(cmd) => self.engine.send((**cmd).clone()),
         }
     }
 

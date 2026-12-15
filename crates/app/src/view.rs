@@ -27,7 +27,7 @@ use crate::account_form::{AccountForm, FormEvent, Mode};
 use crate::body_window::Piece;
 use crate::calendar_view::{CalendarView, ModeChanged, OpenEventForm};
 use crate::columns::{self, Column};
-use crate::compose::{ComposeEvent, ComposeView, Sender};
+use crate::compose::{ComposeEvent, ComposeView};
 use crate::compose_logic::{ComposeKind, seed};
 use crate::contacts_view::{ContactsEvent, ContactsView};
 use crate::event_form::{EventForm, EventFormEvent};
@@ -43,6 +43,7 @@ use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::state::{BodyView, ListFooter, MailState, SpamAction, Status, ThreadRow};
 use crate::theme::{Theme, scaled};
 
+mod account_edits;
 mod actions;
 mod columns_row;
 mod compose_window;
@@ -59,6 +60,7 @@ mod reminders;
 mod safe_link;
 mod sidebar;
 mod snooze;
+mod undo_send;
 mod unsubscribe;
 mod web;
 mod window_place;
@@ -410,6 +412,7 @@ pub struct MailView {
     outbox: Vec<rustle_domain::OutboxItem>,
     /// The reading pane shows the outbox.
     show_outbox: bool,
+    undo_send: Option<undo_send::UndoSend>,
     confirm_outbox_delete: Option<rustle_domain::OutboxId>,
     /// Text marked with the mouse in the open message.
     text_sel: Option<(MessageId, TextSelection)>,
@@ -493,6 +496,8 @@ pub struct MailView {
     pub fixed_now: Option<chrono::NaiveDateTime>,
     /// The invitation card of the open mail, read once per mail.
     invite_shown: RefCell<Option<(MessageId, Option<invite::InviteShown>)>>,
+    /// An answer waiting for "Send anyway": the mail is not from the organizer.
+    invite_confirm: Option<(MessageId, rustle_calendar::Answer)>,
     /// This is a window for one mail (opened with a double-click), not the main window.
     reader: bool,
     /// The one-mail windows that are open. The main window passes engine events on to them.
@@ -605,6 +610,7 @@ impl MailView {
             confirm_draft_delete: None,
             outbox: store.outbox_list().unwrap_or_default(),
             show_outbox: false,
+            undo_send: None,
             confirm_outbox_delete: None,
             text_sel: None,
             text_dragging: false,
@@ -658,6 +664,7 @@ impl MailView {
             reminder_checks: 0,
             fixed_now: None,
             invite_shown: RefCell::new(None),
+            invite_confirm: None,
             reader: only.is_some(),
             readers: Vec::new(),
             text_windows: Vec::new(),
@@ -690,6 +697,7 @@ impl MailView {
                     view.calendar_sees(&event, cx);
                     view.compose_sees(&event, cx);
                     view.outbox_sees(&event, cx);
+                    view.undo_send_sees(&event, cx);
                     view.notice_sees(&event, cx);
                     view.reminders_see(&event, cx);
                     view.invite_sees(&event);
@@ -762,6 +770,8 @@ impl MailView {
         self._form_sub = Some(cx.subscribe(&form, |this: &mut Self, _, ev: &FormEvent, cx| match ev {
             FormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
             FormEvent::SaveSignature { account, text } => this.save_signature(*account, text, cx),
+            FormEvent::SaveAliases { account, aliases } => this.save_aliases(*account, aliases, cx),
+            FormEvent::SaveName { account, name } => this.save_account_name(*account, name, cx),
             FormEvent::SaveCalendarAddress { account, text } => {
                 let result = rustle_engine::calendar::set_calendar_address(this.state.store(), *account, text);
                 if result.is_ok() {
@@ -775,22 +785,6 @@ impl MailView {
         }));
         self.pending_focus = Some(form.read(cx).first_field(cx));
         self.form = Some(form);
-        cx.notify();
-    }
-
-    fn save_signature(&mut self, account: rustle_domain::AccountId, text: &str, cx: &mut Context<Self>) {
-        match self.state.store().set_signature(account, text) {
-            Ok(()) => {
-                self.state.status = Status::Ok("Signature saved".into());
-                if let Some(form) = &self.form {
-                    form.update(cx, |f, cx| f.signature_was_saved(cx));
-                }
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "could not save the signature");
-                self.state.status = Status::Error(format!("Could not save the signature: {e}"));
-            }
-        }
         cx.notify();
     }
 
@@ -927,23 +921,6 @@ impl MailView {
         self.start_compose_to(kind, None, cx);
     }
 
-    /// The accounts a message can be sent from.
-    fn senders(&self) -> Vec<Sender> {
-        self.state
-            .accounts
-            .iter()
-            .map(|t| Sender {
-                account: t.account.id,
-                name: t.account.config.display_name.clone(),
-                email: t.account.config.email.clone(),
-                signature: self.state.store().signature(t.account.id).unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "could not read the signature");
-                    String::new()
-                }),
-            })
-            .collect()
-    }
-
     /// Read the saved drafts again after one was added, changed or removed.
     fn refresh_drafts(&mut self, cx: &mut Context<Self>) {
         self.drafts = self.state.store().list_drafts().unwrap_or_else(|e| {
@@ -995,9 +972,19 @@ impl MailView {
             cx.notify();
             return;
         }
-        if let Err(e) = self.state.store().delete_draft(id) {
-            tracing::error!(error = %e, "could not delete the draft");
-            self.state.status = Status::Error(format!("Could not delete the draft: {e}"));
+        // Its copy in the server's Drafts folder goes too.
+        let copy =
+            self.state.store().get_draft(id).ok().flatten().and_then(|d| Some((d.account, d.content.server_token?)));
+        match self.state.store().delete_draft(id) {
+            Ok(()) => {
+                if let Some((account, token)) = copy {
+                    self.engine.send(Command::DeleteDraftOnServer { account, token });
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "could not delete the draft");
+                self.state.status = Status::Error(format!("Could not delete the draft: {e}"));
+            }
         }
         self.refresh_drafts(cx);
     }
@@ -1159,7 +1146,6 @@ impl MailView {
             cx.notify();
             return;
         };
-        let me = senders.iter().find(|s| s.account == account).map(|s| s.email.clone()).unwrap_or_default();
         let raw = message.as_ref().and_then(|m| self.state.store().get_body(m.id).ok().flatten());
         let (text, names) = match &raw {
             Some(r) => {
@@ -1169,13 +1155,25 @@ impl MailView {
             None => (String::new(), Vec::new()),
         };
         let thread = raw.as_deref().map(rustle_protocol::mime::thread_info).unwrap_or_default();
-        let mut seed = seed(kind, message.as_ref(), &text, &thread, names, &me);
+        // Mail sent to one of the account's other addresses (in To or Cc) is answered from that address.
+        let to_alias = message.as_ref().and_then(|m| {
+            let got = |e: &str| {
+                m.to.iter().any(|a| a.email.eq_ignore_ascii_case(e))
+                    || thread.cc.iter().any(|c| crate::compose_logic::email_of(c).eq_ignore_ascii_case(e))
+            };
+            senders.iter().find(|s| s.account == account && s.alias && got(&s.email)).map(|s| s.email.clone())
+        });
+        // All of the account's addresses stay out of reply-all.
+        let mine: Vec<&str> = senders.iter().filter(|s| s.account == account).map(|s| s.email.as_str()).collect();
+        let mut seed = seed(kind, message.as_ref(), &text, &thread, names, &mine);
         if let Some(to) = to {
             seed.to = to;
         }
         tracing::info!(?kind, %account, "compose opened");
         let store = self.state.store().clone();
-        let view = cx.new(|cx| ComposeView::new(kind, seed, senders, account, cx).with_store(store));
+        let view = cx.new(|cx| {
+            ComposeView::new(kind, seed, senders, account, cx).with_store(store).prefer_sender(to_alias.as_deref())
+        });
         self.show_drafts = false;
         self.show_outbox = false;
         self.show_compose(view, cx);
@@ -1254,7 +1252,9 @@ impl MailView {
         match event {
             Event::SendQueued { .. } => {
                 // It is in the outbox now and goes out from there; the draft has done its job.
-                view.update(cx, |v, _| v.drop_draft());
+                if let Some(cmd) = view.update(cx, |v, _| v.drop_draft()) {
+                    self.engine.send(cmd);
+                }
                 self.close_compose_of(&view, cx);
             }
             // It did not pass the checks: the screen stays open to put it right.
@@ -1289,15 +1289,22 @@ impl MailView {
             auth: t.account.config.auth,
             provider: t.account.config.provider,
         };
+        let config = t.account.config.clone();
         self.open_form(mode, cx);
         let signature = self.state.store().signature(account).unwrap_or_default();
+        let aliases = self.state.store().aliases(account).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not read the send-as addresses");
+            Vec::new()
+        });
         let calendar = rustle_engine::calendar::calendar_address(self.state.store(), account);
         if let Err(e) = &calendar {
             tracing::warn!(error = %e, "could not read the calendar address");
         }
         if let Some(form) = &self.form {
             form.update(cx, |f, cx| {
+                f.set_current(&config, cx);
                 f.set_signature(signature, cx);
+                f.set_aliases(&aliases, cx);
                 match calendar {
                     Ok(url) => f.set_calendar_address(url.unwrap_or_default(), cx),
                     Err(e) => f.calendar_address_unreadable(format!("Could not read the calendar address: {e}"), cx),
@@ -3655,6 +3662,7 @@ impl Render for MailView {
             .when(self.layout.show_activity, |d| {
                 d.child(resize_handle("activity-handle", ResizeHandle::Activity)).child(self.render_activity())
             })
+            .children(self.render_undo_send(cx))
             .child(self.render_status_bar(cx));
 
         div()
@@ -3773,6 +3781,11 @@ mod tests {
     }
 
     fn store_with_mail() -> Store {
+        store_with_mail_from("anna@example.be")
+    }
+
+    /// The usual test mail, sent by `sender`.
+    fn store_with_mail_from(sender: &str) -> Store {
         let store = Store::open_in_memory().unwrap();
         let acc = store.insert_account(&preset(Provider::Telenet, "me@telenet.be", "Me")).unwrap();
         let inbox = store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
@@ -3781,7 +3794,7 @@ mod tests {
             .map(|uid| MessageHeaders {
                 uid,
                 subject: format!("Subject {uid}"),
-                from: Some(Address { name: Some("Anna".into()), email: "anna@example.be".into() }),
+                from: Some(Address { name: Some("Anna".into()), email: sender.into() }),
                 to: vec![Address { name: None, email: "me@telenet.be".into() }],
                 date: 1_797_000_000 + uid as i64,
                 flags: Flags { seen: uid % 2 == 0, ..Default::default() },
@@ -4329,11 +4342,16 @@ mod tests {
 
     const MEETING: &str = "meet-1@example.org";
 
+    /// Mail sent by Ann, the organizer of the test meeting.
+    fn store_with_invites() -> Store {
+        store_with_mail_from("ann@example.org")
+    }
+
     /// Review: "Meeting invites: the .ics in a mail is only an attachment."
     #[gpui::test]
     fn an_invitation_in_a_mail_shows_a_card_and_accept_sends_the_answer(cx: &mut TestAppContext) {
         use rustle_calendar::Answer;
-        let store = store_with_mail();
+        let store = store_with_invites();
         let account = store.list_accounts().unwrap()[0].id;
         let (view, rec, cx) = open_with(cx, store.clone());
         let id = open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
@@ -4411,7 +4429,7 @@ mod tests {
 
     #[gpui::test]
     fn a_changed_meeting_asks_again_and_cancelled_or_answer_mails_have_no_buttons(cx: &mut TestAppContext) {
-        let store = store_with_mail();
+        let store = store_with_invites();
         let account = store.list_accounts().unwrap()[0].id;
         store.set_invite_answer(account, MEETING, 1, "accepted", 100).unwrap();
         let (view, _rec, cx) = open_with(cx, store.clone());
@@ -4450,7 +4468,7 @@ mod tests {
 
     #[gpui::test]
     fn a_meeting_that_is_in_the_calendar_can_be_shown_from_the_mail(cx: &mut TestAppContext) {
-        let store = store_with_mail();
+        let store = store_with_invites();
         let account = store.list_accounts().unwrap()[0].id;
         let (view, rec, cx) = open_with(cx, store.clone());
         open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
@@ -5938,7 +5956,9 @@ mod tests {
         cx.simulate_input("newpass");
         cx.simulate_keystrokes("enter");
         match &rec.take()[..] {
-            [Command::SignIn { account, password: Some(p) }] => assert!(*account == id && p.expose() == "newpass"),
+            [Command::SignIn { account, password: Some(p), servers: None }] => {
+                assert!(*account == id && p.expose() == "newpass")
+            }
             other => panic!("{other:?}"),
         }
         view.update(cx, |v, cx| v.close_form(cx));
@@ -7217,6 +7237,7 @@ mod tests {
         cx.run_until_parked();
         let compose = compose_of(&view, cx).expect("draft opened");
         compose.update(cx, |c, cx| c.set_body_for_test("The whole message", cx));
+        rec.take(); // the copy for the server's Drafts folder, made on closing
         cx.simulate_keystrokes("ctrl-enter");
         match &rec.take()[..] {
             [Command::Send { draft, .. }] => {
@@ -7266,6 +7287,7 @@ mod tests {
         let compose = compose_of(&view, cx).expect("draft opened");
         assert_eq!(compose.read_with(cx, |c, cx| c.typed(cx).marks.to_saved()), vec![(6, 13, 1)]);
 
+        rec.take(); // the copy for the server's Drafts folder, made on closing
         cx.simulate_keystrokes("ctrl-enter");
         match &rec.take()[..] {
             [Command::Send { draft, .. }] => {
@@ -7501,6 +7523,7 @@ mod tests {
         assert_eq!(compose.read_with(cx, |c, cx| c.typed(cx)), before, "exactly as it was left, one signature");
         assert!(cx.debug_bounds("compose-bcc").is_some(), "the Bcc line shows because it holds an address");
         assert_eq!(before.body.matches("-- \nJeroen").count(), 1);
+        rec.take(); // the copy for the server's Drafts folder, made on closing
         cx.simulate_keystrokes("ctrl-enter");
         match &rec.take()[..] {
             [Command::Send { draft, .. }] => {
@@ -8443,6 +8466,7 @@ mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
     }
 
+    mod accounts;
     mod actions;
     mod autostart;
     mod calendar_address;
@@ -8450,11 +8474,13 @@ mod tests {
     mod compose;
     mod compose_window;
     mod delete;
+    mod invite_sender;
     mod mail_file;
     mod notice_privacy;
     mod pdf;
     mod quick_keys;
     mod safe_link;
+    mod server_drafts;
     mod sidebar;
     mod snooze;
     mod templates;
