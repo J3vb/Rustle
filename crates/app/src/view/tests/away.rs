@@ -182,8 +182,7 @@ fn settings_change_the_lock_time_and_the_windows_switch(cx: &mut TestAppContext)
 }
 
 /// Review finding: a lock while a mail was being handed to the engine lost it. The lock now
-/// waits for that. (After `SEND_WAIT` it locks anyway; the engine still gets time to queue
-/// the mail, and no draft is saved, as the sent mail would then stay in Drafts.)
+/// waits for that. (After `SEND_WAIT` it locks anyway and keeps the mail in Drafts too.)
 #[gpui::test]
 fn a_lock_waits_for_a_mail_being_sent(cx: &mut TestAppContext) {
     let (view, _rec, cx) = open_with(cx, store_with_mail());
@@ -317,4 +316,29 @@ fn a_waiting_idle_lock_is_dropped_when_the_user_is_back(cx: &mut TestAppContext)
     cx.run_until_parked();
     assert!(locked.borrow().is_empty());
     assert!(view.read_with(cx, |v, _| v.away.waiting.is_none()));
+}
+
+/// Review finding: Lock now while an idle lock waited for a send was forgotten once the user moved.
+#[gpui::test]
+fn lock_now_is_not_lost_behind_a_waiting_idle_lock(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
+    let locked = locks(&view, cx);
+    cx.simulate_keystrokes("ctrl-n");
+    let compose = compose_of(&view, cx).unwrap();
+    compose.update(cx, |c, _| c.busy = true);
+    view.update(cx, |v, cx| {
+        v.lock_now(Why::Idle, cx);
+        v.lock_now(Why::Asked, cx);
+    });
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+    assert!(locked.borrow().is_empty());
+    compose.update(cx, |c, _| c.busy = false);
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+    assert_eq!(*locked.borrow(), vec![Why::Asked]);
 }

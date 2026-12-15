@@ -97,7 +97,7 @@ fn main() -> Result<()> {
         match start {
             Start::Ready(ready, security) => {
                 let (store, cfg) = *ready;
-                open_main(store, cfg, security, demo, &paths, logs, cx)
+                open_main(store, cfg, security, demo, &paths, logs, cx).detach_and_log_err(cx)
             }
             Start::Locked(mode) => {
                 open_unlock(mode, slot, paths, logs, AfterLock::default(), cx).detach_and_log_err(cx);
@@ -174,8 +174,22 @@ fn open_unlock(
             let open = move |view: Entity<UnlockView>, cx: &mut App| match real_setup(&paths, &key) {
                 Ok(ready) => {
                     let security = Security { slot, key };
-                    open_main(ready.0, ready.1, Some(security), false, &paths, logs, cx);
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    // Remove the unlock window only once the mail window exists: with no window
+                    // at all for a moment, the app would quit.
+                    let opening = open_main(ready.0, ready.1, Some(security), false, &paths, logs, cx);
+                    cx.spawn(async move |cx| {
+                        let opened = opening.await;
+                        cx.update(|cx| match opened {
+                            Ok(_) => {
+                                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                            }
+                            Err(e) => {
+                                tracing::error!(error = %e, "could not open the mail window");
+                                view.update(cx, |v, cx| v.fail(format!("Could not open the mail window: {e}"), cx));
+                            }
+                        })
+                    })
+                    .detach();
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "could not open the mail after unlocking");
@@ -217,7 +231,7 @@ fn open_main(
     paths: &AppPaths,
     logs: LogBuffer,
     cx: &mut App,
-) {
+) -> gpui::Task<anyhow::Result<gpui::WindowHandle<MailView>>> {
     let settings_file = SettingsFile(Some(paths.config_dir.join("settings.json")));
     if !demo {
         engine_cfg.sync_interval = settings_file.load().sync_interval();
@@ -276,7 +290,6 @@ fn open_main(
         }
         view
     })
-    .detach_and_log_err(cx);
 }
 
 /// HTML mail in its original look needs the system's web view (WebView2), so it is there

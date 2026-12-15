@@ -830,6 +830,11 @@ impl Engine {
 
     /// Sync just these folders in the background, then tell the UI to reload.
     pub(crate) fn spawn_refresh(self: Arc<Self>, account: AccountId, folders: Vec<FolderId>) {
+        // Closing: no new connections to the servers.
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            debug!(%account, "closing; no new sync");
+            return;
+        }
         if folders.is_empty() {
             return;
         }
@@ -964,6 +969,11 @@ impl Engine {
     }
 
     fn spawn_sync(self: Arc<Self>, account: AccountId) {
+        // Closing: no new connections to the servers.
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            debug!(%account, "closing; no new sync");
+            return;
+        }
         if !self.running.lock().unwrap().insert(account) {
             debug!(%account, "sync already running, skipped");
             return;

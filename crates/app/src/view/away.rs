@@ -28,8 +28,8 @@ pub struct AwayWatch {
 }
 
 /// How long a lock waits for a mail that is being handed to the engine before it locks anyway.
-/// The engine then still gets time to queue it (see the engine's Shutdown); no draft is saved,
-/// as that would leave the sent mail in Drafts too.
+/// The engine then still gets time to queue it; the mail is also kept in Drafts, and the unlock
+/// screen says to look in Sent before sending it again.
 pub const SEND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Close the window that shows `view`, keeping a reply being written as a draft.
@@ -153,7 +153,12 @@ impl MailView {
                 .iter()
                 .any(|(_, w)| w.read(cx).is_ok_and(|r| r.compose.as_ref().is_some_and(|c| c.read(cx).busy)));
         if sending {
-            let since = *self.away.waiting.get_or_insert((why, std::time::Instant::now()));
+            let waiting = self.away.waiting.get_or_insert((why, std::time::Instant::now()));
+            // Lock now and sleep must not be forgotten behind an idle lock that may lapse.
+            if matches!(why, Why::Asked | Why::Slept) {
+                waiting.0 = why;
+            }
+            let since = *waiting;
             if since.1.elapsed() < SEND_WAIT {
                 tracing::info!(?why, "lock waits for the mail being sent");
                 return;
