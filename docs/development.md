@@ -31,6 +31,21 @@ docker run --rm -p 3025:3025 -p 3143:3143 \
 cargo test -p rustle-engine --test greenmail -- --ignored
 ```
 
+CI also lints and tests the app on Linux. On Ubuntu that needs these packages first:
+
+```bash
+sudo apt-get install libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libvulkan1
+```
+
+### Dependencies
+
+`cargo deny check` (rules in `deny.toml`, workflow `.github/workflows/deny.yml`) fails on a known security hole, a licence that is not on the list, or a crate from outside crates.io. It runs when a `Cargo.toml` or `Cargo.lock` changes, on main, and every day. Add a crate only when it saves real work, and say why in the PR.
+
+### Database migrations
+
+A migration that has shipped never changes, because people's databases already ran it. `crates/storage/shipped-migrations.txt` holds a fingerprint of each one, and a test compares them. When you add a migration, the test fails and prints the line to add. When it says a migration changed, put the old text back and add a new migration instead.
+
 See [architecture.md](architecture.md) for how the pieces fit.
 
 ## File size and code layout
