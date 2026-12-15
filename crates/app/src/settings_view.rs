@@ -1,5 +1,6 @@
-//! The Settings dialog: one page, the settings in groups, a search box and a chip per group to
-//! jump to it. Every click applies at once; there is nothing to save or cancel.
+//! The Settings dialog: a tab per group of settings down the left, the settings of the chosen
+//! tab on the right, and a search box that looks through every tab. Every click applies at
+//! once; there is nothing to save or cancel.
 
 use gpui::prelude::*;
 use gpui::{
@@ -15,10 +16,20 @@ use crate::settings::{
 };
 use crate::theme::{Theme, scaled};
 
-actions!(settings_view, [CloseSettings]);
+actions!(settings_view, [CloseSettings, NextTab, PrevTab, OpenFirstHit]);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
-    vec![KeyBinding::new("escape", CloseSettings, Some("Settings"))]
+    let ctx = Some("Settings");
+    vec![
+        KeyBinding::new("escape", CloseSettings, ctx),
+        KeyBinding::new("ctrl-tab", NextTab, ctx),
+        KeyBinding::new("ctrl-pagedown", NextTab, ctx),
+        KeyBinding::new("down", NextTab, ctx),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, ctx),
+        KeyBinding::new("ctrl-pageup", PrevTab, ctx),
+        KeyBinding::new("up", PrevTab, ctx),
+        KeyBinding::new("enter", OpenFirstHit, ctx),
+    ]
 }
 
 pub enum SettingsEvent {
@@ -60,12 +71,16 @@ pub struct SettingsView {
     /// The accounts are in an order the user chose.
     pub own_account_order: bool,
     search: Entity<TextInput>,
+    /// The place in `GROUPS` of the tab that is open.
+    pub tab: usize,
+    /// The first group with a setting that fits the search, as of the last draw.
+    first_hit: Option<usize>,
     scroll: ScrollHandle,
     focus: FocusHandle,
     _search_sub: Subscription,
 }
 
-/// The groups of settings, in the order they are shown.
+/// The groups of settings, one tab each, in the order they are shown.
 pub const GROUPS: [&str; 5] = ["Reading", "Mail", "Calendar", "Privacy and security", "Accounts and folders"];
 
 /// Does the setting `name` (with its line of `help`, in `group`) fit what was typed in the
@@ -75,7 +90,7 @@ pub fn fits_search(typed: &str, group: &str, name: &str, help: &str) -> bool {
     typed.to_lowercase().split_whitespace().all(|word| all.contains(word))
 }
 
-fn selector_of(group: &str) -> String {
+pub(crate) fn selector_of(group: &str) -> String {
     group.to_lowercase().replace(' ', "-")
 }
 
@@ -101,6 +116,8 @@ impl SettingsView {
             own_folder_order: false,
             own_account_order: false,
             search,
+            tab: 0,
+            first_hit: None,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             _search_sub,
@@ -117,11 +134,47 @@ impl SettingsView {
         self.search.update(cx, |input, cx| input.set_text(text.to_string(), cx));
     }
 
-    /// Bring the group with this place among the shown groups into view.
-    fn jump(&mut self, place: usize, cx: &mut Context<Self>) {
-        tracing::debug!(place, "settings: jump to a group");
-        self.scroll.scroll_to_item(place);
+    /// Open the tab of the group with this place in `GROUPS`. A search that was going on
+    /// ends, so the whole group shows.
+    pub fn open_tab(&mut self, tab: usize, cx: &mut Context<Self>) {
+        let Some(group) = GROUPS.get(tab) else { return };
+        tracing::debug!(group, "settings: open a tab");
+        self.tab = tab;
+        if !self.searched(cx).is_empty() {
+            // Clearing the box sends Changed, which scrolls back to the top as well.
+            self.search.update(cx, |input, cx| input.set_text(String::new(), cx));
+        }
+        self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         cx.notify();
+    }
+
+    /// The next or previous tab, going round at the ends. Not while searching: then the
+    /// arrow keys belong to the search box and the results show every tab.
+    fn step_tab(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if !self.searched(cx).is_empty() {
+            return;
+        }
+        let n = GROUPS.len();
+        let tab = if forward { (self.tab + 1) % n } else { (self.tab + n - 1) % n };
+        self.open_tab(tab, cx);
+    }
+
+    fn next_tab(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_tab(true, cx);
+    }
+
+    fn prev_tab(&mut self, _: &PrevTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_tab(false, cx);
+    }
+
+    /// Enter in the search: open the tab of the first setting that fits.
+    fn open_first_hit(&mut self, _: &OpenFirstHit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.searched(cx).is_empty() {
+            return;
+        }
+        if let Some(tab) = self.first_hit {
+            self.open_tab(tab, cx);
+        }
     }
 
     pub fn with_lock(mut self, password_set: Option<bool>) -> Self {
@@ -232,9 +285,8 @@ fn card(group: &'static str, rows: Vec<gpui::Div>) -> gpui::Stateful<gpui::Div> 
         .debug_selector(move || selector.clone())
         .flex()
         .flex_col()
-        .flex_grow(1.)
-        .flex_shrink(1.)
-        .flex_basis(scaled(400.))
+        .flex_none()
+        .w_full()
         .min_w_0()
         .px_4()
         .pt_3()
@@ -486,11 +538,13 @@ impl Render for SettingsView {
             ),
         ]);
 
-        // Only the settings that fit the search, and only the groups that still have one.
+        // Without a search: the settings of the open tab. With one: the settings of every
+        // tab that fit it, under the name of their group, and a count on each tab.
         let typed = self.searched(cx);
+        let searching = !typed.is_empty();
         let mut cards = Vec::new();
-        let mut shown_groups = Vec::new();
-        for group in GROUPS {
+        let mut hits = [0usize; GROUPS.len()];
+        for (place, group) in GROUPS.into_iter().enumerate() {
             let mut rows = Vec::new();
             let mut rest = Vec::new();
             for e in entries {
@@ -501,34 +555,22 @@ impl Render for SettingsView {
                 }
             }
             entries = rest;
-            if let Some(first) = rows.first_mut() {
-                // The first row sits right under the title: no line above it.
-                *first = std::mem::replace(first, div()).border_t_0().pt_0();
-                shown_groups.push(group);
-                cards.push(card(group, rows));
+            hits[place] = rows.len();
+            if searching || place == self.tab {
+                if let Some(first) = rows.first_mut() {
+                    // The first row sits right under the title: no line above it.
+                    *first = std::mem::replace(first, div()).border_t_0().pt_0();
+                    cards.push(card(group, rows));
+                }
             }
         }
+        self.first_hit = hits.iter().position(|&n| n > 0);
         let nothing_found = cards.is_empty();
 
-        let jumps = shown_groups.iter().enumerate().map(|(place, group)| {
-            let selector = format!("settings-jump-{}", selector_of(group));
-            div()
-                .id(SharedString::from(selector.clone()))
-                .debug_selector(move || selector.clone())
-                .flex()
-                .flex_none()
-                .items_center()
-                .h(scaled(26.))
-                .px_3()
-                .rounded_full()
-                .border_1()
-                .border_color(Theme::input_border())
-                .text_xs()
-                .text_color(Theme::text())
-                .cursor_pointer()
-                .hover(|s| s.bg(Theme::hover()))
-                .child(*group)
-                .on_click(cx.listener(move |t, _, _, cx| t.jump(place, cx)))
+        let tabs = GROUPS.into_iter().enumerate().map(|(place, group)| {
+            let count = searching.then_some(hits[place]);
+            tab(group, !searching && place == self.tab, count)
+                .on_click(cx.listener(move |t, _, _, cx| t.open_tab(place, cx)))
         });
 
         div()
@@ -537,7 +579,11 @@ impl Render for SettingsView {
             .key_context("Settings")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::close))
+            .on_action(cx.listener(Self::next_tab))
+            .on_action(cx.listener(Self::prev_tab))
+            .on_action(cx.listener(Self::open_first_hit))
             .w(scaled(980.))
+            .h(scaled(660.))
             .max_w_full()
             .max_h_full()
             .flex()
@@ -579,44 +625,88 @@ impl Render for SettingsView {
             .child(
                 div()
                     .flex()
-                    .flex_none()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .pt_3()
-                    .text_xs()
-                    .child(div().text_color(Theme::muted()).child("Jump to"))
-                    .children(jumps),
-            )
-            .child(
-                div()
-                    .id("settings-body")
-                    .debug_selector(|| "settings-body".into())
-                    .flex()
-                    .flex_wrap()
-                    .items_start()
-                    .content_start()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .gap_3()
-                    .px_4()
-                    .py_3()
-                    .text_sm()
-                    .children(cards)
-                    .when(nothing_found, |d| {
-                        d.child(
-                            div()
-                                .debug_selector(|| "settings-nothing-found".into())
-                                .py_4()
-                                .text_color(Theme::muted())
-                                .child("No setting fits this search."),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .id("settings-tabs")
+                            .debug_selector(|| "settings-tabs".into())
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .w(scaled(210.))
+                            .gap_1()
+                            .p_2()
+                            .overflow_y_scroll()
+                            .bg(Theme::bar())
+                            .border_r_1()
+                            .border_color(Theme::border())
+                            .text_sm()
+                            .children(tabs),
+                    )
+                    .child(
+                        div()
+                            .id("settings-body")
+                            .debug_selector(|| "settings-body".into())
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .gap_3()
+                            .px_4()
+                            .py_3()
+                            .text_sm()
+                            .children(cards)
+                            .when(nothing_found, |d| {
+                                d.child(
+                                    div()
+                                        .debug_selector(|| "settings-nothing-found".into())
+                                        .py_4()
+                                        .text_color(Theme::muted())
+                                        .child("No setting fits this search."),
+                                )
+                            }),
+                    ),
             )
     }
+}
+
+/// A tab in the list on the left. While searching it shows how many settings of its group
+/// fit, and a tab without any is dimmed.
+fn tab(group: &'static str, chosen: bool, hits: Option<usize>) -> gpui::Stateful<gpui::Div> {
+    let selector = format!("settings-tab-{}", selector_of(group));
+    let empty = hits == Some(0);
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .h(scaled(34.))
+        .px_3()
+        .rounded(px(4.))
+        .border_l_2()
+        .cursor_pointer()
+        .when(chosen, |d| {
+            d.border_color(Theme::accent())
+                .bg(Theme::accent_soft())
+                .text_color(Theme::bright())
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .when(!chosen, |d| {
+            d.border_color(gpui::transparent_black())
+                .text_color(if empty { Theme::muted() } else { Theme::text() })
+                .hover(|s| s.bg(Theme::hover()))
+        })
+        .child(group)
+        .when_some(hits.filter(|&n| n > 0), |d, n| {
+            d.child(div().text_xs().text_color(Theme::accent()).child(n.to_string()))
+        })
 }
 
 impl Focusable for SettingsView {

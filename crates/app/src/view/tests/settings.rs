@@ -1,0 +1,173 @@
+//! The Settings dialog as tabs: a tab per group down the left, one group at a time, a
+//! search through every tab, and keys to go from tab to tab.
+
+use gpui::{Modifiers, TestAppContext};
+
+use super::*;
+
+fn settings_search(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext, text: &str) {
+    let dialog = view.read_with(cx, |v, _| v.settings_view.clone().expect("settings open"));
+    dialog.update(cx, |d, cx| d.search_for(text, cx));
+    cx.run_until_parked();
+}
+
+fn open_tab(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext) -> usize {
+    let dialog = view.read_with(cx, |v, _| v.settings_view.clone().expect("settings open"));
+    dialog.read_with(cx, |d, _| d.tab)
+}
+
+#[gpui::test]
+fn settings_show_one_group_at_a_time_and_a_tab_opens_another(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_resize(gpui::size(px(1300.), px(900.)));
+    open_settings_dialog(&view, cx);
+
+    // The tabs are down the left, every group has one, the settings are on the right.
+    let tabs = cx.debug_bounds("settings-tabs").expect("tab list drawn");
+    let body = cx.debug_bounds("settings-body").expect("settings drawn");
+    assert!(tabs.right() <= body.left(), "the tabs are left of the settings");
+    let mut last_top = None;
+    for group in crate::settings_view::GROUPS {
+        let selector = format!("settings-tab-{}", crate::settings_view::selector_of(group));
+        let tab = cx.debug_bounds(Box::leak(selector.into_boxed_str())).expect("a tab per group");
+        assert!(tabs.contains(&tab.center()));
+        if let Some(top) = last_top {
+            assert!(tab.top() > top, "the tabs go down");
+        }
+        last_top = Some(tab.top());
+    }
+
+    // It opens on the first tab: only Reading is drawn.
+    assert!(cx.debug_bounds("settings-group-reading").is_some());
+    assert!(cx.debug_bounds("text-size-Normal").is_some());
+    assert!(cx.debug_bounds("settings-group-mail").is_none());
+    assert!(cx.debug_bounds("sync-15").is_none());
+
+    let tab = center(cx, "settings-tab-mail");
+    cx.simulate_click(tab, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(open_tab(&view, cx), 1);
+    assert!(cx.debug_bounds("settings-group-reading").is_none());
+    let mail = cx.debug_bounds("settings-group-mail").expect("Mail drawn");
+    assert!(mail.contains(&cx.debug_bounds("sync-15").unwrap().center()), "Check all folders is in Mail");
+    assert!(body.contains(&mail.origin), "the group is on the right");
+
+    // A choice on a tab still works.
+    pick(cx, "notify-off");
+    assert!(!view.read_with(cx, |v, _| v.settings.notify_new_mail));
+    let dialog = cx.debug_bounds("settings").unwrap();
+    assert!(mail.right() <= dialog.right(), "nothing sticks out");
+}
+
+#[gpui::test]
+fn the_dialog_keeps_its_size_from_tab_to_tab(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_resize(gpui::size(px(1300.), px(900.)));
+    open_settings_dialog(&view, cx);
+    let first = cx.debug_bounds("settings").unwrap();
+    let tab = center(cx, "settings-tab-calendar");
+    cx.simulate_click(tab, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("settings").unwrap(), first, "a short tab does not shrink the dialog");
+
+    // A low window: the dialog fits, the settings scroll.
+    cx.simulate_resize(gpui::size(px(700.), px(420.)));
+    cx.run_until_parked();
+    let dialog = cx.debug_bounds("settings").unwrap();
+    let window = cx.update(|window, _| window.viewport_size());
+    assert!(dialog.size.height <= window.height);
+}
+
+#[gpui::test]
+fn keys_go_from_tab_to_tab_and_go_round_at_the_ends(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    open_settings_dialog(&view, cx);
+    let last = crate::settings_view::GROUPS.len() - 1;
+    assert_eq!(open_tab(&view, cx), 0);
+
+    cx.simulate_keystrokes("ctrl-tab");
+    assert_eq!(open_tab(&view, cx), 1);
+    assert!(cx.debug_bounds("settings-group-mail").is_some());
+    cx.simulate_keystrokes("down");
+    assert_eq!(open_tab(&view, cx), 2);
+    cx.simulate_keystrokes("ctrl-pagedown");
+    assert_eq!(open_tab(&view, cx), 3);
+    cx.simulate_keystrokes("up ctrl-shift-tab ctrl-pageup");
+    assert_eq!(open_tab(&view, cx), 0);
+    cx.simulate_keystrokes("up");
+    assert_eq!(open_tab(&view, cx), last, "before the first comes the last");
+    assert!(cx.debug_bounds("settings-group-accounts-and-folders").is_some());
+    cx.simulate_keystrokes("down");
+    assert_eq!(open_tab(&view, cx), 0, "after the last comes the first");
+
+    // Esc still closes, from any tab.
+    cx.simulate_keystrokes("down escape");
+    assert!(cx.debug_bounds("settings").is_none());
+}
+
+#[gpui::test]
+fn settings_search_looks_through_every_tab(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_resize(gpui::size(px(1300.), px(900.)));
+    open_settings_dialog(&view, cx);
+    assert!(cx.debug_bounds("text-size-Normal").is_some());
+
+    // Week numbers is on the Calendar tab, not the open one; the search finds it anyway.
+    settings_search(&view, cx, "week NUMBERS");
+    assert!(cx.debug_bounds("week-numbers-on").is_some(), "the setting that fits shows");
+    assert!(cx.debug_bounds("text-size-Normal").is_none(), "the others are gone");
+    assert!(cx.debug_bounds("reminders-on").is_none(), "also the other one of the same group");
+    assert!(cx.debug_bounds("settings-group-calendar").is_some());
+    assert!(cx.debug_bounds("settings-group-reading").is_none(), "a group without a hit is not drawn");
+    assert!(cx.debug_bounds("settings-tab-mail").is_some(), "the tabs stay");
+    // What is found still works.
+    pick(cx, "week-numbers-off");
+    assert!(!view.read_with(cx, |v, _| v.settings.calendar_week_numbers));
+
+    // Hits from more than one tab show together, each under its group.
+    settings_search(&view, cx, "notification");
+    for chip in ["reminders-on", "notice-details-show"] {
+        assert!(cx.debug_bounds(chip).is_some(), "{chip} fits");
+    }
+    let calendar = cx.debug_bounds("settings-group-calendar").unwrap();
+    let privacy = cx.debug_bounds("settings-group-privacy-and-security").unwrap();
+    assert!(privacy.top() >= calendar.bottom(), "the groups are under each other, in tab order");
+
+    // A tab opens its whole group and ends the search.
+    let tab = center(cx, "settings-tab-calendar");
+    cx.simulate_click(tab, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(open_tab(&view, cx), 2);
+    assert!(view.read_with(cx, |v, cx| v.settings_view.as_ref().unwrap().read(cx).searched(cx).is_empty()));
+    assert!(cx.debug_bounds("reminders-on").is_some() && cx.debug_bounds("week-numbers-on").is_some());
+    assert!(cx.debug_bounds("notice-details-show").is_none());
+
+    settings_search(&view, cx, "no such thing");
+    assert!(cx.debug_bounds("settings-nothing-found").is_some());
+    settings_search(&view, cx, "");
+    assert!(cx.debug_bounds("settings-nothing-found").is_none());
+    assert!(cx.debug_bounds("reminders-on").is_some(), "an empty search shows the open tab again");
+}
+
+#[gpui::test]
+fn enter_in_the_search_opens_the_tab_of_the_first_hit(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    open_settings_dialog(&view, cx);
+    let search = center(cx, "settings-search");
+    cx.simulate_click(search, Modifiers::none());
+    cx.simulate_keystrokes("f o l d e r space o r d e r");
+    assert!(cx.debug_bounds("settings-group-accounts-and-folders").is_some());
+    // Up and down stay put while searching: the results already show every tab.
+    cx.simulate_keystrokes("down");
+    assert_eq!(open_tab(&view, cx), 0);
+
+    cx.simulate_keystrokes("enter");
+    assert_eq!(open_tab(&view, cx), 4, "Accounts and folders");
+    assert!(view.read_with(cx, |v, cx| v.settings_view.as_ref().unwrap().read(cx).searched(cx).is_empty()));
+    assert!(cx.debug_bounds("account-order-is-standard").is_some(), "the whole group shows");
+
+    // Enter without a search does nothing.
+    cx.simulate_keystrokes("enter");
+    assert_eq!(open_tab(&view, cx), 4);
+    assert!(cx.debug_bounds("settings").is_some());
+}
