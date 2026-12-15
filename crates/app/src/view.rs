@@ -828,7 +828,7 @@ impl MailView {
 
     /// Go on writing a saved draft.
     fn resume_draft(&mut self, id: DraftId, cx: &mut Context<Self>) {
-        if self.compose.is_some() {
+        if self.compose.is_some() || self.raise_popped(id, cx) {
             return;
         }
         let Some(draft) = self.drafts.iter().find(|d| d.id == id).cloned() else { return };
@@ -875,7 +875,21 @@ impl MailView {
     /// What a message being written asks for, in the main window or in its own.
     fn compose_event(&mut self, from: &Entity<ComposeView>, ev: &ComposeEvent, cx: &mut Context<Self>) {
         match ev {
-            ComposeEvent::Send(cmd) => self.engine.send((**cmd).clone()),
+            ComposeEvent::Send(cmd) => {
+                // One at a time: the engine's answer does not say which message it is about.
+                let other_busy = self
+                    .compose
+                    .iter()
+                    .chain(self.popped.iter().map(|p| &p.compose))
+                    .any(|c| c != from && c.read(cx).busy);
+                if other_busy {
+                    from.update(cx, |c, cx| {
+                        c.set_error("Another message is being sent. Press Send again in a moment.".into(), cx)
+                    });
+                    return;
+                }
+                self.engine.send((**cmd).clone())
+            }
             ComposeEvent::Close { kept } => {
                 if *kept {
                     self.state.status =
@@ -977,6 +991,7 @@ impl MailView {
             let line_px = new.line_spacing.line_px();
             compose.update(cx, |v, cx| v.set_line_px(line_px, cx));
         }
+        self.popped_take_settings(&new, cx);
         let cmds = self.state.set_ask_before_web_pictures(new.ask_before_web_pictures);
         self.send_all(cmds);
         self.state.set_conversations(new.conversations);
@@ -2936,7 +2951,10 @@ impl MailView {
                 self.send_all(cmds);
             }
             crate::state::Update::Ready { path, .. } => {
-                if self.compose.as_ref().is_some_and(|c| c.read(cx).is_edited(cx)) {
+                if self.compose.iter().chain(self.popped.iter().map(|p| &p.compose)).any(|c| {
+                    let c = c.read(cx);
+                    c.busy || c.is_edited(cx)
+                }) {
                     self.state.status = Status::Error("Send or discard your message first, then restart.".into());
                 } else if cfg!(test) {
                     tracing::info!("update install skipped in tests");

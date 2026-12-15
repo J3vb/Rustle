@@ -67,7 +67,11 @@ impl MailView {
                     // Closed with the X: what was written is kept as a draft.
                     let closing = shown.clone();
                     window.on_window_should_close(cx, move |_, cx| {
-                        let kept = closing.update(cx, |c, cx| !c.busy && c.save_draft(cx));
+                        // While it is being handed to the Outbox the window stays; it closes itself after.
+                        if closing.read(cx).busy {
+                            return false;
+                        }
+                        let kept = closing.update(cx, |c, cx| c.save_draft(cx));
                         let _ = main.update(cx, |view, cx| {
                             view.forget_popped(&closing, cx);
                             if kept {
@@ -85,6 +89,9 @@ impl MailView {
                     Ok(window) => {
                         if let Some(p) = view.popped.iter_mut().find(|p| p.compose == compose) {
                             p.window = Some(window);
+                        } else {
+                            // Sent or closed before its window was there.
+                            let _ = window.update(cx, |_, window, _| window.remove_window());
                         }
                     }
                     Err(e) => {
@@ -92,7 +99,13 @@ impl MailView {
                         tracing::error!(error = %e, "could not open a window for the message");
                         view.state.status = Status::Error(format!("Could not open the window: {e}"));
                         view.popped.retain(|p| p.compose != compose);
-                        view.show_compose(compose, cx);
+                        if view.compose.is_some() {
+                            // Another message is open there now: this one is kept as a draft.
+                            compose.update(cx, |c, cx| c.save_draft(cx));
+                            view.refresh_drafts(cx);
+                        } else {
+                            view.show_compose(compose, cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -110,6 +123,31 @@ impl MailView {
             let _ = window.update(cx, |_, window, _| window.remove_window());
         }
         self.refresh_drafts(cx);
+    }
+
+    /// A draft that is open in its own window comes to the front instead of opening twice.
+    pub(super) fn raise_popped(&mut self, draft: DraftId, cx: &mut Context<Self>) -> bool {
+        let Some(p) = self.popped.iter().find(|p| p.compose.read(cx).draft_id() == Some(draft)) else { return false };
+        if let Some(window) = p.window {
+            let _ = window.update(cx, |_, window, _| window.activate_window());
+        }
+        self.show_drafts = false;
+        cx.notify();
+        true
+    }
+
+    /// New settings also count in the messages written in their own windows.
+    pub(super) fn popped_take_settings(&mut self, new: &Settings, cx: &mut Context<Self>) {
+        let (line_px, base_px) = (new.line_spacing.line_px(), new.text_size.base_px());
+        for p in &self.popped {
+            p.compose.update(cx, |c, cx| c.set_line_px(line_px, cx));
+            if let Some(window) = p.window {
+                let _ = window.update(cx, |w, _, cx| {
+                    w.base_px = base_px;
+                    cx.notify();
+                });
+            }
+        }
     }
 
     /// Its window was closed with the X.

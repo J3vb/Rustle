@@ -86,3 +86,55 @@ fn closing_its_window_keeps_a_draft(cx: &mut TestAppContext) {
     assert_eq!(cx.windows().len(), 1);
     assert_eq!(stored_drafts(&view, cx).len(), 3);
 }
+
+/// Review: with two messages open, one is sent at a time, so the answer reaches the right one.
+#[gpui::test]
+fn one_message_is_sent_at_a_time(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    let pop = center(cx, "compose-pop-out");
+    cx.simulate_click(pop, Modifiers::none());
+    cx.run_until_parked();
+    let mut windows = popped(&view, cx);
+    let (first, first_cx) = &mut windows[0];
+    first_cx.simulate_keystrokes("ctrl-enter");
+    assert_eq!(rec.take().len(), 1);
+    assert!(first.read_with(first_cx, |c, _| c.busy));
+
+    // Closing it with the X while it goes to the Outbox: the window stays.
+    assert!(!first_cx.simulate_close());
+
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("bart@example.be");
+    cx.simulate_keystrokes("ctrl-enter");
+    assert!(rec.take().is_empty(), "waits for the first one");
+    let second = compose_of(&view, cx).unwrap();
+    assert!(second.read_with(cx, |c, _| c.error.clone()).unwrap().contains("Another message"));
+
+    // The answer goes to the one that was sent.
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    rec.events.try_send(Event::SendQueued { account, id: rustle_domain::OutboxId(1) }).unwrap();
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.popped_windows()).is_empty());
+    assert_eq!(compose_of(&view, cx), Some(second));
+}
+
+/// Review: a draft that is open in its own window is not opened a second time.
+#[gpui::test]
+fn its_draft_brings_the_window_to_the_front(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    let pop = center(cx, "compose-pop-out");
+    cx.simulate_click(pop, Modifiers::none());
+    cx.run_until_parked();
+    let compose = view.read_with(cx, |v, _| v.popped_windows())[0].0.clone();
+    assert!(compose.update(cx, |c, cx| c.save_draft(cx)));
+    view.update(cx, |v, cx| v.refresh_drafts(cx));
+    let draft = stored_drafts(&view, cx).remove(0);
+    view.update(cx, |v, cx| v.resume_draft(draft.id, cx));
+    cx.run_until_parked();
+    assert!(compose_of(&view, cx).is_none(), "not opened twice");
+    assert_eq!(view.read_with(cx, |v, _| v.popped_windows()).len(), 1);
+}

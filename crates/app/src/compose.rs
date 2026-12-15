@@ -232,7 +232,6 @@ impl ComposeView {
         self
     }
 
-    #[cfg(test)]
     pub fn draft_id(&self) -> Option<DraftId> {
         self.draft_id
     }
@@ -949,7 +948,7 @@ impl Render for ComposeView {
                             .text_color(Theme::bright())
                             .child(SharedString::from(self.title())),
                     )
-                    .when(!self.popped, |d| {
+                    .when(!self.popped && !self.busy, |d| {
                         d.child(
                             button("compose-pop-out", "Own window", false)
                                 .debug_selector(|| "compose-pop-out".into())
