@@ -101,11 +101,17 @@ pub(super) fn message_row(view: &MailView, ix: usize, cx: &mut Context<MailView>
     let (from, to) = (correspondents(m, false), correspondents(m, true));
     let who = correspondents(m, state.is_outgoing(m));
     let subject = shown_subject(&m.subject);
-    // Search results and sent answers in a conversation say where they live.
-    let folder = (state.search.is_some() || state.lives_elsewhere(m))
-        .then(|| state.folder(m.folder_id))
-        .flatten()
-        .map(|f| f.display_name());
+    // Search results and sent answers in a conversation say where they live. On top of
+    // All inboxes every Inbox has the same name: there the account tells them apart.
+    let account = state.all_inboxes.then(|| state.labels.get(&m.folder_id)).flatten();
+    let folder = if state.search.is_some() || state.lives_elsewhere(m) {
+        state.folder(m.folder_id).map(|f| match account {
+            Some(account) if f.role == Some(FolderRole::Inbox) => format!("{} · {account}", f.display_name()),
+            _ => f.display_name(),
+        })
+    } else {
+        account.cloned()
+    };
     let arrow = matches!(thread, ThreadRow::Lead { .. }).then(|| {
         let open = matches!(thread, ThreadRow::Lead { open: true, .. });
         div()

@@ -1135,13 +1135,7 @@ impl MailView {
         if kind != ComposeKind::New && message.is_none() {
             return;
         }
-        let owner = |folder| self.state.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder));
-        let account = message
-            .as_ref()
-            .and_then(|m| owner(m.folder_id))
-            .or_else(|| self.state.selected_folder.and_then(owner))
-            .or(self.state.accounts.first())
-            .map(|t| t.account.id);
+        let account = self.state.sender_account(message.as_ref());
         let Some(account) = account else {
             self.state.status = Status::Error("Add an account first.".into());
             cx.notify();
@@ -1218,6 +1212,9 @@ impl MailView {
             let ix = self.state.selected_message;
             self.list_scroll.scroll_to_item(ix.unwrap_or(0), ScrollStrategy::Top);
             self.after_selection(ix, cx);
+        } else {
+            // Nothing selected, and the list may be another one now: start at its top.
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
         if self.compose.is_none() && self.form.is_none() {
             window.focus(&self.focus, cx);
@@ -2012,15 +2009,27 @@ impl MailView {
     }
 
     fn next_folder(&mut self, _: &NextFolder, _: &mut Window, cx: &mut Context<Self>) {
-        self.state.move_folder(1);
-        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        // A folder key leaves the search, also one still waiting for a pause in typing.
+        if self.state.move_folder(1) {
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        self.clear_search_box(cx);
         cx.notify();
     }
 
     fn prev_folder(&mut self, _: &PrevFolder, _: &mut Window, cx: &mut Context<Self>) {
-        self.state.move_folder(-1);
-        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        if self.state.move_folder(-1) {
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        self.clear_search_box(cx);
         cx.notify();
+    }
+
+    /// A folder change ends the search: the box is emptied too, so it does not run again.
+    fn clear_search_box(&mut self, cx: &mut Context<Self>) {
+        if !self.search.read(cx).text().is_empty() {
+            self.search.update(cx, |input, cx| input.set_text("", cx));
+        }
     }
 
     fn on_resize(&mut self, e: &DragMoveEvent<ResizeHandle>, window: &mut Window, cx: &mut Context<Self>) {
@@ -2046,6 +2055,9 @@ impl MailView {
     fn folder_title(&self) -> String {
         if self.state.search.is_some() {
             return "Search results".into();
+        }
+        if self.state.all_inboxes {
+            return "All inboxes".into();
         }
         self.state
             .selected_folder
@@ -8408,6 +8420,7 @@ mod tests {
     mod notice_privacy;
     mod pdf;
     mod safe_link;
+    mod sidebar;
     mod snooze;
     mod templates;
     mod unsubscribe;
