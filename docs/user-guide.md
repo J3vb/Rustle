@@ -117,6 +117,8 @@ A 📎 in the list marks mail with a file attached. Click a file in the open mes
 
 For your safety a click only opens PDFs, pictures, text, calendar and contact files, Office files without macros, zip files, music and video. Anything else (programs, scripts, web pages, Office files with macros, other archives) is saved but not opened: open it yourself only when you trust it. Pictures in SVG format are not shown, and neither are pictures so big they would slow Rustle down.
 
+Forgot to attach? When your text says "attached", "bijlage", "pièce jointe" or similar and nothing is attached, the first **Send** stops and says so. Press **Send** again to send it anyway. Words in the quoted mail and in your signature don't count.
+
 ## Original look and clean view
 
 A mail that was made as a web page (most newsletters, order confirmations and invoices) is shown the way its sender made it: its layout, colours, tables and pictures, on a light card under the header. The card scrolls by itself; the subject and the buttons stay at the top.

@@ -8426,6 +8426,7 @@ mod tests {
     }
 
     mod actions;
+    mod compose;
     mod notice_privacy;
     mod safe_link;
     mod templates;
