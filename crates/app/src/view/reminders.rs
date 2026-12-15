@@ -57,8 +57,9 @@ impl MailView {
         for r in &fresh {
             cx.show_system_notification(r.notice(now, private));
         }
-        // Also without anything new: "in 15 minutes" becomes "in 14 minutes".
-        if !self.reminders.showing.is_empty() {
+        // Also without anything new: "in 15 minutes" becomes "in 14 minutes",
+        // and the agenda dims what is over and moves on at midnight.
+        if !self.reminders.showing.is_empty() || (self.settings.show_agenda && self.screen == super::Screen::Mail) {
             cx.notify();
         }
     }

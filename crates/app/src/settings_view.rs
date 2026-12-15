@@ -402,6 +402,12 @@ impl Render for SettingsView {
             chip("week-numbers-off".into(), "No week numbers", !s.calendar_week_numbers)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.calendar_week_numbers = false, cx))),
         ];
+        let agenda = vec![
+            chip("agenda-on".into(), "Show today", s.show_agenda)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.show_agenda = true, cx))),
+            chip("agenda-off".into(), "Hide it", !s.show_agenda)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.show_agenda = false, cx))),
+        ];
         let folder_order = vec![if self.own_folder_order {
             chip("folder-order-standard".into(), "Back to the standard order", false)
                 .on_click(cx.listener(|t, _, _, cx| t.standard_folder_order(cx)))
@@ -618,6 +624,12 @@ impl Render for SettingsView {
                 "Week numbers",
                 "In the calendar: a number in front of each week of the month, and in the title of the week view.",
                 week_numbers,
+            ),
+            entry(
+                calendar,
+                "Today's agenda",
+                "Under the folder list: today's events, so a quick look needs no calendar screen.",
+                agenda,
             ),
             entry(
                 privacy,
