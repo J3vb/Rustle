@@ -87,6 +87,9 @@ pub struct CalendarState {
     files_read: usize,
     /// Events by day for the six weeks on screen.
     by_day: BTreeMap<NaiveDate, Vec<DayEvent>>,
+    /// The agenda next to the mail: one day's events, worked out once per
+    /// day and calendar change (not on every frame).
+    agenda: std::cell::RefCell<Option<(NaiveDate, AgendaList)>>,
 }
 
 /// Every event of a group gets the same share of the width.
@@ -96,6 +99,9 @@ fn close_group(group: &mut [Block]) {
         b.columns = columns;
     }
 }
+
+/// One day's events with their calendar, for the agenda.
+type AgendaList = Vec<(CalendarId, Occurrence)>;
 
 fn first_of_month(d: NaiveDate) -> NaiveDate {
     d.with_day(1).expect("day 1 exists")
@@ -122,6 +128,7 @@ impl CalendarState {
             parsed: Default::default(),
             files_read: 0,
             by_day: BTreeMap::new(),
+            agenda: Default::default(),
         };
         s.reload();
         s
@@ -170,7 +177,40 @@ impl CalendarState {
         tracing::debug!(files_read = self.files_read, files = self.parsed.len(), "calendar read");
         let known: HashSet<CalendarId> = self.calendars.iter().map(|c| c.id).collect();
         self.hidden.retain(|id| known.contains(id));
+        self.agenda.take();
         self.refresh();
+    }
+
+    /// Every event on `day` in the calendars that are shown, all-day ones
+    /// first, then by start. For the agenda next to the mail, whatever month
+    /// the calendar screen shows.
+    pub fn agenda(&self, day: NaiveDate) -> Vec<(CalendarId, Occurrence)> {
+        if let Some((cached, list)) = self.agenda.borrow().as_ref()
+            && *cached == day
+        {
+            return list.clone();
+        }
+        let from = day.and_time(NaiveTime::MIN);
+        let to = from + Duration::days(1);
+        let mut by_calendar: BTreeMap<CalendarId, Vec<VEvent>> = BTreeMap::new();
+        for (cal, ev) in &self.events {
+            if !self.hidden.contains(cal) {
+                by_calendar.entry(*cal).or_default().push(ev.clone());
+            }
+        }
+        let mut list: Vec<(CalendarId, Occurrence)> = Vec::new();
+        for (cal, events) in by_calendar {
+            for occ in rustle_calendar::expand(&events, from, to, &self.zone) {
+                // Ends exactly at midnight: belongs to the day before.
+                let last_moment = if occ.end > occ.start { occ.end - Duration::seconds(1) } else { occ.start };
+                if occ.start < to && last_moment >= from {
+                    list.push((cal, occ));
+                }
+            }
+        }
+        list.sort_by(|(_, a), (_, b)| (!a.all_day, a.start, &a.summary).cmp(&(!b.all_day, b.start, &b.summary)));
+        *self.agenda.borrow_mut() = Some((day, list.clone()));
+        list
     }
 
     /// The 42 days (six weeks, Monday first) of the month grid.
@@ -347,6 +387,7 @@ impl CalendarState {
         if !self.hidden.remove(&id) {
             self.hidden.insert(id);
         }
+        self.agenda.take();
         self.refresh();
     }
 
@@ -464,6 +505,28 @@ pub(crate) mod tests {
         let holiday = &s.day(d(2026, 12, 24))[0];
         assert_eq!(holiday.url.as_deref(), Some("https://x/home/2.ics"));
         assert!(!holiday.repeats);
+    }
+
+    #[test]
+    fn the_agenda_lists_a_day_whatever_month_is_on_screen() {
+        let (store, _, home) = store_with_events();
+        let mut s = CalendarState::new(store, d(2026, 12, 12), BRUSSELS);
+        let titles = |s: &CalendarState, day| s.agenda(day).iter().map(|(_, o)| o.summary.clone()).collect::<Vec<_>>();
+        assert_eq!(titles(&s, d(2026, 12, 14)), vec!["Standup"]);
+        assert_eq!(titles(&s, d(2027, 1, 1)), vec!["Party"], "outside the month on screen, past midnight");
+        assert!(titles(&s, d(2027, 1, 2)).is_empty());
+        assert_eq!(titles(&s, d(2026, 12, 26)), vec!["Holiday"]);
+        assert!(titles(&s, d(2026, 12, 27)).is_empty(), "an all-day event ends at midnight");
+        s.toggle_calendar(home);
+        assert!(titles(&s, d(2026, 12, 26)).is_empty(), "hidden calendars are left out");
+        s.toggle_calendar(home);
+
+        // A new event after a sync shows once the calendar is read again.
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:9\r\nSUMMARY:Late\r\nDTSTART;VALUE=DATE:20261226\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        s.store.upsert_calendar_object(home, "https://x/home/9.ics", "e", ics).unwrap();
+        assert_eq!(titles(&s, d(2026, 12, 26)), vec!["Holiday"], "kept until read again");
+        s.reload();
+        assert_eq!(titles(&s, d(2026, 12, 26)), vec!["Holiday", "Late"]);
     }
 
     /// Jeroen: a click on 1 January, shown grey in December, jumped to January.
