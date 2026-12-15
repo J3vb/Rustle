@@ -238,7 +238,8 @@ impl SessionPool {
             })
             .instrument(span)
             .await;
-        on_its_way.sent();
+        // The turn is kept until what follows is written here too (it ends with this
+        // function): a newer change must not finish in between and be written over.
         match result {
             Ok(()) => {
                 // A sync that ran while this waited for a connection may have written the

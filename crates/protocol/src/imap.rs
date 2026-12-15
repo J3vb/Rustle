@@ -428,17 +428,12 @@ impl ImapConnection {
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), ProtocolError> {
         let set = uidset::format(uids);
+        // Through `ask`, so a server that refuses the change is heard.
         if !add.is_empty() {
-            let _: Vec<Fetch> =
-                self.session.uid_store(&set, format!("+FLAGS.SILENT ({})", add.join(" "))).await?.try_collect().await?;
+            self.ask(&format!("UID STORE {set} +FLAGS.SILENT ({})", add.join(" ")), |_| {}).await?;
         }
         if !remove.is_empty() {
-            let _: Vec<Fetch> = self
-                .session
-                .uid_store(&set, format!("-FLAGS.SILENT ({})", remove.join(" ")))
-                .await?
-                .try_collect()
-                .await?;
+            self.ask(&format!("UID STORE {set} -FLAGS.SILENT ({})", remove.join(" ")), |_| {}).await?;
         }
         debug!(?add, ?remove, "flags stored");
         Ok(())
@@ -825,6 +820,7 @@ mod tests {
         ));
         assert!(conn.all_uids().await.is_err(), "not: no mail in this folder");
         assert!(conn.fetch_flags(&[1, 2]).await.is_err());
+        assert!(conn.store_flags(&[1], &["\\Seen"], &[]).await.is_err(), "a refused flag change is not done");
     }
 
     #[tokio::test]
@@ -847,6 +843,7 @@ mod tests {
         assert_eq!(changed, vec![(4, read_and_starred), (9, Flags::default())]);
         assert_eq!(conn.fetch_flags(&[4, 9]).await.unwrap().len(), 2);
         assert_eq!(conn.all_uids().await.unwrap(), vec![4, 9]);
+        conn.store_flags(&[4], &["\\Seen"], &["\\Flagged"]).await.unwrap();
     }
 
     async fn waiting_connection(mode: WhileWaiting) -> ImapConnection {

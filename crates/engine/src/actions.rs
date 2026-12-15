@@ -751,9 +751,14 @@ impl SessionPool {
             gone_out();
 
             let provider_saves = matches!(acc.config.provider, Provider::Gmail | Provider::Microsoft);
+            // From here on nothing is an error any more: the mail went out.
             let sent_folder = self
                 .store
-                .list_folders(account)?
+                .list_folders(account)
+                .unwrap_or_else(|e| {
+                    warn!(error = %e, "sent, but the folders could not be read; no copy saved");
+                    Vec::new()
+                })
                 .into_iter()
                 .find(|f| f.role == Some(FolderRole::Sent))
                 .map(|f| f.path);
