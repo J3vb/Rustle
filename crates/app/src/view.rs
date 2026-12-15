@@ -72,6 +72,7 @@ mod safe_link;
 mod sidebar;
 mod snooze;
 mod subject_line;
+mod taskbar;
 mod top_bar;
 mod undo_send;
 mod unsubscribe;
@@ -82,6 +83,7 @@ mod zoom;
 
 pub use away::Locked;
 use message_row::{message_row, one_line, shown_subject};
+pub use taskbar::show_unread_on_taskbar;
 pub use top_bar::OWN_TITLE_BAR;
 pub use web::WebMaker;
 
