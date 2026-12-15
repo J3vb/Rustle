@@ -1658,6 +1658,25 @@ fn mail_sent_for_later_waits_for_its_time_and_send_now_cancels_the_wait() {
     assert_eq!(store.outbox_due(0).unwrap().len(), 1);
 }
 
+/// "All inboxes": the newest mail of every inbox together, newest first, no more than asked.
+#[test]
+fn mail_of_several_folders_comes_together_newest_first() {
+    let (store, _, inbox) = setup();
+    let other = store.insert_account(&sample_config("other@example.com")).unwrap();
+    let other_inbox = store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    store.upsert_messages(inbox, &[msg(1, 100, false), msg(2, 300, true), msg(3, 500, false)]).unwrap();
+    store.upsert_messages(other_inbox, &[msg(1, 200, false), msg(2, 400, false)]).unwrap();
+
+    let all = store.list_messages_in(&[inbox, other_inbox], 10).unwrap();
+    let dates: Vec<i64> = all.iter().map(|m| m.date).collect();
+    assert_eq!(dates, vec![500, 400, 300, 200, 100]);
+    assert_eq!(all[1].folder_id, other_inbox, "each row knows its own folder");
+
+    let first = store.list_messages_in(&[inbox, other_inbox], 3).unwrap();
+    assert_eq!(first.iter().map(|m| m.date).collect::<Vec<_>>(), vec![500, 400, 300]);
+    assert!(store.list_messages_in(&[], 10).unwrap().is_empty());
+}
+
 /// Feature list: "Own replies shown inside conversations".
 #[test]
 fn sent_answers_of_conversations_are_found() {
