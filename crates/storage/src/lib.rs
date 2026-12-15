@@ -14,6 +14,7 @@ pub mod paths;
 mod reminders;
 mod rules;
 mod search;
+mod templates;
 mod threads;
 pub mod vault;
 
@@ -33,6 +34,7 @@ pub use invites::InviteAnswer;
 pub use migrations::MIGRATIONS;
 pub use outbox::INTERRUPTED as OUTBOX_INTERRUPTED;
 pub use search::{SearchQuery, search_query};
+pub use templates::{TEMPLATE_BODY_MAX, TEMPLATE_NAME_MAX, Template};
 pub use vault::{DbKey, KeySlot, Lock, MemorySlot, Vault, VaultError};
 
 // SQLCipher calls AWS-LC for its AES through this crate (see .cargo/config.toml).

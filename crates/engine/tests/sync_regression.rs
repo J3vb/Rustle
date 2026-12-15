@@ -2604,11 +2604,7 @@ mod mail_rules {
         let sent = s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == "Sent").unwrap().id;
         handle.send(Command::RunRules(sent));
         let events = events_until(&handle, |e| matches!(e, Event::RulesRan { .. }));
-        assert!(
-            matches!(events.last(), Some(Event::RulesRan { acted: 0, error: Some(_), .. })),
-            "{:?}",
-            events.last()
-        );
+        assert!(matches!(events.last(), Some(Event::RulesRan { acted: 0, error: Some(_), .. })), "{:?}", events.last());
         assert!(s.store.list_messages(sent, 10, 0).unwrap().iter().all(|m| !m.flags.seen));
         handle.shutdown();
     }

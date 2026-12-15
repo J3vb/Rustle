@@ -288,7 +288,16 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (account_id, uid)
     ) WITHOUT ROWID;
     "#,
-    // Mail rules.
+    // 19: reply templates, short texts to put in a mail with one click.
+    r#"
+    CREATE TABLE templates (
+        id         INTEGER PRIMARY KEY,
+        name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        body       TEXT NOT NULL,
+        updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+    "#,
+    // 20: mail rules.
     // A rule goes away with its account, and with the folder it moves mail to.
     r#"
     CREATE TABLE rules (
