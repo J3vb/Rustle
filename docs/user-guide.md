@@ -91,6 +91,8 @@ The **B**, **I**, **U** and **• List** buttons sit above the text you write. M
 
 When you press Send the message goes into the Outbox and the screen is free again at once. Rustle sends it in the background. If the mail server cannot be reached (no internet, server down) the message stays in the Outbox and Rustle tries again by itself: after 30 seconds, then 1, 2 and 5 minutes, then every 15 minutes, and right away when a sync works again. This also goes on after you close and open Rustle. The **Outbox** button at the top only shows when something waits; it lists each message with the reason, and **Send now**, **Change** (opens it as a draft again) and **Delete**. A message the server refuses for good (for example an address that does not exist) is not tried again: change or delete it. A message that waits for a new sign-in is sent as soon as you have signed in. If you close Rustle while a message is going out, it gets up to 10 seconds to finish.
 
+**Undo send**: after **Send** a bar at the bottom says *Sending in a moment…* with an **Undo** button. For 10 seconds you can take the message back; it opens again in the compose screen. Settings, **Undo send**, sets the time (5 to 30 seconds) or turns it off.
+
 **Send later**: next to **Send**, pick *In 1 hour*, *Tomorrow 08:00* or *Monday 08:00*, or type a time (`2026-12-24 08:30`, `24/12 8:30`, or just `14:00`) and press Enter. The message waits in the Outbox, which says when it goes ("Sends Mon 21 Dec 08:00"). **Send now** sends it at once, **Change** takes it back as a draft. Rustle has to be running at that time; if it isn't, the message goes out the next time you start it.
 
 ## Calendar
