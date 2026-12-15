@@ -2449,6 +2449,26 @@ mod sending {
         OutgoingDraft { to: vec![to.into()], subject: "Hello".into(), body: "Hi there".into(), ..Default::default() }
     }
 
+    /// Review: the outbox heard "sent" only after the copy was in Sent, and that copy can
+    /// wait for a connection that is busy. Closing the app then left a mail that had gone
+    /// out as "may not have been sent", to be sent a second time.
+    #[tokio::test]
+    async fn the_outbox_hears_that_a_mail_went_out_before_the_copy_in_sent_is_made() {
+        let s = setup();
+        s.sync().await;
+        let seen = std::sync::Mutex::new(None);
+        let gone_out = || *seen.lock().unwrap() = Some((s.server.sent().len(), s.server.uids("Sent").len()));
+        let report = s.pool().send_then(s.account.id, draft("anna@example.be"), gone_out).await.unwrap();
+        assert!(report.saved_copy);
+        assert_eq!(*seen.lock().unwrap(), Some((1, 0)), "told when the server had it, with no copy yet");
+        // A mail the server refused is never reported as gone.
+        s.server.fail_send(true);
+        let told = std::sync::atomic::AtomicBool::new(false);
+        let gone_out = || told.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(s.pool().send_then(s.account.id, draft("anna@example.be"), gone_out).await.is_err());
+        assert!(!told.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
     #[tokio::test]
     async fn sent_mail_goes_out_and_a_copy_lands_in_sent() {
         let s = setup();

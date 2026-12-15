@@ -241,21 +241,6 @@ impl FlagChange {
         self
     }
 
-    /// Take this change back: the flags it touched go back to what they were in `before`,
-    /// the others stay as they are in `now` (another change may have set them since).
-    pub fn undo(&self, before: Flags, mut now: Flags) -> Flags {
-        if self.seen.is_some() {
-            now.seen = before.seen;
-        }
-        if self.flagged.is_some() {
-            now.flagged = before.flagged;
-        }
-        if self.answered.is_some() {
-            now.answered = before.answered;
-        }
-        now
-    }
-
     fn imap_lists(&self) -> (Vec<&'static str>, Vec<&'static str>) {
         let (mut add, mut remove) = (Vec::new(), Vec::new());
         for (change, name) in [(self.seen, "\\Seen"), (self.flagged, "\\Flagged"), (self.answered, "\\Answered")] {
@@ -629,7 +614,7 @@ pub struct BulkFlagReport {
     pub accounts: Vec<AccountId>,
 }
 
-/// A message whose flags were changed locally: its id, UID and the flags it had before.
+/// A message whose flags were changed locally: its id and UID.
 type Changed = (MessageId, u32);
 
 /// So one command to the server never gets too long.
@@ -1061,6 +1046,18 @@ impl SessionPool {
 
     /// Send a message, keep a copy in Sent, and mark the original as answered.
     pub async fn send(&self, account: AccountId, draft: OutgoingDraft) -> Result<SendReport, EngineError> {
+        self.send_then(account, draft, || {}).await
+    }
+
+    /// [`Self::send`], with `gone_out` called the moment the mail server has taken the
+    /// message. The copy in Sent and the answered mark come after that and can wait for a
+    /// connection that is in use; whoever keeps track of the message must not wait with them.
+    pub async fn send_then(
+        &self,
+        account: AccountId,
+        draft: OutgoingDraft,
+        gone_out: impl FnOnce() + Send,
+    ) -> Result<SendReport, EngineError> {
         let span = info_span!("send", %account, to = draft.to.len(), cc = draft.cc.len(), bcc = draft.bcc.len());
         async {
             let acc = self.store.get_account(account)?;
@@ -1092,6 +1089,7 @@ impl SessionPool {
                 return Err(e);
             }
             info!(bytes = raw.len(), attachments = attachments.len(), "message sent");
+            gone_out();
 
             let provider_saves = matches!(acc.config.provider, Provider::Gmail | Provider::Microsoft);
             let sent_folder = self
