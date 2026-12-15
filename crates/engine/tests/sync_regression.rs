@@ -1093,6 +1093,58 @@ async fn an_older_flag_change_does_not_write_over_a_newer_one_that_is_on_its_way
     assert!(!s.store.message_flags(m.id).unwrap().seen);
 }
 
+/// Review: a look at two folders where one loses its connection was "fine", so that one
+/// was not tried again.
+#[tokio::test]
+async fn a_look_at_some_folders_says_which_ones_lost_their_connection() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Archive", None);
+    s.sync().await;
+    let pool = s.pool();
+    let (trash, archive) = (folder_id(&s, "Trash"), folder_id(&s, "Archive"));
+    s.server.lose_connection_on("Trash", 1);
+    let report = pool.refresh_folders(s.account.id, &[trash, archive], &SyncOptions::default()).await.unwrap();
+    assert_eq!(report.folders, 1, "Archive was read");
+    assert_eq!(report.lost_folders, vec![trash], "Trash is worth another try");
+}
+
+/// Review: two changes on their way and a sync that wrote the server's old flags over
+/// both: each change puts its own flag back when the server has it.
+#[tokio::test]
+async fn two_flag_changes_on_their_way_each_put_their_own_flag_back() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    let pool = s.pool();
+    s.server.slow_open(Some(Duration::from_millis(30)));
+    let read = rustle_engine::FlagChange { seen: Some(true), ..Default::default() };
+    let star = rustle_engine::FlagChange { flagged: Some(true), ..Default::default() };
+    let old_flags_arrive = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        s.store.set_message_flags(m.id, Flags::default()).unwrap();
+    };
+    let (a, b, ()) = tokio::join!(pool.set_flags(m.id, read), pool.set_flags(m.id, star), old_flags_arrive);
+    a.unwrap();
+    b.unwrap();
+    let flags = s.store.message_flags(m.id).unwrap();
+    assert!(flags.seen && flags.flagged, "{flags:?}");
+}
+
+/// Review: renaming a folder that is gone on the server onto a name that exists there
+/// said "renamed" without asking the server.
+#[tokio::test]
+async fn a_rename_asks_the_server_on_the_first_try() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    s.sync().await;
+    let work = folder_id(&s, "Work");
+    s.server.remove_folder("Work");
+    s.server.add_folder("Projects", None);
+    assert!(s.pool().rename_folder(work, "Projects").await.is_err());
+}
+
 /// Review: a folder was removed on the server but the answer got lost. The second try
 /// said "no such folder" although the work was done.
 #[tokio::test]

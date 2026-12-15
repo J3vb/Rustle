@@ -367,6 +367,8 @@ pub struct MailView {
     _quit_sub: Subscription,
     /// Quit was asked for while a web view was still being made: the app stops right after.
     quit_wanted: bool,
+    /// The window the web view sits in, for closing it once the web view is there.
+    web_window: Option<gpui::AnyWindowHandle>,
     /// The app was told to stop from here (tests look at this).
     pub(crate) has_quit: bool,
     /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
@@ -519,6 +521,7 @@ impl MailView {
             _search_sub: search_sub,
             _quit_sub: quit_sub,
             quit_wanted: false,
+            web_window: None,
             has_quit: false,
             search_round: 0,
             pending_focus: None,

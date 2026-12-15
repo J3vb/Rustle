@@ -34,6 +34,9 @@ pub(super) enum Web {
     Closed,
 }
 
+/// How long a window that wants to close waits for a web view that is being made.
+pub(super) const WAIT_FOR_WEB_BEFORE_CLOSING: std::time::Duration = std::time::Duration::from_secs(3);
+
 impl MailView {
     /// Show HTML mail in its original look, with web views made by `maker`.
     /// Without this (or when making one fails) every mail is shown in the clean view.
@@ -64,6 +67,22 @@ impl MailView {
             self.web = Web::Closing;
             self.web_shows = None;
             cx.notify();
+            // Not for ever: a web view that does not come must not keep the window open.
+            let window = self.web_window;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(WAIT_FOR_WEB_BEFORE_CLOSING).await;
+                let Some(window) = window else { return };
+                let _ = window.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |view, cx| {
+                        if matches!(view.web, Web::Closing) {
+                            tracing::warn!("the web view did not come in time, closing without it");
+                            view.web = Web::Closed;
+                            view.close_after_web(window, cx);
+                        }
+                    });
+                });
+            })
+            .detach();
             return false;
         }
         self.let_go_of_web(cx);
@@ -176,6 +195,7 @@ impl MailView {
         let Some(maker) = self.web_maker.clone() else { return };
         let parent = HasWindowHandle::window_handle(window).ok().map(|handle| handle.as_raw());
         self.web = Web::Starting;
+        self.web_window = Some(Window::window_handle(window));
         let (links, clicked) = async_channel::unbounded::<String>();
         cx.spawn_in(window, async move |this, cx| {
             // Making the web view lets window messages through while it waits. That must

@@ -25,35 +25,56 @@ pub struct SessionPool {
     /// Who may use a connection now. With both in use the next one waits its turn instead
     /// of logging in again: a run of quick logins looks like an attack to a mail server.
     turns: std::sync::Mutex<HashMap<AccountId, Arc<tokio::sync::Semaphore>>>,
-    /// Flag changes on their way to the server, counted per mail.
-    flag_changes: std::sync::Mutex<HashMap<MessageId, u32>>,
+    /// Flag changes on their way to the server.
+    flag_changes: std::sync::Mutex<FlagChanges>,
 }
 
-/// Counts a flag change as on its way until it ends, however it ends.
+/// Per mail, the flag changes on their way, each with a number of its own.
+#[derive(Default)]
+struct FlagChanges {
+    next: u64,
+    per_mail: HashMap<MessageId, Vec<(u64, FlagChange)>>,
+}
+
+/// Keeps a flag change listed as on its way until it ends, however it ends.
 struct OnItsWay<'a> {
-    counts: &'a std::sync::Mutex<HashMap<MessageId, u32>>,
+    all: &'a std::sync::Mutex<FlagChanges>,
+    number: u64,
     messages: Vec<MessageId>,
 }
 
 impl OnItsWay<'_> {
-    /// No other change for this mail is on its way: what is stored now can be trusted to
-    /// hold nothing newer than this change.
-    fn is_the_only_one_for(&self, message: MessageId) -> bool {
-        self.counts.lock().unwrap().get(&message).copied().unwrap_or(0) <= 1
+    /// The part of `change` that no other change on its way for this mail sets too. That
+    /// other one is newer or still coming: what is stored for its flags is left alone.
+    fn mine_alone(&self, message: MessageId, mut change: FlagChange) -> FlagChange {
+        let all = self.all.lock().unwrap();
+        for (number, other) in all.per_mail.get(&message).map(Vec::as_slice).unwrap_or_default() {
+            if *number != self.number {
+                change = change.without(other);
+            }
+        }
+        change
+    }
+
+    /// These mails are done: their change is no longer on its way.
+    fn done(&mut self, messages: &[MessageId]) {
+        let mut all = self.all.lock().unwrap();
+        for message in messages {
+            if let Some(list) = all.per_mail.get_mut(message) {
+                list.retain(|(number, _)| *number != self.number);
+                if list.is_empty() {
+                    all.per_mail.remove(message);
+                }
+            }
+        }
+        self.messages.retain(|m| !messages.contains(m));
     }
 }
 
 impl Drop for OnItsWay<'_> {
     fn drop(&mut self) {
-        let mut counts = self.counts.lock().unwrap();
-        for message in &self.messages {
-            if let Some(count) = counts.get_mut(message) {
-                *count -= 1;
-                if *count == 0 {
-                    counts.remove(message);
-                }
-            }
-        }
+        let left = std::mem::take(&mut self.messages);
+        self.done(&left);
     }
 }
 
@@ -118,6 +139,20 @@ impl FlagChange {
         f
     }
 
+    /// This change without the flags that `other` sets too.
+    fn without(mut self, other: &FlagChange) -> FlagChange {
+        if other.seen.is_some() {
+            self.seen = None;
+        }
+        if other.flagged.is_some() {
+            self.flagged = None;
+        }
+        if other.answered.is_some() {
+            self.answered = None;
+        }
+        self
+    }
+
     /// Take this change back: the flags it touched go back to what they were in `before`,
     /// the others stay as they are in `now` (another change may have set them since).
     pub fn undo(&self, before: Flags, mut now: Flags) -> Flags {
@@ -158,12 +193,14 @@ impl SessionPool {
         }
     }
 
-    fn flag_change_on_its_way(&self, messages: Vec<MessageId>) -> OnItsWay<'_> {
-        let mut counts = self.flag_changes.lock().unwrap();
+    fn flag_change_on_its_way(&self, messages: Vec<MessageId>, change: FlagChange) -> OnItsWay<'_> {
+        let mut all = self.flag_changes.lock().unwrap();
+        all.next += 1;
+        let number = all.next;
         for message in &messages {
-            *counts.entry(*message).or_default() += 1;
+            all.per_mail.entry(*message).or_default().push((number, change));
         }
-        OnItsWay { counts: &self.flag_changes, messages }
+        OnItsWay { all: &self.flag_changes, number, messages }
     }
 
     /// A connection for this account: one from the pool, or a new login.
@@ -272,9 +309,12 @@ impl SessionPool {
             Err(e) if e.is_auth() => return Err(e),
             Err(e) => e,
         };
-        // The server said no, or something went wrong here: the connection is still good.
-        if !error.connection_lost() && session.is_alive().await {
-            self.checkin(account, session, taken_at, strikes + 1).await;
+        // Something went wrong here (the store, a folder that changed): the connection has
+        // nothing to do with it. Or the server said no: then the connection is asked whether
+        // it is still there, and the no counts against it.
+        let server_said_no = matches!(error, EngineError::Server(_));
+        if !error.connection_lost() && (!server_said_no || session.is_alive().await) {
+            self.checkin(account, session, taken_at, strikes + u8::from(server_said_no)).await;
             return Err(error);
         }
         drop(session);
@@ -327,6 +367,9 @@ impl SessionPool {
                     Err(e) if e.is_auth() => return Err(e),
                     Err(e) => {
                         warn!(folder_id = folder.0, error = %e, "folder refresh failed");
+                        if e.connection_lost() {
+                            report.lost_folders.push(*folder);
+                        }
                         report.folder_errors.push((format!("folder {}", folder.0), e.to_string()));
                         first_error.get_or_insert(e);
                     }
@@ -404,7 +447,7 @@ impl SessionPool {
         if after == before {
             return Ok(after);
         }
-        let on_its_way = self.flag_change_on_its_way(vec![message]);
+        let on_its_way = self.flag_change_on_its_way(vec![message], change);
         self.store.set_message_flags(message, after)?;
         let loc = self.store.message_location(message)?;
         let span = info_span!("set_flags", message_id = message.0, folder = %loc.folder_path, uid = loc.uid);
@@ -424,16 +467,15 @@ impl SessionPool {
         match result {
             Ok(()) => {
                 // A sync that ran while this waited for a connection may have written the
-                // server's old flags over the change. The server has it now: write it again.
-                // Not with another change for this mail on its way: that one is newer, and
-                // what is stored is its doing. (A mail that is gone here needs no flags.)
+                // server's old flags over the change. The server has it now: write it again,
+                // but not a flag that another change on its way sets too (that one is newer
+                // or still coming). A mail that is gone here needs no flags.
                 let after = match self.store.message_flags(message) {
-                    Ok(now) if on_its_way.is_the_only_one_for(message) => {
-                        let now = change.apply(now);
+                    Ok(now) => {
+                        let now = on_its_way.mine_alone(message, change).apply(now);
                         self.store.set_message_flags(message, now)?;
                         now
                     }
-                    Ok(now) => now,
                     Err(_) => after,
                 };
                 let gmail_like = self.store.list_folders(loc.account)?.iter().any(|f| f.role == Some(FolderRole::All));
@@ -473,6 +515,8 @@ impl SessionPool {
     /// server with one command per folder. A folder the server refuses is undone locally.
     pub async fn set_flags_many(&self, messages: &[MessageId], change: FlagChange) -> BulkFlagReport {
         let mut report = BulkFlagReport::default();
+        // Listed before anything is written here, and taken off per folder when it is done.
+        let mut on_its_way = self.flag_change_on_its_way(messages.to_vec(), change);
         let mut groups: Vec<(MessageLocation, Vec<Changed>)> = Vec::new();
         for id in messages {
             let (before, loc) = match (self.store.message_flags(*id), self.store.message_location(*id)) {
@@ -494,8 +538,6 @@ impl SessionPool {
                 None => groups.push((loc, vec![entry])),
             }
         }
-        let on_its_way =
-            self.flag_change_on_its_way(groups.iter().flat_map(|(_, list)| list.iter().map(|c| c.0)).collect());
         let (add, remove) = change.imap_lists();
         let span = info_span!("set_flags_many", count = messages.len(), folders = groups.len());
         async {
@@ -518,15 +560,15 @@ impl SessionPool {
                 if !report.accounts.contains(&loc.account) {
                     report.accounts.push(loc.account);
                 }
+                let ids: Vec<MessageId> = list.iter().map(|c| c.0).collect();
                 match result {
                     Ok(()) => {
                         report.changed += list.len();
                         // As for one mail: the change goes on what is stored now.
                         for (id, _, _) in &list {
-                            if let Ok(now) = self.store.message_flags(*id)
-                                && on_its_way.is_the_only_one_for(*id)
-                            {
-                                let _ = self.store.set_message_flags(*id, change.apply(now));
+                            if let Ok(now) = self.store.message_flags(*id) {
+                                let mine = on_its_way.mine_alone(*id, change);
+                                let _ = self.store.set_message_flags(*id, mine.apply(now));
                             }
                         }
                         let gmail_like = self
@@ -550,6 +592,7 @@ impl SessionPool {
                         report.error.get_or_insert(e);
                     }
                 }
+                on_its_way.done(&ids);
             }
         }
         .instrument(span)
@@ -728,13 +771,16 @@ impl SessionPool {
                 .iter()
                 .find(|i| i.role == Some(FolderRole::Inbox))
                 .map_or_else(|| "INBOX".to_string(), |i| i.path.clone());
+            let tried = Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.run_alone(f.account_id, |s| {
-                let (from, to, inbox) = (f.path.clone(), path.clone(), inbox.clone());
+                let (from, to, inbox, tried) = (f.path.clone(), path.clone(), inbox.clone(), tried.clone());
                 Box::pin(async move {
                     // A second try after a lost connection: the first may have got through.
-                    let there = s.list_folders().await?;
-                    if !there.iter().any(|f| f.path == from) && there.iter().any(|f| f.path == to) {
-                        return Ok(());
+                    if tried.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let there = s.list_folders().await?;
+                        if !there.iter().any(|f| f.path == from) && there.iter().any(|f| f.path == to) {
+                            return Ok(());
+                        }
                     }
                     // Servers refuse to rename the folder a connection has open.
                     s.examine(&inbox).await?;
@@ -780,14 +826,17 @@ impl SessionPool {
         async {
             // A second try on a new connection finds the mail already moved: the first count stands.
             let moved = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let tried = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let messages = self
                 .run_alone(f.account_id, |s| {
-                    let (path, inbox, moved) = (f.path.clone(), inbox.clone(), moved.clone());
+                    let (path, inbox, moved, tried) = (f.path.clone(), inbox.clone(), moved.clone(), tried.clone());
                     let trash = trash.map(|t| t.path.clone());
                     let selectable = f.selectable;
                     Box::pin(async move {
                         // A second try after a lost connection: the first may have got through.
-                        if !s.list_folders().await?.iter().any(|f| f.path == path) {
+                        if tried.swap(true, std::sync::atomic::Ordering::SeqCst)
+                            && !s.list_folders().await?.iter().any(|f| f.path == path)
+                        {
                             return Ok(moved.load(std::sync::atomic::Ordering::SeqCst));
                         }
                         let mut count = 0;

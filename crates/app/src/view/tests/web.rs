@@ -205,6 +205,23 @@ fn a_window_that_closes_while_its_web_view_is_made_waits_for_it(cx: &mut TestApp
     assert!(cx.windows().is_empty(), "then the window closed by itself");
 }
 
+/// Review: a web view that never comes (a broken WebView2) must not keep the window open
+/// for ever. After a few seconds the window closes without it.
+#[gpui::test]
+fn a_window_does_not_wait_for_ever_for_a_web_view_that_does_not_come(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail_and_trash());
+    view.update_in(cx, |v, window, _| {
+        v.web = super::super::web::Web::Starting;
+        v.web_window = Some(window.window_handle());
+    });
+    assert!(!view.update(cx, |v, cx| v.ready_to_close(cx)));
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1, "still waiting");
+    cx.executor().advance_clock(super::super::web::WAIT_FOR_WEB_BEFORE_CLOSING + Duration::from_millis(100));
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty(), "closed without the web view");
+}
+
 /// Review: Ctrl+Q while a web view is being made. The app waits that fraction of a second,
 /// in the main window and in a one-mail window, and stops when every web view is gone.
 #[gpui::test]

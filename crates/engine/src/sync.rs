@@ -53,6 +53,8 @@ pub struct SyncReport {
     pub flag_changes: usize,
     pub removed_messages: usize,
     pub folder_errors: Vec<(String, String)>,
+    /// Folders of a look at some folders that lost their connection: worth another try.
+    pub lost_folders: Vec<rustle_domain::FolderId>,
     pub duration: Duration,
     /// Unread mail that arrived in an Inbox since its last sync. Empty on a folder's first sync.
     pub new_mail: Vec<NewMail>,
@@ -69,6 +71,7 @@ impl SyncReport {
         self.removed_messages += r.removed_messages;
         self.new_mail.extend(r.new_mail);
         self.folder_errors.extend(r.folder_errors);
+        self.lost_folders.extend(r.lost_folders);
     }
 
     fn add_folder(&mut self, folder: &rustle_domain::Folder, r: SyncReport) {
@@ -278,8 +281,9 @@ async fn sync_folders(
         };
         warn!(folder = %rf.path, %error, "folder sync failed, skipping");
         report.folder_errors.push((rf.path.clone(), error.to_string()));
-        // A line can break without saying so: ask before going on with it.
-        if !error.connection_lost() && session.is_alive().await {
+        // Is the connection gone? A line can break without saying so, and a server can say
+        // BAD to one folder on a connection that is fine: ask, whatever the error was.
+        if session.is_alive().await {
             lost_in_a_row = 0;
             continue;
         }
@@ -295,8 +299,11 @@ async fn sync_folders(
             );
             break;
         }
-        let credentials = creds.credentials(account).await?;
-        match backend.connect(account, &credentials).await {
+        let fresh = match creds.credentials(account).await {
+            Ok(credentials) => backend.connect(account, &credentials).await,
+            Err(e) => Err(e.into()),
+        };
+        match fresh {
             Ok(fresh) => {
                 debug!("connected again for the other folders");
                 *session = fresh;

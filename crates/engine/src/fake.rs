@@ -805,6 +805,8 @@ impl MailSession for FakeSession {
         }
         if let Some((_, left)) = st.lose_on.iter_mut().find(|(on, left)| on == path && *left > 0) {
             *left -= 1;
+            // This connection is gone for good, as a real one would be.
+            self.generation = u32::MAX;
             return Err(EngineError::Lost("simulated: connection cut off".into()));
         }
         if st.fail_folder.as_deref() == Some(path) {

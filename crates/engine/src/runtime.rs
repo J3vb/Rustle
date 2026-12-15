@@ -842,18 +842,26 @@ impl Engine {
                 }
             }
             // A single folder that failed is logged where it happened.
-            let failed = self.pool.refresh_folders(account, &folders, &self.cfg.sync_options).await.err();
+            let looked = self.pool.refresh_folders(account, &folders, &self.cfg.sync_options).await;
             drop(turn);
             let _ = self.events.send(Event::FoldersRefreshed { account }).await;
-            match failed {
-                // Several deletes may count on this one look: with the connection gone, it
-                // is tried once more a little later. Quietly; the next sync shows it anyway.
-                Some(e) if first_try && e.connection_lost() => {
-                    warn!(%account, error = %e, "folder refresh failed, trying once more");
-                    self.spawn_refresh_try(account, folders, false);
+            // Several deletes may count on this one look: the folders that lost their
+            // connection are tried once more a little later. Quietly; the next sync shows
+            // them anyway.
+            let again = match looked {
+                Ok(report) => report.lost_folders,
+                Err(e) if e.connection_lost() => {
+                    warn!(%account, error = %e, "folder refresh failed");
+                    folders
                 }
-                Some(e) => warn!(%account, error = %e, "folder refresh failed, the next sync will show it"),
-                None => {}
+                Err(e) => {
+                    warn!(%account, error = %e, "folder refresh failed, the next sync will show it");
+                    Vec::new()
+                }
+            };
+            if first_try && !again.is_empty() {
+                debug!(%account, count = again.len(), "trying the look at these folders once more");
+                self.spawn_refresh_try(account, again, false);
             }
         });
     }
