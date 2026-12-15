@@ -36,11 +36,14 @@ pub struct SyncOptions {
     pub initial_window: usize,
     /// Skip folders the server reports as unchanged. Off: every sync looks at every message.
     pub skip_unchanged: bool,
+    /// For this many seconds a flag changed here wins over the flags a sync reads
+    /// from the server (the change may still be on its way there).
+    pub local_flags_seconds: i64,
 }
 
 impl Default for SyncOptions {
     fn default() -> Self {
-        Self { initial_window: 2000, skip_unchanged: true }
+        Self { initial_window: 2000, skip_unchanged: true, local_flags_seconds: rustle_storage::LOCAL_FLAGS_WIN }
     }
 }
 
@@ -288,11 +291,14 @@ pub(crate) async fn sync_folder(
         if status.highest_modseq.is_none() {
             // No mail came or went, but this server cannot say whether flags
             // changed. Ask which mail is unread and which is flagged.
-            let read_at = unix_now();
+            let keep_after = unix_now() - opts.local_flags_seconds;
             let unseen = session.search_uids("UNSEEN").await?;
             let flagged = session.search_uids("FLAGGED").await?;
-            report.flag_changes = store.apply_unseen_and_flagged(folder, &unseen, &flagged, read_at)?;
-            if report.flag_changes > 0 {
+            report.flag_changes = store.apply_unseen_and_flagged(folder, &unseen, &flagged, keep_after)?;
+            if store.flags_changed_here_after(folder, keep_after)? {
+                // A flag kept from a change made here: the next sync must look again.
+                store.set_sync_mark(folder, None)?;
+            } else if report.flag_changes > 0 {
                 store.set_sync_mark(folder, mark.as_deref())?;
             }
         }
@@ -352,14 +358,17 @@ pub(crate) async fn sync_folder(
     }
 
     let existing: Vec<u32> = local_uids.iter().copied().filter(|u| server_set.contains(u)).collect();
+    let mut kept_here = false;
     if !existing.is_empty() {
-        let read_at = unix_now();
+        let keep_after = unix_now() - opts.local_flags_seconds;
         let flags = session.fetch_flags(&existing).await?;
-        report.flag_changes = store.update_flags(folder, &flags, read_at)?;
+        report.flag_changes = store.update_flags(folder, &flags, keep_after)?;
+        kept_here = store.flags_changed_here_after(folder, keep_after)?;
     }
 
-    // Written last: the mail rows changed above cleared the old mark.
-    store.set_sync_mark(folder, mark.as_deref())?;
+    // Written last: the mail rows changed above cleared the old mark. When a flag
+    // changed here was kept over the server's, no mark: the next sync looks again.
+    store.set_sync_mark(folder, if kept_here { None } else { mark.as_deref() })?;
     store.mark_folder_synced(folder)?;
     debug!(
         server = server_uids.len(),

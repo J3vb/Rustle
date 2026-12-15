@@ -71,6 +71,10 @@ impl RemoteFolderStatus {
     }
 }
 
+/// The biggest mail Rustle downloads and opens (100 MB). A broken or hostile
+/// server could otherwise send hundreds of MB that are then unpacked to show it.
+pub const MAX_MESSAGE: u32 = 100 * 1_048_576;
+
 pub struct ImapConnection {
     session: async_imap::Session<IdleTimeout<MaybeTls>>,
     host: String,
@@ -322,10 +326,12 @@ impl ImapConnection {
     }
 
     /// The full source of one message in the selected folder, without marking it read.
+    /// At most [`MAX_MESSAGE`] + 1 bytes are asked for, whatever size the server
+    /// claimed, so a longer answer shows as too big instead of filling the memory.
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, ProtocolError> {
-        let fetches: Vec<Fetch> =
-            self.session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").await?.try_collect().await?;
+        let query = format!("(UID BODY.PEEK[]<0.{}>)", u64::from(MAX_MESSAGE) + 1);
+        let fetches: Vec<Fetch> = self.session.uid_fetch(uid.to_string(), &query).await?.try_collect().await?;
         let raw = fetches.iter().find(|f| f.uid == Some(uid)).and_then(|f| f.body()).map(<[u8]>::to_vec);
         debug!(bytes = raw.as_ref().map(Vec::len), "message source fetched");
         Ok(raw)

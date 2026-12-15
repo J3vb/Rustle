@@ -800,6 +800,30 @@ async fn a_change_made_here_makes_the_next_sync_look_again() {
     // For a short while a flag set here wins over the server: the change may still
     // be on its way there (see a_flag_set_here_is_not_flipped_back_by_a_sync_that_read_the_old_flags).
     assert_eq!((r.flag_changes, s.inbox().unread), (0, 0));
+
+    // That while over (here: no while at all), the server's flags count again. The
+    // sync before must not have marked INBOX as seen, or it would be skipped now.
+    let later = SyncOptions { local_flags_seconds: 0, ..Default::default() };
+    let r = s.sync_with(&later).await;
+    assert_eq!((r.unchanged_folders, r.flag_changes, s.inbox().unread), (1, 1, 1), "the server's unread counts");
+    assert_eq!(s.sync().await.unchanged_folders, 2, "and then INBOX is skipped again");
+}
+
+/// Review finding: a flag kept from a change made here must not leave the folder
+/// marked as seen, also on servers that cannot report flag changes (no CONDSTORE).
+#[tokio::test]
+async fn a_kept_local_flag_is_looked_at_again_without_condstore() {
+    let s = setup();
+    s.server.without_modseq(true);
+    s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    s.sync().await;
+    let id = s.first_inbox_message().id;
+    s.store.set_message_flags(id, Flags { seen: true, ..Default::default() }).unwrap();
+    s.sync().await;
+    assert_eq!(s.inbox().unread, 0, "kept for a short while");
+    let later = SyncOptions { local_flags_seconds: 0, ..Default::default() };
+    s.sync_with(&later).await;
+    assert_eq!(s.inbox().unread, 1, "then the server's unread counts");
 }
 
 #[tokio::test]

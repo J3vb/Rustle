@@ -552,9 +552,7 @@ pub struct SendReport {
 
 /// Most providers (Gmail, Outlook, Telenet) refuse mail over about 25 MB, and
 /// attachments grow by a third when encoded, so stop well before that.
-/// The biggest mail Rustle downloads and opens. A broken or hostile server could
-/// otherwise send hundreds of MB that are then unpacked to show the mail.
-pub const MAX_MESSAGE: u32 = 100 * 1_048_576;
+pub use rustle_protocol::imap::MAX_MESSAGE;
 
 fn too_big(bytes: usize) -> EngineError {
     EngineError::Server(format!(
@@ -761,7 +759,7 @@ impl SessionPool {
                     })
                 })
                 .await?;
-                info!(from = %loc.folder_path, count = uids.len(), "messages relocated");
+                info!(from = %folder_label(&loc.folder_path), count = uids.len(), "messages relocated");
             }
             Ok(account)
         }

@@ -758,11 +758,16 @@ impl MailState {
     pub fn select_next_unread(&mut self) -> Option<usize> {
         let n = self.messages.len();
         let start = self.selected_message.map_or(0, |i| i + 1).min(n);
-        let found =
-            (start..n).chain(0..start).find(|&i| !self.messages[i].flags.seen && Some(i) != self.selected_message)?;
+        let found = (start..n).chain(0..start).find(|&i| Some(i) != self.selected_message && self.has_unread(i))?;
         self.clear_marks();
         self.select_message(found);
         Some(found)
+    }
+
+    /// Row `i` is unread, or stands for a closed conversation with unread mail in it.
+    fn has_unread(&self, i: usize) -> bool {
+        let m = &self.messages[i];
+        !m.flags.seen || self.folded.get(&m.id).is_some_and(|rest| rest.iter().any(|r| !r.flags.seen))
     }
 
     pub fn select_first(&mut self) -> Option<usize> {
@@ -3145,6 +3150,24 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
 
     fn subjects(s: &MailState) -> Vec<(&str, i64)> {
         s.messages.iter().map(|m| (m.subject.as_str(), m.date)).collect()
+    }
+
+    /// Review finding: N also finds unread mail folded inside a closed conversation.
+    #[test]
+    fn n_finds_unread_mail_inside_a_closed_conversation() {
+        let (store, _, _) = store_with_conversation();
+        let mut s = MailState::new(store);
+        for m in s.messages.iter_mut() {
+            m.flags.seen = true;
+        }
+        for rest in s.folded.values_mut() {
+            for m in rest.iter_mut() {
+                m.flags.seen = m.subject != "Plan";
+            }
+        }
+        s.select_message(2);
+        assert_eq!(s.select_next_unread(), Some(0), "the conversation row stands for its unread older mail");
+        assert_eq!(s.select_next_unread(), None, "nothing else is unread");
     }
 
     /// Review: "Conversation view. Today: every mail is its own row."

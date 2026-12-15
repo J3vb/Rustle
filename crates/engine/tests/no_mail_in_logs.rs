@@ -93,6 +93,12 @@ fn mail_content_never_reaches_the_logs() {
         replying_to: Some(message),
         ..Default::default()
     };
+    // Mail moved out of a folder the user made: the log says where it came from.
+    let own = store.list_folders(id).unwrap().into_iter().find(|f| f.path == OWN_FOLDER).unwrap();
+    let other = store.list_messages(own.id, 10, 0).unwrap()[0].id;
+    handle.send(Command::Move { messages: vec![other], to: inbox.id });
+    wait_for(&handle, "mail moved", |e| matches!(e, Event::Relocated { .. }));
+
     handle.send(Command::Send { account: id, draft, source: None });
     wait_for(&handle, "message sent", |e| matches!(e, Event::MessageSent { .. }));
     assert_eq!(server.sent().len(), 1);

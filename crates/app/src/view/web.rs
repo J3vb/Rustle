@@ -86,6 +86,8 @@ impl MailView {
             || self.compose.is_some()
             || self.show_drafts
             || self.show_outbox
+            || self.keys_open
+            || self.notices_open
             || self.screen != Screen::Mail
             || self.state.selected().map(|m| m.id) != Some(id)
     }

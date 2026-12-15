@@ -362,10 +362,14 @@ fn flags_changed_here_win_over_a_sync_for_a_short_while() {
     store.set_message_flags(id, Flags { flagged: true, ..Default::default() }).unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let server = Flags::default();
-    assert_eq!(store.update_flags(inbox, &[(1, server)], now).unwrap(), 0, "read just after the change");
-    assert_eq!(store.apply_unseen_and_flagged(inbox, &[1], &[], now).unwrap(), 0);
+    assert_eq!(
+        store.update_flags(inbox, &[(1, server)], now - LOCAL_FLAGS_WIN).unwrap(),
+        0,
+        "read just after the change"
+    );
+    assert_eq!(store.apply_unseen_and_flagged(inbox, &[1], &[], now - LOCAL_FLAGS_WIN).unwrap(), 0);
     assert!(store.message_flags(id).unwrap().flagged);
-    assert_eq!(store.update_flags(inbox, &[(1, server)], now + LOCAL_FLAGS_WIN + 2).unwrap(), 1, "read later");
+    assert_eq!(store.update_flags(inbox, &[(1, server)], now + 2).unwrap(), 1, "read later");
     assert!(!store.message_flags(id).unwrap().flagged);
 }
 

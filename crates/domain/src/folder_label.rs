@@ -1,9 +1,14 @@
 //! Folder names in logs. A name you made yourself can be private ("Lawyer",
 //! "Health"), so only the standard names of mail folders are written out; every
-//! other part becomes a short code. The same name always gets the same code, so a
-//! log still shows which lines are about one folder.
+//! other part becomes a short code. While Rustle runs the same name gets the same
+//! code, so a log still shows which lines are about one folder. The code is mixed
+//! with a random key made at each start, so a list of guessed names cannot be
+//! checked against a log.
 
 use std::borrow::Cow;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::sync::OnceLock;
 
 /// Parts of folder paths that every mailbox has, in lower case.
 const STANDARD: &[&str] = &[
@@ -51,14 +56,11 @@ fn is_standard(part: &str) -> bool {
     STANDARD.contains(&part.to_lowercase().as_str())
 }
 
-/// FNV-1a, folded to 16 bits: short, the same on every PC and in every version.
+/// A keyed hash (SipHash with this run's random key), folded to 16 bits.
 fn code(part: &str) -> u16 {
-    let mut h: u32 = 0x811c_9dc5;
-    for b in part.bytes() {
-        h ^= u32::from(b);
-        h = h.wrapping_mul(0x0100_0193);
-    }
-    ((h >> 16) ^ (h & 0xffff)) as u16
+    static KEY: OnceLock<RandomState> = OnceLock::new();
+    let h = KEY.get_or_init(RandomState::new).hash_one(part);
+    (h ^ (h >> 16) ^ (h >> 32) ^ (h >> 48)) as u16
 }
 
 #[cfg(test)]
@@ -73,7 +75,9 @@ mod tests {
         let lawyer = folder_label("INBOX/Lawyer");
         assert!(lawyer.starts_with("INBOX/#") && !lawyer.contains("Lawyer"), "{lawyer}");
         assert_eq!(folder_label("INBOX/Lawyer"), lawyer, "the same name, the same code");
-        assert_ne!(folder_label("INBOX/Doctor"), lawyer);
+        let codes: std::collections::HashSet<_> =
+            ["Doctor", "Bank", "School", "Lawyer", "Family"].iter().map(|p| code(p)).collect();
+        assert!(codes.len() > 1, "other names, other codes");
         assert!(!folder_label("Private.Stuff").contains("Stuff"));
     }
 }
