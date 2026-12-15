@@ -97,7 +97,8 @@ pub async fn on_new_mail(
     let mail: Vec<MessageSummary> =
         new.iter().filter_map(|n| store.message_summary(n.message).ok().flatten()).collect();
     let report = run(store, pool, account, &mail).await;
-    let keep = new.into_iter().filter(|n| !report.moved.contains(&n.message) && !report.read.contains(&n.message)).collect();
+    let keep =
+        new.into_iter().filter(|n| !report.moved.contains(&n.message) && !report.read.contains(&n.message)).collect();
     (keep, report)
 }
 
