@@ -69,9 +69,6 @@ pub fn scan(bytes: &[u8], name: &str) -> Verdict {
         }
         other => other,
     };
-    if cfg!(windows) {
-        SCANNER_MISSING.store(matches!(verdict, Verdict::NotScanned(_)), Ordering::Relaxed);
-    }
     match &verdict {
         Verdict::Flagged { by } => warn!(by, bytes = bytes.len(), "attachment flagged as dangerous"),
         // On Windows a check that does not run is a problem worth seeing in the log.
@@ -82,42 +79,42 @@ pub fn scan(bytes: &[u8], name: &str) -> Verdict {
     verdict
 }
 
-/// Set when the last check on Windows found no virus scanner that answered.
-static SCANNER_MISSING: AtomicBool = AtomicBool::new(false);
-
-/// A note for the screen when files are not being checked, because no virus
-/// scanner answered on this Windows PC (none installed that works with AMSI, or
-/// it is turned off). Empty when the check works.
-pub fn not_checked_note() -> &'static str {
-    if SCANNER_MISSING.load(Ordering::Relaxed) { " Not checked for viruses: no virus scanner answered." } else { "" }
+/// A note for the screen when a file was not checked, because no virus scanner
+/// answered on this Windows PC (none that works with AMSI, it is turned off, or
+/// it gave an error). Such a file is still allowed, as in other mail programs;
+/// the note says so. Empty when the file was checked.
+pub fn not_checked_note(checked: bool) -> &'static str {
+    if cfg!(windows) && !checked { " Not checked for viruses: no virus scanner answered." } else { "" }
 }
 
 /// Check, and turn a flagged result into an error that says what happened.
-pub fn refuse_if_flagged(bytes: &[u8], name: &str) -> Result<(), Flagged> {
+/// Ok(true) when a scanner looked, Ok(false) when none could.
+pub fn refuse_if_flagged(bytes: &[u8], name: &str) -> Result<bool, Flagged> {
     match scan(bytes, name) {
         Verdict::Flagged { by } => Err(Flagged { name: crate::attachments::display_name(name), by }),
-        _ => Ok(()),
+        Verdict::Clean => Ok(true),
+        Verdict::NotScanned(_) => Ok(false),
     }
 }
 
 /// Check one attachment before it is saved or opened. When it is a mail itself
 /// (an attached `.eml`), each file inside it is checked too, because a scanner
 /// may not look inside a mail.
-pub fn refuse_attachment(bytes: &[u8], name: &str) -> Result<(), Flagged> {
+pub fn refuse_attachment(bytes: &[u8], name: &str) -> Result<bool, Flagged> {
     refuse_nested(bytes, name, 0)
 }
 
 /// How deep mails inside mails are unpacked.
 const MAX_DEPTH: usize = 4;
 
-fn refuse_nested(bytes: &[u8], name: &str, depth: usize) -> Result<(), Flagged> {
-    refuse_if_flagged(bytes, name)?;
+fn refuse_nested(bytes: &[u8], name: &str, depth: usize) -> Result<bool, Flagged> {
+    let mut checked = refuse_if_flagged(bytes, name)?;
     if depth < MAX_DEPTH && is_a_mail(bytes, name) {
         for (inner, part) in rustle_protocol::mime::every_file_part(bytes) {
-            refuse_nested(&part, &inner, depth + 1)?;
+            checked &= refuse_nested(&part, &inner, depth + 1)?;
         }
     }
-    Ok(())
+    Ok(checked)
 }
 
 /// A `.eml` name, or a header block that starts the file: only `Name: value`
@@ -130,7 +127,12 @@ fn is_a_mail(bytes: &[u8], name: &str) -> bool {
         return true;
     }
     // Long Received and signature chains can take many kilobytes.
-    let head = &bytes[..bytes.len().min(1_048_576)];
+    let mut head = &bytes[..bytes.len().min(1_048_576)];
+    // A mailbox file starts with a "From sender date" line before the headers.
+    if head.starts_with(b"From ") {
+        let Some(end) = head.iter().position(|b| *b == b'\n') else { return false };
+        head = &head[end + 1..];
+    }
     let mut known = false;
     for (n, line) in head.split(|b| *b == b'\n').enumerate() {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -153,8 +155,9 @@ fn is_a_mail(bytes: &[u8], name: &str) -> bool {
     false
 }
 
-/// [`refuse_attachment`] with a time limit; gives the bytes back when they may be used.
-pub fn attachment_in_time(bytes: Vec<u8>, name: String) -> anyhow::Result<Vec<u8>> {
+/// [`refuse_attachment`] with a time limit; gives the bytes back when they may be
+/// used, and whether a scanner looked at them.
+pub fn attachment_in_time(bytes: Vec<u8>, name: String) -> anyhow::Result<(Vec<u8>, bool)> {
     let (bytes, verdict) = in_time(
         move || {
             let verdict = refuse_attachment(&bytes, &name);
@@ -164,12 +167,12 @@ pub fn attachment_in_time(bytes: Vec<u8>, name: String) -> anyhow::Result<Vec<u8
         None,
     )
     .map_err(|e| anyhow::anyhow!("{e}. Rustle did not save or open it."))?;
-    verdict?;
-    Ok(bytes)
+    let checked = verdict?;
+    Ok((bytes, checked))
 }
 
 /// [`refuse_if_any_attachment_flagged`] with a time limit, for a whole mail.
-pub fn whole_mail_in_time(raw: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+pub fn whole_mail_in_time(raw: Vec<u8>) -> anyhow::Result<(Vec<u8>, bool)> {
     let (raw, verdict) = in_time(
         move || {
             let verdict = refuse_if_any_attachment_flagged(&raw);
@@ -179,8 +182,8 @@ pub fn whole_mail_in_time(raw: Vec<u8>) -> anyhow::Result<Vec<u8>> {
         None,
     )
     .map_err(|e| anyhow::anyhow!("{e}. Rustle did not save the mail."))?;
-    verdict?;
-    Ok(raw)
+    let checked = verdict?;
+    Ok((raw, checked))
 }
 
 /// Run blocking work (a save with its virus check) on a thread of its own, so a
@@ -272,13 +275,13 @@ pub fn in_time<T: Send + 'static>(
 
 /// Check every file part of a whole mail (attachments, inline pictures, files in
 /// forwarded mails), and the mail as a whole, before the mail is written to disk.
-pub fn refuse_if_any_attachment_flagged(raw: &[u8]) -> Result<(), Flagged> {
-    refuse_if_flagged(raw, "mail.eml")?;
+pub fn refuse_if_any_attachment_flagged(raw: &[u8]) -> Result<bool, Flagged> {
+    let mut checked = refuse_if_flagged(raw, "mail.eml")?;
     // A part that is itself a mail (sent as plain bytes) is unpacked too.
     for (name, bytes) in rustle_protocol::mime::every_file_part(raw) {
-        refuse_nested(&bytes, &name, 1)?;
+        checked &= refuse_nested(&bytes, &name, 1)?;
     }
-    Ok(())
+    Ok(checked)
 }
 
 #[cfg(windows)]
@@ -461,6 +464,9 @@ pub mod tests {
         assert!(!is_a_mail(b"PK\x03\x04 zip data", "a.zip"));
         assert!(!is_a_mail(b"INFO: started\nWARN: slow\n\nrest", "server.log"), "no header every mail has");
         assert!(!is_a_mail(b"From: a@b.c\nno colon here\n\n", "note.txt"));
+        assert!(is_a_mail(b"From a@b.c Mon Jan  1 00:00:00 2024\nFrom: a@b.c\nSubject: x\n\nbody", "archive"), "mbox");
+        assert!(!not_checked_note(true).contains("Not checked"));
+        assert_eq!(not_checked_note(false).is_empty(), cfg!(not(windows)));
     }
 
     /// Review finding: a mail sent as plain bytes inside a mail was not unpacked
@@ -524,7 +530,7 @@ pub mod tests {
 
     #[test]
     fn a_clean_attachment_comes_back_after_its_check() {
-        assert_eq!(attachment_in_time(b"hello".to_vec(), "a.txt".into()).unwrap(), b"hello");
+        assert_eq!(attachment_in_time(b"hello".to_vec(), "a.txt".into()).unwrap().0, b"hello");
         assert!(attachment_in_time(eicar(), "a.txt".into()).unwrap_err().downcast_ref::<Flagged>().is_some());
     }
 

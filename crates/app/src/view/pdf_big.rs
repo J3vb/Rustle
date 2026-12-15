@@ -94,7 +94,7 @@ impl MailView {
 
     pub(super) fn render_pdf_big(&self, window_w: f32, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let big = self.pdf_big?;
-        let PdfView::Ready { pages, total } = self.pdfs.get(&(big.message, big.attachment))? else { return None };
+        let PdfView::Ready { pages, total, .. } = self.pdfs.get(&(big.message, big.attachment))? else { return None };
         let page = pages.get(big.page)?;
         let BodyView::Ready(id, body) = &self.state.body else { return None };
         let att = body.attachments.iter().find(|a| a.index == big.attachment)?.clone();

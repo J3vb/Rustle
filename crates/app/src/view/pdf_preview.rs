@@ -15,6 +15,8 @@ pub(super) enum PdfView {
     Ready {
         pages: Vec<PdfShown>,
         total: usize,
+        /// False when no virus scanner could look at it (Windows shows a note).
+        checked: bool,
     },
     Failed(String),
     /// The virus check says the file is dangerous; `by` names who said so.
@@ -82,13 +84,15 @@ impl MailView {
                 };
                 let (data, verdict) = crate::scan::scan_in_time(data, name, crate::scan::TIME_LIMIT)
                     .map_err(|e| Drawn::Failed(e.into()))?;
-                if let crate::scan::Verdict::Flagged { by } = verdict {
-                    return Err(Drawn::Flagged(by));
-                }
+                let checked = match verdict {
+                    crate::scan::Verdict::Flagged { by } => return Err(Drawn::Flagged(by)),
+                    crate::scan::Verdict::Clean => true,
+                    crate::scan::Verdict::NotScanned(_) => false,
+                };
                 if flag.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err(Drawn::Failed("the preview was no longer needed".into()));
                 }
-                crate::pdf::preview(data, PDF_PAGE_W, &flag).map_err(Drawn::Failed)
+                crate::pdf::preview(data, PDF_PAGE_W, &flag).map(|p| (p, checked)).map_err(Drawn::Failed)
             };
             let task = {
                 let _span = span.enter();
@@ -104,7 +108,8 @@ impl MailView {
                         return;
                     }
                     *slot = match result {
-                        Ok(p) => PdfView::Ready {
+                        Ok((p, checked)) => PdfView::Ready {
+                            checked,
                             pages: p
                                 .pages
                                 .into_iter()
@@ -147,19 +152,19 @@ impl MailView {
             PdfView::Loading(_) => "Drawing preview…".to_string(),
             PdfView::Failed(e) => format!("No preview: {e}"),
             PdfView::Flagged(_) => unreachable!("shown as a warning above"),
-            PdfView::Ready { pages, total } if let Some(which) = pages_shown(pages, *total) => {
+            PdfView::Ready { pages, total, checked } if let Some(which) = pages_shown(pages, *total) => {
                 format!(
                     "{which} of {total}. Click a page to see it bigger; open the file to see the rest.{}",
-                    crate::scan::not_checked_note()
+                    crate::scan::not_checked_note(*checked)
                 )
             }
-            PdfView::Ready { total, .. } => {
+            PdfView::Ready { total, checked, .. } => {
                 let pages = if *total == 1 {
                     "1 page. Click it to see it bigger.".to_string()
                 } else {
                     format!("{total} pages. Click a page to see it bigger.")
                 };
-                pages + crate::scan::not_checked_note()
+                pages + crate::scan::not_checked_note(*checked)
             }
         };
         let bar = div()

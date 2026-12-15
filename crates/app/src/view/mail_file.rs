@@ -138,8 +138,8 @@ impl MailView {
                     crate::scan::on_own_thread(move || {
                         let _span = span.entered();
                         // A flagged attachment must not reach the disk inside the mail either.
-                        let raw = crate::scan::whole_mail_in_time(raw).map_err(std::io::Error::other)?;
-                        std::fs::write(&path, &raw).map(|()| path)
+                        let (raw, checked) = crate::scan::whole_mail_in_time(raw).map_err(std::io::Error::other)?;
+                        std::fs::write(&path, &raw).map(|()| (path, checked))
                     })
                     .await
                     .unwrap_or_else(|| Err(std::io::Error::other("the save stopped")))
@@ -149,9 +149,9 @@ impl MailView {
             };
             let _ = this.update(cx, |view, cx| {
                 view.state.status = match result {
-                    Ok(path) => {
-                        tracing::info!("mail saved as a file");
-                        Status::Ok(format!("Saved {}.{}", path.display(), crate::scan::not_checked_note()))
+                    Ok((path, checked)) => {
+                        tracing::info!(checked, "mail saved as a file");
+                        Status::Ok(format!("Saved {}.{}", path.display(), crate::scan::not_checked_note(checked)))
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "could not save the mail as a file");

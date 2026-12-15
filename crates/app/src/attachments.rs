@@ -101,30 +101,38 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
     (2..).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).expect("ran out of file names")
 }
 
-/// Write attachment `index` of a cached message into `dir`. Returns the file written.
-pub fn save(store: &Store, message: MessageId, index: usize, filename: &str, dir: &Path) -> anyhow::Result<PathBuf> {
+/// Write attachment `index` of a cached message into `dir`. Returns the file written,
+/// and whether a virus scanner looked at it.
+pub fn save(
+    store: &Store,
+    message: MessageId,
+    index: usize,
+    filename: &str,
+    dir: &Path,
+) -> anyhow::Result<(PathBuf, bool)> {
     let raw = store.get_body(message)?.ok_or_else(|| anyhow!("message is not downloaded yet"))?;
     let bytes = rustle_protocol::mime::attachment_bytes(&raw, index).ok_or_else(|| anyhow!("attachment not found"))?;
-    let bytes = crate::scan::attachment_in_time(bytes, filename.to_string())?;
+    let (bytes, checked) = crate::scan::attachment_in_time(bytes, filename.to_string())?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = unique_path(dir, &safe_file_name(filename));
     std::fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
     mark_as_downloaded(&path);
-    info!(message_id = message.0, index, bytes = bytes.len(), "attachment saved");
-    Ok(path)
+    info!(message_id = message.0, index, bytes = bytes.len(), checked, "attachment saved");
+    Ok((path, checked))
 }
 
 /// Write attachment `index` of a cached message to the exact file the user chose.
 /// An existing file is replaced: the system's save window already asked about that.
-pub fn save_to(store: &Store, message: MessageId, index: usize, filename: &str, path: &Path) -> anyhow::Result<()> {
+/// Returns whether a virus scanner looked at it.
+pub fn save_to(store: &Store, message: MessageId, index: usize, filename: &str, path: &Path) -> anyhow::Result<bool> {
     let raw = store.get_body(message)?.ok_or_else(|| anyhow!("message is not downloaded yet"))?;
     let bytes = rustle_protocol::mime::attachment_bytes(&raw, index).ok_or_else(|| anyhow!("attachment not found"))?;
     // The scanner and the warning get the attachment's own name, not the one typed in the save window.
-    let bytes = crate::scan::attachment_in_time(bytes, filename.to_string())?;
+    let (bytes, checked) = crate::scan::attachment_in_time(bytes, filename.to_string())?;
     std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
     mark_as_downloaded(path);
     info!(message_id = message.0, index, bytes = bytes.len(), "attachment saved to a chosen place");
-    Ok(())
+    Ok(checked)
 }
 
 #[cfg(test)]
@@ -276,7 +284,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let body = rustle_protocol::mime::parse_body(raw);
         let a = &body.attachments[0];
-        let path = save(&store, id, a.index, &a.filename, dir.path()).unwrap();
+        let (path, _) = save(&store, id, a.index, &a.filename, dir.path()).unwrap();
         assert_eq!(path, dir.path().join("note.txt"));
         assert_eq!(std::fs::read_to_string(path).unwrap().trim_end(), "secret notes");
     }

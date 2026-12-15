@@ -1892,25 +1892,26 @@ impl MailView {
         let span = self.attachment_span("open", message, Some(att.index));
         let task = crate::scan::on_own_thread(move || {
             let _span = span.entered();
-            let path = crate::attachments::save(&store, message, att.index, &att.filename, &dir)?;
+            let (path, checked) = crate::attachments::save(&store, message, att.index, &att.filename, &dir)?;
             let opened = crate::attachments::safe_to_open(&path);
             if opened {
                 open::that_detached(&path)?;
             } else {
                 tracing::warn!(index = att.index, "attachment can run code; saved but not opened");
             }
-            anyhow::Ok((path, opened))
+            anyhow::Ok((path, opened, checked))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await.unwrap_or_else(|| Err(anyhow::anyhow!("the save stopped")));
             let _ = this.update(cx, |view, cx| {
                 view.state.status = match result {
-                    Ok((path, true)) => {
-                        Status::Ok(format!("Saved {}.{}", path.display(), crate::scan::not_checked_note()))
+                    Ok((path, true, checked)) => {
+                        Status::Ok(format!("Saved {}.{}", path.display(), crate::scan::not_checked_note(checked)))
                     }
-                    Ok((path, false)) => Status::Ok(format!(
-                        "Saved {} but did not open it: this kind of file can run programs",
-                        path.display()
+                    Ok((path, false, checked)) => Status::Ok(format!(
+                        "Saved {} but did not open it: this kind of file can run programs.{}",
+                        path.display(),
+                        crate::scan::not_checked_note(checked)
                     )),
                     Err(e) => {
                         tracing::warn!(error = %e, "could not open attachment");
@@ -1937,8 +1938,8 @@ impl MailView {
             let result = match chosen.await {
                 Ok(Ok(Some(path))) => crate::scan::on_own_thread(move || {
                     let _span = span.entered();
-                    crate::attachments::save_to(&store, message, att.index, &att.filename, &path)?;
-                    anyhow::Ok(path)
+                    let checked = crate::attachments::save_to(&store, message, att.index, &att.filename, &path)?;
+                    anyhow::Ok((path, checked))
                 })
                 .await
                 .unwrap_or_else(|| Err(anyhow::anyhow!("the save stopped"))),
@@ -1948,7 +1949,9 @@ impl MailView {
             };
             let _ = this.update(cx, |view, cx| {
                 view.state.status = match result {
-                    Ok(path) => Status::Ok(format!("Saved {}.{}", path.display(), crate::scan::not_checked_note())),
+                    Ok((path, checked)) => {
+                        Status::Ok(format!("Saved {}.{}", path.display(), crate::scan::not_checked_note(checked)))
+                    }
                     Err(e) => {
                         tracing::warn!(error = %e, "could not save attachment");
                         Status::Error(format!("Attachment: {e}"))
