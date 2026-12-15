@@ -102,7 +102,7 @@ impl MailView {
 
     /// The bar under the list header. Not shown for search results.
     pub(super) fn render_quick_filter(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        if self.state.search.is_some() {
+        if self.state.search.is_some() || self.state.all_inboxes {
             return None;
         }
         let filter = self.state.quick_filter().clone();
