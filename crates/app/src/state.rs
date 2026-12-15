@@ -2008,7 +2008,7 @@ impl MailState {
             }
         }
         // The inboxes of "All inboxes" changed: its list is read again, as a full reload does.
-        let closed = self.close_all_inboxes_if_gone();
+        let closed = self.close_all_inboxes_if_gone() && self.search.is_none();
         let mut now = self.inbox_ids();
         now.sort_by_key(|f| f.0);
         if self.all_inboxes {
@@ -2253,6 +2253,26 @@ mod tests {
         assert!(!s.all_inboxes);
         assert_eq!(s.selected_folder, Some(quiet));
         assert_eq!(s.selected().map(|m| m.id), Some(wanted.id));
+    }
+
+    /// Search results keep the store's order (date, then row) when a row leaves the list.
+    #[test]
+    fn search_results_keep_their_order_when_a_row_leaves() {
+        let (store, _, inbox, sent) = store_with_mail();
+        // Same date in two folders; the higher uid gets the lower row id.
+        store.upsert_messages(sent, &[headers(9, 50)]).unwrap();
+        store.upsert_messages(inbox, &[headers(3, 50), headers(4, 60)]).unwrap();
+        let mut s = MailState::new(store.clone());
+        s.set_search("s");
+        let wanted: Vec<MessageId> = store.search("s", 50).unwrap().iter().map(|m| m.id).collect();
+        let shown: Vec<MessageId> = s.messages.iter().map(|m| m.id).collect();
+        assert_eq!(shown, wanted);
+        s.select_message(0);
+        s.take_out(&[wanted[0]]);
+        // What opening or closing a conversation does too.
+        s.rearrange(None);
+        let after: Vec<MessageId> = s.messages.iter().map(|m| m.id).collect();
+        assert_eq!(after, wanted[1..]);
     }
 
     /// A notice for mail that a sync moved since: it opens where the mail is now.

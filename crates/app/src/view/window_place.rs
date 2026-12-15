@@ -55,7 +55,9 @@ impl MailView {
         if self.layout_file.0.is_none() {
             return;
         }
-        if self.state.all_inboxes != self.layout.all_inboxes {
+        // Only changed when the row is there to choose: at a start before the second Inbox is
+        // known, the saved choice stays for later.
+        if self.state.all_inboxes != self.layout.all_inboxes && self.state.has_all_inboxes() {
             self.layout.all_inboxes = self.state.all_inboxes;
             self.layout_dirty = true;
         }
