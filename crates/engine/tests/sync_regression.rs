@@ -2224,6 +2224,22 @@ fn watching_engine(s: &Setup) -> rustle_engine::EngineHandle {
     })
 }
 
+/// An engine without an inbox watch, so nothing but the code under test syncs.
+fn quiet_engine(s: &Setup) -> rustle_engine::EngineHandle {
+    Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+        outbox: Default::default(),
+        watch: None,
+    })
+}
+
 /// Wait (up to 10 s) until `ready` says yes.
 fn wait_until(what: &str, ready: impl Fn() -> bool) {
     let started = std::time::Instant::now();
@@ -2512,10 +2528,105 @@ mod mail_rules {
         let events = events_until(&handle, |e| matches!(e, Event::NewMail { .. }));
         assert_eq!(new_mail_subjects(&events), vec!["Your invoice"], "the moved mail is not news: {events:?}");
         wait_until("the sale moved on the server", || s.server.uids("News").len() == 1);
+        wait_until("News shows the sale", || s.store.list_messages(news, 10, 0).unwrap().len() == 1);
         assert_eq!(s.server.uids("INBOX").len(), 2, "the old mail and the invoice stay");
         let invoice =
             s.store.list_messages(s.inbox().id, 10, 0).unwrap().into_iter().find(|m| m.subject == "Your invoice");
         assert!(invoice.is_some_and(|m| m.flags.flagged), "flagged by the second rule");
+        handle.shutdown();
+    }
+
+    /// Regression: "to Trash" on an account without a Trash folder deleted the mail for
+    /// good. A rule never deletes for good, so the mail stays.
+    #[test]
+    fn a_trash_rule_without_a_trash_folder_leaves_the_mail() {
+        let s = setup();
+        s.server.deliver("INBOX", "Spam offer", "deals@spam.example", 100);
+        let handle = quiet_engine(&s);
+        handle.send(Command::SyncAccount(s.account.id));
+        events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+        rule(&s, RuleField::From, "spam.example", RuleAction::Trash);
+        handle.send(Command::RunRules(s.inbox().id));
+        let events = events_until(&handle, |e| matches!(e, Event::RulesRan { .. }));
+        assert_eq!(events.last(), Some(&Event::RulesRan { folder: s.inbox().id, acted: 0, error: None }));
+        assert_eq!(s.server.uids("INBOX").len(), 1, "still on the server");
+        assert_eq!(s.store.list_messages(s.inbox().id, 10, 0).unwrap().len(), 1, "still in the list");
+        handle.shutdown();
+    }
+
+    /// With a Trash folder the mail moves there, and the Trash list shows it right away.
+    #[test]
+    fn a_trash_rule_moves_mail_to_trash_and_trash_shows_it() {
+        let s = setup();
+        s.server.add_folder("Trash", Some(FolderRole::Trash));
+        s.server.deliver("INBOX", "Spam offer", "deals@spam.example", 100);
+        let handle = watching_engine(&s);
+        handle.send(Command::SyncAccount(s.account.id));
+        events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+        let trash = s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == "Trash").unwrap().id;
+        rule(&s, RuleField::From, "spam.example", RuleAction::Trash);
+        handle.send(Command::RunRules(s.inbox().id));
+        events_until(&handle, |e| matches!(e, Event::RulesRan { acted: 1, .. }));
+        wait_until("the mail is in Trash on the server", || s.server.uids("Trash").len() == 1);
+        wait_until("Trash shows the mail", || s.store.list_messages(trash, 10, 0).unwrap().len() == 1);
+        assert!(s.server.uids("INBOX").is_empty());
+        handle.shutdown();
+    }
+
+    /// When the server refuses the move, the mail comes back in the Inbox list.
+    #[test]
+    fn a_failed_rule_move_brings_the_mail_back() {
+        let s = setup();
+        s.server.add_folder("News", None);
+        s.server.deliver("INBOX", "Big sale", "news@shop.example", 100);
+        let handle = quiet_engine(&s);
+        handle.send(Command::SyncAccount(s.account.id));
+        events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+        let news = s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == "News").unwrap().id;
+        rule(&s, RuleField::From, "shop.example", RuleAction::Move(news));
+        s.server.fail_actions(true);
+        handle.send(Command::RunRules(s.inbox().id));
+        events_until(&handle, |e| matches!(e, Event::RulesRan { .. }));
+        wait_until("the Inbox shows the mail again", || s.store.list_messages(s.inbox().id, 10, 0).unwrap().len() == 1);
+        assert_eq!(s.server.uids("INBOX").len(), 1);
+        handle.shutdown();
+    }
+
+    /// Rules work on the Inbox only, also when a command names another folder.
+    #[test]
+    fn run_rules_refuses_a_folder_that_is_not_an_inbox() {
+        let s = setup();
+        s.server.deliver("Sent", "My own mail", "me@telenet.be", 100);
+        let handle = quiet_engine(&s);
+        handle.send(Command::SyncAccount(s.account.id));
+        events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+        rule(&s, RuleField::From, "telenet.be", RuleAction::MarkRead);
+        let sent = s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == "Sent").unwrap().id;
+        handle.send(Command::RunRules(sent));
+        let events = events_until(&handle, |e| matches!(e, Event::RulesRan { .. }));
+        assert!(
+            matches!(events.last(), Some(Event::RulesRan { acted: 0, error: Some(_), .. })),
+            "{:?}",
+            events.last()
+        );
+        assert!(s.store.list_messages(sent, 10, 0).unwrap().iter().all(|m| !m.flags.seen));
+        handle.shutdown();
+    }
+
+    /// Mail a rule had nothing to do with (already read) is not counted.
+    #[test]
+    fn mail_a_rule_changes_nothing_on_is_not_counted() {
+        let s = setup();
+        s.server.deliver("INBOX", "Newsletter", "news@shop.example", 100);
+        let handle = quiet_engine(&s);
+        handle.send(Command::SyncAccount(s.account.id));
+        events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+        rule(&s, RuleField::From, "shop.example", RuleAction::MarkRead);
+        handle.send(Command::RunRules(s.inbox().id));
+        events_until(&handle, |e| matches!(e, Event::RulesRan { acted: 1, .. }));
+        handle.send(Command::RunRules(s.inbox().id));
+        let events = events_until(&handle, |e| matches!(e, Event::RulesRan { .. }));
+        assert_eq!(events.last(), Some(&Event::RulesRan { folder: s.inbox().id, acted: 0, error: None }));
         handle.shutdown();
     }
 

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use rustle_domain::{AccountId, FolderId, MessageId, MessageSummary, NewMail, RuleAction, actions_for};
+use rustle_domain::{AccountId, FolderId, FolderRole, MessageId, MessageSummary, NewMail, RuleAction, actions_for};
 use rustle_storage::Store;
 use tracing::{info, warn};
 
@@ -22,6 +22,16 @@ pub struct RulesReport {
     pub moved: Vec<MessageId>,
     /// Mail that was marked read.
     pub read: Vec<MessageId>,
+    /// Folders to look at again: where mail landed, and, after a failure, where it came from.
+    pub refresh: Vec<FolderId>,
+}
+
+impl RulesReport {
+    fn look_again(&mut self, folder: FolderId) {
+        if !self.refresh.contains(&folder) {
+            self.refresh.push(folder);
+        }
+    }
 }
 
 /// Run the account's rules on `mail` (rows of one account). Failures are logged; the
@@ -37,30 +47,62 @@ async fn run(store: &Store, pool: &SessionPool, account: AccountId, mail: &[Mess
     if !rules.iter().any(|r| r.enabled) || mail.is_empty() {
         return RulesReport::default();
     }
-    let (mut read, mut flag, mut trash) = (Vec::new(), Vec::new(), Vec::new());
+    // A rule never deletes for good: without a Trash folder, "to Trash" does nothing.
+    let trash = match store.list_folders(account) {
+        Ok(f) => f.into_iter().find(|f| f.role == Some(FolderRole::Trash)).map(|f| f.id),
+        Err(e) => {
+            warn!(%account, error = %e, "could not read the folders for the mail rules");
+            return RulesReport::default();
+        }
+    };
+    let (mut read, mut flag) = (Vec::new(), Vec::new());
     let mut moves: BTreeMap<FolderId, Vec<MessageId>> = BTreeMap::new();
     let mut acted = 0;
+    let mut skipped_trash = 0;
     for m in mail {
-        let actions = actions_for(&rules, m);
-        if actions.is_empty() {
-            continue;
-        }
-        acted += 1;
-        for action in actions {
-            match action {
-                RuleAction::MarkRead if !m.flags.seen => read.push(m.id),
-                RuleAction::Flag if !m.flags.flagged => flag.push(m.id),
-                RuleAction::Move(to) if to != m.folder_id => moves.entry(to).or_default().push(m.id),
-                RuleAction::Trash => trash.push(m.id),
-                _ => {}
+        let mut did = false;
+        for action in actions_for(&rules, m) {
+            let to = match action {
+                RuleAction::MarkRead if !m.flags.seen => {
+                    read.push(m.id);
+                    did = true;
+                    continue;
+                }
+                RuleAction::Flag if !m.flags.flagged => {
+                    flag.push(m.id);
+                    did = true;
+                    continue;
+                }
+                RuleAction::Move(to) => Some(to),
+                RuleAction::Trash => {
+                    if trash.is_none() {
+                        skipped_trash += 1;
+                    }
+                    trash
+                }
+                _ => None,
+            };
+            if let Some(to) = to.filter(|to| *to != m.folder_id) {
+                moves.entry(to).or_default().push(m.id);
+                did = true;
             }
         }
+        if did {
+            acted += 1;
+        }
+    }
+    if skipped_trash > 0 {
+        info!(%account, mails = skipped_trash, "the account has no Trash folder, so a rule left mail where it is");
     }
     let mut report = RulesReport { acted, ..Default::default() };
+    let mut failed = false;
     if !read.is_empty() {
         let r = pool.set_flags_many(&read, FlagChange { seen: Some(true), ..Default::default() }).await;
         match r.error {
-            Some(e) => warn!(%account, error = %e, "a rule could not mark mail read"),
+            Some(e) => {
+                warn!(%account, error = %e, "a rule could not mark mail read");
+                failed = true;
+            }
             None => report.read = read,
         }
     }
@@ -68,21 +110,28 @@ async fn run(store: &Store, pool: &SessionPool, account: AccountId, mail: &[Mess
         let r = pool.set_flags_many(&flag, FlagChange { flagged: Some(true), ..Default::default() }).await;
         if let Some(e) = r.error {
             warn!(%account, error = %e, "a rule could not flag mail");
+            failed = true;
         }
     }
     for (to, ids) in moves {
         match pool.move_messages(&ids, to).await {
-            Ok(_) => report.moved.extend(ids),
-            Err(e) => warn!(%account, folder = %to, error = %e, "a rule could not move mail"),
+            Ok(_) => {
+                report.moved.extend(ids);
+                report.look_again(to);
+            }
+            Err(e) => {
+                warn!(%account, folder = %to, error = %e, "a rule could not move mail");
+                failed = true;
+            }
         }
     }
-    if !trash.is_empty() {
-        match pool.delete_messages(&trash).await {
-            Ok(_) => report.moved.extend(trash),
-            Err(e) => warn!(%account, error = %e, "a rule could not move mail to Trash"),
+    if failed {
+        // The local rows may be gone or changed while the server said no: look again.
+        for m in mail {
+            report.look_again(m.folder_id);
         }
     }
-    info!(%account, acted = report.acted, moved = report.moved.len(), read = report.read.len(), "mail rules ran");
+    info!(%account, acted = report.acted, moved = report.moved.len(), read = report.read.len(), failed, "mail rules ran");
     report
 }
 
@@ -102,9 +151,14 @@ pub async fn on_new_mail(
     (keep, report)
 }
 
-/// Run the rules of the folder's account on everything stored in the folder.
+/// Run the rules of the folder's account on everything stored in the folder. Rules
+/// work on an Inbox only.
 pub async fn on_folder(store: &Store, pool: &SessionPool, folder: FolderId) -> Result<RulesReport, crate::EngineError> {
-    let account = store.folder(folder)?.account_id;
+    let f = store.folder(folder)?;
+    if f.role != Some(FolderRole::Inbox) {
+        return Err(crate::EngineError::Invalid("Rules work on the Inbox only.".into()));
+    }
+    let account = f.account_id;
     let mail = store.list_messages(folder, FOLDER_LIMIT, 0)?;
     Ok(run(store, pool, account, &mail).await)
 }

@@ -375,7 +375,7 @@ pub struct Engine {
     pub(crate) cfg: EngineConfig,
     running: Mutex<HashSet<AccountId>>,
     pub(crate) events: Sender<Event>,
-    pub(crate) pool: SessionPool,
+    pub(crate) pool: Arc<SessionPool>,
     /// Wakes the outbox worker, see [`crate::outbox`].
     pub(crate) outbox_wake: tokio::sync::Notify,
     /// Held while a message is being sent, so closing the program can wait for it.
@@ -408,7 +408,7 @@ impl Engine {
                         return;
                     }
                 };
-                let pool = SessionPool::new(cfg.store.clone(), cfg.backend.clone(), cfg.credentials.clone());
+                let pool = Arc::new(SessionPool::new(cfg.store.clone(), cfg.backend.clone(), cfg.credentials.clone()));
                 let engine = Arc::new(Engine {
                     cfg,
                     running: Mutex::new(HashSet::new()),
@@ -647,7 +647,12 @@ impl Engine {
                     let me = self.clone();
                     tokio::spawn(async move {
                         let ev = match crate::rules::on_folder(&me.cfg.store, &me.pool, folder).await {
-                            Ok(r) => Event::RulesRan { folder, acted: r.acted, error: None },
+                            Ok(r) => {
+                                if let Ok(f) = me.cfg.store.folder(folder) {
+                                    me.clone().spawn_refresh(f.account_id, r.refresh);
+                                }
+                                Event::RulesRan { folder, acted: r.acted, error: None }
+                            }
                             Err(e) => {
                                 warn!(%folder, error = %e, "running the rules failed");
                                 Event::RulesRan { folder, acted: 0, error: Some(e.to_string()) }
@@ -866,11 +871,7 @@ impl Engine {
             sync_options: self.cfg.sync_options.clone(),
             options,
             events: self.events.clone(),
-            rules: crate::actions::SessionPool::new(
-                self.cfg.store.clone(),
-                self.cfg.backend.clone(),
-                self.cfg.credentials.clone(),
-            ),
+            rules: self.pool.clone(),
         };
         watchers.insert(account, tokio::spawn(watcher.run(account)));
     }
@@ -984,7 +985,7 @@ impl Engine {
     }
 
     /// One full round for an account: mail, then calendars and contacts.
-    async fn sync_once(&self, account: AccountId) {
+    async fn sync_once(self: &Arc<Self>, account: AccountId) {
         let mut new_mail = Vec::new();
         let event = match self.cfg.store.get_account(account) {
             Ok(acc) => {
@@ -1017,6 +1018,7 @@ impl Engine {
             if report.acted > 0 {
                 let _ = self.events.send(Event::FoldersRefreshed { account }).await;
             }
+            self.clone().spawn_refresh(account, report.refresh);
             new_mail = keep;
         }
         if !new_mail.is_empty() {

@@ -288,7 +288,7 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (account_id, uid)
     ) WITHOUT ROWID;
     "#,
-    // Mail rules (claimed as number 23 in the shared list; renumber to its place on main).
+    // Mail rules.
     // A rule goes away with its account, and with the folder it moves mail to.
     r#"
     CREATE TABLE rules (
