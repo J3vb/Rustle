@@ -639,8 +639,7 @@ impl ComposeView {
         }
         self.server_token.get_or_insert_with(rustle_protocol::smtp::draft_token);
         // Where the copy goes is decided first, so the draft here remembers that account.
-        let before = self.server_account;
-        let copy = self.server_copy(cx);
+        let (before, copy) = (self.server_account, self.server_copy(cx));
         let kept = self.save_draft(cx);
         self.save_round += 1;
         if kept {
