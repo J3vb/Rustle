@@ -428,7 +428,8 @@ mod windows_tests {
     #[test]
     fn a_helper_that_hangs_is_stopped() {
         let start = Instant::now();
-        let cmd = system("PING.EXE", &["-n", "30", "127.0.0.1"]);
+        // A loop that never ends (ping, used before, has no network in the sandbox).
+        let cmd = system("cmd.exe", &["/d", "/c", "for /l %i in (1,0,2) do rem"]);
         assert_eq!(run(&cmd, Vec::new(), Duration::from_millis(500), 100_000, &NO).unwrap_err(), RunError::TooSlow);
         assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
     }
@@ -458,8 +459,12 @@ mod windows_tests {
 
     /// Rustle's own exe, built next to this test's folder by `cargo test`.
     fn rustle_exe() -> PathBuf {
+        // The test exe sits somewhere under target\debug (build\…\out or deps).
         let test = std::env::current_exe().unwrap();
-        test.parent().unwrap().parent().unwrap().join("rustle.exe")
+        test.ancestors()
+            .map(|dir| dir.join("rustle.exe"))
+            .find(|exe| exe.is_file())
+            .expect("cargo test builds rustle.exe next to its tests")
     }
 
     /// Security: the real helper runs in the AppContainer, says so, and still draws.
