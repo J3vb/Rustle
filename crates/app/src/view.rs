@@ -846,6 +846,11 @@ impl MailView {
 
     /// The × on a draft: the first click asks, the second deletes.
     fn delete_draft(&mut self, id: DraftId, cx: &mut Context<Self>) {
+        if self.raise_popped(id, cx) {
+            // It is being written in its own window: Discard is there.
+            self.state.status = Status::Error("That draft is open in its own window. Discard it there.".into());
+            return;
+        }
         if self.confirm_draft_delete != Some(id) {
             self.confirm_draft_delete = Some(id);
             cx.notify();
@@ -877,17 +882,20 @@ impl MailView {
         match ev {
             ComposeEvent::Send(cmd) => {
                 // One at a time: the engine's answer does not say which message it is about.
-                let other_busy = self
-                    .compose
-                    .iter()
-                    .chain(self.popped.iter().map(|p| &p.compose))
-                    .any(|c| c != from && c.read(cx).busy);
+                // Also across windows: a reply in a one-mail window counts too.
+                let other_busy = compose_window::sending_now(cx)
+                    || self
+                        .compose
+                        .iter()
+                        .chain(self.popped.iter().map(|p| &p.compose))
+                        .any(|c| c != from && c.read(cx).busy);
                 if other_busy {
                     from.update(cx, |c, cx| {
                         c.set_error("Another message is being sent. Press Send again in a moment.".into(), cx)
                     });
                     return;
                 }
+                compose_window::set_sending(true, cx);
                 self.engine.send((**cmd).clone())
             }
             ComposeEvent::Close { kept } => {
@@ -1115,6 +1123,9 @@ impl MailView {
 
     fn compose_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
         use rustle_engine::Event;
+        if matches!(event, Event::SendQueued { .. } | Event::SendFailed { kept: rustle_engine::Kept::No, .. }) {
+            compose_window::set_sending(false, cx);
+        }
         // The one that was sent: in the main window, or in a window of its own.
         let Some(view) =
             self.compose.iter().chain(self.popped.iter().map(|p| &p.compose)).find(|c| c.read(cx).busy).cloned()

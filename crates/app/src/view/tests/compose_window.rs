@@ -138,3 +138,44 @@ fn its_draft_brings_the_window_to_the_front(cx: &mut TestAppContext) {
     assert!(compose_of(&view, cx).is_none(), "not opened twice");
     assert_eq!(view.read_with(cx, |v, _| v.popped_windows()).len(), 1);
 }
+
+/// Review: a send in any window (a one-mail window too) makes the others wait for its answer.
+#[gpui::test]
+fn a_send_in_another_window_makes_this_one_wait(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    // As if a reply in a one-mail window was just handed over.
+    cx.update(|_, cx| crate::view::compose_window::set_sending(true, cx));
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    cx.simulate_keystrokes("ctrl-enter");
+    assert!(rec.take().is_empty());
+    let compose = compose_of(&view, cx).unwrap();
+    assert!(compose.read_with(cx, |c, _| c.error.clone()).unwrap().contains("Another message"));
+
+    // Its answer came: now it goes.
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    rec.events.try_send(Event::SendQueued { account, id: rustle_domain::OutboxId(7) }).unwrap();
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-enter");
+    assert_eq!(rec.take().len(), 1);
+}
+
+/// Review: a draft open in its own window is not deleted from the Drafts list under it.
+#[gpui::test]
+fn a_draft_open_in_its_own_window_is_not_deleted_from_the_list(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    let pop = center(cx, "compose-pop-out");
+    cx.simulate_click(pop, Modifiers::none());
+    cx.run_until_parked();
+    let compose = view.read_with(cx, |v, _| v.popped_windows())[0].0.clone();
+    assert!(compose.update(cx, |c, cx| c.save_draft(cx)));
+    view.update(cx, |v, cx| v.refresh_drafts(cx));
+    let draft = stored_drafts(&view, cx).remove(0);
+    view.update(cx, |v, cx| {
+        v.delete_draft(draft.id, cx);
+        v.delete_draft(draft.id, cx);
+    });
+    assert_eq!(stored_drafts(&view, cx).len(), 1, "still there");
+}

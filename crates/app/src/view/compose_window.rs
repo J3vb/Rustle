@@ -7,6 +7,23 @@ use gpui::{
 
 use super::*;
 
+/// When a message was handed to the engine and its answer has not come yet, in any window.
+/// The answer does not say which message it is about, so one goes at a time.
+struct SendingNow(Option<std::time::Instant>);
+
+impl gpui::Global for SendingNow {}
+
+/// No answer within this time: do not block sending any longer.
+const SEND_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub(super) fn sending_now(cx: &App) -> bool {
+    cx.try_global::<SendingNow>().and_then(|s| s.0).is_some_and(|at| at.elapsed() < SEND_ANSWER_WAIT)
+}
+
+pub(super) fn set_sending(on: bool, cx: &mut App) {
+    cx.set_global(SendingNow(on.then(std::time::Instant::now)));
+}
+
 /// The window around a message that is written on its own.
 pub struct ComposeWindow {
     compose: Entity<ComposeView>,
@@ -101,7 +118,11 @@ impl MailView {
                         view.popped.retain(|p| p.compose != compose);
                         if view.compose.is_some() {
                             // Another message is open there now: this one is kept as a draft.
-                            compose.update(cx, |c, cx| c.save_draft(cx));
+                            if compose.update(cx, |c, cx| c.save_draft(cx)) {
+                                view.state.status = Status::Error(format!(
+                                    "Could not open the window: {e}. The message is kept as a draft."
+                                ));
+                            }
                             view.refresh_drafts(cx);
                         } else {
                             view.show_compose(compose, cx);
