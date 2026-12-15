@@ -80,12 +80,15 @@ impl MailView {
     fn page_is_covered(&self, id: MessageId) -> bool {
         self.menu.is_some()
             || self.folder_dialog.is_some()
+            || self.link_warning.is_some()
             || self.settings_view.is_some()
             || self.event_form.is_some()
             || self.form.is_some()
             || self.compose.is_some()
             || self.show_drafts
             || self.show_outbox
+            || self.keys_open
+            || self.notices_open
             || self.screen != Screen::Mail
             || self.state.selected().map(|m| m.id) != Some(id)
     }
@@ -123,7 +126,7 @@ impl MailView {
         };
         let shown = {
             let mut pane = pane.borrow_mut();
-            pane.set_zoom(f64::from(self.text_scale()));
+            pane.set_zoom(f64::from(self.text_scale() * self.zoom.factor()));
             let shown = pane.show(&page);
             if shown.is_err() || self.page_is_covered(id) {
                 pane.hide();
