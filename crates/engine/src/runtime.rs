@@ -901,19 +901,6 @@ impl Engine {
         }
     }
 
-    /// A message sent as another address must use one the user set up for this account.
-    pub(crate) fn check_sender(&self, account: AccountId, draft: &OutgoingDraft) -> Result<(), crate::EngineError> {
-        let Some(from) = &draft.from else { return Ok(()) };
-        let known = self.cfg.store.aliases(account)?;
-        if known.iter().any(|a| a.email.eq_ignore_ascii_case(from.email.trim())) {
-            Ok(())
-        } else {
-            Err(crate::EngineError::Invalid(
-                "That sender address is not one of this account's addresses. Add it in the account's settings.".into(),
-            ))
-        }
-    }
-
     pub(crate) fn folder_with_role(&self, account: AccountId, role: FolderRole) -> Option<FolderId> {
         self.cfg.store.list_folders(account).ok()?.into_iter().find(|f| f.role == Some(role)).map(|f| f.id)
     }
