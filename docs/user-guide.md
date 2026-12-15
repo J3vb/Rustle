@@ -86,6 +86,8 @@ When you press Send the message goes into the Outbox and the screen is free agai
 
 **Month** and **Week** at the top (or the keys M and W) switch the view; Rustle remembers your choice. The week view shows Monday to Sunday with the hours down the side, opens on 07:00, and puts all-day events in a row above the hours. Events at the same time stand side by side. A red line marks now. Click a day's name to see its events on the right, click an event to open it, double-click an empty hour to make a new event there. ← → move a day, PageUp / PageDown go back or on (a month in the month view, a week in the week view), T goes to today, N makes a new event. In the month view a click on a grey day of the month before or after selects that day and shows its events; the month stays where it is until you use the arrows. Week numbers stand in front of each week in the month view and in the title of the week view (counted the European way: weeks start on Monday, week 1 holds the first Thursday of the year). Settings has a switch to hide them.
 
+**Calendars on another server than your mail** (for example iCloud): open the account (the gear next to its name), type the address in **Calendar address** and press **Save calendar address**. For iCloud that is `caldav.icloud.com`, with an app-specific password from appleid.apple.com as the account password. The address must use https, because your password goes there. Rustle looks for your calendars there at once. Empty the field and save to let Rustle find the server itself again. Gmail and Outlook calendars always come from Google and Microsoft, so those accounts have no such field.
+
 ## Reminders
 
 An event that has a reminder (set in Google Calendar, Outlook, your phone or any CalDAV program) shows a Windows notification and a line at the top of the Rustle window, at the moment the event asks for, for example 15 minutes before. **Snooze 10 min** hides it for ten minutes, **Dismiss** takes it away for good, **Show in calendar** opens that day. A click on the notification opens the day too; its buttons snooze or dismiss without opening Rustle. A reminder you did not dismiss leaves by itself when the event is over. Rustle must be running to remind you. Settings has a switch to turn reminders off. When you make or change an event, the **Reminder** row sets it: none, at the start, 5, 15 or 30 minutes, 1 hour or 1 day before. A new event starts with none.
@@ -120,6 +122,8 @@ The **Spam** button moves the selected messages to the Junk folder. Inside Junk 
 A 📎 in the list marks mail with a file attached. Click a file in the open message to save it to the **Rustle** folder in Downloads and open it; **Save as…** next to the name lets you pick the place and the name, and does not open it.
 
 For your safety a click only opens PDFs, pictures, text, calendar and contact files, Office files without macros, zip files, music and video. Anything else (programs, scripts, web pages, Office files with macros, other archives) is saved but not opened: open it yourself only when you trust it. Pictures in SVG format are not shown, and neither are pictures so big they would slow Rustle down.
+
+A PDF shows its first pages as small pictures under the file names. Click a page to see it big over the window; **Previous** and **Next** (or ← and →) go through the pages, and Esc, **Close** or a click beside the page closes it. While a page is big, the other keys do nothing, so you cannot delete the mail under it by accident. **Open in PDF app** opens the file in your own PDF program.
 
 Forgot to attach? When your text says "attached", "bijlage", "pièce jointe" or similar and nothing is attached, the first **Send** stops and says so. Press **Send** again to send it anyway. Words in the quoted mail and in your signature don't count.
 
@@ -166,6 +170,14 @@ Click the small wheel behind an account's name in the folder list, type the text
 ## Send as another address
 
 Do you also send as `info@yourshop.be` through the same account? Click the small wheel behind the account's name, type the addresses under **Send as** (one per line, like `Shop <info@yourshop.be>`) and press **Save addresses**. While writing, click **From** to switch between the account's own address and these. A reply to mail that was sent to one of them goes out from that address by itself, and a draft remembers which one you picked. The mail server must allow sending as that address (Gmail: add it under *Send mail as* in Gmail's settings first).
+
+## Columns of the mail list
+
+Above the mail list is a row with the names of its columns: **From**, **Subject** and **Date**. Click the small button at the left of that row (or right-click the row) to choose the columns: **From**, **To**, **Size** and **Date** can be switched on and off; a check mark shows what is on. The subject is always there. **To** is handy in the Sent folder.
+
+Drag the line behind **From** or **To** to make that column wider or narrower. A column stops growing where the list runs out of room; make the list wider first if you want more. When the list is too narrow for everything, the name columns shrink first; after that Size is left out, and then To (unless From is switched off), until there is room again. While the names are shrunk like that, their edges cannot be dragged. Your choice and the widths are remembered.
+
+A closed conversation shows the size of all its mails together.
 
 ## Templates
 

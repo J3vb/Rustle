@@ -7,18 +7,21 @@ use gpui::{
 };
 use rustle_accounts::preset;
 use rustle_accounts::presets::guess_provider;
-use rustle_domain::{AccountConfig, AccountId, AuthKind, Provider, Secret, Security, ServerConfig};
+use rustle_domain::{AccountConfig, AccountId, AuthKind, Provider, Secret};
 use rustle_engine::Command;
 
 use crate::input::{Changed, TextInput};
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
+mod aliases;
 mod existing;
 mod parts;
+mod servers;
 
 pub(crate) use parts::button;
 use parts::{label, link, server_row, steps, tab};
+use servers::custom_servers;
 
 actions!(account_form, [FocusNext, FocusPrev, Submit, Cancel]);
 
@@ -83,28 +86,6 @@ pub fn kind_for(email: &str) -> Kind {
         Provider::Microsoft => Kind::Outlook,
         _ => Kind::Imap,
     }
-}
-
-fn parse_port(text: &str, what: &str) -> Result<u16, String> {
-    match text.trim().parse::<u16>() {
-        Ok(p) if p > 0 => Ok(p),
-        _ => Err(format!("{what} port must be a number like 993.")),
-    }
-}
-
-/// The incoming and outgoing server typed in the form. IMAP always goes over SSL;
-/// SMTP over SSL on port 465 and with STARTTLS on the others.
-pub fn custom_servers(v: &Values) -> Result<(ServerConfig, ServerConfig), String> {
-    let imap_port = parse_port(&v.imap_port, "IMAP")?;
-    let smtp_port = parse_port(&v.smtp_port, "SMTP")?;
-    if imap_port == 143 {
-        return Err("Rustle needs IMAP over SSL. Use port 993.".into());
-    }
-    let smtp_security = if smtp_port == 465 { Security::Tls } else { Security::StartTls };
-    Ok((
-        ServerConfig { host: v.imap_host.trim().to_string(), port: imap_port, security: Security::Tls },
-        ServerConfig { host: v.smtp_host.trim().to_string(), port: smtp_port, security: smtp_security },
-    ))
 }
 
 /// Turn the form into an account config, or say what to fix.
@@ -175,6 +156,11 @@ pub enum FormEvent {
         account: AccountId,
         aliases: Vec<rustle_domain::Address>,
     },
+    /// Keep this calendar address (empty: let Rustle find it).
+    SaveCalendarAddress {
+        account: AccountId,
+        text: String,
+    },
     Close,
 }
 
@@ -195,6 +181,16 @@ pub struct AccountForm {
     /// Send-as addresses, one per line.
     aliases: Entity<TextArea>,
     pub aliases_saved: bool,
+    /// Existing account: a calendar address on another domain (iCloud style).
+    calendar_address: Entity<TextInput>,
+    /// The calendar address shown is the one that is stored.
+    pub calendar_saved: bool,
+    /// Why the typed calendar address was refused.
+    pub calendar_error: Option<String>,
+    /// The stored address could not be read: no Save, so it is not wiped by mistake.
+    pub calendar_unreadable: bool,
+    /// The text last put in the calendar address field by Rustle itself.
+    calendar_stored: String,
     pub busy: bool,
     /// What went wrong, in plain words.
     pub error: Option<String>,
@@ -231,6 +227,7 @@ impl AccountForm {
         let smtp_port = cx.new(|cx| TextInput::new("587", 7, cx));
         let signature = cx.new(|cx| TextArea::new("For example your name and phone number", 8, cx));
         let aliases = cx.new(|cx| TextArea::new("Shop <info@example.be>, one per line", 9, cx));
+        let calendar_address = cx.new(|cx| TextInput::new("Empty: Rustle finds it. iCloud: caldav.icloud.com", 10, cx));
         imap_port.update(cx, |i, cx| i.set_text("993", cx));
         smtp_port.update(cx, |i, cx| i.set_text("587", cx));
 
@@ -245,6 +242,14 @@ impl AccountForm {
         for field in [&name, &password, &imap_port, &smtp_port] {
             subs.push(cx.subscribe(field, |_: &mut Self, _, _: &Changed, cx| cx.notify()));
         }
+        subs.push(cx.subscribe(&calendar_address, |this: &mut Self, field, _: &Changed, cx| {
+            // Setting the stored text also says "changed": only typing counts.
+            if field.read(cx).text() != this.calendar_stored {
+                this.calendar_saved = false;
+                this.calendar_error = None;
+            }
+            cx.notify();
+        }));
         subs.push(cx.subscribe(&signature, |this: &mut Self, _, _: &Changed, cx| {
             this.signature_saved = false;
             cx.notify();
@@ -271,6 +276,11 @@ impl AccountForm {
             signature_saved: false,
             aliases,
             aliases_saved: false,
+            calendar_address,
+            calendar_saved: false,
+            calendar_error: None,
+            calendar_unreadable: false,
+            calendar_stored: String::new(),
             busy: false,
             error: None,
             error_steps: Vec::new(),
@@ -387,37 +397,49 @@ impl AccountForm {
         cx.emit(FormEvent::SaveSignature { account, text });
     }
 
-    /// Show the send-as addresses that are stored for this account.
-    pub fn set_aliases(&mut self, list: &[rustle_domain::Address], cx: &mut Context<Self>) {
-        let text = list.iter().map(crate::compose_logic::fmt).collect::<Vec<_>>().join("\n");
-        self.aliases.update(cx, |a, cx| a.set_text(text, 0, cx));
-        self.aliases_saved = false;
-    }
-
-    fn save_aliases(&mut self, cx: &mut Context<Self>) {
-        let Mode::Existing { account, email, .. } = &self.mode else { return };
-        let text = self.aliases.read(cx).text().to_string();
-        match crate::compose_logic::parse_aliases(&text, email) {
-            Ok(aliases) => {
-                self.error = None;
-                cx.emit(FormEvent::SaveAliases { account: *account, aliases });
-            }
-            Err(e) => {
-                self.error = Some(e);
-                cx.notify();
-            }
-        }
-    }
-
-    /// The view stored the send-as addresses.
-    pub fn aliases_were_saved(&mut self, cx: &mut Context<Self>) {
-        self.aliases_saved = true;
-        cx.notify();
-    }
-
     /// The view stored the signature.
     pub fn signature_was_saved(&mut self, cx: &mut Context<Self>) {
         self.signature_saved = true;
+        cx.notify();
+    }
+
+    /// Show the calendar address that is stored for this account.
+    pub fn set_calendar_address(&mut self, text: String, cx: &mut Context<Self>) {
+        self.calendar_stored = text.clone();
+        self.calendar_address.update(cx, |i, cx| i.set_text(text, cx));
+        self.calendar_saved = false;
+        self.calendar_error = None;
+    }
+
+    /// Reading the stored address failed: say so and offer no Save.
+    pub fn calendar_address_unreadable(&mut self, error: String, cx: &mut Context<Self>) {
+        self.calendar_unreadable = true;
+        self.calendar_saved = false;
+        self.calendar_error = Some(error);
+        cx.notify();
+    }
+
+    fn save_calendar_address(&mut self, cx: &mut Context<Self>) {
+        let Mode::Existing { account, .. } = self.mode else { return };
+        if self.calendar_unreadable {
+            return;
+        }
+        let text = self.calendar_address.read(cx).text().to_string();
+        cx.emit(FormEvent::SaveCalendarAddress { account, text });
+    }
+
+    /// The view stored the address (as cleaned up) or refused it.
+    pub fn calendar_address_result(&mut self, result: Result<Option<String>, String>, cx: &mut Context<Self>) {
+        match result {
+            Ok(url) => {
+                self.set_calendar_address(url.unwrap_or_default(), cx);
+                self.calendar_saved = true;
+            }
+            Err(e) => {
+                self.calendar_saved = false;
+                self.calendar_error = Some(e);
+            }
+        }
         cx.notify();
     }
 
@@ -736,48 +758,7 @@ impl Render for AccountForm {
                 if *auth == AuthKind::Password {
                     body = body.child(label("Password", self.password.clone()));
                 }
-                body = body.child(label(
-                    "Your name: shown in front of your address in mail you send",
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_1().child(self.name.clone()))
-                        .child(
-                            button("form-save-name", "Save name", false)
-                                .on_click(cx.listener(|t, _, _, cx| t.save_name(cx))),
-                        )
-                        .when(self.name_saved, |d| {
-                            d.child(
-                                div()
-                                    .debug_selector(|| "form-name-saved".into())
-                                    .text_xs()
-                                    .text_color(Theme::ok())
-                                    .child("Saved"),
-                            )
-                        }),
-                ));
-                if self.servers_editable() {
-                    body = body
-                        .child(div().text_xs().text_color(Theme::muted()).child(
-                            "Servers: change them and press Sign in again. They are only kept when the sign-in works.",
-                        ))
-                        .child(
-                            div()
-                                .debug_selector(|| "form-servers".into())
-                                .flex()
-                                .gap_2()
-                                .child(div().flex_1().child(label("Incoming server (IMAP)", self.imap_host.clone())))
-                                .child(div().w(scaled(80.)).child(label("Port", self.imap_port.clone()))),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(div().flex_1().child(label("Outgoing server (SMTP)", self.smtp_host.clone())))
-                                .child(div().w(scaled(80.)).child(label("Port", self.smtp_port.clone()))),
-                        );
-                }
+                body = self.render_name_and_servers(body, cx);
                 body = body
                     .child(label(
                         "Signature: put under every new message, reply and forward from this account",
@@ -853,6 +834,45 @@ impl Render for AccountForm {
                                 )
                             }),
                     );
+                // Gmail and Outlook calendars always come from Google and Microsoft.
+                if !matches!(self.mode, Mode::Existing { provider: Provider::Microsoft | Provider::Gmail, .. }) {
+                    body = body
+                        .child(label(
+                            "Calendar address: only when your calendars live elsewhere than your mail",
+                            self.calendar_address.clone(),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when(!self.calendar_unreadable, |d| {
+                                    d.child(
+                                        button("form-save-calendar", "Save calendar address", false)
+                                            .debug_selector(|| "form-save-calendar".into())
+                                            .on_click(cx.listener(|t, _, _, cx| t.save_calendar_address(cx))),
+                                    )
+                                })
+                                .when(self.calendar_saved, |d| {
+                                    d.child(
+                                        div()
+                                            .debug_selector(|| "form-calendar-saved".into())
+                                            .text_xs()
+                                            .text_color(Theme::ok())
+                                            .child("Saved. Calendars are looked up again."),
+                                    )
+                                })
+                                .when_some(self.calendar_error.clone(), |d, e| {
+                                    d.child(
+                                        div()
+                                            .debug_selector(|| "form-calendar-error".into())
+                                            .text_xs()
+                                            .text_color(Theme::error())
+                                            .child(e),
+                                    )
+                                }),
+                        );
+                }
             }
         }
 

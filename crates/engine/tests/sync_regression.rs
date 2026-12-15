@@ -1624,8 +1624,9 @@ mod account_setup {
             &self,
             account: &rustle_domain::Account,
             creds: rustle_accounts::Credentials,
+            trusted: Vec<String>,
         ) -> Result<Box<dyn rustle_engine::calendar::DavSession>, rustle_engine::EngineError> {
-            self.0.dav(account, creds).await
+            self.0.dav(account, creds, trusted).await
         }
         async fn contacts(
             &self,

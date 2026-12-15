@@ -1,5 +1,4 @@
-//! Small building blocks of the account form: links, steps, labels, tabs,
-//! buttons and a server line.
+//! Small building blocks of the account dialog: links, steps, tabs, buttons, server rows.
 
 use gpui::prelude::*;
 use gpui::{FontWeight, SharedString, div, px};
