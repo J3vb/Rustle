@@ -73,6 +73,11 @@ pub fn compose(
     attachments: &[OutgoingAttachment],
 ) -> Result<Composed, ProtocolError> {
     let bad = |s: &str, e: &dyn std::fmt::Display| ProtocolError::Smtp(format!("bad address {s}: {e}"));
+    // Sent as one of the account's other addresses: that address and its name.
+    let (from_name, from_email) = match &d.from {
+        Some(a) => (a.name.as_deref().unwrap_or(""), a.email.as_str()),
+        None => (from_name, from_email),
+    };
     let name = from_name.trim();
     let from = from_email
         .trim()
@@ -229,6 +234,20 @@ mod tests {
             references: vec!["<first@example.be>".into()],
             ..Default::default()
         }
+    }
+
+    /// Feature list: "Aliases (send-as addresses)".
+    #[test]
+    fn an_alias_is_the_sender_and_the_envelope() {
+        let d = OutgoingDraft {
+            from: Some(rustle_domain::Address { name: Some("Shop".into()), email: "info@example.be".into() }),
+            ..draft()
+        };
+        let c = compose("Jeroen", "me@telenet.be", &d, &[]).unwrap();
+        let raw = String::from_utf8(c.message.formatted()).unwrap();
+        assert!(raw.contains("From: Shop <info@example.be>"), "{raw}");
+        assert!(!raw.contains("me@telenet.be"), "{raw}");
+        assert_eq!(c.message.envelope().from().map(|a| a.to_string()).as_deref(), Some("info@example.be"));
     }
 
     #[test]

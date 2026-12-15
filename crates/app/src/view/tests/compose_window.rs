@@ -42,7 +42,10 @@ fn a_message_moves_to_its_own_window_and_is_sent_from_there(cx: &mut TestAppCont
 
     own_cx.simulate_keystrokes("ctrl-enter");
     match &rec.take()[..] {
-        [Command::Send { draft, .. }] => assert_eq!(draft.body, "See you at 3."),
+        [Command::Send { draft, .. }] => {
+            assert_eq!(draft.body, "See you at 3.");
+            assert!(draft.send_at.is_some(), "the Undo send wait counts in its own window too");
+        }
         other => panic!("{other:?}"),
     }
     // Once it is in the Outbox its window closes.

@@ -211,6 +211,28 @@ impl Store {
         Ok(())
     }
 
+    /// Other addresses this account can send as.
+    pub fn aliases(&self, id: AccountId) -> Result<Vec<Address>> {
+        let json: Option<String> =
+            self.conn().query_row("SELECT aliases FROM accounts WHERE id = ?1", [id.0], |r| r.get(0)).optional()?;
+        let json = json.unwrap_or_default();
+        if json.is_empty() {
+            return Ok(Vec::new());
+        }
+        serde_json::from_str(&json).map_err(|_| StoreError::Corrupt { column: "aliases", value: String::new() })
+    }
+
+    pub fn set_aliases(&self, id: AccountId, aliases: &[Address]) -> Result<()> {
+        let json = serde_json::to_string(aliases)
+            .map_err(|e| StoreError::Corrupt { column: "aliases", value: e.to_string() })?;
+        let n = self.conn().execute("UPDATE accounts SET aliases = ?2 WHERE id = ?1", params![id.0, json])?;
+        if n == 0 {
+            return Err(StoreError::NotFound(id.to_string()));
+        }
+        info!(count = aliases.len(), "send-as addresses saved");
+        Ok(())
+    }
+
     #[instrument(skip(self))]
     pub fn delete_account(&self, id: AccountId) -> Result<()> {
         let n = self.conn().execute("DELETE FROM accounts WHERE id = ?1", [id.0])?;

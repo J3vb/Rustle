@@ -315,7 +315,11 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE outbox ADD COLUMN send_at INTEGER NOT NULL DEFAULT 0;
     "#,
-    // 23: how the window was arranged, where that names mail addresses or folders
+    // 23: other addresses an account can send as (aliases), as a JSON list of {name, email}.
+    r#"
+    ALTER TABLE accounts ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]';
+    "#,
+    // 24: how the window was arranged, where that names mail addresses or folders
     // (closed folders, own order, the folder that was open), so it is encrypted too.
     r#"
     CREATE TABLE ui_state (
