@@ -720,11 +720,14 @@ impl MailView {
                         let failed = matches!(event, rustle_engine::Event::RelocateFailed { .. });
                         view.a_delete_ended(failed);
                     }
-                    let hidden =
-                        matches!(event, rustle_engine::Event::FolderEdited { .. }).then(|| view.state.hidden.clone());
+                    let edited = matches!(event, rustle_engine::Event::FolderEdited { .. })
+                        .then(|| (view.state.hidden.clone(), view.state.selected_folder));
                     view.state.apply_event(&event);
-                    if hidden.is_some_and(|before| before != view.state.hidden) {
-                        view.remember_sidebar(cx);
+                    if let Some((hidden, open)) = edited {
+                        if hidden != view.state.hidden {
+                            view.remember_sidebar(cx);
+                        }
+                        view.top_of_list_if_moved(open);
                     }
                     let cmds = view.state.take_pending();
                     view.send_all(cmds);

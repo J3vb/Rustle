@@ -198,7 +198,7 @@ impl MailView {
     }
 
     /// Another folder opened instead of a hidden one: its list starts at the top.
-    fn top_of_list_if_moved(&mut self, open: Option<FolderId>) {
+    pub(super) fn top_of_list_if_moved(&mut self, open: Option<FolderId>) {
         if self.state.selected_folder != open && self.state.search.is_none() && !self.state.all_inboxes {
             self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }

@@ -168,8 +168,9 @@ fn a_new_name_that_is_hidden_by_default_lets_go_of_the_folder() {
     s.reload();
     s.select_folder(problems);
     s.note_folder_edit(problems);
+    // Another edit that fails, or a rename to the same name, does not lose or keep notes wrongly.
     s.apply_event(&Event::FolderEditFailed { error: "no".into() });
-    assert!(s.folder_edits.is_empty());
+    assert_eq!(s.folder_edits.len(), 1, "the rename is still under way");
 
     store.rename_folder(acc, "Problems", "Sync Issues", "/").unwrap();
     s.apply_event(&Event::FolderEdited {
@@ -178,4 +179,27 @@ fn a_new_name_that_is_hidden_by_default_lets_go_of_the_folder() {
     });
     assert!(s.is_hidden(problems));
     assert_eq!(s.selected_folder, Some(inbox));
+}
+
+/// Review findings: a rename to the same name settles its note; the very last folder
+/// that can be opened cannot be hidden.
+#[test]
+fn notes_settle_on_their_own_answer_and_one_folder_stays() {
+    use rustle_engine::FolderEdit;
+    let (store, acc, inbox, sent) = store_with_mail();
+    let jobs = store.upsert_folder(acc, "Jobs", Some("/"), None).unwrap();
+    let mut s = MailState::new(store);
+    s.reload();
+    s.note_folder_edit(jobs);
+    s.apply_event(&Event::FolderEdited {
+        account: acc,
+        edit: FolderEdit::Renamed { folder: jobs, name: "Jobs".into() },
+    });
+    assert!(s.folder_edits.is_empty());
+
+    assert!(s.hide_folder(sent, true) && s.hide_folder(jobs, true));
+    s.select_folder(inbox);
+    assert!(!s.hide_folder(inbox, true), "nothing else to open");
+    assert!(!s.is_hidden(inbox) && s.selected_folder == Some(inbox));
+    assert!(matches!(&s.status, Status::Ok(t) if t.contains("at least one folder")));
 }

@@ -24,7 +24,15 @@ impl MailState {
         };
         let Some(f) = tree.folders.iter().find(|f| f.id == folder) else { return false };
         let account = tree.account.id;
-        let changed = self.hidden.set(&tree.account.config.email, f, hide);
+        let email = tree.account.config.email.clone();
+        let f = f.clone();
+        let changed = self.hidden.set(&email, &f, hide);
+        if changed && self.first_shown(None).is_none() {
+            // Nothing left to open: keep this one.
+            self.hidden.set(&email, &f, !hide);
+            self.status = super::Status::Ok("Keep at least one folder in the folder list".into());
+            return false;
+        }
         if changed {
             info!(%folder, %account, hide, "folder hidden or shown in the folder list");
             self.leave_hidden_folder();
@@ -92,27 +100,29 @@ impl MailState {
         self.folder_edits.insert(folder, note);
     }
 
-    /// After a folder edit: a renamed folder stays hidden under its new name, and a
-    /// deleted one is forgotten, so a new folder with its name is not hidden at once.
-    /// Folders whose edit is still under way (or failed) are kept for later.
-    pub(super) fn settle_folder_edits(&mut self) {
-        let notes: Vec<(FolderId, EditNote)> = self.folder_edits.drain().collect();
-        for (folder, note) in notes {
-            match self.folder(folder).cloned() {
-                None => {
-                    if self.hidden.rename(&note.email, &note.path, None, &note.delimiter) {
-                        info!(%folder, "a deleted folder's hidden settings forgotten");
-                    }
-                }
-                Some(f) if f.path != note.path => {
-                    self.hidden.rename(&note.email, &note.path, Some(&f.path), &note.delimiter);
-                    if note.hidden {
-                        // Hidden by default under its old name, maybe not under the new one.
-                        self.hidden.set(&note.email, &f, true);
-                    }
-                    info!(%folder, "hidden folder settings follow the new name");
-                }
-                Some(_) => _ = self.folder_edits.insert(folder, note),
+    /// After a folder edit: a renamed folder (`renamed`, its id) stays hidden under its
+    /// new name, and a deleted one is forgotten, so a new folder with its name is not
+    /// hidden at once. Notes of other edits wait for their own answer.
+    pub(super) fn settle_folder_edits(&mut self, renamed: Option<FolderId>) {
+        if let Some(folder) = renamed
+            && let Some(note) = self.folder_edits.remove(&folder)
+            && let Some(f) = self.folder(folder).cloned()
+        {
+            let mut moved = self.hidden.rename(&note.email, &note.path, Some(&f.path), &note.delimiter);
+            if note.hidden {
+                // Hidden by default under its old name, maybe not under the new one.
+                moved |= self.hidden.set(&note.email, &f, true);
+            }
+            if moved {
+                info!(%folder, "hidden folder settings follow the new name");
+            }
+        }
+        let gone: Vec<FolderId> = self.folder_edits.keys().filter(|id| self.folder(**id).is_none()).copied().collect();
+        for folder in gone {
+            if let Some(note) = self.folder_edits.remove(&folder)
+                && self.hidden.rename(&note.email, &note.path, None, &note.delimiter)
+            {
+                info!(%folder, "a deleted folder's hidden settings forgotten");
             }
         }
     }
