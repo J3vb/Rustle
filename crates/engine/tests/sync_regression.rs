@@ -2592,6 +2592,34 @@ mod mail_rules {
         handle.shutdown();
     }
 
+    /// Regression: when a rule's move failed, the new-mail notice still named the mail's
+    /// old row, which the move had already removed. Such mail gets no notice; it comes
+    /// back in the Inbox list with the refresh.
+    #[test]
+    fn a_failed_rule_move_sends_no_notice_for_a_row_that_is_gone() {
+        let s = setup();
+        s.server.add_folder("News", None);
+        // The first sync, outside the engine: mail after it counts as new.
+        tokio::runtime::Runtime::new().unwrap().block_on(s.sync());
+        let handle = quiet_engine(&s);
+        let news = s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == "News").unwrap().id;
+        rule(&s, RuleField::From, "shop.example", RuleAction::Move(news));
+        s.server.deliver("INBOX", "Big sale", "news@shop.example", 200);
+        s.server.fail_actions(true);
+        handle.send(Command::SyncAccount(s.account.id));
+        // After the sync: one refresh for the rules' work, then one when the folders were looked at again.
+        let refreshes = std::cell::Cell::new(0);
+        let events = events_until(&handle, |e| {
+            if matches!(e, Event::FoldersRefreshed { .. }) {
+                refreshes.set(refreshes.get() + 1);
+            }
+            refreshes.get() == 2
+        });
+        assert_eq!(s.store.list_messages(s.inbox().id, 10, 0).unwrap().len(), 1, "the mail is back in the list");
+        assert!(new_mail_subjects(&events).is_empty(), "{events:?}");
+        handle.shutdown();
+    }
+
     /// Rules work on the Inbox only, also when a command names another folder.
     #[test]
     fn run_rules_refuses_a_folder_that_is_not_an_inbox() {
