@@ -529,6 +529,11 @@ impl ComposeView {
         self.send_at(self.scheduled.filter(|at| *at > now), cx);
     }
 
+    /// Forget the time it was set for: Send sends it now again.
+    pub fn forget_schedule(&mut self) {
+        self.scheduled = None;
+    }
+
     /// Put the message in the outbox, to go out now or at `at` (Unix milliseconds).
     pub fn send_at(&mut self, at: Option<i64>, cx: &mut Context<Self>) {
         if self.busy {

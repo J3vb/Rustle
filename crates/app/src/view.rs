@@ -61,6 +61,7 @@ mod reminders;
 mod safe_link;
 mod sidebar;
 mod snooze;
+mod undo_send;
 mod unsubscribe;
 mod web;
 mod window_place;
@@ -413,6 +414,7 @@ pub struct MailView {
     outbox: Vec<rustle_domain::OutboxItem>,
     /// The reading pane shows the outbox.
     show_outbox: bool,
+    undo_send: Option<undo_send::UndoSend>,
     confirm_outbox_delete: Option<rustle_domain::OutboxId>,
     /// Text marked with the mouse in the open message.
     text_sel: Option<(MessageId, TextSelection)>,
@@ -610,6 +612,7 @@ impl MailView {
             confirm_draft_delete: None,
             outbox: store.outbox_list().unwrap_or_default(),
             show_outbox: false,
+            undo_send: None,
             confirm_outbox_delete: None,
             text_sel: None,
             text_dragging: false,
@@ -695,6 +698,7 @@ impl MailView {
                     view.calendar_sees(&event, cx);
                     view.compose_sees(&event, cx);
                     view.outbox_sees(&event, cx);
+                    view.undo_send_sees(&event, cx);
                     view.notice_sees(&event, cx);
                     view.reminders_see(&event, cx);
                     view.invite_sees(&event);
@@ -3644,6 +3648,7 @@ impl Render for MailView {
             .when(self.layout.show_activity, |d| {
                 d.child(resize_handle("activity-handle", ResizeHandle::Activity)).child(self.render_activity())
             })
+            .children(self.render_undo_send(cx))
             .child(self.render_status_bar(cx));
 
         div()

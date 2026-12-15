@@ -178,6 +178,8 @@ pub struct Settings {
     pub lock_after_minutes: u32,
     /// With an unlock password: lock when Windows locks or the PC goes to sleep.
     pub lock_with_windows: bool,
+    /// Seconds a sent message waits, with an Undo button, before it goes out. 0: off.
+    pub undo_send_seconds: u32,
     /// Whether notices show who wrote and what about. Windows keeps notices and can
     /// show them on the lock screen.
     pub notice_details: NoticeDetails,
@@ -201,6 +203,7 @@ impl Default for Settings {
             mail_look: MailLook::default(),
             lock_after_minutes: 15,
             lock_with_windows: true,
+            undo_send_seconds: 10,
             notice_details: NoticeDetails::default(),
             appearance: Appearance::default(),
         }
@@ -345,6 +348,7 @@ mod tests {
             mail_look: MailLook::Clean,
             lock_after_minutes: 60,
             lock_with_windows: false,
+            undo_send_seconds: 0,
             notice_details: NoticeDetails::Show,
             appearance: Appearance::FollowWindows,
         };
