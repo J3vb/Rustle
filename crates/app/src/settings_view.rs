@@ -138,6 +138,11 @@ impl SettingsView {
     }
 
     #[cfg(test)]
+    pub fn search_text(&self, cx: &App) -> String {
+        self.search.read(cx).text().to_string()
+    }
+
+    #[cfg(test)]
     pub fn search_for(&mut self, text: &str, cx: &mut Context<Self>) {
         self.search.update(cx, |input, cx| input.set_text(text.to_string(), cx));
     }

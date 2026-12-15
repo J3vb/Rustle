@@ -144,6 +144,11 @@ fn settings_search_looks_through_every_tab(cx: &mut TestAppContext) {
     settings_search(&view, cx, "preview");
     assert!(cx.debug_bounds("settings-nothing-found").is_some());
     assert!(cx.debug_bounds("settings-search-results").is_none());
+    let search = center(cx, "settings-search");
+    cx.simulate_click(search, Modifiers::none());
+    cx.simulate_keystrokes("enter");
+    assert_eq!(open_tab(&view, cx), 0, "Enter opens nothing");
+    assert!(view.read_with(cx, |v, cx| v.settings_view.as_ref().unwrap().read(cx).searched(cx) == "preview"));
     settings_search(&view, cx, "notification");
 
     // A tab opens its whole group and ends the search.
@@ -189,4 +194,18 @@ fn enter_in_the_search_opens_the_tab_of_the_first_hit(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     assert_eq!(open_tab(&view, cx), 4);
     assert!(cx.debug_bounds("settings").is_some());
+}
+
+/// Review finding: a tab left a search box with only spaces as it was.
+#[gpui::test]
+fn a_tab_empties_a_search_box_with_only_spaces(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    open_settings_dialog(&view, cx);
+    settings_search(&view, cx, "   ");
+    let text = |view: &gpui::Entity<MailView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, cx| v.settings_view.as_ref().unwrap().read(cx).search_text(cx))
+    };
+    cx.simulate_keystrokes("ctrl-tab");
+    assert_eq!(open_tab(&view, cx), 1, "spaces are no search: the keys still go to the next tab");
+    assert_eq!(text(&view, cx), "");
 }
