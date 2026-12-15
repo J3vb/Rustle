@@ -226,7 +226,8 @@ fn open_main(
         window.on_window_should_close(cx, move |_, cx| {
             let _ = main.update(cx, |view, cx| {
                 view.save_layout_now();
-                view.close_readers(cx)
+                view.close_readers(cx);
+                view.close_popped_all(cx);
             });
             true
         });
