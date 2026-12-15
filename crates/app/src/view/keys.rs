@@ -35,6 +35,7 @@ pub(super) const WHAT_KEYS_DO: &[(&str, &str)] = &[
     ("AnswerDeleteNo", "question before a delete for good: no, keep it"),
     ("ArchiveMessage", "archive"),
     ("OpenMoveMenu", "move to a folder"),
+    ("OpenSnoozeMenu", "snooze: hide until later"),
     ("CloseMenu", "close a list or menu"),
     ("CopyText", "copy text from the open message"),
     ("OpenMailFile", "open a saved mail file (.eml)"),
