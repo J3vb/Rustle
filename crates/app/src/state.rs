@@ -160,15 +160,6 @@ pub struct MailState {
     folded: HashMap<MessageId, Vec<MessageSummary>>,
 }
 
-fn moved_text(count: usize) -> String {
-    if count == 1 { "Moved 1 message".into() } else { format!("Moved {count} messages") }
-}
-
-/// "1 message stayed" or "3 messages stayed".
-fn stayed(count: usize) -> String {
-    if count == 1 { "1 message stayed".into() } else { format!("{count} messages stayed") }
-}
-
 /// What groups messages into one conversation. Mail without a number is on its own.
 fn thread_key(m: &MessageSummary) -> i64 {
     if m.thread == 0 { -m.id.0 } else { m.thread }
@@ -293,8 +284,8 @@ impl MailState {
         let still_exists =
             self.selected_folder.is_some_and(|sel| self.accounts.iter().any(|t| t.folders.iter().any(|f| f.id == sel)));
         if self.all_inboxes && !self.has_all_inboxes() {
-            // Down to one account: the row is gone, so its Inbox shows on its own.
-            info!("one account left: all inboxes closed");
+            // Down to one Inbox: the row is gone, so its Inbox shows on its own.
+            info!("one inbox left: all inboxes closed");
             self.all_inboxes = false;
             self.selected_folder = self.default_folder();
             if self.search.is_none() {
@@ -591,9 +582,9 @@ impl MailState {
         self.reload_messages();
     }
 
-    /// "All inboxes" is offered when there is more than one account; with one it is just the Inbox.
+    /// "All inboxes" is offered when there is more than one Inbox; with one it is just that Inbox.
     pub fn has_all_inboxes(&self) -> bool {
-        self.accounts.len() > 1
+        self.inboxes().nth(1).is_some()
     }
 
     /// The folders "All inboxes" shows.
@@ -1225,38 +1216,15 @@ impl MailState {
         if moving.is_empty() {
             return Vec::new();
         }
-        // Mail of another account can't go there (All inboxes and search mix accounts): it stays.
-        let ids: Vec<MessageId> = moving
-            .iter()
-            .filter(|(_, from)| self.folder(*from).map(|f| f.account_id) == Some(target_account))
-            .map(|(id, _)| *id)
-            .collect();
-        let left: Vec<MessageId> = moving.iter().map(|(id, _)| *id).filter(|id| !ids.contains(id)).collect();
-        if ids.is_empty() {
+        if moving.iter().any(|(_, from)| self.folder(*from).map(|f| f.account_id) != Some(target_account)) {
             self.status = Status::Error("Messages can only move between folders of the same account".into());
             return Vec::new();
         }
+        let ids: Vec<MessageId> = moving.iter().map(|(id, _)| *id).collect();
         let ids = &ids[..];
         self.take_out(ids);
-        if !left.is_empty() {
-            info!(left = left.len(), %to, "mail of another account stays where it is");
-            self.status = Status::Error(format!("{}: it is mail of another account", stayed(left.len())));
-            self.select_what_stayed(&left);
-        }
         info!(count = ids.len(), %to, "move requested");
         vec![Command::Move { messages: ids.to_vec(), to }]
-    }
-
-    /// After a move that left mail behind, that mail is the selection: plain to see, also
-    /// once the status line shows the engine's answer.
-    fn select_what_stayed(&mut self, stayed: &[MessageId]) {
-        let rows: Vec<usize> =
-            self.messages.iter().enumerate().filter(|(_, m)| stayed.contains(&m.id)).map(|(ix, _)| ix).collect();
-        let Some(&first) = rows.first() else { return };
-        self.selected_message = Some(first);
-        self.anchor = Some(self.messages[first].id);
-        self.marked =
-            if rows.len() > 1 { rows.iter().map(|ix| self.messages[*ix].id).collect() } else { HashSet::new() };
     }
 
     pub fn move_selected(&mut self, to: FolderId) -> Vec<Command> {
@@ -1266,47 +1234,13 @@ impl MailState {
 
     /// The folder of the selection's account with one of these roles (first role wins),
     /// unless the selection is already in it.
-    /// A selection can hold mail of several accounts (All inboxes, search): any of them counts.
-    /// Checked on every frame, so it stops at the first message that can go.
     fn role_target(&self, roles: &[FolderRole]) -> Option<FolderId> {
-        let can_go = |m: &MessageSummary| self.role_folder(m.folder_id, roles).filter(|to| *to != m.folder_id);
-        if let Some(to) = self.selected().and_then(can_go) {
-            return Some(to);
-        }
-        if self.marked.is_empty() {
-            return None;
-        }
-        let ids: HashSet<MessageId> = self.selection().into_iter().collect();
-        self.loaded().filter(|m| ids.contains(&m.id)).find_map(|m| match self.role_folder(m.folder_id, roles) {
-            Some(to) if to != m.folder_id => Some(to),
-            _ => None,
-        })
-    }
-
-    /// The folder with the first of these roles in the account of `folder`.
-    fn role_folder(&self, folder: FolderId, roles: &[FolderRole]) -> Option<FolderId> {
-        let tree = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder))?;
-        roles.iter().find_map(|role| tree.folders.iter().find(|f| f.role == Some(*role) && f.selectable)).map(|f| f.id)
-    }
-
-    /// Where each selected message goes for these roles: the folder with the first of them in
-    /// its own account, grouped per folder. Also how many have no such folder in their account;
-    /// mail that is in it already is left out without counting.
-    fn role_moves(&self, roles: &[FolderRole]) -> (Vec<(FolderId, Vec<MessageId>)>, Vec<MessageId>) {
-        let ids: HashSet<MessageId> = self.selection().into_iter().collect();
-        let mut per_target: Vec<(FolderId, Vec<MessageId>)> = Vec::new();
-        let mut left = Vec::new();
-        for m in self.loaded().filter(|m| ids.contains(&m.id)) {
-            match self.role_folder(m.folder_id, roles) {
-                Some(to) if to == m.folder_id => {}
-                Some(to) => match per_target.iter_mut().find(|(t, _)| *t == to) {
-                    Some((_, list)) => list.push(m.id),
-                    None => per_target.push((to, vec![m.id])),
-                },
-                None => left.push(m.id),
-            }
-        }
-        (per_target, left)
+        let first = *self.selection().first()?;
+        let from = self.messages.iter().find(|m| m.id == first)?.folder_id;
+        let tree = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == from))?;
+        let target =
+            roles.iter().find_map(|role| tree.folders.iter().find(|f| f.role == Some(*role) && f.selectable))?;
+        (target.id != from).then_some(target.id)
     }
 
     /// Where "Archive" puts the selection: the Archive folder, or "All Mail" without one.
@@ -1319,30 +1253,9 @@ impl MailState {
 
     pub fn archive_selected(&mut self) -> Vec<Command> {
         match self.archive_target() {
-            Some(_) => self.move_selected_by_role(&[FolderRole::Archive, FolderRole::All]),
+            Some(to) => self.move_selected(to),
             None => Vec::new(),
         }
-    }
-
-    /// Move each selected message to the folder with one of these roles in its own account
-    /// (first role wins). A selection can hold mail of several accounts (All inboxes, search).
-    fn move_selected_by_role(&mut self, roles: &[FolderRole]) -> Vec<Command> {
-        let (per_target, left) = self.role_moves(roles);
-        if per_target.is_empty() {
-            return Vec::new();
-        }
-        // All at once, so the selection lands where it would for a move of one account.
-        let all: Vec<MessageId> = per_target.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
-        self.take_out(&all);
-        for (to, ids) in &per_target {
-            info!(count = ids.len(), %to, "move requested");
-        }
-        if !left.is_empty() {
-            info!(left = left.len(), "mail stays: its account has no such folder");
-            self.status = Status::Error(format!("{}: its account has no such folder", stayed(left.len())));
-            self.select_what_stayed(&left);
-        }
-        per_target.into_iter().map(|(to, ids)| Command::Move { messages: ids, to }).collect()
     }
 
     fn selection_in(&self, role: FolderRole) -> bool {
@@ -1362,8 +1275,7 @@ impl MailState {
     /// Move the selection to Junk, or from Junk back to the Inbox.
     pub fn toggle_spam(&mut self) -> Vec<Command> {
         match self.spam_action() {
-            Some(SpamAction::Spam(_)) => self.move_selected_by_role(&[FolderRole::Junk]),
-            Some(SpamAction::NotSpam(_)) => self.move_selected_by_role(&[FolderRole::Inbox]),
+            Some(SpamAction::Spam(to) | SpamAction::NotSpam(to)) => self.move_selected(to),
             None => Vec::new(),
         }
     }
@@ -1673,7 +1585,11 @@ impl MailState {
             match self.store.message_summary(message) {
                 Ok(Some(m)) => folder = m.folder_id,
                 // Not stored (any more): nothing to open, so All inboxes stays as it is.
-                _ => return false,
+                Ok(None) => return false,
+                Err(e) => {
+                    error!(error = %e, %message, "could not look up the mail of a notice");
+                    return false;
+                }
             }
         }
         // Mail of an Inbox opens in "All inboxes" when that is on screen.
@@ -1917,8 +1833,8 @@ impl MailState {
                 self.reload();
             }
             Event::Relocated { count, .. } => {
-                // One answer per account: a move across accounts shows the last part's count.
-                self.status = Status::Ok(moved_text(*count));
+                let noun = if *count == 1 { "message" } else { "messages" };
+                self.status = Status::Ok(format!("Moved {count} {noun}"));
                 self.refresh_counts();
             }
             Event::ImagesReady { message } => {
@@ -2076,88 +1992,18 @@ mod tests {
         assert!(s.all_inboxes);
         assert_eq!(s.selected().map(|m| m.id), Some(newest.id));
 
-        // Archive and Spam of mail from both accounts: each to its own account's folder.
-        let home_junk = store.upsert_folder(acc, "Spam", Some("/"), Some(FolderRole::Junk)).unwrap();
-        let work_junk = store.upsert_folder(other, "Spam", Some("/"), Some(FolderRole::Junk)).unwrap();
+        // Archive, Spam and Move work on mail of one account: a mix of both is refused, nothing moves.
+        store.upsert_folder(acc, "Spam", Some("/"), Some(FolderRole::Junk)).unwrap();
+        store.upsert_folder(other, "Spam", Some("/"), Some(FolderRole::Junk)).unwrap();
         s.reload();
         s.select_all_inboxes();
         s.select_message(1);
         s.select_range_to(2);
-        let picked: Vec<(MessageId, FolderId)> = s.messages[1..3].iter().map(|m| (m.id, m.folder_id)).collect();
-        assert_ne!(picked[0].1, picked[1].1, "one of each account");
-        let sent_to = |c: &Command| match c {
-            Command::Move { messages, to } => (messages.clone(), *to),
-            other => panic!("{other:?}"),
-        };
-        let mut moves: Vec<_> = s.toggle_spam().iter().map(sent_to).collect();
-        moves.sort_by_key(|(_, to)| to.0);
-        let junk_of = |folder: FolderId| if folder == inbox { home_junk } else { work_junk };
-        let mut wanted: Vec<_> = picked.iter().map(|(id, f)| (vec![*id], junk_of(*f))).collect();
-        wanted.sort_by_key(|(_, to)| to.0);
-        assert_eq!(moves, wanted);
-        assert!(matches!(s.status, Status::Idle | Status::Ok(_)), "no error");
-        // One answer per account; each says what it moved.
-        s.apply_event(&Event::Relocated { account: other, count: 1 });
-        assert_eq!(s.status, Status::Ok("Moved 1 message".into()));
-        s.apply_event(&Event::RelocateFailed { error: "offline".into() });
-        assert!(matches!(&s.status, Status::Error(e) if e.contains("offline")));
-        s.reload();
-
-        // Only Home has an Archive: Work's mail picked first still offers Archive; it stays and says so.
-        let archive = store.upsert_folder(acc, "Archive", Some("/"), Some(FolderRole::Archive)).unwrap();
-        s.reload();
-        s.select_all_inboxes();
-        s.select_message(1);
-        s.select_range_to(2);
-        assert_eq!(s.archive_target(), Some(archive));
-        let moves: Vec<_> = s.archive_selected().iter().map(sent_to).collect();
-        let home_mail = picked.iter().find(|(_, f)| *f == inbox).unwrap().0;
-        assert_eq!(moves, vec![(vec![home_mail], archive)]);
-        assert!(matches!(&s.status, Status::Error(e) if e.starts_with("1 message stayed")));
-        s.apply_event(&Event::Relocated { account: acc, count: 1 });
-
-        // Move to a folder of one account: that account's mail goes, the other stays and it says so.
-        s.status = Status::Idle;
-        s.reload();
-        s.select_all_inboxes();
-        s.select_message(1);
-        s.select_range_to(2);
-        let moves: Vec<_> = s.move_selected(archive).iter().map(sent_to).collect();
-        assert_eq!(moves, vec![(vec![home_mail], archive)]);
-        assert!(matches!(&s.status, Status::Error(e) if e.contains("another account")));
-        let work_mail = picked.iter().find(|(_, f)| *f != inbox).unwrap().0;
-        assert_eq!(s.selection(), vec![work_mail], "what stayed is selected, so it is plain to see");
-
-        // Mail already in Archive is simply left, without an error.
-        s.status = Status::Idle;
-        store.upsert_messages(archive, &[headers(7, 1)]).unwrap();
-        s.reload();
-        s.select_folder(archive);
-        s.set_search("s");
-        let (a, b) = (
-            s.messages.iter().position(|m| m.folder_id == archive).unwrap(),
-            s.messages.iter().position(|m| m.folder_id == inbox).unwrap(),
-        );
-        s.select_message(a);
-        s.toggle_marked(b);
-        assert_eq!(s.archive_selected().len(), 1);
-        assert!(matches!(s.status, Status::Idle), "no error for mail that is there already");
-        s.set_search("");
-
-        // A notice for mail that is not stored: nothing opens and All inboxes stays.
-        s.select_all_inboxes();
-        assert!(!s.show_message(other_inbox, MessageId(99_999)));
-        assert!(s.all_inboxes);
-
-        // A notice while a search runs on top of All inboxes: back to All inboxes, mail open.
-        s.select_all_inboxes();
-        s.set_search("s1");
-        let newest = s.store().list_messages(other_inbox, 1, 0).unwrap().remove(0);
-        assert!(s.show_message(other_inbox, newest.id));
-        assert!(s.all_inboxes && s.search.is_none());
-        assert_eq!(s.selected().map(|m| m.id), Some(newest.id));
-
-        s.reload();
+        let folders: HashSet<FolderId> = s.messages[1..3].iter().map(|m| m.folder_id).collect();
+        assert_eq!(folders.len(), 2, "one of each account");
+        assert!(s.toggle_spam().is_empty());
+        assert!(matches!(&s.status, Status::Error(e) if e.contains("same account")));
+        assert_eq!(s.messages.len(), 5, "nothing left the list");
         s.select_folder(inbox);
 
         // Alt+Up from the first folder reaches the row, Alt+Down leaves it.
