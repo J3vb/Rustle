@@ -543,21 +543,35 @@ fn a_mail_marked_unread_by_hand_is_not_marked_read_by_the_clock(cx: &mut TestApp
     assert!(seen(&view, cx, 1));
 }
 
-/// Correspondents: mail the user sent shows who it is to, also outside Sent.
+/// Correspondents: mail the user sent shows who it is to, also outside Sent. Mail that
+/// came in shows its sender, also when that poses as the user's own address.
 #[gpui::test]
 fn my_own_mail_in_another_folder_counts_as_outgoing(cx: &mut TestAppContext) {
     let store = store_with_mail();
-    let inbox = store.list_folders(store.list_accounts().unwrap()[0].id).unwrap()[0].id;
+    let folders = store.list_folders(store.list_accounts().unwrap()[0].id).unwrap();
+    let inbox = folders.iter().find(|f| f.role == Some(FolderRole::Inbox)).unwrap().id;
+    let archive = folders.iter().find(|f| f.role.is_none()).unwrap().id;
     let mut mine = store_headers(1);
     mine[0].uid = 40;
     mine[0].date = 1_797_000_900;
     mine[0].from = Some(Address { name: Some("Me".into()), email: "ME@telenet.be".into() });
     store.upsert_messages(inbox, &mine).unwrap();
+    store.upsert_messages(archive, &mine).unwrap();
+    store.upsert_messages(archive, &store_headers(1)).unwrap();
     let (view, _rec, cx) = open_wide_with(cx, store, every_column());
     view.read_with(cx, |v, _| {
-        assert!(v.state.is_outgoing(&v.state.messages[0]), "sent by the account itself");
+        assert_eq!(v.state.messages[0].from.as_ref().unwrap().email, "ME@telenet.be");
+        assert!(!v.state.is_outgoing(&v.state.messages[0]), "in the Inbox it came in, whoever it says it is from");
         assert!(!v.state.is_outgoing(&v.state.messages[1]), "sent by Anna");
-        assert!(v.state.spam_action_at(0).is_none(), "no Junk folder here");
+    });
+    view.update(cx, |v, cx| {
+        v.state.select_folder(archive);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        let outgoing: Vec<bool> = v.state.messages.iter().map(|m| v.state.is_outgoing(m)).collect();
+        assert_eq!(outgoing, [true, false], "my own mail in a folder of mine, and one from somebody else");
     });
 }
 

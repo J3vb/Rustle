@@ -184,7 +184,7 @@ Above the mail list is a row with the names of its columns: **From**, **Subject*
 | **Attachment** | A paperclip on mail that carries files. |
 | **From** | Who sent the mail. |
 | **To** | Who the mail is to. Handy in the Sent folder. |
-| **Correspondents** | Who the mail is with: the sender, and in Sent and Drafts the people it is to. One column that fits every folder. |
+| **Correspondents** | Who the mail is with: the sender, and for mail you sent the people it is to (all of Sent and Drafts, and your own mail in Archive, Trash or a folder of yours). One column that fits every folder. |
 | **Read or unread** | A dot: filled for unread mail. Click it to mark the mail read or unread. |
 | **Junk** | Click the mark to move the mail to Junk. In the Junk folder it moves the mail back to the Inbox. Empty when the account has no Junk folder. |
 | **Size** | How big the mail is. |

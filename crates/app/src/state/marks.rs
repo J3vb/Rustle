@@ -6,7 +6,7 @@ use rustle_domain::{FolderId, FolderRole, MessageId, MessageSummary};
 use rustle_engine::{Command, FlagChange};
 use tracing::info;
 
-use super::{AccountTree, MailState, SpamAction};
+use super::{MailState, SpamAction};
 
 impl MailState {
     /// Mark read or unread. With several selected: all read if any is unread, otherwise all unread.
@@ -135,13 +135,20 @@ impl MailState {
         self.folder(folder).is_some_and(|f| matches!(f.role, Some(FolderRole::Sent | FolderRole::Drafts)))
     }
 
-    /// Mail that goes out: it lies in Sent or Drafts, or (in Archive, Trash or "All
-    /// Mail") the sender is the account itself. The list shows who it is to.
+    /// Mail that goes out: the list shows who it is to. That is all mail of Sent and
+    /// Drafts, and elsewhere (Archive, Trash, "All Mail", the user's own folders) mail
+    /// that the account itself sent. Never mail of the Inbox or Junk: what comes in
+    /// shows its sender, also when that poses as the user's own address.
     pub fn is_outgoing(&self, m: &MessageSummary) -> bool {
-        let own = |t: &&AccountTree| t.folders.iter().any(|f| f.id == m.folder_id);
-        let me = self.accounts.iter().find(own).map(|t| t.account.config.email.as_str());
-        self.holds_own_mail(m.folder_id)
-            || m.from.as_ref().is_some_and(|a| me.is_some_and(|me| a.email.eq_ignore_ascii_case(me)))
+        let Some(tree) = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == m.folder_id)) else {
+            return false;
+        };
+        let role = tree.folders.iter().find(|f| f.id == m.folder_id).and_then(|f| f.role);
+        match role {
+            Some(FolderRole::Sent | FolderRole::Drafts) => true,
+            Some(FolderRole::Inbox | FolderRole::Junk) => false,
+            _ => m.from.as_ref().is_some_and(|a| a.email.eq_ignore_ascii_case(&tree.account.config.email)),
+        }
     }
 
     /// The user marked mail unread by hand. When the open mail is part of it, the clock
