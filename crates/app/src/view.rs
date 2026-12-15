@@ -1025,12 +1025,15 @@ impl MailView {
         let (settings, fonts) = (self.settings.clone(), crate::settings_view::fonts_to_offer(cx));
         let trusted = self.state.store().picture_sender_count().unwrap_or(0);
         let lock = self.security.as_ref().map(Security::password_set);
+        // Not in the demo: that would make Windows start the demo.
+        let autostart = self.security.as_ref().and_then(|_| crate::autostart::current());
         let own_folder_order = !self.state.order.folders.is_empty();
         let own_account_order = !self.state.order.accounts.is_empty();
         let view = cx.new(|cx| {
             let mut view = SettingsView::new(settings, fonts, trusted, cx).with_lock(lock);
             view.own_folder_order = own_folder_order;
             view.own_account_order = own_account_order;
+            view.autostart = autostart;
             view
         });
         self._settings_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &SettingsEvent, cx| match ev {
@@ -8395,6 +8398,7 @@ mod tests {
     }
 
     mod actions;
+    mod autostart;
     mod calendar_address;
     mod columns;
     mod compose;

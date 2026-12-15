@@ -29,8 +29,28 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --all --check
-      # The GPUI app is linted on Windows; Linux needs extra system libraries for it.
+      # The GPUI app is linted in its own jobs (Linux and Windows): it needs system libraries.
       - run: cargo clippy --all-targets
+
+  app-linux:
+    name: App on Linux (clippy and tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: System libraries GPUI builds against
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libvulkan1
+      - run: cargo clippy --locked --workspace --all-targets
+      - run: cargo test --locked -p rustle-app
 
   test-linux:
     name: Tests (Linux, with real mail server)
