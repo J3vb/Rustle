@@ -29,7 +29,7 @@ impl MailState {
         let email = tree.account.config.email.clone();
         let f = f.clone();
         let changed = self.hidden.set(&email, &f, hide);
-        if changed && !self.can_open_a_folder() {
+        if changed && hide && !self.can_open_a_folder() {
             // Nothing left to open: keep this one.
             self.hidden.set(&email, &f, !hide);
             self.status = super::Status::Ok("Keep at least one folder in the folder list".into());
