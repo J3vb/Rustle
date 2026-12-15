@@ -32,6 +32,7 @@ pub enum Icon {
     NotSpam,
     MoveTo,
     More,
+    Columns,
 }
 
 macro_rules! drawing {
@@ -111,6 +112,9 @@ impl Icon {
                 r#"<path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2.5h8.5A1.5 1.5 0 0 1 21 9v9.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z"/><path d="M8.5 14h7"/><path d="M13 11.5l2.5 2.5-2.5 2.5"/>"#
             ),
             Icon::More => drawing!("2.6", r#"<path d="M5 12h.01M12 12h.01M19 12h.01"/>"#),
+            Icon::Columns => {
+                drawing!("1.8", r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 4v16"/>"#)
+            }
         }
     }
 
@@ -129,16 +133,16 @@ impl Icon {
 
     /// The colour a folder icon gets in the folder list.
     pub fn folder_color(self) -> Hsla {
-        let hex = match self {
-            Icon::Inbox => 0x6CA6F0,
-            Icon::Drafts => 0xB48CF0,
-            Icon::Sent => 0x6CC79A,
-            Icon::Spam => 0xE8914F,
-            Icon::Trash => 0x9AA3AE,
-            Icon::Archive => 0xD9B45A,
-            _ => 0xC9A45C,
+        let (dark, light) = match self {
+            Icon::Inbox => (0x6CA6F0, 0x2F68B8),
+            Icon::Drafts => (0xB48CF0, 0x7650C0),
+            Icon::Sent => (0x6CC79A, 0x2C8456),
+            Icon::Spam => (0xE8914F, 0xB85A17),
+            Icon::Trash => (0x9AA3AE, 0x6B7480),
+            Icon::Archive => (0xD9B45A, 0x9A7210),
+            _ => (0xC9A45C, 0x9A7A2E),
         };
-        rgb(hex).into()
+        rgb(if crate::theme::is_light() { light } else { dark }).into()
     }
 }
 
@@ -158,7 +162,7 @@ pub fn chevron(open: bool, color: Hsla) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 23] = [
+    const ALL: [Icon; 24] = [
         Icon::Chevron,
         Icon::Envelope,
         Icon::Inbox,
@@ -182,6 +186,7 @@ mod tests {
         Icon::NotSpam,
         Icon::MoveTo,
         Icon::More,
+        Icon::Columns,
     ];
 
     #[test]

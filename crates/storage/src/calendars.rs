@@ -185,6 +185,13 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// Forget what was found (or not found), so the next sync looks again.
+    pub fn forget_dav_endpoint(&self, account: AccountId, kind: &str) -> Result<()> {
+        self.conn()
+            .execute("DELETE FROM dav_endpoints WHERE account_id = ?1 AND kind = ?2", params![account.0, kind])?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -243,6 +250,8 @@ mod tests {
         assert_eq!(s.dav_endpoint(acc, "caldav").unwrap(), Some(DavEndpoint { url: None, checked_at: 100 }));
         s.set_dav_endpoint(acc, "caldav", Some("https://x/"), 200).unwrap();
         assert_eq!(s.dav_endpoint(acc, "caldav").unwrap().unwrap().url.as_deref(), Some("https://x/"));
+        s.forget_dav_endpoint(acc, "caldav").unwrap();
+        assert_eq!(s.dav_endpoint(acc, "caldav").unwrap(), None);
         s.upsert_calendar(acc, "https://x/work/", "Work", None).unwrap();
         s.delete_account(acc).unwrap();
         assert!(s.all_calendars().unwrap().is_empty());

@@ -1,5 +1,6 @@
 //! Talking to mail servers: IMAP for reading, SMTP for sending.
 
+mod answer;
 pub mod caldav;
 pub mod contacts;
 pub mod graph;
@@ -9,6 +10,7 @@ pub mod mime;
 pub mod original;
 pub mod people;
 mod rows;
+pub mod safelink;
 pub mod smtp;
 mod timeout;
 mod tls;

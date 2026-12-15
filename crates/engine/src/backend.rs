@@ -18,8 +18,14 @@ pub trait MailBackend: Send + Sync {
     async fn send(&self, account: &Account, creds: &Credentials, message: OutgoingMessage) -> Result<(), EngineError>;
     /// Download a picture a message shows from the web. Returns (mime type, bytes).
     async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), EngineError>;
-    /// A client for the account's calendar server.
-    async fn dav(&self, account: &Account, creds: Credentials) -> Result<Box<dyn DavSession>, EngineError>;
+    /// A client for the account's calendar server. Only `trusted` hosts (and
+    /// their subdomains) get the login.
+    async fn dav(
+        &self,
+        account: &Account,
+        creds: Credentials,
+        trusted: Vec<String>,
+    ) -> Result<Box<dyn DavSession>, EngineError>;
     /// A client for the account's address book.
     async fn contacts(
         &self,
@@ -91,7 +97,12 @@ impl MailBackend for ImapBackend {
         crate::images::download(url).await
     }
 
-    async fn dav(&self, account: &Account, creds: Credentials) -> Result<Box<dyn DavSession>, EngineError> {
+    async fn dav(
+        &self,
+        account: &Account,
+        creds: Credentials,
+        trusted: Vec<String>,
+    ) -> Result<Box<dyn DavSession>, EngineError> {
         if account.config.provider == rustle_domain::Provider::Microsoft {
             let Credentials::OAuth2 { access_token } = &creds else {
                 return Err(EngineError::Auth("Outlook calendars need browser sign-in".into()));
@@ -99,7 +110,6 @@ impl MailBackend for ImapBackend {
             let client = rustle_protocol::graph::GraphClient::new(access_token, rustle_protocol::graph::GRAPH_BASE)?;
             return Ok(Box::new(crate::calendar::GraphSession::new(client)));
         }
-        let trusted = crate::calendar::trusted_hosts(account);
         Ok(Box::new(rustle_protocol::caldav::DavClient::new(&account.config.username, creds, trusted)?))
     }
 

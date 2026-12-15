@@ -89,7 +89,8 @@ pub enum ThreadRow {
     Single,
     /// The newest mail of a conversation of `count` mails in this list. `flagged`
     /// and `files`: what the row should show, for a closed conversation any of its mail.
-    Lead { count: usize, unread: usize, open: bool, flagged: bool, files: bool },
+    /// `size`: the bytes the row stands for, for a closed conversation all its mail.
+    Lead { count: usize, unread: usize, open: bool, flagged: bool, files: bool, size: usize },
     /// An older mail of a conversation that is shown opened.
     Member,
 }
@@ -141,6 +142,8 @@ pub struct MailState {
     /// Commands that came out of handling an engine event; the view sends them.
     pending: Vec<Command>,
     syncing: HashSet<AccountId>,
+    /// Recent problems, so one is not lost when the status line moves on.
+    pub notices: crate::notices::Notices,
     /// How many messages the list may hold right now. Grows a page at a time.
     limit: u32,
     /// The store holds more messages for this list than `limit` let in.
@@ -243,6 +246,7 @@ impl MailState {
             update: Update::None,
             pending: Vec::new(),
             syncing: HashSet::new(),
+            notices: Default::default(),
             limit: MESSAGE_PAGE,
             has_more: false,
             older_on_server: 0,
@@ -423,6 +427,7 @@ impl MailState {
                 open: false,
                 flagged: m.flags.flagged || rest.iter().any(|m| m.flags.flagged),
                 files: m.has_attachments || rest.iter().any(|m| m.has_attachments),
+                size: m.size as usize + rest.iter().map(|m| m.size as usize).sum::<usize>(),
             };
         }
         if index > 0 && thread_key(&self.messages[index - 1]) == key {
@@ -433,7 +438,14 @@ impl MailState {
         if count > 1 {
             // Opened: every mail has its own row, so this row only speaks for itself.
             let unread = unread.min(usize::from(!m.flags.seen));
-            ThreadRow::Lead { count, unread, open: true, flagged: m.flags.flagged, files: m.has_attachments }
+            ThreadRow::Lead {
+                count,
+                unread,
+                open: true,
+                flagged: m.flags.flagged,
+                files: m.has_attachments,
+                size: m.size as usize,
+            }
         } else {
             ThreadRow::Single
         }
@@ -748,6 +760,42 @@ impl MailState {
         } as usize;
         self.select_message(next);
         Some(next)
+    }
+
+    /// The next unread message below the selected one; after the last row, the
+    /// first unread one from the top. A closed conversation with unread mail inside
+    /// is opened at that mail. None when nothing else in the list is unread.
+    pub fn select_next_unread(&mut self) -> Option<usize> {
+        let n = self.messages.len();
+        let sel = self.selected_message;
+        let start = sel.map_or(0, |i| i + 1).min(n);
+        let row = sel
+            .filter(|&i| self.folded_unread(i))
+            .or_else(|| (start..n).chain(0..start).find(|&i| Some(i) != sel && self.has_unread(i)))?;
+        self.clear_marks();
+        // A closed conversation whose unread mail is inside: open it and go to that mail.
+        let found = if self.folded_unread(row) {
+            self.set_thread_open(row, true);
+            let key = thread_key(&self.messages[row]);
+            (row..self.messages.len())
+                .take_while(|&i| thread_key(&self.messages[i]) == key)
+                .find(|&i| !self.messages[i].flags.seen)
+                .unwrap_or(row)
+        } else {
+            row
+        };
+        self.select_message(found);
+        Some(found)
+    }
+
+    /// Row `i` is unread, or stands for a closed conversation with unread mail in it.
+    fn has_unread(&self, i: usize) -> bool {
+        !self.messages[i].flags.seen || self.folded_unread(i)
+    }
+
+    /// Row `i` stands for a closed conversation with unread mail folded inside.
+    fn folded_unread(&self, i: usize) -> bool {
+        self.folded.get(&self.messages[i].id).is_some_and(|rest| rest.iter().any(|m| !m.flags.seen))
     }
 
     pub fn select_first(&mut self) -> Option<usize> {
@@ -1732,9 +1780,24 @@ impl MailState {
                 self.reload();
             }
         }
-        if !self.syncing.is_empty() {
+        self.note_problem();
+        // A sync that is still running must not hide a problem: the status bar
+        // shows that it is syncing next to the message (`syncing_accounts`).
+        if !self.syncing.is_empty() && !matches!(self.status, Status::Error(_)) {
             self.status = Status::Syncing(self.syncing.len());
         }
+    }
+
+    /// Put the problem on the status line, if there is one, in the notice list.
+    pub fn note_problem(&mut self) {
+        if let Status::Error(text) = &self.status {
+            self.notices.note(text, chrono::Local::now());
+        }
+    }
+
+    /// How many accounts are syncing right now.
+    pub fn syncing_accounts(&self) -> usize {
+        self.syncing.len()
     }
 
     /// Re-read unread/total counts for the sidebar without touching the list.
@@ -2118,7 +2181,7 @@ mod tests {
         s.apply_event(&Event::FlagsChanged { changed: 0, error: Some("offline".into()) });
         assert_eq!(s.total_unread(), 5);
         assert!(matches!(&s.status, Status::Error(m) if m.contains("offline")));
-        store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })]).unwrap();
+        store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })], i64::MAX).unwrap();
         s.apply_event(&Event::FlagsChanged { changed: 1, error: None });
         assert_eq!(s.total_unread(), 4);
         assert_eq!(s.status, Status::Ok("Changed 1 message".into()));
@@ -2243,6 +2306,26 @@ mod tests {
         assert!(matches!(&s.status, Status::Error(m) if m.contains("bad password")));
         s.apply_event(&Event::SyncFinished { account: acc, report: SyncReport::default() });
         assert!(!s.accounts[0].needs_sign_in);
+    }
+
+    /// Architecture review: an error that came while another account was still
+    /// syncing was replaced by "Syncing 1 account(s)" in the same call, unseen.
+    #[test]
+    fn a_problem_stays_visible_while_another_account_syncs_and_is_kept_in_the_list() {
+        let (store, acc, _, _) = store_with_mail();
+        let other = store.insert_account(&preset(Provider::Custom, "two@example.com", "Two")).unwrap();
+        let mut s = MailState::new(store);
+        s.apply_event(&Event::SyncStarted { account: acc });
+        s.apply_event(&Event::SyncStarted { account: other });
+        s.apply_event(&Event::SyncFailed { account: other, error: "server said no".into(), needs_sign_in: false });
+        assert!(matches!(&s.status, Status::Error(m) if m.contains("server said no")), "{:?}", s.status);
+        assert_eq!(s.syncing_accounts(), 1, "the bar still says one account syncs");
+        assert_eq!(s.notices.len(), 1);
+        s.apply_event(&Event::SyncStarted { account: other });
+        assert!(matches!(&s.status, Status::Error(_)), "a sync starting does not hide it");
+        s.apply_event(&Event::SyncFinished { account: acc, report: SyncReport::default() });
+        assert_eq!(s.notices.iter().next().unwrap().text, "two@example.com: server said no");
+        assert_eq!(s.notices.len(), 1, "noted once");
     }
 
     #[test]
@@ -3097,6 +3180,35 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         s.messages.iter().map(|m| (m.subject.as_str(), m.date)).collect()
     }
 
+    /// Review finding: N also finds unread mail folded inside a closed conversation.
+    #[test]
+    fn n_finds_unread_mail_inside_a_closed_conversation() {
+        let (store, _, _) = store_with_conversation();
+        let mut s = MailState::new(store);
+        for m in s.messages.iter_mut() {
+            m.flags.seen = true;
+        }
+        for rest in s.folded.values_mut() {
+            for m in rest.iter_mut() {
+                m.flags.seen = m.subject != "Plan";
+            }
+        }
+        s.select_message(2);
+        let plan = s.select_next_unread().expect("the unread mail inside is found");
+        assert_eq!(s.messages[plan].subject, "Plan", "the conversation opened at its unread mail");
+        assert_eq!(
+            s.thread_row(0),
+            ThreadRow::Lead { count: 3, unread: 0, open: true, flagged: false, files: false, size: 1 }
+        );
+        assert_eq!(s.select_next_unread(), None, "nothing else is unread");
+
+        // Selected while closed: N opens that one, too.
+        s.set_thread_open(0, false);
+        s.select_message(0);
+        let plan = s.select_next_unread().unwrap();
+        assert_eq!(s.messages[plan].subject, "Plan");
+    }
+
     /// Review: "Conversation view. Today: every mail is its own row."
     #[test]
     fn a_conversation_is_one_row_that_opens_and_closes() {
@@ -3104,7 +3216,11 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         let mut s = MailState::new(store);
         assert_eq!(subjects(&s), [("Re: Plan", 50), ("s2", 20), ("s1", 10)]);
         assert_eq!(s.loaded_len(), 5);
-        assert_eq!(s.thread_row(0), ThreadRow::Lead { count: 3, unread: 3, open: false, flagged: false, files: false });
+        assert_eq!(
+            s.thread_row(0),
+            ThreadRow::Lead { count: 3, unread: 3, open: false, flagged: false, files: false, size: 3 },
+            "closed: the row stands for all three mails, also for their size"
+        );
         assert_eq!(s.thread_row(1), ThreadRow::Single);
         assert_eq!(s.thread_row(9), ThreadRow::Single);
 
@@ -3112,7 +3228,11 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         s.select_message(1);
         assert!(s.set_thread_open(0, true));
         assert_eq!(subjects(&s), [("Re: Plan", 50), ("Re: Plan", 40), ("Plan", 30), ("s2", 20), ("s1", 10)]);
-        assert_eq!(s.thread_row(0), ThreadRow::Lead { count: 3, unread: 1, open: true, flagged: false, files: false });
+        assert_eq!(
+            s.thread_row(0),
+            ThreadRow::Lead { count: 3, unread: 1, open: true, flagged: false, files: false, size: 1 },
+            "opened: the row stands for its own mail"
+        );
         assert_eq!(
             (s.thread_row(1), s.thread_row(2), s.thread_row(3)),
             (ThreadRow::Member, ThreadRow::Member, ThreadRow::Single)

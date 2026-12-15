@@ -17,6 +17,8 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Key | Does |
 |---|---|
 | ↑ / ↓ (or k / j) | previous / next message |
+| N | next unread message (from the top again after the last one) |
+| ? (or F1) | show all keys; Esc closes the list |
 | Home / End | first / last message |
 | Ctrl+click, Shift+click | select several messages: Ctrl adds or removes one, Shift selects a range |
 | Shift+↑ / Shift+↓ | grow or shrink the selection |
@@ -40,6 +42,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Shift+U | mark every message in the folder as read (also the **Mark all read** button above the list) |
 | F | flag / unflag (all selected messages) |
 | Ctrl+C | copy text from the open message: drag with the mouse to mark text first (double-click marks a word, triple-click a line, Shift+click extends). With nothing marked it copies the whole message. |
+| Ctrl and + / - (or Ctrl + mouse wheel over the text) | make the open mail bigger or smaller. It stays for the next mail until you close Rustle. Ctrl+0 sets it back. |
 | Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good (asks first) |
 | A | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
@@ -79,6 +82,8 @@ When you press Send the message goes into the Outbox and the screen is free agai
 
 **Month** and **Week** at the top (or the keys M and W) switch the view; Rustle remembers your choice. The week view shows Monday to Sunday with the hours down the side, opens on 07:00, and puts all-day events in a row above the hours. Events at the same time stand side by side. A red line marks now. Click a day's name to see its events on the right, click an event to open it, double-click an empty hour to make a new event there. ← → move a day, PageUp / PageDown go back or on (a month in the month view, a week in the week view), T goes to today, N makes a new event. In the month view a click on a grey day of the month before or after selects that day and shows its events; the month stays where it is until you use the arrows. Week numbers stand in front of each week in the month view and in the title of the week view (counted the European way: weeks start on Monday, week 1 holds the first Thursday of the year). Settings has a switch to hide them.
 
+**Calendars on another server than your mail** (for example iCloud): open the account (the gear next to its name), type the address in **Calendar address** and press **Save calendar address**. For iCloud that is `caldav.icloud.com`, with an app-specific password from appleid.apple.com as the account password. The address must use https, because your password goes there. Rustle looks for your calendars there at once. Empty the field and save to let Rustle find the server itself again. Gmail and Outlook calendars always come from Google and Microsoft, so those accounts have no such field.
+
 ## Reminders
 
 An event that has a reminder (set in Google Calendar, Outlook, your phone or any CalDAV program) shows a Windows notification and a line at the top of the Rustle window, at the moment the event asks for, for example 15 minutes before. **Snooze 10 min** hides it for ten minutes, **Dismiss** takes it away for good, **Show in calendar** opens that day. A click on the notification opens the day too; its buttons snooze or dismiss without opening Rustle. A reminder you did not dismiss leaves by itself when the event is over. Rustle must be running to remind you. Settings has a switch to turn reminders off. When you make or change an event, the **Reminder** row sets it: none, at the start, 5, 15 or 30 minutes, 1 hour or 1 day before. A new event starts with none.
@@ -110,7 +115,13 @@ The **Spam** button moves the selected messages to the Junk folder. Inside Junk 
 
 ## Attachments
 
-A 📎 in the list marks mail with a file attached. Click a file in the open message to save it to Downloads and open it; **Save as…** next to the name lets you pick the place and the name, and does not open it.
+A 📎 in the list marks mail with a file attached. Click a file in the open message to save it to the **Rustle** folder in Downloads and open it; **Save as…** next to the name lets you pick the place and the name, and does not open it.
+
+For your safety a click only opens PDFs, pictures, text, calendar and contact files, Office files without macros, zip files, music and video. Anything else (programs, scripts, web pages, Office files with macros, other archives) is saved but not opened: open it yourself only when you trust it. Pictures in SVG format are not shown, and neither are pictures so big they would slow Rustle down.
+
+A PDF shows its first pages as small pictures under the file names. Click a page to see it big over the window; **Previous** and **Next** (or ← and →) go through the pages, and Esc, **Close** or a click beside the page closes it. While a page is big, the other keys do nothing, so you cannot delete the mail under it by accident. **Open in PDF app** opens the file in your own PDF program.
+
+Forgot to attach? When your text says "attached", "bijlage", "pièce jointe" or similar and nothing is attached, the first **Send** stops and says so. Press **Send** again to send it anyway. Words in the quoted mail and in your signature don't count.
 
 ## Original look and clean view
 
@@ -123,10 +134,14 @@ Good to know:
 - A mail that is plain text has no switch: there is only one way to show it.
 - The page can do nothing by itself. Scripts are taken out, it cannot load anything from the internet, and a click on a link goes to Rustle, which opens it in your browser.
 - Pictures from the web follow the same rule as in the clean view (see below). Tracking pixels are never loaded.
-- The page follows the text size of the window. Your font and line spacing only count in the clean view.
+- The page follows the text size of the window and the mail zoom (Ctrl and + / -). Your font and line spacing only count in the clean view.
 - After a click inside the page, the keys (Delete, arrows, R) work again once you click in the message list.
 - While a menu or a window like Settings is open, the card is empty for that moment.
 - The original look uses the web view that comes with Windows (WebView2). If it is missing, Rustle says so above the mail and shows the clean view.
+
+## Safe links
+
+Before a web link from a mail opens, Rustle looks for the tricks of fake mail. When the link shows one site but goes to another (the text says `www.bank.be`, the link goes to `bank.be.evil.net`), hides its real site behind an `@`, goes to a bare number (an IP address) or uses letters from other alphabets that look like ours, a card asks first. It says where the link really goes. **Don't open** (or Esc) keeps it closed; **Open anyway** opens it in your browser. Ordinary links open at once. Rustle checks this from the mail alone; nothing is sent anywhere.
 
 ## Pictures from the web
 
@@ -144,6 +159,14 @@ A message you are writing is saved by itself a moment after you stop typing, and
 
 Click the small wheel behind an account's name in the folder list, type the text under **Signature** and press **Save signature**. It is put under every new message, reply and forward from that account (above the quoted mail). Picking another sender while writing swaps in that account's signature.
 
+## Columns of the mail list
+
+Above the mail list is a row with the names of its columns: **From**, **Subject** and **Date**. Click the small button at the left of that row (or right-click the row) to choose the columns: **From**, **To**, **Size** and **Date** can be switched on and off; a check mark shows what is on. The subject is always there. **To** is handy in the Sent folder.
+
+Drag the line behind **From** or **To** to make that column wider or narrower. A column stops growing where the list runs out of room; make the list wider first if you want more. When the list is too narrow for everything, the name columns shrink first; after that Size is left out, and then To (unless From is switched off), until there is room again. While the names are shrunk like that, their edges cannot be dragged. Your choice and the widths are remembered.
+
+A closed conversation shows the size of all its mails together.
+
 ## Templates
 
 Text you write often, ready with one click. While writing, press **Templates** at the bottom. Click a template to put its text where the cursor is. To make one: write the text in the mail, type a name next to **Save my text as template** and press it. Only what you typed is saved, not the signature or the quoted mail. The same name saves over the old template. **×** deletes a template (click twice). Templates are kept in the encrypted file on this PC.
@@ -156,6 +179,10 @@ The first sync brings in the newest 2000 messages of each folder. The list shows
 
 Rustle keeps a connection open on each Inbox, so new mail shows up within seconds (on servers that support IMAP IDLE; most do). Windows shows a notification with the sender and subject; click it to open the mail. The window title shows how many unread messages your inboxes hold, like `(3) Rustle`. All folders are still checked every 5 minutes, and F5 checks right away.
 
+## Problems
+
+When something goes wrong (a server says no, a sign-in ran out, a file would not save), the status bar at the bottom says so in red. It stays there while other accounts keep syncing. Every problem is also kept in a list: click **⚠** in the status bar to see the recent ones with their time, and **Clear** to empty it.
+
 ## Settings
 
 Open it with the **Settings** button at the top, or Ctrl+,. Every choice applies right away and is remembered.
@@ -163,6 +190,7 @@ Open it with the **Settings** button at the top, or Ctrl+,. Every choice applies
 The settings are on one page, in five groups: **Reading**, **Mail**, **Calendar**, **Privacy and security**, **Accounts and folders**. In a wide window two groups stand next to each other. Type in **Search settings** to keep only the settings that fit (a word from the name, the help line or the group); the round chips after **Jump to** bring a group into view. Esc or **Close** closes the page.
 
 - **Text size**: Small, Normal, Large or Extra large, for everything in the window. Rows and buttons grow with the text.
+- **Colours**: Dark, Light, or Like Windows (follows the light or dark mode of Windows, also when it changes).
 - **Line spacing**: more room between the lines of a message you read or write.
 - **Font**: the standard font, or one that is made to be easy to read. OpenDyslexic and Atkinson Hyperlegible come with Rustle; Verdana, Tahoma, Calibri, Comic Sans and Lexend are offered when your computer has them.
 - **Check all folders**: every 1, 5, 15 or 30 minutes, or only when you press F5.

@@ -6,6 +6,7 @@ use async_imap::types::{Fetch, Flag, NameAttribute};
 use futures::TryStreamExt;
 use rustle_accounts::Credentials;
 use rustle_accounts::oauth::xoauth2_string;
+use rustle_domain::folder_label;
 use rustle_domain::{Flags, FolderRole, MessageHeaders, Security, ServerConfig};
 use tokio::net::TcpStream;
 use tracing::{debug, info, instrument, warn};
@@ -69,6 +70,12 @@ impl RemoteFolderStatus {
         Some(format!("{}:{next}:{}:{modseq}", self.uid_validity, self.exists))
     }
 }
+
+/// The biggest mail Rustle downloads and opens (100 MB). A broken or hostile
+/// server could otherwise send hundreds of MB that are then unpacked to show it.
+pub const MAX_MESSAGE: u32 = 100 * 1_048_576;
+/// Room on top of the mail for the lines around it in the server's answer.
+const FETCH_SLACK: u64 = 1_048_576;
 
 pub struct ImapConnection {
     session: async_imap::Session<IdleTimeout<MaybeTls>>,
@@ -199,7 +206,7 @@ impl ImapConnection {
     }
 
     /// Open a folder read-only.
-    #[instrument(skip(self), fields(host = %self.host))]
+    #[instrument(skip(self, path), fields(host = %self.host, path = %folder_label(path)))]
     pub async fn examine(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
         self.open = None;
         let mb = self.session.examine(path).await?;
@@ -241,7 +248,7 @@ impl ImapConnection {
     }
 
     /// Make a new folder and subscribe to it, so other mail programs show it too.
-    #[instrument(skip(self), fields(host = %self.host))]
+    #[instrument(skip(self, path), fields(host = %self.host, path = %folder_label(path)))]
     pub async fn create_folder(&mut self, path: &str) -> Result<(), ProtocolError> {
         self.session.create(path).await?;
         if let Err(e) = self.session.subscribe(path).await {
@@ -252,7 +259,7 @@ impl ImapConnection {
     }
 
     /// Give a folder another name or place. The server moves its subfolders along.
-    #[instrument(skip(self), fields(host = %self.host))]
+    #[instrument(skip(self, from, to), fields(host = %self.host, from = %folder_label(from), to = %folder_label(to)))]
     pub async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), ProtocolError> {
         self.open = None;
         self.session.rename(from, to).await?;
@@ -265,7 +272,7 @@ impl ImapConnection {
     }
 
     /// Delete a folder and the mail in it for good.
-    #[instrument(skip(self), fields(host = %self.host))]
+    #[instrument(skip(self, path), fields(host = %self.host, path = %folder_label(path)))]
     pub async fn delete_folder(&mut self, path: &str) -> Result<(), ProtocolError> {
         self.open = None;
         self.session.delete(path).await?;
@@ -311,7 +318,7 @@ impl ImapConnection {
     }
 
     /// Open a folder read-write (needed to change flags).
-    #[instrument(skip(self), fields(host = %self.host))]
+    #[instrument(skip(self, path), fields(host = %self.host, path = %folder_label(path)))]
     pub async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
         self.open = None;
         let mb = self.session.select(path).await?;
@@ -321,10 +328,17 @@ impl ImapConnection {
     }
 
     /// The full source of one message in the selected folder, without marking it read.
+    /// At most [`MAX_MESSAGE`] + 1 bytes are asked for, whatever size the server
+    /// claimed, so a longer mail shows as too big. A server that sends more than
+    /// asked anyway is cut off a little past that (the connection is then gone).
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, ProtocolError> {
-        let fetches: Vec<Fetch> =
-            self.session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").await?.try_collect().await?;
+        let query = format!("(UID BODY.PEEK[]<0.{}>)", u64::from(MAX_MESSAGE) + 1);
+        self.session.as_mut().set_read_budget(Some(u64::from(MAX_MESSAGE) + FETCH_SLACK));
+        let fetched =
+            async { self.session.uid_fetch(uid.to_string(), &query).await?.try_collect::<Vec<Fetch>>().await }.await;
+        self.session.as_mut().set_read_budget(None);
+        let fetches = fetched?;
         let raw = fetches.iter().find(|f| f.uid == Some(uid)).and_then(|f| f.body()).map(<[u8]>::to_vec);
         debug!(bytes = raw.as_ref().map(Vec::len), "message source fetched");
         Ok(raw)
@@ -403,7 +417,7 @@ impl ImapConnection {
 
     /// Move messages from the selected folder to `dest`. Uses MOVE when the
     /// server has it, otherwise copy, mark deleted and expunge.
-    #[instrument(skip(self, uids), fields(host = %self.host, count = uids.len()))]
+    #[instrument(skip(self, uids, dest), fields(host = %self.host, count = uids.len(), dest = %folder_label(dest)))]
     pub async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), ProtocolError> {
         if uids.is_empty() {
             return Ok(());
@@ -441,7 +455,7 @@ impl ImapConnection {
     }
 
     /// Store a message in a folder, e.g. a copy of sent mail in Sent.
-    #[instrument(skip(self, raw), fields(host = %self.host, bytes = raw.len()))]
+    #[instrument(skip(self, path, raw), fields(host = %self.host, path = %folder_label(path), bytes = raw.len()))]
     pub async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), ProtocolError> {
         let flags = (!flags.is_empty()).then(|| format!("({})", flags.join(" ")));
         self.session.append(path, flags.as_deref(), None, raw).await?;
