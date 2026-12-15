@@ -9,6 +9,8 @@ use tracing::{debug, error, info};
 
 use crate::sidebar::{Collapsed, Order, arrange};
 
+mod all_inboxes;
+mod notice;
 mod outbox;
 mod own_replies;
 mod snooze;
@@ -110,6 +112,10 @@ pub struct MailState {
     /// A window for one mail: the list holds only this message, whatever folder or search is open elsewhere.
     single: Option<MessageId>,
     pub selected_folder: Option<FolderId>,
+    /// The list shows the Inbox of every account together ("All inboxes").
+    pub all_inboxes: bool,
+    /// The account name of every folder, as the rows of All inboxes show it.
+    pub labels: HashMap<FolderId, String>,
     pub messages: Vec<MessageSummary>,
     pub selected_message: Option<usize>,
     pub status: Status,
@@ -230,6 +236,8 @@ impl MailState {
             order,
             single: None,
             selected_folder: None,
+            all_inboxes: false,
+            labels: HashMap::new(),
             messages: Vec::new(),
             selected_message: None,
             status: Status::Idle,
@@ -286,12 +294,16 @@ impl MailState {
             .collect();
         // Stable: accounts without a chosen place keep the order they were added in, after the others.
         self.accounts.sort_by_key(|t| self.order.account_place(&t.account.config.email));
+        self.labels = self.account_labels();
 
         let still_exists =
             self.selected_folder.is_some_and(|sel| self.accounts.iter().any(|t| t.folders.iter().any(|f| f.id == sel)));
-        if !still_exists {
+        if !self.close_all_inboxes_if_gone() && !still_exists {
             self.selected_folder = self.default_folder();
-            self.selected_message = None;
+            // The list of All inboxes does not depend on that folder: its open mail stays open.
+            if !self.all_inboxes {
+                self.selected_message = None;
+            }
         }
         self.reload_messages();
     }
@@ -321,6 +333,10 @@ impl MailState {
                 error!(error = %e, "search failed");
                 Vec::new()
             }),
+            (None, _) if self.all_inboxes => self.store.list_messages_in(&self.inbox_ids(), ask).unwrap_or_else(|e| {
+                error!(error = %e, "could not load all inboxes");
+                Vec::new()
+            }),
             (None, Some(f)) => self.store.list_messages(f, ask, 0).unwrap_or_else(|e| {
                 error!(error = %e, "could not load messages");
                 Vec::new()
@@ -348,7 +364,7 @@ impl MailState {
         }
         self.arrange(found);
         self.older_on_server = match (&self.search, self.selected_folder) {
-            (None, Some(f)) => self.store.older_on_server(f).unwrap_or(0),
+            (None, Some(f)) if !self.all_inboxes => self.store.older_on_server(f).unwrap_or(0),
             _ => 0,
         };
         // Keep the same message selected after a refresh, even if its position moved.
@@ -426,7 +442,12 @@ impl MailState {
     fn rearrange(&mut self, keep_selected: Option<MessageId>) {
         let mut all: Vec<MessageSummary> = std::mem::take(&mut self.messages);
         all.extend(std::mem::take(&mut self.folded).into_values().flatten());
-        all.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid)));
+        // The same order as the store gave: search results by date and row, a list by date and uid.
+        if self.search.is_some() {
+            all.sort_by_key(|m| std::cmp::Reverse((m.date, m.id.0)));
+        } else {
+            all.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid, m.id.0)));
+        }
         self.arrange(all);
         self.selected_message = keep_selected.and_then(|id| self.messages.iter().position(|m| m.id == id));
     }
@@ -578,7 +599,8 @@ impl MailState {
             return;
         }
         let was_searching = self.search.take().is_some();
-        if self.selected_folder == Some(folder) && !was_searching {
+        let was_all_inboxes = std::mem::take(&mut self.all_inboxes);
+        if self.selected_folder == Some(folder) && !was_searching && !was_all_inboxes {
             return;
         }
         debug!(%folder, "folder selected");
@@ -595,7 +617,7 @@ impl MailState {
     pub fn footer(&self) -> ListFooter {
         if self.has_more {
             ListFooter::MoreHere
-        } else if self.search.is_some() {
+        } else if self.search.is_some() || self.all_inboxes {
             ListFooter::None
         } else if self.loading_older.is_some() && self.loading_older == self.selected_folder {
             ListFooter::LoadingOlder
@@ -975,20 +997,6 @@ impl MailState {
         }
     }
 
-    /// Move to the folder above (-1) or below (+1) in the sidebar.
-    pub fn move_folder(&mut self, delta: isize) {
-        let order = self.folder_order();
-        if order.is_empty() {
-            return;
-        }
-        let current = self.selected_folder.and_then(|id| order.iter().position(|f| *f == id));
-        let next = match current {
-            Some(i) => (i as isize + delta).clamp(0, order.len() as isize - 1) as usize,
-            None => 0,
-        };
-        self.select_folder(order[next]);
-    }
-
     pub fn store(&self) -> &Store {
         &self.store
     }
@@ -1133,6 +1141,9 @@ impl MailState {
 
     /// The open folder, when the list shows a folder and not search results.
     fn open_folder(&self) -> Option<&Folder> {
+        if self.all_inboxes {
+            return None;
+        }
         self.search.as_ref().map_or(self.selected_folder, |_| None).and_then(|id| self.folder(id))
     }
 
@@ -1227,8 +1238,12 @@ impl MailState {
     /// unless the selection is already in it.
     fn role_target(&self, roles: &[FolderRole]) -> Option<FolderId> {
         let first = *self.selection().first()?;
-        let from = self.messages.iter().find(|m| m.id == first)?.folder_id;
+        let from = self.loaded().find(|m| m.id == first)?.folder_id;
         let tree = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == from))?;
+        // Mail of several accounts (All inboxes, search) can't go to one folder.
+        if !self.selection_all(|m| tree.folders.iter().any(|f| f.id == m.folder_id)) {
+            return None;
+        }
         let target =
             roles.iter().find_map(|role| tree.folders.iter().find(|f| f.role == Some(*role) && f.selectable))?;
         (target.id != from).then_some(target.id)
@@ -1245,7 +1260,10 @@ impl MailState {
     pub fn archive_selected(&mut self) -> Vec<Command> {
         match self.archive_target() {
             Some(to) => self.move_selected(to),
-            None => Vec::new(),
+            None => {
+                self.say_if_mixed();
+                Vec::new()
+            }
         }
     }
 
@@ -1267,7 +1285,10 @@ impl MailState {
     pub fn toggle_spam(&mut self) -> Vec<Command> {
         match self.spam_action() {
             Some(SpamAction::Spam(to) | SpamAction::NotSpam(to)) => self.move_selected(to),
-            None => Vec::new(),
+            None => {
+                self.say_if_mixed();
+                Vec::new()
+            }
         }
     }
 
@@ -1283,9 +1304,15 @@ impl MailState {
 
     /// Folders the selected message can be moved to: the other folders of its account.
     pub fn move_targets(&self) -> Vec<Folder> {
-        let Some(current) = self.selected().map(|m| m.folder_id).or(self.selected_folder) else {
+        let open = self.selected_folder.filter(|_| !self.all_inboxes);
+        let Some(current) = self.selected().map(|m| m.folder_id).or(open) else {
             return Vec::new();
         };
+        // Mail of several accounts (All inboxes, search) can't go to one folder.
+        let same_account = |folder: FolderId| self.folder(folder).map(|f| f.account_id);
+        if !self.selection_all(|m| same_account(m.folder_id) == same_account(current)) {
+            return Vec::new();
+        }
         self.accounts
             .iter()
             .find(|t| t.folders.iter().any(|f| f.id == current))
@@ -1546,26 +1573,6 @@ impl MailState {
             .sum()
     }
 
-    /// Show one message: open its folder and select it. False when it is not there (any more).
-    pub fn show_message(&mut self, folder: FolderId, message: MessageId) -> bool {
-        self.select_folder(folder);
-        if self.selected_folder != Some(folder) {
-            return false;
-        }
-        if let Some(key) = self.folded.values().flatten().find(|m| m.id == message).map(thread_key) {
-            // It sits folded inside a conversation: open that up.
-            self.opened.insert(key);
-            self.rearrange(None);
-        }
-        match self.messages.iter().position(|m| m.id == message) {
-            Some(ix) => {
-                self.select_message(ix);
-                true
-            }
-            None => false,
-        }
-    }
-
     /// Plain words for a calendar or contacts error that is about a missing
     /// permission or a switched-off API: what is wrong and what to change.
     pub fn permission_advice(&self, account: AccountId, error: &str) -> Option<String> {
@@ -1676,7 +1683,7 @@ impl MailState {
                     1 => "Loaded 1 older message".into(),
                     n => format!("Loaded {n} older messages"),
                 });
-                if self.selected_folder == Some(*folder) && self.search.is_none() {
+                if self.selected_folder == Some(*folder) && self.search.is_none() && !self.all_inboxes {
                     // Make room so the new rows show up right under the ones already there.
                     self.limit = self.limit.max(self.loaded_len() as u32).saturating_add(*loaded as u32);
                 }
@@ -1820,15 +1827,6 @@ impl MailState {
         self.syncing.len()
     }
 
-    /// Re-read unread/total counts for the sidebar without touching the list.
-    fn refresh_counts(&mut self) {
-        for t in &mut self.accounts {
-            if let Ok(folders) = self.store.list_folders(t.account.id) {
-                t.folders = arrange(&t.account.config.email, folders, &self.order);
-            }
-        }
-    }
-
     fn set_sign_in(&mut self, account: AccountId, value: bool) {
         if let Some(t) = self.accounts.iter_mut().find(|t| t.account.id == account) {
             t.needs_sign_in = value;
@@ -1839,6 +1837,8 @@ impl MailState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod all_inboxes;
     use rustle_accounts::preset;
     use rustle_domain::{Address, Flags, MessageHeaders, Provider};
     use rustle_engine::SyncReport;
