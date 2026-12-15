@@ -6,7 +6,7 @@ use rustle_domain::{FolderId, FolderRole, MessageId, MessageSummary};
 use rustle_engine::{Command, FlagChange};
 use tracing::info;
 
-use super::{MailState, SpamAction};
+use super::{AccountTree, MailState, SpamAction};
 
 impl MailState {
     /// Mark read or unread. With several selected: all read if any is unread, otherwise all unread.
@@ -26,6 +26,7 @@ impl MailState {
         let Some(ix) = self.selected_message else { return Vec::new() };
         let (id, seen) = (self.messages[ix].id, self.messages[ix].flags.seen);
         self.set_seen_locally(id, !seen);
+        self.keep_unread(&[id], !seen);
         vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(!seen), flagged: None, answered: None } }]
     }
 
@@ -91,6 +92,7 @@ impl MailState {
         for id in &ids {
             self.set_seen_locally(*id, seen);
         }
+        self.keep_unread(&ids, seen);
         info!(count = ids.len(), seen, "read state changed from the list column");
         Self::flags_command(ids, FlagChange { seen: Some(seen), flagged: None, answered: None })
     }
@@ -101,7 +103,7 @@ impl MailState {
     fn junk_ids(&self, index: usize) -> Vec<MessageId> {
         let row = self.row_ids(index);
         let moves =
-            |m: &&MessageSummary| row.contains(&m.id) && !self.lives_elsewhere(m) && !self.is_outgoing(m.folder_id);
+            |m: &&MessageSummary| row.contains(&m.id) && !self.lives_elsewhere(m) && !self.holds_own_mail(m.folder_id);
         self.loaded().filter(moves).map(|m| m.id).collect()
     }
 
@@ -128,8 +130,26 @@ impl MailState {
         }
     }
 
-    /// Mail in this folder goes out: its list shows who it is to, not who it is from.
-    pub fn is_outgoing(&self, folder: FolderId) -> bool {
+    /// A folder of the user's own mail: Sent or Drafts.
+    fn holds_own_mail(&self, folder: FolderId) -> bool {
         self.folder(folder).is_some_and(|f| matches!(f.role, Some(FolderRole::Sent | FolderRole::Drafts)))
+    }
+
+    /// Mail that goes out: it lies in Sent or Drafts, or (in Archive, Trash or "All
+    /// Mail") the sender is the account itself. The list shows who it is to.
+    pub fn is_outgoing(&self, m: &MessageSummary) -> bool {
+        let own = |t: &&AccountTree| t.folders.iter().any(|f| f.id == m.folder_id);
+        let me = self.accounts.iter().find(own).map(|t| t.account.config.email.as_str());
+        self.holds_own_mail(m.folder_id)
+            || m.from.as_ref().is_some_and(|a| me.is_some_and(|me| a.email.eq_ignore_ascii_case(me)))
+    }
+
+    /// The user marked mail unread by hand. When the open mail is part of it, the clock
+    /// that marks an open mail read leaves it alone (see `mark_read_if_still_open`).
+    fn keep_unread(&mut self, ids: &[MessageId], seen: bool) {
+        let open = self.selected().map(|m| m.id).filter(|id| ids.contains(id));
+        if !seen && open.is_some() {
+            self.left_unread = open;
+        }
     }
 }

@@ -10,17 +10,12 @@ use super::*;
 /// stay in line with the other rows and with their names above the list.
 pub(super) const MEMBER_STEP: f32 = 22.;
 
-/// Text for a place that is one line high: a line break, a tab or another control
-/// mark becomes a space, so nothing can start a second line.
-pub(super) fn one_line(text: &str) -> String {
-    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
-    text.chars().map(|c| if breaks(c) { ' ' } else { c }).collect()
-}
+pub(super) use rustle_protocol::headers::one_line;
 
 /// The subject as a row, a dragged mail or the line above an open mail shows it.
 pub(super) fn shown_subject(subject: &str) -> String {
     let subject = one_line(subject);
-    if subject.trim().is_empty() { "(no subject)".to_string() } else { subject }
+    if subject.is_empty() { "(no subject)".to_string() } else { subject }
 }
 
 /// Who a mail is with: the sender, or for mail that goes out the people it is to.
@@ -39,7 +34,8 @@ impl MailView {
     /// row it brings the keyboard to the list, but it selects nothing.
     fn click_mark(&mut self, column: Column, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        let open = self.state.selected().map(|m| m.id);
+        let shown = |v: &Self| (v.state.selected().map(|m| m.id), v.state.selection_len());
+        let before = shown(self);
         let cmds = match column {
             Column::Flag => self.state.toggle_flag_at(ix),
             Column::Read => self.state.toggle_read_at(ix),
@@ -47,9 +43,10 @@ impl MailView {
             _ => return,
         };
         self.send_all(cmds);
-        if self.state.selected().map(|m| m.id) != open {
-            // The open mail went to Junk: show the one that took its place. The list is
-            // not scrolled: the click was on a row that is in sight.
+        if shown(self) != before {
+            // The open mail went to Junk, or one of several selected rows did and one is
+            // left: show the mail that is selected now. The list is not scrolled: the
+            // click was on a row that is in sight.
             self.move_menu = false;
             self.after_selection(None, cx);
         }
@@ -102,7 +99,7 @@ pub(super) fn message_row(view: &MailView, ix: usize, cx: &mut Context<MailView>
 
     let fg = if unread || selected { Theme::bright() } else { Theme::text_read() };
     let (from, to) = (correspondents(m, false), correspondents(m, true));
-    let who = correspondents(m, state.is_outgoing(m.folder_id));
+    let who = correspondents(m, state.is_outgoing(m));
     let subject = shown_subject(&m.subject);
     // Search results and sent answers in a conversation say where they live.
     let folder = (state.search.is_some() || state.lives_elsewhere(m))
@@ -270,13 +267,11 @@ mod tests {
     use rustle_domain::Address;
 
     #[test]
-    fn one_line_has_no_line_breaks_or_tabs() {
-        assert_eq!(one_line("Plain subject"), "Plain subject");
-        assert_eq!(one_line("One\r\ntwo\nthree\tfour"), "One  two three four");
-        assert_eq!(one_line("Line\u{2028}and\u{2029}paragraph\u{b}tab\0"), "Line and paragraph tab ");
-        assert_eq!(one_line("Zoë ✓ 日本"), "Zoë ✓ 日本", "other text is left as it is");
-        assert_eq!(shown_subject("Plans\nfor Saturday"), "Plans for Saturday");
-        for nothing in ["", "  ", "\u{2028}", "\t\r\n"] {
+    fn a_shown_subject_is_one_line_and_never_empty() {
+        assert_eq!(shown_subject("Plain subject"), "Plain subject");
+        assert_eq!(shown_subject("Plans\nfor\tSaturday"), "Plans for Saturday");
+        assert_eq!(shown_subject("\u{2028}Hello\r\n"), "Hello", "no stray space in front");
+        for nothing in ["", "  ", "\u{2028}", "\t\r\n", "\u{202e}"] {
             assert_eq!(shown_subject(nothing), "(no subject)", "{nothing:?}");
         }
     }

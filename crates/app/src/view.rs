@@ -64,7 +64,7 @@ mod web;
 mod window_place;
 mod zoom;
 
-use message_row::{message_row, shown_subject};
+use message_row::{message_row, one_line, shown_subject};
 pub use web::WebMaker;
 
 actions!(
@@ -2418,7 +2418,7 @@ impl MailView {
         };
 
         let (name, email) = match &m.from {
-            Some(a) => (a.display().to_string(), a.email.clone()),
+            Some(a) => (one_line(a.display()), a.email.clone()),
             None => ("(unknown sender)".to_string(), String::new()),
         };
         let account = self
@@ -2431,7 +2431,7 @@ impl MailView {
         let to = if m.to.is_empty() {
             "to (no recipients)".to_string()
         } else {
-            format!("to {}", m.to.iter().map(|a| a.display().to_string()).collect::<Vec<_>>().join(", "))
+            format!("to {}", one_line(&m.to.iter().map(|a| a.display().to_string()).collect::<Vec<_>>().join(", ")))
         };
 
         let head = div()
@@ -2468,6 +2468,7 @@ impl MailView {
                             .min_w_0()
                             .child(
                                 div()
+                                    .debug_selector(|| "mail-from".into())
                                     .flex()
                                     .gap_2()
                                     .child(

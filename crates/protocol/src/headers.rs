@@ -17,12 +17,15 @@ pub struct ParsedHeaders {
     pub references: Vec<String>,
 }
 
-/// A subject or a name is one line. An encoded word can carry a line break, a tab or
-/// another control mark: each becomes a space, so the text cannot pose as a second
-/// line in the mail list, a notice or a window title.
-fn one_line(text: &str) -> String {
+/// A subject or a name as one honest line. An encoded word can carry a line break, a
+/// tab or another control mark: each becomes a space, so the text cannot pose as a
+/// second line in the mail list, a notice or a window title. Marks that turn the
+/// reading direction around (they can make "knab ruoY" read as "Your bank") are left out.
+pub fn one_line(text: &str) -> String {
     let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
-    text.chars().map(|c| if breaks(c) { ' ' } else { c }).collect::<String>().trim().to_string()
+    let turns = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let clean: String = text.chars().filter(|c| !turns(*c)).map(|c| if breaks(c) { ' ' } else { c }).collect();
+    clean.trim().to_string()
 }
 
 fn convert(m: Mailbox<'_>) -> Option<Address> {
@@ -119,6 +122,15 @@ Subject: =?UTF-8?Q?Invoice=0AFrom:_your_bank=E2=80=A8paid?=\r\n\r\n";
         assert_eq!(h.subject, "Invoice From: your bank paid");
         assert_eq!(h.from.unwrap().name.as_deref(), Some("Anna  Your bank"));
         assert_eq!(h.to[0].name.as_deref(), Some("Me Myself"));
+        // Marks that turn the reading direction around are left out.
+        let turned = "From: =?UTF-8?Q?=E2=80=AEknab_ruoY?= <x@example.be>\r\nSubject: =?UTF-8?Q?=E2=81=A6Hi=E2=81=A9_=E2=80=ABthere?=\r\n\r\n";
+        let h = parse(turned.as_bytes());
+        assert_eq!((h.from.unwrap().name.as_deref(), h.subject.as_str()), (Some("knab ruoY"), "Hi there"));
+        assert_eq!(
+            one_line("  Zo\u{eb} \u{2713} \u{65e5}\u{672c} \u{200d}"),
+            "Zo\u{eb} \u{2713} \u{65e5}\u{672c} \u{200d}",
+            "other text stays"
+        );
         // A header folded over two lines was one line already.
         assert_eq!(parse(b"Subject: A long\r\n subject\r\n\r\n").subject, "A long subject");
     }

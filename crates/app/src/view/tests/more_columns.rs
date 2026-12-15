@@ -407,6 +407,7 @@ fn store_with_long_subjects() -> Store {
     long[1].uid = 41;
     long[1].date = 1_797_000_901;
     long[1].subject = "First line\r\nsecond line\nthird\tline\u{2028}fourth".into();
+    long[1].from = Some(Address { name: Some("Anna\nYour bank".into()), email: "anna@example.be".into() });
     long[1].to = vec![Address { name: Some("Line\nbreak".into()), email: "l@example.be".into() }];
     store.upsert_messages(inbox, &long).unwrap();
     store
@@ -467,6 +468,97 @@ fn a_long_subject_above_the_mail_takes_one_line_until_it_is_clicked(cx: &mut Tes
     click(cx, "mail-subject");
     view.read_with(cx, |v, _| assert_eq!(v.whole_subject, Some(v.state.selected().unwrap().id)));
     assert_eq!(bounds(cx, "mail-subject").size.height, line);
+}
+
+/// Review: mail stored before names were cleaned can hold a line break in the name of
+/// its sender. Above the open mail that made a second line that posed as other text.
+#[gpui::test]
+fn the_sender_above_an_open_mail_is_one_line(cx: &mut TestAppContext) {
+    let (_view, _rec, cx) = open_wide_with(cx, store_with_long_subjects(), ListColumns::default());
+    click(cx, "message-2");
+    let line = bounds(cx, "mail-from").size.height;
+    click(cx, "message-0");
+    assert_eq!(bounds(cx, "mail-from").size.height, line);
+}
+
+/// Review: with two rows selected, a Junk click on one left the other selected alone
+/// but its mail was never opened: the pane showed a head without a body.
+#[gpui::test]
+fn a_junk_click_that_leaves_one_selected_row_opens_its_mail(cx: &mut TestAppContext) {
+    let (store, ..) = store_with_archive_and_junk();
+    let columns = ListColumns { junk: true, ..ListColumns::default() };
+    let (view, rec, cx) = open_wide_with(cx, store, columns);
+    click(cx, "message-0");
+    let second = center(cx, "message-1");
+    cx.simulate_click(second, Modifiers { shift: true, ..Modifiers::none() });
+    cx.run_until_parked();
+    let left = view.read_with(cx, |v, _| {
+        assert_eq!(v.state.selection_len(), 2);
+        assert!(matches!(v.state.body, BodyView::Nothing), "two rows: no mail is shown");
+        v.state.messages[1].id
+    });
+    rec.take();
+
+    click(cx, "junk-0");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.selection(), vec![left]);
+        assert!(matches!(&v.state.body, BodyView::Loading(id) | BodyView::Ready(id, _) if *id == left));
+    });
+    assert!(rec.take().contains(&Command::FetchBody(left)), "its mail is asked for");
+}
+
+/// Review: an open mail is marked read after a moment. That clock undid a click on the
+/// dot that had just marked the mail unread again.
+#[gpui::test]
+fn a_mail_marked_unread_by_hand_is_not_marked_read_by_the_clock(cx: &mut TestAppContext) {
+    let columns = ListColumns { read: true, ..ListColumns::default() };
+    let (view, rec, cx) = open_wide_with(cx, store_with_mail(), columns);
+    let seen = |view: &Entity<MailView>, cx: &mut VisualTestContext, row: usize| {
+        view.read_with(cx, |v, _| v.state.messages[row].flags.seen)
+    };
+    // Row 1 is unread. Open it and, before the clock runs out, click its dot twice.
+    click(cx, "message-1");
+    click(cx, "read-1");
+    click(cx, "read-1");
+    assert!(!seen(&view, cx, 1));
+    rec.take();
+    cx.executor().advance_clock(READ_DELAY * 2);
+    cx.run_until_parked();
+    assert!(!seen(&view, cx, 1), "it stays as the user left it");
+    assert_eq!(flag_commands(&rec), vec![]);
+
+    // The same for the selection (the key and the button), on another unread mail.
+    click(cx, "message-3");
+    view.update(cx, |v, _| {
+        assert!(!v.state.toggle_read().is_empty() && !v.state.toggle_read().is_empty());
+    });
+    cx.executor().advance_clock(READ_DELAY * 2);
+    cx.run_until_parked();
+    assert!(!seen(&view, cx, 3));
+
+    // Opened again later, a mail is marked read by the clock as always.
+    click(cx, "message-1");
+    cx.executor().advance_clock(READ_DELAY * 2);
+    cx.run_until_parked();
+    assert!(seen(&view, cx, 1));
+}
+
+/// Correspondents: mail the user sent shows who it is to, also outside Sent.
+#[gpui::test]
+fn my_own_mail_in_another_folder_counts_as_outgoing(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let inbox = store.list_folders(store.list_accounts().unwrap()[0].id).unwrap()[0].id;
+    let mut mine = store_headers(1);
+    mine[0].uid = 40;
+    mine[0].date = 1_797_000_900;
+    mine[0].from = Some(Address { name: Some("Me".into()), email: "ME@telenet.be".into() });
+    store.upsert_messages(inbox, &mine).unwrap();
+    let (view, _rec, cx) = open_wide_with(cx, store, every_column());
+    view.read_with(cx, |v, _| {
+        assert!(v.state.is_outgoing(&v.state.messages[0]), "sent by the account itself");
+        assert!(!v.state.is_outgoing(&v.state.messages[1]), "sent by Anna");
+        assert!(v.state.spam_action_at(0).is_none(), "no Junk folder here");
+    });
 }
 
 /// A column that has a picture for a name says what it is when the mouse rests on it.
