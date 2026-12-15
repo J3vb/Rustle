@@ -106,6 +106,8 @@ pub struct MailState {
     pub selected_folder: Option<FolderId>,
     /// The list shows the Inbox of every account together ("All inboxes").
     pub all_inboxes: bool,
+    /// The account name of every folder, as the rows of All inboxes show it.
+    pub labels: HashMap<FolderId, String>,
     pub messages: Vec<MessageSummary>,
     pub selected_message: Option<usize>,
     pub status: Status,
@@ -225,6 +227,7 @@ impl MailState {
             single: None,
             selected_folder: None,
             all_inboxes: false,
+            labels: HashMap::new(),
             messages: Vec::new(),
             selected_message: None,
             status: Status::Idle,
@@ -280,6 +283,7 @@ impl MailState {
             .collect();
         // Stable: accounts without a chosen place keep the order they were added in, after the others.
         self.accounts.sort_by_key(|t| self.order.account_place(&t.account.config.email));
+        self.labels = self.account_labels();
 
         let still_exists =
             self.selected_folder.is_some_and(|sel| self.accounts.iter().any(|t| t.folders.iter().any(|f| f.id == sel)));
@@ -1315,6 +1319,11 @@ impl MailState {
         let Some(current) = self.selected().map(|m| m.folder_id).or(open) else {
             return Vec::new();
         };
+        // Mail of several accounts (All inboxes, search) can't go to one folder.
+        let same_account = |folder: FolderId| self.folder(folder).map(|f| f.account_id);
+        if !self.selection_all(|m| same_account(m.folder_id) == same_account(current)) {
+            return Vec::new();
+        }
         self.accounts
             .iter()
             .find(|t| t.folders.iter().any(|f| f.id == current))
@@ -1585,7 +1594,7 @@ impl MailState {
     }
 
     /// The account name of every folder, worked out once (the list asks for each row).
-    pub fn account_labels(&self) -> HashMap<FolderId, String> {
+    fn account_labels(&self) -> HashMap<FolderId, String> {
         let mut labels = HashMap::new();
         for tree in &self.accounts {
             let name = &tree.account.config.display_name;
@@ -1643,14 +1652,13 @@ impl MailState {
         if self.selected_folder != Some(folder) {
             return false;
         }
-        if !from_all_inboxes {
-            return self.open_row(message);
-        }
-        // Too far down in All inboxes: its own Inbox looks further too.
+        // Older mail of the folder (or too far down in All inboxes): look a few pages further.
         if self.find_row(message, true) {
             return true;
         }
-        self.status = Status::Ok("That mail is too far down the list to open from here".into());
+        if from_all_inboxes {
+            self.status = Status::Ok("That mail is too far down the list to open from here".into());
+        }
         false
     }
 
@@ -1954,7 +1962,9 @@ impl MailState {
     /// Re-read unread/total counts for the sidebar without touching the list, except that
     /// "All inboxes" lets go of the mail of an Inbox that went away (or closes when one is left).
     fn refresh_counts(&mut self) {
-        let inboxes_before = self.inbox_ids();
+        // As a set: a new folder order must not count as a change.
+        let mut inboxes_before = self.inbox_ids();
+        inboxes_before.sort_by_key(|f| f.0);
         for t in &mut self.accounts {
             if let Ok(folders) = self.store.list_folders(t.account.id) {
                 t.folders = arrange(&t.account.config.email, folders, &self.order);
@@ -1962,7 +1972,10 @@ impl MailState {
         }
         // The inboxes of "All inboxes" changed: its list is read again, as a full reload does.
         let closed = self.close_all_inboxes_if_gone();
-        if closed || (self.all_inboxes && self.search.is_none() && self.inbox_ids() != inboxes_before) {
+        let mut now = self.inbox_ids();
+        now.sort_by_key(|f| f.0);
+        self.labels = self.account_labels();
+        if closed || (self.all_inboxes && self.search.is_none() && now != inboxes_before) {
             self.reload_messages();
         }
     }
@@ -2085,6 +2098,7 @@ mod tests {
         let folders: HashSet<FolderId> = s.messages[1..3].iter().map(|m| m.folder_id).collect();
         assert_eq!(folders.len(), 2, "one of each account");
         assert_eq!(s.spam_action(), None, "no Spam button for a mix");
+        assert!(s.move_targets().is_empty(), "no Move menu for a mix");
         assert!(s.toggle_spam().is_empty());
         assert!(s.move_selected(sent).is_empty());
         assert!(matches!(&s.status, Status::Error(e) if e.contains("same account")));
