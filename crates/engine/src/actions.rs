@@ -41,6 +41,8 @@ pub struct SessionPool {
     /// Raised by `forget` (per account) and `close_all` (for all). A sync that ran
     /// across one of those (sign-in, removal, closing) does not keep its connection.
     sync_generation: Mutex<(u64, HashMap<AccountId, u64>)>,
+    /// Mail taken out here whose move or delete is still on its way to the server.
+    leaving: Arc<crate::Leaving>,
 }
 
 /// What [`SessionPool::take_for_sync`] gives: the kept connection, and a ticket
@@ -104,7 +106,14 @@ impl SessionPool {
             flag_turn: Default::default(),
             sync_kept: Mutex::new(HashMap::new()),
             sync_generation: Mutex::new((0, HashMap::new())),
+            leaving: Default::default(),
         }
+    }
+
+    /// Share the syncs' [`crate::Leaving`], so they leave out what a move took out here.
+    pub fn with_leaving(mut self, leaving: Arc<crate::Leaving>) -> Self {
+        self.leaving = leaving;
+        self
     }
 
     /// A connection for this account: one from the pool, or a new login.
@@ -429,6 +438,7 @@ impl SessionPool {
         let span = info_span!("empty_folder", account = %f.account_id, folder = %folder_label(&f.path));
         async {
             let local = self.store.list_uids(folder)?;
+            let _leaving = self.leaving.start(folder, &local);
             self.store.delete_uids(folder, &local)?;
             let count = self
                 .run(f.account_id, |s| {
@@ -889,12 +899,15 @@ impl SessionPool {
                 }
             }
         }
+        // Dropped when this ends, done or failed: until then a sync leaves this mail out.
+        let mut _leaving = Vec::new();
         for (loc, uids) in &groups {
             if let Target::Folder(path) = target(loc)
                 && path == loc.folder_path
             {
                 continue;
             }
+            _leaving.push(self.leaving.start(loc.folder, uids));
             self.store.delete_uids(loc.folder, uids)?;
         }
         let span = info_span!("relocate", %account, count = ids.len());

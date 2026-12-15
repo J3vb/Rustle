@@ -2281,6 +2281,8 @@ mod search;
 
 // ---- Pictures in mail ----
 
+#[path = "sync_regression/leaving.rs"]
+mod leaving;
 #[path = "sync_regression/pictures.rs"]
 mod pictures;
 #[path = "sync_regression/unsubscribe.rs"]

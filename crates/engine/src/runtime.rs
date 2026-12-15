@@ -435,7 +435,8 @@ impl Engine {
                         return;
                     }
                 };
-                let pool = SessionPool::new(cfg.store.clone(), cfg.backend.clone(), cfg.credentials.clone());
+                let pool = SessionPool::new(cfg.store.clone(), cfg.backend.clone(), cfg.credentials.clone())
+                    .with_leaving(cfg.sync_options.leaving.clone());
                 let engine = Arc::new(Engine {
                     cfg,
                     running: Mutex::new(HashSet::new()),
