@@ -34,6 +34,8 @@ pub(super) const WHAT_KEYS_DO: &[(&str, &str)] = &[
     ("OpenMoveMenu", "move to a folder"),
     ("CloseMenu", "close a list or menu"),
     ("CopyText", "copy text from the open message"),
+    ("OpenMailFile", "open a saved mail file (.eml)"),
+    ("ViewSource", "show the raw text of the open mail"),
     ("ZoomIn", "make the open mail bigger (also Ctrl + mouse wheel)"),
     ("ZoomOut", "make the open mail smaller"),
     ("ZoomReset", "open mail back to normal size"),
