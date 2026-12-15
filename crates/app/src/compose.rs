@@ -57,6 +57,16 @@ pub struct Sender {
     pub email: String,
     /// Text put under new messages from this account; empty for none.
     pub signature: String,
+    /// One of the account's other addresses rather than its own.
+    pub alias: bool,
+}
+
+impl Sender {
+    /// The address the mail goes out as, when that is not the account's own.
+    pub fn alias_address(&self) -> Option<Address> {
+        self.alias
+            .then(|| Address { name: Some(self.name.clone()).filter(|n| !n.is_empty()), email: self.email.clone() })
+    }
 }
 
 pub enum ComposeEvent {
@@ -154,7 +164,12 @@ impl ComposeView {
             attachments_from: c.attachments_from,
             attachment_names: c.attachment_names.clone(),
         };
-        let sender_ix = senders.iter().position(|s| s.account == draft.account).unwrap_or(0);
+        let from = c.from.as_ref().map(|a| a.email.as_str());
+        let sender_ix = senders
+            .iter()
+            .position(|s| s.account == draft.account && from.is_none_or(|e| s.alias && s.email.eq_ignore_ascii_case(e)))
+            .or_else(|| senders.iter().position(|s| s.account == draft.account))
+            .unwrap_or(0);
         let mut view = Self::build(ComposeKind::from_name(&c.kind), seed, c.tail.clone(), senders, sender_ix, cx);
         let marks = Spans::from_saved(&c.marks, &c.body);
         view.body.update(cx, |a, cx| a.set_spans(marks, cx));
@@ -270,8 +285,20 @@ impl ComposeView {
             attachment_names: s.attachment_names.clone(),
             files: self.files.iter().map(|(p, _)| p.clone()).collect(),
             marks: t.marks.to_saved(),
+            from: self.sender().and_then(Sender::alias_address),
             send_at: self.scheduled,
         }
+    }
+
+    /// Start from this address of the account, when it is one of its aliases (a reply to mail sent to it).
+    pub fn prefer_sender(mut self, email: Option<&str>) -> Self {
+        let found = email.and_then(|e| self.senders.iter().position(|s| s.alias && s.email.eq_ignore_ascii_case(e)));
+        if let Some(ix) = found
+            && self.senders.get(ix).map(|s| s.account) == self.sender().map(|s| s.account)
+        {
+            self.sender_ix = ix;
+        }
+        self
     }
 
     /// Save the draft now, if there is something worth keeping. True if a draft exists afterwards.
@@ -552,6 +579,7 @@ impl ComposeView {
             Ok(mut draft) => {
                 draft.files = self.files.iter().map(|(p, _)| p.clone()).collect();
                 draft.send_at = at;
+                draft.from = sender.alias_address();
                 if at.is_some() {
                     debug!("message sent for later");
                 }

@@ -100,6 +100,8 @@ impl Engine {
         }
         let _ = self.events.send(Event::OutboxChanged).await;
         debug!(%account, outbox = id.0, attempt = item.attempts + 1, "sending from the outbox");
+        // Mail that waited (sent for later, or for Undo) is checked again: the address
+        // it goes out from may have been taken off the account in the meantime.
         // Out of the outbox as soon as the server has it. The copy in Sent can take a while
         // (it waits for a free connection); closing the app meanwhile must not leave a
         // mail that went out looking unsent, to be sent a second time.
@@ -108,7 +110,14 @@ impl Engine {
                 error!(error = %e, "sent, but the message could not be taken out of the outbox");
             }
         };
-        match self.pool.send_then(account, item.draft, gone_out).await {
+        let sent = match self.check_sender(account, &item.draft) {
+            Ok(()) => self.pool.send_then(account, item.draft, gone_out).await,
+            Err(e) => {
+                warn!(%account, outbox = id.0, error = %e, "sender address check refused the mail");
+                Err(e)
+            }
+        };
+        match sent {
             Ok(report) => {
                 info!(%account, outbox = id.0, "message left the outbox");
                 let _ = self.events.send(Event::MessageSent { account, saved_copy: report.saved_copy }).await;
