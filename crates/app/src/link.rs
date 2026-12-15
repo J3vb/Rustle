@@ -4,8 +4,12 @@
 use async_channel::Receiver;
 use rustle_engine::{Command, EngineHandle, Event};
 
+/// The engine, shared by the main window and its one-mail windows. Stopping takes it out
+/// for all of them at once, so no window is left holding it.
+type Shared = std::sync::Arc<std::sync::Mutex<Option<EngineHandle>>>;
+
 pub struct EngineLink {
-    handle: Option<std::sync::Arc<EngineHandle>>,
+    handle: Option<Shared>,
     events: Receiver<Event>,
     #[cfg(test)]
     sent: Option<std::sync::Arc<std::sync::Mutex<Vec<Command>>>>,
@@ -18,7 +22,7 @@ impl EngineLink {
     pub fn new(handle: EngineHandle) -> Self {
         let events = handle.events.clone();
         Self {
-            handle: Some(std::sync::Arc::new(handle)),
+            handle: Some(std::sync::Arc::new(std::sync::Mutex::new(Some(handle)))),
             events,
             #[cfg(test)]
             sent: None,
@@ -41,8 +45,41 @@ impl EngineLink {
             sent.lock().unwrap().push(cmd.clone());
         }
         match &self.handle {
-            Some(h) => h.offer(cmd),
+            Some(h) => match h.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                Some(engine) => engine.offer(cmd),
+                None => {
+                    tracing::debug!("engine is stopped; command dropped");
+                    false
+                }
+            },
             None => true,
+        }
+    }
+
+    /// Stop the engine on its own thread: stopping waits for a message that is going out and
+    /// for the servers to say goodbye, and no window may wait for that. The one-mail windows
+    /// lose the engine too. The engine's database connection, and with it the key, closes
+    /// when it has stopped; the returned channel closes then. The app waits for every such
+    /// thread before it ends ([`wait_for_stopping_engines`]), so quitting does not cut one off.
+    /// (Log off or shut down can: Windows ends the process right after the quit handlers.)
+    pub fn stop_in_background(&mut self) -> Option<async_channel::Receiver<()>> {
+        let engine = self.handle.take()?.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        let (done, stopped) = async_channel::bounded::<()>(1);
+        let stopper = std::thread::Builder::new().name("engine-stop".into()).spawn(move || {
+            engine.shutdown();
+            drop(done);
+        });
+        match stopper {
+            Err(e) => {
+                tracing::warn!(error = %e, "could not start a thread to stop the engine; it stopped here");
+                None
+            }
+            Ok(thread) => {
+                let mut stopping = STOPPING.lock().unwrap_or_else(|e| e.into_inner());
+                stopping.retain(|t| !t.is_finished());
+                stopping.push(thread);
+                Some(stopped)
+            }
         }
     }
 
@@ -62,6 +99,19 @@ impl EngineLink {
             sent: self.sent.clone(),
             #[cfg(test)]
             refuse: self.refuse.clone(),
+        }
+    }
+}
+
+/// Engines that are being stopped after a lock.
+static STOPPING: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
+
+/// Wait until every engine stopped after a lock has finished (at quit).
+pub fn wait_for_stopping_engines() {
+    let threads = std::mem::take(&mut *STOPPING.lock().unwrap_or_else(|e| e.into_inner()));
+    for thread in threads {
+        if thread.join().is_err() {
+            tracing::warn!("an engine stopped with a panic");
         }
     }
 }
@@ -92,5 +142,36 @@ impl EngineLink {
             Self { handle: None, events: rx, sent: Some(sent.clone()), refuse: refuse.clone() },
             Recorder { events: tx, sent, refuse },
         )
+    }
+}
+
+#[cfg(test)]
+impl EngineLink {
+    fn has_engine(&self) -> bool {
+        self.handle.as_ref().is_some_and(|h| h.lock().unwrap().is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review finding: a one-mail window kept the engine, so its last copy was dropped (and the
+    /// engine stopped) on the window's thread, which froze the unlock screen.
+    #[test]
+    fn stopping_takes_the_engine_from_every_window_and_stops_it_on_its_own_thread() {
+        let (_store, cfg) = crate::demo_setup().unwrap();
+        let mut main = EngineLink::new(rustle_engine::Engine::start(cfg));
+        let reader = main.commands_only();
+        assert!(reader.has_engine());
+
+        let stopped = main.stop_in_background().expect("a stopper thread");
+        assert!(!reader.has_engine(), "the one-mail window no longer holds the engine");
+        assert!(!main.has_engine());
+        reader.send(Command::SyncAll);
+        wait_for_stopping_engines();
+        assert!(stopped.is_closed(), "the channel says it stopped");
+        assert!(STOPPING.lock().unwrap().is_empty());
+        assert!(main.stop_in_background().is_none(), "stopping twice does nothing");
     }
 }
