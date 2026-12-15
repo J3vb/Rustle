@@ -53,8 +53,9 @@ impl MailView {
         if !fresh.is_empty() {
             tracing::info!(count = fresh.len(), "calendar reminder shown");
         }
+        let private = !fresh.is_empty() && self.hide_notice_details();
         for r in &fresh {
-            cx.show_system_notification(r.notice(now));
+            cx.show_system_notification(r.notice(now, private));
         }
         // Also without anything new: "in 15 minutes" becomes "in 14 minutes".
         if !self.reminders.showing.is_empty() {

@@ -50,12 +50,24 @@ pub struct DavClient {
     trusted: Vec<String>,
 }
 
-/// Is `host` one of `trusted`, or a subdomain of one?
+/// Is `host` trusted? An entry is an exact host (`mail.example.org`), or
+/// `*.example.org` for the hosts under that domain. `*.` never covers
+/// `example.org` itself or `www.example.org`: that is the domain's website,
+/// often run by someone else than the mail provider.
 pub fn host_is_trusted(host: &str, trusted: &[String]) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     trusted.iter().any(|t| {
         let t = t.trim_end_matches('.').to_ascii_lowercase();
-        !t.is_empty() && (host == t || host.ends_with(&format!(".{t}")))
+        match t.strip_prefix("*.") {
+            Some(base) => {
+                !base.is_empty()
+                    && host
+                        .strip_suffix(base)
+                        .and_then(|sub| sub.strip_suffix('.'))
+                        .is_some_and(|sub| !sub.is_empty() && sub != "www")
+            }
+            None => !t.is_empty() && host == t,
+        }
     })
 }
 
@@ -515,10 +527,14 @@ END:VCARD</card:address-data></d:prop></d:propstat></d:response></d:multistatus>
 
     #[test]
     fn login_only_goes_to_trusted_hosts_over_https() {
-        let dav = DavClient::new("me", Credentials::Password(String::new()), vec!["example.org".into()]).unwrap();
+        let dav = DavClient::new("me", Credentials::Password(String::new()), vec!["*.example.org".into()]).unwrap();
         let ok = |u: &str| dav.may_send_login(&Url::parse(u).unwrap());
-        assert!(ok("https://example.org/.well-known/caldav"));
+        assert!(!ok("https://example.org/.well-known/caldav"), "the domain's own website");
+        assert!(!ok("https://www.example.org/.well-known/caldav"), "the domain's own website");
         assert!(ok("https://dav.Example.org/cal/"));
+        let exact = DavClient::new("me", Credentials::Password(String::new()), vec!["example.org".into()]).unwrap();
+        assert!(exact.may_send_login(&Url::parse("https://example.org/dav/").unwrap()), "the mail server itself");
+        assert!(!exact.may_send_login(&Url::parse("https://dav.example.org/").unwrap()), "exact means exact");
         assert!(!ok("https://attacker.example/cal/"), "redirect or href to another host");
         assert!(!ok("https://evilexample.org/"), "not a subdomain, just similar");
         assert!(!ok("http://dav.example.org/"), "never over plain http");

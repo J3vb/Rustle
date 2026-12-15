@@ -50,6 +50,7 @@ pub use reader::{quit_from_anywhere, set_main_window};
 mod reminders;
 mod sidebar;
 mod web;
+mod window_place;
 
 pub use web::WebMaker;
 
@@ -596,12 +597,7 @@ impl MailView {
             loop {
                 cx.background_executor().timer(Duration::from_millis(400)).await;
                 let alive = this.update(cx, |view, cx| {
-                    if view.layout_dirty {
-                        view.layout_dirty = false;
-                        if let Some(path) = &view.layout_file.0 {
-                            view.layout.save(path);
-                        }
-                    }
+                    view.save_layout_now();
                     let latest = view.logs.latest_seq();
                     if view.layout.show_activity && latest != view.log_seen {
                         view.log_seen = latest;
@@ -1065,13 +1061,24 @@ impl MailView {
         if !self.settings.notify_new_mail {
             return;
         }
-        let label = (self.state.accounts.len() > 1).then(|| self.state.account_email(*account));
-        let Some(notice) = crate::notify::notice(*account, label.as_deref(), mail) else { return };
+        let notice = if self.hide_notice_details() {
+            crate::notify::private_notice(*account, mail.len())
+        } else {
+            let label = (self.state.accounts.len() > 1).then(|| self.state.account_email(*account));
+            crate::notify::notice(*account, label.as_deref(), mail)
+        };
+        let Some(notice) = notice else { return };
         if let Some(newest) = mail.last() {
             self.noticed.insert(notice.tag.to_string(), newest.clone());
         }
         tracing::info!(account = account.0, count = mail.len(), "new mail notice shown");
         cx.show_system_notification(notice);
+    }
+
+    /// Sender, subject and event titles stay out of notices (see `NoticeDetails`).
+    fn hide_notice_details(&self) -> bool {
+        let password_set = self.security.as_ref().is_some_and(Security::password_set);
+        self.settings.notice_details.hide(password_set)
     }
 
     /// The user clicked a "new mail" notice: show that mail.
@@ -2472,7 +2479,7 @@ impl MailView {
                         .cursor_pointer()
                         .hover(|s| s.bg(Theme::hover()))
                         .text_xs()
-                        .child(div().text_color(Theme::bright()).child(att.filename.clone()))
+                        .child(div().text_color(Theme::bright()).child(crate::attachments::display_name(&att.filename)))
                         .child(
                             div()
                                 .font_family(Theme::mono_family())
@@ -2635,14 +2642,15 @@ impl MailView {
         col.child(text.child(lines))
     }
 
-    /// Turn stored picture bytes into drawable images, once per picture.
+    /// Turn stored picture bytes into drawable images, once per picture. The bytes
+    /// decide the type; SVG and pictures too big to decode are never drawn.
     fn sync_pictures(&mut self) {
         self.pictures.retain(|src, _| self.state.pictures.contains_key(src));
         for (src, pic) in &self.state.pictures {
             if self.pictures.contains_key(src) {
                 continue;
             }
-            let Some(format) = image_format(&pic.mime) else { continue };
+            let Some(format) = rustle_engine::images::drawable(&pic.data).and_then(image_format) else { continue };
             let size = imagesize::blob_size(&pic.data).map(|s| (s.width as f32, s.height as f32)).unwrap_or((0., 0.));
             self.pictures.insert(src.clone(), (Arc::new(gpui::Image::from_bytes(format, pic.data.to_vec())), size));
         }
@@ -2730,7 +2738,7 @@ impl MailView {
             .items_center()
             .gap_2()
             .text_xs()
-            .child(div().text_color(Theme::bright()).child(att.filename.clone()))
+            .child(div().text_color(Theme::bright()).child(crate::attachments::display_name(&att.filename)))
             .child(div().flex_1().min_w_0().truncate().text_color(Theme::muted()).child(note))
             .child(
                 hint_button(("open-pdf", ix), "Open in PDF app", "")
@@ -3237,7 +3245,6 @@ fn image_format(mime: &str) -> Option<gpui::ImageFormat> {
         "image/jpeg" | "image/jpg" | "image/pjpeg" => Jpeg,
         "image/gif" => Gif,
         "image/webp" => Webp,
-        "image/svg+xml" => Svg,
         "image/bmp" => Bmp,
         "image/tiff" => Tiff,
         "image/x-icon" | "image/vnd.microsoft.icon" => Ico,
@@ -4725,15 +4732,10 @@ mod tests {
                 assert_eq!(d.url, None);
                 assert!(d.change_times);
                 assert_eq!(d.fields.reminder, rustle_calendar::ReminderChoice::Off, "none chosen, none asked");
-                // On the 15th itself the form starts at the next full hour, other days at 9:00.
-                let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
-                let now = crate::event_draft::now_in(&rustle_calendar::DisplayZone::Local);
-                let hour = if now.date() == day && chrono::Timelike::hour(&now) < 23 {
-                    chrono::Timelike::hour(&now) + 1
-                } else {
-                    9
-                };
-                let start = rustle_calendar::DisplayZone::Local.to_utc(day.and_hms_opt(hour, 0, 0).unwrap()).unwrap();
+                // The calendar's today is the 12th (see `open_calendar`), so the 15th starts at
+                // 9:00, whatever the real date is.
+                let nine = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap().and_hms_opt(9, 0, 0).unwrap();
+                let start = rustle_calendar::DisplayZone::Local.to_utc(nine).unwrap();
                 assert_eq!(
                     d.fields.when,
                     rustle_calendar::When::Timed { start, end: start + chrono::Duration::hours(1) }
@@ -8114,6 +8116,8 @@ mod tests {
     }
 
     mod actions;
+    mod notice_privacy;
     mod templates;
     mod web;
+    mod window_place;
 }
