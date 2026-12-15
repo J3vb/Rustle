@@ -174,6 +174,8 @@ pub struct Settings {
     pub calendar_week_numbers: bool,
     /// How HTML mail is shown. Each mail also has a switch.
     pub mail_look: MailLook,
+    /// The column the mail list is sorted on, and which way.
+    pub list_order: rustle_storage::ListOrder,
     /// Seconds a sent message waits, with an Undo button, before it goes out. 0: off.
     pub undo_send_seconds: u32,
     /// Whether notices show who wrote and what about. Windows keeps notices and can
@@ -199,6 +201,7 @@ impl Default for Settings {
             calendar_reminders: true,
             calendar_week_numbers: true,
             mail_look: MailLook::default(),
+            list_order: Default::default(),
             undo_send_seconds: 10,
             notice_details: NoticeDetails::default(),
             appearance: Appearance::default(),
@@ -314,6 +317,7 @@ mod tests {
             calendar_reminders: false,
             calendar_week_numbers: false,
             mail_look: MailLook::Clean,
+            list_order: rustle_storage::ListOrder { by: rustle_storage::SortBy::Subject, ascending: true },
             undo_send_seconds: 0,
             notice_details: NoticeDetails::Show,
             appearance: Appearance::FollowWindows,
