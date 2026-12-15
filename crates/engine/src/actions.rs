@@ -20,8 +20,8 @@ use crate::backend::{MailBackend, MailSession};
 
 mod flags;
 
-use flags::FlagChanges;
-pub use flags::{BulkFlagReport, FlagChange};
+use flags::FlagQueue;
+pub use flags::{BulkFlagReport, FlagChange, StartedBulkFlags, StartedFlags};
 
 pub struct SessionPool {
     store: Store,
@@ -32,9 +32,7 @@ pub struct SessionPool {
     /// of logging in again: a run of quick logins looks like an attack to a mail server.
     turns: std::sync::Mutex<HashMap<AccountId, Arc<tokio::sync::Semaphore>>>,
     /// Flag changes on their way to the server.
-    flag_changes: std::sync::Mutex<FlagChanges>,
-    /// Wakes the flag changes that wait for their turn.
-    flag_turn: tokio::sync::Notify,
+    flags: Arc<FlagQueue>,
     /// The connection of each account's last timed sync, kept for the next one.
     /// Separate from the pooled ones, so a long sync never holds up a click.
     sync_kept: Mutex<HashMap<AccountId, Box<dyn MailSession>>>,
@@ -100,8 +98,7 @@ impl SessionPool {
             credentials,
             waiting: Default::default(),
             turns: Default::default(),
-            flag_changes: Default::default(),
-            flag_turn: Default::default(),
+            flags: Default::default(),
             sync_kept: Mutex::new(HashMap::new()),
             sync_generation: Mutex::new((0, HashMap::new())),
         }

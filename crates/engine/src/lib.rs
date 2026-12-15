@@ -18,7 +18,9 @@ pub mod unsubscribe;
 pub mod update;
 pub mod watch;
 
-pub use actions::{BulkFlagReport, FlagChange, FolderEdit, MAX_ATTACHMENTS, SessionPool};
+pub use actions::{
+    BulkFlagReport, FlagChange, FolderEdit, MAX_ATTACHMENTS, SessionPool, StartedBulkFlags, StartedFlags,
+};
 pub use backend::{ImapBackend, MailBackend, MailSession};
 pub use calendar::EventDraft;
 pub use outbox::OutboxOptions;
@@ -75,6 +77,26 @@ impl EngineError {
     /// server is not this.
     pub fn connection_lost(&self) -> bool {
         matches!(self, EngineError::Lost(_))
+    }
+
+    /// The server could not be reached, or would not let us in: trying again at once,
+    /// for the next mail, ends the same way.
+    pub(crate) fn server_unreachable(&self) -> bool {
+        self.connection_lost() || self.needs_sign_in()
+    }
+
+    /// The same kind of error, for a second step that ends because of the first.
+    pub(crate) fn clone_reason(&self) -> Self {
+        match self {
+            EngineError::Auth(t) => EngineError::Auth(t.clone()),
+            EngineError::Server(t) => EngineError::Server(t.clone()),
+            EngineError::Lost(t) => EngineError::Lost(t.clone()),
+            EngineError::NotUnderstood(t) => EngineError::NotUnderstood(t.clone()),
+            EngineError::Invalid(t) => EngineError::Invalid(t.clone()),
+            // Only signing in again helps, as for a refused login.
+            EngineError::Accounts(_) if self.needs_sign_in() => EngineError::Auth(self.to_string()),
+            other => EngineError::Server(other.to_string()),
+        }
     }
 
     pub fn is_auth(&self) -> bool {

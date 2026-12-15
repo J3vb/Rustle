@@ -2,8 +2,7 @@
 
 use std::time::Duration;
 
-use async_imap::types::{Fetch, Flag, NameAttribute};
-use futures::TryStreamExt;
+use async_imap::types::NameAttribute;
 use rustle_accounts::Credentials;
 use rustle_accounts::oauth::xoauth2_string;
 use rustle_domain::folder_label;
@@ -199,22 +198,29 @@ impl ImapConnection {
 
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn list_folders(&mut self) -> Result<Vec<RemoteFolder>, ProtocolError> {
-        let names: Vec<_> = self.session.list(Some(""), Some("*")).await?.try_collect().await?;
-        let folders: Vec<RemoteFolder> = names
-            .iter()
-            .map(|n| {
-                let attrs = n.attributes();
-                let flagged = role_from_attributes(attrs);
-                RemoteFolder {
-                    path: n.name().to_string(),
-                    delimiter: n.delimiter().map(str::to_string),
-                    role: flagged.or_else(|| role_from_name(n.name())),
-                    selectable: !attrs.iter().any(|a| matches!(a, NameAttribute::NoSelect)),
+        use async_imap::imap_proto::{MailboxDatum, MailboxListData, Response};
+        let mut folders: Vec<RemoteFolder> = Vec::new();
+        // Through `ask`: a refused list read as "no folders", and the sync then removed
+        // every folder here, with its mail.
+        self.ask("LIST \"\" *", |line| {
+            if let Response::MailboxData(MailboxDatum::List(MailboxListData { name_attributes, delimiter, name })) =
+                line
+            {
+                let flagged = role_from_attributes(name_attributes);
+                folders.push(RemoteFolder {
+                    path: name.to_string(),
+                    delimiter: delimiter.as_deref().map(str::to_string),
+                    role: flagged.or_else(|| role_from_name(name)),
+                    selectable: !name_attributes.iter().any(|a| matches!(a, NameAttribute::NoSelect)),
                     special_use: flagged.is_some(),
-                }
-            })
-            .collect();
-        let mut folders = folders;
+                });
+            }
+        })
+        .await?;
+        // Every account has an inbox, so an empty list is a server that is not itself.
+        if folders.is_empty() {
+            return Err(async_imap::error::Error::No("the server listed no folders".into()).into());
+        }
         settle_roles(&mut folders);
         debug!(count = folders.len(), "listed folders");
         Ok(folders)
@@ -347,13 +353,15 @@ impl ImapConnection {
     pub async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<MessageHeaders>, ProtocolError> {
         let mut out = Vec::with_capacity(uids.len());
         for batch in uidset::chunks(uids, FETCH_BATCH) {
-            let fetches: Vec<Fetch> = self
-                .session
-                .uid_fetch(uidset::format(batch), format!("(UID FLAGS INTERNALDATE RFC822.SIZE {LIST_HEADER_FIELDS})"))
-                .await?
-                .try_collect()
-                .await?;
-            out.extend(fetches.iter().filter_map(fetch_to_headers));
+            // Through `ask`, so a refused fetch is an error and not "these mails are gone".
+            let command = format!(
+                "UID FETCH {} (UID FLAGS INTERNALDATE RFC822.SIZE {LIST_HEADER_FIELDS})",
+                uidset::format(batch)
+            );
+            // A server may also tell about other mail meanwhile (a flag set elsewhere): only
+            // the mails asked for count, or such a line would show up as an empty mail.
+            let asked: std::collections::HashSet<u32> = batch.iter().copied().collect();
+            self.ask(&command, |line| out.extend(headers_of(line).filter(|h| asked.contains(&h.uid)))).await?;
         }
         debug!(fetched = out.len(), "headers fetched");
         Ok(out)
@@ -415,11 +423,17 @@ impl ImapConnection {
     pub async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, ProtocolError> {
         let query = format!("(UID BODY.PEEK[]<0.{}>)", u64::from(MAX_MESSAGE) + 1);
         self.session.as_mut().set_read_budget(Some(u64::from(MAX_MESSAGE) + FETCH_SLACK));
-        let fetched =
-            async { self.session.uid_fetch(uid.to_string(), &query).await?.try_collect::<Vec<Fetch>>().await }.await;
+        let mut raw = None;
+        // Through `ask`, so a refused fetch is an error and not "this mail is gone".
+        let asked = self
+            .ask(&format!("UID FETCH {uid} {query}"), |line| {
+                if raw.is_none() {
+                    raw = body_of(line, uid);
+                }
+            })
+            .await;
         self.session.as_mut().set_read_budget(None);
-        let fetches = fetched?;
-        let raw = fetches.iter().find(|f| f.uid == Some(uid)).and_then(|f| f.body()).map(<[u8]>::to_vec);
+        asked?;
         debug!(bytes = raw.as_ref().map(Vec::len), "message source fetched");
         Ok(raw)
     }
@@ -524,12 +538,10 @@ impl ImapConnection {
         }
         let (_, uidplus, _) = self.caps().await?;
         let set = uidset::format(uids);
-        let _: Vec<Fetch> = self.session.uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect().await?;
-        if uidplus {
-            let _: Vec<_> = self.session.uid_expunge(&set).await?.try_collect().await?;
-        } else {
-            let _: Vec<_> = self.session.expunge().await?.try_collect().await?;
-        }
+        // Through `ask`: after a refused mark, the expunge below would delete nothing and say so.
+        self.ask(&format!("UID STORE {set} +FLAGS.SILENT (\\Deleted)"), |_| {}).await?;
+        let expunge = if uidplus { format!("UID EXPUNGE {set}") } else { "EXPUNGE".to_string() };
+        self.ask(&expunge, |_| {}).await?;
         debug!(uidplus, "messages expunged");
         Ok(())
     }
@@ -565,36 +577,57 @@ fn uid_and_flags(line: &async_imap::imap_proto::Response<'_>) -> Option<(u32, Fl
     Some((uid, flags))
 }
 
-fn flags_of(f: &Fetch) -> Flags {
-    let mut out = Flags::default();
-    for flag in f.flags() {
-        match flag {
-            Flag::Seen => out.seen = true,
-            Flag::Flagged => out.flagged = true,
-            Flag::Answered => out.answered = true,
-            Flag::Deleted => out.deleted = true,
-            Flag::Draft => out.draft = true,
+/// The list's header data in one line of a fetch answer, when it has a UID.
+fn headers_of(line: &async_imap::imap_proto::Response<'_>) -> Option<MessageHeaders> {
+    use async_imap::imap_proto::{AttributeValue, MessageSection, Response, SectionPath};
+    let Response::Fetch(_, attributes) = line else { return None };
+    let (mut uid, mut size, mut flags, mut internal, mut head) = (None, None, Flags::default(), None, None);
+    for a in attributes {
+        match a {
+            AttributeValue::Uid(u) => uid = Some(*u),
+            AttributeValue::Rfc822Size(s) => size = Some(*s),
+            AttributeValue::Flags(f) => flags = Flags::from_imap(f.iter().map(|f| f.as_ref())),
+            AttributeValue::InternalDate(d) => internal = Some(d.as_ref()),
+            AttributeValue::BodySection {
+                section: Some(SectionPath::Full(MessageSection::Header)),
+                data: Some(h),
+                ..
+            }
+            | AttributeValue::Rfc822Header(Some(h)) => head = head.or(Some(h.as_ref())),
             _ => {}
         }
     }
-    out
-}
-
-fn fetch_to_headers(f: &Fetch) -> Option<MessageHeaders> {
-    let uid = f.uid?;
-    let parsed = f.header().map(headers::parse).unwrap_or_default();
-    let date = parsed.date.or_else(|| f.internal_date().map(|d| d.timestamp())).unwrap_or(0);
+    let parsed = head.map(headers::parse).unwrap_or_default();
+    let internal = internal.and_then(|d| chrono::DateTime::parse_from_str(d, INTERNAL_DATE).ok());
     Some(MessageHeaders {
-        uid,
+        uid: uid?,
         subject: parsed.subject,
         from: parsed.from,
         to: parsed.to,
-        date,
-        flags: flags_of(f),
-        size: f.size.unwrap_or(0),
+        date: parsed.date.or_else(|| internal.map(|d| d.timestamp())).unwrap_or(0),
+        flags,
+        size: size.unwrap_or(0),
         message_id_header: parsed.message_id,
         has_attachments: parsed.has_attachments,
         references: parsed.references,
+    })
+}
+
+/// How a server writes when a mail arrived (INTERNALDATE).
+const INTERNAL_DATE: &str = "%d-%b-%Y %H:%M:%S %z";
+
+/// The whole mail in one line of a fetch answer, when the line is about `uid`.
+fn body_of(line: &async_imap::imap_proto::Response<'_>, uid: u32) -> Option<Vec<u8>> {
+    use async_imap::imap_proto::{AttributeValue, Response};
+    let Response::Fetch(_, attributes) = line else { return None };
+    if !attributes.iter().any(|a| matches!(a, AttributeValue::Uid(u) if *u == uid)) {
+        return None;
+    }
+    attributes.iter().find_map(|a| match a {
+        AttributeValue::BodySection { section: None, data: Some(body), .. } | AttributeValue::Rfc822(Some(body)) => {
+            Some(body.to_vec())
+        }
+        _ => None,
     })
 }
 

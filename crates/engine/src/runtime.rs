@@ -736,9 +736,11 @@ impl Engine {
                     });
                 }
                 Command::SetFlagsMany { messages, change } => {
+                    // In line here, in the order of the clicks: spawned tasks start in any order.
+                    let started = self.pool.start_flags_many(&messages, change);
                     let me = self.clone();
                     tokio::spawn(async move {
-                        let report = me.pool.set_flags_many(&messages, change).await;
+                        let report = me.pool.send_flags_many(started).await;
                         let error = report.error.map(|e| e.to_string());
                         let _ = me.events.send(Event::FlagsChanged { changed: report.changed, error }).await;
                     });
@@ -792,9 +794,15 @@ impl Engine {
                     });
                 }
                 Command::SetFlags { message, change } => {
+                    // In line here, in the order of the clicks: spawned tasks start in any order.
+                    let started = self.pool.start_flags(message, change);
                     let me = self.clone();
                     tokio::spawn(async move {
-                        match me.pool.set_flags(message, change).await {
+                        let sent = match started {
+                            Ok(started) => me.pool.send_flags(started).await,
+                            Err(e) => Err(e),
+                        };
+                        match sent {
                             Ok(flags) => {
                                 let _ = me.events.send(Event::FlagsUpdated { message, flags }).await;
                             }

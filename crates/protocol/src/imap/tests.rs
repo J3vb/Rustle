@@ -146,7 +146,7 @@ async fn waiting_server(mode: WhileWaiting) -> ServerConfig {
     ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain }
 }
 
-/// A fake server that logs in, opens a folder, and answers every UID command with `answer`
+/// A fake server that logs in, opens a folder, and answers every UID command and LIST with `answer`
 /// (`{tag}` is the command's tag).
 async fn connection_answering_uid_commands_with(answer: &'static str) -> ImapConnection {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -166,7 +166,7 @@ async fn connection_answering_uid_commands_with(answer: &'static str) -> ImapCon
                 "EXAMINE" => format!(
                     "* 2 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 3] ok\r\n{tag} OK [READ-ONLY] done\r\n"
                 ),
-                "UID" => answer.replace("{tag}", &tag),
+                "UID" | "LIST" => answer.replace("{tag}", &tag),
                 other => format!("{tag} BAD unknown command {other}\r\n"),
             };
             write.write_all(reply.as_bytes()).await.unwrap();
@@ -197,6 +197,59 @@ async fn a_no_to_a_search_or_a_flags_question_is_an_error_not_an_empty_answer() 
     assert!(conn.all_uids().await.is_err(), "not: no mail in this folder");
     assert!(conn.fetch_flags(&[1, 2]).await.is_err());
     assert!(conn.store_flags(&[1], &["\\Seen"], &[]).await.is_err(), "a refused flag change is not done");
+}
+
+/// Review (PR 61, left for later): header and body fetches, the folder list and the
+/// delete mark did not see a NO either. A refused fetch read as "these mails are gone",
+/// and a refused folder list as "no folders": the sync then removed every folder here.
+#[tokio::test]
+async fn a_no_to_a_fetch_a_folder_list_or_a_delete_is_an_error() {
+    let mut conn = connection_answering_uid_commands_with("{tag} NO [UNAVAILABLE] try later\r\n").await;
+    let refused = |e: ProtocolError| matches!(e, ProtocolError::Imap(async_imap::error::Error::No(_)));
+    assert!(refused(conn.fetch_headers(&[1, 2]).await.unwrap_err()), "not: no headers");
+    assert!(refused(conn.fetch_raw(1).await.unwrap_err()), "not: the mail is gone");
+    assert!(refused(conn.list_folders().await.unwrap_err()), "not: no folders");
+    assert!(refused(conn.expunge_messages(&[1]).await.unwrap_err()), "not: deleted");
+    // The connection is still in step: the next answer is read as its own.
+    assert!(refused(conn.fetch_raw(1).await.unwrap_err()));
+}
+
+/// Every account has an inbox. A list that is empty although the server said OK must
+/// not make the sync remove every folder here.
+#[tokio::test]
+async fn an_empty_folder_list_is_an_error() {
+    let mut conn = connection_answering_uid_commands_with("{tag} OK done\r\n").await;
+    assert!(conn.list_folders().await.is_err());
+}
+
+#[tokio::test]
+async fn the_answers_to_a_folder_list_a_header_fetch_and_a_mail_fetch_are_read() {
+    let mut conn = connection_answering_uid_commands_with(
+        "* LIST (\\HasNoChildren) \"/\" INBOX\r\n* LIST (\\Noselect \\HasChildren) \"/\" Work\r\n\
+         * LIST (\\HasNoChildren \\Sent) \"/\" \"Work/Sent mail\"\r\n\
+         * 1 FETCH (UID 4 FLAGS (\\Seen) INTERNALDATE \"17-Jul-1996 02:44:25 -0700\" RFC822.SIZE 900 \
+         BODY[HEADER.FIELDS (SUBJECT)] {16}\r\nSubject: Hello\r\n)\r\n\
+         * 2 FETCH (UID 9 BODY[]<0> {5}\r\nhello)\r\n\
+         * 3 EXISTS\r\n{tag} OK done\r\n",
+    )
+    .await;
+    let folders = conn.list_folders().await.unwrap();
+    let paths: Vec<_> = folders.iter().map(|f| (f.path.as_str(), f.selectable, f.role)).collect();
+    assert_eq!(
+        paths,
+        vec![
+            ("INBOX", true, Some(FolderRole::Inbox)),
+            ("Work", false, None),
+            ("Work/Sent mail", true, Some(FolderRole::Sent))
+        ]
+    );
+    let heads = conn.fetch_headers(&[4]).await.unwrap();
+    assert_eq!(heads.len(), 1, "the line about mail 9 was not asked for");
+    assert_eq!((heads[0].uid, heads[0].subject.as_str(), heads[0].size), (4, "Hello", 900));
+    assert!(heads[0].flags.seen);
+    assert_eq!(heads[0].date, 837_596_665, "no Date line: the day it arrived");
+    assert_eq!(conn.fetch_raw(9).await.unwrap().as_deref(), Some(&b"hello"[..]));
+    assert_eq!(conn.fetch_raw(5).await.unwrap(), None, "a line about another mail is not this one");
 }
 
 #[tokio::test]
