@@ -10,6 +10,7 @@ use tracing::{debug, error, info};
 use crate::sidebar::{Collapsed, Order, arrange};
 
 mod all_inboxes;
+mod delete;
 mod notice;
 mod outbox;
 mod own_replies;
@@ -142,10 +143,13 @@ pub struct MailState {
     pub read_later: Option<MessageId>,
     pub update: Update,
     /// Deleting from Trash is for good, so the first Delete press only asks.
-    confirm_delete: Option<Vec<MessageId>>,
+    confirm_delete: Option<(Vec<MessageId>, String)>,
     /// The rows picked with Ctrl or Shift, when there is more than one.
     /// Empty means: only the open row (`selected_message`) is selected.
     marked: HashSet<MessageId>,
+    /// Mail the user just deleted. The delete is held back for a few seconds so it can be
+    /// undone; meanwhile these stay out of the list, whatever a reload reads from the store.
+    held: HashSet<MessageId>,
     /// The row a Shift selection stretches from.
     anchor: Option<MessageId>,
     /// Emptying Trash or Junk is for good, so the first click only asks.
@@ -253,6 +257,7 @@ impl MailState {
             ask_before_web_pictures: true,
             confirm_delete: None,
             marked: HashSet::new(),
+            held: HashSet::new(),
             anchor: None,
             confirm_empty: None,
             read_later: None,
@@ -348,10 +353,18 @@ impl MailState {
 
     /// Put a freshly read list on screen: at most `limit` messages, one more tells there are more.
     fn show_messages(&mut self, mut found: Vec<MessageSummary>) {
-        let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
+        // Counted before held mail is taken out: the one extra row may be a held one.
         self.has_more = found.len() > self.limit as usize;
+        if !self.held.is_empty() {
+            found.retain(|m| !self.held.contains(&m.id));
+        }
+        let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
         found.truncate(self.limit as usize);
         self.add_own_replies(&mut found);
+        if !self.held.is_empty() {
+            // Own answers come from other folders: one of them can be held too.
+            found.retain(|m| !self.held.contains(&m.id));
+        }
         // The open message stays on screen: when newer mail of its conversation
         // came in and would fold it away, the conversation is shown opened.
         if let Some(open) = selected_uid.and_then(|id| found.iter().find(|m| m.id == id))
@@ -1105,40 +1118,6 @@ impl MailState {
         }]
     }
 
-    /// Delete the selected message: it leaves the list now and the next one is selected.
-    pub fn delete_selected(&mut self) -> Vec<Command> {
-        let ids = self.selection();
-        if ids.is_empty() {
-            return Vec::new();
-        }
-        // (message, its folder) of everything chosen.
-        let chosen: Vec<(MessageId, FolderId)> =
-            self.loaded().filter(|m| ids.contains(&m.id)).map(|m| (m.id, m.folder_id)).collect();
-        let for_good = chosen.iter().filter(|(_, folder)| self.deletes_for_good(*folder)).count();
-        if for_good > 0 && self.confirm_delete.as_ref() != Some(&ids) {
-            self.status = Status::Error(match (ids.len(), for_good) {
-                (1, _) => "This deletes the message for good. Press Delete again to confirm.".into(),
-                (n, g) if n == g => format!("This deletes {n} messages for good. Press Delete again to confirm."),
-                (n, g) => format!("This deletes {g} of the {n} messages for good. Press Delete again to confirm."),
-            });
-            self.confirm_delete = Some(ids);
-            return Vec::new();
-        }
-        self.confirm_delete = None;
-        // One command per account: the engine works on one mailbox at a time.
-        let mut per_account: Vec<(Option<AccountId>, Vec<MessageId>)> = Vec::new();
-        for (id, folder) in &chosen {
-            let account = self.folder(*folder).map(|f| f.account_id);
-            match per_account.iter_mut().find(|(a, _)| *a == account) {
-                Some((_, list)) => list.push(*id),
-                None => per_account.push((account, vec![*id])),
-            }
-        }
-        self.take_out(&ids);
-        info!(count = ids.len(), "delete requested");
-        per_account.into_iter().map(|(_, list)| Command::Delete(list)).collect()
-    }
-
     /// The open folder, when the list shows a folder and not search results.
     fn open_folder(&self) -> Option<&Folder> {
         if self.all_inboxes {
@@ -1198,15 +1177,6 @@ impl MailState {
         }
         info!(%folder, "empty folder requested");
         vec![Command::EmptyFolder(folder)]
-    }
-
-    /// True when Delete in this folder can't be undone: it is the Trash, or the
-    /// account has no Trash at all.
-    fn deletes_for_good(&self, folder: FolderId) -> bool {
-        let Some(tree) = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder)) else {
-            return false;
-        };
-        tree.folders.iter().find(|f| f.role == Some(FolderRole::Trash)).is_none_or(|trash| trash.id == folder)
     }
 
     /// Move messages to another folder. Messages already in that folder are skipped.
@@ -2093,7 +2063,7 @@ mod tests {
         s.select_folder(trash);
         s.select_all();
         assert!(s.delete_selected().is_empty());
-        assert!(matches!(&s.status, Status::Error(m) if m.contains("3 messages for good")), "{:?}", s.status);
+        assert!(matches!(&s.status, Status::Ok(m) if m.contains("3 messages for good")), "{:?}", s.status);
         assert_eq!(s.messages.len(), 3);
         // Changing the selection in between asks again.
         s.select_message(0);
@@ -2579,7 +2549,7 @@ mod tests {
         s.select_message(0);
         let id = s.messages[0].id;
         assert!(s.delete_selected().is_empty(), "first press only asks");
-        assert!(matches!(&s.status, Status::Error(m) if m.contains("for good")));
+        assert!(matches!(&s.status, Status::Ok(m) if m.contains("for good")));
         assert_eq!(s.messages.len(), 1);
         assert_eq!(s.delete_selected(), vec![Command::Delete(vec![id])]);
         assert!(s.messages.is_empty());
@@ -3326,7 +3296,7 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         let mut s = MailState::new(store.clone());
         s.select_message(0);
         assert!(s.delete_selected().is_empty());
-        assert_eq!(s.status, Status::Error("This deletes 3 messages for good. Press Delete again to confirm.".into()));
+        assert_eq!(s.status, Status::Ok("Delete 3 messages for good?".into()));
         assert_eq!(s.delete_selected(), vec![Command::Delete(plan.clone())]);
         assert_eq!(subjects(&s), [("s2", 20), ("s1", 10)]);
         assert_eq!(s.selected_message, Some(0));
