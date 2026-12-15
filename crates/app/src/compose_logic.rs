@@ -88,6 +88,26 @@ pub fn email_of(entry: &str) -> String {
     }
 }
 
+/// The send-as addresses typed in the account settings, one per line or separated by commas:
+/// "Shop <info@example.be>" or "info@example.be". The account's own address is left out.
+pub fn parse_aliases(text: &str, own: &str) -> Result<Vec<Address>, String> {
+    let mut out: Vec<Address> = Vec::new();
+    for entry in text.lines().flat_map(split_recipients) {
+        let email = email_of(&entry);
+        let ok = matches!(email.split_once('@'), Some((u, d)) if !u.is_empty() && d.contains('.') && !d.starts_with('.'))
+            && !email.chars().any(|c| c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';' | '"'));
+        if !ok {
+            return Err(format!("\"{entry}\" is not an email address."));
+        }
+        if email == own.trim().to_lowercase() || out.iter().any(|a| a.email == email) {
+            continue;
+        }
+        let name = entry.rfind('<').map(|at| entry[..at].trim().trim_matches('"').trim().to_string());
+        out.push(Address { name: name.filter(|n| !n.is_empty()), email });
+    }
+    Ok(out)
+}
+
 /// Split what the user typed in To/Cc into separate addresses. Commas inside quotes are kept.
 pub fn split_recipients(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -159,17 +179,18 @@ fn forward_block(m: &MessageSummary, original_text: &str) -> String {
     )
 }
 
-/// Fill in a reply or forward of `m`. `me` is the sending account's address, left out of reply-all.
+/// Fill in a reply or forward of `m`. `me` are the sending account's addresses (its own and its aliases),
+/// left out of reply-all.
 pub fn seed(
     kind: ComposeKind,
     m: Option<&MessageSummary>,
     original_text: &str,
     thread: &ThreadInfo,
     attachment_names: Vec<String>,
-    me: &str,
+    me: &[&str],
 ) -> Seed {
     let Some(m) = m.filter(|_| kind != ComposeKind::New) else { return Seed::default() };
-    let me = [me.to_lowercase()];
+    let me: Vec<String> = me.iter().map(|e| e.trim().to_lowercase()).collect();
     let in_reply_to = thread.message_id.clone().or_else(|| m.message_id_header.clone());
     match kind {
         ComposeKind::New => Seed::default(),
@@ -271,13 +292,20 @@ pub fn to_draft(seed: &Seed, typed: &Typed) -> Result<OutgoingDraft, String> {
     if to.is_empty() && cc.is_empty() && bcc.is_empty() {
         return Err("Add at least one recipient.".into());
     }
-    if let Some(bad) = to.iter().chain(&cc).chain(&bcc).find(|e| {
-        let addr = email_of(e);
-        !matches!(addr.split_once('@'), Some((u, d)) if !u.is_empty() && !d.is_empty() && !addr.contains(' '))
-    }) {
+    if let Some(bad) = to.iter().chain(&cc).chain(&bcc).find(|e| !is_address(e)) {
         return Err(format!("\"{bad}\" is not an email address."));
     }
-    Ok(OutgoingDraft {
+    Ok(draft_with(seed, typed, to, cc, bcc))
+}
+
+/// `name@domain`, with or without a name in front.
+fn is_address(entry: &str) -> bool {
+    let addr = email_of(entry);
+    matches!(addr.split_once('@'), Some((u, d)) if !u.is_empty() && !d.is_empty() && !addr.contains(' '))
+}
+
+fn draft_with(seed: &Seed, typed: &Typed, to: Vec<String>, cc: Vec<String>, bcc: Vec<String>) -> OutgoingDraft {
+    OutgoingDraft {
         to,
         cc,
         bcc,
@@ -291,7 +319,15 @@ pub fn to_draft(seed: &Seed, typed: &Typed) -> Result<OutgoingDraft, String> {
         files: Vec::new(),
         calendar: None,
         send_at: None,
-    })
+        from: None,
+    }
+}
+
+/// What the server's Drafts folder gets: like [`to_draft`], but nothing has to be
+/// finished yet. Recipients that are not an address yet are left out of that copy.
+pub fn to_server_draft(seed: &Seed, typed: &Typed) -> OutgoingDraft {
+    let usable = |text: &str| split_recipients(text).into_iter().filter(|e| is_address(e)).collect::<Vec<_>>();
+    draft_with(seed, typed, usable(&typed.to), usable(&typed.cc), usable(&typed.bcc))
 }
 
 /// The line a forwarded mail starts with.
@@ -495,7 +531,7 @@ mod tests {
             "See you there.\n\nAnna",
             &ThreadInfo::default(),
             vec![],
-            "me@telenet.be",
+            &["me@telenet.be"],
         );
         assert_eq!(s.to, "Anna <anna@example.be>");
         assert_eq!(s.cc, "");
@@ -509,7 +545,7 @@ mod tests {
     #[test]
     fn reply_respects_reply_to() {
         let t = ThreadInfo { reply_to: vec!["List <list@x.be>".into()], ..Default::default() };
-        let s = seed(ComposeKind::Reply, Some(&original()), "", &t, vec![], "me@telenet.be");
+        let s = seed(ComposeKind::Reply, Some(&original()), "", &t, vec![], &["me@telenet.be"]);
         assert_eq!(s.to, "List <list@x.be>");
     }
 
@@ -521,7 +557,7 @@ mod tests {
             cc: vec!["ME@telenet.be".into(), "carla@example.org".into(), "bart@example.com".into()],
             ..Default::default()
         };
-        let s = seed(ComposeKind::ReplyAll, Some(&original()), "", &t, vec![], "me@telenet.be");
+        let s = seed(ComposeKind::ReplyAll, Some(&original()), "", &t, vec![], &["me@telenet.be"]);
         assert_eq!(s.to, "Anna <anna@example.be>, Bart <bart@example.com>");
         assert_eq!(s.cc, "carla@example.org");
         assert_eq!(s.references, vec!["<p0@example.be>"]);
@@ -535,7 +571,7 @@ mod tests {
             "Hello",
             &ThreadInfo::default(),
             vec!["a.pdf".into()],
-            "me@telenet.be",
+            &["me@telenet.be"],
         );
         assert_eq!(s.to, "");
         assert_eq!(s.subject, "Fwd: Plans for Saturday");
@@ -545,7 +581,8 @@ mod tests {
                 && s.body.contains("Hello")
         );
         assert_eq!(s.attachments_from, Some(MessageId(7)));
-        let none = seed(ComposeKind::Forward, Some(&original()), "", &ThreadInfo::default(), vec![], "me@telenet.be");
+        let none =
+            seed(ComposeKind::Forward, Some(&original()), "", &ThreadInfo::default(), vec![], &["me@telenet.be"]);
         assert_eq!(none.attachments_from, None);
     }
 
@@ -571,6 +608,12 @@ mod tests {
         assert_eq!(d.to, vec!["a@x.be", "B <b@y.be>"]);
         assert_eq!(d.cc, vec!["c@z.be"]);
         assert_eq!(d.bcc, vec!["d@z.be", "e@z.be"]);
+
+        // The copy for the server's Drafts folder needs nothing finished: what is not
+        // an address yet stays out of it.
+        let half = to_server_draft(&seed, &typed("anna, a@x.be", "", "boss"));
+        assert_eq!((half.to, half.bcc, half.subject), (vec!["a@x.be".to_string()], vec![], "Hi".to_string()));
+        assert!(to_server_draft(&seed, &typed("", "", "")).to.is_empty());
         assert_eq!(d.subject, "Hi");
         assert!(to_draft(&seed, &typed("", "", "d@z.be")).is_ok(), "only Bcc is enough");
     }
@@ -613,7 +656,7 @@ mod tests {
     fn names_with_commas_stay_one_recipient() {
         let mut m = original();
         m.from = Some(addr(Some("Anthropic Ireland, Limited"), "invoice@stripe.com"));
-        let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], "me@telenet.be");
+        let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], &["me@telenet.be"]);
         assert_eq!(s.to, "\"Anthropic Ireland, Limited\" <invoice@stripe.com>");
         assert_eq!(split_recipients(&s.to).len(), 1);
         let d = to_draft(&s, &Typed { to: s.to.clone(), body: "ok".into(), ..Default::default() }).unwrap();
@@ -629,7 +672,7 @@ mod tests {
         m.from = Some(addr(Some("me@telenet.be"), "me@telenet.be"));
         m.to = vec![addr(None, "me@telenet.be")];
         for kind in [ComposeKind::Reply, ComposeKind::ReplyAll] {
-            let s = seed(kind, Some(&m), "", &ThreadInfo::default(), vec![], "me@telenet.be");
+            let s = seed(kind, Some(&m), "", &ThreadInfo::default(), vec![], &["me@telenet.be"]);
             assert_eq!(s.to, "me@telenet.be", "{kind:?}");
         }
     }
@@ -639,7 +682,7 @@ mod tests {
         let mut m = original();
         m.from = Some(addr(Some("Jeroen"), "me@telenet.be"));
         m.to = vec![addr(Some("Anna"), "anna@example.be")];
-        let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], "ME@telenet.be");
+        let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], &["ME@telenet.be"]);
         assert_eq!(s.to, "Anna <anna@example.be>");
     }
 
@@ -715,5 +758,24 @@ mod tests {
         let brussels = chrono_tz::Europe::Brussels.with_ymd_and_hms(2027, 3, 1, 12, 0, 0).unwrap();
         assert!(parse_send_time("2027-03-28 02:30", &brussels).unwrap_err().contains("clocks move forward"));
         assert!(parse_send_time("2027-03-28 03:30", &brussels).is_ok());
+    }
+
+    #[test]
+    fn send_as_addresses_are_read_one_per_line() {
+        let got = parse_aliases(
+            "Shop <Info@Example.be>\n\n sales@example.be, me@telenet.be\ninfo@example.be",
+            "ME@telenet.be",
+        );
+        assert_eq!(
+            got.unwrap(),
+            vec![
+                Address { name: Some("Shop".into()), email: "info@example.be".into() },
+                Address { name: None, email: "sales@example.be".into() },
+            ],
+            "own address and doubles left out"
+        );
+        assert_eq!(parse_aliases("", "me@x.be").unwrap(), vec![]);
+        assert!(parse_aliases("not an address", "me@x.be").unwrap_err().contains("not an email address"));
+        assert!(parse_aliases("a@localhost", "me@x.be").is_err());
     }
 }

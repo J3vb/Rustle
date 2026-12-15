@@ -23,6 +23,7 @@ use crate::theme::{Theme, scaled};
 
 mod editing;
 mod later;
+mod server_copy;
 mod templates;
 
 actions!(
@@ -57,6 +58,16 @@ pub struct Sender {
     pub email: String,
     /// Text put under new messages from this account; empty for none.
     pub signature: String,
+    /// One of the account's other addresses rather than its own.
+    pub alias: bool,
+}
+
+impl Sender {
+    /// The address the mail goes out as, when that is not the account's own.
+    pub fn alias_address(&self) -> Option<Address> {
+        self.alias
+            .then(|| Address { name: Some(self.name.clone()).filter(|n| !n.is_empty()), email: self.email.clone() })
+    }
 }
 
 pub enum ComposeEvent {
@@ -71,6 +82,8 @@ pub enum ComposeEvent {
     DraftSaved,
     /// "Own window": write it in a window of its own.
     PopOut,
+    /// Other work for the engine, like keeping the draft in the server's Drafts folder.
+    Engine(Box<Command>),
 }
 
 pub struct ComposeView {
@@ -98,6 +111,9 @@ pub struct ComposeView {
     later: Option<Entity<TextInput>>,
     /// The time it was set to go out, when it was taken back from the outbox to change it.
     scheduled: Option<i64>,
+    /// Marks the draft's copy in the server's Drafts folder, and the account it is kept in.
+    server_token: Option<String>,
+    server_account: Option<AccountId>,
     /// Send was pressed once while the text speaks of a file that isn't attached.
     warned_attachment: bool,
     /// Where address suggestions come from and drafts go; none in some tests.
@@ -159,12 +175,19 @@ impl ComposeView {
             attachments_from: c.attachments_from,
             attachment_names: c.attachment_names.clone(),
         };
-        let sender_ix = senders.iter().position(|s| s.account == draft.account).unwrap_or(0);
+        let from = c.from.as_ref().map(|a| a.email.as_str());
+        let sender_ix = senders
+            .iter()
+            .position(|s| s.account == draft.account && from.is_none_or(|e| s.alias && s.email.eq_ignore_ascii_case(e)))
+            .or_else(|| senders.iter().position(|s| s.account == draft.account))
+            .unwrap_or(0);
         let mut view = Self::build(ComposeKind::from_name(&c.kind), seed, c.tail.clone(), senders, sender_ix, cx);
         let marks = Spans::from_saved(&c.marks, &c.body);
         view.body.update(cx, |a, cx| a.set_spans(marks, cx));
         view.draft_id = Some(draft.id);
         view.scheduled = c.send_at;
+        view.server_token = c.server_token.clone();
+        view.server_account = c.server_token.as_ref().map(|_| draft.account);
         for path in &c.files {
             match std::fs::metadata(path) {
                 Ok(meta) if meta.is_file() => view.files.push((path.clone(), meta.len())),
@@ -234,6 +257,8 @@ impl ComposeView {
             warned_attachment: false,
             later: None,
             scheduled: None,
+            server_token: None,
+            server_account: None,
             store: None,
             draft_id: None,
             save_round: 0,
@@ -275,8 +300,21 @@ impl ComposeView {
             attachment_names: s.attachment_names.clone(),
             files: self.files.iter().map(|(p, _)| p.clone()).collect(),
             marks: t.marks.to_saved(),
+            from: self.sender().and_then(Sender::alias_address),
             send_at: self.scheduled,
+            server_token: self.server_token.clone(),
         }
+    }
+
+    /// Start from this address of the account, when it is one of its aliases (a reply to mail sent to it).
+    pub fn prefer_sender(mut self, email: Option<&str>) -> Self {
+        let found = email.and_then(|e| self.senders.iter().position(|s| s.alias && s.email.eq_ignore_ascii_case(e)));
+        if let Some(ix) = found
+            && self.senders.get(ix).map(|s| s.account) == self.sender().map(|s| s.account)
+        {
+            self.sender_ix = ix;
+        }
+        self
     }
 
     /// Save the draft now, if there is something worth keeping. True if a draft exists afterwards.
@@ -317,8 +355,10 @@ impl ComposeView {
         .detach();
     }
 
-    /// Delete the saved draft: the message was sent or thrown away.
-    pub fn drop_draft(&mut self) {
+    /// Delete the saved draft: the message was sent or thrown away. Gives the
+    /// engine work that removes its copy from the server, if it has one.
+    #[must_use]
+    pub fn drop_draft(&mut self) -> Option<Command> {
         // No late autosave may bring it back.
         self.save_round += 1;
         if let (Some(store), Some(id)) = (&self.store, self.draft_id.take())
@@ -326,6 +366,7 @@ impl ComposeView {
         {
             warn!(error = %e, "could not delete the draft");
         }
+        self.forget_server_copy()
     }
 
     fn field(&self, f: Field) -> &Entity<TextInput> {
@@ -557,6 +598,7 @@ impl ComposeView {
             Ok(mut draft) => {
                 draft.files = self.files.iter().map(|(p, _)| p.clone()).collect();
                 draft.send_at = at;
+                draft.from = sender.alias_address();
                 if at.is_some() {
                     debug!("message sent for later");
                 }
@@ -589,8 +631,14 @@ impl ComposeView {
         if !self.suggestions.is_empty() {
             return self.hide_suggestions(cx);
         }
+        self.server_token.get_or_insert_with(rustle_protocol::smtp::draft_token);
         let kept = self.save_draft(cx);
         self.save_round += 1;
+        if kept {
+            for cmd in self.server_copy(cx) {
+                cx.emit(ComposeEvent::Engine(Box::new(cmd)));
+            }
+        }
         cx.emit(ComposeEvent::Close { kept });
     }
 
@@ -604,7 +652,9 @@ impl ComposeView {
             cx.notify();
             return;
         }
-        self.drop_draft();
+        if let Some(cmd) = self.drop_draft() {
+            cx.emit(ComposeEvent::Engine(Box::new(cmd)));
+        }
         cx.emit(ComposeEvent::Discard);
     }
 
