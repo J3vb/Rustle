@@ -5934,6 +5934,7 @@ dependencies = [
  "chrono",
  "futures",
  "imagesize",
+ "psl",
  "reqwest",
  "rustle-accounts",
  "rustle-calendar",
@@ -5950,6 +5951,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
