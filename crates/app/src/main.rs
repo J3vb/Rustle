@@ -15,6 +15,7 @@ mod compose;
 mod compose_logic;
 mod contacts_state;
 mod contacts_view;
+mod editing;
 mod event_draft;
 mod event_form;
 mod folder_dialog;
