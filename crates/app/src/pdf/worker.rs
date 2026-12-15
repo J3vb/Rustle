@@ -480,6 +480,22 @@ mod windows_tests {
         assert_eq!(reply.result.unwrap().total_pages, 2);
     }
 
+    /// Regression: tests that made the container at the same time failed now and
+    /// then with 0x8007000A while Windows built the profile.
+    #[test]
+    fn the_container_can_be_made_from_many_threads_at_once() {
+        let program = system("findstr.exe", &[]).program;
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let program = program.clone();
+                std::thread::spawn(move || crate::pdf::app_container::Container::for_program(&program).map(|_| ()))
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap().unwrap();
+        }
+    }
+
     /// Security: a program in the container cannot read a file in the user's folders.
     #[test]
     fn a_contained_program_cannot_read_the_users_files() {
