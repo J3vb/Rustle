@@ -111,6 +111,7 @@ struct FakeDav {
     lists: u32,
     fetched: u32,
     starts: Vec<String>,
+    broken: std::collections::BTreeSet<String>,
 }
 
 /// Clone it freely; clones share the same mailbox.
@@ -185,6 +186,16 @@ impl FakeBackend {
     pub fn add_calendar(&self, url: &str, name: &str) {
         let mut st = self.state.lock().unwrap();
         st.dav.calendars.entry(url.into()).or_default().name = name.into();
+    }
+
+    /// Listing this calendar fails with a server error (`false` heals it).
+    pub fn break_calendar(&self, url: &str, broken: bool) {
+        let mut st = self.state.lock().unwrap();
+        if broken {
+            st.dav.broken.insert(url.into());
+        } else {
+            st.dav.broken.remove(url);
+        }
     }
 
     pub fn remove_calendar(&self, url: &str) {
@@ -673,6 +684,9 @@ impl DavSession for FakeBackend {
     async fn list_events(&self, calendar: &str) -> Result<Vec<DavObject>, EngineError> {
         self.dav_state(|d| {
             d.lists += 1;
+            if d.broken.contains(calendar) {
+                return Err(EngineError::Server("500 broken calendar".into()));
+            }
             let cal = d.calendars.get(calendar).ok_or_else(|| EngineError::Server("404".into()))?;
             Ok(cal
                 .events

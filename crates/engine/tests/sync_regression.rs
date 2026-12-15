@@ -3043,3 +3043,31 @@ async fn the_first_mail_in_an_empty_inbox_is_announced() {
     assert_eq!(report.new_mail.len(), 1);
     assert_eq!(report.new_mail[0].subject, "First ever");
 }
+
+/// One calendar that fails (a 500 on listing) used to end the whole round with
+/// `?`, so the account's other calendars never synced again.
+#[tokio::test]
+async fn one_broken_calendar_does_not_stop_the_others() {
+    use rustle_engine::calendar::sync_calendars_at;
+    let s = setup();
+    let home = "https://dav.telenet.be/cal/me/";
+    let (broken, work) = ("https://dav.telenet.be/cal/me/a-broken/", "https://dav.telenet.be/cal/me/work/");
+    let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nSUMMARY:Standup\r\nDTSTART:20261214T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    s.server.serve_calendars(home);
+    s.server.add_calendar(broken, "Broken");
+    s.server.add_calendar(work, "Work");
+    s.server.put_event(broken, &format!("{broken}1.ics"), ics);
+    s.server.put_event(work, &format!("{work}1.ics"), ics);
+    s.server.break_calendar(broken, true);
+
+    let r = sync_calendars_at(&s.store, &s.server, s.creds.as_ref(), &s.account, 1000).await.unwrap().unwrap();
+    assert_eq!((r.calendars, r.fetched, r.failed), (2, 1, 1));
+    let cals = s.store.list_calendars(s.account.id).unwrap();
+    let id = |url: &str| cals.iter().find(|c| c.url == url).unwrap().id;
+    assert_eq!(s.store.calendar_objects(id(work)).unwrap().len(), 1, "the good calendar synced");
+    assert_eq!(s.store.calendar_ctag(id(broken)).unwrap(), None, "no ctag kept: looked at again next time");
+
+    s.server.break_calendar(broken, false);
+    let r = sync_calendars_at(&s.store, &s.server, s.creds.as_ref(), &s.account, 1100).await.unwrap().unwrap();
+    assert_eq!((r.fetched, r.failed), (1, 0), "the healed calendar catches up");
+}
