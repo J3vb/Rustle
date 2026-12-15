@@ -8104,7 +8104,13 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-1.4\n");
         view.read_with(cx, |v, _| {
-            assert_eq!(v.state.status, Status::Ok(format!("Saved {}", target.display())));
+            // A PC (or CI runner) with no virus scanner answering adds a note after the path.
+            let saved = format!("Saved {}", target.display());
+            assert!(
+                matches!(&v.state.status, Status::Ok(s) if *s == saved || *s == crate::scan::saved_status(&target, false)),
+                "{:?}",
+                v.state.status
+            );
         });
     }
 
