@@ -34,6 +34,9 @@ struct FlagChanges {
     /// The changes that were waiting behind it then are taken back at once, together,
     /// instead of each waiting for a time-out of its own.
     unreachable: HashMap<AccountId, Unreachable>,
+    /// Per account, how often it was signed in again. A try that began before a new
+    /// sign-in says nothing about the clicks made after it.
+    sign_ins: HashMap<AccountId, u64>,
 }
 
 /// A flag change for this account failed because the server could not be reached (or
@@ -85,14 +88,23 @@ impl OnItsWay {
     ///
     /// `login_failed`: this change's own try to log in failed. A connection that breaks
     /// once is not this: the next change gets a new one.
-    fn could_not_reach(&self, account: AccountId, error: &EngineError, login_failed: bool) {
+    /// `sign_ins`: [`Self::sign_ins`] when the try began.
+    fn could_not_reach(&self, account: AccountId, error: &EngineError, login_failed: bool, sign_ins: u64) {
         if !error.needs_sign_in() && !(login_failed && error.connection_lost()) {
             return;
         }
         let mut all = self.all();
+        if all.sign_ins.get(&account).copied().unwrap_or(0) != sign_ins {
+            return;
+        }
         let through = all.next;
         let error = error.clone_reason();
         all.unreachable.insert(account, Unreachable { from: self.number, through, error });
+    }
+
+    /// How often the account was signed in again so far.
+    fn sign_ins(&self, account: AccountId) -> u64 {
+        self.all().sign_ins.get(&account).copied().unwrap_or(0)
     }
 
     /// Wait until every older change for one of this change's accounts was sent.
@@ -288,7 +300,9 @@ impl SessionPool {
     /// The server of this account could not be reached or would not let us in: the flag
     /// changes waiting for it now are taken back without trying (after a new sign-in).
     pub(super) fn forget_unreachable(&self, account: AccountId) {
-        self.flags.changes.lock().unwrap().unreachable.remove(&account);
+        let mut all = self.flags.changes.lock().unwrap();
+        all.unreachable.remove(&account);
+        *all.sign_ins.entry(account).or_default() += 1;
     }
 
     /// How many flag changes for this mail are on their way to the server (for tests).
@@ -327,8 +341,12 @@ impl SessionPool {
         let (add, remove) = change.imap_lists();
         on_its_way.my_turn().await;
         let result = match on_its_way.unreachable(loc.account) {
-            Some(e) => Err(e),
+            Some(e) => {
+                debug!(message_id = message.0, "not tried: the server could not be reached for an earlier change");
+                Err(e)
+            }
             None => {
+                let sign_ins = on_its_way.sign_ins(loc.account);
                 let (result, login_failed) = self
                     .run_noting_login(loc.account, 1, |s| {
                         let loc = loc.clone();
@@ -342,7 +360,7 @@ impl SessionPool {
                     .instrument(span)
                     .await;
                 if let Err(e) = &result {
-                    on_its_way.could_not_reach(loc.account, e, login_failed);
+                    on_its_way.could_not_reach(loc.account, e, login_failed, sign_ins);
                 }
                 result
             }
@@ -415,8 +433,9 @@ pub struct BulkFlagReport {
     pub accounts: Vec<AccountId>,
 }
 
-/// A message whose flags were changed locally: its id and UID.
-type Changed = (MessageId, u32);
+/// A message whose flags were changed locally: its id, UID, and whether its flags differ
+/// now (not: only sent again behind an older change that sets them too).
+type Changed = (MessageId, u32, bool);
 
 /// A flag change on many mails that has its place in line ([`SessionPool::start_flags_many`]).
 pub struct StartedBulkFlags {
@@ -466,7 +485,8 @@ impl SessionPool {
                 // Gone in the meantime (moved or deleted): nothing to change.
                 _ => continue,
             };
-            if change.apply(before) == before && !on_its_way.same_flag_on_its_way(*id) {
+            let differs = change.apply(before) != before;
+            if !differs && !on_its_way.same_flag_on_its_way(*id) {
                 continue;
             }
             on_its_way.add(*id, before);
@@ -476,7 +496,7 @@ impl SessionPool {
                 on_its_way.done(&[*id]);
                 continue;
             }
-            let entry = (*id, loc.uid);
+            let entry = (*id, loc.uid, differs);
             match groups.iter_mut().find(|(l, _)| l.folder == loc.folder) {
                 Some((_, list)) => list.push(entry),
                 None => groups.push((loc, vec![entry])),
@@ -511,12 +531,16 @@ impl SessionPool {
             // cannot get in between two folders.
             on_its_way.my_turn().await;
             for (loc, list) in groups {
-                let uids: Vec<u32> = list.iter().map(|(_, uid)| *uid).collect();
+                let uids: Vec<u32> = list.iter().map(|c| c.1).collect();
                 let result = match on_its_way.unreachable(loc.account) {
                     // An earlier folder of this account (or a change before this one) found
                     // the server gone: this folder is not tried, and waits no time-out.
-                    Some(e) => Err(e),
+                    Some(e) => {
+                        debug!(folder = %folder_label(&loc.folder_path), "not tried: the server could not be reached");
+                        Err(e)
+                    }
                     None => {
+                        let sign_ins = on_its_way.sign_ins(loc.account);
                         let (result, login_failed) = self
                             .run_noting_login(loc.account, 1, |s| {
                                 let (loc, uids) = (loc.clone(), uids.clone());
@@ -532,7 +556,7 @@ impl SessionPool {
                             })
                             .await;
                         if let Err(e) = &result {
-                            on_its_way.could_not_reach(loc.account, e, login_failed);
+                            on_its_way.could_not_reach(loc.account, e, login_failed, sign_ins);
                         }
                         result
                     }
@@ -543,9 +567,9 @@ impl SessionPool {
                 let ids: Vec<MessageId> = list.iter().map(|c| c.0).collect();
                 match result {
                     Ok(()) => {
-                        report.changed += list.len();
+                        report.changed += list.iter().filter(|c| c.2).count();
                         // As for one mail: the change goes on what is stored now.
-                        for (id, _) in &list {
+                        for (id, ..) in &list {
                             if let Ok(now) = self.store.message_flags(*id) {
                                 let mine = on_its_way.mine_alone(*id, change);
                                 let _ = self.store.set_message_flags(*id, mine.apply(now));
@@ -556,7 +580,7 @@ impl SessionPool {
                             .list_folders(loc.account)
                             .is_ok_and(|fs| fs.iter().any(|f| f.role == Some(FolderRole::All)));
                         if gmail_like {
-                            for (id, _) in &list {
+                            for (id, ..) in &list {
                                 let _ = self.store.copy_flags_to_label_copies(*id);
                             }
                         }
@@ -564,7 +588,7 @@ impl SessionPool {
                     }
                     Err(e) => {
                         warn!(folder = %folder_label(&loc.folder_path), error = %e, "flag change failed, undone locally");
-                        for (id, _) in &list {
+                        for (id, ..) in &list {
                             if let Ok(now) = self.store.message_flags(*id) {
                                 let _ = self.store.set_message_flags(*id, on_its_way.take_back(*id, now));
                             }

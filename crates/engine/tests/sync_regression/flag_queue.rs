@@ -191,6 +191,53 @@ async fn a_click_like_the_change_still_on_its_way_is_kept_when_that_one_fails() 
     assert!(s.store.message_flags(m.id).unwrap().seen);
 }
 
+/// Review: a try that began before a new sign-in and failed after it took back the
+/// clicks made after the sign-in too.
+#[tokio::test]
+async fn a_failure_from_before_a_new_sign_in_does_not_take_back_later_clicks() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    let ids: Vec<_> = s.store.list_messages(s.inbox().id, 10, 0).unwrap().iter().map(|m| m.id).collect();
+    let pool = s.pool();
+    pool.fetch_body(ids[0]).await.unwrap();
+    s.server.slow_open(Some(Duration::from_millis(30)));
+    let early = pool.start_flags(ids[0], read());
+    let later = pool.start_flags(ids[1], read());
+    // While the early change is on its way, its connection breaks, the next login is
+    // refused, and the account is signed in again (all before its try fails).
+    let meanwhile = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        s.server.reject_login(true);
+        s.server.drop_connections();
+        pool.forget(s.account.id).await;
+    };
+    let (failed, ()) = tokio::join!(pool.send_flags(early), meanwhile);
+    assert!(failed.is_err_and(|e| e.is_auth()));
+    s.server.reject_login(false);
+    s.server.slow_open(None);
+    assert!(pool.send_flags(later).await.unwrap().seen, "tried after the new sign-in");
+}
+
+/// Mails sent again only behind an older change for the same flag are not counted as changed.
+#[tokio::test]
+async fn a_bulk_change_counts_only_mails_that_change() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    let ids: Vec<_> = s.store.list_messages(s.inbox().id, 10, 0).unwrap().iter().map(|m| m.id).collect();
+    let pool = s.pool();
+    s.server.slow_open(Some(Duration::from_millis(20)));
+    let click = pool.start_flags(ids[0], read());
+    let bulk = pool.start_flags_many(&ids, read());
+    let (clicked, report) = tokio::join!(pool.send_flags(click), pool.send_flags_many(bulk));
+    clicked.unwrap();
+    assert_eq!(report.changed, 1, "only B changed");
+    assert!(report.error.is_none());
+}
+
 /// A plain no from the server is about that mail: the next click still tries.
 #[tokio::test]
 async fn a_refused_flag_change_does_not_take_back_the_clicks_behind_it() {

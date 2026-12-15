@@ -87,7 +87,9 @@ impl EngineError {
             EngineError::Lost(t) => EngineError::Lost(t.clone()),
             EngineError::NotUnderstood(t) => EngineError::NotUnderstood(t.clone()),
             EngineError::Invalid(t) => EngineError::Invalid(t.clone()),
-            // These cannot be copied: the same words, without a kind that would say more.
+            // These cannot be copied: the same words, as a sign-in problem where that is
+            // what it is, so whoever asks for a new sign-in sees every copy.
+            other if other.needs_sign_in() => EngineError::Auth(other.to_string()),
             other => EngineError::Invalid(other.to_string()),
         }
     }
