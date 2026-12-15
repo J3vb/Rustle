@@ -9,7 +9,7 @@ There is also a command-line tool, `rustle-cli`, for scripting and debugging (`c
 - The app's **Activity** panel (toggle with Ctrl+` or the Activity button) shows live log lines. The status bar shows sync state and the last check time.
 - Full logs, one JSON object per line: `%LOCALAPPDATA%\Rustle\data\logs\` (`rustle-cli paths` prints the exact folder).
 - Mail addresses are masked in every log output (file, console, Activity panel): `j***@example.com`. The text of a server greeting (it can hold your IP address) is only logged at trace level.
-- More detail: set `RUSTLE_LOG=debug`, or `RUSTLE_LOG=info,rustle_protocol=trace` for one area.
+- More detail: set `RUSTLE_LOG=debug`, or `RUSTLE_LOG=info,rustle_protocol=trace` for one area. The libraries that log raw IMAP/SMTP/HTTP traffic (`async_imap`, `imap_proto`, `lettre`, `hyper`, `h2`, `reqwest`, `rustls`) stay off or at info whatever you set: their trace logs hold passwords, tokens and whole mails.
 - `RUSTLE_FULL_SYNC=1` makes every sync compare every folder with the server again. Normally a folder the server reports as unchanged is skipped.
 - `RUSTLE_NO_WATCH=1` turns off the open connection per Inbox. New mail then comes with the sync every 5 minutes.
 - `RUSTLE_DRAW_ALL_LINES=1` draws every line of a long mail again, instead of only the lines near the screen. Try it if a long mail shows empty space or jumps while scrolling.

@@ -471,6 +471,34 @@ fn search_finds_headers_across_folders_newest_first() {
     assert_eq!(store.search("factuur", 1).unwrap().len(), 1, "limit");
 }
 
+#[test]
+fn search_filters_narrow_the_results() {
+    let (store, _acc, inbox) = setup();
+    let day = |d: &str| SearchQuery::parse(&format!("after:{d}")).unwrap().after.unwrap();
+    let (nov, dec) = (day("2026-11-15"), day("2026-12-10"));
+    let with_file = MessageHeaders {
+        has_attachments: true,
+        ..mail(1, "Factuur november", ("Proximus", "billing@proximus.be"), nov)
+    };
+    let starred = MessageHeaders {
+        flags: Flags { seen: true, flagged: true, ..Default::default() },
+        ..mail(2, "Lunch vrijdag", ("Anna Peeters", "anna@telenet.be"), dec)
+    };
+    let unread = mail(3, "Factuur december", ("Proximus", "billing@proximus.be"), dec + 60);
+    store.upsert_messages(inbox, &[with_file, starred, unread]).unwrap();
+
+    let find = |q: &str| subjects(&store.search(q, 50).unwrap()).into_iter().map(String::from).collect::<Vec<_>>();
+    assert_eq!(find("has:attachment"), vec!["Factuur november"], "a filter alone searches");
+    assert_eq!(find("factuur has:attachment"), vec!["Factuur november"]);
+    assert_eq!(find("factuur is:unread"), vec!["Factuur december", "Factuur november"]);
+    assert_eq!(find("is:read"), vec!["Lunch vrijdag"]);
+    assert_eq!(find("is:starred"), vec!["Lunch vrijdag"]);
+    assert_eq!(find("after:2026-12-01"), vec!["Factuur december", "Lunch vrijdag"]);
+    assert_eq!(find("factuur before:1-12-2026"), vec!["Factuur november"]);
+    assert_eq!(find("from:proximus after:2026-12-01 before:2026-12-31"), vec!["Factuur december"]);
+    assert!(find("has:attachment is:starred").is_empty());
+}
+
 /// Test report: on Gmail every search hit showed up twice or more (Inbox, All Mail,
 /// Trash...) because Gmail keeps one copy per label.
 #[test]
@@ -1595,4 +1623,21 @@ fn mail_of_several_folders_comes_together_newest_first() {
     let first = store.list_messages_in(&[inbox, other_inbox], 3).unwrap();
     assert_eq!(first.iter().map(|m| m.date).collect::<Vec<_>>(), vec![500, 400, 300]);
     assert!(store.list_messages_in(&[], 10).unwrap().is_empty());
+}
+
+#[test]
+fn file_database_uses_wal_with_normal_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("mail.db"), &test_key()).unwrap();
+    let conn = store.conn();
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+    let sync: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, "wal");
+    assert_eq!(sync, 1, "1 = NORMAL");
+    drop(conn);
+    // Review finding: mail that only lives here must not wait for a later flush.
+    let seen = store.durable(|c| Ok(c.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0)).unwrap())).unwrap();
+    assert_eq!(seen, 2, "2 = FULL while writing outbox or drafts");
+    let after: i64 = store.conn().query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
+    assert_eq!(after, 1, "and back to NORMAL");
 }

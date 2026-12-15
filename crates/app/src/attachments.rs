@@ -7,10 +7,28 @@ use rustle_domain::MessageId;
 use rustle_storage::Store;
 use tracing::info;
 
-/// Where attachments go: the user's Downloads folder, or the home folder if there is none.
-pub fn download_dir() -> Option<PathBuf> {
+/// The user's Downloads folder, or the home folder if there is none.
+pub fn downloads() -> Option<PathBuf> {
     let dirs = directories::UserDirs::new()?;
     Some(dirs.download_dir().map(Path::to_path_buf).unwrap_or_else(|| dirs.home_dir().to_path_buf()))
+}
+
+/// Where a click on an attachment saves it: a `Rustle` folder inside Downloads.
+/// Not Downloads itself: rustle.exe often runs from there, and Windows looks for
+/// programs and DLLs next to the running exe first.
+pub fn download_dir() -> Option<PathBuf> {
+    Some(downloads()?.join("Rustle"))
+}
+
+/// Characters that change the reading direction or are invisible. They let
+/// `invoice\u{202E}fdp.exe` look like `invoiceexe.pdf`.
+fn hides_the_real_name(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{061C}' | '\u{FEFF}')
+}
+
+/// An attachment name as it may be shown: without direction marks or invisible characters.
+pub fn display_name(name: &str) -> String {
+    name.chars().filter(|c| !hides_the_real_name(*c)).collect()
 }
 
 /// Make an attachment's name safe to use as a file name on Windows: no folders,
@@ -19,6 +37,7 @@ pub fn safe_file_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
     let mut out: String = base
         .chars()
+        .filter(|c| !hides_the_real_name(*c))
         .map(|c| if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { c })
         .collect();
     while out.ends_with(['.', ' ']) {
@@ -26,10 +45,9 @@ pub fn safe_file_name(name: &str) -> String {
     }
     let out = out.trim_start().to_string();
     let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
         || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && stem.as_bytes()[3].is_ascii_digit());
+            && matches!(&stem[3..], "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
     if out.is_empty() || out.chars().all(|c| c == '.') {
         "attachment".into()
     } else if reserved {
@@ -39,86 +57,22 @@ pub fn safe_file_name(name: &str) -> String {
     }
 }
 
-/// File types that run code (or point Windows at code) when opened. Rustle saves
-/// these but never opens them for you: one click on a mail must not start a program.
-const RUNS_CODE: &[&str] = &[
-    "exe",
-    "com",
-    "scr",
-    "pif",
-    "cpl",
-    "msi",
-    "msp",
-    "mst",
-    "msix",
-    "msixbundle",
-    "appx",
-    "appxbundle",
-    "appinstaller",
-    "application",
-    "appref-ms",
-    "gadget",
-    "bat",
-    "cmd",
-    "ps1",
-    "ps1xml",
-    "ps2",
-    "ps2xml",
-    "psc1",
-    "psc2",
-    "psd1",
-    "psm1",
-    "vb",
-    "vbs",
-    "vbe",
-    "js",
-    "jse",
-    "ws",
-    "wsf",
-    "wsc",
-    "wsh",
-    "sct",
-    "hta",
-    "jar",
-    "jnlp",
-    "py",
-    "pyw",
-    "sh",
-    "lnk",
-    "url",
-    "scf",
-    "inf",
-    "reg",
-    "dll",
-    "sys",
-    "ocx",
-    "drv",
-    "chm",
-    "hlp",
-    "msc",
-    "iso",
-    "img",
-    "vhd",
-    "vhdx",
-    "xll",
-    "wll",
-    "library-ms",
-    "search-ms",
-    "settingcontent-ms",
-    "website",
-    "diagcab",
-    "theme",
-    "themepack",
+/// File types that one click opens with their app. Everything else is saved but not
+/// opened: a list of dangerous types always misses some (`.html`, `.rdp`, `.one`, ...),
+/// so this lists the safe ones instead. Office files that can hold macros are not here.
+const OPENS_WITH_ONE_CLICK: &[&str] = &[
+    "pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif", "txt", "csv", "ics",
+    "vcf", "eml", "docx", "xlsx", "pptx", "odt", "ods", "odp", "zip", "mp3", "m4a", "wav", "mp4", "mov",
 ];
 
-/// False for files that can run code when opened, going by the last extension
-/// (so `invoice.pdf.exe` counts as a program).
+/// True only for file types on the safe list, going by the last extension
+/// (so `invoice.pdf.exe` is a program, and a name without extension is not opened).
 pub fn safe_to_open(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
     let name = name.trim_end_matches(['.', ' ']);
     match name.rsplit_once('.') {
-        Some((_, ext)) => !RUNS_CODE.contains(&ext.trim().to_ascii_lowercase().as_str()),
-        None => true,
+        Some((_, ext)) => OPENS_WITH_ONE_CLICK.contains(&ext.trim().to_ascii_lowercase().as_str()),
+        None => false,
     }
 }
 
@@ -190,6 +144,25 @@ mod tests {
         assert_eq!(safe_file_name("COM1"), "_COM1");
         assert_eq!(safe_file_name("COMPANY.txt"), "COMPANY.txt");
         assert_eq!(safe_file_name("Factuur maart.pdf"), "Factuur maart.pdf");
+        assert_eq!(safe_file_name("CONOUT$.txt"), "_CONOUT$.txt");
+        assert_eq!(safe_file_name("lpt²"), "_lpt²");
+    }
+
+    /// Security review finding 8: a right-to-left mark (U+202E) made `invoice<RLO>fdp.exe`
+    /// look like `invoiceexe.pdf`, in Rustle and in Explorer.
+    #[test]
+    fn direction_marks_cannot_hide_the_real_extension() {
+        assert_eq!(safe_file_name("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
+        assert_eq!(display_name("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
+        assert_eq!(safe_file_name("a\u{2066}b\u{200F}c\u{FEFF}.pdf"), "abc.pdf");
+        assert!(!safe_to_open(Path::new(&safe_file_name("invoice\u{202E}fdp.exe"))));
+    }
+
+    #[test]
+    fn a_click_saves_into_a_folder_of_its_own() {
+        if let (Some(dir), Some(downloads)) = (download_dir(), downloads()) {
+            assert_eq!(dir, downloads.join("Rustle"));
+        }
     }
 
     /// Review finding: one click on an attachment saved it and ran it, whatever it was.
@@ -212,6 +185,20 @@ mod tests {
             "disk.iso",
             "keys.reg",
             "trailing.exe. ",
+            "page.html",
+            "page.HTM",
+            "drawing.svg",
+            "remote.rdp",
+            "sandbox.wsb",
+            "notes.one",
+            "update.cab",
+            "pack.7z",
+            "pack.rar",
+            "macro.docm",
+            "old.doc",
+            "query.iqy",
+            "cert.cer",
+            "README",
         ] {
             assert!(!safe_to_open(Path::new(name)), "{name} must not be opened");
         }
@@ -219,7 +206,9 @@ mod tests {
 
     #[test]
     fn documents_and_pictures_are_safe_to_open() {
-        for name in ["Factuur maart.pdf", "photo.jpg", "notes.txt", "sheet.xlsx", "archive.zip", "exe.pdf", "README"] {
+        for name in
+            ["Factuur maart.pdf", "photo.jpg", "notes.txt", "sheet.xlsx", "archive.zip", "exe.pdf", "Photo.JPEG"]
+        {
             assert!(safe_to_open(Path::new(name)), "{name} should open");
         }
     }

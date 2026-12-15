@@ -12,6 +12,8 @@ mod migrations;
 mod outbox;
 pub mod paths;
 mod reminders;
+mod search;
+mod templates;
 mod threads;
 pub mod vault;
 
@@ -30,6 +32,8 @@ pub use contacts::Person;
 pub use invites::InviteAnswer;
 pub use migrations::MIGRATIONS;
 pub use outbox::INTERRUPTED as OUTBOX_INTERRUPTED;
+pub use search::{SearchQuery, search_query};
+pub use templates::{TEMPLATE_BODY_MAX, TEMPLATE_NAME_MAX, Template};
 pub use vault::{DbKey, KeySlot, Lock, MemorySlot, Vault, VaultError};
 
 // SQLCipher calls AWS-LC for its AES through this crate (see .cargo/config.toml).
@@ -76,6 +80,10 @@ impl Store {
         encrypt::prepare(path, key)?;
         let conn = Self::open_raw(path, key)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // With WAL this is still safe from corruption, and saves a disk flush per write.
+        // A power cut can lose the last moments of writes: fine for what the next sync
+        // fetches again. Mail only kept here (outbox, drafts) is written with `durable`.
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         Self::init(conn)
     }
 
@@ -120,6 +128,17 @@ impl Store {
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Run `f` with writes flushed to disk at once (`synchronous=FULL`), for data that
+    /// only exists here and that no sync can bring back. The normal mode returns after.
+    pub(crate) fn durable<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = self.conn();
+        let before: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        let result = f(&conn);
+        conn.pragma_update(None, "synchronous", before)?;
+        result
     }
 
     pub fn schema_version(&self) -> Result<u32> {
@@ -727,20 +746,49 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Search all accounts and folders, newest first. See [`search_query`] for the syntax.
+    /// Search all accounts and folders, newest first. See [`SearchQuery`] for the syntax.
     #[instrument(skip(self, query), fields(len = query.len()))]
     pub fn search(&self, query: &str, limit: u32) -> Result<Vec<MessageSummary>> {
-        let Some(fts) = search_query(query) else { return Ok(Vec::new()) };
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
+        let Some(q) = SearchQuery::parse(query) else { return Ok(Vec::new()) };
+        let mut from = String::from("messages m JOIN folders f ON f.id = m.folder_id");
+        let mut conds: Vec<&str> = Vec::new();
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(words) = q.words {
+            from = "message_search s JOIN messages m ON m.id = s.rowid JOIN folders f ON f.id = m.folder_id".into();
+            conds.push("message_search MATCH ?");
+            args.push(words.into());
+        }
+        if q.has_attachment {
+            conds.push("m.has_attachments = 1");
+        }
+        match q.unread {
+            Some(true) => conds.push("(m.flags & 1) = 0"),
+            Some(false) => conds.push("(m.flags & 1) = 1"),
+            None => {}
+        }
+        if q.flagged {
+            conds.push("(m.flags & 2) = 2");
+        }
+        if let Some(t) = q.after {
+            conds.push("m.date >= ?");
+            args.push(t.into());
+        }
+        if let Some(t) = q.before {
+            conds.push("m.date < ?");
+            args.push(t.into());
+        }
+        // Copies are dropped below, so ask for more rows than we show.
+        args.push(i64::from(limit.saturating_mul(4)).into());
+        let sql = format!(
             "SELECT m.id, m.uid, m.subject, m.from_name, m.from_email, m.to_json, m.date, m.flags, m.size,
                     m.message_id_header, m.folder_id, f.account_id, f.role, m.has_attachments, m.thread
-             FROM message_search s JOIN messages m ON m.id = s.rowid JOIN folders f ON f.id = m.folder_id
-             WHERE message_search MATCH ?1
-             ORDER BY m.date DESC, m.id DESC LIMIT ?2",
-        )?;
+             FROM {from} WHERE {} ORDER BY m.date DESC, m.id DESC LIMIT ?",
+            conds.join(" AND ")
+        );
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&sql)?;
         // Copies are dropped below, so ask for more rows than we show.
-        let rows = stmt.query_map(params![fts, limit.saturating_mul(4)], |r| {
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
             let from_email: Option<String> = r.get(4)?;
             let to_json: String = r.get(5)?;
             let role: Option<String> = r.get(12)?;
@@ -814,31 +862,6 @@ fn drop_label_copies(rows: Vec<SearchRow>, limit: usize) -> Vec<MessageSummary> 
         }
     }
     rows.into_iter().zip(keep).filter(|(_, k)| *k).map(|((_, _, m), _)| m).take(limit).collect()
-}
-
-/// Turn what the user typed into an FTS5 query. Every word must match, as a
-/// word start ("inv" finds "invoice"). `from:`, `to:` and `subject:` limit a
-/// word to that field. Quotes and FTS operators in the input are treated as text.
-pub fn search_query(input: &str) -> Option<String> {
-    let mut parts = Vec::new();
-    for word in input.split_whitespace() {
-        let (column, term) = match word.split_once(':') {
-            Some(("from", t)) => (Some("sender"), t),
-            Some(("to", t)) => (Some("recipients"), t),
-            Some(("subject", t)) => (Some("subject"), t),
-            _ => (None, word),
-        };
-        // Keep letters and digits only; punctuation splits words just like the index does.
-        let cleaned: String = term.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
-        for token in cleaned.split_whitespace() {
-            let phrase = format!("\"{token}\"*");
-            parts.push(match column {
-                Some(c) => format!("{c}:{phrase}"),
-                None => phrase,
-            });
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join(" AND "))
 }
 
 /// Order folders as a tree: every folder right after its parent. Siblings go
