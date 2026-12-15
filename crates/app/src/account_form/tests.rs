@@ -1,4 +1,4 @@
-//! Tests for the account form: server guesses, building the account and the form screen.
+//! Unit tests for the account dialog: settings, ports and building the config.
 
 use super::*;
 
