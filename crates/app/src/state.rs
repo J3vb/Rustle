@@ -1587,7 +1587,7 @@ impl MailState {
                 // Not stored (any more): nothing to open, so All inboxes stays as it is.
                 Ok(None) => return false,
                 Err(e) => {
-                    error!(error = %e, %message, "could not look up the mail of a notice");
+                    error!(error = %e, message = message.0, "could not look up the mail of a notice");
                     return false;
                 }
             }
