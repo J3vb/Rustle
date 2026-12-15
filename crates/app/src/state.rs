@@ -982,7 +982,7 @@ impl MailState {
     }
 
     /// Move to the folder above (-1) or below (+1) in the sidebar.
-    /// False when there is nowhere to go.
+    /// False when nothing changed (already at the end, nowhere to go).
     pub fn move_folder(&mut self, delta: isize) -> bool {
         let order = self.folder_order();
         // "All inboxes" is the place above the first folder (-1) when it is there.
@@ -1003,11 +1003,12 @@ impl MailState {
             None if last < 0 => return false,
             None => 0,
         };
+        let before = (self.all_inboxes, self.selected_folder, self.search.is_some());
         match usize::try_from(next) {
             Ok(next) => self.select_folder(order[next]),
             Err(_) => self.select_all_inboxes(),
         }
-        true
+        before != (self.all_inboxes, self.selected_folder, self.search.is_some())
     }
 
     pub fn store(&self) -> &Store {
@@ -1931,7 +1932,9 @@ impl MailState {
         }
     }
 
-    /// Re-read unread/total counts for the sidebar without touching the list.
+    /// Re-read unread/total counts for the sidebar without touching the list. Only when the
+    /// inboxes of "All inboxes" changed (one went away) is its list read again, as a full
+    /// reload would; mail taken out before the server answered can come back until it does.
     fn refresh_counts(&mut self) {
         let inboxes_before = self.inbox_ids();
         for t in &mut self.accounts {
@@ -2071,8 +2074,8 @@ mod tests {
         // Alt+Up from the first folder reaches the row, Alt+Down leaves it.
         s.move_folder(-1);
         assert!(s.all_inboxes);
-        s.move_folder(-1);
-        assert!(s.all_inboxes, "nothing above it");
+        assert!(!s.move_folder(-1), "nothing above it");
+        assert!(s.all_inboxes);
         s.move_folder(1);
         assert!(!s.all_inboxes);
         // Both accounts closed: the row is still reachable, and Alt+Down has nowhere to go.
