@@ -27,11 +27,12 @@ use crate::account_form::{AccountForm, FormEvent, Mode};
 use crate::body_window::Piece;
 use crate::calendar_view::{CalendarView, ModeChanged, OpenEventForm};
 use crate::columns::{self, Column};
-use crate::compose::{ComposeEvent, ComposeView, Sender};
+use crate::compose::{ComposeEvent, ComposeView};
 use crate::compose_logic::{ComposeKind, seed};
 use crate::contacts_view::{ContactsEvent, ContactsView};
 use crate::event_form::{EventForm, EventFormEvent};
 use crate::folder_dialog::{FolderAsk, FolderDialog, FolderDialogEvent};
+use crate::folder_prefs::{FolderKey, FolderPrefs};
 use crate::icons::{Icon, icon};
 use crate::input::{Changed, TextInput};
 use crate::layout::{HANDLE, Layout, LayoutFile};
@@ -43,7 +44,9 @@ use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::state::{BodyView, ListFooter, MailState, SpamAction, Status, ThreadRow};
 use crate::theme::{Theme, scaled};
 
+mod account_edits;
 mod actions;
+mod away;
 mod columns_row;
 mod compose_window;
 mod delete;
@@ -53,12 +56,15 @@ mod mail_file;
 mod message_row;
 mod outbox;
 mod pdf_big;
+mod quick_filter;
 mod reader;
+mod save_as;
 pub use reader::{quit_from_anywhere, set_main_window};
 mod reminders;
 mod safe_link;
 mod sidebar;
 mod snooze;
+mod subject_line;
 mod taskbar;
 mod undo_send;
 mod unsubscribe;
@@ -66,7 +72,8 @@ mod web;
 mod window_place;
 mod zoom;
 
-use message_row::{MEMBER_STEP, message_row};
+pub use away::Locked;
+use message_row::{message_row, one_line, shown_subject};
 pub use taskbar::show_unread_on_taskbar;
 pub use web::WebMaker;
 
@@ -156,6 +163,7 @@ enum MenuItem {
     SaveEml,
     ViewSource,
     ToggleColumn(Column),
+    DefaultColumns,
     MarkFolderRead(FolderId),
     NewFolder(AccountId, Option<FolderId>),
     RenameFolder(FolderId),
@@ -236,6 +244,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("escape", CloseMenu, letters),
         KeyBinding::new("ctrl-c", CopyText, letters),
         KeyBinding::new("ctrl-e", FocusSearch, ctx),
+        KeyBinding::new("ctrl-shift-k", quick_filter::FocusQuickFilter, ctx),
         KeyBinding::new("/", FocusSearch, letters),
         KeyBinding::new("escape", ClearSearch, Some("SearchBox")),
         KeyBinding::new("enter", SearchToList, Some("SearchBox")),
@@ -375,8 +384,13 @@ pub struct MailView {
     fitted: (f32, f32),
     /// The columns of the mail list that fit the list as it is now.
     list_fit: columns::Fit,
+    /// The mail whose subject is shown whole above it (see `view/subject_line.rs`).
+    whole_subject: Option<MessageId>,
     layout_file: LayoutFile,
     layout_dirty: bool,
+    /// The folder that was open last time (kept in the store with the folder list, `folder_prefs.rs`).
+    last_folder: Option<FolderKey>,
+    folder_list_save: sidebar::FolderListSave,
     list_scroll: UniformListScrollHandle,
     focus: FocusHandle,
     form: Option<Entity<AccountForm>>,
@@ -438,6 +452,9 @@ pub struct MailView {
     pdf_big_focus: FocusHandle,
     search: Entity<TextInput>,
     _search_sub: Subscription,
+    /// The words box of the quick filter bar.
+    quick_text: Entity<TextInput>,
+    _quick_sub: Subscription,
     _quit_sub: Subscription,
     /// Quit was asked for while a web view was still being made: the app stops right after.
     quit_wanted: bool,
@@ -483,6 +500,8 @@ pub struct MailView {
     _folder_dialog_sub: Option<Subscription>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
+    /// Lock when away (main window only).
+    away: away::AwayWatch,
     password_dialog: Option<Entity<PasswordDialog>>,
     _password_dialog_sub: Option<Subscription>,
     /// The newest mail of each "new mail" notice still worth a click, by the notice's tag.
@@ -497,6 +516,8 @@ pub struct MailView {
     pub fixed_now: Option<chrono::NaiveDateTime>,
     /// The invitation card of the open mail, read once per mail.
     invite_shown: RefCell<Option<(MessageId, Option<invite::InviteShown>)>>,
+    /// An answer waiting for "Send anyway": the mail is not from the organizer.
+    invite_confirm: Option<(MessageId, rustle_calendar::Answer)>,
     /// This is a window for one mail (opened with a double-click), not the main window.
     reader: bool,
     /// The one-mail windows that are open. The main window passes engine events on to them.
@@ -513,6 +534,8 @@ pub struct MailView {
     held_delete: Option<delete::HeldDelete>,
     /// The mail the web view shows in this frame (the reading pane then draws no text for it).
     web_shows: Option<MessageId>,
+    /// The dark version of the page last shown, made once: (mail, page it came from, dark page).
+    dark_page: Option<(MessageId, std::sync::Arc<str>, std::sync::Arc<str>)>,
     /// The look the user picked on the open mail itself; it counts for that mail only.
     look_choice: Option<(MessageId, crate::settings::MailLook)>,
 }
@@ -538,9 +561,12 @@ impl MailView {
     ) -> Self {
         if only.is_none() {
             Self::start_background_work(&engine, cx);
+        } else {
+            Self::follow_main_lock(cx);
         }
         let layout = layout_file.0.as_deref().map(Layout::load).unwrap_or_default();
-        let search = cx.new(|cx| TextInput::new("Search all mail   Ctrl E", 0, cx));
+        let search = cx.new(|cx| TextInput::new("Search all mail   Ctrl E", 0, cx).named("Search all mail"));
+        let (quick_text, quick_sub) = quick_filter::text_box(cx);
         let search_sub = cx.subscribe(&search, |this: &mut Self, input, _: &Changed, cx| {
             let query = input.read(cx).text().to_string();
             this.move_menu = false;
@@ -571,9 +597,13 @@ impl MailView {
             this.settings.calendar_mode = ev.0;
             this.settings_file.save(&this.settings);
         });
-        let state = match only {
-            Some(message) => MailState::single(store.clone(), message),
-            None => MailState::arranged(store.clone(), layout.collapsed.clone(), layout.order.clone()),
+        let (state, last_folder, can_save) = match only {
+            Some(message) => (MailState::single(store.clone(), message), None, false),
+            None => {
+                let (FolderPrefs { collapsed, order, last_folder }, can_save) =
+                    FolderPrefs::load(&store, layout_file.0.as_deref());
+                (MailState::arranged(store.clone(), collapsed, order), last_folder, can_save)
+            }
         };
         Self {
             state,
@@ -584,7 +614,10 @@ impl MailView {
             layout,
             layout_file,
             list_fit: columns::Fit::default(),
+            whole_subject: None,
             layout_dirty: false,
+            last_folder,
+            folder_list_save: if can_save { Default::default() } else { sidebar::FolderListSave::Never },
             list_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             form: None,
@@ -622,6 +655,8 @@ impl MailView {
             pdf_big_focus: cx.focus_handle(),
             search,
             _search_sub: search_sub,
+            quick_text,
+            _quick_sub: quick_sub,
             _quit_sub: quit_sub,
             quit_wanted: false,
             web_window: None,
@@ -653,6 +688,7 @@ impl MailView {
             unsubscribe_ask: None,
             _folder_dialog_sub: None,
             security: None,
+            away: Default::default(),
             password_dialog: None,
             _password_dialog_sub: None,
             noticed: HashMap::new(),
@@ -661,6 +697,7 @@ impl MailView {
             reminder_checks: 0,
             fixed_now: None,
             invite_shown: RefCell::new(None),
+            invite_confirm: None,
             reader: only.is_some(),
             readers: Vec::new(),
             text_windows: Vec::new(),
@@ -670,6 +707,7 @@ impl MailView {
             web: web::Web::default(),
             held_delete: None,
             web_shows: None,
+            dark_page: None,
             look_choice: None,
         }
     }
@@ -765,6 +803,8 @@ impl MailView {
         self._form_sub = Some(cx.subscribe(&form, |this: &mut Self, _, ev: &FormEvent, cx| match ev {
             FormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
             FormEvent::SaveSignature { account, text } => this.save_signature(*account, text, cx),
+            FormEvent::SaveAliases { account, aliases } => this.save_aliases(*account, aliases, cx),
+            FormEvent::SaveName { account, name } => this.save_account_name(*account, name, cx),
             FormEvent::SaveCalendarAddress { account, text } => {
                 let result = rustle_engine::calendar::set_calendar_address(this.state.store(), *account, text);
                 if result.is_ok() {
@@ -778,22 +818,6 @@ impl MailView {
         }));
         self.pending_focus = Some(form.read(cx).first_field(cx));
         self.form = Some(form);
-        cx.notify();
-    }
-
-    fn save_signature(&mut self, account: rustle_domain::AccountId, text: &str, cx: &mut Context<Self>) {
-        match self.state.store().set_signature(account, text) {
-            Ok(()) => {
-                self.state.status = Status::Ok("Signature saved".into());
-                if let Some(form) = &self.form {
-                    form.update(cx, |f, cx| f.signature_was_saved(cx));
-                }
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "could not save the signature");
-                self.state.status = Status::Error(format!("Could not save the signature: {e}"));
-            }
-        }
         cx.notify();
     }
 
@@ -930,23 +954,6 @@ impl MailView {
         self.start_compose_to(kind, None, cx);
     }
 
-    /// The accounts a message can be sent from.
-    fn senders(&self) -> Vec<Sender> {
-        self.state
-            .accounts
-            .iter()
-            .map(|t| Sender {
-                account: t.account.id,
-                name: t.account.config.display_name.clone(),
-                email: t.account.config.email.clone(),
-                signature: self.state.store().signature(t.account.id).unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "could not read the signature");
-                    String::new()
-                }),
-            })
-            .collect()
-    }
-
     /// Read the saved drafts again after one was added, changed or removed.
     fn refresh_drafts(&mut self, cx: &mut Context<Self>) {
         self.drafts = self.state.store().list_drafts().unwrap_or_else(|e| {
@@ -998,9 +1005,19 @@ impl MailView {
             cx.notify();
             return;
         }
-        if let Err(e) = self.state.store().delete_draft(id) {
-            tracing::error!(error = %e, "could not delete the draft");
-            self.state.status = Status::Error(format!("Could not delete the draft: {e}"));
+        // Its copy in the server's Drafts folder goes too.
+        let copy =
+            self.state.store().get_draft(id).ok().flatten().and_then(|d| Some((d.account, d.content.server_token?)));
+        match self.state.store().delete_draft(id) {
+            Ok(()) => {
+                if let Some((account, token)) = copy {
+                    self.engine.send(Command::DeleteDraftOnServer { account, token });
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "could not delete the draft");
+                self.state.status = Status::Error(format!("Could not delete the draft: {e}"));
+            }
         }
         self.refresh_drafts(cx);
     }
@@ -1026,6 +1043,7 @@ impl MailView {
         let cmds = self.state.set_ask_before_web_pictures(self.settings.ask_before_web_pictures);
         self.send_all(cmds);
         self.state.set_conversations(self.settings.conversations);
+        self.state.set_list_order(self.settings.list_order);
         let (mode, week_numbers) = (self.settings.calendar_mode, self.settings.calendar_week_numbers);
         self.calendar.update(cx, |c, cx| {
             c.use_mode(mode, cx);
@@ -1045,7 +1063,8 @@ impl MailView {
         self.move_menu = false;
         let (settings, fonts) = (self.settings.clone(), crate::settings_view::fonts_to_offer(cx));
         let trusted = self.state.store().picture_sender_count().unwrap_or(0);
-        let lock = self.security.as_ref().map(Security::password_set);
+        // A slot that cannot be read right now: show what the lock watch last knew.
+        let lock = self.security.as_ref().map(|s| s.password_known().unwrap_or(self.away.away.password_set));
         // Not in the demo: that would make Windows start the demo.
         let autostart = self.security.as_ref().and_then(|_| crate::autostart::current());
         let own_folder_order = !self.state.order.folders.is_empty();
@@ -1071,6 +1090,10 @@ impl MailView {
             SettingsEvent::Password(ask) => {
                 this.close_settings(cx);
                 this.ask_password(*ask, cx);
+            }
+            SettingsEvent::LockNow => {
+                this.close_settings(cx);
+                this.lock_now(crate::away::Why::Asked, cx);
             }
             SettingsEvent::Close => this.close_settings(cx),
         }));
@@ -1106,6 +1129,7 @@ impl MailView {
         let cmds = self.state.set_ask_before_web_pictures(new.ask_before_web_pictures);
         self.send_all(cmds);
         self.state.set_conversations(new.conversations);
+        self.state.set_list_order(new.list_order);
         self.settings_file.save(&new);
         let reminders_on = new.calendar_reminders && !self.settings.calendar_reminders;
         let week_numbers = new.calendar_week_numbers;
@@ -1162,7 +1186,6 @@ impl MailView {
             cx.notify();
             return;
         };
-        let me = senders.iter().find(|s| s.account == account).map(|s| s.email.clone()).unwrap_or_default();
         let raw = message.as_ref().and_then(|m| self.state.store().get_body(m.id).ok().flatten());
         let (text, names) = match &raw {
             Some(r) => {
@@ -1172,13 +1195,25 @@ impl MailView {
             None => (String::new(), Vec::new()),
         };
         let thread = raw.as_deref().map(rustle_protocol::mime::thread_info).unwrap_or_default();
-        let mut seed = seed(kind, message.as_ref(), &text, &thread, names, &me);
+        // Mail sent to one of the account's other addresses (in To or Cc) is answered from that address.
+        let to_alias = message.as_ref().and_then(|m| {
+            let got = |e: &str| {
+                m.to.iter().any(|a| a.email.eq_ignore_ascii_case(e))
+                    || thread.cc.iter().any(|c| crate::compose_logic::email_of(c).eq_ignore_ascii_case(e))
+            };
+            senders.iter().find(|s| s.account == account && s.alias && got(&s.email)).map(|s| s.email.clone())
+        });
+        // All of the account's addresses stay out of reply-all.
+        let mine: Vec<&str> = senders.iter().filter(|s| s.account == account).map(|s| s.email.as_str()).collect();
+        let mut seed = seed(kind, message.as_ref(), &text, &thread, names, &mine);
         if let Some(to) = to {
             seed.to = to;
         }
         tracing::info!(?kind, %account, "compose opened");
         let store = self.state.store().clone();
-        let view = cx.new(|cx| ComposeView::new(kind, seed, senders, account, cx).with_store(store));
+        let view = cx.new(|cx| {
+            ComposeView::new(kind, seed, senders, account, cx).with_store(store).prefer_sender(to_alias.as_deref())
+        });
         self.show_drafts = false;
         self.show_outbox = false;
         self.show_compose(view, cx);
@@ -1213,7 +1248,7 @@ impl MailView {
 
     /// Sender, subject and event titles stay out of notices (see `NoticeDetails`).
     fn hide_notice_details(&self) -> bool {
-        let password_set = self.security.as_ref().is_some_and(Security::password_set);
+        let password_set = self.security.as_ref().is_some_and(Security::may_have_password);
         self.settings.notice_details.hide(password_set)
     }
 
@@ -1228,6 +1263,7 @@ impl MailView {
         if !self.search.read(cx).text().is_empty() {
             self.search.update(cx, |input, cx| input.set_text("", cx));
         }
+        self.clear_quick_filter_for(cx);
         self.state.reload();
         if self.state.show_message(mail.folder, mail.message) {
             let ix = self.state.selected_message;
@@ -1257,7 +1293,9 @@ impl MailView {
         match event {
             Event::SendQueued { .. } => {
                 // It is in the outbox now and goes out from there; the draft has done its job.
-                view.update(cx, |v, _| v.drop_draft());
+                if let Some(cmd) = view.update(cx, |v, _| v.drop_draft()) {
+                    self.engine.send(cmd);
+                }
                 self.close_compose_of(&view, cx);
             }
             // It did not pass the checks: the screen stays open to put it right.
@@ -1292,15 +1330,22 @@ impl MailView {
             auth: t.account.config.auth,
             provider: t.account.config.provider,
         };
+        let config = t.account.config.clone();
         self.open_form(mode, cx);
         let signature = self.state.store().signature(account).unwrap_or_default();
+        let aliases = self.state.store().aliases(account).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not read the send-as addresses");
+            Vec::new()
+        });
         let calendar = rustle_engine::calendar::calendar_address(self.state.store(), account);
         if let Err(e) = &calendar {
             tracing::warn!(error = %e, "could not read the calendar address");
         }
         if let Some(form) = &self.form {
             form.update(cx, |f, cx| {
+                f.set_current(&config, cx);
                 f.set_signature(signature, cx);
+                f.set_aliases(&aliases, cx);
                 match calendar {
                     Ok(url) => f.set_calendar_address(url.unwrap_or_default(), cx),
                     Err(e) => f.calendar_address_unreadable(format!("Could not read the calendar address: {e}"), cx),
@@ -1443,10 +1488,9 @@ impl MailView {
                 }
             }
             MenuAbout::Columns => {
-                items.push((MenuItem::ToggleColumn(Column::From), "menu-column-from", "From"));
-                items.push((MenuItem::ToggleColumn(Column::To), "menu-column-to", "To"));
-                items.push((MenuItem::ToggleColumn(Column::Size), "menu-column-size", "Size"));
-                items.push((MenuItem::ToggleColumn(Column::Date), "menu-column-date", "Date"));
+                let chosen = columns::ALL.into_iter().filter(|c| *c != Column::Subject);
+                items.extend(chosen.map(|c| (MenuItem::ToggleColumn(c), c.menu_name(), c.title())));
+                items.push((MenuItem::DefaultColumns, "menu-columns-default", "Restore default columns"));
             }
             MenuAbout::Account(id) => {
                 items.push((MenuItem::NewFolder(id, None), "menu-new-folder", "New folder…"));
@@ -1484,6 +1528,7 @@ impl MailView {
                 }
             }
             MenuItem::ToggleColumn(column) => self.toggle_column(column),
+            MenuItem::DefaultColumns => self.default_columns(),
             MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
             MenuItem::StepAccount(account, by) => self.step_account(account, by, cx),
@@ -1518,8 +1563,9 @@ impl MailView {
         })
     }
 
-    pub fn use_security(&mut self, security: Option<Security>) {
+    pub fn use_security(&mut self, security: Option<Security>, cx: &mut Context<Self>) {
         self.security = security;
+        self.watch_away(cx);
     }
 
     fn ask_password(&mut self, ask: PasswordAsk, cx: &mut Context<Self>) {
@@ -1531,6 +1577,7 @@ impl MailView {
         self._password_dialog_sub = Some(cx.subscribe(&dialog, |this: &mut Self, _, ev: &PasswordDialogEvent, cx| {
             if let PasswordDialogEvent::Done(line) = ev {
                 this.state.status = Status::Ok((*line).into());
+                this.password_changed();
             }
             this.password_dialog = None;
             this._password_dialog_sub = None;
@@ -1928,39 +1975,6 @@ impl MailView {
         .detach();
     }
 
-    /// Ask where to save an attachment, then write it there. The file is not opened.
-    fn save_attachment_as(&mut self, message: MessageId, att: AttachmentInfo, cx: &mut Context<Self>) {
-        let dir = crate::attachments::download_dir().unwrap_or_default();
-        let name = crate::attachments::safe_file_name(&att.filename);
-        let chosen = cx.prompt_for_new_path(&dir, Some(&name));
-        let store = self.state.store().clone();
-        cx.spawn(async move |this, cx| {
-            let result = match chosen.await {
-                Ok(Ok(Some(path))) => {
-                    cx.background_spawn(async move {
-                        crate::attachments::save_to(&store, message, att.index, &path)?;
-                        anyhow::Ok(path)
-                    })
-                    .await
-                }
-                // The save window was closed without picking a place.
-                Ok(Ok(None)) | Err(_) => return,
-                Ok(Err(e)) => Err(e),
-            };
-            let _ = this.update(cx, |view, cx| {
-                view.state.status = match result {
-                    Ok(path) => Status::Ok(format!("Saved {}", path.display())),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "could not save attachment");
-                        Status::Error(format!("Attachment: {e}"))
-                    }
-                };
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
         let ix = self.state.move_selection(1);
         self.after_selection(ix, cx);
@@ -2253,26 +2267,15 @@ impl MailView {
             .w(px(self.fitted.1))
             .h_full()
             .child(header)
+            .children(self.render_quick_filter(cx))
             .child(self.render_columns_row(cx))
-            .when(rows == 0, |d| {
-                d.child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_sm()
-                        .text_color(Theme::muted())
-                        .child(if self.state.search.is_some() { "Nothing found" } else { "No messages" }),
-                )
-            })
+            .children((rows == 0).then(|| self.render_empty_list()))
             .when(rows > 0, |d| {
                 d.child(
                     uniform_list(
                         "messages",
                         rows,
                         cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
-                            let labels = this.state.all_inboxes.then(|| this.state.labels.clone());
                             range
                                 .map(|ix| {
                                     // The row after the last message offers more mail.
@@ -2285,62 +2288,17 @@ impl MailView {
                                         return footer_row(ix, footer)
                                             .on_click(cx.listener(|this, _, _, cx| this.load_older(cx)));
                                     }
-                                    let selected = this.state.is_selected(ix);
                                     let m = &this.state.messages[ix];
                                     let ids = this.state.drag_ids(ix);
                                     let dragged = DraggedMessage {
                                         subject: if ids.len() > 1 {
                                             format!("{} messages", ids.len()).into()
-                                        } else if m.subject.is_empty() {
-                                            "(no subject)".into()
                                         } else {
-                                            m.subject.clone().into()
+                                            shown_subject(&m.subject).into()
                                         },
                                         ids,
                                     };
-                                    // Search results and sent answers in a conversation say where they live.
-                                    let folder = if this.state.search.is_some() || this.state.lives_elsewhere(m) {
-                                        // On top of All inboxes every Inbox has the same name: the account tells them apart.
-                                        this.state.folder(m.folder_id).map(|f| {
-                                            match labels.as_ref().and_then(|l| l.get(&m.folder_id)) {
-                                                Some(account) if f.role == Some(FolderRole::Inbox) => {
-                                                    format!("{} · {account}", f.display_name())
-                                                }
-                                                _ => f.display_name(),
-                                            }
-                                        })
-                                    } else if this.state.all_inboxes {
-                                        labels.as_ref().and_then(|l| l.get(&m.folder_id).cloned())
-                                    } else {
-                                        None
-                                    };
-                                    let thread = this.state.thread_row(ix);
-                                    let arrow = matches!(thread, ThreadRow::Lead { .. }).then(|| {
-                                        let open = matches!(thread, ThreadRow::Lead { open: true, .. });
-                                        div()
-                                            .id(("thread-arrow", ix))
-                                            .debug_selector(move || format!("thread-arrow-{ix}"))
-                                            .flex()
-                                            .flex_none()
-                                            .items_center()
-                                            .justify_center()
-                                            .size_full()
-                                            .rounded(px(3.))
-                                            .text_xs()
-                                            .hover(|s| s.bg(Theme::hover()).text_color(Theme::bright()))
-                                            .child(if open { "▾" } else { "▸" })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.toggle_thread(ix, cx);
-                                            }))
-                                            .into_any_element()
-                                    });
-                                    let columns = if thread == ThreadRow::Member {
-                                        this.list_fit.stepped(MEMBER_STEP * this.text_scale())
-                                    } else {
-                                        this.list_fit
-                                    };
-                                    message_row(m, ix, selected, folder, thread, arrow, columns)
+                                    message_row(this, ix, cx)
                                         .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
                                         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                                             this.click_row(ix, ev.modifiers(), window, cx);
@@ -2493,7 +2451,7 @@ impl MailView {
         };
 
         let (name, email) = match &m.from {
-            Some(a) => (a.display().to_string(), a.email.clone()),
+            Some(a) => (one_line(a.display()), a.email.clone()),
             None => ("(unknown sender)".to_string(), String::new()),
         };
         let account = self
@@ -2506,7 +2464,7 @@ impl MailView {
         let to = if m.to.is_empty() {
             "to (no recipients)".to_string()
         } else {
-            format!("to {}", m.to.iter().map(|a| a.display().to_string()).collect::<Vec<_>>().join(", "))
+            format!("to {}", one_line(&m.to.iter().map(|a| a.display().to_string()).collect::<Vec<_>>().join(", ")))
         };
 
         let head = div()
@@ -2515,13 +2473,7 @@ impl MailView {
             .gap_4()
             .px(px(28.))
             .py(px(22.))
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(Theme::bright())
-                    .child(if m.subject.is_empty() { "(no subject)".to_string() } else { m.subject.clone() }),
-            )
+            .child(self.render_subject(m, cx))
             .child(
                 div()
                     .flex()
@@ -2549,6 +2501,7 @@ impl MailView {
                             .min_w_0()
                             .child(
                                 div()
+                                    .debug_selector(|| "mail-from".into())
                                     .flex()
                                     .gap_2()
                                     .child(
@@ -3582,7 +3535,14 @@ impl Render for MailView {
         self.list_fit = self.layout.columns.fit(self.fitted.1, self.text_scale());
         self.fit_actions(window);
         if self.reader {
-            return self.render_reader(window, cx);
+            // Mouse moves here count as "here" for the main window's lock, like in the main window.
+            return div()
+                .size_full()
+                .on_mouse_move(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+                .on_scroll(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+                .on_any_mouse_down(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+                .child(self.render_reader(window, cx))
+                .into_any_element();
         }
         let unread = self.state.total_unread();
         if self.title_unread != Some(unread) {
@@ -3590,10 +3550,16 @@ impl Render for MailView {
             window.set_window_title(&window_title(unread));
         }
         let main = div()
+            .id("mail-view")
+            .role(gpui::Role::Application)
+            .aria_label("Rustle")
             .key_context(self.key_context())
             .on_action(cx.listener(Self::answer_delete_yes))
             .on_action(cx.listener(Self::answer_delete_no))
             .track_focus(&self.focus)
+            .on_mouse_move(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+            .on_scroll(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+            .on_any_mouse_down(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
             .on_action(cx.listener(Self::sync_all))
             .on_action(cx.listener(Self::toggle_activity))
             .on_action(cx.listener(Self::open_settings))
@@ -3628,6 +3594,7 @@ impl Render for MailView {
             .on_action(cx.listener(Self::close_menu))
             .on_action(cx.listener(Self::copy_text))
             .on_action(cx.listener(Self::focus_search))
+            .on_action(cx.listener(Self::focus_quick_filter))
             .on_action(cx.listener(Self::show_mail))
             .on_action(cx.listener(Self::show_calendar))
             .on_action(cx.listener(Self::show_contacts))
@@ -3777,6 +3744,11 @@ mod tests {
     }
 
     fn store_with_mail() -> Store {
+        store_with_mail_from("anna@example.be")
+    }
+
+    /// The usual test mail, sent by `sender`.
+    fn store_with_mail_from(sender: &str) -> Store {
         let store = Store::open_in_memory().unwrap();
         let acc = store.insert_account(&preset(Provider::Telenet, "me@telenet.be", "Me")).unwrap();
         let inbox = store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
@@ -3785,7 +3757,7 @@ mod tests {
             .map(|uid| MessageHeaders {
                 uid,
                 subject: format!("Subject {uid}"),
-                from: Some(Address { name: Some("Anna".into()), email: "anna@example.be".into() }),
+                from: Some(Address { name: Some("Anna".into()), email: sender.into() }),
                 to: vec![Address { name: None, email: "me@telenet.be".into() }],
                 date: 1_797_000_000 + uid as i64,
                 flags: Flags { seen: uid % 2 == 0, ..Default::default() },
@@ -3819,6 +3791,11 @@ mod tests {
     fn open(cx: &mut TestAppContext) -> (gpui::Entity<MailView>, &mut VisualTestContext) {
         let (view, _rec, cx) = open_with(cx, store_with_mail());
         (view, cx)
+    }
+
+    /// The folder list's arrangement as the store holds it now.
+    fn saved_folder_list(view: &Entity<MailView>, cx: &mut VisualTestContext) -> FolderPrefs {
+        view.read_with(cx, |v, _| FolderPrefs::load(v.state.store(), None).0)
     }
 
     fn open_with(
@@ -4333,11 +4310,16 @@ mod tests {
 
     const MEETING: &str = "meet-1@example.org";
 
+    /// Mail sent by Ann, the organizer of the test meeting.
+    fn store_with_invites() -> Store {
+        store_with_mail_from("ann@example.org")
+    }
+
     /// Review: "Meeting invites: the .ics in a mail is only an attachment."
     #[gpui::test]
     fn an_invitation_in_a_mail_shows_a_card_and_accept_sends_the_answer(cx: &mut TestAppContext) {
         use rustle_calendar::Answer;
-        let store = store_with_mail();
+        let store = store_with_invites();
         let account = store.list_accounts().unwrap()[0].id;
         let (view, rec, cx) = open_with(cx, store.clone());
         let id = open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
@@ -4415,7 +4397,7 @@ mod tests {
 
     #[gpui::test]
     fn a_changed_meeting_asks_again_and_cancelled_or_answer_mails_have_no_buttons(cx: &mut TestAppContext) {
-        let store = store_with_mail();
+        let store = store_with_invites();
         let account = store.list_accounts().unwrap()[0].id;
         store.set_invite_answer(account, MEETING, 1, "accepted", 100).unwrap();
         let (view, _rec, cx) = open_with(cx, store.clone());
@@ -4454,7 +4436,7 @@ mod tests {
 
     #[gpui::test]
     fn a_meeting_that_is_in_the_calendar_can_be_shown_from_the_mail(cx: &mut TestAppContext) {
-        let store = store_with_mail();
+        let store = store_with_invites();
         let account = store.list_accounts().unwrap()[0].id;
         let (view, rec, cx) = open_with(cx, store.clone());
         open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
@@ -4684,266 +4666,6 @@ mod tests {
         assert!(cx.debug_bounds("sidebar").is_none());
         click(cx, "new-message");
         assert!(view.read_with(cx, |v, _| v.compose.is_some()));
-    }
-
-    /// Jeroen, Dec 2026: "We also need to add the ability to minimize… collapse the folder.
-    /// Because now you have certain folders in the mail that I don't really want to see."
-    #[gpui::test]
-    fn folders_and_accounts_close_and_open_and_that_is_remembered(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("layout.json");
-        let (view, rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
-        rec.take();
-        let selected = |view: &Entity<MailView>, cx: &mut VisualTestContext| {
-            view.read_with(cx, |v, _| v.state.selected_folder.and_then(|id| v.state.folder(id)).map(|f| f.path.clone()))
-        };
-        assert_eq!(selected(&view, cx).as_deref(), Some("INBOX"));
-
-        // The arrow of Jobs hides Old; the folder itself stays and now counts Old's unread mail.
-        click(cx, "folder-toggle-INBOX/Jobs");
-        assert_eq!(drawn(cx, &["folder-INBOX/Jobs", "folder-INBOX/Jobs/Old"]), ["folder-INBOX/Jobs"]);
-        assert_eq!(selected(&view, cx).as_deref(), Some("INBOX"), "the arrow does not select the folder");
-        let jobs = view.read_with(cx, |v, _| {
-            let tree = &v.state.accounts[0];
-            let lines = crate::sidebar::folder_lines("me@example.com", &tree.folders, &v.state.collapsed);
-            lines.iter().find(|l| l.folder.path == "INBOX/Jobs").map(|l| (l.unread, l.total)).unwrap()
-        });
-        assert_eq!(jobs, (5, 6), "1 of its own and 4 inside");
-
-        // The arrow of the Inbox hides every level under it. Alt+↓ walks over what is on screen.
-        click(cx, "folder-toggle-INBOX");
-        assert_eq!(drawn(cx, &["folder-INBOX", "folder-INBOX/Jobs", "folder-Sent"]), ["folder-INBOX", "folder-Sent"]);
-        cx.simulate_keystrokes("alt-down");
-        assert_eq!(selected(&view, cx).as_deref(), Some("Sent"));
-
-        // A click on the account's name closes the whole account and shows its numbers.
-        click(cx, "account-1");
-        assert_eq!(drawn(cx, &["folder-INBOX", "folder-Sent", "folder-Trash", "folder-Work"]), ["folder-Work"]);
-        assert_eq!(drawn(cx, &["account-unread-1", "account-unread-2"]), ["account-unread-1"]);
-        assert!(view.read_with(cx, |v, _| v.form.is_none()), "the name no longer opens the account window");
-        cx.simulate_keystrokes("alt-up alt-down alt-down");
-        assert_eq!(selected(&view, cx).as_deref(), Some("Work"), "the keys skip a closed account");
-        assert!(rec.take().is_empty(), "nothing of this goes to the mail server");
-
-        // It is written down at once...
-        let saved = Layout::load(&file).collapsed;
-        assert!(saved.account_closed("me@example.com"));
-        assert!(saved.folder_closed("me@example.com", "INBOX") && saved.folder_closed("me@example.com", "INBOX/Jobs"));
-        assert!(!saved.account_closed("work@example.com"));
-
-        // ...and opening the account again brings the folders back as they were: Inbox still closed.
-        click(cx, "account-1");
-        assert_eq!(drawn(cx, &["folder-INBOX", "folder-INBOX/Jobs", "folder-Sent"]), ["folder-INBOX", "folder-Sent"]);
-        click(cx, "folder-toggle-INBOX");
-        assert_eq!(drawn(cx, &["folder-INBOX/Jobs", "folder-INBOX/Jobs/Old"]), ["folder-INBOX/Jobs"]);
-        assert!(!Layout::load(&file).collapsed.folder_closed("me@example.com", "INBOX"));
-    }
-
-    #[gpui::test]
-    fn after_a_restart_the_same_accounts_and_folders_are_closed(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("layout.json");
-        let mut layout = Layout::default();
-        layout.collapsed.toggle_folder("me@example.com", "INBOX");
-        layout.collapsed.toggle_account("work@example.com");
-        layout.save(&file);
-
-        let (_view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file)));
-        assert_eq!(
-            drawn(cx, &["folder-INBOX", "folder-INBOX/Jobs", "folder-Sent", "folder-Work", "account-unread-2"]),
-            ["folder-INBOX", "folder-Sent", "account-unread-2"]
-        );
-    }
-
-    /// The account window moved from a click on the name to the small wheel and the "sign in" note.
-    #[gpui::test]
-    fn the_sign_in_note_and_the_wheel_open_the_account_window(cx: &mut TestAppContext) {
-        let (view, rec, cx) = open_with(cx, store_with_folder_tree());
-        let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
-        assert!(cx.debug_bounds("account-sign-in-1").is_none());
-        rec.events.try_send(Event::SyncFailed { account, error: "bad password".into(), needs_sign_in: true }).unwrap();
-        cx.run_until_parked();
-        click(cx, "account-sign-in-1");
-        assert!(view.read_with(cx, |v, _| v.form.is_some()));
-        assert_eq!(drawn(cx, &["folder-INBOX"]), ["folder-INBOX"], "the account did not close by that click");
-        cx.simulate_keystrokes("escape");
-        assert!(view.read_with(cx, |v, _| v.form.is_none()));
-        click(cx, "account-settings-2");
-        assert!(view.read_with(cx, |v, _| v.form.is_some()));
-    }
-
-    /// The folders of the first account as they stand in the folder list.
-    fn folder_paths(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Vec<String> {
-        view.read_with(cx, |v, _| v.state.accounts[0].folders.iter().map(|f| f.path.clone()).collect())
-    }
-
-    fn drag(cx: &mut VisualTestContext, from: &'static str, to: &'static str) {
-        let (start, end) = (center(cx, from), center(cx, to));
-        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_move(gpui::point(start.x + px(4.), start.y + px(6.)), MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
-        cx.run_until_parked();
-    }
-
-    /// Jeroen, Dec 2026: "we also need to be able to move around the order of which folders they are."
-    #[gpui::test]
-    fn a_folder_dragged_onto_one_next_to_it_takes_that_place_and_that_is_remembered(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("layout.json");
-        let (view, rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
-        rec.take();
-        assert_eq!(folder_paths(&view, cx), ["INBOX", "INBOX/Jobs", "INBOX/Jobs/Old", "Sent", "Trash"]);
-
-        // Trash up onto the Inbox: Trash is first, the Inbox keeps its subfolders under it.
-        drag(cx, "folder-Trash", "folder-INBOX");
-        assert_eq!(folder_paths(&view, cx), ["Trash", "INBOX", "INBOX/Jobs", "INBOX/Jobs/Old", "Sent"]);
-        let top = |cx: &mut VisualTestContext, s: &'static str| f32::from(cx.debug_bounds(s).unwrap().top());
-        assert!(top(cx, "folder-Trash") < top(cx, "folder-INBOX"), "and it is drawn that way");
-        // The Inbox down onto Sent: it lands behind Sent.
-        drag(cx, "folder-INBOX", "folder-Sent");
-        assert_eq!(folder_paths(&view, cx), ["Trash", "Sent", "INBOX", "INBOX/Jobs", "INBOX/Jobs/Old"]);
-
-        // Onto a folder that sits somewhere else nothing happens: that would be moving it on the server.
-        drag(cx, "folder-Sent", "folder-INBOX/Jobs");
-        drag(cx, "folder-INBOX/Jobs", "folder-Work");
-        assert_eq!(folder_paths(&view, cx), ["Trash", "Sent", "INBOX", "INBOX/Jobs", "INBOX/Jobs/Old"]);
-        let selected = view
-            .read_with(cx, |v, _| v.state.selected_folder.and_then(|id| v.state.folder(id)).map(|f| f.path.clone()));
-        assert_eq!(selected.as_deref(), Some("INBOX"), "dragging selects nothing");
-        assert!(rec.take().is_empty(), "the order is Rustle's own: nothing goes to the mail server");
-
-        // Written down at once, and a sync keeps it.
-        let saved = Layout::load(&file).order;
-        assert_eq!(
-            saved.folders.get("me@example.com\n").map(Vec::as_slice),
-            Some(&["Trash".to_string(), "Sent".into(), "INBOX".into()][..])
-        );
-        let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
-        rec.events.try_send(Event::SyncFinished { account, report: Default::default() }).unwrap();
-        cx.run_until_parked();
-        assert_eq!(folder_paths(&view, cx), ["Trash", "Sent", "INBOX", "INBOX/Jobs", "INBOX/Jobs/Old"]);
-    }
-
-    #[gpui::test]
-    fn the_folder_order_is_the_same_after_a_restart_and_settings_bring_the_standard_back(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("layout.json");
-        let mut layout = Layout::default();
-        layout.order.folders.insert("me@example.com\n".into(), vec!["Sent".into(), "Trash".into(), "INBOX".into()]);
-        layout.save(&file);
-        let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
-        assert_eq!(folder_paths(&view, cx), ["Sent", "Trash", "INBOX", "INBOX/Jobs", "INBOX/Jobs/Old"]);
-
-        open_settings_dialog(&view, cx);
-        assert!(cx.debug_bounds("folder-order-is-standard").is_none());
-        pick(cx, "folder-order-standard");
-        assert_eq!(folder_paths(&view, cx), ["INBOX", "INBOX/Jobs", "INBOX/Jobs/Old", "Sent", "Trash"]);
-        assert!(Layout::load(&file).order.folders.is_empty());
-        assert_eq!(drawn(cx, &["folder-order-standard", "folder-order-is-standard"]), ["folder-order-is-standard"]);
-    }
-
-    #[gpui::test]
-    fn right_click_moves_a_folder_one_place_up_or_down(cx: &mut TestAppContext) {
-        let (view, rec, cx) = open_with(cx, store_with_folder_tree());
-        rec.take();
-        right_click(cx, "folder-INBOX");
-        assert_eq!(drawn(cx, &["menu-folder-up", "menu-folder-down"]), ["menu-folder-down"], "the first cannot go up");
-        pick(cx, "menu-folder-down");
-        assert_eq!(folder_paths(&view, cx), ["Sent", "INBOX", "INBOX/Jobs", "INBOX/Jobs/Old", "Trash"]);
-        right_click(cx, "folder-Trash");
-        assert_eq!(drawn(cx, &["menu-folder-up", "menu-folder-down"]), ["menu-folder-up"], "the last cannot go down");
-        pick(cx, "menu-folder-up");
-        assert_eq!(folder_paths(&view, cx), ["Sent", "Trash", "INBOX", "INBOX/Jobs", "INBOX/Jobs/Old"]);
-        // The only folder inside another has nowhere to go.
-        right_click(cx, "folder-INBOX/Jobs");
-        assert!(drawn(cx, &["menu-folder-up", "menu-folder-down"]).is_empty());
-        assert!(rec.take().is_empty());
-    }
-
-    fn account_names(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Vec<String> {
-        view.read_with(cx, |v, _| v.state.accounts.iter().map(|t| t.account.config.display_name.clone()).collect())
-    }
-
-    /// Jeroen, Dec 2026: "we also need to be able to move around which emails I want in which
-    /// orders. For example, if I want the Outlook email at the top, then I want to be able to do that."
-    #[gpui::test]
-    fn an_account_dragged_onto_another_takes_that_place_and_that_is_remembered(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("layout.json");
-        let (view, rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
-        rec.take();
-        assert_eq!(account_names(&view, cx), ["Home", "Work mail"]);
-        let tints = |view: &Entity<MailView>, cx: &mut VisualTestContext| {
-            view.read_with(cx, |v, _| {
-                (v.account_tint(rustle_domain::AccountId(1)), v.account_tint(rustle_domain::AccountId(2)))
-            })
-        };
-        let before = tints(&view, cx);
-
-        drag(cx, "account-2", "account-1");
-        assert_eq!(account_names(&view, cx), ["Work mail", "Home"]);
-        let top = |cx: &mut VisualTestContext, s: &'static str| f32::from(cx.debug_bounds(s).unwrap().top());
-        assert!(top(cx, "account-2") < top(cx, "account-1"), "and it is drawn that way");
-        assert!(top(cx, "folder-Work") < top(cx, "folder-INBOX"), "its folders came along");
-        assert_eq!(tints(&view, cx), before, "every account keeps its colour");
-        assert_eq!(drawn(cx, &["folder-INBOX", "folder-Work"]).len(), 2, "a drag closes nothing");
-        let selected = view
-            .read_with(cx, |v, _| v.state.selected_folder.and_then(|id| v.state.folder(id)).map(|f| f.path.clone()));
-        assert_eq!(selected.as_deref(), Some("INBOX"), "the open folder stays open");
-        assert_eq!(Layout::load(&file).order.accounts, ["work@example.com", "me@example.com"]);
-        assert!(rec.take().is_empty());
-
-        // A sync or a new folder reads the accounts again: the order stays.
-        view.update(cx, |v, cx| {
-            v.state.reload();
-            cx.notify();
-        });
-        assert_eq!(account_names(&view, cx), ["Work mail", "Home"]);
-
-        // Alt+↓ walks the list as it is on screen now: from Work down into Home.
-        click(cx, "folder-Work");
-        cx.simulate_keystrokes("alt-down");
-        let selected = view
-            .read_with(cx, |v, _| v.state.selected_folder.and_then(|id| v.state.folder(id)).map(|f| f.path.clone()));
-        assert_eq!(selected.as_deref(), Some("INBOX"));
-    }
-
-    #[gpui::test]
-    fn the_account_order_survives_a_restart_and_the_menu_and_settings_change_it(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("layout.json");
-        let mut layout = Layout::default();
-        layout.order.accounts = vec!["work@example.com".into(), "me@example.com".into()];
-        layout.save(&file);
-        let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
-        assert_eq!(account_names(&view, cx), ["Work mail", "Home"]);
-        let selected = view
-            .read_with(cx, |v, _| v.state.selected_folder.and_then(|id| v.state.folder(id)).map(|f| f.path.clone()));
-        assert_eq!(selected.as_deref(), Some("Work"), "Rustle opens on the Inbox of the account on top");
-
-        right_click(cx, "account-2");
-        assert_eq!(
-            drawn(cx, &["menu-account-up", "menu-account-down"]),
-            ["menu-account-down"],
-            "the first cannot go up"
-        );
-        pick(cx, "menu-account-down");
-        assert_eq!(account_names(&view, cx), ["Home", "Work mail"]);
-        right_click(cx, "account-2");
-        assert_eq!(
-            drawn(cx, &["menu-account-up", "menu-account-down"]),
-            ["menu-account-up"],
-            "the last cannot go down"
-        );
-        pick(cx, "menu-account-up");
-        assert_eq!(account_names(&view, cx), ["Work mail", "Home"]);
-
-        open_settings_dialog(&view, cx);
-        pick(cx, "account-order-standard");
-        assert_eq!(account_names(&view, cx), ["Home", "Work mail"]);
-        assert!(Layout::load(&file).order.accounts.is_empty());
-        assert_eq!(drawn(cx, &["account-order-standard", "account-order-is-standard"]), ["account-order-is-standard"]);
     }
 
     /// Jeroen, Dec 2026: "I see that they are syncing, but I think most of them are duplicates."
@@ -5942,7 +5664,9 @@ mod tests {
         cx.simulate_input("newpass");
         cx.simulate_keystrokes("enter");
         match &rec.take()[..] {
-            [Command::SignIn { account, password: Some(p) }] => assert!(*account == id && p.expose() == "newpass"),
+            [Command::SignIn { account, password: Some(p), servers: None }] => {
+                assert!(*account == id && p.expose() == "newpass")
+            }
             other => panic!("{other:?}"),
         }
         view.update(cx, |v, cx| v.close_form(cx));
@@ -7221,6 +6945,7 @@ mod tests {
         cx.run_until_parked();
         let compose = compose_of(&view, cx).expect("draft opened");
         compose.update(cx, |c, cx| c.set_body_for_test("The whole message", cx));
+        rec.take(); // the copy for the server's Drafts folder, made on closing
         cx.simulate_keystrokes("ctrl-enter");
         match &rec.take()[..] {
             [Command::Send { draft, .. }] => {
@@ -7270,6 +6995,7 @@ mod tests {
         let compose = compose_of(&view, cx).expect("draft opened");
         assert_eq!(compose.read_with(cx, |c, cx| c.typed(cx).marks.to_saved()), vec![(6, 13, 1)]);
 
+        rec.take(); // the copy for the server's Drafts folder, made on closing
         cx.simulate_keystrokes("ctrl-enter");
         match &rec.take()[..] {
             [Command::Send { draft, .. }] => {
@@ -7505,6 +7231,7 @@ mod tests {
         assert_eq!(compose.read_with(cx, |c, cx| c.typed(cx)), before, "exactly as it was left, one signature");
         assert!(cx.debug_bounds("compose-bcc").is_some(), "the Bcc line shows because it holds an address");
         assert_eq!(before.body.matches("-- \nJeroen").count(), 1);
+        rec.take(); // the copy for the server's Drafts folder, made on closing
         cx.simulate_keystrokes("ctrl-enter");
         match &rec.take()[..] {
             [Command::Send { draft, .. }] => {
@@ -7678,7 +7405,23 @@ mod tests {
     }
 
     fn pick(cx: &mut VisualTestContext, chip: &'static str) {
-        // The list of settings is longer than the window: scroll down to the chip, as a user would.
+        // A setting sits on one tab of the Settings dialog: open its tab first, as a user would.
+        if cx.debug_bounds(chip).is_none() && cx.debug_bounds("settings-tabs").is_some() {
+            // A tab ends a search: a test that searched must find its chip among the results.
+            let searching = cx.debug_bounds("settings-search-results").is_some()
+                || cx.debug_bounds("settings-nothing-found").is_some();
+            assert!(!searching, "{chip} is not among the search results");
+            for group in crate::settings_view::GROUPS {
+                let selector = format!("settings-tab-{}", crate::settings_view::selector_of(group));
+                let tab = center(cx, Box::leak(selector.into_boxed_str()));
+                cx.simulate_click(tab, Modifiers::none());
+                cx.run_until_parked();
+                if cx.debug_bounds(chip).is_some() {
+                    break;
+                }
+            }
+        }
+        // The list of settings can be longer than the window: scroll down to the chip.
         if let (Some(body), Some(target)) = (cx.debug_bounds("settings-body"), cx.debug_bounds(chip))
             && target.bottom() > body.bottom()
         {
@@ -7718,88 +7461,6 @@ mod tests {
         assert!(cx.debug_bounds("settings").is_none());
         cx.simulate_keystrokes("down");
         assert!(view.read_with(cx, |v, _| v.state.selected_message).is_some(), "the list has the keyboard again");
-    }
-
-    fn settings_search(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext, text: &str) {
-        let dialog = view.read_with(cx, |v, _| v.settings_view.clone().expect("settings open"));
-        dialog.update(cx, |d, cx| d.search_for(text, cx));
-        cx.run_until_parked();
-    }
-
-    #[gpui::test]
-    fn settings_are_one_page_of_groups_two_next_to_each_other_in_a_wide_window(cx: &mut TestAppContext) {
-        let (view, _rec, cx) = open_with(cx, store_with_mail());
-        cx.simulate_resize(gpui::size(px(1300.), px(900.)));
-        open_settings_dialog(&view, cx);
-        let group = |cx: &mut VisualTestContext, name: &str| {
-            let selector: &'static str = Box::leak(format!("settings-group-{name}").into_boxed_str());
-            cx.debug_bounds(selector).unwrap_or_else(|| panic!("group {name} not drawn"))
-        };
-        let (reading, mail) = (group(cx, "reading"), group(cx, "mail"));
-        assert_eq!(reading.top(), mail.top(), "the first two groups start on the same line");
-        assert!(mail.left() >= reading.right(), "and sit next to each other");
-        for name in ["calendar", "privacy-and-security", "accounts-and-folders"] {
-            group(cx, name);
-        }
-        // A chip sits inside the card of its group.
-        let chip = cx.debug_bounds("sync-15").unwrap();
-        assert!(mail.contains(&chip.center()), "Check all folders is in the Mail group");
-        let dialog = cx.debug_bounds("settings").unwrap();
-        assert!(reading.left() >= dialog.left() && mail.right() <= dialog.right(), "nothing sticks out");
-
-        // In a narrow window the groups are under each other.
-        cx.simulate_resize(gpui::size(px(700.), px(900.)));
-        cx.run_until_parked();
-        let (reading, mail) = (group(cx, "reading"), group(cx, "mail"));
-        assert!(mail.top() >= reading.bottom(), "one column in a narrow window");
-    }
-
-    #[gpui::test]
-    fn settings_search_keeps_only_the_settings_that_fit(cx: &mut TestAppContext) {
-        let (view, _rec, cx) = open_with(cx, store_with_mail());
-        cx.simulate_resize(gpui::size(px(1300.), px(900.)));
-        open_settings_dialog(&view, cx);
-        assert!(cx.debug_bounds("text-size-Normal").is_some());
-
-        settings_search(&view, cx, "week NUMBERS");
-        assert!(cx.debug_bounds("week-numbers-on").is_some(), "the setting that fits stays");
-        assert!(cx.debug_bounds("text-size-Normal").is_none(), "the others are gone");
-        assert!(cx.debug_bounds("reminders-on").is_none(), "also the other one of the same group");
-        assert!(cx.debug_bounds("settings-group-calendar").is_some());
-        assert!(cx.debug_bounds("settings-group-reading").is_none(), "a group without a hit is not drawn");
-        assert!(cx.debug_bounds("settings-jump-calendar").is_some());
-        assert!(cx.debug_bounds("settings-jump-mail").is_none(), "no jump chip for a group that is not there");
-        // What is left still works.
-        pick(cx, "week-numbers-off");
-        assert!(!view.read_with(cx, |v, _| v.settings.calendar_week_numbers));
-
-        // The name of a group finds all of its settings.
-        settings_search(&view, cx, "calendar");
-        assert!(cx.debug_bounds("reminders-on").is_some() && cx.debug_bounds("week-numbers-on").is_some());
-
-        settings_search(&view, cx, "no such thing");
-        assert!(cx.debug_bounds("settings-nothing-found").is_some());
-        settings_search(&view, cx, "");
-        assert!(cx.debug_bounds("settings-nothing-found").is_none());
-        assert!(cx.debug_bounds("text-size-Normal").is_some(), "an empty search shows everything again");
-    }
-
-    #[gpui::test]
-    fn a_jump_chip_brings_its_group_into_view(cx: &mut TestAppContext) {
-        let (view, _rec, cx) = open_with(cx, store_with_mail());
-        // Low and narrow: one column, far too long for the window.
-        cx.simulate_resize(gpui::size(px(700.), px(420.)));
-        open_settings_dialog(&view, cx);
-        let body = cx.debug_bounds("settings-body").unwrap();
-        let before = cx.debug_bounds("settings-group-accounts-and-folders").unwrap();
-        assert!(before.top() > body.bottom(), "the last group starts below the visible part");
-
-        let chip = center(cx, "settings-jump-accounts-and-folders");
-        cx.simulate_click(chip, Modifiers::none());
-        cx.run_until_parked();
-        let after = cx.debug_bounds("settings-group-accounts-and-folders").unwrap();
-        assert!(after.top() < body.bottom() && after.top() >= body.top(), "its title is in view now: {after:?}");
-        let _ = view;
     }
 
     /// Review finding: text had one fixed size. Bigger text needs taller rows, or lines get cut off.
@@ -8447,18 +8108,26 @@ mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
     }
 
+    mod a11y;
+    mod accounts;
     mod actions;
     mod autostart;
+    mod away;
     mod calendar_address;
     mod columns;
     mod compose;
     mod compose_window;
     mod delete;
+    mod invite_sender;
     mod mail_file;
+    mod more_columns;
     mod notice_privacy;
     mod pdf;
+    mod quick_filter;
     mod quick_keys;
     mod safe_link;
+    mod server_drafts;
+    mod settings;
     mod sidebar;
     mod snooze;
     mod templates;

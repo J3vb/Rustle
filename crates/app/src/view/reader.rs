@@ -210,6 +210,10 @@ impl MailView {
         // The window stayed usable while it waited: what was typed since is kept too.
         self.keep_draft(cx);
         window.remove_window();
+        if self.main.is_none() {
+            // The main window: closing it ends the engine, as when it closes at once.
+            self.stop_engine_in_background();
+        }
         if let Some(main) = self.main.clone() {
             cx.defer(move |cx| {
                 let _ = main.update(cx, |main, cx| main.a_reader_closed(cx));
@@ -302,7 +306,14 @@ impl MailView {
             Status::Error(text) => Some(text.clone()),
             _ => None,
         };
+        let name: SharedString = match self.state.selected().map(|m| m.subject.trim()) {
+            Some(subject) if !subject.is_empty() => subject.to_string().into(),
+            _ => "Mail".into(),
+        };
         let main = div()
+            .id("reader")
+            .role(gpui::Role::Document)
+            .aria_label(name)
             .key_context(self.key_context())
             .on_action(cx.listener(Self::answer_delete_yes))
             .on_action(cx.listener(Self::answer_delete_no))

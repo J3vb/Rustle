@@ -8,6 +8,7 @@
 mod account_form;
 mod attachments;
 mod autostart;
+mod away;
 mod body_window;
 mod calendar_state;
 mod calendar_view;
@@ -20,6 +21,7 @@ mod editing;
 mod event_draft;
 mod event_form;
 mod folder_dialog;
+mod folder_prefs;
 mod icons;
 mod input;
 mod installer;
@@ -43,13 +45,15 @@ mod theme;
 mod view;
 mod window_place;
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
 use gpui::prelude::*;
-use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{App, Bounds, Entity, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use rustle_accounts::{
     BrowserAuthorizer, FakeAuthorizer, KeyringKeySlot, KeyringSecrets, MemorySecrets, OAuthClients, SecretKind,
     SecretStore, StoredCredentials, preset,
@@ -64,7 +68,7 @@ use rustle_telemetry::{LogBuffer, TelemetryOptions};
 use crate::layout::{Layout, LayoutFile};
 use crate::lock::{Security, UnlockEvent, UnlockMode, UnlockView};
 use crate::settings::SettingsFile;
-use crate::view::{MailView, Quit, key_bindings};
+use crate::view::{Locked, MailView, Quit, key_bindings};
 use crate::window_place::WindowPlace;
 
 /// Started by Windows at sign-in: the first window opens minimized and does not take the focus.
@@ -111,9 +115,11 @@ fn main() -> Result<()> {
         match start {
             Start::Ready(ready, security) => {
                 let (store, cfg) = *ready;
-                open_main(store, cfg, security, demo, &paths, logs, cx)
+                open_main(store, cfg, security, &paths, logs, None, cx).detach_and_log_err(cx)
             }
-            Start::Locked(mode) => open_unlock(mode, slot, paths, logs, cx),
+            Start::Locked(mode) => {
+                open_unlock(mode, slot, paths, logs, AfterLock::default(), cx).detach_and_log_err(cx);
+            }
         }
         if start_hidden() {
             tracing::info!("started with Windows: the window waits minimized");
@@ -121,6 +127,8 @@ fn main() -> Result<()> {
             cx.activate(true);
         }
     });
+    // An engine stopped by a lock may still be finishing a send: let it.
+    link::wait_for_stopping_engines();
     drop(telemetry);
     Ok(())
 }
@@ -171,31 +179,96 @@ fn placed_window_options(title: &str, w: f32, h: f32, place: Option<WindowPlace>
     }
 }
 
+/// What a lock leaves for the unlock screen.
+#[derive(Default)]
+struct AfterLock {
+    /// What could not be kept, shown on the unlock screen.
+    not_kept: Option<String>,
+    /// Closes when the old engine has stopped. A new engine waits for it, so two never run at once.
+    stopping: Option<async_channel::Receiver<()>>,
+    /// What the mail window gets back after unlocking.
+    back: Option<Back>,
+}
+
+/// What a locked mail window passes on to the next one: the reminders that were snoozed or on
+/// screen (event ids and times only). Its place is in the layout file, saved at the lock.
+#[derive(Clone)]
+struct Back {
+    reminders: crate::reminders::KeptReminders,
+}
+
 /// The small window that asks for the unlock password; opens the mail window once it is right.
-fn open_unlock(mode: UnlockMode, slot: Arc<dyn KeySlot>, paths: AppPaths, logs: LogBuffer, cx: &mut App) {
+/// The task ends when the window is open, or with why it could not open.
+fn open_unlock(
+    mode: UnlockMode,
+    slot: Arc<dyn KeySlot>,
+    paths: AppPaths,
+    logs: LogBuffer,
+    after: AfterLock,
+    cx: &mut App,
+) -> gpui::Task<anyhow::Result<gpui::WindowHandle<UnlockView>>> {
     let appearance = SettingsFile(Some(paths.config_dir.join("settings.json"))).load().appearance;
     theme::use_appearance(appearance, cx.window_appearance());
     cx.open_window(window_options("Rustle", 560., 420., cx), move |window, cx| {
         let db = paths.db_path();
-        let view = cx.new(|cx| UnlockView::new(mode, slot.clone(), Arc::new(KeyringSecrets), db, cx));
+        let view = cx
+            .new(|cx| UnlockView::new(mode, slot.clone(), Arc::new(KeyringSecrets), db, cx).with_note(after.not_kept));
         let handle = window.window_handle();
+        let stopping = Rc::new(RefCell::new(after.stopping));
+        let back = after.back;
         cx.subscribe(&view, move |view, ev: &UnlockEvent, cx| {
             let UnlockEvent::Unlocked(key) = ev;
-            match real_setup(&paths, key) {
+            let (key, slot, paths, logs, back) = (key.clone(), slot.clone(), paths.clone(), logs.clone(), back.clone());
+            let open = move |view: Entity<UnlockView>, cx: &mut App| match real_setup(&paths, &key) {
                 Ok(ready) => {
                     START_HIDDEN.store(false, Ordering::Relaxed);
-                    let security = Security { slot: slot.clone(), key: key.clone() };
-                    open_main(ready.0, ready.1, Some(security), false, &paths, logs.clone(), cx);
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    let security = Security { slot, key };
+                    // Remove the unlock window only once the mail window exists: with no window
+                    // at all for a moment, the app would quit.
+                    let opening = open_main(ready.0, ready.1, Some(security), &paths, logs, back, cx);
+                    cx.spawn(async move |cx| {
+                        let opened = opening.await;
+                        cx.update(|cx| match opened {
+                            Ok(_) => {
+                                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                            }
+                            Err(e) => {
+                                tracing::error!(error = %e, "could not open the mail window");
+                                view.update(cx, |v, cx| v.fail(format!("Could not open the mail window: {e}"), cx));
+                            }
+                        })
+                    })
+                    .detach();
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "could not open the mail after unlocking");
-                    let text = if is_wrong_key(&e) {
-                        "This key does not open the mail on this PC. You can start fresh.".to_string()
-                    } else {
-                        format!("Could not open the mail: {e}")
+                    let text = match (is_wrong_key(&e), mode) {
+                        (true, UnlockMode::Away) => {
+                            "This key does not open the mail on this PC. Close Rustle and open it again to start fresh."
+                                .to_string()
+                        }
+                        (true, _) => "This key does not open the mail on this PC. You can start fresh.".to_string(),
+                        (false, _) => format!("Could not open the mail: {e}"),
                     };
                     view.update(cx, |v, cx| v.fail(text, cx));
+                }
+            };
+            match stopping.borrow_mut().take().filter(|s| !s.is_closed()) {
+                None => open(view, cx),
+                Some(stopped) => {
+                    tracing::info!("waiting for the old engine to stop before opening the mail");
+                    view.update(cx, |v, cx| {
+                        v.set_waiting(Some("Finishing what was still running (a mail being sent, a move)…"), cx)
+                    });
+                    cx.spawn(async move |cx| {
+                        // Closed (an error) once the engine has stopped.
+                        let _ = stopped.recv().await;
+                        cx.update(|cx| {
+                            view.update(cx, |v, cx| v.set_waiting(None, cx));
+                            open(view, cx)
+                        })
+                    })
+                    .detach();
                 }
             }
         })
@@ -206,32 +279,41 @@ fn open_unlock(mode: UnlockMode, slot: Arc<dyn KeySlot>, paths: AppPaths, logs: 
         }
         view
     })
-    .detach_and_log_err(cx);
 }
 
 fn open_main(
     store: Store,
     mut engine_cfg: EngineConfig,
     security: Option<Security>,
-    demo: bool,
     paths: &AppPaths,
     logs: LogBuffer,
+    back: Option<Back>,
     cx: &mut App,
-) {
+) -> gpui::Task<anyhow::Result<gpui::WindowHandle<MailView>>> {
     let settings_file = SettingsFile(Some(paths.config_dir.join("settings.json")));
+    // Only the demo has no key (its store is in memory); it keeps its own quick sync time.
+    let demo = security.is_none();
     if !demo {
         engine_cfg.sync_interval = settings_file.load().sync_interval();
     }
     let engine = Engine::start(engine_cfg);
     engine.send(Command::SyncAll);
-    let layout_file = LayoutFile(Some(paths.config_dir.join("layout.json")));
+    // Demo mode remembers nothing: its made-up mail must not touch the real layout.
+    let layout_file = LayoutFile((!demo).then(|| paths.config_dir.join("layout.json")));
     let web_maker = web_maker(paths.data_dir.join("webview"));
+    // Only where the key is kept, never the key itself: the lock handler outlives the window.
+    let slot = security.as_ref().map(|s| s.slot.clone());
+    let paths = paths.clone();
+    let reminders = back.map(|b| b.reminders);
     let place = layout_file.0.as_deref().map(Layout::load).and_then(|l| l.window);
-    cx.open_window(placed_window_options("Rustle", 1280., 800., place, cx), |window, cx| {
+    cx.open_window(placed_window_options("Rustle", 1280., 800., place, cx), move |window, cx| {
         let view = cx.new(|cx| {
-            let mut view = MailView::new(store, link::EngineLink::new(engine), logs, layout_file, cx);
+            let mut view = MailView::new(store, link::EngineLink::new(engine), logs.clone(), layout_file, cx);
             view.use_settings(settings_file, cx);
-            view.use_security(security);
+            view.use_security(security, cx);
+            if let Some(kept) = reminders {
+                view.restore_reminders(kept);
+            }
             if let Some(maker) = web_maker {
                 view.use_web(maker, cx);
             }
@@ -251,17 +333,51 @@ fn open_main(
         window.on_window_should_close(cx, move |_, cx| {
             // Not while a web view is being made: then the window closes right after.
             main.update(cx, |view, cx| {
-                view.save_layout_now();
+                view.save_before_closing();
                 // A delete that still waits for an undo goes to the server before the window is gone.
                 view.send_held_delete();
                 view.close_readers(cx);
-                view.ready_to_close(cx)
+                let ready = view.ready_to_close(cx);
+                if ready {
+                    // Closing may wait for a running send or move; the window must not freeze for it.
+                    view.stop_engine_in_background();
+                }
+                ready
             })
             .unwrap_or(true)
         });
+        if let Some(slot) = slot {
+            let handle = window.window_handle();
+            cx.subscribe(&view, move |view, locked: &Locked, cx| {
+                tracing::info!(why = ?locked.why, "locked; asking for the unlock password again");
+                let stopping = view.update(cx, |v, _| v.take_engine_stopper());
+                view.update(cx, |v, _| v.save_layout_now());
+                let back = Some(Back { reminders: locked.reminders.clone() });
+                let after = AfterLock { not_kept: locked.not_kept.clone(), stopping, back };
+                // The unlock window opens first, so the app is never without a window. Without
+                // it the mail must not stay on screen: close Rustle instead.
+                let opening = open_unlock(UnlockMode::Away, slot.clone(), paths.clone(), logs.clone(), after, cx);
+                let mail = view.downgrade();
+                cx.spawn(async move |cx| {
+                    let opened = opening.await;
+                    cx.update(|cx| {
+                        if let Err(e) = opened {
+                            tracing::error!(error = %e, "closing Rustle: the lock could not show the unlock window");
+                            cx.quit();
+                        }
+                        // A web view being made: the window closes itself as soon as it is there.
+                        let ready = mail.update(cx, |view, cx| view.ready_to_close(cx)).unwrap_or(true);
+                        if ready {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        }
+                    })
+                })
+                .detach();
+            })
+            .detach();
+        }
         view
     })
-    .detach_and_log_err(cx);
 }
 
 /// HTML mail in its original look needs the system's web view (WebView2), so it is there

@@ -3,12 +3,14 @@
 //! The engine writes, the UI reads. Each side opens its own [`Store`]; SQLite in
 //! WAL mode lets readers and one writer work at the same time.
 
+mod account_edits;
 mod calendars;
 mod contacts;
 mod drafts;
 pub mod encrypt;
 mod flags;
 mod invites;
+mod listing;
 mod migrations;
 mod outbox;
 pub mod paths;
@@ -17,6 +19,7 @@ mod search;
 mod snooze;
 mod templates;
 mod threads;
+mod ui_state;
 pub mod vault;
 
 use std::path::Path;
@@ -29,6 +32,8 @@ use rustle_domain::{
 };
 use tracing::{debug, info, instrument};
 
+pub use listing::{ListOrder, QuickFilter, SortBy};
+
 pub use calendars::DavEndpoint;
 pub use contacts::Person;
 pub use flags::LOCAL_FLAGS_WIN;
@@ -37,6 +42,7 @@ pub use migrations::MIGRATIONS;
 pub use outbox::INTERRUPTED as OUTBOX_INTERRUPTED;
 pub use search::{SearchQuery, search_query};
 pub use templates::{TEMPLATE_BODY_MAX, TEMPLATE_NAME_MAX, Template};
+pub use ui_state::UI_STATE_MAX;
 pub use vault::{DbKey, KeySlot, Lock, MemorySlot, Vault, VaultError};
 
 // SQLCipher calls AWS-LC for its AES through this crate (see .cargo/config.toml).
@@ -481,32 +487,7 @@ impl Store {
 
     /// Newest first.
     pub fn list_messages(&self, folder: FolderId, limit: u32, offset: u32) -> Result<Vec<MessageSummary>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header,
-                    has_attachments, thread
-             FROM messages WHERE folder_id = ?1 AND id NOT IN (SELECT message_id FROM snoozed)
-             ORDER BY date DESC, uid DESC LIMIT ?2 OFFSET ?3",
-        )?;
-        let rows = stmt.query_map(params![folder.0, limit, offset], |r| {
-            let from_email: Option<String> = r.get(4)?;
-            let to_json: String = r.get(5)?;
-            Ok(MessageSummary {
-                id: MessageId(r.get(0)?),
-                folder_id: folder,
-                uid: r.get::<_, i64>(1)? as u32,
-                subject: r.get(2)?,
-                from: from_email.map(|email| Address { name: r.get(3).ok().flatten(), email }),
-                to: serde_json::from_str(&to_json).unwrap_or_default(),
-                date: r.get(6)?,
-                flags: Flags::from_bits(r.get(7)?),
-                size: r.get::<_, i64>(8)? as u32,
-                message_id_header: r.get(9)?,
-                has_attachments: r.get(10)?,
-                thread: r.get(11)?,
-            })
-        })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        self.list_messages_filtered(folder, &QuickFilter::default(), ListOrder::default(), limit, offset)
     }
 
     /// The newest mail of several folders together, newest first: what "All inboxes" shows.

@@ -11,7 +11,7 @@ use futures::FutureExt;
 use rustle_accounts::{Authorizer, CredentialSource, SecretStore};
 use rustle_domain::{
     AccountConfig, AccountId, CalendarId, DraftContent, Flags, FolderId, FolderRole, MessageId, NewMail, OutboxId,
-    OutgoingDraft, Secret,
+    OutgoingDraft, Secret, ServerConfig,
 };
 use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
@@ -22,6 +22,11 @@ use crate::backend::MailBackend;
 use crate::setup::AccountSetup;
 use crate::sync::{SyncOptions, SyncReport, sync_account_kept};
 
+#[path = "runtime/closing.rs"]
+mod closing;
+
+// A command is sent once over a channel; the size of the biggest one (Send) costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     SyncAll,
@@ -68,6 +73,8 @@ pub enum Command {
     SignIn {
         account: AccountId,
         password: Option<Secret>,
+        /// New incoming and outgoing server, for an account with its own servers.
+        servers: Option<(ServerConfig, ServerConfig)>,
     },
     RemoveAccount(AccountId),
     /// Check a written message and put it in the outbox; it is sent from there.
@@ -79,6 +86,17 @@ pub enum Command {
     },
     /// Look at the outbox now: "Send now" was pressed on something in it.
     SendOutbox,
+    /// Keep this version of a draft in the server's Drafts folder, in place of the last one.
+    SaveDraftOnServer {
+        account: AccountId,
+        draft: Box<OutgoingDraft>,
+        token: String,
+    },
+    /// Remove a draft's copy from the server's Drafts folder.
+    DeleteDraftOnServer {
+        account: AccountId,
+        token: String,
+    },
     /// Move messages to another folder of the same account.
     Move {
         messages: Vec<MessageId>,
@@ -126,9 +144,13 @@ impl Command {
             Command::RenameFolder { folder, .. } => format!("RenameFolder folder={folder}"),
             Command::DeleteFolder(f) => format!("DeleteFolder folder={f}"),
             Command::AddAccount { .. } => "AddAccount".into(),
-            Command::SignIn { account, .. } => format!("SignIn {account}"),
+            Command::SignIn { account, servers, .. } => format!("SignIn {account} new_servers={}", servers.is_some()),
             Command::RemoveAccount(a) => format!("RemoveAccount {a}"),
             Command::SendOutbox => "SendOutbox".into(),
+            Command::SaveDraftOnServer { account, draft, .. } => {
+                format!("SaveDraftOnServer {account} files={}", draft.files.len())
+            }
+            Command::DeleteDraftOnServer { account, .. } => format!("DeleteDraftOnServer {account}"),
             Command::Send { account, draft, .. } => {
                 format!(
                     "Send {account} recipients={} attachments_from={:?} files={}",
@@ -461,17 +483,7 @@ impl Engine {
 
     async fn run(self: Arc<Self>, commands: Receiver<Command>) {
         info!(interval = ?self.cfg.sync_interval, "engine started");
-        let store = self.cfg.store.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Err(e) = crate::search::index_pending(&store) {
-                warn!(error = %e, "search indexing stopped");
-            }
-            let before = chrono::Utc::now().timestamp() - WEB_IMAGE_KEEP_DAYS * 86_400;
-            match store.web_images_forget_before(before) {
-                Ok(n) => debug!(removed = n, "old web pictures forgotten"),
-                Err(e) => warn!(error = %e, "could not forget old web pictures"),
-            }
-        });
+        let indexing = self.start_indexing();
         if let Some(updates) = self.cfg.updates.clone() {
             let events = self.events.clone();
             tokio::spawn(async move {
@@ -495,7 +507,10 @@ impl Engine {
             t
         };
         let mut ticker = self.cfg.sync_interval.map(timer);
+        // Changes the user asked for: closing lets them finish (see runtime/closing.rs).
+        let mut busy = tokio::task::JoinSet::new();
         loop {
+            while busy.try_join_next().is_some() {}
             let cmd = match &mut ticker {
                 Some(t) => tokio::select! {
                     _ = t.tick() => Command::SyncAll,
@@ -506,24 +521,7 @@ impl Engine {
             debug!(cmd = %cmd.summary(), "engine command");
             match cmd {
                 Command::Shutdown => {
-                    // A message that is going out right now gets time to finish:
-                    // cut off, it would wait for the user at the next start.
-                    self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
-                    // The same for a move or delete that is at the mail server right now:
-                    // cut off, the mail is gone here and comes back at the next sync.
-                    // Both share one wait, so closing never takes longer than before.
-                    let finish = async {
-                        let _sent = self.outbox_busy.lock().await;
-                        let _moved = self.relocating.write().await;
-                    };
-                    if tokio::time::timeout(self.cfg.outbox.finish_on_close, finish).await.is_err() {
-                        warn!("closing while a message, a move or a delete is still on its way");
-                    }
-                    outbox.abort();
-                    for (_, watch) in self.watchers.lock().unwrap().drain() {
-                        watch.abort();
-                    }
-                    self.pool.close_all().await;
+                    self.close(busy, outbox, indexing).await;
                     break;
                 }
                 Command::SyncAll => match self.cfg.store.list_accounts() {
@@ -582,11 +580,11 @@ impl Engine {
                         }
                     });
                 }
-                Command::SignIn { account, password } => {
+                Command::SignIn { account, password, servers } => {
                     let me = self.clone();
                     let attempt = self.next_setup_attempt();
                     tokio::spawn(async move {
-                        let result = me.setup().sign_in(account, password).await;
+                        let result = me.setup().sign_in(account, password, servers).await;
                         match result {
                             Ok(()) => {
                                 me.forget_connections(account).await;
@@ -620,8 +618,12 @@ impl Engine {
                 }
                 Command::Send { account, draft, source } => {
                     let me = self.clone();
-                    tokio::spawn(async move {
-                        let queued = match me.pool.check_outgoing(account, &draft).await {
+                    busy.spawn(async move {
+                        let queued = match me.check_sender(account, &draft) {
+                            Err(e) => Err(e),
+                            Ok(()) => me.pool.check_outgoing(account, &draft).await,
+                        };
+                        let queued = match queued {
                             Ok(()) => me.cfg.store.outbox_add(account, &draft, source.as_deref()).map_err(Into::into),
                             Err(e) => Err(e),
                         };
@@ -640,13 +642,19 @@ impl Engine {
                     });
                 }
                 Command::SendOutbox => self.outbox_wake.notify_one(),
+                Command::SaveDraftOnServer { account, draft, token } => {
+                    _ = busy.spawn(self.clone().keep_draft(account, *draft, token))
+                }
+                Command::DeleteDraftOnServer { account, token } => {
+                    _ = busy.spawn(self.clone().drop_draft(account, token))
+                }
                 Command::Move { messages, to } => {
                     let account = self.cfg.store.folder(to).map(|f| f.account_id).ok();
                     let me = self.clone();
-                    let busy = self.relocating.clone().read_owned().await;
-                    tokio::spawn(async move {
+                    let moving = self.relocating.clone().read_owned().await;
+                    busy.spawn(async move {
                         let result = me.pool.move_messages(&messages, to).await;
-                        drop(busy);
+                        drop(moving);
                         me.after_relocate(account, messages.len(), vec![to], result).await;
                     });
                 }
@@ -658,16 +666,16 @@ impl Engine {
                         .and_then(|a| self.folder_with_role(a, FolderRole::Trash))
                         .filter(|t| from.as_ref().is_none_or(|l| l.folder != *t));
                     let me = self.clone();
-                    let busy = self.relocating.clone().read_owned().await;
-                    tokio::spawn(async move {
+                    let moving = self.relocating.clone().read_owned().await;
+                    busy.spawn(async move {
                         let result = me.pool.delete_messages(&messages).await;
-                        drop(busy);
+                        drop(moving);
                         me.after_relocate(account, messages.len(), trash.into_iter().collect(), result).await;
                     });
                 }
                 Command::SaveEvent(draft) => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let cfg = &me.cfg;
                         let result = crate::calendar::save_event(
                             &cfg.store,
@@ -681,7 +689,7 @@ impl Engine {
                 }
                 Command::DeleteEvent { calendar, url } => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let cfg = &me.cfg;
                         let result = crate::calendar::delete_event(
                             &cfg.store,
@@ -760,7 +768,7 @@ impl Engine {
                 }
                 Command::SetFlagsMany { messages, change } => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let report = me.pool.set_flags_many(&messages, change).await;
                         let error = report.error.map(|e| e.to_string());
                         let _ = me.events.send(Event::FlagsChanged { changed: report.changed, error }).await;
@@ -768,7 +776,7 @@ impl Engine {
                 }
                 Command::MarkFolderRead(folder) => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let report = me.pool.mark_folder_read(folder).await;
                         let error = report.error.map(|e| e.to_string());
                         let _ = me.events.send(Event::FlagsChanged { changed: report.changed, error }).await;
@@ -777,7 +785,7 @@ impl Engine {
                 Command::EmptyFolder(folder) => {
                     let account = self.cfg.store.folder(folder).map(|f| f.account_id).ok();
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         match me.pool.empty_folder(folder).await {
                             Ok((account, count)) => {
                                 let _ = me.events.send(Event::FolderEmptied { account, count }).await;
@@ -795,28 +803,28 @@ impl Engine {
                 }
                 Command::CreateFolder { account, parent, name } => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let result = me.pool.create_folder(account, parent, &name).await;
                         me.after_folder_edit(result.map(|edit| (account, edit, None))).await;
                     });
                 }
                 Command::RenameFolder { folder, name } => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let result = me.pool.rename_folder(folder, &name).await;
                         me.after_folder_edit(result.map(|(account, edit)| (account, edit, None))).await;
                     });
                 }
                 Command::DeleteFolder(folder) => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let result = me.pool.delete_folder(folder).await;
                         me.after_folder_edit(result).await;
                     });
                 }
                 Command::SetFlags { message, change } => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         match me.pool.set_flags(message, change).await {
                             Ok(flags) => {
                                 let _ = me.events.send(Event::FlagsUpdated { message, flags }).await;
@@ -886,6 +894,11 @@ impl Engine {
     }
 
     fn spawn_refresh_try(self: Arc<Self>, account: AccountId, folders: Vec<FolderId>, first_try: bool) {
+        // Closing: no new connections to the servers.
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            debug!(%account, "closing; no new sync");
+            return;
+        }
         // A folder that already waits for its look will show this change too.
         let folders: Vec<FolderId> = {
             let mut waiting = self.refresh_waiting.lock().unwrap();
@@ -939,6 +952,10 @@ impl Engine {
     fn ensure_watching(&self, account: AccountId) {
         let Some(options) = self.cfg.watch.clone() else { return };
         let mut watchers = self.watchers.lock().unwrap();
+        // Closing: no new watch. Checked under the lock: closing sets the flag before it empties this list.
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         if watchers.get(&account).is_some_and(|w| !w.is_finished()) {
             return;
         }
@@ -983,6 +1000,10 @@ impl Engine {
         match result {
             Ok(account) => {
                 let _ = self.events.send(Event::EventSaved { account, deleted }).await;
+                // Closing: the change is saved; reading the calendar again waits for the next start.
+                if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 if let Some(ev) = self.sync_calendars(account).await {
                     let _ = self.events.send(ev).await;
                 }
@@ -1047,7 +1068,12 @@ impl Engine {
         self.outlook_calendar_at.lock().unwrap().remove(&account);
     }
 
-    fn spawn_sync(self: Arc<Self>, account: AccountId) {
+    pub(crate) fn spawn_sync(self: Arc<Self>, account: AccountId) {
+        // Closing: no new connections to the servers.
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            debug!(%account, "closing; no new sync");
+            return;
+        }
         if !self.running.lock().unwrap().insert(account) {
             debug!(%account, "sync already running, skipped");
             return;

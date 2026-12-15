@@ -765,6 +765,8 @@ impl Render for CalendarView {
         }
         div()
             .id("calendar-view")
+            .role(gpui::Role::Pane)
+            .aria_label("Calendar")
             .key_context("CalendarView")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::day_left))
