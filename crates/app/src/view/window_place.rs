@@ -55,8 +55,14 @@ impl MailView {
         if self.layout_file.0.is_none() {
             return;
         }
+        // Mirrors what is open. A start before the second Inbox is known opens the last folder
+        // instead, and that is what is remembered from then on.
+        if self.state.all_inboxes != self.layout.all_inboxes {
+            self.layout.all_inboxes = self.state.all_inboxes;
+            self.layout_dirty = true;
+        }
         let key = self.open_folder_key();
-        if key.is_some() && key != self.layout.last_folder {
+        if !self.state.all_inboxes && key.is_some() && key != self.layout.last_folder {
             self.layout.last_folder = key;
             self.layout_dirty = true;
         }
@@ -64,6 +70,11 @@ impl MailView {
 
     /// Open the folder that was open last time, when it is still there.
     pub fn open_last_folder(&mut self) {
+        if self.layout.all_inboxes && self.state.has_all_inboxes() {
+            tracing::debug!("opening all inboxes, as last time");
+            self.state.select_all_inboxes();
+            return;
+        }
         let Some(key) = self.layout.last_folder.clone() else { return };
         let found = self
             .state
