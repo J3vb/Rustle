@@ -362,7 +362,7 @@ fn the_account_order_survives_a_restart_and_the_menu_and_settings_change_it(cx: 
 
 /// Jeroen: folders can be hidden by choice, and Gmail's "All Mail" is hidden from the start.
 #[gpui::test]
-fn hidden_folders_leave_the_list_and_stay_hidden_after_a_restart(cx: &mut TestAppContext) {
+fn hidden_folders_leave_the_list_and_can_be_shown_again(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("layout.json");
     let store = store_with_folder_tree();
@@ -382,6 +382,15 @@ fn hidden_folders_leave_the_list_and_stay_hidden_after_a_restart(cx: &mut TestAp
     assert_eq!(open.as_deref(), Some("Sent"), "the folder keys skip it");
     let saved = saved_folder_list(&view, cx).hidden;
     assert!(saved.folders.contains("me@example.com\nINBOX/Jobs") && saved.shown.is_empty());
+
+    // Shown for a while: a folder inside a hidden one offers neither, its parent is the one to show.
+    right_click(cx, "account-1");
+    pick(cx, "menu-reveal-hidden");
+    right_click(cx, "folder-INBOX/Jobs/Old");
+    assert!(drawn(cx, &["menu-hide-folder", "menu-show-folder"]).is_empty());
+    cx.simulate_keystrokes("escape");
+    right_click(cx, "account-1");
+    pick(cx, "menu-reveal-hidden");
 
     // The account's menu shows them for a while, dimmed; one is put back for good.
     right_click(cx, "account-2");
@@ -409,9 +418,14 @@ fn hidden_folders_stay_hidden_after_a_restart(cx: &mut TestAppContext) {
     store.upsert_folder(AccountId(2), "[Gmail]/All Mail", Some("/"), Some(FolderRole::All)).unwrap();
     let mut prefs = FolderPrefs::default();
     prefs.hidden.folders.insert("me@example.com\nINBOX/Jobs".into());
+    prefs.last_folder = Some(FolderKey { account: "me@example.com".into(), path: "INBOX/Jobs/Old".into() });
     prefs.save(&store).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let (_view, _rec, cx) = open_with_layout(cx, store, LayoutFile(Some(dir.path().join("layout.json"))));
+    let (view, _rec, cx) = open_with_layout(cx, store, LayoutFile(Some(dir.path().join("layout.json"))));
     let folders = ["folder-INBOX", "folder-INBOX/Jobs", "folder-INBOX/Jobs/Old", "folder-[Gmail]/All Mail"];
     assert_eq!(drawn(cx, &folders), ["folder-INBOX"]);
+    view.update(cx, |v, _| v.open_last_folder());
+    let open =
+        view.read_with(cx, |v, _| v.state.selected_folder.and_then(|f| v.state.folder(f)).map(|f| f.path.clone()));
+    assert_eq!(open.as_deref(), Some("INBOX"), "the last folder is hidden now: not opened again");
 }

@@ -918,15 +918,15 @@ impl MailState {
 
     /// Can the folder go one place up (-1) or down (+1)?
     pub fn can_step_folder(&self, folder: FolderId, by: isize) -> bool {
-        self.place_of(folder)
-            .is_some_and(|(ix, path)| crate::sidebar::neighbour(&self.accounts[ix].folders, &path, by).is_some())
+        self.place_of(folder).is_some_and(|(ix, path)| self.visible_neighbour(ix, &path, by).is_some())
     }
 
-    /// Move a folder one place up (-1) or down (+1) among the folders next to it.
+    /// Move a folder one place up (-1) or down (+1) among the folders next to it on screen.
     pub fn step_folder(&mut self, folder: FolderId, by: isize) -> bool {
         let Some((ix, path)) = self.place_of(folder) else { return false };
+        let Some(target) = self.visible_neighbour(ix, &path, by) else { return false };
         let tree = &self.accounts[ix];
-        let changed = self.order.step_folder(&tree.account.config.email, &tree.folders, &path, by);
+        let changed = self.order.move_folder(&tree.account.config.email, &tree.folders, &path, &target);
         if changed {
             debug!(%folder, by, "folder moved one place in the folder list");
             self.refresh_counts();
@@ -1812,6 +1812,7 @@ mod tests {
     use super::*;
 
     mod all_inboxes;
+    mod hidden;
     use rustle_accounts::preset;
     use rustle_domain::{Address, Flags, MessageHeaders, Provider};
     use rustle_engine::SyncReport;

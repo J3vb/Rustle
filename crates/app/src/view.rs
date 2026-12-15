@@ -1487,7 +1487,7 @@ impl MailView {
                 }
                 if self.state.is_hidden(id) {
                     items.push((MenuItem::HideFolder(id, false), "menu-show-folder", "Show in folder list"));
-                } else {
+                } else if !self.state.in_hidden_folder(id) {
                     items.push((MenuItem::HideFolder(id, true), "menu-hide-folder", "Hide folder"));
                 }
             }

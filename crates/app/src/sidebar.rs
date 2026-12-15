@@ -156,6 +156,7 @@ impl Order {
     }
 
     /// Move a folder one place up (-1) or down (+1) among the folders next to it.
+    #[cfg(test)]
     pub fn step_folder(&mut self, email: &str, folders: &[Folder], moved: &str, by: isize) -> bool {
         match neighbour(folders, moved, by) {
             Some(target) => self.move_folder(email, folders, moved, &target),
@@ -279,11 +280,20 @@ pub fn folder_lines<'a>(
             }
             hiding = None;
         }
-        // Subfolders that are all hidden give nothing to open.
-        let has_children = folders[ix + 1..]
-            .iter()
-            .take_while(|next| is_under(next, folder))
-            .any(|next| reveal || !hidden.is_hidden(email, next));
+        // Subfolders that are all hidden (or sit in hidden ones) give nothing to open.
+        let has_children = {
+            let mut gone: Option<&Folder> = None;
+            folders[ix + 1..].iter().take_while(|next| is_under(next, folder)).any(|next| {
+                if reveal {
+                    return true;
+                }
+                if gone.is_some_and(|g| is_under(next, g)) {
+                    return false;
+                }
+                gone = hidden.is_hidden(email, next).then_some(next);
+                gone.is_none()
+            })
+        };
         let closed = has_children && collapsed.folder_closed(email, &folder.path);
         if closed {
             hiding = Some(lines.len());
@@ -561,6 +571,12 @@ mod tests {
         let lines = folder_lines("me@example.com", &folders, &none, &hidden, false);
         let jobs = lines.iter().find(|l| l.folder.path == "INBOX/Jobs").unwrap();
         assert!(!jobs.has_children, "its only subfolder is hidden: no arrow");
+
+        // Review finding: a subfolder inside a hidden one is no reason for an arrow either.
+        let mut hidden = Hidden::default();
+        assert!(hidden.set("me@example.com", &folders[1], true) && hidden.set("me@example.com", &folders[3], true));
+        let lines = folder_lines("me@example.com", &folders, &none, &hidden, false);
+        assert!(!lines[0].has_children, "INBOX keeps only hidden folders");
     }
 
     #[test]
