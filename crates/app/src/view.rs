@@ -46,6 +46,7 @@ use crate::theme::{Theme, scaled};
 
 mod account_edits;
 mod actions;
+mod agenda;
 mod away;
 mod columns_row;
 mod compose_window;
@@ -3459,7 +3460,7 @@ impl Render for MailView {
                         .flex()
                         .flex_1()
                         .min_h_0()
-                        .child(self.render_sidebar(cx))
+                        .child(self.render_side_column(cx))
                         .child(resize_handle("sidebar-handle", ResizeHandle::Sidebar))
                         .child(self.render_message_list(cx))
                         .child(resize_handle("list-handle", ResizeHandle::List))
@@ -7966,6 +7967,7 @@ mod tests {
     mod a11y;
     mod accounts;
     mod actions;
+    mod agenda;
     mod autostart;
     mod away;
     mod calendar_address;
