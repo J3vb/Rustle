@@ -26,6 +26,8 @@ A fast email client for Windows. Built in Rust with [GPUI](https://www.gpui.rs/)
 - 🔎 **Search**: all your mail, with `from:`, `to:` and `subject:`.
 - 📁 **Folders**: make, rename and delete them. Move mail by dragging it.
 - 🗑️ **Clean up**: archive, spam, delete and empty Trash.
+- ↩️ **Undo a delete**: five seconds to take it back (Ctrl+Z). A delete for good asks first.
+- ⌨️ **Quick keys**: J/K to move, R reply, E archive, C new mail. Press ? for the whole list.
 - 📎 **Attachments**: open or save them with one click.
 - 🛡️ **Privacy**: pictures from the web only load when you allow it.
 - 📅 **Calendar**: Gmail, Outlook and CalDAV. Month and week view. Add, change and delete events.
