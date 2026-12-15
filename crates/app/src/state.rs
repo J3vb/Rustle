@@ -7,11 +7,10 @@ use rustle_engine::{Command, Event, FlagChange, FolderEdit};
 use rustle_storage::Store;
 use tracing::{debug, error, info};
 
-mod quick;
-
 use crate::sidebar::{Collapsed, Order, arrange};
 
 mod own_replies;
+mod quick;
 mod snooze;
 mod unsubscribe;
 
@@ -118,8 +117,7 @@ pub struct MailState {
     pub body: BodyView,
     /// While set, the list shows search results from all folders instead of one folder.
     pub search: Option<String>,
-    /// The quick filter of the folder view (see `state/quick.rs`).
-    quick: rustle_storage::QuickFilter,
+    quick: rustle_storage::QuickFilter, // see state/quick.rs
     list_order: rustle_storage::ListOrder,
     /// Pictures of the open message by their `src` (cid: or web address).
     pub pictures: std::collections::HashMap<String, Picture>,
@@ -327,12 +325,7 @@ impl MailState {
                 error!(error = %e, "search failed");
                 Vec::new()
             }),
-            (None, Some(f)) => {
-                self.store.list_messages_filtered(f, &self.quick, self.list_order, ask, 0).unwrap_or_else(|e| {
-                    error!(error = %e, "could not load messages");
-                    Vec::new()
-                })
-            }
+            (None, Some(f)) => self.load_folder(f, ask),
             (None, None) => Vec::new(),
         };
         self.show_messages(found);
@@ -369,11 +362,6 @@ impl MailState {
         if self.selected_message.is_none() {
             self.body = BodyView::Nothing;
         }
-    }
-
-    /// Mail is grouped by conversation in a folder, not in search results.
-    fn grouping(&self) -> bool {
-        self.conversations && self.search.is_none() && self.plain_view()
     }
 
     /// Turn loaded messages (newest first) into list rows: a conversation is one row,
@@ -1560,14 +1548,7 @@ impl MailState {
         if self.selected_folder != Some(folder) {
             return false;
         }
-        // In another order than newest first it can lie past the first page.
-        while self.has_more
-            && self.limit < 20 * MESSAGE_PAGE
-            && !self.messages.iter().chain(self.folded.values().flatten()).any(|m| m.id == message)
-        {
-            self.limit += MESSAGE_PAGE;
-            self.reload_messages();
-        }
+        self.page_until_loaded(message);
         if let Some(key) = self.folded.values().flatten().find(|m| m.id == message).map(thread_key) {
             // It sits folded inside a conversation: open that up.
             self.opened.insert(key);

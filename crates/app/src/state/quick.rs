@@ -4,9 +4,9 @@
 
 use std::cmp::Ordering;
 
-use rustle_domain::MessageSummary;
+use rustle_domain::{FolderId, MessageId, MessageSummary};
 use rustle_storage::{ListOrder, QuickFilter, SortBy};
-use tracing::debug;
+use tracing::{debug, error};
 
 use super::{MESSAGE_PAGE, MailState};
 
@@ -84,9 +84,30 @@ impl MailState {
         });
     }
 
-    /// The list is grouped by conversation only in the plain view: newest first, no filter.
-    pub(super) fn plain_view(&self) -> bool {
-        self.quick.is_empty() && self.list_order == ListOrder::default()
+    /// One page of the open folder, filtered and in the list's order.
+    pub(super) fn load_folder(&self, folder: FolderId, ask: u32) -> Vec<MessageSummary> {
+        self.store.list_messages_filtered(folder, &self.quick, self.list_order, ask, 0).unwrap_or_else(|e| {
+            error!(error = %e, "could not load messages");
+            Vec::new()
+        })
+    }
+
+    /// In another order than newest first a mail can lie past the first page: load more
+    /// pages (at most 20) until it is there.
+    pub(super) fn page_until_loaded(&mut self, message: MessageId) {
+        while self.has_more
+            && self.limit < 20 * MESSAGE_PAGE
+            && !self.messages.iter().chain(self.folded.values().flatten()).any(|m| m.id == message)
+        {
+            self.limit += MESSAGE_PAGE;
+            self.reload_messages();
+        }
+    }
+
+    /// Mail is grouped by conversation in a folder, not in search results, and only in
+    /// the plain view: newest first, no filter.
+    pub(super) fn grouping(&self) -> bool {
+        self.conversations && self.search.is_none() && self.quick.is_empty() && self.list_order == ListOrder::default()
     }
 }
 
