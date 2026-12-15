@@ -12,6 +12,9 @@ use tracing::{debug, warn};
 pub const MAX_PAGES: usize = 5;
 /// PDFs bigger than this are not previewed.
 pub const MAX_BYTES: usize = 25 * 1_048_576;
+/// Most pixels one drawn page may have (32 MB in memory). The PDF sets the page
+/// size, so a very long page is drawn at a lower resolution instead.
+pub const MAX_PAGE_PIXELS: f32 = 8_000_000.0;
 
 /// One drawn page: PNG bytes plus the size to show it at, in pixels.
 #[derive(Clone)]
@@ -19,6 +22,9 @@ pub struct PdfPage {
     pub png: Vec<u8>,
     pub width: f32,
     pub height: f32,
+    /// The page number in the file, counted from 1. A page that cannot be drawn is
+    /// left out, so this is not always the place in the list.
+    pub number: usize,
 }
 
 #[derive(Clone)]
@@ -37,12 +43,12 @@ pub fn render_preview(data: Vec<u8>, width: f32) -> Result<PdfPreview, String> {
     let interpreter = InterpreterSettings::default();
     let settings = RenderSettings::default();
     let mut out = Vec::new();
-    for page in pages.iter().take(MAX_PAGES) {
+    for (ix, page) in pages.iter().enumerate().take(MAX_PAGES) {
         let (w, h) = page.render_dimensions();
         if w <= 0.0 || h <= 0.0 {
             continue;
         }
-        let scale = (width * 2.0 / w).min(4.0);
+        let scale = (width * 2.0 / w).min(4.0).min((MAX_PAGE_PIXELS / (w * h)).sqrt());
         let pixmap = render(
             page,
             &cache,
@@ -51,7 +57,7 @@ pub fn render_preview(data: Vec<u8>, width: f32) -> Result<PdfPreview, String> {
             &PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE },
         );
         match pixmap.into_png() {
-            Ok(png) => out.push(PdfPage { png, width, height: h * width / w }),
+            Ok(png) => out.push(PdfPage { png, width, height: h * width / w, number: ix + 1 }),
             Err(e) => warn!(error = %e, "could not encode a PDF page"),
         }
     }
@@ -68,13 +74,17 @@ pub mod tests {
 
     /// A two-page PDF with a black square on page one, built with a valid xref table.
     pub fn sample_pdf() -> Vec<u8> {
+        pdf_with_pages_of(400, 800)
+    }
+
+    fn pdf_with_pages_of(page_width: u32, page_height: u32) -> Vec<u8> {
         let content = "0 0 0 rg 100 400 200 200 re f";
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
             "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".to_string(),
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 800] /Contents 4 0 R >>".to_string(),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_width} {page_height}] /Contents 4 0 R >>"),
             format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 800] >>".to_string(),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_width} {page_height}] >>"),
         ];
         let mut pdf = b"%PDF-1.4\n".to_vec();
         let mut offsets = Vec::new();
@@ -99,8 +109,20 @@ pub mod tests {
         assert_eq!(p.total_pages, 2);
         assert_eq!(p.pages.len(), 2);
         assert_eq!((p.pages[0].width, p.pages[0].height), (340.0, 680.0));
+        assert_eq!((p.pages[0].number, p.pages[1].number), (1, 2), "pages carry their number in the file");
         let size = imagesize::blob_size(&p.pages[0].png).unwrap();
         assert_eq!((size.width, size.height), (680, 1360), "drawn at 2x for sharp text");
+    }
+
+    /// Security review finding 14: a narrow, very long page was drawn at about
+    /// 1280 x 65535 pixels (335 MB) as soon as the mail opened.
+    #[test]
+    fn a_very_long_page_is_drawn_at_a_lower_resolution() {
+        let p = render_preview(pdf_with_pages_of(320, 14_000), 640.0).unwrap();
+        let size = imagesize::blob_size(&p.pages[0].png).unwrap();
+        assert!((size.width * size.height) as f32 <= MAX_PAGE_PIXELS * 1.01, "{size:?}");
+        assert_eq!(p.pages[0].width, 640.0, "shown at the same size, only less sharp");
+        assert_eq!(p.pages[0].height, 28_000.0);
     }
 
     #[test]

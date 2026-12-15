@@ -1,3 +1,5 @@
+//! Tests for the store: accounts, folders, messages, search, encryption and migrations.
+
 use super::*;
 
 fn test_key() -> DbKey {
@@ -346,8 +348,29 @@ fn update_flags_counts_only_real_changes() {
     let (store, _, inbox) = setup();
     store.upsert_messages(inbox, &[msg(1, 1, false), msg(2, 2, true)]).unwrap();
     let seen = Flags { seen: true, ..Default::default() };
-    let changed = store.update_flags(inbox, &[(1, seen), (2, seen), (99, seen)]).unwrap();
+    let changed = store.update_flags(inbox, &[(1, seen), (2, seen), (99, seen)], i64::MAX).unwrap();
     assert_eq!(changed, 1);
+}
+
+/// A sync that read the server's flags shortly after a change here does not undo
+/// it; one that read them well after it does follow the server.
+#[test]
+fn flags_changed_here_win_over_a_sync_for_a_short_while() {
+    let (store, _, inbox) = setup();
+    store.upsert_messages(inbox, &[msg(1, 1, false)]).unwrap();
+    let id = store.list_messages(inbox, 1, 0).unwrap()[0].id;
+    store.set_message_flags(id, Flags { flagged: true, ..Default::default() }).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let server = Flags::default();
+    assert_eq!(
+        store.update_flags(inbox, &[(1, server)], now - LOCAL_FLAGS_WIN).unwrap(),
+        0,
+        "read just after the change"
+    );
+    assert_eq!(store.apply_unseen_and_flagged(inbox, &[1], &[], now - LOCAL_FLAGS_WIN).unwrap(), 0);
+    assert!(store.message_flags(id).unwrap().flagged);
+    assert_eq!(store.update_flags(inbox, &[(1, server)], now + 2).unwrap(), 1, "read later");
+    assert!(!store.message_flags(id).unwrap().flagged);
 }
 
 #[test]
@@ -469,6 +492,34 @@ fn search_finds_headers_across_folders_newest_first() {
     let found = store.search("oktober", 50).unwrap();
     assert_eq!(found[0].folder_id, archive);
     assert_eq!(store.search("factuur", 1).unwrap().len(), 1, "limit");
+}
+
+#[test]
+fn search_filters_narrow_the_results() {
+    let (store, _acc, inbox) = setup();
+    let day = |d: &str| SearchQuery::parse(&format!("after:{d}")).unwrap().after.unwrap();
+    let (nov, dec) = (day("2026-11-15"), day("2026-12-10"));
+    let with_file = MessageHeaders {
+        has_attachments: true,
+        ..mail(1, "Factuur november", ("Proximus", "billing@proximus.be"), nov)
+    };
+    let starred = MessageHeaders {
+        flags: Flags { seen: true, flagged: true, ..Default::default() },
+        ..mail(2, "Lunch vrijdag", ("Anna Peeters", "anna@telenet.be"), dec)
+    };
+    let unread = mail(3, "Factuur december", ("Proximus", "billing@proximus.be"), dec + 60);
+    store.upsert_messages(inbox, &[with_file, starred, unread]).unwrap();
+
+    let find = |q: &str| subjects(&store.search(q, 50).unwrap()).into_iter().map(String::from).collect::<Vec<_>>();
+    assert_eq!(find("has:attachment"), vec!["Factuur november"], "a filter alone searches");
+    assert_eq!(find("factuur has:attachment"), vec!["Factuur november"]);
+    assert_eq!(find("factuur is:unread"), vec!["Factuur december", "Factuur november"]);
+    assert_eq!(find("is:read"), vec!["Lunch vrijdag"]);
+    assert_eq!(find("is:starred"), vec!["Lunch vrijdag"]);
+    assert_eq!(find("after:2026-12-01"), vec!["Factuur december", "Lunch vrijdag"]);
+    assert_eq!(find("factuur before:1-12-2026"), vec!["Factuur november"]);
+    assert_eq!(find("from:proximus after:2026-12-01 before:2026-12-31"), vec!["Factuur december"]);
+    assert!(find("has:attachment is:starred").is_empty());
 }
 
 /// Test report: on Gmail every search hit showed up twice or more (Inbox, All Mail,
@@ -685,7 +736,7 @@ fn folder_counts_are_still_right_with_the_index() {
     store.upsert_messages(inbox, &[msg(1, 10, false), msg(2, 20, true), msg(3, 30, false)]).unwrap();
     let f = store.list_folders(acc).unwrap().into_iter().find(|f| f.id == inbox).unwrap();
     assert_eq!((f.unread, f.total), (2, 3));
-    store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })]).unwrap();
+    store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })], i64::MAX).unwrap();
     let f = store.list_folders(acc).unwrap().into_iter().find(|f| f.id == inbox).unwrap();
     assert_eq!((f.unread, f.total), (1, 3));
 }
@@ -732,7 +783,7 @@ fn writes_from_two_connections_do_not_trip_over_each_other() {
     for round in 0..20u32 {
         a.upsert_messages(inbox, &[msg(round + 1, 10, false)]).unwrap();
         assert!(!b.set_uid_validity(inbox, 7).unwrap() || round == 0);
-        b.update_flags(inbox, &[(round + 1, Flags { seen: true, ..Default::default() })]).unwrap();
+        b.update_flags(inbox, &[(round + 1, Flags { seen: true, ..Default::default() })], i64::MAX).unwrap();
     }
     assert_eq!(a.count_messages(inbox).unwrap(), 20);
     let f = a.list_folders(acc).unwrap().into_iter().find(|f| f.id == inbox).unwrap();
@@ -814,11 +865,11 @@ fn sync_mark_is_cleared_by_any_change_to_the_folders_mail() {
     assert_eq!(mark(other).as_deref(), Some("1:1:0:3"), "other folders keep theirs");
 
     set();
-    assert_eq!(store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })]).unwrap(), 1);
+    assert_eq!(store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })], i64::MAX).unwrap(), 1);
     assert_eq!(mark(inbox), None, "flags from a sync");
 
     set();
-    assert_eq!(store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })]).unwrap(), 0);
+    assert_eq!(store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })], i64::MAX).unwrap(), 0);
     assert_eq!(mark(inbox).as_deref(), Some("1:5:2:77"), "nothing really changed");
     let id = store.list_messages(inbox, 10, 0).unwrap()[0].id;
     store.set_message_flags(id, Flags { flagged: true, ..Default::default() }).unwrap();
@@ -837,7 +888,7 @@ fn unread_and_flagged_lists_update_only_those_two_flags() {
     answered.flags.answered = true;
     store.upsert_messages(inbox, &[msg(1, 100, false), msg(2, 200, true), answered]).unwrap();
     // Server: 2 is unread now, 1 is read, 3 got flagged. UID 9 is not stored here.
-    assert_eq!(store.apply_unseen_and_flagged(inbox, &[2, 9], &[3, 9]).unwrap(), 3);
+    assert_eq!(store.apply_unseen_and_flagged(inbox, &[2, 9], &[3, 9], i64::MAX).unwrap(), 3);
     let flags = |uid: u32| {
         store
             .list_messages(inbox, 10, 0)
@@ -850,7 +901,7 @@ fn unread_and_flagged_lists_update_only_those_two_flags() {
     assert_eq!(flags(1), Flags { seen: true, ..Default::default() });
     assert_eq!(flags(2), Flags::default());
     assert_eq!(flags(3), Flags { seen: true, flagged: true, answered: true, ..Default::default() });
-    assert_eq!(store.apply_unseen_and_flagged(inbox, &[2], &[3]).unwrap(), 0, "already the same");
+    assert_eq!(store.apply_unseen_and_flagged(inbox, &[2], &[3], i64::MAX).unwrap(), 0, "already the same");
 }
 
 #[test]
@@ -1672,4 +1723,21 @@ mod quick_filter {
         assert_eq!(subjects(&s, f, &none, by(SortBy::Size, false)), ["Invoice 100%", "beta_test results", "Lunch?"]);
         assert_eq!(subjects(&s, f, &none, by(SortBy::Date, true)), ["Invoice 100%", "Lunch?", "beta_test results"]);
     }
+}
+
+#[test]
+fn file_database_uses_wal_with_normal_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("mail.db"), &test_key()).unwrap();
+    let conn = store.conn();
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+    let sync: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, "wal");
+    assert_eq!(sync, 1, "1 = NORMAL");
+    drop(conn);
+    // Review finding: mail that only lives here must not wait for a later flush.
+    let seen = store.durable(|c| Ok(c.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0)).unwrap())).unwrap();
+    assert_eq!(seen, 2, "2 = FULL while writing outbox or drafts");
+    let after: i64 = store.conn().query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
+    assert_eq!(after, 1, "and back to NORMAL");
 }

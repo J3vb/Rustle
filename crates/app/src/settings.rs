@@ -71,6 +71,37 @@ impl LineSpacing {
     }
 }
 
+/// Dark or light colours for the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Appearance {
+    #[default]
+    Dark,
+    Light,
+    /// Light or dark, as Windows is set (Settings > Personalization > Colors).
+    FollowWindows,
+}
+
+impl Appearance {
+    pub const ALL: [Appearance; 3] = [Appearance::Dark, Appearance::Light, Appearance::FollowWindows];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Appearance::Dark => "Dark",
+            Appearance::Light => "Light",
+            Appearance::FollowWindows => "Like Windows",
+        }
+    }
+
+    pub fn is_light(self, windows_is_light: bool) -> bool {
+        match self {
+            Appearance::Dark => false,
+            Appearance::Light => true,
+            Appearance::FollowWindows => windows_is_light,
+        }
+    }
+}
+
 /// How a mail that was made as a web page (HTML) is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -80,6 +111,27 @@ pub enum MailLook {
     Original,
     /// The text only, in your own font and size.
     Clean,
+}
+
+/// What a notice (new mail, calendar reminder) may say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeDetails {
+    /// Hidden while an unlock password is set: whoever may not open the mail may not read it in a notice either.
+    #[default]
+    HideWhenLocked,
+    Show,
+    Hide,
+}
+
+impl NoticeDetails {
+    pub fn hide(self, password_set: bool) -> bool {
+        match self {
+            NoticeDetails::HideWhenLocked => password_set,
+            NoticeDetails::Show => false,
+            NoticeDetails::Hide => true,
+        }
+    }
 }
 
 /// Fonts that come with Rustle. Both are made to be easy to read.
@@ -124,6 +176,11 @@ pub struct Settings {
     pub mail_look: MailLook,
     /// The column the mail list is sorted on, and which way.
     pub list_order: rustle_storage::ListOrder,
+    /// Whether notices show who wrote and what about. Windows keeps notices and can
+    /// show them on the lock screen.
+    pub notice_details: NoticeDetails,
+    /// Dark or light colours.
+    pub appearance: Appearance,
 }
 
 impl Default for Settings {
@@ -141,6 +198,8 @@ impl Default for Settings {
             calendar_week_numbers: true,
             mail_look: MailLook::default(),
             list_order: Default::default(),
+            notice_details: NoticeDetails::default(),
+            appearance: Appearance::default(),
         }
     }
 }
@@ -194,6 +253,19 @@ impl SettingsFile {
 mod tests {
     use super::*;
 
+    /// Security review, Dec 2026 (finding 12): Windows keeps the text of notices and can show
+    /// it on the lock screen, also when Rustle itself is locked with a password.
+    #[test]
+    fn notices_hide_details_when_an_unlock_password_is_set() {
+        let standard = Settings::default().notice_details;
+        assert!(standard.hide(true));
+        assert!(!standard.hide(false));
+        assert!(NoticeDetails::Hide.hide(false));
+        assert!(!NoticeDetails::Show.hide(true));
+        let old: Settings = serde_json::from_str(r#"{"sync_minutes": 5}"#).unwrap();
+        assert_eq!(old.notice_details, NoticeDetails::HideWhenLocked, "older settings files get the safe choice");
+    }
+
     #[test]
     fn defaults_match_how_rustle_looked_before_settings_existed() {
         let s = Settings::default();
@@ -240,6 +312,8 @@ mod tests {
             calendar_week_numbers: false,
             mail_look: MailLook::Clean,
             list_order: rustle_storage::ListOrder { by: rustle_storage::SortBy::Subject, ascending: true },
+            notice_details: NoticeDetails::Show,
+            appearance: Appearance::FollowWindows,
         };
         file.save(&s);
         assert_eq!(file.load(), s);

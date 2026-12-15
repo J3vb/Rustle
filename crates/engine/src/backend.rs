@@ -18,8 +18,14 @@ pub trait MailBackend: Send + Sync {
     async fn send(&self, account: &Account, creds: &Credentials, message: OutgoingMessage) -> Result<(), EngineError>;
     /// Download a picture a message shows from the web. Returns (mime type, bytes).
     async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), EngineError>;
-    /// A client for the account's calendar server.
-    async fn dav(&self, account: &Account, creds: Credentials) -> Result<Box<dyn DavSession>, EngineError>;
+    /// A client for the account's calendar server. Only `trusted` hosts (and
+    /// their subdomains) get the login.
+    async fn dav(
+        &self,
+        account: &Account,
+        creds: Credentials,
+        trusted: Vec<String>,
+    ) -> Result<Box<dyn DavSession>, EngineError>;
     /// A client for the account's address book.
     async fn contacts(
         &self,
@@ -39,6 +45,16 @@ pub trait MailSession: Send {
     async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, EngineError>;
     /// Open a folder read-write.
     async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError>;
+    /// Open a folder for reading unless it is open already. Only `uid_validity`
+    /// of the answer is sure to be current.
+    async fn open_read(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
+        self.examine(path).await
+    }
+    /// Open a folder read-write unless it is open that way already. Only `uid_validity`
+    /// of the answer is sure to be current.
+    async fn open_write(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
+        self.select(path).await
+    }
     async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, EngineError>;
     /// Flag names are IMAP system flags like `\Seen`.
     async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), EngineError>;
@@ -79,7 +95,12 @@ impl MailBackend for ImapBackend {
         crate::images::download(url).await
     }
 
-    async fn dav(&self, account: &Account, creds: Credentials) -> Result<Box<dyn DavSession>, EngineError> {
+    async fn dav(
+        &self,
+        account: &Account,
+        creds: Credentials,
+        trusted: Vec<String>,
+    ) -> Result<Box<dyn DavSession>, EngineError> {
         if account.config.provider == rustle_domain::Provider::Microsoft {
             let Credentials::OAuth2 { access_token } = &creds else {
                 return Err(EngineError::Auth("Outlook calendars need browser sign-in".into()));
@@ -87,7 +108,6 @@ impl MailBackend for ImapBackend {
             let client = rustle_protocol::graph::GraphClient::new(access_token, rustle_protocol::graph::GRAPH_BASE)?;
             return Ok(Box::new(crate::calendar::GraphSession::new(client)));
         }
-        let trusted = crate::calendar::trusted_hosts(account);
         Ok(Box::new(rustle_protocol::caldav::DavClient::new(&account.config.username, creds, trusted)?))
     }
 
@@ -124,6 +144,12 @@ impl MailSession for ImapConnection {
     }
     async fn examine(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
         Ok(ImapConnection::examine(self, path).await?)
+    }
+    async fn open_read(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
+        Ok(ImapConnection::open_read(self, path).await?)
+    }
+    async fn open_write(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
+        Ok(ImapConnection::open_write(self, path).await?)
     }
     async fn all_uids(&mut self) -> Result<Vec<u32>, EngineError> {
         Ok(ImapConnection::all_uids(self).await?)

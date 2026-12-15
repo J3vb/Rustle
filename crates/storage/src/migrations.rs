@@ -288,4 +288,18 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (account_id, uid)
     ) WITHOUT ROWID;
     "#,
+    // 19: reply templates, short texts to put in a mail with one click.
+    r#"
+    CREATE TABLE templates (
+        id         INTEGER PRIMARY KEY,
+        name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        body       TEXT NOT NULL,
+        updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+    "#,
+    // 20: when the user last changed a message's flags here, so a sync that read the
+    // server's flags before the change reached the server does not flip them back.
+    r#"
+    ALTER TABLE messages ADD COLUMN flags_changed_at INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];

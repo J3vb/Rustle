@@ -7,12 +7,15 @@ mod calendars;
 mod contacts;
 mod drafts;
 pub mod encrypt;
+mod flags;
 mod invites;
 mod listing;
 mod migrations;
 mod outbox;
 pub mod paths;
 mod reminders;
+mod search;
+mod templates;
 mod threads;
 pub mod vault;
 
@@ -30,9 +33,12 @@ pub use listing::{ListOrder, QuickFilter, SortBy};
 
 pub use calendars::DavEndpoint;
 pub use contacts::Person;
+pub use flags::LOCAL_FLAGS_WIN;
 pub use invites::InviteAnswer;
 pub use migrations::MIGRATIONS;
 pub use outbox::INTERRUPTED as OUTBOX_INTERRUPTED;
+pub use search::{SearchQuery, search_query};
+pub use templates::{TEMPLATE_BODY_MAX, TEMPLATE_NAME_MAX, Template};
 pub use vault::{DbKey, KeySlot, Lock, MemorySlot, Vault, VaultError};
 
 // SQLCipher calls AWS-LC for its AES through this crate (see .cargo/config.toml).
@@ -79,6 +85,10 @@ impl Store {
         encrypt::prepare(path, key)?;
         let conn = Self::open_raw(path, key)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // With WAL this is still safe from corruption, and saves a disk flush per write.
+        // A power cut can lose the last moments of writes: fine for what the next sync
+        // fetches again. Mail only kept here (outbox, drafts) is written with `durable`.
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         Self::init(conn)
     }
 
@@ -123,6 +133,17 @@ impl Store {
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Run `f` with writes flushed to disk at once (`synchronous=FULL`), for data that
+    /// only exists here and that no sync can bring back. The normal mode returns after.
+    pub(crate) fn durable<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = self.conn();
+        let before: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        let result = f(&conn);
+        conn.pragma_update(None, "synchronous", before)?;
+        result
     }
 
     pub fn schema_version(&self) -> Result<u32> {
@@ -255,7 +276,7 @@ impl Store {
         let mut removed = 0;
         for f in existing.iter().filter(|f| !keep.contains(&f.path.as_str())) {
             conn.execute("DELETE FROM folders WHERE id = ?1", [f.id.0])?;
-            debug!(path = %f.path, "folder removed locally (gone on server)");
+            debug!(path = %rustle_domain::folder_label(&f.path), "folder removed locally (gone on server)");
             removed += 1;
         }
         Ok(removed)
@@ -355,27 +376,6 @@ impl Store {
         Ok(())
     }
 
-    /// Make "read" and "flagged" of the folder's mail match the server's lists of
-    /// unread and flagged UIDs. Other flags stay. Returns how many messages changed.
-    pub fn apply_unseen_and_flagged(&self, folder: FolderId, unseen: &[u32], flagged: &[u32]) -> Result<usize> {
-        let unseen: std::collections::HashSet<u32> = unseen.iter().copied().collect();
-        let flagged: std::collections::HashSet<u32> = flagged.iter().copied().collect();
-        let rows: Vec<(u32, i64)> = {
-            let conn = self.conn();
-            let mut stmt = conn.prepare("SELECT uid, flags FROM messages WHERE folder_id = ?1")?;
-            stmt.query_map([folder.0], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
-        };
-        let changes: Vec<(u32, Flags)> = rows
-            .into_iter()
-            .filter_map(|(uid, bits)| {
-                let old = Flags::from_bits(bits);
-                let new = Flags { seen: !unseen.contains(&uid), flagged: flagged.contains(&uid), ..old };
-                (new != old).then_some((uid, new))
-            })
-            .collect();
-        if changes.is_empty() { Ok(0) } else { self.update_flags(folder, &changes) }
-    }
-
     /// Has a sync of this folder ever finished? False while its first sync is still to come or running.
     pub fn folder_was_synced(&self, folder: FolderId) -> Result<bool> {
         let at: Option<i64> = self
@@ -460,22 +460,6 @@ impl Store {
         Ok(added)
     }
 
-    /// Update flags for existing messages. Unknown UIDs are ignored.
-    pub fn update_flags(&self, folder: FolderId, flags: &[(u32, Flags)]) -> Result<usize> {
-        let mut conn = self.conn();
-        let tx = write_tx(&mut conn)?;
-        let mut changed = 0;
-        {
-            let mut stmt =
-                tx.prepare("UPDATE messages SET flags = ?3 WHERE folder_id = ?1 AND uid = ?2 AND flags != ?3")?;
-            for (uid, f) in flags {
-                changed += stmt.execute(params![folder.0, *uid as i64, f.to_bits()])?;
-            }
-        }
-        tx.commit()?;
-        Ok(changed)
-    }
-
     pub fn delete_uids(&self, folder: FolderId, uids: &[u32]) -> Result<usize> {
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
@@ -555,6 +539,15 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(format!("message#{}", id.0)))
     }
 
+    /// The size the server gave for a message, in bytes.
+    pub fn message_size(&self, id: MessageId) -> Result<u32> {
+        self.conn()
+            .query_row("SELECT size FROM messages WHERE id = ?1", [id.0], |r| r.get::<_, i64>(0))
+            .optional()?
+            .map(|n| n.clamp(0, i64::from(u32::MAX)) as u32)
+            .ok_or_else(|| StoreError::NotFound(format!("message#{}", id.0)))
+    }
+
     pub fn message_flags(&self, id: MessageId) -> Result<Flags> {
         self.conn()
             .query_row("SELECT flags FROM messages WHERE id = ?1", [id.0], |r| r.get(0))
@@ -564,7 +557,10 @@ impl Store {
     }
 
     pub fn set_message_flags(&self, id: MessageId, flags: Flags) -> Result<()> {
-        self.conn().execute("UPDATE messages SET flags = ?2 WHERE id = ?1", params![id.0, flags.to_bits()])?;
+        self.conn().execute(
+            "UPDATE messages SET flags = ?2, flags_changed_at = unixepoch() WHERE id = ?1",
+            params![id.0, flags.to_bits()],
+        )?;
         Ok(())
     }
 
@@ -692,20 +688,49 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Search all accounts and folders, newest first. See [`search_query`] for the syntax.
+    /// Search all accounts and folders, newest first. See [`SearchQuery`] for the syntax.
     #[instrument(skip(self, query), fields(len = query.len()))]
     pub fn search(&self, query: &str, limit: u32) -> Result<Vec<MessageSummary>> {
-        let Some(fts) = search_query(query) else { return Ok(Vec::new()) };
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
+        let Some(q) = SearchQuery::parse(query) else { return Ok(Vec::new()) };
+        let mut from = String::from("messages m JOIN folders f ON f.id = m.folder_id");
+        let mut conds: Vec<&str> = Vec::new();
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(words) = q.words {
+            from = "message_search s JOIN messages m ON m.id = s.rowid JOIN folders f ON f.id = m.folder_id".into();
+            conds.push("message_search MATCH ?");
+            args.push(words.into());
+        }
+        if q.has_attachment {
+            conds.push("m.has_attachments = 1");
+        }
+        match q.unread {
+            Some(true) => conds.push("(m.flags & 1) = 0"),
+            Some(false) => conds.push("(m.flags & 1) = 1"),
+            None => {}
+        }
+        if q.flagged {
+            conds.push("(m.flags & 2) = 2");
+        }
+        if let Some(t) = q.after {
+            conds.push("m.date >= ?");
+            args.push(t.into());
+        }
+        if let Some(t) = q.before {
+            conds.push("m.date < ?");
+            args.push(t.into());
+        }
+        // Copies are dropped below, so ask for more rows than we show.
+        args.push(i64::from(limit.saturating_mul(4)).into());
+        let sql = format!(
             "SELECT m.id, m.uid, m.subject, m.from_name, m.from_email, m.to_json, m.date, m.flags, m.size,
                     m.message_id_header, m.folder_id, f.account_id, f.role, m.has_attachments, m.thread
-             FROM message_search s JOIN messages m ON m.id = s.rowid JOIN folders f ON f.id = m.folder_id
-             WHERE message_search MATCH ?1
-             ORDER BY m.date DESC, m.id DESC LIMIT ?2",
-        )?;
+             FROM {from} WHERE {} ORDER BY m.date DESC, m.id DESC LIMIT ?",
+            conds.join(" AND ")
+        );
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&sql)?;
         // Copies are dropped below, so ask for more rows than we show.
-        let rows = stmt.query_map(params![fts, limit.saturating_mul(4)], |r| {
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
             let from_email: Option<String> = r.get(4)?;
             let to_json: String = r.get(5)?;
             let role: Option<String> = r.get(12)?;
@@ -781,31 +806,6 @@ fn drop_label_copies(rows: Vec<SearchRow>, limit: usize) -> Vec<MessageSummary> 
     rows.into_iter().zip(keep).filter(|(_, k)| *k).map(|((_, _, m), _)| m).take(limit).collect()
 }
 
-/// Turn what the user typed into an FTS5 query. Every word must match, as a
-/// word start ("inv" finds "invoice"). `from:`, `to:` and `subject:` limit a
-/// word to that field. Quotes and FTS operators in the input are treated as text.
-pub fn search_query(input: &str) -> Option<String> {
-    let mut parts = Vec::new();
-    for word in input.split_whitespace() {
-        let (column, term) = match word.split_once(':') {
-            Some(("from", t)) => (Some("sender"), t),
-            Some(("to", t)) => (Some("recipients"), t),
-            Some(("subject", t)) => (Some("subject"), t),
-            _ => (None, word),
-        };
-        // Keep letters and digits only; punctuation splits words just like the index does.
-        let cleaned: String = term.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
-        for token in cleaned.split_whitespace() {
-            let phrase = format!("\"{token}\"*");
-            parts.push(match column {
-                Some(c) => format!("{c}:{phrase}"),
-                None => phrase,
-            });
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join(" AND "))
-}
-
 /// Order folders as a tree: every folder right after its parent. Siblings go
 /// Inbox first, then the special folders (Drafts, Sent, ...), then by name. A
 /// parent that holds special folders (Gmail's "[Gmail]") sorts with them.
@@ -850,7 +850,8 @@ const LIST_FOLDERS_SQL: &str = "SELECT f.id, f.path, f.delimiter, f.role, f.uid_
      GROUP BY f.id";
 
 /// Finds the other copies through the `messages_message_id` index.
-const COPY_FLAGS_SQL: &str = "UPDATE messages SET flags = (SELECT flags FROM messages WHERE id = ?1)
+const COPY_FLAGS_SQL: &str = "UPDATE messages SET flags = (SELECT flags FROM messages WHERE id = ?1),
+         flags_changed_at = unixepoch()
      WHERE id != ?1
        AND message_id_header IS NOT NULL
        AND message_id_header = (SELECT message_id_header FROM messages WHERE id = ?1)

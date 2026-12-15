@@ -92,12 +92,19 @@ struct FakeDav {
     fetched: u32,
     starts: Vec<String>,
     broken: std::collections::BTreeSet<String>,
+    /// The hosts the last calendar client was allowed to send the login to.
+    trusted: Vec<String>,
 }
+
+type Hook = Box<dyn FnOnce() + Send>;
 
 /// Clone it freely; clones share the same mailbox.
 #[derive(Clone, Default)]
 pub struct FakeBackend {
     state: Arc<Mutex<State>>,
+    /// Runs once, while the calendar list is being asked for (as if the user
+    /// did something during that network wait).
+    during_calendar_list: Arc<Mutex<Option<Hook>>>,
 }
 
 impl FakeBackend {
@@ -156,6 +163,16 @@ impl FakeBackend {
 
     pub fn serve_calendars(&self, home: &str) {
         self.state.lock().unwrap().dav.home = Some(home.into());
+    }
+
+    /// Run `f` once, the next time the calendar list is asked for.
+    pub fn during_calendar_list(&self, f: impl FnOnce() + Send + 'static) {
+        *self.during_calendar_list.lock().unwrap() = Some(Box::new(f));
+    }
+
+    /// No calendar server any more: discovery finds nothing.
+    pub fn stop_serving_calendars(&self) {
+        self.state.lock().unwrap().dav.home = None;
     }
 
     /// The calendar server refuses the login (like Google without calendar access).
@@ -232,6 +249,11 @@ impl FakeBackend {
         self.state.lock().unwrap().dav.starts.clone()
     }
 
+    /// The hosts the last calendar client may send the login to.
+    pub fn calendar_trusted(&self) -> Vec<String> {
+        self.state.lock().unwrap().dav.trusted.clone()
+    }
+
     pub fn web_fetch_count(&self) -> u32 {
         self.state.lock().unwrap().web_fetches
     }
@@ -278,6 +300,14 @@ impl FakeBackend {
             },
         );
         uid
+    }
+
+    /// Make the server claim another size for a message (as RFC822.SIZE).
+    pub fn set_size(&self, path: &str, uid: u32, size: u32) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(m) = st.folders.get_mut(path).and_then(|f| f.messages.get_mut(&uid)) {
+            m.size = size;
+        }
     }
 
     pub fn set_flags(&self, path: &str, uid: u32, flags: Flags) {
@@ -550,7 +580,13 @@ impl MailBackend for FakeBackend {
         st.web.get(url).cloned().ok_or_else(|| EngineError::Server(format!("404 for {url}")))
     }
 
-    async fn dav(&self, _account: &Account, _creds: Credentials) -> Result<Box<dyn DavSession>, EngineError> {
+    async fn dav(
+        &self,
+        _account: &Account,
+        _creds: Credentials,
+        trusted: Vec<String>,
+    ) -> Result<Box<dyn DavSession>, EngineError> {
+        self.state.lock().unwrap().dav.trusted = trusted;
         Ok(Box::new(self.clone()))
     }
 
@@ -592,6 +628,10 @@ impl DavSession for FakeBackend {
     }
 
     async fn list_calendars(&self, _home: &str) -> Result<Vec<RemoteCalendar>, EngineError> {
+        let hook = self.during_calendar_list.lock().unwrap().take();
+        if let Some(f) = hook {
+            f();
+        }
         self.dav_state(|d| {
             Ok(d.calendars
                 .iter()

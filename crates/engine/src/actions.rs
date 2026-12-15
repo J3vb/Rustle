@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rustle_accounts::CredentialSource;
+use rustle_domain::folder_label;
 use rustle_domain::{
     AccountId, Flags, FolderId, FolderRole, MessageId, MessageLocation, OutgoingAttachment, OutgoingDraft, Provider,
 };
@@ -134,19 +135,29 @@ impl SessionPool {
             return Ok(());
         }
         let loc = self.store.message_location(message)?;
-        let span = info_span!("fetch_body", message_id = message.0, folder = %loc.folder_path, uid = loc.uid);
+        let span =
+            info_span!("fetch_body", message_id = message.0, folder = %folder_label(&loc.folder_path), uid = loc.uid);
+        let size = self.store.message_size(message)?;
+        if size > MAX_MESSAGE {
+            warn!(parent: &span, bytes = size, "mail too big to open");
+            return Err(too_big(size as usize));
+        }
         async {
             let raw = self
                 .run(loc.account, |s| {
                     let loc = loc.clone();
                     Box::pin(async move {
-                        let status = s.examine(&loc.folder_path).await?;
+                        let status = s.open_read(&loc.folder_path).await?;
                         check_validity(&loc, status.uid_validity)?;
                         s.fetch_raw(loc.uid).await
                     })
                 })
                 .await?
                 .ok_or_else(|| EngineError::Server("message no longer on the server".into()))?;
+            if raw.len() > MAX_MESSAGE as usize {
+                warn!(bytes = raw.len(), "the server sent more than it said; not kept");
+                return Err(too_big(raw.len()));
+            }
             self.store.save_body(message, &raw)?;
             info!(bytes = raw.len(), "body cached");
             if let Err(e) = crate::search::index_one(&self.store, message, &raw) {
@@ -168,14 +179,15 @@ impl SessionPool {
         }
         self.store.set_message_flags(message, after)?;
         let loc = self.store.message_location(message)?;
-        let span = info_span!("set_flags", message_id = message.0, folder = %loc.folder_path, uid = loc.uid);
+        let span =
+            info_span!("set_flags", message_id = message.0, folder = %folder_label(&loc.folder_path), uid = loc.uid);
         let (add, remove) = change.imap_lists();
         let result = self
             .run(loc.account, |s| {
                 let loc = loc.clone();
                 let (add, remove) = (add.clone(), remove.clone());
                 Box::pin(async move {
-                    let status = s.select(&loc.folder_path).await?;
+                    let status = s.open_write(&loc.folder_path).await?;
                     check_validity(&loc, status.uid_validity)?;
                     s.store_flags(&[loc.uid], &add, &remove).await
                 })
@@ -250,7 +262,7 @@ impl SessionPool {
                         let (loc, uids) = (loc.clone(), uids.clone());
                         let (add, remove) = (add.clone(), remove.clone());
                         Box::pin(async move {
-                            let status = s.select(&loc.folder_path).await?;
+                            let status = s.open_write(&loc.folder_path).await?;
                             check_validity(&loc, status.uid_validity)?;
                             for chunk in uids.chunks(UIDS_PER_COMMAND) {
                                 s.store_flags(chunk, &add, &remove).await?;
@@ -274,10 +286,10 @@ impl SessionPool {
                                 let _ = self.store.copy_flags_to_label_copies(*id);
                             }
                         }
-                        debug!(folder = %loc.folder_path, count = list.len(), "flags updated");
+                        debug!(folder = %folder_label(&loc.folder_path), count = list.len(), "flags updated");
                     }
                     Err(e) => {
-                        warn!(folder = %loc.folder_path, error = %e, "flag change failed, undone locally");
+                        warn!(folder = %folder_label(&loc.folder_path), error = %e, "flag change failed, undone locally");
                         for (id, _, before) in &list {
                             let _ = self.store.set_message_flags(*id, *before);
                         }
@@ -308,7 +320,7 @@ impl SessionPool {
         if !matches!(f.role, Some(FolderRole::Trash | FolderRole::Junk)) {
             return Err(EngineError::Invalid("Only Trash and Junk can be emptied.".into()));
         }
-        let span = info_span!("empty_folder", account = %f.account_id, folder = %f.path);
+        let span = info_span!("empty_folder", account = %f.account_id, folder = %folder_label(&f.path));
         async {
             let local = self.store.list_uids(folder)?;
             self.store.delete_uids(folder, &local)?;
@@ -540,6 +552,16 @@ pub struct SendReport {
 
 /// Most providers (Gmail, Outlook, Telenet) refuse mail over about 25 MB, and
 /// attachments grow by a third when encoded, so stop well before that.
+pub use rustle_protocol::imap::MAX_MESSAGE;
+
+fn too_big(bytes: usize) -> EngineError {
+    EngineError::Server(format!(
+        "this mail is {} MB; Rustle opens mail up to {} MB. Open it in your mail provider's website.",
+        bytes.div_ceil(1_048_576),
+        MAX_MESSAGE / 1_048_576
+    ))
+}
+
 pub const MAX_ATTACHMENTS: usize = 18 * 1_048_576;
 
 /// Read the files picked in the compose screen.
@@ -728,7 +750,7 @@ impl SessionPool {
                         Target::Expunge => Target::Expunge,
                     };
                     Box::pin(async move {
-                        let status = s.select(&loc.folder_path).await?;
+                        let status = s.open_write(&loc.folder_path).await?;
                         check_validity(&loc, status.uid_validity)?;
                         match t {
                             Target::Folder(dest) => s.move_messages(&uids, &dest).await,
@@ -737,7 +759,7 @@ impl SessionPool {
                     })
                 })
                 .await?;
-                info!(from = %loc.folder_path, count = uids.len(), "messages relocated");
+                info!(from = %folder_label(&loc.folder_path), count = uids.len(), "messages relocated");
             }
             Ok(account)
         }
