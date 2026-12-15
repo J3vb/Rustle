@@ -2027,6 +2027,7 @@ impl MailView {
                         "messages",
                         rows,
                         cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                            let labels = this.state.all_inboxes.then(|| this.state.account_labels());
                             range
                                 .map(|ix| {
                                     // The row after the last message offers more mail.
@@ -2055,7 +2056,7 @@ impl MailView {
                                     let folder = if this.state.search.is_some() {
                                         this.state.folder(m.folder_id).map(|f| f.display_name())
                                     } else if this.state.all_inboxes {
-                                        this.state.account_name_of(m.folder_id)
+                                        labels.as_ref().and_then(|l| l.get(&m.folder_id).cloned())
                                     } else {
                                         None
                                     };

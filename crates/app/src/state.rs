@@ -305,8 +305,8 @@ impl MailState {
         if self.search.is_none() {
             self.opened.clear();
             self.limit = MESSAGE_PAGE;
-            self.clear_marks();
             self.selected_message = None;
+            self.clear_marks();
         }
         true
     }
@@ -1573,11 +1573,20 @@ impl MailState {
     /// The name of the account a folder belongs to, as the folder list shows it. When
     /// another account has the same name (it is the sender name), the mail address tells them apart.
     pub fn account_name_of(&self, folder: FolderId) -> Option<String> {
-        let tree = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder))?;
-        let name = &tree.account.config.display_name;
-        let shared =
-            self.accounts.iter().any(|t| t.account.id != tree.account.id && t.account.config.display_name == *name);
-        Some(if shared || name.trim().is_empty() { tree.account.config.email.clone() } else { name.clone() })
+        self.account_labels().remove(&folder)
+    }
+
+    /// The account name of every folder, worked out once (the list asks for each row).
+    pub fn account_labels(&self) -> HashMap<FolderId, String> {
+        let mut labels = HashMap::new();
+        for tree in &self.accounts {
+            let name = &tree.account.config.display_name;
+            let shared =
+                self.accounts.iter().any(|t| t.account.id != tree.account.id && t.account.config.display_name == *name);
+            let label = if shared || name.trim().is_empty() { &tree.account.config.email } else { name };
+            labels.extend(tree.folders.iter().map(|f| (f.id, label.clone())));
+        }
+        labels
     }
 
     pub fn total_unread(&self) -> u32 {
@@ -1611,8 +1620,10 @@ impl MailState {
                 self.reload_messages();
             }
             // An older mail may not be on the list yet: a few more pages are loaded. Too far down,
-            // it does not open: All inboxes stays, the user did not ask to leave it.
-            return self.find_row(message);
+            // it opens in its own Inbox below.
+            if self.find_row(message) {
+                return true;
+            }
         }
         self.select_folder(folder);
         if self.selected_folder != Some(folder) {
@@ -1637,6 +1648,7 @@ impl MailState {
         if self.open_row(message) {
             return true;
         }
+        debug!(message = message.0, "mail not on the list, also not ten pages further");
         self.limit = limit;
         self.reload_messages();
         false
@@ -1900,12 +1912,13 @@ impl MailState {
 
     /// Re-read unread/total counts for the sidebar without touching the list.
     fn refresh_counts(&mut self) {
+        let inboxes_before = self.inbox_ids();
         for t in &mut self.accounts {
             if let Ok(folders) = self.store.list_folders(t.account.id) {
                 t.folders = arrange(&t.account.config.email, folders, &self.order);
             }
         }
-        if self.close_all_inboxes_if_gone() {
+        if self.close_all_inboxes_if_gone() || (self.all_inboxes && self.inbox_ids() != inboxes_before) {
             self.reload_messages();
         }
     }
@@ -2089,6 +2102,28 @@ mod tests {
         assert!(!s.all_inboxes);
         assert_eq!(s.selected_folder, Some(other_inbox));
         assert_eq!(s.selection_len(), 0, "marks of the old list are gone");
+    }
+
+    /// Three accounts, one Inbox goes: a flag refresh takes its mail off All inboxes.
+    #[test]
+    fn all_inboxes_drops_the_mail_of_an_inbox_that_went() {
+        let (store, _, _, _) = store_with_mail();
+        let mut more = Vec::new();
+        for email in ["b@telenet.be", "c@telenet.be"] {
+            let acc = store.insert_account(&preset(Provider::Telenet, email, email)).unwrap();
+            let inbox = store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+            store.upsert_messages(inbox, &[headers(1, 50)]).unwrap();
+            more.push(inbox);
+        }
+        let mut s = MailState::new(store.clone());
+        s.select_all_inboxes();
+        assert_eq!(s.messages.len(), 4);
+        store.remove_folder(more[1]).unwrap();
+        let first = s.messages[0].id;
+        s.apply_event(&Event::FlagsUpdated { message: first, flags: Flags::default() });
+        assert!(s.all_inboxes);
+        assert_eq!(s.messages.len(), 3);
+        assert!(s.messages.iter().all(|m| m.folder_id != more[1]));
     }
 
     /// A notice for mail that a sync moved since: it opens where the mail is now.
