@@ -136,6 +136,7 @@ impl MailView {
         self.menu.is_some()
             || self.pdf_big.is_some()
             || self.folder_dialog.is_some()
+            || self.rules_dialog.is_some()
             || self.link_warning.is_some()
             || self.state.delete_question().is_some()
             || self.unsubscribe_ask.is_some()

@@ -49,6 +49,7 @@ mod actions;
 mod away;
 mod columns_row;
 mod compose_window;
+mod copy_text;
 mod delete;
 mod event_dialog;
 mod forward_check;
@@ -68,6 +69,7 @@ mod reader;
 mod save_as;
 pub use reader::{quit_from_anywhere, set_main_window};
 mod reminders;
+mod rules_host;
 mod safe_link;
 mod sidebar;
 mod snooze;
@@ -181,6 +183,7 @@ enum MenuItem {
     /// One place up (-1) or down (+1) in the folder list.
     StepFolder(FolderId, isize),
     StepAccount(AccountId, isize),
+    Rules(AccountId, Option<MessageId>), // the account's rules; a new one for this mail's sender
 }
 const TITLE_BAR_H: f32 = 36.0;
 const STATUS_BAR_H: f32 = 24.0;
@@ -517,6 +520,7 @@ pub struct MailView {
     /// The Unsubscribe card: for which mail, and how.
     unsubscribe_ask: Option<(MessageId, unsubscribe::Way)>,
     _folder_dialog_sub: Option<Subscription>,
+    rules_dialog: Option<(Entity<crate::rules_dialog::RulesDialog>, Subscription)>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
     /// Lock when away (main window only).
@@ -713,6 +717,7 @@ impl MailView {
             opened_links: Some(Vec::new()),
             unsubscribe_ask: None,
             _folder_dialog_sub: None,
+            rules_dialog: None,
             security: None,
             away: Default::default(),
             password_dialog: None,
@@ -1434,6 +1439,7 @@ impl MailView {
                 items.push((MenuItem::Snooze, "menu-snooze", "Snooze…"));
                 items.push((MenuItem::Move, "menu-move", "Move to…"));
                 items.push((MenuItem::Delete, "menu-delete", "Delete"));
+                items.extend(self.make_rule_item());
             }
             MenuAbout::Folder(id) => {
                 let Some(f) = self.state.folder(id) else { return items };
@@ -1462,6 +1468,7 @@ impl MailView {
                 items.push((MenuItem::NewFolder(id, None), "menu-new-folder", "New folder…"));
                 items.push((MenuItem::SyncAccount(id), "menu-sync", "Sync now"));
                 items.push((MenuItem::AccountSettings(id), "menu-account", "Account and signature…"));
+                items.push((MenuItem::Rules(id, None), "menu-rules", "Mail rules…"));
                 if self.state.can_step_account(id, -1) {
                     items.push((MenuItem::StepAccount(id, -1), "menu-account-up", "Move up"));
                 }
@@ -1496,6 +1503,7 @@ impl MailView {
             MenuItem::ToggleColumn(column) => self.toggle_column(column),
             MenuItem::DefaultColumns => self.default_columns(),
             MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
+            MenuItem::Rules(account, sender) => self.open_rules(account, sender, cx),
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
             MenuItem::StepAccount(account, by) => self.step_account(account, by, cx),
             MenuItem::NewFolder(account, parent) => {
@@ -1666,32 +1674,6 @@ impl MailView {
         } else if self.state.clear_marks() {
             self.after_selection(None, cx);
         }
-    }
-
-    /// The marked text of the open message, if any is marked.
-    fn marked_text(&self) -> Option<String> {
-        let BodyView::Ready(id, body) = &self.state.body else { return None };
-        let (_, sel) = self.text_sel.filter(|(m, s)| m == id && !s.is_empty())?;
-        Some(sel.text(&body.lines)).filter(|t| !t.is_empty())
-    }
-
-    /// Ctrl+C: the marked text goes to the clipboard, or the whole message if nothing is marked.
-    fn copy_text(&mut self, _: &CopyText, _: &mut Window, cx: &mut Context<Self>) {
-        let BodyView::Ready(_, body) = &self.state.body else { return };
-        if self.state.selection_len() != 1 {
-            return;
-        }
-        let (text, what) = match self.marked_text() {
-            Some(text) => (text, "Copied the marked text"),
-            None => (selection::whole_text(&body.lines), "Copied the text of this message"),
-        };
-        if text.is_empty() {
-            return;
-        }
-        tracing::info!(chars = text.chars().count(), "message text copied");
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-        self.state.status = Status::Ok(what.into());
-        cx.notify();
     }
 
     /// The place in the message text closest to a point in the window.
@@ -3475,6 +3457,7 @@ impl Render for MailView {
             }))
             .children(self.render_pdf_big(f32::from(window.viewport_size().width), cx))
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
+            .children(self.render_rules_dialog())
             .when(self.keys_open, |d| d.child(self.render_key_list(cx)))
             .when_some(self.folder_dialog.clone(), |d, dialog| {
                 d.child(
@@ -3654,6 +3637,7 @@ mod tests {
             cx.bind_keys(crate::textarea::key_bindings());
             cx.bind_keys(crate::settings_view::key_bindings());
             cx.bind_keys(crate::folder_dialog::key_bindings());
+            cx.bind_keys(crate::rules_dialog::key_bindings());
             cx.bind_keys(crate::lock::key_bindings());
             cx.bind_keys(crate::contacts_view::key_bindings());
         });
@@ -7966,6 +7950,7 @@ mod tests {
     mod picture_check;
     mod quick_filter;
     mod quick_keys;
+    mod rules;
     mod safe_link;
     mod server_drafts;
     mod settings;

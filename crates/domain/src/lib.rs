@@ -1,5 +1,7 @@
 //! Plain data types shared by every Rustle crate. No I/O lives here.
 
+mod rules;
+pub use rules::{Rule, RuleAction, RuleField, RuleId, actions_for};
 mod folder_label;
 pub use folder_label::folder_label;
 

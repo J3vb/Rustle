@@ -112,6 +112,8 @@ pub enum Command {
         message: MessageId,
         urls: Vec<String>,
     },
+    /// Run the account's mail rules on everything in this folder.
+    RunRules(FolderId),
     /// Leave the mailing list of this message with a one-click POST to `url`
     /// (the mail's `List-Unsubscribe` address).
     Unsubscribe {
@@ -172,6 +174,7 @@ impl Command {
             Command::Move { messages, to } => format!("Move count={} to={to}", messages.len()),
             Command::Delete(messages) => format!("Delete count={}", messages.len()),
             Command::FetchImages { message, urls } => format!("FetchImages message={} count={}", message.0, urls.len()),
+            Command::RunRules(folder) => format!("RunRules folder={}", folder.0),
             Command::Unsubscribe { message, .. } => format!("Unsubscribe message={}", message.0),
             Command::SaveEvent(d) => format!("SaveEvent calendar={} new={}", d.calendar.0, d.url.is_none()),
             Command::DeleteEvent { calendar, .. } => format!("DeleteEvent calendar={}", calendar.0),
@@ -307,6 +310,12 @@ pub enum Event {
     FolderEditFailed {
         error: String,
     },
+    /// `RunRules` is done: how many mails a rule did something with.
+    RulesRan {
+        folder: FolderId,
+        acted: usize,
+        error: Option<String>,
+    },
     /// The pictures asked for with `FetchImages` are stored (or known not to load).
     ImagesReady {
         message: MessageId,
@@ -439,7 +448,7 @@ pub struct Engine {
     /// Accounts that need a sync that starts after now (one running may have started too early).
     sync_again: Mutex<HashSet<AccountId>>,
     pub(crate) events: Sender<Event>,
-    pub(crate) pool: SessionPool,
+    pub(crate) pool: Arc<SessionPool>,
     /// Wakes the outbox worker, see [`crate::outbox`].
     pub(crate) outbox_wake: tokio::sync::Notify,
     /// Held while a message is being sent, so closing the program can wait for it.
@@ -482,8 +491,10 @@ impl Engine {
                         return;
                     }
                 };
-                let pool = SessionPool::new(cfg.store.clone(), cfg.backend.clone(), cfg.credentials.clone())
-                    .with_leaving(cfg.sync_options.leaving.clone());
+                let pool = Arc::new(
+                    SessionPool::new(cfg.store.clone(), cfg.backend.clone(), cfg.credentials.clone())
+                        .with_leaving(cfg.sync_options.leaving.clone()),
+                );
                 let engine = Arc::new(Engine {
                     cfg,
                     running: Mutex::new(HashSet::new()),
@@ -733,22 +744,8 @@ impl Engine {
                     _ = busy.spawn(self.clone().subscribe_web_calendar(account, url))
                 }
                 Command::RemoveWebCalendar(calendar) => self.remove_web_calendar(calendar).await,
-                Command::Unsubscribe { message, url } => {
-                    let me = self.clone();
-                    tokio::spawn(async move {
-                        let error = match me.cfg.backend.unsubscribe_one_click(&url).await {
-                            Ok(()) => {
-                                info!(message_id = message.0, "one-click unsubscribe sent");
-                                None
-                            }
-                            Err(e) => {
-                                warn!(message_id = message.0, error = %e, "one-click unsubscribe failed");
-                                Some(e.to_string())
-                            }
-                        };
-                        let _ = me.events.send(Event::Unsubscribed { message, error }).await;
-                    });
-                }
+                Command::RunRules(folder) => self.spawn_run_rules(folder),
+                Command::Unsubscribe { message, url } => self.spawn_unsubscribe(message, url),
                 Command::FetchImages { message, urls } => {
                     let me = self.clone();
                     tokio::spawn(async move {
@@ -958,6 +955,7 @@ impl Engine {
             sync_options: self.cfg.sync_options.clone(),
             options,
             events: self.events.clone(),
+            rules: self.pool.clone(),
         };
         watchers.insert(account, tokio::spawn(watcher.run(account)));
     }
@@ -1026,7 +1024,7 @@ impl Engine {
     }
 
     /// One full round for an account: mail, then calendars and contacts.
-    async fn sync_once(&self, account: AccountId) {
+    async fn sync_once(self: &Arc<Self>, account: AccountId) {
         let mut new_mail = Vec::new();
         let event = match self.cfg.store.get_account(account) {
             Ok(acc) => {
@@ -1060,6 +1058,7 @@ impl Engine {
         };
         let mail_ok = matches!(event, Event::SyncFinished { .. });
         let _ = self.events.send(event).await;
+        let new_mail = self.rules_on_new_mail(account, new_mail).await;
         if !new_mail.is_empty() {
             let _ = self.events.send(Event::NewMail { account, mail: new_mail }).await;
         }

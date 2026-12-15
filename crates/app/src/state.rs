@@ -16,6 +16,7 @@ mod notice;
 mod outbox;
 mod own_replies;
 mod quick;
+mod rules;
 mod snooze;
 mod unsubscribe;
 
@@ -1712,6 +1713,7 @@ impl MailState {
                 self.status = Status::Ok(format!("Moved {count} {noun}"));
                 self.refresh_counts();
             }
+            Event::RulesRan { acted, error, .. } => self.rules_ran(*acted, error.as_deref()),
             Event::Unsubscribed { error, .. } => self.status = unsubscribe::status(error.as_deref()),
             Event::ImagesReady { message } => {
                 if matches!(&self.body, BodyView::Ready(id, _) if id == message) {
