@@ -387,7 +387,7 @@ fn the_question_is_over_when_other_mail_is_chosen_and_does_not_come_back(cx: &mu
     rec.take();
     cx.simulate_keystrokes("delete");
     assert!(cx.debug_bounds("delete-question").is_some());
-    view.read_with(cx, |v, _| assert!(matches!(&v.state.status, Status::Error(m) if m.contains("for good"))));
+    view.read_with(cx, |v, _| assert!(matches!(&v.state.status, Status::Ok(m) if m.contains("for good"))));
 
     view.update(cx, |v, cx| {
         v.state.select_message(1);
@@ -395,7 +395,7 @@ fn the_question_is_over_when_other_mail_is_chosen_and_does_not_come_back(cx: &mu
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("delete-question").is_none(), "the question was about the other mail");
-    view.read_with(cx, |v, _| assert!(!matches!(&v.state.status, Status::Error(_)), "{:?}", v.state.status));
+    view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Idle));
 
     cx.simulate_keystrokes("up");
     assert!(cx.debug_bounds("delete-question").is_none(), "back on the mail: no question without a Delete press");
@@ -455,4 +455,19 @@ fn mail_that_was_gone_before_its_delete_went_out_is_forgotten(cx: &mut TestAppCo
     undo_time_passes(cx);
     assert_eq!(moves_and_deletes(&rec), vec![]);
     view.read_with(cx, |v, _| assert_eq!(v.state.hidden_for_a_delete(), 0));
+}
+
+/// Review: the engine refused the delete that waited; the next delete then showed its own
+/// mail again and said "Deleted" over the error.
+#[gpui::test]
+fn a_refused_delete_does_not_undo_or_hide_the_next_one(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    cx.simulate_keystrokes("down delete");
+    rec.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    cx.simulate_keystrokes("delete");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.messages.len(), 29, "the first is back, the second is held");
+        assert_eq!(v.state.hidden_for_a_delete(), 1);
+        assert!(matches!(&v.state.status, Status::Error(m) if m.contains("Could not delete")), "{:?}", v.state.status);
+    });
 }

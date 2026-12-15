@@ -76,3 +76,20 @@ fn keys_that_change_mail_do_nothing_while_something_lies_over_the_mail(cx: &mut 
     cx.simulate_keystrokes("e");
     assert!(matches!(&moves_and_deletes(&rec)[..], [Command::Move { .. }]));
 }
+
+/// Review: the problems, drafts and outbox lists leave the mail list in use, so its keys
+/// keep working while one of them is open.
+#[gpui::test]
+fn the_keys_work_while_the_problems_list_is_open(cx: &mut TestAppContext) {
+    let (store, ..) = store_with_archive_and_junk();
+    let (view, rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("down");
+    rec.take();
+    view.update(cx, |v, cx| {
+        v.notices_open = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("e");
+    assert!(matches!(&moves_and_deletes(&rec)[..], [Command::Move { .. }]));
+}

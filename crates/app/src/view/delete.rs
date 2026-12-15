@@ -53,25 +53,28 @@ impl MailView {
     /// Keep a delete back for [`UNDO_TIME`]. The mail is out of the list already; Undo brings it
     /// back without the mail server ever hearing of it. A delete that was still waiting goes out now.
     fn hold_delete(&mut self, cmds: Vec<Command>, cx: &mut Context<Self>) {
-        self.send_held_delete();
         let ids: Vec<MessageId> =
             cmds.iter().flat_map(|c| if let Command::Delete(ids) = c { ids.clone() } else { Vec::new() }).collect();
+        // Held first: when the delete before this one is refused, the list is read again.
         self.state.hold_back(&ids);
-        let noun = if ids.len() == 1 { "message" } else { "messages" };
-        self.state.status = Status::Ok(format!("Deleted {} {noun}", ids.len()));
+        if self.send_held_delete() {
+            let noun = if ids.len() == 1 { "message" } else { "messages" };
+            self.state.status = Status::Ok(format!("Deleted {} {noun}", ids.len()));
+        }
         let timer = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(UNDO_TIME).await;
             let _ = this.update(cx, |view, cx| {
-                view.send_held_delete();
+                let _ = view.send_held_delete();
                 cx.notify();
             });
         });
         self.held_delete = Some(HeldDelete { cmds, ids, _timer: timer });
     }
 
-    /// Send the delete that waits for a possible undo, if there is one. Also called when the window closes.
-    pub fn send_held_delete(&mut self) {
-        let Some(held) = self.held_delete.take() else { return };
+    /// Send the delete that waits for a possible undo, if there is one. Also called when the
+    /// window closes. `false`: there was one and the engine did not take it.
+    pub fn send_held_delete(&mut self) -> bool {
+        let Some(held) = self.held_delete.take() else { return true };
         // What is gone from the store already is forgotten here: no answer will come for it.
         self.a_delete_ended(false);
         // Mail that went another way meanwhile (deleted in its own window, Trash emptied)
@@ -96,10 +99,11 @@ impl MailView {
         if !taken {
             // No answer will come for it: show the mail again instead of hiding it for good.
             tracing::warn!("held delete was not taken by the engine");
-            self.a_delete_ended(true);
+            self.state.show_again(&held.ids);
             self.state.reload();
             self.state.status = Status::Error("Could not delete: Rustle's mail engine is not running".into());
         }
+        taken
     }
 
     /// The engine finished a move or delete, or gave up on one.
@@ -146,17 +150,17 @@ impl MailView {
             return keys;
         }
         keys.add("MailView");
-        // Not with something lying over the mail either (settings, the key list, a dialog).
+        // Not with something lying over the mail either (settings, the key list, a dialog,
+        // a menu). The drafts, outbox and problems lists leave the mail list in use.
         let covered = self.folder_dialog.is_some()
             || self.link_warning.is_some()
             || self.settings_view.is_some()
             || self.event_form.is_some()
             || self.form.is_some()
+            || self.password_dialog.is_some()
             || self.pdf_big.is_some()
-            || self.show_drafts
-            || self.show_outbox
-            || self.keys_open
-            || self.notices_open;
+            || self.menu.is_some()
+            || self.keys_open;
         if self.screen == Screen::Mail && !covered {
             keys.add("MailScreen");
         }

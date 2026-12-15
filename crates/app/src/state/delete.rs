@@ -32,6 +32,11 @@ impl MailState {
         };
     }
 
+    /// The engine did not take the delete of these: they show again.
+    pub fn show_again(&mut self, ids: &[MessageId]) {
+        self.held.retain(|id| !ids.contains(id));
+    }
+
     /// A move or delete ended. Mail whose delete still `waiting` for an undo stays hidden.
     /// Of the rest: after a failure all of it shows again; after a success only what is
     /// still in the store stays hidden (another delete is on its way). What is gone from
@@ -52,7 +57,7 @@ impl MailState {
         if self.confirm_delete.as_ref().is_some_and(|(asked, _)| *asked != self.selection()) {
             info!("delete for good: the selection changed, question dropped");
             let (_, question) = self.confirm_delete.take().unwrap_or_default();
-            if self.status == Status::Error(question) {
+            if self.status == Status::Ok(question) {
                 self.status = Status::Idle;
             }
         }
@@ -75,7 +80,8 @@ impl MailState {
                 (n, g) => format!("Delete {n} messages? {g} of them will be gone for good."),
             };
             info!(count = ids.len(), for_good, "delete for good: asking first");
-            self.status = Status::Error(question.clone());
+            // Not an error: the question is on screen, and nothing went wrong.
+            self.status = Status::Ok(question.clone());
             self.confirm_delete = Some((ids, question));
             return Vec::new();
         }

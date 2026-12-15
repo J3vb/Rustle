@@ -2059,7 +2059,7 @@ mod tests {
         s.select_folder(trash);
         s.select_all();
         assert!(s.delete_selected().is_empty());
-        assert!(matches!(&s.status, Status::Error(m) if m.contains("3 messages for good")), "{:?}", s.status);
+        assert!(matches!(&s.status, Status::Ok(m) if m.contains("3 messages for good")), "{:?}", s.status);
         assert_eq!(s.messages.len(), 3);
         // Changing the selection in between asks again.
         s.select_message(0);
@@ -2545,7 +2545,7 @@ mod tests {
         s.select_message(0);
         let id = s.messages[0].id;
         assert!(s.delete_selected().is_empty(), "first press only asks");
-        assert!(matches!(&s.status, Status::Error(m) if m.contains("for good")));
+        assert!(matches!(&s.status, Status::Ok(m) if m.contains("for good")));
         assert_eq!(s.messages.len(), 1);
         assert_eq!(s.delete_selected(), vec![Command::Delete(vec![id])]);
         assert!(s.messages.is_empty());
@@ -3292,7 +3292,7 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         let mut s = MailState::new(store.clone());
         s.select_message(0);
         assert!(s.delete_selected().is_empty());
-        assert_eq!(s.status, Status::Error("Delete 3 messages for good?".into()));
+        assert_eq!(s.status, Status::Ok("Delete 3 messages for good?".into()));
         assert_eq!(s.delete_selected(), vec![Command::Delete(plan.clone())]);
         assert_eq!(subjects(&s), [("s2", 20), ("s1", 10)]);
         assert_eq!(s.selected_message, Some(0));
