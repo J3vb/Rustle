@@ -1,0 +1,331 @@
+//! Safe links: before a web link from a mail is opened, look for the tricks that
+//! phishing mail uses. The text of the link shows one site and the link goes to another,
+//! the address hides the real site behind an `@`, the site is a bare IP address, or its
+//! name uses letters from other alphabets that look like ours ("pаypal" with a Cyrillic а).
+//!
+//! No network: everything is read from the address and the text the mail shows.
+
+use url::{Host, Url};
+
+/// Something about a link that the user should know before it opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Concern {
+    /// The mail shows this web address, but the link goes to another site.
+    Mismatch { shown: String },
+    /// Text before an `@` in the address, which makes it look like another site.
+    HiddenSite,
+    /// The site is a bare number (IP address) instead of a name.
+    IpAddress,
+    /// The site's name uses letters of other alphabets that can look like ours.
+    LookAlike,
+}
+
+impl Concern {
+    /// One sentence in plain words. `site` is where the link really goes.
+    pub fn explain(&self, site: &str) -> String {
+        match self {
+            Concern::Mismatch { shown } => format!("The mail shows {shown}, but the link goes to {site}."),
+            Concern::HiddenSite => format!("The address hides its real site. It goes to {site}."),
+            Concern::IpAddress => format!("The link goes to a number ({site}) instead of a site name."),
+            Concern::LookAlike => {
+                format!("The site name uses letters that look like normal ones but are not. It is really {site}.")
+            }
+        }
+    }
+}
+
+/// What was found about one link.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LinkCheck {
+    /// The site the link really goes to, as the browser will see it (`xn--` form for
+    /// names in other alphabets). Empty for links that are not web addresses.
+    pub site: String,
+    /// The address to open: always the link itself. A wrapper link (Microsoft Safe Links,
+    /// Google's redirect) is checked by the address it wraps, but still opened through
+    /// the wrapper, so its own check at click time keeps working.
+    pub open: String,
+    pub concerns: Vec<Concern>,
+}
+
+impl LinkCheck {
+    pub fn is_fine(&self) -> bool {
+        self.concerns.is_empty()
+    }
+}
+
+/// Look at a web link before it opens. `shown` are the texts the mail shows for it
+/// (more than one when the same address is linked from several places). Links that are
+/// not `http`/`https` get no concerns here.
+pub fn check(url: &str, shown: &[String]) -> LinkCheck {
+    let open = url.to_string();
+    let Ok(mut parsed) = Url::parse(url.trim()) else { return LinkCheck { open, ..Default::default() } };
+    for _ in 0..3 {
+        match unwrapped(&parsed) {
+            Some(inner) => parsed = inner,
+            None => break,
+        }
+    }
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return LinkCheck { open, ..Default::default() };
+    }
+    let Some(host) = parsed.host() else { return LinkCheck { open, ..Default::default() } };
+    let site = host.to_string().to_ascii_lowercase();
+    let mut concerns = Vec::new();
+    for shown_site in shown.iter().flat_map(|text| shown_sites(text)) {
+        if !same_site(&shown_site, &site)
+            && !concerns.iter().any(|c| matches!(c, Concern::Mismatch { shown } if *shown == shown_site))
+        {
+            concerns.push(Concern::Mismatch { shown: shown_site });
+        }
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        concerns.push(Concern::HiddenSite);
+    }
+    match host {
+        Host::Ipv4(_) | Host::Ipv6(_) => concerns.push(Concern::IpAddress),
+        Host::Domain(name) => {
+            if name.split('.').any(|label| label.starts_with("xn--")) {
+                concerns.push(Concern::LookAlike);
+            }
+        }
+    }
+    LinkCheck { site, open, concerns }
+}
+
+/// The address inside a wrapper link that passes the click on after its own check: Microsoft 365's
+/// Safe Links (`*.safelinks.protection.outlook.com/?url=…`) and Google's
+/// `www.google.com/url?q=…`. `None` for every other link.
+fn unwrapped(url: &Url) -> Option<Url> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    let key = if host.ends_with(".safelinks.protection.outlook.com") {
+        "url"
+    } else if matches!(host.as_str(), "www.google.com" | "google.com") && url.path() == "/url" {
+        "q"
+    } else {
+        return None;
+    };
+    let inner = url.query_pairs().find(|(k, _)| k == key)?.1.into_owned();
+    let inner = Url::parse(&inner).ok()?;
+    matches!(inner.scheme(), "http" | "https").then_some(inner)
+}
+
+/// The address to hand to the system's browser: read as a browser reads it and written
+/// out again, so only a clean `http`/`https` address reaches the shell. `None` for
+/// anything else.
+pub fn clean_web_address(url: &str) -> Option<String> {
+    let parsed = Url::parse(url.trim()).ok()?;
+    (matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some()).then(|| parsed.to_string())
+}
+
+/// Invisible characters (Unicode "format" characters) that can hide inside a link's
+/// text to make "paypal.com" fail to read as an address.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180E}'
+        | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}'
+        | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{E0000}'..='\u{E007F}')
+}
+
+/// Endings that are common enough that a word like "shop.be" is surely a web address
+/// and not a file name like "invoice.pdf" or "README.md". Words with `www.` or
+/// `https://` count whatever their ending.
+const KNOWN_ENDINGS: &[&str] = &[
+    "com", "net", "org", "info", "biz", "io", "co", "app", "dev", "shop", "online", "store", "site", "xyz", "me", "tv",
+    "ai", "eu", "be", "nl", "de", "fr", "uk", "lu", "es", "it", "pt", "at", "ch", "dk", "se", "no", "fi", "pl", "cz",
+    "ie", "us", "ca", "au", "nz", "jp", "cn", "in", "br", "ru", "gov", "edu", "bank", "email", "link", "click",
+];
+
+/// Every site the text of a link shows: each word of it that is a web address.
+pub fn shown_sites(text: &str) -> Vec<String> {
+    let clean: String = text.chars().filter(|c| !is_invisible(*c)).collect();
+    let mut out: Vec<String> = Vec::new();
+    for word in clean.split_whitespace() {
+        if let Some(site) = shown_site(word)
+            && !out.contains(&site)
+        {
+            out.push(site);
+        }
+    }
+    out
+}
+
+/// The site one word of a link's text shows, when it is a web address ("www.bank.be",
+/// "https://bank.be/login", "bank.com"). `None` for ordinary words like "Click".
+pub fn shown_site(text: &str) -> Option<String> {
+    let clean: String = text.chars().filter(|c| !is_invisible(*c)).collect();
+    let t = clean.trim().trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '>']).trim_start_matches(['(', '<']);
+    if t.is_empty() || t.chars().any(char::is_whitespace) || t.contains('@') {
+        return None;
+    }
+    let lower = t.to_lowercase();
+    let has_scheme = lower.starts_with("http://") || lower.starts_with("https://");
+    let full = if has_scheme { t.to_string() } else { format!("https://{t}") };
+    let parsed = Url::parse(&full).ok()?;
+    let host = match parsed.host()? {
+        Host::Domain(d) => d.to_ascii_lowercase(),
+        // "3.50" reads as an IP address too: only an address written out in full counts.
+        Host::Ipv4(ip) => return (has_scheme || lower.starts_with(&ip.to_string())).then(|| ip.to_string()),
+        Host::Ipv6(ip) => return has_scheme.then(|| format!("[{ip}]")),
+    };
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|l| l.is_empty()) {
+        return None;
+    }
+    let ending = labels[labels.len() - 1];
+    let sure = has_scheme || host.starts_with("www.") || KNOWN_ENDINGS.contains(&ending);
+    sure.then_some(host)
+}
+
+/// True when both names belong to the same site: "www.bank.be" and "login.bank.be" do,
+/// "bank.be" and "bank.be.evil.net" do not, and neither do two names on a shared host
+/// where anyone can get one ("good.github.io", "evil.github.io").
+pub fn same_site(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim_end_matches('.').to_ascii_lowercase(), b.trim_end_matches('.').to_ascii_lowercase());
+    a == b || base_name(&a) == base_name(&b)
+}
+
+/// The name a site is registered under, from the public suffix list ("bank.be",
+/// "bank.co.uk", "good.github.io").
+fn base_name(host: &str) -> &str {
+    if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
+        return host;
+    }
+    psl::domain_str(host).unwrap_or(host)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shown(texts: &[&str]) -> Vec<String> {
+        texts.iter().map(|t| t.to_string()).collect()
+    }
+
+    #[test]
+    fn plain_link_with_ordinary_text_is_fine() {
+        let c = check("https://www.bank.be/login", &shown(&["Log in here"]));
+        assert!(c.is_fine());
+        assert_eq!(c.site, "www.bank.be");
+    }
+
+    #[test]
+    fn text_with_the_same_site_is_fine() {
+        for text in ["www.bank.be", "bank.be", "https://bank.be/", "login.bank.be", "HTTPS://WWW.BANK.BE."] {
+            assert!(check("https://secure.bank.be/x?y=1", &shown(&[text])).is_fine(), "{text}");
+        }
+    }
+
+    #[test]
+    fn text_that_shows_another_site_is_a_mismatch() {
+        let c = check("https://bank.be.evil.net/login", &shown(&["www.bank.be"]));
+        assert_eq!(c.concerns, vec![Concern::Mismatch { shown: "www.bank.be".into() }]);
+        assert_eq!(c.site, "bank.be.evil.net");
+        assert_eq!(
+            c.concerns[0].explain(&c.site),
+            "The mail shows www.bank.be, but the link goes to bank.be.evil.net."
+        );
+    }
+
+    #[test]
+    fn mismatch_is_named_once_for_texts_that_repeat() {
+        let c = check("https://evil.net/", &shown(&["paypal.com", "https://paypal.com", "Click"]));
+        assert_eq!(c.concerns, vec![Concern::Mismatch { shown: "paypal.com".into() }]);
+    }
+
+    #[test]
+    fn two_level_country_names_are_kept_apart() {
+        assert!(!same_site("bank.co.uk", "evil.co.uk"));
+        assert!(same_site("www.bank.co.uk", "login.bank.co.uk"));
+        assert!(!same_site("bank.be", "bank.be.evil.net"));
+    }
+
+    #[test]
+    fn words_and_file_names_are_not_web_addresses() {
+        for text in ["Click here", "invoice.pdf", "version 1.2", "3.50", "jan@bank.be", "", "a.b", "report.docx"] {
+            assert_eq!(shown_site(text), None, "{text}");
+        }
+        assert_eq!(shown_site("(www.shop.example)").as_deref(), Some("www.shop.example"));
+        assert_eq!(shown_site("shop.be,").as_deref(), Some("shop.be"));
+    }
+
+    #[test]
+    fn text_before_an_at_sign_hides_the_site() {
+        let c = check("https://www.bank.be@evil.net/login", &[]);
+        assert_eq!(c.site, "evil.net");
+        assert_eq!(c.concerns, vec![Concern::HiddenSite]);
+    }
+
+    #[test]
+    fn bare_ip_addresses_are_named() {
+        assert_eq!(check("http://192.168.10.5/pay", &[]).concerns, vec![Concern::IpAddress]);
+        assert_eq!(check("http://[::1]:8080/", &[]).concerns, vec![Concern::IpAddress]);
+    }
+
+    #[test]
+    fn letters_from_other_alphabets_are_named() {
+        // The "а" is Cyrillic.
+        let c = check("https://pаypal.com/", &shown(&["Pay now"]));
+        assert_eq!(c.concerns, vec![Concern::LookAlike]);
+        assert!(c.site.starts_with("xn--"), "{}", c.site);
+        // And the text that shows the real paypal.com is a mismatch too.
+        let c = check("https://pаypal.com/", &shown(&["paypal.com"]));
+        assert!(c.concerns.contains(&Concern::Mismatch { shown: "paypal.com".into() }));
+    }
+
+    #[test]
+    fn only_clean_web_addresses_go_to_the_browser() {
+        assert_eq!(
+            clean_web_address(" https://Bank.be/a b?c=\"d\" ").as_deref(),
+            Some("https://bank.be/a%20b?c=%22d%22")
+        );
+        for no in ["javascript:alert(1)", "file:///c:/x", "https://", "\\\\host\\share", "ms-settings:", ""] {
+            assert_eq!(clean_web_address(no), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn mail_and_other_links_are_not_checked() {
+        assert!(check("mailto:a@evil.net", &shown(&["bank.be"])).is_fine());
+        assert!(check("not a url", &[]).is_fine());
+        assert!(check("ftp://192.168.0.1/", &[]).is_fine());
+    }
+
+    #[test]
+    fn invisible_characters_do_not_hide_a_mismatch() {
+        for text in ["paypal.com\u{200E}", "www.bank.be \u{200B}", "pay\u{00AD}pal.com", "Log in at paypal.com now"] {
+            let c = check("https://evil.net/", &shown(&[text]));
+            assert!(matches!(c.concerns[..], [Concern::Mismatch { .. }]), "{text:?}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn shared_hosts_are_different_sites() {
+        assert!(!same_site("good.github.io", "evil.github.io"));
+        assert!(!same_site("bank.web.app", "evil.web.app"));
+        assert!(same_site("www.bank.be", "bank.be"));
+        assert_eq!(shown_site("paypal.ai").as_deref(), Some("paypal.ai"));
+    }
+
+    #[test]
+    fn wrapper_links_are_checked_and_opened_by_what_they_wrap() {
+        let wrapped =
+            "https://eur01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fwww.bank.be%2Fx&data=05&reserved=0";
+        let c = check(wrapped, &shown(&["www.bank.be"]));
+        assert!(c.is_fine(), "{c:?}");
+        assert_eq!(c.site, "www.bank.be");
+        assert_eq!(c.open, wrapped, "opened through the wrapper, so its own check still runs");
+        let c = check("https://www.google.com/url?q=https://evil.net/&sa=D", &shown(&["www.bank.be"]));
+        assert_eq!(c.site, "evil.net");
+        assert!(!c.is_fine());
+        let c = check("https://eur01.safelinks.protection.outlook.com/?url=javascript%3Aalert(1)", &[]);
+        assert_eq!(c.site, "eur01.safelinks.protection.outlook.com", "a wrapped non-web address is not unwrapped");
+    }
+
+    #[test]
+    fn file_names_in_link_texts_are_not_sites() {
+        for text in ["README.md", "src/main.rs", "setup.py", "See build.sh for more", "notes.pdf"] {
+            assert!(check("https://github.com/x/y/blob/main/README.md", &shown(&[text])).is_fine(), "{text}");
+        }
+    }
+}
