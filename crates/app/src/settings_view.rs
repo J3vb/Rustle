@@ -10,7 +10,7 @@ use gpui::{
 use crate::input::{Changed, TextInput};
 
 use crate::settings::{
-    BUNDLED_FONTS, LineSpacing, MailLook, SYNC_CHOICES, SYSTEM_FONTS, Settings, TextSize, sync_label,
+    BUNDLED_FONTS, LineSpacing, MailLook, NoticeDetails, SYNC_CHOICES, SYSTEM_FONTS, Settings, TextSize, sync_label,
 };
 use crate::theme::{Theme, scaled};
 
@@ -333,6 +333,15 @@ impl Render for SettingsView {
             chip("look-clean-default".into(), "Clean view", s.mail_look == MailLook::Clean)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.mail_look = MailLook::Clean, cx))),
         ];
+        let details = |id: &str, label: &'static str, choice: NoticeDetails| {
+            chip(id.into(), label, s.notice_details == choice)
+                .on_click(cx.listener(move |t, _, _, cx| t.change(|s| s.notice_details = choice, cx)))
+        };
+        let notice_details = vec![
+            details("notice-details-locked", "Hide when a password is set", NoticeDetails::HideWhenLocked),
+            details("notice-details-show", "Always show", NoticeDetails::Show),
+            details("notice-details-hide", "Always hide", NoticeDetails::Hide),
+        ];
         let mut pictures = vec![
             chip("pictures-ask".into(), "Ask first", s.ask_before_web_pictures)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.ask_before_web_pictures = true, cx))),
@@ -436,6 +445,13 @@ impl Render for SettingsView {
                 "A sender can see that you opened a message when it loads pictures from the web. \
                  Mail in Junk always asks first.",
                 pictures,
+            ),
+            entry(
+                privacy,
+                "Notification details",
+                "Windows keeps notifications and can show them on the lock screen. Hidden details means a \
+                 notification says only \"New mail\" or \"Calendar reminder\", without sender, subject or title.",
+                notice_details,
             ),
         ];
         entries.extend(lock);
