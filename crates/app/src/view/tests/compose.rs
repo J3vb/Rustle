@@ -387,6 +387,12 @@ fn mail_sent_to_an_alias_is_answered_from_it_and_a_draft_remembers_it(cx: &mut T
     cx.simulate_click(close, Modifiers::none());
     let draft = stored_drafts(&view, cx).remove(0);
     assert_eq!(draft.content.from, Some(info.clone()));
+    match &rec.take()[..] {
+        [Command::SaveDraftOnServer { draft, .. }] => {
+            assert_eq!(draft.from, Some(info.clone()), "in the server copy too")
+        }
+        other => panic!("{other:?}"),
+    }
     view.update(cx, |v, cx| v.resume_draft(draft.id, cx));
     cx.run_until_parked();
     cx.simulate_keystrokes("ctrl-enter");

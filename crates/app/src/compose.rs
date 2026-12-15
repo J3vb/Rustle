@@ -23,6 +23,7 @@ use crate::theme::{Theme, scaled};
 
 mod editing;
 mod later;
+mod server_copy;
 mod templates;
 
 actions!(
@@ -81,6 +82,8 @@ pub enum ComposeEvent {
     DraftSaved,
     /// "Own window": write it in a window of its own.
     PopOut,
+    /// Other work for the engine, like keeping the draft in the server's Drafts folder.
+    Engine(Box<Command>),
 }
 
 pub struct ComposeView {
@@ -108,6 +111,9 @@ pub struct ComposeView {
     later: Option<Entity<TextInput>>,
     /// The time it was set to go out, when it was taken back from the outbox to change it.
     scheduled: Option<i64>,
+    /// Marks the draft's copy in the server's Drafts folder, and the account it is kept in.
+    server_token: Option<String>,
+    server_account: Option<AccountId>,
     /// Send was pressed once while the text speaks of a file that isn't attached.
     warned_attachment: bool,
     /// Where address suggestions come from and drafts go; none in some tests.
@@ -175,6 +181,8 @@ impl ComposeView {
         view.body.update(cx, |a, cx| a.set_spans(marks, cx));
         view.draft_id = Some(draft.id);
         view.scheduled = c.send_at;
+        view.server_token = c.server_token.clone();
+        view.server_account = c.server_token.as_ref().map(|_| draft.account);
         for path in &c.files {
             match std::fs::metadata(path) {
                 Ok(meta) if meta.is_file() => view.files.push((path.clone(), meta.len())),
@@ -244,6 +252,8 @@ impl ComposeView {
             warned_attachment: false,
             later: None,
             scheduled: None,
+            server_token: None,
+            server_account: None,
             store: None,
             draft_id: None,
             save_round: 0,
@@ -287,6 +297,7 @@ impl ComposeView {
             marks: t.marks.to_saved(),
             from: self.sender().and_then(Sender::alias_address),
             send_at: self.scheduled,
+            server_token: self.server_token.clone(),
         }
     }
 
@@ -339,8 +350,10 @@ impl ComposeView {
         .detach();
     }
 
-    /// Delete the saved draft: the message was sent or thrown away.
-    pub fn drop_draft(&mut self) {
+    /// Delete the saved draft: the message was sent or thrown away. Gives the
+    /// engine work that removes its copy from the server, if it has one.
+    #[must_use]
+    pub fn drop_draft(&mut self) -> Option<Command> {
         // No late autosave may bring it back.
         self.save_round += 1;
         if let (Some(store), Some(id)) = (&self.store, self.draft_id.take())
@@ -348,6 +361,7 @@ impl ComposeView {
         {
             warn!(error = %e, "could not delete the draft");
         }
+        self.forget_server_copy()
     }
 
     fn field(&self, f: Field) -> &Entity<TextInput> {
@@ -612,8 +626,14 @@ impl ComposeView {
         if !self.suggestions.is_empty() {
             return self.hide_suggestions(cx);
         }
+        self.server_token.get_or_insert_with(rustle_protocol::smtp::draft_token);
         let kept = self.save_draft(cx);
         self.save_round += 1;
+        if kept {
+            for cmd in self.server_copy(cx) {
+                cx.emit(ComposeEvent::Engine(Box::new(cmd)));
+            }
+        }
         cx.emit(ComposeEvent::Close { kept });
     }
 
@@ -627,7 +647,9 @@ impl ComposeView {
             cx.notify();
             return;
         }
-        self.drop_draft();
+        if let Some(cmd) = self.drop_draft() {
+            cx.emit(ComposeEvent::Engine(Box::new(cmd)));
+        }
         cx.emit(ComposeEvent::Discard);
     }
 

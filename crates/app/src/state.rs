@@ -15,6 +15,7 @@ mod marks;
 mod notice;
 mod outbox;
 mod own_replies;
+mod quick;
 mod snooze;
 mod unsubscribe;
 
@@ -125,6 +126,8 @@ pub struct MailState {
     pub body: BodyView,
     /// While set, the list shows search results from all folders instead of one folder.
     pub search: Option<String>,
+    quick: rustle_storage::QuickFilter, // see state/quick.rs
+    list_order: rustle_storage::ListOrder,
     /// Pictures of the open message by their `src` (cid: or web address).
     pub pictures: std::collections::HashMap<String, Picture>,
     /// The pictures that came inside the open message, unpacked once when it was opened.
@@ -251,6 +254,8 @@ impl MailState {
             last_sync: None,
             body: BodyView::Nothing,
             search: None,
+            quick: Default::default(),
+            list_order: Default::default(),
             pictures: std::collections::HashMap::new(),
             sent_pictures: std::collections::HashMap::new(),
             original: None,
@@ -346,10 +351,7 @@ impl MailState {
                 error!(error = %e, "could not load all inboxes");
                 Vec::new()
             }),
-            (None, Some(f)) => self.store.list_messages(f, ask, 0).unwrap_or_else(|e| {
-                error!(error = %e, "could not load messages");
-                Vec::new()
-            }),
+            (None, Some(f)) => self.load_folder(f, ask),
             (None, None) => Vec::new(),
         };
         self.show_messages(found);
@@ -394,11 +396,6 @@ impl MailState {
         if self.selected_message.is_none() {
             self.body = BodyView::Nothing;
         }
-    }
-
-    /// Mail is grouped by conversation in a folder, not in search results.
-    fn grouping(&self) -> bool {
-        self.conversations && self.search.is_none()
     }
 
     /// Turn loaded messages (newest first) into list rows: a conversation is one row,
@@ -459,12 +456,7 @@ impl MailState {
     fn rearrange(&mut self, keep_selected: Option<MessageId>) {
         let mut all: Vec<MessageSummary> = std::mem::take(&mut self.messages);
         all.extend(std::mem::take(&mut self.folded).into_values().flatten());
-        // The same order as the store gave: search results by date and row, a list by date and uid.
-        if self.search.is_some() {
-            all.sort_by_key(|m| std::cmp::Reverse((m.date, m.id.0)));
-        } else {
-            all.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid, m.id.0)));
-        }
+        self.sort_rows(&mut all);
         self.arrange(all);
         self.selected_message = keep_selected.and_then(|id| self.messages.iter().position(|m| m.id == id));
     }
