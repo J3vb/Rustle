@@ -559,7 +559,7 @@ impl MailView {
             Self::follow_main_lock(cx);
         }
         let layout = layout_file.0.as_deref().map(Layout::load).unwrap_or_default();
-        let search = cx.new(|cx| TextInput::new("Search all mail   Ctrl E", 0, cx));
+        let search = cx.new(|cx| TextInput::new("Search all mail   Ctrl E", 0, cx).named("Search all mail"));
         let (quick_text, quick_sub) = quick_filter::text_box(cx);
         let search_sub = cx.subscribe(&search, |this: &mut Self, input, _: &Changed, cx| {
             let query = input.read(cx).text().to_string();
@@ -3594,6 +3594,9 @@ impl Render for MailView {
             window.set_window_title(&window_title(unread));
         }
         let main = div()
+            .id("mail-view")
+            .role(gpui::Role::Application)
+            .aria_label("Rustle")
             .key_context(self.key_context())
             .on_action(cx.listener(Self::answer_delete_yes))
             .on_action(cx.listener(Self::answer_delete_no))
@@ -8149,6 +8152,7 @@ mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
     }
 
+    mod a11y;
     mod accounts;
     mod actions;
     mod autostart;
