@@ -148,14 +148,18 @@ impl MailView {
             PdfView::Failed(e) => format!("No preview: {e}"),
             PdfView::Flagged(_) => unreachable!("shown as a warning above"),
             PdfView::Ready { pages, total } if let Some(which) = pages_shown(pages, *total) => {
-                format!("{which} of {total}. Click a page to see it bigger; open the file to see the rest.")
+                format!(
+                    "{which} of {total}. Click a page to see it bigger; open the file to see the rest.{}",
+                    crate::scan::not_checked_note()
+                )
             }
             PdfView::Ready { total, .. } => {
-                if *total == 1 {
-                    "1 page. Click it to see it bigger.".into()
+                let pages = if *total == 1 {
+                    "1 page. Click it to see it bigger.".to_string()
                 } else {
                     format!("{total} pages. Click a page to see it bigger.")
-                }
+                };
+                pages + crate::scan::not_checked_note()
             }
         };
         let bar = div()

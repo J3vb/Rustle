@@ -69,6 +69,9 @@ pub fn scan(bytes: &[u8], name: &str) -> Verdict {
         }
         other => other,
     };
+    if cfg!(windows) {
+        SCANNER_MISSING.store(matches!(verdict, Verdict::NotScanned(_)), Ordering::Relaxed);
+    }
     match &verdict {
         Verdict::Flagged { by } => warn!(by, bytes = bytes.len(), "attachment flagged as dangerous"),
         // On Windows a check that does not run is a problem worth seeing in the log.
@@ -77,6 +80,16 @@ pub fn scan(bytes: &[u8], name: &str) -> Verdict {
         Verdict::Clean => {}
     }
     verdict
+}
+
+/// Set when the last check on Windows found no virus scanner that answered.
+static SCANNER_MISSING: AtomicBool = AtomicBool::new(false);
+
+/// A note for the screen when files are not being checked, because no virus
+/// scanner answered on this Windows PC (none installed that works with AMSI, or
+/// it is turned off). Empty when the check works.
+pub fn not_checked_note() -> &'static str {
+    if SCANNER_MISSING.load(Ordering::Relaxed) { " Not checked for viruses: no virus scanner answered." } else { "" }
 }
 
 /// Check, and turn a flagged result into an error that says what happened.
@@ -91,10 +104,17 @@ pub fn refuse_if_flagged(bytes: &[u8], name: &str) -> Result<(), Flagged> {
 /// (an attached `.eml`), each file inside it is checked too, because a scanner
 /// may not look inside a mail.
 pub fn refuse_attachment(bytes: &[u8], name: &str) -> Result<(), Flagged> {
+    refuse_nested(bytes, name, 0)
+}
+
+/// How deep mails inside mails are unpacked.
+const MAX_DEPTH: usize = 4;
+
+fn refuse_nested(bytes: &[u8], name: &str, depth: usize) -> Result<(), Flagged> {
     refuse_if_flagged(bytes, name)?;
-    if is_a_mail(bytes, name) {
+    if depth < MAX_DEPTH && is_a_mail(bytes, name) {
         for (inner, part) in rustle_protocol::mime::every_file_part(bytes) {
-            refuse_if_flagged(&part, &inner)?;
+            refuse_nested(&part, &inner, depth + 1)?;
         }
     }
     Ok(())
@@ -109,7 +129,8 @@ fn is_a_mail(bytes: &[u8], name: &str) -> bool {
     if name.to_ascii_lowercase().ends_with(".eml") {
         return true;
     }
-    let head = &bytes[..bytes.len().min(16 * 1024)];
+    // Long Received and signature chains can take many kilobytes.
+    let head = &bytes[..bytes.len().min(1_048_576)];
     let mut known = false;
     for (n, line) in head.split(|b| *b == b'\n').enumerate() {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -253,8 +274,9 @@ pub fn in_time<T: Send + 'static>(
 /// forwarded mails), and the mail as a whole, before the mail is written to disk.
 pub fn refuse_if_any_attachment_flagged(raw: &[u8]) -> Result<(), Flagged> {
     refuse_if_flagged(raw, "mail.eml")?;
+    // A part that is itself a mail (sent as plain bytes) is unpacked too.
     for (name, bytes) in rustle_protocol::mime::every_file_part(raw) {
-        refuse_if_flagged(&bytes, &name)?;
+        refuse_nested(&bytes, &name, 1)?;
     }
     Ok(())
 }
@@ -439,6 +461,31 @@ pub mod tests {
         assert!(!is_a_mail(b"PK\x03\x04 zip data", "a.zip"));
         assert!(!is_a_mail(b"INFO: started\nWARN: slow\n\nrest", "server.log"), "no header every mail has");
         assert!(!is_a_mail(b"From: a@b.c\nno colon here\n\n", "note.txt"));
+    }
+
+    /// Review finding: a mail sent as plain bytes inside a mail was not unpacked
+    /// by Save as .eml, and a long header block hid a mail.
+    #[test]
+    fn mails_inside_mails_are_unpacked() {
+        let inner = format!(
+            "From: c@d.e\r\nSubject: y\r\nContent-Type: application/octet-stream; name=\"tool.exe\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            b64(&eicar())
+        );
+        let outer = format!(
+            "From: a@b.c\r\nSubject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"o\"\r\n\r\n--o\r\nContent-Type: text/plain\r\n\r\nfwd\r\n--o\r\nContent-Type: application/octet-stream; name=\"fwd\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--o--\r\n",
+            b64(inner.as_bytes())
+        );
+        assert!(refuse_if_any_attachment_flagged(outer.as_bytes()).is_err());
+
+        let mut long = String::new();
+        for i in 0..400 {
+            long.push_str(&format!(
+                "Received: from relay{i}.example.net by mx.example.net with ESMTPS id {i:0>40}\r\n"
+            ));
+        }
+        long.push_str(&inner);
+        assert!(long.len() > 16 * 1024);
+        assert!(refuse_attachment(long.as_bytes(), "Re: invoice").is_err());
     }
 
     /// Review finding: a forwarded mail of one base64 part was not unpacked.

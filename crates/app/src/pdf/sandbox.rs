@@ -1,9 +1,10 @@
 //! Windows locks for the PDF helper: it starts with only its two pipe handles, in
 //! a job object (memory cap, no child processes, no clipboard or desktop, killed
 //! with Rustle), and drops itself to low integrity, so it cannot write to the
-//! user's files or send input to other windows. It can still
-//! read what the user can read and open network connections; the helper has no
-//! code that does either, and the mail database is encrypted.
+//! user's files or send input to other windows. Known limit: it can still read
+//! what the user can read and open network connections (an AppContainer would
+//! stop that); it has no code that does either, so only an exploit of the PDF
+//! reader, which is memory-safe Rust, could. The mail database is encrypted.
 
 use std::fs::File;
 use std::os::windows::io::FromRawHandle;
