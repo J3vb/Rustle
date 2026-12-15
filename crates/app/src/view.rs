@@ -182,6 +182,10 @@ enum MenuItem {
     AccountSettings(AccountId),
     /// One place up (-1) or down (+1) in the folder list.
     StepFolder(FolderId, isize),
+    /// Leave the folder out of the folder list (true) or put it back (false).
+    HideFolder(FolderId, bool),
+    /// Show the account's hidden folders for now, or leave them out again.
+    RevealHidden(AccountId),
     StepAccount(AccountId, isize),
     Rules(AccountId, Option<MessageId>), // the account's rules; a new one for this mail's sender
 }
@@ -623,9 +627,9 @@ impl MailView {
         let (state, last_folder, can_save) = match only {
             Some(message) => (MailState::single(store.clone(), message), None, false),
             None => {
-                let (FolderPrefs { collapsed, order, last_folder }, can_save) =
+                let (FolderPrefs { collapsed, order, last_folder, hidden }, can_save) =
                     FolderPrefs::load(&store, layout_file.0.as_deref());
-                (MailState::arranged(store.clone(), collapsed, order), last_folder, can_save)
+                (MailState::arranged(store.clone(), collapsed, order, hidden), last_folder, can_save)
             }
         };
         Self {
@@ -754,7 +758,15 @@ impl MailView {
                         rustle_engine::Event::RelocateFailed { messages, .. } => view.a_delete_ended(messages),
                         _ => {}
                     }
+                    let edited = matches!(event, rustle_engine::Event::FolderEdited { .. })
+                        .then(|| (view.state.hidden.clone(), view.state.selected_folder));
                     view.state.apply_event(&event);
+                    if let Some((hidden, open)) = edited {
+                        if hidden != view.state.hidden {
+                            view.remember_sidebar(cx);
+                        }
+                        view.top_of_list_if_moved(open);
+                    }
                     let cmds = view.state.take_pending();
                     view.send_all(cmds);
                     view.form_sees(&event, cx);
@@ -1458,6 +1470,13 @@ impl MailView {
                 if self.state.can_step_folder(id, 1) {
                     items.push((MenuItem::StepFolder(id, 1), "menu-folder-down", "Move down"));
                 }
+                if self.state.in_hidden_folder(id) {
+                    // The folder it sits in is the one to show again.
+                } else if self.state.is_hidden(id) {
+                    items.push((MenuItem::HideFolder(id, false), "menu-show-folder", "Show in folder list"));
+                } else {
+                    items.push((MenuItem::HideFolder(id, true), "menu-hide-folder", "Hide folder"));
+                }
             }
             MenuAbout::Columns => {
                 let chosen = columns::ALL.into_iter().filter(|c| *c != Column::Subject);
@@ -1474,6 +1493,11 @@ impl MailView {
                 }
                 if self.state.can_step_account(id, 1) {
                     items.push((MenuItem::StepAccount(id, 1), "menu-account-down", "Move down"));
+                }
+                if self.state.reveals_hidden(id) {
+                    items.push((MenuItem::RevealHidden(id), "menu-reveal-hidden", "Leave hidden folders out"));
+                } else if self.state.hidden_count(id) > 0 && !self.state.account_closed(id) {
+                    items.push((MenuItem::RevealHidden(id), "menu-reveal-hidden", "Show hidden folders"));
                 }
             }
         }
@@ -1506,6 +1530,8 @@ impl MailView {
             MenuItem::Rules(account, sender) => self.open_rules(account, sender, cx),
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
             MenuItem::StepAccount(account, by) => self.step_account(account, by, cx),
+            MenuItem::HideFolder(folder, hide) => self.hide_folder(folder, hide, cx),
+            MenuItem::RevealHidden(account) => self.reveal_hidden(account),
             MenuItem::NewFolder(account, parent) => {
                 let parent = parent.and_then(|id| self.state.folder(id)).map(|f| (f.id, f.display_name()));
                 self.ask_folder(FolderAsk::New { account, parent }, cx);
@@ -1570,6 +1596,9 @@ impl MailView {
         let dialog = cx.new(|cx| FolderDialog::new(ask, cx));
         self._folder_dialog_sub = Some(cx.subscribe(&dialog, |this: &mut Self, _, ev: &FolderDialogEvent, cx| {
             if let FolderDialogEvent::Do(command) = ev {
+                if let Command::RenameFolder { folder, .. } | Command::DeleteFolder(folder) = command.as_ref() {
+                    this.state.note_folder_edit(*folder);
+                }
                 this.engine.send(command.as_ref().clone());
             }
             this.close_folder_dialog(cx);

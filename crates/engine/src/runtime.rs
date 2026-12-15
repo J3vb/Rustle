@@ -306,8 +306,9 @@ pub enum Event {
         account: AccountId,
         edit: FolderEdit,
     },
-    /// The server (or a check before it) said no; nothing changed.
+    /// The server (or a check before it) said no; nothing changed. `folder`: the one to rename or delete.
     FolderEditFailed {
+        folder: Option<FolderId>,
         error: String,
     },
     /// `RunRules` is done: how many mails a rule did something with.
@@ -836,21 +837,21 @@ impl Engine {
                     let me = self.clone();
                     busy.spawn(async move {
                         let result = me.pool.create_folder(account, parent, &name).await;
-                        me.after_folder_edit(result.map(|edit| (account, edit, None))).await;
+                        me.after_folder_edit(None, result.map(|edit| (account, edit, None))).await;
                     });
                 }
                 Command::RenameFolder { folder, name } => {
                     let me = self.clone();
                     busy.spawn(async move {
                         let result = me.pool.rename_folder(folder, &name).await;
-                        me.after_folder_edit(result.map(|(account, edit)| (account, edit, None))).await;
+                        me.after_folder_edit(Some(folder), result.map(|(account, edit)| (account, edit, None))).await;
                     });
                 }
                 Command::DeleteFolder(folder) => {
                     let me = self.clone();
                     busy.spawn(async move {
                         let result = me.pool.delete_folder(folder).await;
-                        me.after_folder_edit(result).await;
+                        me.after_folder_edit(Some(folder), result).await;
                     });
                 }
                 Command::SetFlags { message, change } => {
