@@ -29,6 +29,8 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+N | new message |
 | Ctrl+R / Ctrl+Shift+R | reply / reply all |
 | Ctrl+F | forward (attachments go along) |
+| Ctrl+U | view the source of the open mail (while reading) |
+| Ctrl+O | open an .eml mail file |
 | Ctrl+Enter | send (while writing) |
 | Ctrl+B / Ctrl+I / Ctrl+U | bold / italic / underline (while writing): for the marked text, or for what you type next |
 | Ctrl+Shift+L | bullet list on the marked lines, or off again (while writing) |
@@ -46,6 +48,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good (asks first) |
 | A | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
+| B | snooze the selected messages: they come back later (see Snooze). Also the **Snooze** button. |
 | Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Filters: `has:attachment`, `is:unread`, `is:read`, `is:flagged` (or `is:starred`), `after:2026-12-01` and `before:2026-12-31` (also `1-12-2026`). A filter works on its own too: `has:attachment is:unread`. Results come a moment after you stop typing. Enter or ↓ goes to the results at once, Esc clears. |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 | the Mail, Calendar and Contacts screen |
 | Ctrl+, | settings |
@@ -66,13 +69,17 @@ In Trash and Junk, the **Empty** button above the list deletes everything in the
 
 ## Conversations
 
-A mail and its replies are one row in the list. The row shows the newest mail and a number: how many mails it stands for. The arrow in front (or →) opens the conversation so every mail has its own row; ← closes it. Delete, Move, Archive, Flag and Mark read on a closed conversation act on all its mail in that folder; Reply answers the newest. A reply with a new subject starts a new conversation. Search results are never grouped. Prefer one row per mail? Settings, **Message list**.
+A mail and its replies are one row in the list. The row shows the newest mail and a number: how many mails it stands for. The arrow in front (or →) opens the conversation so every mail has its own row; ← closes it. Delete, Move, Archive, Flag and Mark read on a closed conversation act on all its mail in that folder; Reply answers the newest. Your own answers from Sent show inside the conversation too, marked with the folder they live in; they don't move the conversation up, and acting on the whole conversation leaves them in Sent. A reply with a new subject starts a new conversation. Search results are never grouped. Prefer one row per mail? Settings, **Message list**.
 
 ## A mail in its own window
 
 Double-click a mail in the list, or right-click it and pick **Open in its own window**. The mail opens in a window of its own, so you can keep it next to the list, or open a few mails side by side. The window has the same buttons and keys as the reading pane: Reply, Forward, Delete, Archive, Move, Flag. A reply is written in that window.
 
 Esc closes the window. It also closes by itself when its mail is deleted or moved, here or in the main window. Double-click the same mail again and its window comes to the front. On a closed conversation the double-click opens the newest mail. All these windows close together with the main window; a reply you were writing is kept as a draft.
+
+## Writing in its own window
+
+**Own window** at the top of the message you are writing moves it to a window of its own. The main window is free again, so you can read other mail while you write. You can have several of these windows at once. Send, Esc and Discard work there as usual. Closing the window with the X, or closing Rustle, keeps what you wrote as a draft.
 
 ## Writing with bold and lists
 
@@ -127,6 +134,10 @@ A PDF shows its first pages as small pictures under the file names. Click a page
 
 Forgot to attach? When your text says "attached", "bijlage", "pièce jointe" or similar and nothing is attached, the first **Send** stops and says so. Press **Send** again to send it anyway. Words in the quoted mail and in your signature don't count.
 
+## Mail as a file
+
+Right-click a mail and pick **Save as .eml…** to keep it as one file that other mail programs open too. **View source** (or Ctrl+U) shows the mail exactly as it came from the server, in a window you can copy from. To read an `.eml` file, press Ctrl+O or drop the file on Rustle's window: it opens as plain text in its own window, with who sent it, when, its attachments and its text. Nothing in the file is run or loaded from the web, and it is not added to a folder. Esc closes these windows. The mail must have been opened once so Rustle has downloaded it.
+
 ## Original look and clean view
 
 A mail that was made as a web page (most newsletters, order confirmations and invoices) is shown the way its sender made it: its layout, colours, tables and pictures, on a light card under the header. The card scrolls by itself; the subject and the buttons stay at the top.
@@ -146,6 +157,10 @@ Good to know:
 ## Safe links
 
 Before a web link from a mail opens, Rustle looks for the tricks of fake mail. When the link shows one site but goes to another (the text says `www.bank.be`, the link goes to `bank.be.evil.net`), hides its real site behind an `@`, goes to a bare number (an IP address) or uses letters from other alphabets that look like ours, a card asks first. It says where the link really goes. **Don't open** (or Esc) keeps it closed; **Open anyway** opens it in your browser. Ordinary links open at once. Rustle checks this from the mail alone; nothing is sent anywhere.
+
+## Unsubscribe
+
+Mail from a mailing list (a newsletter, a shop) shows a small bar: **Unsubscribe**. A card says what Rustle will do before it does it. When the list allows it, Rustle sends one short request to the list's site and you are done (one-click). Otherwise it sends a short "unsubscribe" mail from your account, or opens the list's own page in your browser. Mail in Junk gets no button: answering spam tells the sender your address is read; delete it or leave it in Junk instead.
 
 ## Pictures from the web
 
@@ -174,6 +189,10 @@ A closed conversation shows the size of all its mails together.
 ## Templates
 
 Text you write often, ready with one click. While writing, press **Templates** at the bottom. Click a template to put its text where the cursor is. To make one: write the text in the mail, type a name next to **Save my text as template** and press it. Only what you typed is saved, not the signature or the quoted mail. The same name saves over the old template. **×** deletes a template (click twice). Templates are kept in the encrypted file on this PC.
+
+## Snooze
+
+Not now, later. Select a mail (or several) and press **Snooze** or B, then pick when it comes back: **Later today**, **Tomorrow** (8:00), **This weekend** (Saturday 8:00) or **Next week** (Monday 8:00). The mail leaves the list and comes back in its folder as unread at that time, with a notice. **Snoozed** at the top shows what is hidden and when it comes back; **Back now** ends it early. Snooze is kept on this PC only: your phone or webmail still shows the mail. A mail that is deleted or moved somewhere else is no longer snoozed.
 
 ## Big folders
 

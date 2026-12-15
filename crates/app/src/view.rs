@@ -45,16 +45,21 @@ use crate::theme::{Theme, scaled};
 
 mod actions;
 mod columns_row;
+mod compose_window;
 mod invite;
 mod keys;
+mod mail_file;
 mod message_row;
 mod outbox;
 mod pdf_big;
 mod quick_filter;
 mod reader;
+pub use reader::{quit_from_anywhere, set_main_window};
 mod reminders;
 mod safe_link;
 mod sidebar;
+mod snooze;
+mod unsubscribe;
 mod web;
 mod window_place;
 mod zoom;
@@ -65,6 +70,8 @@ pub use web::WebMaker;
 actions!(
     rustle,
     [
+        OpenMailFile,
+        ViewSource,
         SyncAll,
         ToggleActivity,
         OpenSettings,
@@ -90,6 +97,7 @@ actions!(
         DeleteMessage,
         ArchiveMessage,
         OpenMoveMenu,
+        OpenSnoozeMenu,
         CloseMenu,
         CopyText,
         FocusSearch,
@@ -134,10 +142,13 @@ enum MenuItem {
     ToggleFlag,
     Archive,
     Spam,
+    Snooze,
     Move,
     Delete,
     OpenWindow,
     CopyText,
+    SaveEml,
+    ViewSource,
     ToggleColumn(Column),
     MarkFolderRead(FolderId),
     NewFolder(AccountId, Option<FolderId>),
@@ -197,6 +208,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl--", ZoomOut, ctx),
         KeyBinding::new("ctrl-0", ZoomReset, ctx),
         KeyBinding::new("ctrl-n", NewMessage, ctx),
+        KeyBinding::new("ctrl-o", OpenMailFile, ctx),
+        KeyBinding::new("ctrl-u", ViewSource, ctx),
         KeyBinding::new("ctrl-r", Reply, ctx),
         KeyBinding::new("ctrl-shift-r", ReplyAll, ctx),
         KeyBinding::new("ctrl-f", Forward, ctx),
@@ -204,6 +217,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-d", DeleteMessage, letters),
         KeyBinding::new("a", ArchiveMessage, letters),
         KeyBinding::new("m", OpenMoveMenu, letters),
+        KeyBinding::new("b", OpenSnoozeMenu, letters),
         KeyBinding::new("escape", CloseMenu, letters),
         KeyBinding::new("ctrl-c", CopyText, letters),
         KeyBinding::new("ctrl-e", FocusSearch, ctx),
@@ -355,6 +369,8 @@ pub struct MailView {
     _form_sub: Option<Subscription>,
     compose: Option<Entity<ComposeView>>,
     _compose_sub: Option<Subscription>,
+    /// Messages written in windows of their own.
+    popped: Vec<compose_window::Popped>,
     move_menu: bool,
     /// How much of the row of buttons above a mail fits in the reading pane.
     action_shape: actions::Shape,
@@ -365,6 +381,12 @@ pub struct MailView {
     action_tip: Option<&'static str>,
     /// The rest of the mouse on a button that ends with its tip. Dropping it ends the wait.
     action_tip_wait: Option<gpui::Task<()>>,
+    /// The Snooze button's list of return times is open.
+    snooze_menu: bool,
+    /// Snoozed mail and when each comes back (Unix seconds), soonest first.
+    snoozed: Vec<(MessageSummary, i64)>,
+    /// The reading pane shows the snoozed mail.
+    show_snoozed: bool,
     /// The next page of the list is asked for and not shown yet.
     more_scheduled: bool,
     /// Messages started and not sent, newest first.
@@ -404,6 +426,14 @@ pub struct MailView {
     /// The words box of the quick filter bar.
     quick_text: Entity<TextInput>,
     _quick_sub: Subscription,
+    _quit_sub: Subscription,
+    /// Quit was asked for while a web view was still being made: the app stops right after.
+    quit_wanted: bool,
+    /// The window the web view sits in, for closing it once the web view is there.
+    web_window: Option<gpui::AnyWindowHandle>,
+    /// The app was told to stop from here (tests look at this).
+    #[cfg(test)]
+    pub(crate) has_quit: bool,
     /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
     search_round: u64,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
@@ -436,6 +466,8 @@ pub struct MailView {
     /// Tests: web links land here instead of in the browser.
     #[cfg(test)]
     opened_links: Option<Vec<String>>,
+    /// The Unsubscribe card: for which mail, and how.
+    unsubscribe_ask: Option<(MessageId, unsubscribe::Way)>,
     _folder_dialog_sub: Option<Subscription>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
@@ -457,8 +489,12 @@ pub struct MailView {
     reader: bool,
     /// The one-mail windows that are open. The main window passes engine events on to them.
     readers: Vec<(MessageId, gpui::WindowHandle<MailView>)>,
+    /// Windows that show a mail's source or an opened mail file.
+    text_windows: Vec<gpui::WindowHandle<mail_file::TextWindow>>,
     /// In a one-mail window: the main window, to tell it when the mail was deleted or moved here.
     main: Option<gpui::WeakEntity<MailView>>,
+    /// This one-mail window has told the main window that its mail is gone.
+    told_main: bool,
     /// Makes the web view that shows HTML mail in its original look. `None`: clean view only.
     web_maker: Option<WebMaker>,
     web: web::Web,
@@ -497,6 +533,11 @@ impl MailView {
             let query = input.read(cx).text().to_string();
             this.move_menu = false;
             this.search_typed(query, cx);
+        });
+        // Ctrl+Q and the restart after an update do not ask the windows whether they may close.
+        let quit_sub = cx.on_app_quit(|this: &mut Self, cx| {
+            this.before_quit(cx);
+            async {}
         });
         let calendar = cx.new(|cx| CalendarView::new(store.clone(), cx));
         let calendar_sub = cx
@@ -538,12 +579,16 @@ impl MailView {
             _form_sub: None,
             compose: None,
             _compose_sub: None,
+            popped: Vec::new(),
             move_menu: false,
             action_shape: actions::Shape::default(),
             action_row: Vec::new(),
             action_hover: None,
             action_tip: None,
             action_tip_wait: None,
+            snooze_menu: false,
+            snoozed: store.snoozed().unwrap_or_default(),
+            show_snoozed: false,
             more_scheduled: false,
             drafts: store.list_drafts().unwrap_or_default(),
             show_drafts: false,
@@ -566,6 +611,11 @@ impl MailView {
             _search_sub: search_sub,
             quick_text,
             _quick_sub: quick_sub,
+            _quit_sub: quit_sub,
+            quit_wanted: false,
+            web_window: None,
+            #[cfg(test)]
+            has_quit: false,
             search_round: 0,
             pending_focus: None,
             screen: Screen::Mail,
@@ -589,6 +639,7 @@ impl MailView {
             link_warning: None,
             #[cfg(test)]
             opened_links: Some(Vec::new()),
+            unsubscribe_ask: None,
             _folder_dialog_sub: None,
             security: None,
             password_dialog: None,
@@ -601,7 +652,9 @@ impl MailView {
             invite_shown: RefCell::new(None),
             reader: only.is_some(),
             readers: Vec::new(),
+            text_windows: Vec::new(),
             main: None,
+            told_main: false,
             web_maker: None,
             web: web::Web::default(),
             web_shows: None,
@@ -661,7 +714,11 @@ impl MailView {
             loop {
                 cx.background_executor().timer(wait).await;
                 wait = REMINDER_CHECK;
-                if this.update(cx, |view, cx| view.reminder_beat(cx)).is_err() {
+                let beat = this.update(cx, |view, cx| {
+                    view.reminder_beat(cx);
+                    view.wake_snoozed(cx);
+                });
+                if beat.is_err() {
                     break;
                 }
             }
@@ -895,7 +952,7 @@ impl MailView {
 
     /// Go on writing a saved draft.
     fn resume_draft(&mut self, id: DraftId, cx: &mut Context<Self>) {
-        if self.compose.is_some() {
+        if self.compose.is_some() || self.raise_popped(id, cx) {
             return;
         }
         let Some(draft) = self.drafts.iter().find(|d| d.id == id).cloned() else { return };
@@ -913,6 +970,11 @@ impl MailView {
 
     /// The × on a draft: the first click asks, the second deletes.
     fn delete_draft(&mut self, id: DraftId, cx: &mut Context<Self>) {
+        if self.raise_popped(id, cx) {
+            // It is being written in its own window: Discard is there.
+            self.state.status = Status::Error("That draft is open in its own window. Discard it there.".into());
+            return;
+        }
         if self.confirm_draft_delete != Some(id) {
             self.confirm_draft_delete = Some(id);
             cx.notify();
@@ -926,20 +988,14 @@ impl MailView {
     }
 
     fn show_compose(&mut self, view: Entity<ComposeView>, cx: &mut Context<Self>) {
-        self._compose_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &ComposeEvent, cx| match ev {
-            ComposeEvent::Send(cmd) => this.engine.send((**cmd).clone()),
-            ComposeEvent::Close { kept } => {
-                if *kept {
-                    this.state.status =
-                        Status::Ok("Kept as a draft. The Drafts button at the top opens it again.".into());
-                }
-                this.close_compose(cx);
-            }
-            ComposeEvent::Discard => this.close_compose(cx),
-            ComposeEvent::DraftSaved => this.refresh_drafts(cx),
-        }));
+        self._compose_sub =
+            Some(cx.subscribe(&view, |this: &mut Self, from, ev: &ComposeEvent, cx| this.compose_event(&from, ev, cx)));
         let line_px = self.settings.line_spacing.line_px();
         view.update(cx, |v, cx| v.set_line_px(line_px, cx));
+        if self.reader {
+            // A one-mail window is a window of its own already.
+            view.update(cx, |v, cx| v.set_popped(cx));
+        }
         self.pending_focus = Some(view.read(cx).first_field(cx));
         self.compose = Some(view);
         cx.notify();
@@ -1026,6 +1082,7 @@ impl MailView {
             let line_px = new.line_spacing.line_px();
             compose.update(cx, |v, cx| v.set_line_px(line_px, cx));
         }
+        self.popped_take_settings(&new, cx);
         let cmds = self.state.set_ask_before_web_pictures(new.ask_before_web_pictures);
         self.send_all(cmds);
         self.state.set_conversations(new.conversations);
@@ -1176,15 +1233,20 @@ impl MailView {
 
     fn compose_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
         use rustle_engine::Event;
-        let Some(view) = self.compose.clone() else { return };
-        if !view.read(cx).busy {
-            return;
+        if matches!(event, Event::SendQueued { .. } | Event::SendFailed { kept: rustle_engine::Kept::No, .. }) {
+            compose_window::set_sending(false, cx);
         }
+        // The one that was sent: in the main window, or in a window of its own.
+        let Some(view) =
+            self.compose.iter().chain(self.popped.iter().map(|p| &p.compose)).find(|c| c.read(cx).busy).cloned()
+        else {
+            return;
+        };
         match event {
             Event::SendQueued { .. } => {
                 // It is in the outbox now and goes out from there; the draft has done its job.
                 view.update(cx, |v, _| v.drop_draft());
-                self.close_compose(cx);
+                self.close_compose_of(&view, cx);
             }
             // It did not pass the checks: the screen stays open to put it right.
             Event::SendFailed { error, kept: rustle_engine::Kept::No, .. } => {
@@ -1300,6 +1362,7 @@ impl MailView {
     fn open_move_menu(&mut self, _: &OpenMoveMenu, _: &mut Window, cx: &mut Context<Self>) {
         if self.state.selection_len() > 0 {
             self.move_menu = !self.move_menu;
+            self.snooze_menu = false;
             cx.notify();
         }
     }
@@ -1334,6 +1397,8 @@ impl MailView {
                     if !self.reader {
                         items.push((MenuItem::OpenWindow, "menu-open-window", "Open in its own window"));
                     }
+                    items.push((MenuItem::SaveEml, "menu-save-eml", "Save as .eml…"));
+                    items.push((MenuItem::ViewSource, "menu-view-source", "View source"));
                 }
                 let all_read = self.state.selection_all(|m| m.flags.seen);
                 let all_flagged = self.state.selection_all(|m| m.flags.flagged);
@@ -1350,6 +1415,7 @@ impl MailView {
                     Some(SpamAction::NotSpam(_)) => items.push((MenuItem::Spam, "menu-spam", "Not spam")),
                     None => {}
                 }
+                items.push((MenuItem::Snooze, "menu-snooze", "Snooze…"));
                 items.push((MenuItem::Move, "menu-move", "Move to…"));
                 items.push((MenuItem::Delete, "menu-delete", "Delete"));
             }
@@ -1402,10 +1468,16 @@ impl MailView {
             MenuItem::ToggleFlag => self.toggle_flag(&ToggleFlag, window, cx),
             MenuItem::Archive => self.archive_message(&ArchiveMessage, window, cx),
             MenuItem::Spam => self.toggle_spam(cx),
+            MenuItem::Snooze => self.snooze_menu = true,
             MenuItem::Move => self.move_menu = true,
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
             MenuItem::OpenWindow => self.pop_out_selected(cx),
             MenuItem::CopyText => self.copy_text(&CopyText, window, cx),
+            MenuItem::SaveEml | MenuItem::ViewSource => {
+                if let Some(id) = self.state.selected().map(|m| m.id).filter(|_| self.state.selection_len() == 1) {
+                    if item == MenuItem::SaveEml { self.save_eml(id, cx) } else { self.view_source_of(id, cx) }
+                }
+            }
             MenuItem::ToggleColumn(column) => self.toggle_column(column),
             MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
@@ -1560,13 +1632,16 @@ impl MailView {
     fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
         if self.link_warning.is_some() {
             self.close_link_warning(false, cx);
+        } else if self.unsubscribe_ask.is_some() {
+            self.close_unsubscribe(false, cx);
         } else if self.keys_open {
             self.keys_open = false;
             cx.notify();
         } else if self.menu.take().is_some() {
             cx.notify();
-        } else if self.move_menu {
+        } else if self.move_menu || self.snooze_menu {
             self.move_menu = false;
+            self.snooze_menu = false;
             cx.notify();
         } else if self.text_sel.take().is_some() {
             cx.notify();
@@ -2043,6 +2118,7 @@ impl MailView {
                         .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::New, cx))),
                 )
             })
+            .children(self.snoozed_button(cx))
             .when(!self.drafts.is_empty(), |d| {
                 d.child(
                     hint_button("drafts-button", "Drafts", "")
@@ -2203,11 +2279,10 @@ impl MailView {
                                         },
                                         ids,
                                     };
-                                    let folder = this
-                                        .state
-                                        .search
-                                        .as_ref()
-                                        .and_then(|_| this.state.folder(m.folder_id))
+                                    // Search results and sent answers in a conversation say where they live.
+                                    let folder = (this.state.search.is_some() || this.state.lives_elsewhere(m))
+                                        .then(|| this.state.folder(m.folder_id))
+                                        .flatten()
                                         .map(|f| f.display_name());
                                     let thread = this.state.thread_row(ix);
                                     let arrow = matches!(thread, ThreadRow::Lead { .. }).then(|| {
@@ -2265,6 +2340,7 @@ impl MailView {
             Some(c) => div().flex().flex_col().flex_1().min_w_0().h_full().child(c.clone()).into_any_element(),
             None if self.show_drafts => self.render_drafts(cx).into_any_element(),
             None if self.show_outbox => self.render_outbox(cx).into_any_element(),
+            None if self.show_snoozed => self.render_snoozed(cx).into_any_element(),
             None => self.render_message_pane(cx).into_any_element(),
         }
     }
@@ -2374,6 +2450,7 @@ impl MailView {
                 )
                 .child(self.render_actions("selection-actions", cx))
                 .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
+                .when(self.snooze_menu, |d| d.child(self.render_snooze_menu(cx)))
                 .child(
                     div()
                         .text_xs()
@@ -2462,6 +2539,7 @@ impl MailView {
             )
             .child(self.render_actions("message-actions", cx))
             .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
+            .when(self.snooze_menu, |d| d.child(self.render_snooze_menu(cx)))
             .children(self.render_thread_note(cx))
             .child(self.render_body(m.id, cx));
         if !self.shows_page(m.id) {
@@ -2718,6 +2796,7 @@ impl MailView {
                     }),
             );
         }
+        col = col.children(self.render_unsubscribe_bar(id, body, cx));
         col = col.children(self.render_look_switch(id, cx));
         if self.shows_page(id) {
             // The web view draws the mail itself, under this.
@@ -3037,24 +3116,6 @@ impl MailView {
         }
     }
 
-    fn open_web_link(&mut self, url: &str, cx: &mut Context<Self>) {
-        let Some(url) = rustle_protocol::safelink::clean_web_address(url) else {
-            tracing::info!("a web link that is no clean address was not opened");
-            return;
-        };
-        let url = url.as_str();
-        tracing::info!("web link opened in browser");
-        #[cfg(test)]
-        if let Some(opened) = &mut self.opened_links {
-            opened.push(url.to_string());
-            return;
-        }
-        if let Err(e) = open::that_detached(url) {
-            self.state.status = Status::Error(format!("Could not open the link: {e}"));
-            cx.notify();
-        }
-    }
-
     fn render_activity(&self) -> impl IntoElement {
         let entries = self.logs.snapshot();
         let start = entries.len().saturating_sub(ACTIVITY_ROWS);
@@ -3111,13 +3172,21 @@ impl MailView {
                 self.send_all(cmds);
             }
             crate::state::Update::Ready { path, .. } => {
-                if self.compose.as_ref().is_some_and(|c| c.read(cx).is_edited(cx)) {
+                if self.compose.iter().chain(self.popped.iter().map(|p| &p.compose)).any(|c| {
+                    let c = c.read(cx);
+                    c.busy || c.is_edited(cx)
+                }) {
                     self.state.status = Status::Error("Send or discard your message first, then restart.".into());
                 } else if cfg!(test) {
                     tracing::info!("update install skipped in tests");
                 } else {
                     match crate::installer::install_and_restart(&path) {
-                        Ok(()) => cx.quit(),
+                        // The new version is starting: stop at once, without waiting for
+                        // a web view that is being made (two Rustles would run side by side).
+                        Ok(()) => {
+                            self.before_quit(cx);
+                            cx.quit();
+                        }
                         Err(e) => {
                             tracing::error!(error = %e, "update install failed");
                             self.state.status = Status::Error(format!("Update: {e}"));
@@ -3520,6 +3589,7 @@ impl Render for MailView {
             .on_action(cx.listener(Self::delete_message))
             .on_action(cx.listener(Self::archive_message))
             .on_action(cx.listener(Self::open_move_menu))
+            .on_action(cx.listener(Self::open_snooze_menu))
             .on_action(cx.listener(Self::close_menu))
             .on_action(cx.listener(Self::copy_text))
             .on_action(cx.listener(Self::focus_search))
@@ -3527,6 +3597,8 @@ impl Render for MailView {
             .on_action(cx.listener(Self::show_mail))
             .on_action(cx.listener(Self::show_calendar))
             .on_action(cx.listener(Self::show_contacts))
+            .on_action(cx.listener(Self::view_source))
+            .on_action(cx.listener(Self::pick_mail_file))
             .on_drag_move(cx.listener(Self::on_resize))
             .flex()
             .flex_col()
@@ -3560,6 +3632,12 @@ impl Render for MailView {
             .font_family(self.font_family())
             .text_color(Theme::text())
             .child(main)
+            // A mail file dropped on the window opens; other files only count in a message being written.
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                if this.compose.is_none() {
+                    this.open_mail_files(paths.paths().to_vec(), cx);
+                }
+            }))
             .children(self.render_pdf_big(f32::from(window.viewport_size().width), cx))
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
             .when(self.keys_open, |d| d.child(self.render_key_list(cx)))
@@ -3637,6 +3715,7 @@ impl Render for MailView {
                 )
             })
             .children(self.render_link_warning(cx))
+            .children(self.render_unsubscribe_card(cx))
             .into_any_element()
     }
 }
@@ -8130,75 +8209,6 @@ mod tests {
         rec.take().into_iter().filter(|c| matches!(c, Command::FetchImages { .. })).collect()
     }
 
-    /// Review finding: web pictures loaded by themselves, which tells the sender the mail was opened.
-    #[gpui::test]
-    fn web_pictures_wait_for_a_click_and_a_sender_can_be_trusted(cx: &mut TestAppContext) {
-        let store = store_with_mail();
-        let (view, rec, cx) = open_with(cx, store.clone());
-        let (first, second) = view.read_with(cx, |v, _| (v.state.messages[0].id, v.state.messages[1].id));
-        store.save_body(first, RAW_WITH_WEB_PICTURE).unwrap();
-        store.save_body(second, RAW_WITH_WEB_PICTURE).unwrap();
-        let banner =
-            |id| vec![Command::FetchImages { message: id, urls: vec!["https://img.example.be/banner.png".into()] }];
-
-        let row = center(cx, "message-0");
-        cx.simulate_click(row, Modifiers::none());
-        assert!(fetches(&rec).is_empty(), "nothing is asked from the web");
-        assert!(cx.debug_bounds("pictures-bar").is_some());
-        let show = center(cx, "show-pictures");
-        cx.simulate_click(show, Modifiers::none());
-        assert_eq!(fetches(&rec), banner(first));
-        assert!(cx.debug_bounds("pictures-bar").is_none());
-
-        // The next mail of the same sender asks again, until the sender is trusted.
-        let row = center(cx, "message-1");
-        cx.simulate_click(row, Modifiers::none());
-        assert!(fetches(&rec).is_empty());
-        let always = center(cx, "always-show-pictures");
-        cx.simulate_click(always, Modifiers::none());
-        assert_eq!(fetches(&rec), banner(second));
-        assert!(cx.debug_bounds("pictures-bar").is_none());
-        assert!(store.pictures_allowed_from("anna@example.be").unwrap());
-
-        // Settings can forget the trusted senders again.
-        open_settings_dialog(&view, cx);
-        pick(cx, "pictures-forget");
-        assert!(cx.debug_bounds("pictures-forget").is_none());
-        assert_eq!(store.picture_sender_count().unwrap(), 0);
-    }
-
-    #[gpui::test]
-    fn the_setting_always_show_loads_web_pictures_without_asking_and_is_saved(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let file = SettingsFile(Some(dir.path().join("settings.json")));
-        let store = store_with_mail();
-        let (view, rec, cx) = open_with(cx, store.clone());
-        view.update(cx, |v, cx| v.use_settings(file.clone(), cx));
-        let first = view.read_with(cx, |v, _| v.state.messages[0].id);
-        store.save_body(first, RAW_WITH_WEB_PICTURE).unwrap();
-        let row = center(cx, "message-0");
-        cx.simulate_click(row, Modifiers::none());
-        assert!(fetches(&rec).is_empty());
-        assert!(cx.debug_bounds("pictures-forget").is_none(), "no trusted senders, nothing to forget");
-
-        // Choosing "Always show" loads the pictures of the open mail right away.
-        open_settings_dialog(&view, cx);
-        pick(cx, "pictures-always");
-        assert_eq!(fetches(&rec).len(), 1);
-        assert!(!file.load().ask_before_web_pictures);
-        cx.simulate_keystrokes("escape");
-        assert!(cx.debug_bounds("pictures-bar").is_none());
-
-        // The saved choice is used at the next start.
-        let again = MailState::new(store.clone());
-        assert!(again.ask_before_web_pictures, "a fresh state asks first");
-        view.update(cx, |v, cx| {
-            v.state.ask_before_web_pictures = true;
-            v.use_settings(file.clone(), cx);
-        });
-        view.read_with(cx, |v, _| assert!(!v.state.ask_before_web_pictures));
-    }
-
     /// Review finding: an attachment could only be saved to Downloads and was opened at once.
     #[gpui::test]
     fn save_as_writes_the_attachment_where_the_user_chose_and_does_not_open_it(cx: &mut TestAppContext) {
@@ -8439,11 +8449,16 @@ mod tests {
     mod calendar_address;
     mod columns;
     mod compose;
+    mod compose_window;
+    mod mail_file;
     mod notice_privacy;
     mod pdf;
     mod quick_filter;
     mod safe_link;
+    mod snooze;
     mod templates;
+    mod unsubscribe;
     mod web;
+    mod web_pictures;
     mod window_place;
 }

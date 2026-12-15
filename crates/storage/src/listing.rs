@@ -88,7 +88,7 @@ impl Store {
         let mut sql = String::from(
             "SELECT id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header,
                     has_attachments, thread
-             FROM messages WHERE folder_id = ?",
+             FROM messages WHERE folder_id = ? AND id NOT IN (SELECT message_id FROM snoozed)",
         );
         let mut args: Vec<Value> = vec![Value::Integer(folder.0)];
         if filter.unread {

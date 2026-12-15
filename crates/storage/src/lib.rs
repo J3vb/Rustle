@@ -15,6 +15,7 @@ mod outbox;
 pub mod paths;
 mod reminders;
 mod search;
+mod snooze;
 mod templates;
 mod threads;
 pub mod vault;
@@ -490,30 +491,7 @@ impl Store {
     pub fn message_summary(&self, id: MessageId) -> Result<Option<MessageSummary>> {
         let found = self
             .conn()
-            .query_row(
-                "SELECT id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header,
-                        has_attachments, thread, folder_id
-                 FROM messages WHERE id = ?1",
-                [id.0],
-                |r| {
-                    let from_email: Option<String> = r.get(4)?;
-                    let to_json: String = r.get(5)?;
-                    Ok(MessageSummary {
-                        id: MessageId(r.get(0)?),
-                        folder_id: FolderId(r.get(12)?),
-                        uid: r.get::<_, i64>(1)? as u32,
-                        subject: r.get(2)?,
-                        from: from_email.map(|email| Address { name: r.get(3).ok().flatten(), email }),
-                        to: serde_json::from_str(&to_json).unwrap_or_default(),
-                        date: r.get(6)?,
-                        flags: Flags::from_bits(r.get(7)?),
-                        size: r.get::<_, i64>(8)? as u32,
-                        message_id_header: r.get(9)?,
-                        has_attachments: r.get(10)?,
-                        thread: r.get(11)?,
-                    })
-                },
-            )
+            .query_row(&format!("SELECT {SUMMARY_COLUMNS} FROM messages WHERE id = ?1"), [id.0], summary_row)
             .optional()?;
         Ok(found)
     }
@@ -662,6 +640,12 @@ impl Store {
             params![url, mime, data],
         )?;
         Ok(())
+    }
+
+    /// Forget pictures downloaded before `before` (Unix seconds), so the cache does not
+    /// grow forever. A mail opened later downloads its pictures again. Returns how many.
+    pub fn web_images_forget_before(&self, before: i64) -> Result<usize> {
+        Ok(self.conn().execute("DELETE FROM web_images WHERE fetched_at < ?1", params![before])?)
     }
 
     /// A stored picture as (mime type, bytes). Bytes are empty for one that is not shown.
@@ -838,6 +822,30 @@ pub fn sort_as_tree(folders: &mut [Folder]) {
             .collect()
     };
     folders.sort_by_cached_key(key);
+}
+
+/// The columns `summary_row` reads, in its order.
+pub(crate) const SUMMARY_COLUMNS: &str = "id, uid, subject, from_name, from_email, to_json, date, flags, size, \
+     message_id_header, has_attachments, thread, folder_id";
+
+/// A message as a list row shows it, from the columns of `SUMMARY_COLUMNS`.
+pub(crate) fn summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummary> {
+    let from_email: Option<String> = r.get(4)?;
+    let to_json: String = r.get(5)?;
+    Ok(MessageSummary {
+        id: MessageId(r.get(0)?),
+        folder_id: FolderId(r.get(12)?),
+        uid: r.get::<_, i64>(1)? as u32,
+        subject: r.get(2)?,
+        from: from_email.map(|email| Address { name: r.get(3).ok().flatten(), email }),
+        to: serde_json::from_str(&to_json).unwrap_or_default(),
+        date: r.get(6)?,
+        flags: Flags::from_bits(r.get(7)?),
+        size: r.get::<_, i64>(8)? as u32,
+        message_id_header: r.get(9)?,
+        has_attachments: r.get(10)?,
+        thread: r.get(11)?,
+    })
 }
 
 /// Folders with their unread and total counts. Answered from the
