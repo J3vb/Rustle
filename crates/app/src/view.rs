@@ -48,6 +48,7 @@ mod keys;
 mod outbox;
 mod reader;
 mod reminders;
+mod safe_link;
 mod sidebar;
 mod web;
 mod window_place;
@@ -406,6 +407,11 @@ pub struct MailView {
     /// How big the open mail is drawn (Ctrl and + / -).
     zoom: zoom::MailZoom,
     folder_dialog: Option<Entity<FolderDialog>>,
+    /// A web link held back by the safe-links check, waiting for the user's choice.
+    link_warning: Option<safe_link::LinkWarning>,
+    /// Tests: web links land here instead of in the browser.
+    #[cfg(test)]
+    opened_links: Option<Vec<String>>,
     _folder_dialog_sub: Option<Subscription>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
@@ -550,6 +556,9 @@ impl MailView {
             keys_open: false,
             zoom: zoom::MailZoom::default(),
             folder_dialog: None,
+            link_warning: None,
+            #[cfg(test)]
+            opened_links: Some(Vec::new()),
             _folder_dialog_sub: None,
             security: None,
             password_dialog: None,
@@ -1472,7 +1481,9 @@ impl MailView {
     }
 
     fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
-        if self.keys_open {
+        if self.link_warning.is_some() {
+            self.close_link_warning(false, cx);
+        } else if self.keys_open {
             self.keys_open = false;
             cx.notify();
         } else if self.menu.take().is_some() {
@@ -2919,12 +2930,28 @@ impl MailView {
             let address = rest.split('?').next().unwrap_or("").to_string();
             tracing::info!("mail link opened in compose");
             self.start_compose_to(ComposeKind::New, Some(address), cx);
-        } else if let Some(clean) = web_link(url) {
-            tracing::info!("web link opened in browser");
-            if let Err(e) = open::that_detached(clean) {
-                self.state.status = Status::Error(format!("Could not open the link: {e}"));
-                cx.notify();
-            }
+        } else if (lower.starts_with("https://") || lower.starts_with("http://"))
+            && let Some(open) = self.checked_link(url, cx)
+        {
+            self.open_web_link(&open, cx);
+        }
+    }
+
+    fn open_web_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        let Some(url) = rustle_protocol::safelink::clean_web_address(url) else {
+            tracing::info!("a web link that is no clean address was not opened");
+            return;
+        };
+        let url = url.as_str();
+        tracing::info!("web link opened in browser");
+        #[cfg(test)]
+        if let Some(opened) = &mut self.opened_links {
+            opened.push(url.to_string());
+            return;
+        }
+        if let Err(e) = open::that_detached(url) {
+            self.state.status = Status::Error(format!("Could not open the link: {e}"));
+            cx.notify();
         }
     }
 
@@ -3360,11 +3387,6 @@ fn is_pdf(att: &AttachmentInfo) -> bool {
 
 /// A link from a mail as a clean http(s) address, or None. Only what the URL
 /// parser wrote goes to the shell (spaces and quotes encoded), never the mail's raw text.
-fn web_link(raw: &str) -> Option<String> {
-    let parsed = url::Url::parse(raw.trim()).ok()?;
-    (matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some()).then(|| parsed.to_string())
-}
-
 fn image_format(mime: &str) -> Option<gpui::ImageFormat> {
     use gpui::ImageFormat::*;
     Some(match mime {
@@ -3604,6 +3626,7 @@ impl Render for MailView {
                         .child(form),
                 )
             })
+            .children(self.render_link_warning(cx))
             .into_any_element()
     }
 }
@@ -5350,14 +5373,17 @@ mod tests {
     #[test]
     fn only_clean_web_links_are_opened() {
         assert_eq!(
-            web_link(" https://example.org/a b?q=\"x\" ").as_deref(),
+            rustle_protocol::safelink::clean_web_address(" https://example.org/a b?q=\"x\" ").as_deref(),
             Some("https://example.org/a%20b?q=%22x%22")
         );
-        assert_eq!(web_link("HTTP://Example.org").as_deref(), Some("http://example.org/"));
+        assert_eq!(
+            rustle_protocol::safelink::clean_web_address("HTTP://Example.org").as_deref(),
+            Some("http://example.org/")
+        );
         for bad in
             ["javascript:alert(1)", "file:///C:/x.exe", "https://", "ms-settings:", "\\\\host\\share", "not a link"]
         {
-            assert_eq!(web_link(bad), None, "{bad}");
+            assert_eq!(rustle_protocol::safelink::clean_web_address(bad), None, "{bad}");
         }
     }
 
@@ -8401,6 +8427,7 @@ mod tests {
 
     mod actions;
     mod notice_privacy;
+    mod safe_link;
     mod templates;
     mod web;
     mod window_place;

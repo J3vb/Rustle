@@ -133,6 +133,10 @@ Good to know:
 - While a menu or a window like Settings is open, the card is empty for that moment.
 - The original look uses the web view that comes with Windows (WebView2). If it is missing, Rustle says so above the mail and shows the clean view.
 
+## Safe links
+
+Before a web link from a mail opens, Rustle looks for the tricks of fake mail. When the link shows one site but goes to another (the text says `www.bank.be`, the link goes to `bank.be.evil.net`), hides its real site behind an `@`, goes to a bare number (an IP address) or uses letters from other alphabets that look like ours, a card asks first. It says where the link really goes. **Don't open** (or Esc) keeps it closed; **Open anyway** opens it in your browser. Ordinary links open at once. Rustle checks this from the mail alone; nothing is sent anywhere.
+
 ## Pictures from the web
 
 A sender can see that you opened a message when it loads pictures from the web, so Rustle waits. **Show pictures** loads them for that message; **Always show from …** also does it for all later mail from that sender. Pictures sent inside the mail always show. You can change this under Settings. Mail in Junk always asks first.

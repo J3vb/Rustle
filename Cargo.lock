@@ -5967,6 +5967,7 @@ dependencies = [
  "lettre",
  "mail-parser",
  "markup5ever_rcdom",
+ "psl",
  "reqwest",
  "roxmltree",
  "rustle-accounts",
