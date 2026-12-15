@@ -16,6 +16,8 @@ use rustle_domain::{
 use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
 
+mod after;
+
 use crate::EngineError;
 use crate::actions::{FlagChange, FolderEdit, SessionPool};
 use crate::backend::MailBackend;
@@ -851,48 +853,6 @@ impl Engine {
         }
     }
 
-    async fn after_folder_edit(
-        self: Arc<Self>,
-        result: Result<(AccountId, FolderEdit, Option<FolderId>), crate::EngineError>,
-    ) {
-        match result {
-            Ok((account, edit, landed_in)) => {
-                let _ = self.events.send(Event::FolderEdited { account, edit }).await;
-                // Mail of a deleted folder went to Trash: show it there.
-                self.spawn_refresh(account, landed_in.into_iter().collect());
-            }
-            Err(e) => {
-                warn!(error = %e, "folder change failed");
-                let _ = self.events.send(Event::FolderEditFailed { error: e.to_string() }).await;
-            }
-        }
-    }
-
-    async fn after_relocate(
-        self: Arc<Self>,
-        account: Option<AccountId>,
-        messages: Vec<MessageId>,
-        landed_in: Vec<FolderId>,
-        result: Result<AccountId, crate::EngineError>,
-    ) {
-        match result {
-            Ok(account) => {
-                let _ = self.events.send(Event::Relocated { account, count: messages.len() }).await;
-                // The source folders are already right locally; only the folder the
-                // mail landed in needs a look.
-                self.spawn_refresh(account, landed_in);
-            }
-            Err(e) => {
-                warn!(error = %e, "move/delete failed");
-                let _ = self.events.send(Event::RelocateFailed { error: e.to_string(), messages }).await;
-                // The mail left the list before the server said no: a full sync brings it back.
-                if let Some(account) = account {
-                    self.sync_after_now(account);
-                }
-            }
-        }
-    }
-
     /// A message sent as another address must use one the user set up for this account.
     pub(crate) fn check_sender(&self, account: AccountId, draft: &OutgoingDraft) -> Result<(), crate::EngineError> {
         let Some(from) = &draft.from else { return Ok(()) };
@@ -1075,13 +1035,6 @@ impl Engine {
     async fn forget_connections(&self, account: AccountId) {
         self.pool.forget(account).await;
         self.outlook_calendar_at.lock().unwrap().remove(&account);
-    }
-
-    /// A sync that starts after now: a move or delete failed, and a sync that is already
-    /// running may have left its mail out. Its mail comes back with this one.
-    fn sync_after_now(self: Arc<Self>, account: AccountId) {
-        self.sync_again.lock().unwrap().insert(account);
-        self.spawn_sync(account);
     }
 
     fn spawn_sync(self: Arc<Self>, account: AccountId) {
