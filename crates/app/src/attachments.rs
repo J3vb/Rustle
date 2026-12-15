@@ -116,11 +116,11 @@ pub fn save(store: &Store, message: MessageId, index: usize, filename: &str, dir
 
 /// Write attachment `index` of a cached message to the exact file the user chose.
 /// An existing file is replaced: the system's save window already asked about that.
-pub fn save_to(store: &Store, message: MessageId, index: usize, path: &Path) -> anyhow::Result<()> {
+pub fn save_to(store: &Store, message: MessageId, index: usize, filename: &str, path: &Path) -> anyhow::Result<()> {
     let raw = store.get_body(message)?.ok_or_else(|| anyhow!("message is not downloaded yet"))?;
     let bytes = rustle_protocol::mime::attachment_bytes(&raw, index).ok_or_else(|| anyhow!("attachment not found"))?;
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    crate::scan::refuse_if_flagged(&bytes, &name)?;
+    // The scanner and the warning get the attachment's own name, not the one typed in the save window.
+    crate::scan::refuse_if_flagged(&bytes, filename)?;
     std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
     mark_as_downloaded(path);
     info!(message_id = message.0, index, bytes = bytes.len(), "attachment saved to a chosen place");
@@ -297,7 +297,7 @@ mod tests {
         assert!(!dir.path().join("invoice.pdf").exists());
 
         let chosen = dir.path().join("chosen.pdf");
-        assert!(save_to(&store, id, a.index, &chosen).is_err());
+        assert!(save_to(&store, id, a.index, &a.filename, &chosen).is_err());
         assert!(!chosen.exists());
     }
 }

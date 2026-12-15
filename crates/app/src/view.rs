@@ -1933,7 +1933,7 @@ impl MailView {
                 Ok(Ok(Some(path))) => {
                     cx.background_spawn(async move {
                         let _span = span.entered();
-                        crate::attachments::save_to(&store, message, att.index, &path)?;
+                        crate::attachments::save_to(&store, message, att.index, &att.filename, &path)?;
                         anyhow::Ok(path)
                     })
                     .await

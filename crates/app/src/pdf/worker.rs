@@ -5,8 +5,8 @@
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use tracing::{debug, info_span, warn};
@@ -24,7 +24,7 @@ pub const MEMORY_LIMIT: usize = 1024 * 1_048_576;
 /// pixel (a PNG that does not compress at all), plus room for the headers.
 const MAX_REPLY: usize = super::MAX_PAGES * super::MAX_PAGE_PIXELS as usize * 4 + 1_048_576;
 /// Helpers that may run at the same time, so a mail with many PDFs cannot fill memory.
-const AT_ONCE: usize = 2;
+pub const AT_ONCE: usize = 2;
 
 /// The helper's side. Returns the process exit code.
 pub fn run_worker() -> i32 {
@@ -70,6 +70,8 @@ pub enum RunError {
     TooSlow,
     TooMuch,
     Crashed,
+    /// Rustle lost track of the running helper.
+    Wait(String),
     /// Nobody wants the preview any more (the mail was closed).
     Cancelled,
 }
@@ -81,15 +83,16 @@ impl std::fmt::Display for RunError {
             RunError::TooSlow => write!(f, "the PDF took too long to draw"),
             RunError::TooMuch => write!(f, "the PDF made the preview too big"),
             RunError::Crashed => write!(f, "the PDF made the preview stop"),
+            RunError::Wait(e) => write!(f, "lost track of the PDF helper ({e})"),
             RunError::Cancelled => write!(f, "the preview was no longer needed"),
         }
     }
 }
 
 /// Draw a PDF in a helper process: Rustle's own exe with [`WORKER_ARG`]. Blocks;
-/// call it from a thread of its own, holding a [`Turn`]. Setting `cancel` stops
-/// the helper.
-pub fn preview_isolated(data: Vec<u8>, width: f32, _turn: &Turn, cancel: &AtomicBool) -> Result<PdfPreview, String> {
+/// run it in the preview pool (`crate::pdf::in_pool`), which allows [`AT_ONCE`]
+/// at a time. Setting `cancel` stops the helper.
+pub fn preview_isolated(data: Vec<u8>, width: f32, cancel: &AtomicBool) -> Result<PdfPreview, String> {
     let _span = info_span!("pdf_helper", bytes = data.len()).entered();
     let exe = std::env::current_exe().map_err(|e| format!("could not find Rustle itself ({e})"))?;
     let mut cmd = Command::new(exe);
@@ -166,7 +169,7 @@ pub fn run(
             Ok(None) => std::thread::sleep(Duration::from_millis(15)),
             Err(e) => {
                 child.stop();
-                return Err(RunError::Start(e.to_string()));
+                return Err(RunError::Wait(e.to_string()));
             }
         }
     };
@@ -200,38 +203,6 @@ impl Drop for Stopper {
         if matches!(self.0.try_wait(), Ok(None)) {
             self.stop();
         }
-    }
-}
-
-/// A turn to work on a PDF. Only [`AT_ONCE`] exist at a time, so a mail with many
-/// big PDFs holds at most that many in memory; the rest wait before loading theirs.
-pub struct Turn;
-
-static RUNNING: Mutex<usize> = Mutex::new(0);
-static FREED: Condvar = Condvar::new();
-
-impl Turn {
-    /// Wait for a turn. None when `cancel` is set while waiting.
-    pub fn enter(cancel: &AtomicBool) -> Option<Turn> {
-        let mut n = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-        while *n >= AT_ONCE {
-            if cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            n = FREED.wait_timeout(n, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
-        }
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        *n += 1;
-        Some(Turn)
-    }
-}
-
-impl Drop for Turn {
-    fn drop(&mut self) {
-        *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        FREED.notify_one();
     }
 }
 
@@ -307,12 +278,6 @@ mod tests {
         drop(cancel);
         assert_eq!(waiter.join().unwrap().unwrap_err(), RunError::Cancelled);
         assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
-    }
-
-    #[test]
-    fn a_cancelled_wait_for_a_turn_gives_up() {
-        let flag = AtomicBool::new(true);
-        assert!(Turn::enter(&flag).is_none());
     }
 
     #[test]

@@ -12,6 +12,7 @@ use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
+use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
 
 use tracing::{debug, warn};
@@ -45,26 +46,47 @@ pub struct PdfPreview {
     pub total_pages: usize,
 }
 
-/// Run `job` on a thread of its own, so that waiting for a turn or for the helper
-/// never holds up Rustle's shared background threads. Tests run it in place.
-pub fn off_thread<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> impl Future<Output = Option<T>> {
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The preview pool: [`worker::AT_ONCE`] threads take PDF jobs in turn, so a mail
+/// with many big PDFs neither starts a thread for each nor loads them all at once.
+static POOL: LazyLock<async_channel::Sender<Job>> = LazyLock::new(|| {
+    let (tx, rx) = async_channel::unbounded::<Job>();
+    for n in 0..worker::AT_ONCE {
+        let rx = rx.clone();
+        let started = std::thread::Builder::new().name(format!("pdf-preview-{n}")).spawn(move || {
+            while let Ok(job) = rx.recv_blocking() {
+                // A job that panics must not take a pool thread with it.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            }
+        });
+        if let Err(e) = started {
+            warn!(error = %e, "could not start a PDF preview thread");
+        }
+    }
+    tx
+});
+
+/// Run `job` in the preview pool, off Rustle's shared background threads; waiting
+/// for the helper there holds up nothing else. Tests run it in place.
+pub fn in_pool<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> impl Future<Output = Option<T>> {
     let (tx, rx) = async_channel::bounded(1);
     if cfg!(test) {
         let _ = tx.try_send(job());
     } else {
         let span = tracing::Span::current();
-        std::thread::spawn(move || {
+        let _ = POOL.try_send(Box::new(move || {
             let _span = span.entered();
-            let _ = tx.send_blocking(job());
-        });
+            let _ = tx.try_send(job());
+        }));
     }
     async move { rx.recv().await.ok() }
 }
 
 /// Draw a PDF for the reading pane: in the helper process, or in place in tests,
 /// because the test program cannot act as the helper.
-pub fn preview(data: Vec<u8>, width: f32, turn: &worker::Turn, cancel: &AtomicBool) -> Result<PdfPreview, String> {
-    if cfg!(test) { render_preview(data, width) } else { worker::preview_isolated(data, width, turn, cancel) }
+pub fn preview(data: Vec<u8>, width: f32, cancel: &AtomicBool) -> Result<PdfPreview, String> {
+    if cfg!(test) { render_preview(data, width) } else { worker::preview_isolated(data, width, cancel) }
 }
 
 /// Draw the first pages of a PDF, each `width` pixels wide on screen. Pages are

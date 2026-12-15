@@ -62,11 +62,11 @@ impl MailView {
             let name = att.filename.clone();
             let span = self.attachment_span("pdf_preview", id, index);
             let job = move || {
-                // Wait for a turn before loading: a mail with many big PDFs then holds
-                // only a few of them in memory at once.
-                let Some(turn) = crate::pdf::worker::Turn::enter(&flag) else {
+                // The pool runs a few jobs at a time and each loads its PDF only when it
+                // starts, so a mail with many big PDFs holds only a few in memory.
+                if flag.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err(Drawn::Failed("the preview was no longer needed".into()));
-                };
+                }
                 let data = {
                     let raw = store.get_body(id).map_err(|e| Drawn::Failed(e.to_string()))?;
                     let raw = raw.ok_or_else(|| Drawn::Failed("message is not downloaded".into()))?;
@@ -76,11 +76,11 @@ impl MailView {
                 if let crate::scan::Verdict::Flagged { by } = crate::scan::scan(&data, &name) {
                     return Err(Drawn::Flagged(by));
                 }
-                crate::pdf::preview(data, PDF_PAGE_W, &turn, &flag).map_err(Drawn::Failed)
+                crate::pdf::preview(data, PDF_PAGE_W, &flag).map_err(Drawn::Failed)
             };
             let task = {
                 let _span = span.enter();
-                crate::pdf::off_thread(job)
+                crate::pdf::in_pool(job)
             };
             cx.spawn(async move |this, cx| {
                 let result = task.await.unwrap_or_else(|| Err(Drawn::Failed("the preview stopped".into())));

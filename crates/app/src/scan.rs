@@ -47,12 +47,18 @@ fn eicar_bytes() -> Vec<u8> {
     EICAR_BACKWARDS.iter().rev().copied().collect()
 }
 
+/// The EICAR rule scanners use: the file starts with the test string and is at
+/// most 128 bytes, so a document that only quotes it is not flagged.
+fn is_eicar(bytes: &[u8], eicar: &[u8]) -> bool {
+    bytes.len() <= 128 && bytes.starts_with(eicar)
+}
+
 /// Check `bytes` (the attachment called `name`) for viruses.
 pub fn scan(bytes: &[u8], name: &str) -> Verdict {
     let eicar = eicar_bytes();
     let verdict = match platform_scan(bytes, name) {
         Verdict::Flagged { by } => Verdict::Flagged { by },
-        other if bytes.windows(eicar.len()).any(|w| w == eicar.as_slice()) => {
+        other if is_eicar(bytes, &eicar) => {
             info!(scanner = ?other, "EICAR test file found by Rustle itself");
             Verdict::Flagged { by: "The virus check" }
         }
@@ -158,9 +164,20 @@ pub mod tests {
     #[test]
     fn the_test_virus_is_flagged() {
         assert!(scan(&eicar(), "eicar.com").is_flagged());
-        let mut inside = b"%PDF-1.4\n".to_vec();
-        inside.extend_from_slice(&eicar());
-        assert!(scan(&inside, "invoice.pdf").is_flagged(), "also inside a bigger file");
+        let mut with_newline = eicar();
+        with_newline.extend_from_slice(b"\r\n");
+        assert!(scan(&with_newline, "eicar.txt").is_flagged(), "a line end after it is fine");
+    }
+
+    /// Review finding: a newsletter that quotes the test string is not a virus.
+    #[test]
+    fn a_file_that_only_quotes_the_test_virus_is_not_flagged_by_rustle() {
+        let mut quoted = b"To test your scanner, save this line: ".to_vec();
+        quoted.extend_from_slice(&eicar());
+        assert!(!is_eicar(&quoted, &eicar()));
+        let mut long = eicar();
+        long.extend_from_slice(&[b' '; 200]);
+        assert!(!is_eicar(&long, &eicar()));
     }
 
     #[test]
