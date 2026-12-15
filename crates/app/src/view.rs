@@ -7988,6 +7988,7 @@ mod tests {
     mod settings;
     mod sidebar;
     mod snooze;
+    mod tasks;
     mod templates;
     mod unsubscribe;
     mod web;

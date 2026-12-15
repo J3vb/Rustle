@@ -30,7 +30,8 @@ pub enum WebCalendarRequest {
 pub struct ModeChanged(pub CalendarMode);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
-    let ctx = Some("CalendarView");
+    // Letters and arrows must not fire while typing a task.
+    let ctx = Some("CalendarView && !TextInput");
     vec![
         KeyBinding::new("left", DayLeft, ctx),
         KeyBinding::new("right", DayRight, ctx),
@@ -69,6 +70,8 @@ pub struct CalendarView {
     week_scroll: ScrollHandle,
     /// The week view was just opened: scroll to the morning at the next draw.
     scroll_to_morning: bool,
+    /// The task list under the calendars.
+    pub(crate) tasks: crate::tasks_view::TaskList,
 }
 
 impl EventEmitter<OpenEventForm> for CalendarView {}
@@ -78,6 +81,7 @@ impl EventEmitter<WebCalendarRequest> for CalendarView {}
 impl CalendarView {
     pub fn new(store: Store, cx: &mut Context<Self>) -> Self {
         let today = chrono::Local::now().date_naive();
+        let tasks = crate::tasks_view::TaskList::new(store.clone(), cx);
         Self {
             state: CalendarState::new(store, today, DisplayZone::Local),
             problems: Vec::new(),
@@ -85,6 +89,7 @@ impl CalendarView {
             focus: cx.focus_handle(),
             week_scroll: ScrollHandle::new(),
             scroll_to_morning: false,
+            tasks,
         }
     }
 
@@ -303,7 +308,7 @@ impl CalendarView {
         for p in &self.problems {
             col = col.child(div().pt_2().text_xs().text_color(Theme::warn()).child(p.clone()));
         }
-        col
+        col.child(self.render_tasks(cx))
     }
 
     /// What is on screen, the Month and Week buttons, and back / today / on.
@@ -812,6 +817,8 @@ impl Render for CalendarView {
             .aria_label("Calendar")
             .key_context("CalendarView")
             .track_focus(&self.focus)
+            // A click outside the task box gives the keys back to the calendar.
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)))
             .on_action(cx.listener(Self::day_left))
             .on_action(cx.listener(Self::day_right))
             .on_action(cx.listener(Self::week_up))
