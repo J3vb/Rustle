@@ -39,6 +39,8 @@ pub struct SessionPool {
     /// Raised by `forget` (per account) and `close_all` (for all). A sync that ran
     /// across one of those (sign-in, removal, closing) does not keep its connection.
     sync_generation: Mutex<(u64, HashMap<AccountId, u64>)>,
+    /// Mail taken out here whose move or delete is still on its way to the server.
+    leaving: Arc<crate::Leaving>,
 }
 
 /// What [`SessionPool::take_for_sync`] gives: the kept connection, and a ticket
@@ -101,7 +103,14 @@ impl SessionPool {
             flags: Default::default(),
             sync_kept: Mutex::new(HashMap::new()),
             sync_generation: Mutex::new((0, HashMap::new())),
+            leaving: Default::default(),
         }
+    }
+
+    /// Share the syncs' [`crate::Leaving`], so they leave out what a move took out here.
+    pub fn with_leaving(mut self, leaving: Arc<crate::Leaving>) -> Self {
+        self.leaving = leaving;
+        self
     }
 
     /// A connection for this account: one from the pool, or a new login.
@@ -450,6 +459,7 @@ impl SessionPool {
         let span = info_span!("empty_folder", account = %f.account_id, folder = %folder_label(&f.path));
         async {
             let local = self.store.list_uids(folder)?;
+            let _leaving = self.leaving.start(folder, &local);
             self.store.delete_uids(folder, &local)?;
             let count = self
                 .run(f.account_id, |s| {
@@ -910,12 +920,15 @@ impl SessionPool {
                 }
             }
         }
+        // Dropped when this ends, done or failed: until then a sync leaves this mail out.
+        let mut _leaving = Vec::new();
         for (loc, uids) in &groups {
             if let Target::Folder(path) = target(loc)
                 && path == loc.folder_path
             {
                 continue;
             }
+            _leaving.push(self.leaving.start(loc.folder, uids));
             self.store.delete_uids(loc.folder, uids)?;
         }
         let span = info_span!("relocate", %account, count = ids.len());
@@ -958,35 +971,4 @@ fn check_validity(loc: &MessageLocation, server: u32) -> Result<(), EngineError>
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Review finding: a sync that ran across a new sign-in (or removal, or closing)
-    /// put its old connection back, and the next sync used it.
-    #[tokio::test]
-    async fn a_sync_connection_is_not_kept_across_sign_in_or_closing() {
-        use rustle_accounts::{MemorySecrets, OAuthClients, StoredCredentials, preset};
-        let store = Store::open_in_memory().unwrap();
-        let account = store.insert_account(&preset(Provider::Telenet, "me@telenet.be", "Me")).unwrap();
-        let server = crate::fake::FakeBackend::new();
-        let creds = Arc::new(StoredCredentials::new(Arc::new(MemorySecrets::default()), OAuthClients::default()));
-        let pool = SessionPool::new(store.clone(), Arc::new(server.clone()), creds);
-        let acc = store.get_account(account).unwrap();
-        let fresh =
-            || async { server.connect(&acc, &rustle_accounts::Credentials::Password("pw".into())).await.unwrap() };
-
-        let ticket = pool.take_for_sync(account).await;
-        pool.keep_for_sync(account, ticket, fresh().await).await;
-        assert!(pool.take_for_sync(account).await.session.is_some(), "kept when nothing happened");
-
-        let ticket = pool.take_for_sync(account).await;
-        pool.forget(account).await;
-        pool.keep_for_sync(account, ticket, fresh().await).await;
-        assert!(pool.take_for_sync(account).await.session.is_none(), "signed in again meanwhile");
-
-        let ticket = pool.take_for_sync(account).await;
-        pool.close_all().await;
-        pool.keep_for_sync(account, ticket, fresh().await).await;
-        assert!(pool.take_for_sync(account).await.session.is_none(), "closing meanwhile");
-    }
-}
+mod tests;

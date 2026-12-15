@@ -134,19 +134,27 @@ impl MailView {
         let subject = self.state.store().message_summary(id).ok().flatten().map(|m| m.subject).unwrap_or_default();
         let dir = crate::attachments::download_dir().unwrap_or_default();
         let chosen = cx.prompt_for_new_path(&dir, Some(&eml_name(&subject)));
+        let span = self.attachment_span("save_eml", id, None);
         cx.spawn(async move |this, cx| {
             let result = match chosen.await {
                 Ok(Ok(Some(path))) => {
-                    cx.background_spawn(async move { std::fs::write(&path, &raw).map(|()| path) }).await
+                    crate::scan::on_own_thread(move || {
+                        let _span = span.entered();
+                        // A flagged attachment must not reach the disk inside the mail either.
+                        let (raw, checked) = crate::scan::whole_mail_in_time(raw).map_err(std::io::Error::other)?;
+                        std::fs::write(&path, &raw).map(|()| (path, checked))
+                    })
+                    .await
+                    .unwrap_or_else(|| Err(std::io::Error::other("the save stopped")))
                 }
                 Ok(Ok(None)) | Err(_) => return,
                 Ok(Err(e)) => Err(std::io::Error::other(e)),
             };
             let _ = this.update(cx, |view, cx| {
                 view.state.status = match result {
-                    Ok(path) => {
-                        tracing::info!("mail saved as a file");
-                        Status::Ok(format!("Saved {}", path.display()))
+                    Ok((path, checked)) => {
+                        tracing::info!(checked, "mail saved as a file");
+                        Status::Ok(crate::scan::saved_status(&path, checked))
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "could not save the mail as a file");
