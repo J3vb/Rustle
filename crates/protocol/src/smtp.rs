@@ -73,6 +73,11 @@ pub fn compose(
     attachments: &[OutgoingAttachment],
 ) -> Result<Composed, ProtocolError> {
     let bad = |s: &str, e: &dyn std::fmt::Display| ProtocolError::Smtp(format!("bad address {s}: {e}"));
+    // Sent as one of the account's other addresses: that address and its name.
+    let (from_name, from_email) = match &d.from {
+        Some(a) => (a.name.as_deref().unwrap_or(""), a.email.as_str()),
+        None => (from_name, from_email),
+    };
     let name = from_name.trim();
     let from = from_email
         .trim()
@@ -174,6 +179,21 @@ fn transport(
         .build())
 }
 
+/// Sign in to the outgoing server without sending anything, to check the server and the login.
+#[instrument(skip(server, username, creds), fields(host = %server.host, port = server.port))]
+pub async fn check(server: &ServerConfig, username: &str, creds: &Credentials) -> Result<(), ProtocolError> {
+    let t = transport(server, username, creds)?;
+    match t.test_connection().await {
+        Ok(true) => {
+            info!("outgoing server accepted the login");
+            Ok(())
+        }
+        Ok(false) => Err(ProtocolError::Smtp("the outgoing server did not answer".into())),
+        Err(e) if e.is_permanent() && e.to_string().contains("535") => Err(ProtocolError::Auth(e.to_string())),
+        Err(e) => Err(ProtocolError::Smtp(e.to_string())),
+    }
+}
+
 #[instrument(skip(server, username, creds, message), fields(host = %server.host, port = server.port))]
 pub async fn send(
     server: &ServerConfig,
@@ -214,6 +234,16 @@ mod tests {
         assert!(raw.contains("Hello"));
     }
 
+    #[tokio::test]
+    async fn check_fails_when_no_outgoing_server_answers() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
+        let creds = Credentials::Password("pw".into());
+        assert!(check(&server, "me", &creds).await.is_err());
+    }
+
     #[test]
     fn rejects_bad_address() {
         assert!(build(&Draft { from: "not an address", to: &[], subject: "", body: "" }).is_err());
@@ -229,6 +259,20 @@ mod tests {
             references: vec!["<first@example.be>".into()],
             ..Default::default()
         }
+    }
+
+    /// Feature list: "Aliases (send-as addresses)".
+    #[test]
+    fn an_alias_is_the_sender_and_the_envelope() {
+        let d = OutgoingDraft {
+            from: Some(rustle_domain::Address { name: Some("Shop".into()), email: "info@example.be".into() }),
+            ..draft()
+        };
+        let c = compose("Jeroen", "me@telenet.be", &d, &[]).unwrap();
+        let raw = String::from_utf8(c.message.formatted()).unwrap();
+        assert!(raw.contains("From: Shop <info@example.be>"), "{raw}");
+        assert!(!raw.contains("me@telenet.be"), "{raw}");
+        assert_eq!(c.message.envelope().from().map(|a| a.to_string()).as_deref(), Some("info@example.be"));
     }
 
     #[test]

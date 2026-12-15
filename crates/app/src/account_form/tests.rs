@@ -1,5 +1,7 @@
 //! Unit tests for the account dialog: settings, ports and building the config.
 
+use rustle_domain::Security;
+
 use super::*;
 
 fn values(email: &str, password: &str) -> Values {
