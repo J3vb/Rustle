@@ -381,3 +381,21 @@ fn the_mouse_in_a_mail_window_counts_as_being_here(cx: &mut TestAppContext) {
     own.run_until_parked();
     assert!(view.read_with(cx, |v, _| v.away.away.last_key > long_ago));
 }
+
+/// Review finding: a short read error of the key slot at start counted as "password set" for
+/// the whole session, so Rustle could lock without a password. The slot is read again first.
+#[gpui::test]
+fn no_lock_when_the_slot_turns_out_to_have_no_password(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_without_password()), cx);
+        // As if the first read had failed.
+        v.away.away.password_set = true;
+    });
+    let locked = locks(&view, cx);
+    view.update(cx, |v, cx| v.lock_now(Why::Asked, cx));
+    cx.run_until_parked();
+    assert!(locked.borrow().is_empty());
+    assert!(!view.read_with(cx, |v, _| v.away.away.password_set));
+}

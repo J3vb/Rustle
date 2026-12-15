@@ -106,7 +106,7 @@ impl MailView {
     pub(super) fn follow_main_lock(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             // The first look comes right after the window is made: one that opened just after
-            // the lock closes before it shows the mail.
+            // the lock closes on the next tick (it may show for one frame).
             let mut first = true;
             loop {
                 if !first {
@@ -147,6 +147,13 @@ impl MailView {
     /// window drops the store's connection and the key with it.
     pub fn lock_now(&mut self, why: Why, cx: &mut Context<Self>) {
         if !self.can_lock() || self.away.away.locking {
+            return;
+        }
+        // Read the slot again: an earlier read error counted as "password set" (safe), but if
+        // it is clear now that there is no password, there is nothing to lock with.
+        if let Some(Some(false)) = self.security.as_ref().map(crate::lock::Security::password_known) {
+            tracing::info!("no unlock password after all; not locking");
+            self.away.away.password_set = false;
             return;
         }
         // A mail that is being handed to the engine right now would be lost: an idle lock waits

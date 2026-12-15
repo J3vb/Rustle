@@ -52,14 +52,17 @@ impl EngineLink {
             drop(done);
         });
         match stopper {
+            Err(e) => {
+                tracing::warn!(error = %e, "could not start a thread to stop the engine; it stopped here");
+                None
+            }
             Ok(thread) => {
                 let mut stopping = STOPPING.lock().unwrap_or_else(|e| e.into_inner());
                 stopping.retain(|t| !t.is_finished());
                 stopping.push(thread);
+                Some(stopped)
             }
-            Err(e) => tracing::warn!(error = %e, "could not start a thread to stop the engine; it stopped here"),
         }
-        Some(stopped)
     }
 
     pub fn events(&self) -> Receiver<Event> {

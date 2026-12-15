@@ -907,8 +907,8 @@ impl MailView {
         self.move_menu = false;
         let (settings, fonts) = (self.settings.clone(), crate::settings_view::fonts_to_offer(cx));
         let trusted = self.state.store().picture_sender_count().unwrap_or(0);
-        // What Settings shows needs a clear answer: a slot that cannot be read shows nothing.
-        let lock = self.security.as_ref().and_then(Security::password_known);
+        // A slot that cannot be read right now: show what the lock watch last knew.
+        let lock = self.security.as_ref().map(|s| s.password_known().unwrap_or(self.away.away.password_set));
         let own_folder_order = !self.state.order.folders.is_empty();
         let own_account_order = !self.state.order.accounts.is_empty();
         let view = cx.new(|cx| {
@@ -1736,9 +1736,16 @@ impl MailView {
                 Ok(Ok(Some(path))) => {
                     // The store is taken only now: a save window left open while Rustle locked
                     // must not keep the key alive, nor write the attachment after the lock.
-                    let Ok(Some(store)) = this.update(cx, |view, cx| view.store_if_unlocked(cx)) else {
-                        tracing::info!("save window answered after a lock; nothing saved");
-                        return;
+                    let store = match this.update(cx, |view, cx| view.store_if_unlocked(cx)) {
+                        Ok(Some(store)) => store,
+                        Ok(None) => {
+                            tracing::info!("save window answered after a lock; nothing saved");
+                            return;
+                        }
+                        Err(_) => {
+                            tracing::info!("save window answered after its window closed; nothing saved");
+                            return;
+                        }
                     };
                     cx.background_spawn(async move {
                         crate::attachments::save_to(&store, message, att.index, &path)?;
