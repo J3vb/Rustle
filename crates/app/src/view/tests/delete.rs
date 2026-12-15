@@ -303,15 +303,21 @@ fn mail_is_not_kept_hidden_after_its_delete_is_done(cx: &mut TestAppContext) {
     cx.run_until_parked();
     view.read_with(cx, |v, _| assert_eq!(v.state.hidden_for_a_delete(), 0));
 
-    // A delete the server refused: the mail shows again.
+    // Two deletes on their way, and the server refused the first: only that mail shows again.
+    let refused = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
     cx.simulate_keystrokes("delete");
     undo_time_passes(cx);
-    view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 28));
-    rec.events.try_send(Event::RelocateFailed { error: "offline".into() }).unwrap();
+    let other = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
+    cx.simulate_keystrokes("delete");
+    undo_time_passes(cx);
+    view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 27));
+    rec.events.try_send(Event::RelocateFailed { error: "offline".into(), messages: vec![refused] }).unwrap();
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
-        assert_eq!(v.state.hidden_for_a_delete(), 0);
-        assert_eq!(v.state.messages.len(), 29);
+        assert_eq!(v.state.hidden_for_a_delete(), 1, "the other delete is still on its way");
+        assert_eq!(v.state.messages.len(), 28);
+        assert!(v.state.messages.iter().any(|m| m.id == refused));
+        assert!(v.state.messages.iter().all(|m| m.id != other));
     });
 }
 
@@ -500,4 +506,48 @@ fn fast_deletes_do_not_bring_back_mail_whose_delete_is_still_on_its_way(cx: &mut
         assert!(v.state.messages.iter().all(|m| !ids.contains(&m.id)));
         assert!(!ids.contains(&v.state.selected().unwrap().id), "and the open mail is not a deleted one");
     });
+}
+
+/// PR 90 leftover: the unread number (and the taskbar badge) still counted a deleted
+/// mail during the five seconds it could be undone.
+#[gpui::test]
+fn the_unread_count_leaves_out_a_deleted_mail_at_once(cx: &mut TestAppContext) {
+    let store = store_with_mail_and_trash();
+    let inbox =
+        store.list_folders(store.list_accounts().unwrap()[0].id).unwrap().into_iter().find(|f| f.path == "INBOX");
+    for m in store.list_messages(inbox.unwrap().id, 100, 0).unwrap() {
+        store.set_message_flags(m.id, Flags { seen: false, ..m.flags }).unwrap();
+    }
+    let (view, rec, cx) = open_with(cx, store);
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    cx.simulate_keystrokes("down");
+    let counts = |cx: &mut gpui::VisualTestContext| {
+        view.read_with(cx, |v, _| {
+            (v.state.total_unread(), v.state.folder(v.state.selected_folder.unwrap()).unwrap().total)
+        })
+    };
+    let (unread, total) = counts(cx);
+    let first = view.read_with(cx, |v, _| v.state.selected().unwrap().clone());
+    assert!(!first.flags.seen, "an unread mail is deleted");
+
+    cx.simulate_keystrokes("delete");
+    assert_eq!(counts(cx), (unread - 1, total - 1), "left out at once");
+    view.update(cx, |v, _| v.state.reload());
+    assert_eq!(counts(cx), (unread - 1, total - 1), "also after the list is read again");
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(counts(cx), (unread, total), "and counted again after Undo");
+
+    // Sent, then done: the store loses the row, and the mail is not taken off twice.
+    view.update(cx, |v, _| v.state.select_message(0));
+    cx.simulate_keystrokes("delete");
+    undo_time_passes(cx);
+    assert_eq!(moves_and_deletes(&rec).len(), 1);
+    let left = counts(cx);
+    view.read_with(cx, |v, _| {
+        let at = v.state.store().message_location(first.id).unwrap();
+        v.state.store().delete_uids(at.folder, &[at.uid]).unwrap();
+    });
+    rec.events.try_send(Event::Relocated { account, count: 1 }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(counts(cx), left);
 }

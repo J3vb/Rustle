@@ -76,7 +76,7 @@ impl MailView {
     pub fn send_held_delete(&mut self) -> bool {
         let Some(held) = self.held_delete.take() else { return true };
         // What is gone from the store already is forgotten here: no answer will come for it.
-        self.a_delete_ended(false);
+        self.a_delete_ended(&[]);
         // Mail that went another way meanwhile (deleted in its own window, Trash emptied)
         // is left out: one unknown mail would make the engine refuse the whole delete.
         let store = self.state.store();
@@ -106,8 +106,8 @@ impl MailView {
         taken
     }
 
-    /// The engine finished a move or delete, or gave up on one.
-    pub(super) fn a_delete_ended(&mut self, failed: bool) {
+    /// The engine finished a move or delete, or gave up on the one about `failed`.
+    pub(super) fn a_delete_ended(&mut self, failed: &[MessageId]) {
         let waiting = self.held_delete.as_ref().map(|h| h.ids.as_slice()).unwrap_or_default();
         self.state.a_delete_ended(failed, waiting);
     }

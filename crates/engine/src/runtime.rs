@@ -259,8 +259,10 @@ pub enum Event {
         count: usize,
     },
     /// A move or delete failed; the account is resynced so the messages come back.
+    /// `messages`: the mail it was about (none when emptying a folder failed).
     RelocateFailed {
         error: String,
+        messages: Vec<MessageId>,
     },
     /// A folder was made, renamed or deleted on the server and in the store.
     FolderEdited {
@@ -648,7 +650,7 @@ impl Engine {
                     tokio::spawn(async move {
                         let result = me.pool.move_messages(&messages, to).await;
                         drop(busy);
-                        me.after_relocate(account, messages.len(), vec![to], result).await;
+                        me.after_relocate(account, messages, vec![to], result).await;
                     });
                 }
                 Command::Delete(messages) => {
@@ -663,7 +665,7 @@ impl Engine {
                     tokio::spawn(async move {
                         let result = me.pool.delete_messages(&messages).await;
                         drop(busy);
-                        me.after_relocate(account, messages.len(), trash.into_iter().collect(), result).await;
+                        me.after_relocate(account, messages, trash.into_iter().collect(), result).await;
                     });
                 }
                 Command::SaveEvent(draft) => {
@@ -785,7 +787,10 @@ impl Engine {
                             }
                             Err(e) => {
                                 warn!(%folder, error = %e, "emptying the folder failed");
-                                let _ = me.events.send(Event::RelocateFailed { error: e.to_string() }).await;
+                                let _ = me
+                                    .events
+                                    .send(Event::RelocateFailed { error: e.to_string(), messages: Vec::new() })
+                                    .await;
                                 // The list was cleared before the server said no: a sync brings the mail back.
                                 if let Some(account) = account {
                                     me.spawn_sync(account);
@@ -855,20 +860,20 @@ impl Engine {
     async fn after_relocate(
         self: Arc<Self>,
         account: Option<AccountId>,
-        count: usize,
+        messages: Vec<MessageId>,
         landed_in: Vec<FolderId>,
         result: Result<AccountId, crate::EngineError>,
     ) {
         match result {
             Ok(account) => {
-                let _ = self.events.send(Event::Relocated { account, count }).await;
+                let _ = self.events.send(Event::Relocated { account, count: messages.len() }).await;
                 // The source folders are already right locally; only the folder the
                 // mail landed in needs a look.
                 self.spawn_refresh(account, landed_in);
             }
             Err(e) => {
                 warn!(error = %e, "move/delete failed");
-                let _ = self.events.send(Event::RelocateFailed { error: e.to_string() }).await;
+                let _ = self.events.send(Event::RelocateFailed { error: e.to_string(), messages }).await;
                 // The mail left the list before the server said no: a full sync brings it back.
                 if let Some(account) = account {
                     self.spawn_sync(account);

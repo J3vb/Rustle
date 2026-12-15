@@ -11,6 +11,7 @@ impl MailState {
     /// Keep these out of the list: their delete is on its way or waits for a possible undo.
     pub fn hold_back(&mut self, ids: &[MessageId]) {
         self.held.extend(ids.iter().copied());
+        self.refresh_counts();
     }
 
     /// The delete of these was called off: they are back in the list.
@@ -35,15 +36,35 @@ impl MailState {
     /// The engine did not take the delete of these: they show again.
     pub fn show_again(&mut self, ids: &[MessageId]) {
         self.held.retain(|id| !ids.contains(id));
+        self.refresh_counts();
     }
 
     /// A move or delete ended. Mail whose delete still `waiting` for an undo stays hidden.
-    /// Of the rest: after a failure all of it shows again; after a success only what is
-    /// still in the store stays hidden (another delete is on its way). What is gone from
-    /// the store is forgotten, or a new mail that gets its row number would never show.
-    pub fn a_delete_ended(&mut self, failed: bool, waiting: &[MessageId]) {
+    /// The mail of a delete that `failed` shows again. Of the rest, only what is still in
+    /// the store stays hidden (its delete is on its way). What is gone from the store is
+    /// forgotten, or a new mail that gets its row number would never show.
+    pub fn a_delete_ended(&mut self, failed: &[MessageId], waiting: &[MessageId]) {
         let store = &self.store;
-        self.held.retain(|id| waiting.contains(id) || (!failed && store.message_location(*id).is_ok()));
+        self.held.retain(|id| waiting.contains(id) || (!failed.contains(id) && store.message_location(*id).is_ok()));
+        self.refresh_counts();
+    }
+
+    /// Held mail stays in the store until its delete is done: the folder counts (and the
+    /// unread number on the taskbar) leave it out already, like the list does.
+    pub(super) fn uncount_held(&mut self) {
+        let gone: Vec<(FolderId, bool)> = self
+            .held
+            .iter()
+            .filter_map(|id| {
+                Some((self.store.message_location(*id).ok()?.folder, self.store.message_flags(*id).ok()?.seen))
+            })
+            .collect();
+        for (folder, seen) in gone {
+            if let Some(f) = self.accounts.iter_mut().flat_map(|t| t.folders.iter_mut()).find(|f| f.id == folder) {
+                f.total = f.total.saturating_sub(1);
+                f.unread = f.unread.saturating_sub(u32::from(!seen));
+            }
+        }
     }
 
     #[cfg(test)]

@@ -290,6 +290,7 @@ impl MailState {
             .collect();
         // Stable: accounts without a chosen place keep the order they were added in, after the others.
         self.accounts.sort_by_key(|t| self.order.account_place(&t.account.config.email));
+        self.uncount_held();
 
         let still_exists =
             self.selected_folder.is_some_and(|sel| self.accounts.iter().any(|t| t.folders.iter().any(|f| f.id == sel)));
@@ -1743,7 +1744,7 @@ impl MailState {
                     self.load_pictures(false);
                 }
             }
-            Event::RelocateFailed { error } => {
+            Event::RelocateFailed { error, .. } => {
                 self.status = Status::Error(format!("Could not move or delete: {error}"));
                 self.reload();
             }
@@ -1798,6 +1799,7 @@ impl MailState {
                 t.folders = arrange(&t.account.config.email, folders, &self.order);
             }
         }
+        self.uncount_held();
     }
 
     fn set_sign_in(&mut self, account: AccountId, value: bool) {
@@ -2632,7 +2634,7 @@ mod tests {
         s.apply_event(&Event::Relocated { account: acc, count: 1 });
         assert_eq!(s.status, Status::Ok("Moved 1 message".into()));
         // The engine never removed it locally in this test, so a failure brings it back.
-        s.apply_event(&Event::RelocateFailed { error: "offline".into() });
+        s.apply_event(&Event::RelocateFailed { error: "offline".into(), messages: Vec::new() });
         assert!(matches!(&s.status, Status::Error(e) if e.contains("offline")));
         assert_eq!(s.messages.len(), 2);
     }
