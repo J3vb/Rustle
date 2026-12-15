@@ -1,0 +1,125 @@
+//! The engine's calendar and contact work: event writes, sync rounds and web calendars.
+
+use std::sync::Arc;
+
+use rustle_domain::{AccountId, CalendarId};
+use tracing::{info, warn};
+
+use super::{Engine, Event};
+use crate::EngineError;
+
+impl Engine {
+    /// Tell the UI, then sync the calendar so it holds the server's copy.
+    pub(super) async fn after_event_write(&self, result: Result<AccountId, EngineError>, deleted: bool) {
+        match result {
+            Ok(account) => {
+                let _ = self.events.send(Event::EventSaved { account, deleted }).await;
+                // Closing: the change is saved; reading the calendar again waits for the next start.
+                if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                if let Some(ev) = self.sync_calendars(account).await {
+                    let _ = self.events.send(ev).await;
+                }
+            }
+            Err(e) => {
+                let needs_sign_in = e.needs_sign_in();
+                warn!(error = %e, needs_sign_in, "event change failed");
+                let _ = self.events.send(Event::EventFailed { error: e.to_string(), needs_sign_in }).await;
+            }
+        }
+    }
+
+    /// Contacts sync after calendars, at most every half hour.
+    pub(super) async fn sync_contacts(&self, account: AccountId) -> Option<Event> {
+        let acc = self.cfg.store.get_account(account).ok()?;
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        match crate::contacts::sync_contacts_at(
+            &self.cfg.store,
+            self.cfg.backend.as_ref(),
+            self.cfg.credentials.as_ref(),
+            &acc,
+            now,
+        )
+        .await
+        {
+            Ok(Some(report)) => Some(Event::ContactsSynced { account, changed: report.fetched + report.removed > 0 }),
+            Ok(None) => None,
+            Err(e) => {
+                let needs_sign_in = e.needs_sign_in();
+                warn!(%account, error = %e, needs_sign_in, "contact sync failed");
+                Some(Event::ContactsFailed { account, error: e.to_string(), needs_sign_in })
+            }
+        }
+    }
+
+    /// Calendars sync right after mail, on the same schedule.
+    pub(super) async fn sync_calendars(&self, account: AccountId) -> Option<Event> {
+        let acc = self.cfg.store.get_account(account).ok()?;
+        match crate::calendar::sync_calendars(
+            &self.cfg.store,
+            self.cfg.backend.as_ref(),
+            self.cfg.credentials.as_ref(),
+            &acc,
+        )
+        .await
+        {
+            Ok(Some(report)) => {
+                let web = self.refresh_web_calendars(account).await;
+                Some(Event::CalendarSynced { account, changed: report.changed() || web })
+            }
+            Ok(None) => {
+                self.refresh_web_calendars(account).await.then_some(Event::CalendarSynced { account, changed: true })
+            }
+            Err(e) => {
+                let needs_sign_in = e.needs_sign_in();
+                warn!(%account, error = %e, needs_sign_in, "calendar sync failed");
+                self.refresh_web_calendars(account).await;
+                Some(Event::CalendarFailed { account, error: e.to_string(), needs_sign_in })
+            }
+        }
+    }
+
+    /// The account's web calendars that are due. True when one changed.
+    pub(super) async fn refresh_web_calendars(&self, account: AccountId) -> bool {
+        let now = chrono::Utc::now().timestamp();
+        crate::webcal::refresh(&self.cfg.store, self.cfg.backend.as_ref(), account, now).await.unwrap_or_else(|e| {
+            warn!(%account, error = %e, "web calendars not refreshed");
+            false
+        })
+    }
+
+    /// Subscribe to a web calendar (`Command::SubscribeCalendar`; runs in the background).
+    pub(super) async fn subscribe_web_calendar(self: Arc<Self>, account: AccountId, url: String) {
+        let now = chrono::Utc::now().timestamp();
+        let ev = match crate::webcal::subscribe(&self.cfg.store, self.cfg.backend.as_ref(), account, &url, now).await {
+            Ok((_, name)) => {
+                let _ = self.events.send(Event::CalendarSynced { account, changed: true }).await;
+                Event::WebCalendarAdded { account, name }
+            }
+            Err(e) => {
+                warn!(%account, error = %e, "web calendar not added");
+                Event::WebCalendarFailed { error: e.to_string() }
+            }
+        };
+        let _ = self.events.send(ev).await;
+    }
+
+    /// Remove a web calendar; server calendars are refused (`Command::RemoveWebCalendar`).
+    pub(super) async fn remove_web_calendar(&self, calendar: CalendarId) {
+        let store = &self.cfg.store;
+        let ev = match store.calendar(calendar).and_then(|c| Ok((c, store.remove_web_calendar(calendar)?))) {
+            Ok((Some(cal), true)) => {
+                info!(calendar = calendar.0, "web calendar removed");
+                Event::CalendarSynced { account: cal.account_id, changed: true }
+            }
+            Ok(_) => Event::WebCalendarFailed { error: "only web calendars can be removed here".into() },
+            Err(e) => {
+                warn!(error = %e, "web calendar not removed");
+                Event::WebCalendarFailed { error: e.to_string() }
+            }
+        };
+        let _ = self.events.send(ev).await;
+    }
+}

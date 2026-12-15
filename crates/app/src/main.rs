@@ -45,6 +45,7 @@ mod state;
 mod textarea;
 mod theme;
 mod view;
+mod web_calendar_form;
 mod window_place;
 
 use std::cell::RefCell;
