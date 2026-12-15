@@ -390,7 +390,7 @@ async fn a_typed_calendar_address_is_used_and_its_domain_trusted() {
     s.server.add_calendar(WORK, "Work");
     s.sync_at(1000).await;
     assert_eq!(s.server.calendar_starts(), vec!["https://example.org/.well-known/caldav"]);
-    assert_eq!(s.server.calendar_trusted(), vec![rustle_engine::calendar::trusted_hosts(&s.account)[0].clone()]);
+    assert_eq!(s.server.calendar_trusted(), rustle_engine::calendar::trusted_hosts(&s.account));
 
     assert!(set_calendar_address(&s.store, s.account.id, "http://caldav.icloud.com").is_err());
     assert_eq!(calendar_address(&s.store, s.account.id).unwrap(), None, "a refused address is not kept");
@@ -400,7 +400,7 @@ async fn a_typed_calendar_address_is_used_and_its_domain_trusted() {
     assert!(s.store.list_calendars(s.account.id).unwrap().is_empty(), "the old server's calendars are gone");
     s.sync_at(1100).await.expect("found again from the typed address");
     assert_eq!(s.server.calendar_starts().last().map(String::as_str), Some("https://caldav.icloud.com/"));
-    assert!(s.server.calendar_trusted().contains(&"icloud.com".to_string()));
+    assert!(s.server.calendar_trusted().contains(&"*.icloud.com".to_string()));
 
     // Nothing found at a typed address is an error the user sees, and no week-long wait.
     set_calendar_address(&s.store, s.account.id, "https://dav.wrong.example/").unwrap();
@@ -413,7 +413,7 @@ async fn a_typed_calendar_address_is_used_and_its_domain_trusted() {
     set_calendar_address(&s.store, s.account.id, "").unwrap();
     s.sync_at(1200).await;
     assert_eq!(s.server.calendar_starts().last().map(String::as_str), Some("https://example.org/.well-known/caldav"));
-    assert!(!s.server.calendar_trusted().contains(&"icloud.com".to_string()));
+    assert!(!s.server.calendar_trusted().contains(&"*.icloud.com".to_string()));
 }
 
 /// Review: a sync that was running when the user saved another address
@@ -431,6 +431,6 @@ async fn a_calendar_address_saved_during_a_sync_wins() {
     s.sync_at(1000).await.expect("synced from the new address");
     assert_eq!(calendar_address(&s.store, account).unwrap().as_deref(), Some("https://caldav.icloud.com/"));
     assert_eq!(s.server.calendar_starts().last().map(String::as_str), Some("https://caldav.icloud.com/"));
-    assert!(s.server.calendar_trusted().contains(&"icloud.com".to_string()));
+    assert!(s.server.calendar_trusted().contains(&"*.icloud.com".to_string()));
     assert_eq!(s.store.list_calendars(account).unwrap().len(), 1, "the calendars of the round that counted");
 }
