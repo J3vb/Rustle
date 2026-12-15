@@ -437,6 +437,7 @@ pub struct MailView {
     pictures: HashMap<String, (Arc<gpui::Image>, (f32, f32))>,
     /// Virus checks of the open message's pictures; only passed ones are drawn.
     picture_checks: picture_check::PictureChecks,
+    picture_worker: Option<picture_check::PictureWorker>,
     /// Virus checks of the attachments forwards carry along, by original mail.
     forward_checks: forward_check::ForwardChecks,
     /// The page pictures the web view was last given (see `sync_web`).
@@ -631,6 +632,7 @@ impl MailView {
             reading_shown: None,
             pictures: HashMap::new(),
             picture_checks: HashMap::new(),
+            picture_worker: None,
             forward_checks: HashMap::new(),
             web_pictures: Vec::new(),
             pdfs: HashMap::new(),

@@ -24,96 +24,123 @@ pub(super) enum Check {
 /// Per picture key: the bytes that were checked, and the answer.
 pub(super) type PictureChecks = HashMap<String, (Arc<Vec<u8>>, Check)>;
 
+/// One picture waiting for its check: its mail, key and bytes, and the span.
+type Job = (i64, String, Arc<Vec<u8>>, tracing::Span);
+/// One answer.
+type Answer = (String, Arc<Vec<u8>>, Check);
+
+/// The view's one picture-check worker: a thread that checks one picture at a
+/// time, in the order they came, so pictures use one of the scanner's few
+/// slots. Dropped (with the view) it ends.
+pub(super) struct PictureWorker {
+    jobs: async_channel::Sender<Job>,
+    /// The open mail: the worker skips pictures of a mail that was left.
+    open: Arc<std::sync::atomic::AtomicI64>,
+}
+
 impl MailView {
-    /// Start checks for the open mail's pictures that have none yet. Checks
-    /// for pictures that are gone or changed (another mail) are dropped.
+    /// Queue a check for each of the open mail's pictures that has none yet.
+    /// Checks for pictures that are gone or changed (another mail) are dropped.
     pub(super) fn sync_picture_checks(&mut self, cx: &mut Context<Self>) {
         let pictures = &self.state.pictures;
         self.picture_checks.retain(|src, (data, _)| pictures.get(src).is_some_and(|p| Arc::ptr_eq(data, &p.data)));
-        // One batch at a time, so pictures use one of the scanner's few slots;
-        // pictures that came in meanwhile get the next batch.
-        if self.picture_checks.values().any(|(_, c)| *c == Check::Running) {
-            return;
-        }
-        let pictures = &self.state.pictures;
         let todo: Vec<(String, Arc<Vec<u8>>)> = pictures
             .iter()
             .filter(|(src, _)| !self.picture_checks.contains_key(*src))
             .map(|(src, p)| (src.clone(), p.data.clone()))
             .collect();
+        let open = match &self.state.body {
+            crate::state::BodyView::Ready(id, _) => Some(*id),
+            _ => None,
+        };
+        if let Some(w) = &self.picture_worker {
+            w.open.store(open.map_or(-1, |id| id.0), std::sync::atomic::Ordering::Relaxed);
+        }
         if todo.is_empty() {
             return;
         }
-        for (src, data) in &todo {
+        let span = match open {
+            Some(id) => self.attachment_span("picture_check", id, None),
+            None => tracing::info_span!("picture_check"),
+        };
+        let mail = open.map_or(-1, |id| id.0);
+        span.in_scope(|| tracing::debug!(count = todo.len(), "pictures queued for the virus check"));
+        for (src, data) in todo {
             self.picture_checks.insert(src.clone(), (data.clone(), Check::Running));
-        }
-        let span = match &self.state.body {
-            crate::state::BodyView::Ready(id, _) => self.attachment_span("picture_check", *id, None),
-            _ => tracing::info_span!("picture_check"),
-        };
-        let batch: Vec<Arc<Vec<u8>>> = todo.iter().map(|(_, data)| data.clone()).collect();
-        // One picture at a time (the scanner allows only a few checks at once),
-        // each answer sent back as soon as it is ready.
-        let (tx, rx) = async_channel::unbounded();
-        let job = move || {
-            let _span = span.entered();
-            for (src, data) in todo {
-                if tx.receiver_count() == 0 {
-                    break;
-                }
+            if cfg!(test) {
                 let check = check_picture(&data);
-                if tx.send_blocking((src, data, check)).is_err() {
-                    break;
-                }
+                self.picture_answered((src, data, check), cx);
+                continue;
             }
-        };
-        if cfg!(test) {
-            job();
-        } else if let Err(e) = std::thread::Builder::new().name("picture-check".into()).spawn(job) {
-            tracing::warn!(error = %e, "could not start the picture check; trying again shortly");
-            for data in &batch {
-                let src = self.picture_checks.iter().find(|(_, (d, _))| Arc::ptr_eq(d, data)).map(|(s, _)| s.clone());
-                if let Some(src) = src {
-                    self.picture_checks.insert(src.clone(), (data.clone(), Check::Refused(None)));
-                    self.retry_picture_later(src, data.clone(), cx);
-                }
+            let sent = self
+                .picture_worker(mail, cx)
+                .and_then(|w| w.jobs.try_send((mail, src.clone(), data.clone(), span.clone())).ok());
+            if sent.is_none() {
+                // No worker (it could not start, or it stopped): try again later.
+                self.picture_worker = None;
+                self.picture_answered((src, data, Check::Refused(None)), cx);
             }
+        }
+    }
+
+    /// The worker, started on first use.
+    fn picture_worker(&mut self, mail: i64, cx: &mut Context<Self>) -> Option<&PictureWorker> {
+        if self.picture_worker.is_none() {
+            let (jobs, queue) = async_channel::unbounded::<Job>();
+            let (answers, answered) = async_channel::unbounded::<Answer>();
+            let open = Arc::new(std::sync::atomic::AtomicI64::new(mail));
+            let now_open = open.clone();
+            let started = std::thread::Builder::new().name("picture-check".into()).spawn(move || {
+                while let Ok((mail, src, data, span)) = queue.recv_blocking() {
+                    if now_open.load(std::sync::atomic::Ordering::Relaxed) != mail {
+                        continue;
+                    }
+                    let _span = span.entered();
+                    // A panic in the check must not leave the picture waiting for ever.
+                    let check = std::panic::catch_unwind(|| check_picture(&data)).unwrap_or(Check::Refused(None));
+                    if answers.send_blocking((src, data, check)).is_err() {
+                        break;
+                    }
+                }
+            });
+            if let Err(e) = started {
+                tracing::warn!(error = %e, "could not start the picture check");
+                return None;
+            }
+            cx.spawn(async move |this, cx| {
+                while let Ok(answer) = answered.recv().await {
+                    if this.update(cx, |view, cx| view.picture_answered(answer, cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            self.picture_worker = Some(PictureWorker { jobs, open });
+        }
+        self.picture_worker.as_ref()
+    }
+
+    /// Keep an answer, if the picture is still the one that was checked.
+    fn picture_answered(&mut self, (src, data, check): Answer, cx: &mut Context<Self>) {
+        if !self.picture_checks.get(&src).is_some_and(|(d, _)| Arc::ptr_eq(d, &data)) {
             return;
         }
-        cx.spawn(async move |this, cx| {
-            while let Ok((src, data, check)) = rx.recv().await {
-                let wanted = this.update(cx, |view, cx| {
-                    // Only the check of these very bytes may answer for the picture.
-                    let mine = view.picture_checks.get(&src).is_some_and(|(d, _)| Arc::ptr_eq(d, &data));
-                    if mine {
-                        match check {
-                            Check::Refused(Some(by)) => {
-                                view.state.status = Status::Error(format!(
-                                    "{by} says a picture in this mail is dangerous. Rustle does not show it."
-                                ))
-                            }
-                            Check::Refused(None) => {
-                                view.state.status = Status::Error(
-                                    "Some pictures wait for the virus scanner, which is not answering. Rustle tries again shortly.".into(),
-                                );
-                                view.retry_picture_later(src.clone(), data.clone(), cx);
-                            }
-                            _ => {}
-                        }
-                        view.picture_checks.insert(src, (data, check));
-                        cx.notify();
-                    }
-                    // Another mail opened: the rest of this batch is not needed.
-                    batch
-                        .iter()
-                        .any(|d| view.picture_checks.values().any(|(m, c)| Arc::ptr_eq(m, d) && *c == Check::Running))
-                });
-                if !wanted.unwrap_or(false) {
-                    break;
-                }
+        match check {
+            Check::Refused(Some(by)) => {
+                self.state.status =
+                    Status::Error(format!("{by} says a picture in this mail is dangerous. Rustle does not show it."))
             }
-        })
-        .detach();
+            Check::Refused(None) => {
+                self.state.status = Status::Error(
+                    "Some pictures wait for the virus scanner, which is not answering. Rustle tries again shortly."
+                        .into(),
+                );
+                self.retry_picture_later(src.clone(), data.clone(), cx);
+            }
+            _ => {}
+        }
+        self.picture_checks.insert(src, (data, check));
+        cx.notify();
     }
 
     /// After a check that did not finish (the scanner was busy or slow), forget

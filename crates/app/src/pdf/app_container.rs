@@ -67,7 +67,10 @@ impl Container {
             // and there the user usually may not change a file's permissions.
             Err(_) if every_app_may_run(program) => Ok(container),
             // Elsewhere the container could not even start the helper.
-            Err(e) => Err(e),
+            Err(e) => Err(windows::core::Error::new(
+                e.code(),
+                format!("{}; keep rustle.exe in a folder of your own, such as Downloads", e.message()),
+            )),
         }
     }
 

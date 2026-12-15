@@ -162,9 +162,7 @@ fn start(cmd: &HelperCmd) -> std::io::Result<Running> {
     // started at all.
     let container = super::app_container::Container::for_program(&cmd.program).map_err(|e| {
         warn!(error = %e, "no AppContainer for the PDF reader; preview refused");
-        std::io::Error::other(format!(
-            "could not set up the PDF reader's sandbox ({e}). Keep rustle.exe in a folder of your own, such as Downloads"
-        ))
+        std::io::Error::other(format!("could not set up the PDF reader's sandbox ({e})"))
     })?;
     let (process, stdin, stdout) =
         super::sandbox::spawn_confined(&cmd.program, &cmd.args, MEMORY_LIMIT, Some(&container))?;
