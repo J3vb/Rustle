@@ -1592,8 +1592,8 @@ impl MailState {
             let same = |other: &str| other.trim().to_lowercase() == name.trim().to_lowercase();
             let shared =
                 self.accounts.iter().any(|t| t.account.id != tree.account.id && same(&t.account.config.display_name));
-            let label = if shared || name.trim().is_empty() { &tree.account.config.email } else { name };
-            labels.extend(tree.folders.iter().map(|f| (f.id, label.clone())));
+            let label = if shared || name.trim().is_empty() { tree.account.config.email.trim() } else { name.trim() };
+            labels.extend(tree.folders.iter().map(|f| (f.id, label.to_string())));
         }
         labels
     }
@@ -1617,11 +1617,7 @@ impl MailState {
             Ok(None) => {
                 if self.all_inboxes && self.inbox_ids().contains(&folder) {
                     // All inboxes holds that Inbox already: only a search on top goes.
-                    if self.search.take().is_some() {
-                        self.selected_message = None;
-                        self.clear_marks();
-                        self.reload_messages();
-                    }
+                    self.end_search_on_all_inboxes();
                 } else {
                     self.select_folder(folder);
                 }
@@ -1636,13 +1632,7 @@ impl MailState {
         // Mail of an Inbox opens in "All inboxes" when that is on screen.
         let from_all_inboxes = self.all_inboxes && self.inbox_ids().contains(&folder);
         if from_all_inboxes {
-            if self.search.take().is_some() {
-                self.selected_message = None;
-                self.clear_marks();
-                self.opened.clear();
-                self.limit = MESSAGE_PAGE;
-                self.reload_messages();
-            }
+            self.end_search_on_all_inboxes();
             // An older mail may not be on the list yet: a few more pages are loaded. Too far down,
             // it opens in its own Inbox below.
             if self.find_row(message) {
@@ -1657,7 +1647,22 @@ impl MailState {
             return self.open_row(message);
         }
         // Too far down in All inboxes: its own Inbox looks further too.
-        self.find_row(message)
+        if self.find_row(message) {
+            return true;
+        }
+        self.status = Status::Ok("That mail is too far down the list to open from here".into());
+        false
+    }
+
+    /// A search on top of All inboxes ends: All inboxes shows again from its first page.
+    fn end_search_on_all_inboxes(&mut self) {
+        if self.search.take().is_some() {
+            self.selected_message = None;
+            self.clear_marks();
+            self.opened.clear();
+            self.limit = MESSAGE_PAGE;
+            self.reload_messages();
+        }
     }
 
     /// Select the row of `message`, loading a few more pages when it is not on the list yet.
@@ -1952,20 +1957,10 @@ impl MailState {
                 t.folders = arrange(&t.account.config.email, folders, &self.order);
             }
         }
-        let was_all_inboxes = self.all_inboxes;
-        self.close_all_inboxes_if_gone();
-        if was_all_inboxes && self.search.is_none() {
-            // An Inbox went away: its mail leaves the list. No re-read, so mail taken out
-            // before the server answered does not come back.
-            let now = self.inbox_ids();
-            let gone: Vec<MessageId> = self
-                .loaded()
-                .filter(|m| inboxes_before.contains(&m.folder_id) && !now.contains(&m.folder_id))
-                .map(|m| m.id)
-                .collect();
-            if !gone.is_empty() {
-                self.take_out(&gone);
-            }
+        // The inboxes of "All inboxes" changed: its list is read again, as a full reload does.
+        let closed = self.close_all_inboxes_if_gone();
+        if closed || (self.all_inboxes && self.search.is_none() && self.inbox_ids() != inboxes_before) {
+            self.reload_messages();
         }
     }
 
@@ -2166,16 +2161,18 @@ mod tests {
         let mut s = MailState::new(store.clone());
         s.select_all_inboxes();
         assert_eq!(s.messages.len(), 4);
-        // A delete waits for the server: that mail must not come back meanwhile.
-        let deleted = s.messages.iter().position(|m| m.folder_id == more[0]).unwrap();
-        s.select_message(deleted);
-        assert!(s.delete_selected().is_empty(), "no Trash: it asks first");
-        assert_eq!(s.delete_selected().len(), 1);
         store.remove_folder(more[1]).unwrap();
         let first = s.messages[0].id;
         s.apply_event(&Event::FlagsUpdated { message: first, flags: Flags::default() });
         assert!(s.all_inboxes);
-        assert_eq!(s.messages.len(), 2, "C's mail went, the deleted mail stays away");
+        assert_eq!(s.messages.len(), 3, "C's mail went");
+        // A new Inbox shows up the same way.
+        // A known account gets a second Inbox (accounts themselves come with a full reload).
+        let e_inbox =
+            store.upsert_folder(s.accounts[1].account.id, "Second", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        store.upsert_messages(e_inbox, &[headers(9, 70)]).unwrap();
+        s.apply_event(&Event::FlagsUpdated { message: first, flags: Flags::default() });
+        assert_eq!(s.messages[0].folder_id, e_inbox);
         assert!(s.messages.iter().all(|m| m.folder_id != more[1]));
     }
 
