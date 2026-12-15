@@ -91,3 +91,33 @@ fn an_unanswered_question_is_gone_after_opening_another_mail(cx: &mut TestAppCon
     assert!(rec.take().is_empty(), "the warning still asks first");
     assert!(cx.debug_bounds("invite-confirm").is_some());
 }
+
+/// Review: the question also came back after a view that shows no mail
+/// (several selected, nothing selected) or another screen.
+#[gpui::test]
+fn an_unanswered_question_is_gone_after_a_view_without_the_mail(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
+    let accept = center(cx, "invite-accept");
+    cx.simulate_click(accept, Modifiers::none());
+    assert!(cx.debug_bounds("invite-confirm").is_some());
+    let other = center(cx, "message-1");
+    cx.simulate_click(other, Modifiers::control());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("invite-card").is_none(), "two mails selected: no mail shown");
+    let first = center(cx, "message-0");
+    cx.simulate_click(first, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("invite-card").is_some());
+    assert!(cx.debug_bounds("invite-confirm").is_none(), "the old question does not come back");
+
+    let accept = center(cx, "invite-accept");
+    cx.simulate_click(accept, Modifiers::none());
+    assert!(cx.debug_bounds("invite-confirm").is_some());
+    view.update(cx, |v, cx| v.show_screen(Screen::Calendar, cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| v.show_screen(Screen::Mail, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("invite-card").is_some());
+    assert!(cx.debug_bounds("invite-confirm").is_none(), "another screen also drops it");
+}

@@ -27,18 +27,30 @@ pub(super) struct InviteShown {
 }
 
 /// An answer waiting for "Send anyway" (the mail is not from the organizer),
-/// and which mail's card was drawn last. The question belongs to one visit of
-/// one mail: open another mail and it is gone, not waiting for the way back.
+/// and which mail the reading pane showed last. The question belongs to one
+/// visit of one mail: show another mail, nothing, or another screen, and it
+/// is gone instead of waiting for the way back.
 #[derive(Default)]
 pub(super) struct InviteConfirm {
     waiting: Cell<Option<(MessageId, Answer)>>,
     drawn_for: Cell<Option<MessageId>>,
+    drawn_now: Cell<Option<MessageId>>,
 }
 
 impl InviteConfirm {
     /// A mail is drawn (also while its text loads). Another mail drops the question.
     pub(super) fn seen(&self, id: MessageId) {
+        self.drawn_now.set(Some(id));
         if self.drawn_for.replace(Some(id)) != Some(id) {
+            self.waiting.set(None);
+        }
+    }
+
+    /// The reading pane is drawn. When it showed no mail this time (no
+    /// selection, several selected, drafts), the question is dropped.
+    pub(super) fn pane_drawn(&self) {
+        let now = self.drawn_now.take();
+        if self.drawn_for.replace(now) != now {
             self.waiting.set(None);
         }
     }
@@ -54,7 +66,7 @@ impl InviteConfirm {
         self.waiting.set(Some((id, answer)));
     }
 
-    fn clear(&self) {
+    pub(super) fn clear(&self) {
         self.waiting.set(None);
     }
 }
