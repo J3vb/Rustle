@@ -2166,6 +2166,7 @@ mod tests {
         s.apply_event(&Event::FlagsUpdated { message: first, flags: Flags::default() });
         assert!(s.all_inboxes);
         assert_eq!(s.messages.len(), 3, "C's mail went");
+        assert!(s.messages.iter().all(|m| m.folder_id != more[1]));
         // A new Inbox shows up the same way.
         // A known account gets a second Inbox (accounts themselves come with a full reload).
         let e_inbox =
@@ -2173,7 +2174,6 @@ mod tests {
         store.upsert_messages(e_inbox, &[headers(9, 70)]).unwrap();
         s.apply_event(&Event::FlagsUpdated { message: first, flags: Flags::default() });
         assert_eq!(s.messages[0].folder_id, e_inbox);
-        assert!(s.messages.iter().all(|m| m.folder_id != more[1]));
     }
 
     /// A notice for Inbox mail too far down in All inboxes: it opens in its own Inbox.
