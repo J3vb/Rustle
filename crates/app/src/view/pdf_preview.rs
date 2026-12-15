@@ -52,15 +52,15 @@ impl MailView {
             .filter(|a| is_pdf(a) && a.size <= crate::pdf::MAX_BYTES && !self.pdfs.contains_key(&(id, a.index)))
             .cloned()
             .collect();
-        let folder = self.state.selected().filter(|m| m.id == id).map(|m| m.folder_id.0);
         for att in wanted {
             let cancel = crate::pdf::worker::Cancel::new();
             let flag = cancel.0.clone();
+            let mine = cancel.0.clone();
             self.pdfs.insert((id, att.index), PdfView::Loading(cancel));
             let store = self.state.store().clone();
             let index = att.index;
             let name = att.filename.clone();
-            let span = tracing::info_span!("pdf_preview", message_id = id.0, folder_id = folder, attachment = index);
+            let span = self.attachment_span("pdf_preview", id, index);
             let task = cx.background_spawn(tracing::Instrument::instrument(
                 async move {
                     let raw = store.get_body(id).map_err(|e| Drawn::Failed(e.to_string()))?;
@@ -77,7 +77,12 @@ impl MailView {
             cx.spawn(async move |this, cx| {
                 let result = task.await;
                 let _ = this.update(cx, |view, cx| {
+                    // Only the run that is still wanted may fill the slot: a stopped one
+                    // from an earlier visit to this mail must not replace a new one.
                     let Some(slot) = view.pdfs.get_mut(&(id, index)) else { return };
+                    if !matches!(slot, PdfView::Loading(c) if Arc::ptr_eq(&c.0, &mine)) {
+                        return;
+                    }
                     *slot = match result {
                         Ok(p) => PdfView::Ready {
                             pages: p
@@ -122,10 +127,10 @@ impl MailView {
             PdfView::Loading(_) => "Drawing preview…".to_string(),
             PdfView::Failed(e) => format!("No preview: {e}"),
             PdfView::Flagged(_) => unreachable!("shown as a warning above"),
-            PdfView::Ready { pages, total } if *total > pages.len() => {
+            PdfView::Ready { pages, total } if *total > pages.last().map_or(0, |p| p.number) => {
                 format!(
                     "Pages 1–{} of {total}. Click a page to see it bigger; open the file to see the rest.",
-                    pages.len()
+                    pages.last().map_or(0, |p| p.number)
                 )
             }
             PdfView::Ready { total, .. } => {
@@ -210,4 +215,20 @@ fn flagged_warning(ix: usize, filename: &str, by: &str) -> gpui::AnyElement {
                 .child("Rustle will not show, save or open it. Do not open it another way; delete this mail if you do not trust it."),
         )
         .into_any_element()
+}
+
+impl MailView {
+    /// A span for work on attachment `index` of `message`, with its account and folder.
+    pub(super) fn attachment_span(&self, name: &'static str, message: MessageId, index: usize) -> tracing::Span {
+        let folder = self.state.messages.iter().find(|m| m.id == message).map(|m| m.folder_id);
+        let account = folder.and_then(|f| self.state.folder(f)).map(|f| f.account_id.0);
+        tracing::info_span!(
+            "attachment",
+            step = name,
+            message_id = message.0,
+            folder_id = folder.map(|f| f.0),
+            account_id = account,
+            index
+        )
+    }
 }

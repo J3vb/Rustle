@@ -1883,7 +1883,9 @@ impl MailView {
             return;
         };
         let store = self.state.store().clone();
+        let span = self.attachment_span("open", message, att.index);
         let task = cx.background_spawn(async move {
+            let _span = span.entered();
             let path = crate::attachments::save(&store, message, att.index, &att.filename, &dir)?;
             let opened = crate::attachments::safe_to_open(&path);
             if opened {
@@ -1919,10 +1921,12 @@ impl MailView {
         let name = crate::attachments::safe_file_name(&att.filename);
         let chosen = cx.prompt_for_new_path(&dir, Some(&name));
         let store = self.state.store().clone();
+        let span = self.attachment_span("save_as", message, att.index);
         cx.spawn(async move |this, cx| {
             let result = match chosen.await {
                 Ok(Ok(Some(path))) => {
                     cx.background_spawn(async move {
+                        let _span = span.entered();
                         crate::attachments::save_to(&store, message, att.index, &path)?;
                         anyhow::Ok(path)
                     })

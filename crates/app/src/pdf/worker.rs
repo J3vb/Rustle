@@ -20,8 +20,9 @@ pub const TIME_LIMIT: Duration = Duration::from_secs(20);
 /// Most memory a helper may use (Windows enforces it).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const MEMORY_LIMIT: usize = 1024 * 1_048_576;
-/// Most bytes a helper may send back: five pages at the pixel cap, as PNG, fit well.
-const MAX_REPLY: usize = 96 * 1_048_576;
+/// Most bytes a helper may send back: every page at the pixel cap as 4 bytes a
+/// pixel (a PNG that does not compress at all), plus room for the headers.
+const MAX_REPLY: usize = super::MAX_PAGES * super::MAX_PAGE_PIXELS as usize * 4 + 1_048_576;
 /// Helpers that may run at the same time, so a mail with many PDFs cannot fill memory.
 const AT_ONCE: usize = 2;
 

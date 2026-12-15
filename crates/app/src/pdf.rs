@@ -75,10 +75,15 @@ pub fn render_preview(data: Vec<u8>, width: f32) -> Result<PdfPreview, String> {
     let interpreter = InterpreterSettings::default();
     let settings = RenderSettings::default();
     let mut out = Vec::new();
-    for (ix, page) in pages.iter().enumerate().take(MAX_PAGES) {
+    for (ix, page) in pages.iter().enumerate() {
+        if out.len() == MAX_PAGES {
+            break;
+        }
         let (w, h) = page.render_dimensions();
         let shown_height = h * width / w;
-        if w <= 0.0 || h <= 0.0 || !shown_height.is_finite() || shown_height > MAX_SHOWN_HEIGHT {
+        // The same checks the reply gets in `wire`: a page that would fail them is
+        // left out here, so it cannot sink the pages around it.
+        if !(w > 0.0 && h > 0.0 && shown_height > 0.0 && shown_height <= MAX_SHOWN_HEIGHT) {
             debug!(page = ix + 1, "PDF page left out: no size or a sliver");
             continue;
         }
@@ -90,6 +95,11 @@ pub fn render_preview(data: Vec<u8>, width: f32) -> Result<PdfPreview, String> {
             &settings,
             &PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE },
         );
+        let pixels = pixmap.width() as f32 * pixmap.height() as f32;
+        if pixels == 0.0 || pixels > MAX_PAGE_PIXELS {
+            debug!(page = ix + 1, pixels, "PDF page left out: drawn too small or too big");
+            continue;
+        }
         match pixmap.into_png() {
             Ok(png) => out.push(PdfPage { png, width, height: shown_height, number: ix + 1 }),
             Err(e) => warn!(error = %e, "could not encode a PDF page"),
@@ -111,15 +121,20 @@ pub mod tests {
         pdf_with_pages_of(400, 800)
     }
 
-    fn pdf_with_pages_of(page_width: u32, page_height: u32) -> Vec<u8> {
-        let content = "0 0 0 rg 100 400 200 200 re f";
-        let objects = [
+    /// Empty pages of the given sizes, in points.
+    fn pdf_with_sizes(sizes: &[(u32, u32)]) -> Vec<u8> {
+        let kids: Vec<String> = (0..sizes.len()).map(|i| format!("{} 0 R", i + 3)).collect();
+        let mut objects = vec![
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-            "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".to_string(),
-            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_width} {page_height}] /Contents 4 0 R >>"),
-            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
-            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_width} {page_height}] >>"),
+            format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), sizes.len()),
         ];
+        for (w, h) in sizes {
+            objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] >>"));
+        }
+        with_xref(&objects)
+    }
+
+    fn with_xref(objects: &[String]) -> Vec<u8> {
         let mut pdf = b"%PDF-1.4\n".to_vec();
         let mut offsets = Vec::new();
         for (i, body) in objects.iter().enumerate() {
@@ -135,6 +150,18 @@ pub mod tests {
             format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes(),
         );
         pdf
+    }
+
+    fn pdf_with_pages_of(page_width: u32, page_height: u32) -> Vec<u8> {
+        let content = "0 0 0 rg 100 400 200 200 re f";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".to_string(),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_width} {page_height}] /Contents 4 0 R >>"),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_width} {page_height}] >>"),
+        ];
+        with_xref(&objects)
     }
 
     #[test]
@@ -157,6 +184,18 @@ pub mod tests {
         assert!((size.width * size.height) as f32 <= MAX_PAGE_PIXELS * 1.01, "{size:?}");
         assert_eq!(p.pages[0].width, 640.0, "shown at the same size, only less sharp");
         assert_eq!(p.pages[0].height, 28_000.0);
+    }
+
+    /// Review finding: a sliver page counted towards the five, so fewer good
+    /// pages were drawn than there were.
+    #[test]
+    fn sliver_pages_do_not_use_up_the_five() {
+        let mut sizes = vec![(1, 14_400)];
+        sizes.extend([(400, 800); 6]);
+        let p = render_preview(pdf_with_sizes(&sizes), 340.0).unwrap();
+        assert_eq!(p.pages.len(), MAX_PAGES);
+        assert_eq!(p.pages.iter().map(|pg| pg.number).collect::<Vec<_>>(), [2, 3, 4, 5, 6]);
+        assert_eq!(p.total_pages, 7);
     }
 
     /// Review finding: a page a fraction of a point wide was drawn with a shown
