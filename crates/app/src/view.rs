@@ -1784,15 +1784,24 @@ impl MailView {
     }
 
     fn next_folder(&mut self, _: &NextFolder, _: &mut Window, cx: &mut Context<Self>) {
+        self.clear_search_box(cx);
         self.state.move_folder(1);
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }
 
     fn prev_folder(&mut self, _: &PrevFolder, _: &mut Window, cx: &mut Context<Self>) {
+        self.clear_search_box(cx);
         self.state.move_folder(-1);
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
+    }
+
+    /// A folder change ends the search: the box is emptied too, so it does not run again.
+    fn clear_search_box(&mut self, cx: &mut Context<Self>) {
+        if !self.search.read(cx).text().is_empty() {
+            self.search.update(cx, |input, cx| input.set_text("", cx));
+        }
     }
 
     fn on_resize(&mut self, e: &DragMoveEvent<ResizeHandle>, window: &mut Window, cx: &mut Context<Self>) {

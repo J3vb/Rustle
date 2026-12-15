@@ -288,11 +288,11 @@ impl MailState {
             info!("one inbox left: all inboxes closed");
             self.all_inboxes = false;
             self.selected_folder = self.inbox_ids().first().copied().or_else(|| self.default_folder());
+            self.opened.clear();
+            self.limit = MESSAGE_PAGE;
             if self.search.is_none() {
                 self.clear_marks();
                 self.selected_message = None;
-                self.opened.clear();
-                self.limit = MESSAGE_PAGE;
             }
         } else if !still_exists {
             self.selected_folder = self.default_folder();
@@ -1580,19 +1580,16 @@ impl MailState {
 
     /// Show one message: open its folder and select it. False when it is not there (any more).
     pub fn show_message(&mut self, folder: FolderId, message: MessageId) -> bool {
-        let mut folder = folder;
-        if self.all_inboxes {
-            // Where the mail is now: a sync may have moved it since the notice.
-            match self.store.message_summary(message) {
-                Ok(Some(m)) => folder = m.folder_id,
-                // Not stored (any more): nothing to open, so All inboxes stays as it is.
-                Ok(None) => return false,
-                Err(e) => {
-                    error!(error = %e, message = message.0, "could not look up the mail of a notice");
-                    return false;
-                }
+        // Where the mail is now: a sync may have moved it since the notice.
+        let folder = match self.store.message_summary(message) {
+            Ok(Some(m)) => m.folder_id,
+            // Not stored (any more): nothing to open, so the list stays as it is.
+            Ok(None) => return false,
+            Err(e) => {
+                error!(error = %e, message = message.0, "could not look up the mail of a notice");
+                folder
             }
-        }
+        };
         // Mail of an Inbox opens in "All inboxes" when that is on screen.
         if self.all_inboxes && self.inbox_ids().contains(&folder) {
             if self.search.take().is_some() {
@@ -1615,7 +1612,9 @@ impl MailState {
     }
 
     /// Select the row of `message`, loading a few more pages when it is not on the list yet.
+    /// When it is not found, the list goes back to the size it had.
     fn find_row(&mut self, message: MessageId) -> bool {
+        let limit = self.limit;
         for _ in 0..10 {
             if self.open_row(message) {
                 return true;
@@ -1623,6 +1622,10 @@ impl MailState {
             if !self.show_more() {
                 break;
             }
+        }
+        if self.limit != limit {
+            self.limit = limit;
+            self.reload_messages();
         }
         false
     }
@@ -2069,6 +2072,20 @@ mod tests {
         assert!(!s.all_inboxes);
         assert_eq!(s.selected_folder, Some(other_inbox));
         assert_eq!(s.selection_len(), 0, "marks of the old list are gone");
+    }
+
+    /// A notice for mail that a sync moved since: it opens where the mail is now.
+    #[test]
+    fn a_notice_follows_mail_that_moved() {
+        let (store, _, inbox, sent) = store_with_mail();
+        store.upsert_messages(sent, &[headers(7, 5)]).unwrap();
+        let mut s = MailState::new(store.clone());
+        let moved = store.list_messages(sent, 1, 0).unwrap().remove(0);
+        assert!(s.show_message(inbox, moved.id), "the notice still names the Inbox");
+        assert_eq!(s.selected_folder, Some(sent));
+        assert_eq!(s.selected().map(|m| m.id), Some(moved.id));
+        assert!(!s.show_message(inbox, MessageId(99_999)), "gone: nothing to open");
+        assert_eq!(s.selected_folder, Some(sent), "and the list stays");
     }
 
     /// Two accounts with the same sender name: All inboxes tells them apart by address.
