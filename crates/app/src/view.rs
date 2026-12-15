@@ -8401,6 +8401,7 @@ mod tests {
 
     mod actions;
     mod columns;
+    mod compose;
     mod notice_privacy;
     mod pdf;
     mod safe_link;
