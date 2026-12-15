@@ -1,7 +1,5 @@
 //! UI state without any GPUI types, so it can be tested with plain unit tests.
 
-mod tags;
-
 use std::collections::{HashMap, HashSet};
 
 use rustle_domain::{Account, AccountId, Folder, FolderId, FolderRole, MessageBody, MessageId, MessageSummary};
@@ -10,6 +8,13 @@ use rustle_storage::Store;
 use tracing::{debug, error, info};
 
 use crate::sidebar::{Collapsed, Order, arrange};
+
+mod own_replies;
+mod quick;
+mod rules;
+mod snooze;
+mod tags;
+mod unsubscribe;
 
 /// How many messages the list loads at first, and how many more each time the
 /// end of the list comes into view.
@@ -91,7 +96,8 @@ pub enum ThreadRow {
     Single,
     /// The newest mail of a conversation of `count` mails in this list. `flagged`
     /// and `files`: what the row should show, for a closed conversation any of its mail.
-    Lead { count: usize, unread: usize, open: bool, flagged: bool, files: bool },
+    /// `size`: the bytes the row stands for, for a closed conversation all its mail.
+    Lead { count: usize, unread: usize, open: bool, flagged: bool, files: bool, size: usize },
     /// An older mail of a conversation that is shown opened.
     Member,
 }
@@ -113,6 +119,8 @@ pub struct MailState {
     pub body: BodyView,
     /// While set, the list shows search results from all folders instead of one folder.
     pub search: Option<String>,
+    quick: rustle_storage::QuickFilter, // see state/quick.rs
+    list_order: rustle_storage::ListOrder,
     /// Pictures of the open message by their `src` (cid: or web address).
     pub pictures: std::collections::HashMap<String, Picture>,
     /// The pictures that came inside the open message, unpacked once when it was opened.
@@ -143,6 +151,8 @@ pub struct MailState {
     /// Commands that came out of handling an engine event; the view sends them.
     pending: Vec<Command>,
     syncing: HashSet<AccountId>,
+    /// Recent problems, so one is not lost when the status line moves on.
+    pub notices: crate::notices::Notices,
     /// How many messages the list may hold right now. Grows a page at a time.
     limit: u32,
     /// The store holds more messages for this list than `limit` let in.
@@ -230,6 +240,8 @@ impl MailState {
             last_sync: None,
             body: BodyView::Nothing,
             search: None,
+            quick: Default::default(),
+            list_order: Default::default(),
             pictures: std::collections::HashMap::new(),
             sent_pictures: std::collections::HashMap::new(),
             original: None,
@@ -245,6 +257,7 @@ impl MailState {
             update: Update::None,
             pending: Vec::new(),
             syncing: HashSet::new(),
+            notices: Default::default(),
             limit: MESSAGE_PAGE,
             has_more: false,
             older_on_server: 0,
@@ -314,10 +327,7 @@ impl MailState {
                 error!(error = %e, "search failed");
                 Vec::new()
             }),
-            (None, Some(f)) => self.store.list_messages(f, ask, 0).unwrap_or_else(|e| {
-                error!(error = %e, "could not load messages");
-                Vec::new()
-            }),
+            (None, Some(f)) => self.load_folder(f, ask),
             (None, None) => Vec::new(),
         };
         self.show_messages(found);
@@ -328,10 +338,14 @@ impl MailState {
         let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
         self.has_more = found.len() > self.limit as usize;
         found.truncate(self.limit as usize);
+        self.add_own_replies(&mut found);
         // The open message stays on screen: when newer mail of its conversation
         // came in and would fold it away, the conversation is shown opened.
         if let Some(open) = selected_uid.and_then(|id| found.iter().find(|m| m.id == id))
-            && found.iter().find(|m| thread_key(m) == thread_key(open)).is_some_and(|newest| newest.id != open.id)
+            && found
+                .iter()
+                .find(|m| thread_key(m) == thread_key(open) && !self.lives_elsewhere(m))
+                .is_some_and(|newest| newest.id != open.id)
         {
             self.opened.insert(thread_key(open));
         }
@@ -352,11 +366,6 @@ impl MailState {
         }
     }
 
-    /// Mail is grouped by conversation in a folder, not in search results.
-    fn grouping(&self) -> bool {
-        self.conversations && self.search.is_none()
-    }
-
     /// Turn loaded messages (newest first) into list rows: a conversation is one row,
     /// its newest mail, with the older ones folded away; an opened conversation has
     /// its mail on rows of their own, right under the newest.
@@ -367,14 +376,26 @@ impl MailState {
             return;
         }
         let mut order: Vec<i64> = Vec::new();
+        let mut placed: HashSet<i64> = HashSet::new();
         let mut groups: HashMap<i64, Vec<MessageSummary>> = HashMap::new();
         for m in found {
             let key = thread_key(&m);
-            let group = groups.entry(key).or_default();
-            if group.is_empty() {
+            // A conversation takes the place of its newest mail of this folder, so a sent
+            // answer doesn't move it up.
+            if !self.lives_elsewhere(&m) && placed.insert(key) {
                 order.push(key);
             }
-            group.push(m);
+            groups.entry(key).or_default().push(m);
+        }
+        // A conversation is led by its newest mail of this folder. Sent answers only
+        // come along with mail of this folder; on their own they are not shown.
+        for group in groups.values_mut() {
+            if let Some(lead) = group.iter().position(|m| !self.lives_elsewhere(m)) {
+                let lead = group.remove(lead);
+                group.insert(0, lead);
+            } else {
+                group.clear();
+            }
         }
         self.opened.retain(|key| groups.get(key).is_some_and(|g| g.len() > 1));
         let mut rows = Vec::new();
@@ -398,17 +419,12 @@ impl MailState {
         self.messages.iter_mut().chain(self.folded.values_mut().flatten())
     }
 
-    /// How many messages the list holds, folded ones included.
-    pub fn loaded_len(&self) -> usize {
-        self.messages.len() + self.folded.values().map(Vec::len).sum::<usize>()
-    }
-
     /// Arrange the rows again after conversations were opened, closed or lost mail,
     /// without asking the store: changes not yet confirmed by the server stay.
     fn rearrange(&mut self, keep_selected: Option<MessageId>) {
         let mut all: Vec<MessageSummary> = std::mem::take(&mut self.messages);
         all.extend(std::mem::take(&mut self.folded).into_values().flatten());
-        all.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid)));
+        self.sort_rows(&mut all);
         self.arrange(all);
         self.selected_message = keep_selected.and_then(|id| self.messages.iter().position(|m| m.id == id));
     }
@@ -418,13 +434,16 @@ impl MailState {
         let Some(m) = self.messages.get(index).filter(|_| self.grouping()) else { return ThreadRow::Single };
         let key = thread_key(m);
         if let Some(rest) = self.folded.get(&m.id) {
-            let unread = usize::from(!m.flags.seen) + rest.iter().filter(|m| !m.flags.seen).count();
+            let unread =
+                usize::from(!m.flags.seen) + rest.iter().filter(|m| !m.flags.seen && !self.lives_elsewhere(m)).count();
             return ThreadRow::Lead {
                 count: rest.len() + 1,
                 unread,
                 open: false,
-                flagged: m.flags.flagged || rest.iter().any(|m| m.flags.flagged),
-                files: m.has_attachments || rest.iter().any(|m| m.has_attachments),
+                flagged: m.flags.flagged || rest.iter().any(|m| m.flags.flagged && !self.lives_elsewhere(m)),
+                files: m.has_attachments || rest.iter().any(|m| m.has_attachments && !self.lives_elsewhere(m)),
+                size: m.size as usize
+                    + rest.iter().filter(|m| !self.lives_elsewhere(m)).map(|m| m.size as usize).sum::<usize>(),
             };
         }
         if index > 0 && thread_key(&self.messages[index - 1]) == key {
@@ -435,7 +454,14 @@ impl MailState {
         if count > 1 {
             // Opened: every mail has its own row, so this row only speaks for itself.
             let unread = unread.min(usize::from(!m.flags.seen));
-            ThreadRow::Lead { count, unread, open: true, flagged: m.flags.flagged, files: m.has_attachments }
+            ThreadRow::Lead {
+                count,
+                unread,
+                open: true,
+                flagged: m.flags.flagged,
+                files: m.has_attachments,
+                size: m.size as usize,
+            }
         } else {
             ThreadRow::Single
         }
@@ -640,7 +666,7 @@ impl MailState {
             .unwrap_or(index);
         self.anchor = Some(self.messages[anchor].id);
         let (from, to) = (anchor.min(index), anchor.max(index));
-        self.marked = self.messages[from..=to].iter().map(|m| m.id).collect();
+        self.marked = self.messages[from..=to].iter().filter(|m| !self.lives_elsewhere(m)).map(|m| m.id).collect();
         self.selected_message = Some(index);
         if self.marked.len() < 2 {
             self.marked.clear();
@@ -673,7 +699,8 @@ impl MailState {
             self.selected_message = Some(0);
         }
         self.anchor = self.messages.first().map(|m| m.id);
-        self.marked = self.messages.iter().map(|m| m.id).collect();
+        // Everything of this folder: sent answers shown in a conversation stay out.
+        self.marked = self.messages.iter().filter(|m| !self.lives_elsewhere(m)).map(|m| m.id).collect();
         self.settle_marks();
     }
 
@@ -717,7 +744,8 @@ impl MailState {
         let mut ids = Vec::with_capacity(rows.len());
         for id in rows {
             ids.push(id);
-            ids.extend(self.folded.get(&id).into_iter().flatten().map(|m| m.id));
+            // A whole conversation is the mail of this folder; sent answers stay where they are.
+            ids.extend(self.folded.get(&id).into_iter().flatten().filter(|m| !self.lives_elsewhere(m)).map(|m| m.id));
         }
         ids
     }
@@ -750,6 +778,42 @@ impl MailState {
         } as usize;
         self.select_message(next);
         Some(next)
+    }
+
+    /// The next unread message below the selected one; after the last row, the
+    /// first unread one from the top. A closed conversation with unread mail inside
+    /// is opened at that mail. None when nothing else in the list is unread.
+    pub fn select_next_unread(&mut self) -> Option<usize> {
+        let n = self.messages.len();
+        let sel = self.selected_message;
+        let start = sel.map_or(0, |i| i + 1).min(n);
+        let row = sel
+            .filter(|&i| self.folded_unread(i))
+            .or_else(|| (start..n).chain(0..start).find(|&i| Some(i) != sel && self.has_unread(i)))?;
+        self.clear_marks();
+        // A closed conversation whose unread mail is inside: open it and go to that mail.
+        let found = if self.folded_unread(row) {
+            self.set_thread_open(row, true);
+            let key = thread_key(&self.messages[row]);
+            (row..self.messages.len())
+                .take_while(|&i| thread_key(&self.messages[i]) == key)
+                .find(|&i| !self.messages[i].flags.seen)
+                .unwrap_or(row)
+        } else {
+            row
+        };
+        self.select_message(found);
+        Some(found)
+    }
+
+    /// Row `i` is unread, or stands for a closed conversation with unread mail in it.
+    fn has_unread(&self, i: usize) -> bool {
+        !self.messages[i].flags.seen || self.folded_unread(i)
+    }
+
+    /// Row `i` stands for a closed conversation with unread mail folded inside.
+    fn folded_unread(&self, i: usize) -> bool {
+        self.folded.get(&self.messages[i].id).is_some_and(|rest| rest.iter().any(|m| !m.flags.seen))
     }
 
     pub fn select_first(&mut self) -> Option<usize> {
@@ -976,10 +1040,7 @@ impl MailState {
             return Vec::new();
         }
         self.set_seen_locally(id, true);
-        vec![Command::SetFlags {
-            message: id,
-            change: FlagChange { seen: Some(true), flagged: None, answered: None, tag: None },
-        }]
+        vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(true), ..Default::default() } }]
     }
 
     /// Try again after a failed download.
@@ -1002,16 +1063,13 @@ impl MailState {
             info!(count = ids.len(), seen, "bulk read change requested");
             return vec![Command::SetFlagsMany {
                 messages: ids,
-                change: FlagChange { seen: Some(seen), flagged: None, answered: None, tag: None },
+                change: FlagChange { seen: Some(seen), ..Default::default() },
             }];
         }
         let Some(ix) = self.selected_message else { return Vec::new() };
         let (id, seen) = (self.messages[ix].id, self.messages[ix].flags.seen);
         self.set_seen_locally(id, !seen);
-        vec![Command::SetFlags {
-            message: id,
-            change: FlagChange { seen: Some(!seen), flagged: None, answered: None, tag: None },
-        }]
+        vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(!seen), ..Default::default() } }]
     }
 
     /// Flag or unflag. With several selected: flag all if any is unflagged, otherwise unflag all.
@@ -1025,7 +1083,7 @@ impl MailState {
             info!(count = ids.len(), flagged, "bulk flag change requested");
             return vec![Command::SetFlagsMany {
                 messages: ids,
-                change: FlagChange { seen: None, flagged: Some(flagged), answered: None, tag: None },
+                change: FlagChange { flagged: Some(flagged), ..Default::default() },
             }];
         }
         let Some(ix) = self.selected_message else { return Vec::new() };
@@ -1033,7 +1091,7 @@ impl MailState {
         m.flags.flagged = !m.flags.flagged;
         vec![Command::SetFlags {
             message: m.id,
-            change: FlagChange { seen: None, flagged: Some(m.flags.flagged), answered: None, tag: None },
+            change: FlagChange { flagged: Some(m.flags.flagged), ..Default::default() },
         }]
     }
 
@@ -1084,7 +1142,8 @@ impl MailState {
     /// Mark every message of the open folder as read, also the ones the list has not loaded.
     pub fn mark_all_read(&mut self) -> Vec<Command> {
         let Some(folder) = self.open_folder().filter(|f| f.unread > 0).map(|f| f.id) else { return Vec::new() };
-        for m in self.loaded_mut() {
+        // Sent answers shown inside conversations live in another folder and stay as they are.
+        for m in self.loaded_mut().filter(|m| m.folder_id == folder) {
             m.flags.seen = true;
         }
         if let Some(f) = self.accounts.iter_mut().flat_map(|t| t.folders.iter_mut()).find(|f| f.id == folder) {
@@ -1491,6 +1550,7 @@ impl MailState {
         if self.selected_folder != Some(folder) {
             return false;
         }
+        self.page_until_loaded(message);
         if let Some(key) = self.folded.values().flatten().find(|m| m.id == message).map(thread_key) {
             // It sits folded inside a conversation: open that up.
             self.opened.insert(key);
@@ -1707,6 +1767,8 @@ impl MailState {
                 self.status = Status::Ok(format!("Moved {count} {noun}"));
                 self.refresh_counts();
             }
+            Event::RulesRan { acted, error, .. } => self.rules_ran(*acted, error.as_deref()),
+            Event::Unsubscribed { error, .. } => self.status = unsubscribe::status(error.as_deref()),
             Event::ImagesReady { message } => {
                 if matches!(&self.body, BodyView::Ready(id, _) if id == message) {
                     self.load_pictures(false);
@@ -1740,9 +1802,24 @@ impl MailState {
                 self.reload();
             }
         }
-        if !self.syncing.is_empty() {
+        self.note_problem();
+        // A sync that is still running must not hide a problem: the status bar
+        // shows that it is syncing next to the message (`syncing_accounts`).
+        if !self.syncing.is_empty() && !matches!(self.status, Status::Error(_)) {
             self.status = Status::Syncing(self.syncing.len());
         }
+    }
+
+    /// Put the problem on the status line, if there is one, in the notice list.
+    pub fn note_problem(&mut self) {
+        if let Status::Error(text) = &self.status {
+            self.notices.note(text, chrono::Local::now());
+        }
+    }
+
+    /// How many accounts are syncing right now.
+    pub fn syncing_accounts(&self) -> usize {
+        self.syncing.len()
     }
 
     /// Re-read unread/total counts for the sidebar without touching the list.
@@ -2057,7 +2134,7 @@ mod tests {
             s.toggle_read(),
             vec![Command::SetFlagsMany {
                 messages: chosen.clone(),
-                change: FlagChange { seen: Some(true), flagged: None, answered: None, tag: None }
+                change: FlagChange { seen: Some(true), ..Default::default() }
             }]
         );
         assert_eq!(s.total_unread(), 2);
@@ -2071,7 +2148,7 @@ mod tests {
             s.toggle_flag(),
             vec![Command::SetFlagsMany {
                 messages: chosen,
-                change: FlagChange { seen: None, flagged: Some(true), answered: None, tag: None }
+                change: FlagChange { flagged: Some(true), ..Default::default() }
             }]
         );
         assert!(s.messages[..3].iter().all(|m| m.flags.flagged) && !s.messages[3].flags.flagged);
@@ -2126,7 +2203,7 @@ mod tests {
         s.apply_event(&Event::FlagsChanged { changed: 0, error: Some("offline".into()) });
         assert_eq!(s.total_unread(), 5);
         assert!(matches!(&s.status, Status::Error(m) if m.contains("offline")));
-        store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })]).unwrap();
+        store.update_flags(inbox, &[(1, Flags { seen: true, ..Default::default() })], i64::MAX).unwrap();
         s.apply_event(&Event::FlagsChanged { changed: 1, error: None });
         assert_eq!(s.total_unread(), 4);
         assert_eq!(s.status, Status::Ok("Changed 1 message".into()));
@@ -2251,6 +2328,26 @@ mod tests {
         assert!(matches!(&s.status, Status::Error(m) if m.contains("bad password")));
         s.apply_event(&Event::SyncFinished { account: acc, report: SyncReport::default() });
         assert!(!s.accounts[0].needs_sign_in);
+    }
+
+    /// Architecture review: an error that came while another account was still
+    /// syncing was replaced by "Syncing 1 account(s)" in the same call, unseen.
+    #[test]
+    fn a_problem_stays_visible_while_another_account_syncs_and_is_kept_in_the_list() {
+        let (store, acc, _, _) = store_with_mail();
+        let other = store.insert_account(&preset(Provider::Custom, "two@example.com", "Two")).unwrap();
+        let mut s = MailState::new(store);
+        s.apply_event(&Event::SyncStarted { account: acc });
+        s.apply_event(&Event::SyncStarted { account: other });
+        s.apply_event(&Event::SyncFailed { account: other, error: "server said no".into(), needs_sign_in: false });
+        assert!(matches!(&s.status, Status::Error(m) if m.contains("server said no")), "{:?}", s.status);
+        assert_eq!(s.syncing_accounts(), 1, "the bar still says one account syncs");
+        assert_eq!(s.notices.len(), 1);
+        s.apply_event(&Event::SyncStarted { account: other });
+        assert!(matches!(&s.status, Status::Error(_)), "a sync starting does not hide it");
+        s.apply_event(&Event::SyncFinished { account: acc, report: SyncReport::default() });
+        assert_eq!(s.notices.iter().next().unwrap().text, "two@example.com: server said no");
+        assert_eq!(s.notices.len(), 1, "noted once");
     }
 
     #[test]
@@ -3105,6 +3202,35 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         s.messages.iter().map(|m| (m.subject.as_str(), m.date)).collect()
     }
 
+    /// Review finding: N also finds unread mail folded inside a closed conversation.
+    #[test]
+    fn n_finds_unread_mail_inside_a_closed_conversation() {
+        let (store, _, _) = store_with_conversation();
+        let mut s = MailState::new(store);
+        for m in s.messages.iter_mut() {
+            m.flags.seen = true;
+        }
+        for rest in s.folded.values_mut() {
+            for m in rest.iter_mut() {
+                m.flags.seen = m.subject != "Plan";
+            }
+        }
+        s.select_message(2);
+        let plan = s.select_next_unread().expect("the unread mail inside is found");
+        assert_eq!(s.messages[plan].subject, "Plan", "the conversation opened at its unread mail");
+        assert_eq!(
+            s.thread_row(0),
+            ThreadRow::Lead { count: 3, unread: 0, open: true, flagged: false, files: false, size: 1 }
+        );
+        assert_eq!(s.select_next_unread(), None, "nothing else is unread");
+
+        // Selected while closed: N opens that one, too.
+        s.set_thread_open(0, false);
+        s.select_message(0);
+        let plan = s.select_next_unread().unwrap();
+        assert_eq!(s.messages[plan].subject, "Plan");
+    }
+
     /// Review: "Conversation view. Today: every mail is its own row."
     #[test]
     fn a_conversation_is_one_row_that_opens_and_closes() {
@@ -3112,7 +3238,11 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         let mut s = MailState::new(store);
         assert_eq!(subjects(&s), [("Re: Plan", 50), ("s2", 20), ("s1", 10)]);
         assert_eq!(s.loaded_len(), 5);
-        assert_eq!(s.thread_row(0), ThreadRow::Lead { count: 3, unread: 3, open: false, flagged: false, files: false });
+        assert_eq!(
+            s.thread_row(0),
+            ThreadRow::Lead { count: 3, unread: 3, open: false, flagged: false, files: false, size: 3 },
+            "closed: the row stands for all three mails, also for their size"
+        );
         assert_eq!(s.thread_row(1), ThreadRow::Single);
         assert_eq!(s.thread_row(9), ThreadRow::Single);
 
@@ -3120,7 +3250,11 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         s.select_message(1);
         assert!(s.set_thread_open(0, true));
         assert_eq!(subjects(&s), [("Re: Plan", 50), ("Re: Plan", 40), ("Plan", 30), ("s2", 20), ("s1", 10)]);
-        assert_eq!(s.thread_row(0), ThreadRow::Lead { count: 3, unread: 1, open: true, flagged: false, files: false });
+        assert_eq!(
+            s.thread_row(0),
+            ThreadRow::Lead { count: 3, unread: 1, open: true, flagged: false, files: false, size: 1 },
+            "opened: the row stands for its own mail"
+        );
         assert_eq!(
             (s.thread_row(1), s.thread_row(2), s.thread_row(3)),
             (ThreadRow::Member, ThreadRow::Member, ThreadRow::Single)
@@ -3168,7 +3302,7 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
             s.toggle_read(),
             vec![Command::SetFlagsMany {
                 messages: plan.clone(),
-                change: FlagChange { seen: Some(true), flagged: None, answered: None, tag: None }
+                change: FlagChange { seen: Some(true), ..Default::default() }
             }]
         );
         assert_eq!(unread(&s), 2);
@@ -3307,5 +3441,60 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         assert_eq!(s.loaded_len(), extra as usize + 5);
         assert!(matches!(s.thread_row(0), ThreadRow::Lead { count, .. } if count == extra as usize + 3));
         assert_eq!(s.footer(), ListFooter::None);
+    }
+
+    /// Feature list: "Own replies shown inside conversations".
+    #[test]
+    fn my_sent_answers_show_in_the_conversation_but_stay_where_they_are() {
+        let (store, inbox, sent) = store_with_conversation();
+        // My answer to "Re: Plan" (40) is the newest mail of the conversation.
+        store.upsert_messages(sent, &[talk(1, 60, "Re: Plan", "<me@x>", &["<a@x>", "<b@x>"])]).unwrap();
+        store.upsert_messages(sent, &[talk(2, 70, "Lonely", "<l@x>", &[])]).unwrap();
+        let mut s = MailState::new(store);
+        assert_eq!(s.selected_folder, Some(inbox));
+        // The conversation keeps its place and its newest Inbox mail leads; mail I sent
+        // that answers nothing here is not shown.
+        assert_eq!(subjects(&s), [("Re: Plan", 50), ("s2", 20), ("s1", 10)]);
+        assert!(matches!(s.thread_row(0), ThreadRow::Lead { count: 4, unread: 3, .. }));
+        assert_eq!(s.loaded_len(), 5, "sent answers are not counted as mail of the folder");
+
+        s.set_thread_open(0, true);
+        assert_eq!(
+            subjects(&s),
+            [("Re: Plan", 50), ("Re: Plan", 60), ("Re: Plan", 40), ("Plan", 30), ("s2", 20), ("s1", 10)]
+        );
+        assert!(s.lives_elsewhere(&s.messages[1]) && !s.lives_elsewhere(&s.messages[0]));
+        assert_eq!(s.messages[1].folder_id, sent);
+
+        // Acting on the whole conversation leaves my answer in Sent.
+        s.set_thread_open(0, false);
+        s.select_message(0);
+        let picked = s.selection();
+        assert_eq!(picked.len(), 3);
+        assert!(picked.iter().all(|id| s.loaded().any(|m| m.id == *id && m.folder_id == inbox)));
+        s.select_all();
+        assert!(s.selection().iter().all(|id| s.loaded().any(|m| m.id == *id && m.folder_id == inbox)));
+
+        // A shift-click range over the opened conversation leaves my answer out too.
+        s.set_thread_open(0, true);
+        s.select_message(0);
+        s.select_range_to(3);
+        assert_eq!(s.marked.len(), 3);
+        assert!(s.marked.iter().all(|id| s.loaded().any(|m| m.id == *id && m.folder_id == inbox)));
+        s.set_thread_open(0, false);
+
+        // With the Inbox lead open, a newer answer of mine does not force the conversation open.
+        s.select_message(0);
+        s.reload();
+        assert!(matches!(s.thread_row(0), ThreadRow::Lead { open: false, .. }));
+        assert_eq!(s.selected_message, Some(0));
+
+        // When the Inbox mail is gone, the answer alone is not shown.
+        s.take_out(&picked);
+        assert_eq!(subjects(&s), [("s2", 20), ("s1", 10)]);
+
+        // In Sent itself nothing is added.
+        s.select_folder(sent);
+        assert_eq!(s.messages.len(), 2);
     }
 }

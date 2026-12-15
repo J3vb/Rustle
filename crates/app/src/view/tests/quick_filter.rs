@@ -1,0 +1,111 @@
+//! The quick filter bar and the order of the list.
+
+use super::*;
+use rustle_storage::{ListOrder, SortBy};
+
+fn subjects(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Vec<String> {
+    view.read_with(cx, |v, _| v.state.messages.iter().map(|m| m.subject.clone()).collect())
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let at = center(cx, selector);
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn unread_chip_shows_only_unread_mail_and_clear_brings_all_back(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    assert_eq!(subjects(&view, cx).len(), 30);
+    click(cx, "quick-unread");
+    let shown =
+        view.read_with(cx, |v, _| v.state.messages.iter().all(|m| !m.flags.seen) && v.state.messages.len() == 15);
+    assert!(shown, "{:?}", subjects(&view, cx));
+    click(cx, "quick-clear");
+    assert_eq!(subjects(&view, cx).len(), 30);
+    assert!(cx.debug_bounds("quick-clear").is_none(), "nothing to clear");
+}
+
+#[gpui::test]
+fn typed_words_filter_and_ctrl_shift_k_goes_to_the_box(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    cx.simulate_keystrokes("ctrl-shift-k");
+    cx.simulate_input("Subject 2");
+    cx.run_until_parked();
+    let found = subjects(&view, cx);
+    // Every word must be there, anywhere: "Subject 12" has a 2 too.
+    assert!(found.len() == 12 && found.iter().all(|s| s.contains('2')), "{found:?}");
+    cx.simulate_input("9");
+    cx.run_until_parked();
+    assert_eq!(subjects(&view, cx), ["Subject 29"]);
+}
+
+#[gpui::test]
+fn nothing_matching_says_so(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    click(cx, "quick-flagged");
+    assert!(subjects(&view, cx).is_empty());
+    assert!(view.read_with(cx, |v, _| !v.state.quick_filter().is_empty()));
+}
+
+#[gpui::test]
+fn sort_chips_sort_and_a_second_click_turns_the_order_around(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    assert_eq!(subjects(&view, cx)[0], "Subject 30", "newest first");
+    click(cx, "sort-subject");
+    assert_eq!(subjects(&view, cx)[..3], ["Subject 1", "Subject 10", "Subject 11"]);
+    click(cx, "sort-subject");
+    assert_eq!(subjects(&view, cx)[0], "Subject 9");
+    let saved = view.read_with(cx, |v, _| v.settings.list_order);
+    assert_eq!(saved, ListOrder { by: SortBy::Subject, ascending: false }, "remembered in the settings");
+    click(cx, "sort-date");
+    assert_eq!(subjects(&view, cx)[0], "Subject 30");
+}
+
+#[gpui::test]
+fn the_bar_is_not_there_for_search_results(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    assert!(cx.debug_bounds("quick-filter").is_some());
+    view.update(cx, |v, cx| {
+        v.state.set_search("Subject");
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("quick-filter").is_none());
+}
+
+/// Review: rows arranged again without the store (a conversation opened, mail moved
+/// away) fell back to newest first while the bar still said Subject.
+#[gpui::test]
+fn the_order_holds_when_rows_are_arranged_again(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    click(cx, "sort-subject");
+    let sorted = subjects(&view, cx);
+    view.update(cx, |v, _| v.state.set_conversations(false));
+    assert_eq!(subjects(&view, cx), sorted);
+    view.update(cx, |v, _| v.state.set_conversations(true));
+    assert_eq!(subjects(&view, cx), sorted);
+}
+
+/// Review: a click on a new-mail notice did nothing while a filter hid that mail.
+#[gpui::test]
+fn a_new_mail_notice_opens_its_mail_through_a_filter(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    cx.update(crate::notify::identify);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.update(|window, cx| crate::notify::open_on_click(window, &view, cx));
+    click(cx, "quick-flagged");
+
+    let mail = deliver_new(&store, 31, "Bart", "Quote for the new shelves");
+    let id = mail.message;
+    rec.events.try_send(Event::NewMail { account, mail: vec![mail] }).unwrap();
+    cx.run_until_parked();
+    let tag = cx.shown_system_notifications()[0].tag.clone();
+    cx.simulate_system_notification_response(gpui::SystemNotificationResponse { tag, action_id: None });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.state.quick_filter().is_empty(), "the filter is cleared");
+        assert_eq!(v.state.selected().map(|m| m.id), Some(id));
+    });
+}

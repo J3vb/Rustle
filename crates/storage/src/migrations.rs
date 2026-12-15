@@ -297,4 +297,32 @@ pub const MIGRATIONS: &[&str] = &[
         updated_at INTEGER NOT NULL DEFAULT (unixepoch())
     );
     "#,
+    // 20: when the user last changed a message's flags here, so a sync that read the
+    // server's flags before the change reached the server does not flip them back.
+    r#"
+    ALTER TABLE messages ADD COLUMN flags_changed_at INTEGER NOT NULL DEFAULT 0;
+    "#,
+    // 21: snoozed mail, hidden from its folder until `until` (Unix seconds).
+    r#"
+    CREATE TABLE snoozed (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        until      INTEGER NOT NULL
+    );
+    CREATE INDEX snoozed_until ON snoozed(until);
+    "#,
+    // 22: mail rules.
+    // A rule goes away with its account, and with the folder it moves mail to.
+    r#"
+    CREATE TABLE rules (
+        id          INTEGER PRIMARY KEY,
+        account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        field       TEXT NOT NULL,
+        value       TEXT NOT NULL,
+        action      TEXT NOT NULL,
+        folder_id   INTEGER REFERENCES folders(id) ON DELETE CASCADE,
+        enabled     INTEGER NOT NULL DEFAULT 1,
+        position    INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX rules_account ON rules(account_id, position);
+    "#,
 ];

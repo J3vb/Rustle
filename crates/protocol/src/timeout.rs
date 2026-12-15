@@ -1,7 +1,9 @@
-//! A stream wrapper that gives up when the other side goes quiet.
+//! A stream wrapper that gives up when the other side goes quiet, or sends far more
+//! than asked for.
 //!
 //! Without it a server that stops answering halfway (sleeping laptop, dead Wi-Fi,
 //! stuck proxy) keeps a read waiting forever, and the sync that owns it never ends.
+//! A read budget stops a server that answers one mail with hundreds of MB.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -50,11 +52,19 @@ pub struct IdleTimeout<S> {
     inner: S,
     read: Waiting,
     write: Waiting,
+    /// Bytes that may still be read; `None`: no limit.
+    budget: Option<u64>,
 }
 
 impl<S> IdleTimeout<S> {
     pub fn new(inner: S, limit: Duration) -> Self {
-        Self { inner, read: Waiting::new(limit), write: Waiting::new(limit) }
+        Self { inner, read: Waiting::new(limit), write: Waiting::new(limit), budget: None }
+    }
+
+    /// From now on, fail a read once more than `bytes` came in (`None`: no limit).
+    /// The connection cannot be used after that failure.
+    pub fn set_read_budget(&mut self, bytes: Option<u64>) {
+        self.budget = bytes;
     }
 
     /// How long a read may wait for the other side.
@@ -73,9 +83,18 @@ impl<S> IdleTimeout<S> {
 impl<S: AsyncRead + Unpin> AsyncRead for IdleTimeout<S> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
+        let before = buf.filled().len();
         match Pin::new(&mut this.inner).poll_read(cx, buf) {
             Poll::Ready(r) => {
                 this.read.done();
+                if let Some(left) = this.budget.as_mut() {
+                    let got = (buf.filled().len() - before) as u64;
+                    if got > *left {
+                        *left = 0;
+                        return Poll::Ready(Err(std::io::Error::other("the server sent far more than was asked for")));
+                    }
+                    *left -= got;
+                }
                 Poll::Ready(r)
             }
             Poll::Pending => this.read.check(cx, "answer").map(Err),
@@ -171,6 +190,22 @@ mod tests {
         let started = Instant::now();
         assert_eq!(stream.read_u8().await.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
         assert_eq!(started.elapsed().as_secs(), 90);
+    }
+
+    #[tokio::test]
+    async fn a_read_past_the_budget_fails() {
+        let (ours, mut theirs) = tokio::io::duplex(64);
+        let mut stream = IdleTimeout::new(ours, LIMIT);
+        theirs.write_all(&[7u8; 10]).await.unwrap();
+        stream.set_read_budget(Some(12));
+        let mut buf = [0u8; 10];
+        stream.read_exact(&mut buf).await.unwrap();
+        theirs.write_all(&[7u8; 10]).await.unwrap();
+        let err = stream.read_exact(&mut buf).await.unwrap_err();
+        assert!(err.to_string().contains("more than was asked"), "{err}");
+        stream.set_read_budget(None);
+        theirs.write_all(&[7u8; 10]).await.unwrap();
+        assert!(stream.read_u8().await.is_ok(), "no limit again");
     }
 
     #[tokio::test(start_paused = true)]

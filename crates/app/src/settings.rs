@@ -71,6 +71,37 @@ impl LineSpacing {
     }
 }
 
+/// Dark or light colours for the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Appearance {
+    #[default]
+    Dark,
+    Light,
+    /// Light or dark, as Windows is set (Settings > Personalization > Colors).
+    FollowWindows,
+}
+
+impl Appearance {
+    pub const ALL: [Appearance; 3] = [Appearance::Dark, Appearance::Light, Appearance::FollowWindows];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Appearance::Dark => "Dark",
+            Appearance::Light => "Light",
+            Appearance::FollowWindows => "Like Windows",
+        }
+    }
+
+    pub fn is_light(self, windows_is_light: bool) -> bool {
+        match self {
+            Appearance::Dark => false,
+            Appearance::Light => true,
+            Appearance::FollowWindows => windows_is_light,
+        }
+    }
+}
+
 /// How a mail that was made as a web page (HTML) is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -143,9 +174,13 @@ pub struct Settings {
     pub calendar_week_numbers: bool,
     /// How HTML mail is shown. Each mail also has a switch.
     pub mail_look: MailLook,
+    /// The column the mail list is sorted on, and which way.
+    pub list_order: rustle_storage::ListOrder,
     /// Whether notices show who wrote and what about. Windows keeps notices and can
     /// show them on the lock screen.
     pub notice_details: NoticeDetails,
+    /// Dark or light colours.
+    pub appearance: Appearance,
 }
 
 impl Default for Settings {
@@ -162,7 +197,9 @@ impl Default for Settings {
             calendar_reminders: true,
             calendar_week_numbers: true,
             mail_look: MailLook::default(),
+            list_order: Default::default(),
             notice_details: NoticeDetails::default(),
+            appearance: Appearance::default(),
         }
     }
 }
@@ -274,7 +311,9 @@ mod tests {
             calendar_reminders: false,
             calendar_week_numbers: false,
             mail_look: MailLook::Clean,
+            list_order: rustle_storage::ListOrder { by: rustle_storage::SortBy::Subject, ascending: true },
             notice_details: NoticeDetails::Show,
+            appearance: Appearance::FollowWindows,
         };
         file.save(&s);
         assert_eq!(file.load(), s);

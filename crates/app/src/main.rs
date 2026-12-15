@@ -10,6 +10,7 @@ mod attachments;
 mod body_window;
 mod calendar_state;
 mod calendar_view;
+mod columns;
 mod compose;
 mod compose_logic;
 mod contacts_state;
@@ -25,14 +26,17 @@ mod invite;
 mod layout;
 mod link;
 mod lock;
+mod notices;
 mod notify;
 mod pdf;
 mod reminders;
 mod rich;
+mod rules_dialog;
 mod selection;
 mod settings;
 mod settings_view;
 mod sidebar;
+mod snooze;
 mod state;
 mod textarea;
 mod theme;
@@ -63,6 +67,7 @@ use crate::view::{MailView, Quit, key_bindings};
 use crate::window_place::WindowPlace;
 
 fn main() -> Result<()> {
+    rustle_webpane::load_system_dlls_only();
     let demo = std::env::args().any(|a| a == "--demo");
     let paths = AppPaths::resolve();
     let telemetry = rustle_telemetry::init(TelemetryOptions {
@@ -88,8 +93,9 @@ fn main() -> Result<()> {
         cx.bind_keys(textarea::key_bindings());
         cx.bind_keys(settings_view::key_bindings());
         cx.bind_keys(folder_dialog::key_bindings());
+        cx.bind_keys(rules_dialog::key_bindings());
         cx.bind_keys(lock::key_bindings());
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Quit, cx| view::quit_from_anywhere(cx));
         theme::add_bundled_fonts(cx);
         notify::identify(cx);
 
@@ -153,9 +159,11 @@ fn placed_window_options(title: &str, w: f32, h: f32, place: Option<WindowPlace>
 
 /// The small window that asks for the unlock password; opens the mail window once it is right.
 fn open_unlock(mode: UnlockMode, slot: Arc<dyn KeySlot>, paths: AppPaths, logs: LogBuffer, cx: &mut App) {
+    let appearance = SettingsFile(Some(paths.config_dir.join("settings.json"))).load().appearance;
+    theme::use_appearance(appearance, cx.window_appearance());
     cx.open_window(window_options("Rustle", 560., 420., cx), move |window, cx| {
         let db = paths.db_path();
-        let view = cx.new(|cx| UnlockView::new(mode, slot.clone(), db, cx));
+        let view = cx.new(|cx| UnlockView::new(mode, slot.clone(), Arc::new(KeyringSecrets), db, cx));
         let handle = window.window_handle();
         cx.subscribe(&view, move |view, ev: &UnlockEvent, cx| {
             let UnlockEvent::Unlocked(key) = ev;
@@ -215,14 +223,17 @@ fn open_main(
         });
         window.focus(&view.read(cx).focus_handle_clone(), cx);
         notify::open_on_click(window, &view, cx);
+        view::set_main_window(&view, cx);
         // The windows that show one mail close together with the main window.
         let main = view.downgrade();
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = main.update(cx, |view, cx| {
+            // Not while a web view is being made: then the window closes right after.
+            main.update(cx, |view, cx| {
                 view.save_layout_now();
-                view.close_readers(cx)
-            });
-            true
+                view.close_readers(cx);
+                view.ready_to_close(cx)
+            })
+            .unwrap_or(true)
         });
         view
     })
