@@ -14,6 +14,11 @@ use crate::input::{Changed, TextInput};
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
+mod parts;
+
+pub(crate) use parts::button;
+use parts::{label, link, server_row, steps, tab};
+
 actions!(account_form, [FocusNext, FocusPrev, Submit, Cancel]);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
@@ -582,33 +587,6 @@ impl AccountForm {
     }
 }
 
-/// A text that works as a small button, like "Details".
-fn link(id: &'static str, text: String) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .debug_selector(move || id.to_string())
-        .text_xs()
-        .text_color(Theme::accent())
-        .cursor_pointer()
-        .hover(|s| s.text_color(Theme::bright()))
-        .child(text)
-}
-
-/// "1. Open ...", "2. Set ...": what to change and where.
-fn steps(lines: &[String]) -> gpui::Div {
-    let mut col = div().flex().flex_col().gap_1().text_xs().text_color(Theme::text());
-    for (ix, line) in lines.iter().enumerate() {
-        col = col.child(
-            div()
-                .flex()
-                .gap_2()
-                .child(div().flex_none().text_color(Theme::muted()).child(format!("{}.", ix + 1)))
-                .child(div().flex_1().min_w_0().child(line.clone())),
-        );
-    }
-    col
-}
-
 impl AccountForm {
     /// The error in plain words, the steps to fix it, and the raw text behind "Details".
     fn render_error(&self, err: &str, cx: &mut Context<Self>) -> gpui::Div {
@@ -686,64 +664,6 @@ impl AccountForm {
         }
         block
     }
-}
-
-fn label(text: &'static str, field: impl IntoElement) -> impl IntoElement {
-    div().flex().flex_col().gap_1().text_xs().text_color(Theme::muted()).child(text).child(field)
-}
-
-fn tab(id: &'static str, text: &'static str, chosen: bool) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .debug_selector(move || id.to_string())
-        .flex()
-        .items_center()
-        .h(scaled(28.))
-        .px_3()
-        .rounded(px(4.))
-        .border_1()
-        .text_xs()
-        .cursor_pointer()
-        .when(chosen, |d| d.border_color(Theme::accent()).bg(Theme::accent_soft()).text_color(Theme::bright()))
-        .when(!chosen, |d| {
-            d.border_color(Theme::input_border()).text_color(Theme::muted()).hover(|s| s.bg(Theme::hover()))
-        })
-        .child(text)
-}
-
-pub(crate) fn button(id: &'static str, text: impl Into<SharedString>, primary: bool) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .debug_selector(move || id.to_string())
-        .flex()
-        .items_center()
-        .h(scaled(30.))
-        .px(px(14.))
-        .rounded(px(4.))
-        .text_sm()
-        .cursor_pointer()
-        .when(primary, |d| d.bg(Theme::accent()).text_color(Theme::bg()).font_weight(FontWeight::SEMIBOLD))
-        .when(!primary, |d| {
-            d.border_1().border_color(Theme::input_border()).text_color(Theme::text()).hover(|s| s.bg(Theme::hover()))
-        })
-        .child(text.into())
-}
-
-fn server_row(name: &'static str, s: &ServerConfig) -> impl IntoElement {
-    let sec = match s.security {
-        Security::Tls => "SSL",
-        Security::StartTls => "TLS",
-        Security::Plain => "plain",
-    };
-    div()
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .h(scaled(34.))
-        .px_3()
-        .child(div().w(scaled(52.)).text_color(Theme::muted()).child(name))
-        .child(div().flex_1().child(s.host.clone()))
-        .child(format!("{} · {sec}", s.port))
 }
 
 impl Render for AccountForm {
@@ -1096,88 +1016,4 @@ impl Focusable for AccountForm {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn values(email: &str, password: &str) -> Values {
-        Values {
-            email: email.into(),
-            password: password.into(),
-            imap_port: "993".into(),
-            smtp_port: "587".into(),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn telenet_uses_known_settings() {
-        let c = build_config(Kind::Imap, &values("jeroen@telenet.be", "pw")).unwrap();
-        assert_eq!(c.provider, Provider::Telenet);
-        assert_eq!(c.imap.host, "imap.telenet.be");
-        assert_eq!(c.display_name, "jeroen@telenet.be", "name falls back to the address");
-    }
-
-    #[test]
-    fn gmail_and_outlook_need_no_password() {
-        let g = build_config(Kind::Gmail, &values("me@gmail.com", "")).unwrap();
-        assert_eq!(g.auth, AuthKind::OAuth2);
-        let o = build_config(Kind::Outlook, &values("me@outlook.com", "")).unwrap();
-        assert_eq!(o.provider, Provider::Microsoft);
-    }
-
-    #[test]
-    fn other_domains_use_the_server_fields() {
-        let mut v = values("me@example.org", "pw");
-        let (imap, smtp) = suggested_servers(&v.email);
-        v.imap_host = imap;
-        v.smtp_host = smtp;
-        v.smtp_port = "465".into();
-        let c = build_config(Kind::Imap, &v).unwrap();
-        assert_eq!(c.imap.host, "imap.example.org");
-        assert_eq!(c.smtp.security, Security::Tls);
-        assert_eq!(c.provider, Provider::Custom);
-    }
-
-    #[test]
-    fn mistakes_are_explained() {
-        assert!(build_config(Kind::Imap, &values("me@telenet.be", "")).unwrap_err().contains("password"));
-        assert!(build_config(Kind::Imap, &values("nope", "pw")).unwrap_err().contains("email"));
-        let mut v = values("me@example.org", "pw");
-        v.imap_host = "imap.example.org".into();
-        v.smtp_host = "smtp.example.org".into();
-        v.imap_port = "abc".into();
-        assert!(build_config(Kind::Imap, &v).unwrap_err().contains("port"));
-        v.imap_port = "143".into();
-        assert!(build_config(Kind::Imap, &v).unwrap_err().contains("993"));
-    }
-
-    /// Made up at run time: "abcd efgh ijkl mnop", the way Google shows app passwords.
-    fn sample_app_password() -> String {
-        let letters: Vec<char> = (b'a'..=b'p').map(char::from).collect();
-        letters.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" ")
-    }
-
-    #[test]
-    fn gmail_app_password_uses_plain_login_on_gmail_servers() {
-        let mut v = values("me@gmail.com", &sample_app_password());
-        v.app_password = true;
-        let c = build_config(Kind::Gmail, &v).unwrap();
-        assert_eq!(c.provider, Provider::Gmail);
-        assert_eq!(c.auth, AuthKind::Password);
-        assert_eq!(c.imap.host, "imap.gmail.com");
-        assert_eq!(c.imap.port, 993);
-        assert_eq!(c.smtp.host, "smtp.gmail.com");
-        assert_eq!(c.username, "me@gmail.com");
-
-        v.password = "   ".into();
-        assert!(build_config(Kind::Gmail, &v).unwrap_err().contains("app password"));
-    }
-
-    #[test]
-    fn tab_follows_the_address() {
-        assert_eq!(kind_for("a@gmail.com"), Kind::Gmail);
-        assert_eq!(kind_for("a@hotmail.com"), Kind::Outlook);
-        assert_eq!(kind_for("a@telenet.be"), Kind::Imap);
-        assert_eq!(suggested_servers("nope"), (String::new(), String::new()));
-    }
-}
+mod tests;
