@@ -116,6 +116,9 @@ fn without_a_password_nothing_locks_and_settings_does_not_offer_it(cx: &mut Test
 
     cx.simulate_keystrokes("ctrl-,");
     cx.run_until_parked();
+    let privacy = center(cx, "settings-tab-privacy-and-security");
+    cx.simulate_click(privacy, gpui::Modifiers::none());
+    cx.run_until_parked();
     assert!(cx.debug_bounds("password-set").is_some());
     assert!(cx.debug_bounds("lock-now").is_none());
     assert!(cx.debug_bounds("lock-after-15").is_none());

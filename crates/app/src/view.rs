@@ -7400,7 +7400,23 @@ mod tests {
     }
 
     fn pick(cx: &mut VisualTestContext, chip: &'static str) {
-        // The list of settings is longer than the window: scroll down to the chip, as a user would.
+        // A setting sits on one tab of the Settings dialog: open its tab first, as a user would.
+        if cx.debug_bounds(chip).is_none() && cx.debug_bounds("settings-tabs").is_some() {
+            // A tab ends a search: a test that searched must find its chip among the results.
+            let searching = cx.debug_bounds("settings-search-results").is_some()
+                || cx.debug_bounds("settings-nothing-found").is_some();
+            assert!(!searching, "{chip} is not among the search results");
+            for group in crate::settings_view::GROUPS {
+                let selector = format!("settings-tab-{}", crate::settings_view::selector_of(group));
+                let tab = center(cx, Box::leak(selector.into_boxed_str()));
+                cx.simulate_click(tab, Modifiers::none());
+                cx.run_until_parked();
+                if cx.debug_bounds(chip).is_some() {
+                    break;
+                }
+            }
+        }
+        // The list of settings can be longer than the window: scroll down to the chip.
         if let (Some(body), Some(target)) = (cx.debug_bounds("settings-body"), cx.debug_bounds(chip))
             && target.bottom() > body.bottom()
         {
@@ -7440,88 +7456,6 @@ mod tests {
         assert!(cx.debug_bounds("settings").is_none());
         cx.simulate_keystrokes("down");
         assert!(view.read_with(cx, |v, _| v.state.selected_message).is_some(), "the list has the keyboard again");
-    }
-
-    fn settings_search(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext, text: &str) {
-        let dialog = view.read_with(cx, |v, _| v.settings_view.clone().expect("settings open"));
-        dialog.update(cx, |d, cx| d.search_for(text, cx));
-        cx.run_until_parked();
-    }
-
-    #[gpui::test]
-    fn settings_are_one_page_of_groups_two_next_to_each_other_in_a_wide_window(cx: &mut TestAppContext) {
-        let (view, _rec, cx) = open_with(cx, store_with_mail());
-        cx.simulate_resize(gpui::size(px(1300.), px(900.)));
-        open_settings_dialog(&view, cx);
-        let group = |cx: &mut VisualTestContext, name: &str| {
-            let selector: &'static str = Box::leak(format!("settings-group-{name}").into_boxed_str());
-            cx.debug_bounds(selector).unwrap_or_else(|| panic!("group {name} not drawn"))
-        };
-        let (reading, mail) = (group(cx, "reading"), group(cx, "mail"));
-        assert_eq!(reading.top(), mail.top(), "the first two groups start on the same line");
-        assert!(mail.left() >= reading.right(), "and sit next to each other");
-        for name in ["calendar", "privacy-and-security", "accounts-and-folders"] {
-            group(cx, name);
-        }
-        // A chip sits inside the card of its group.
-        let chip = cx.debug_bounds("sync-15").unwrap();
-        assert!(mail.contains(&chip.center()), "Check all folders is in the Mail group");
-        let dialog = cx.debug_bounds("settings").unwrap();
-        assert!(reading.left() >= dialog.left() && mail.right() <= dialog.right(), "nothing sticks out");
-
-        // In a narrow window the groups are under each other.
-        cx.simulate_resize(gpui::size(px(700.), px(900.)));
-        cx.run_until_parked();
-        let (reading, mail) = (group(cx, "reading"), group(cx, "mail"));
-        assert!(mail.top() >= reading.bottom(), "one column in a narrow window");
-    }
-
-    #[gpui::test]
-    fn settings_search_keeps_only_the_settings_that_fit(cx: &mut TestAppContext) {
-        let (view, _rec, cx) = open_with(cx, store_with_mail());
-        cx.simulate_resize(gpui::size(px(1300.), px(900.)));
-        open_settings_dialog(&view, cx);
-        assert!(cx.debug_bounds("text-size-Normal").is_some());
-
-        settings_search(&view, cx, "week NUMBERS");
-        assert!(cx.debug_bounds("week-numbers-on").is_some(), "the setting that fits stays");
-        assert!(cx.debug_bounds("text-size-Normal").is_none(), "the others are gone");
-        assert!(cx.debug_bounds("reminders-on").is_none(), "also the other one of the same group");
-        assert!(cx.debug_bounds("settings-group-calendar").is_some());
-        assert!(cx.debug_bounds("settings-group-reading").is_none(), "a group without a hit is not drawn");
-        assert!(cx.debug_bounds("settings-jump-calendar").is_some());
-        assert!(cx.debug_bounds("settings-jump-mail").is_none(), "no jump chip for a group that is not there");
-        // What is left still works.
-        pick(cx, "week-numbers-off");
-        assert!(!view.read_with(cx, |v, _| v.settings.calendar_week_numbers));
-
-        // The name of a group finds all of its settings.
-        settings_search(&view, cx, "calendar");
-        assert!(cx.debug_bounds("reminders-on").is_some() && cx.debug_bounds("week-numbers-on").is_some());
-
-        settings_search(&view, cx, "no such thing");
-        assert!(cx.debug_bounds("settings-nothing-found").is_some());
-        settings_search(&view, cx, "");
-        assert!(cx.debug_bounds("settings-nothing-found").is_none());
-        assert!(cx.debug_bounds("text-size-Normal").is_some(), "an empty search shows everything again");
-    }
-
-    #[gpui::test]
-    fn a_jump_chip_brings_its_group_into_view(cx: &mut TestAppContext) {
-        let (view, _rec, cx) = open_with(cx, store_with_mail());
-        // Low and narrow: one column, far too long for the window.
-        cx.simulate_resize(gpui::size(px(700.), px(420.)));
-        open_settings_dialog(&view, cx);
-        let body = cx.debug_bounds("settings-body").unwrap();
-        let before = cx.debug_bounds("settings-group-accounts-and-folders").unwrap();
-        assert!(before.top() > body.bottom(), "the last group starts below the visible part");
-
-        let chip = center(cx, "settings-jump-accounts-and-folders");
-        cx.simulate_click(chip, Modifiers::none());
-        cx.run_until_parked();
-        let after = cx.debug_bounds("settings-group-accounts-and-folders").unwrap();
-        assert!(after.top() < body.bottom() && after.top() >= body.top(), "its title is in view now: {after:?}");
-        let _ = view;
     }
 
     /// Review finding: text had one fixed size. Bigger text needs taller rows, or lines get cut off.
@@ -8187,6 +8121,7 @@ mod tests {
     mod quick_keys;
     mod safe_link;
     mod server_drafts;
+    mod settings;
     mod sidebar;
     mod snooze;
     mod templates;
