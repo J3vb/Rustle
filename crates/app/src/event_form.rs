@@ -12,7 +12,7 @@ use rustle_engine::{Command, EventDraft};
 
 use crate::account_form::button;
 use crate::calendar_state::DayEvent;
-use crate::event_draft::{FormValues, REMINDER_CHOICES, reminder_label};
+use crate::event_draft::{FormValues, REMINDER_CHOICES, now_in, reminder_label};
 use crate::input::{Changed, TextInput};
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
@@ -81,14 +81,13 @@ impl EventForm {
         calendars: Vec<Calendar>,
         zone: DisplayZone,
         today: NaiveDate,
-        now: chrono::NaiveDateTime,
         cx: &mut Context<Self>,
     ) -> Self {
         let (calendar, url, repeats, values) = match &target {
             Target::New { day, calendar, hour } => {
                 let values = match hour {
                     Some(hour) => FormValues::for_new_at(*day, *hour),
-                    None => FormValues::for_new(*day, now),
+                    None => FormValues::for_new(*day, now_in(&zone)),
                 };
                 (*calendar, None, false, values)
             }

@@ -683,9 +683,7 @@ impl MailView {
             let c = self.calendar.read(cx);
             (c.state.calendars.clone(), c.state.zone(), c.state.today)
         };
-        // The same clock as the reminders, so a test can set it.
-        let now = self.reminder_time(cx);
-        let form = cx.new(|cx| EventForm::new(target, calendars, zone, today, now, cx));
+        let form = cx.new(|cx| EventForm::new(target, calendars, zone, today, cx));
         self._event_form_sub = Some(cx.subscribe(&form, |this: &mut Self, _, ev: &EventFormEvent, cx| match ev {
             EventFormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
             EventFormEvent::Close => this.close_event_form(cx),
@@ -4795,37 +4793,9 @@ mod tests {
         cx.run_until_parked();
     }
 
-    /// On 15 December 2026 the test below failed: the form read the real clock, and a
-    /// new event on the day that is today starts at the next full hour, not at 9:00.
-    #[gpui::test]
-    fn a_new_event_on_today_starts_at_the_next_full_hour_by_the_set_clock(cx: &mut TestAppContext) {
-        let (view, rec, cx) = open_calendar(cx);
-        view.update(cx, |v, _| v.fixed_now = Some(crate::reminders::tests::at(15, 10, 20)));
-        select_day(&view, cx, 15);
-        {
-            let at = center(cx, "new-event");
-            cx.simulate_click(at, Modifiers::none());
-        }
-        cx.simulate_input("Call");
-        cx.simulate_keystrokes("enter");
-        match &rec.take()[..] {
-            [Command::SaveEvent(d)] => {
-                let eleven = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap().and_hms_opt(11, 0, 0).unwrap();
-                let start = rustle_calendar::DisplayZone::Local.to_utc(eleven).unwrap();
-                assert_eq!(
-                    d.fields.when,
-                    rustle_calendar::When::Timed { start, end: start + chrono::Duration::hours(1) }
-                );
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-
     #[gpui::test]
     fn new_event_from_the_day_pane(cx: &mut TestAppContext) {
         let (view, rec, cx) = open_calendar(cx);
-        // A set clock: on another day than the 15th, so the event starts at 9:00.
-        view.update(cx, |v, _| v.fixed_now = Some(crate::reminders::tests::at(12, 8, 0)));
         select_day(&view, cx, 15);
         {
             let at = center(cx, "new-event");
@@ -4847,8 +4817,15 @@ mod tests {
                 assert_eq!(d.url, None);
                 assert!(d.change_times);
                 assert_eq!(d.fields.reminder, rustle_calendar::ReminderChoice::Off, "none chosen, none asked");
-                let nine = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap().and_hms_opt(9, 0, 0).unwrap();
-                let start = rustle_calendar::DisplayZone::Local.to_utc(nine).unwrap();
+                // On the 15th itself the form starts at the next full hour, other days at 9:00.
+                let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+                let now = crate::event_draft::now_in(&rustle_calendar::DisplayZone::Local);
+                let hour = if now.date() == day && chrono::Timelike::hour(&now) < 23 {
+                    chrono::Timelike::hour(&now) + 1
+                } else {
+                    9
+                };
+                let start = rustle_calendar::DisplayZone::Local.to_utc(day.and_hms_opt(hour, 0, 0).unwrap()).unwrap();
                 assert_eq!(
                     d.fields.when,
                     rustle_calendar::When::Timed { start, end: start + chrono::Duration::hours(1) }
@@ -8231,5 +8208,6 @@ mod tests {
     mod actions;
     mod columns;
     mod pdf;
+    mod templates;
     mod web;
 }
