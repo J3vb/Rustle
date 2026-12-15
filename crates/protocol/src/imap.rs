@@ -375,6 +375,13 @@ impl ImapConnection {
         Ok(c)
     }
 
+    /// Ask the server whether the connection still works.
+    #[instrument(skip(self), fields(host = %self.host))]
+    pub async fn noop(&mut self) -> Result<(), ProtocolError> {
+        self.session.noop().await?;
+        Ok(())
+    }
+
     /// Can this server tell us about new mail by itself (IMAP IDLE)?
     pub async fn can_idle(&mut self) -> Result<bool, ProtocolError> {
         Ok(self.caps().await?.2)
