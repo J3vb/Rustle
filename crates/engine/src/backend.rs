@@ -16,6 +16,11 @@ pub trait MailBackend: Send + Sync {
     async fn connect(&self, account: &Account, creds: &Credentials) -> Result<Box<dyn MailSession>, EngineError>;
     /// Hand a message to the account's outgoing (SMTP) server.
     async fn send(&self, account: &Account, creds: &Credentials, message: OutgoingMessage) -> Result<(), EngineError>;
+    /// Sign in to the account's outgoing (SMTP) server without sending, to check it before it is saved.
+    /// The real backend overrides this; the default only serves test fakes.
+    async fn check_send(&self, _account: &Account, _creds: &Credentials) -> Result<(), EngineError> {
+        Ok(())
+    }
     /// Download a picture a message shows from the web. Returns (mime type, bytes).
     async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), EngineError>;
     /// Leave a mailing list with one POST (see [`crate::unsubscribe`]).
@@ -97,6 +102,10 @@ impl MailBackend for ImapBackend {
 
     async fn send(&self, account: &Account, creds: &Credentials, message: OutgoingMessage) -> Result<(), EngineError> {
         Ok(rustle_protocol::smtp::send(&account.config.smtp, &account.config.username, creds, message).await?)
+    }
+
+    async fn check_send(&self, account: &Account, creds: &Credentials) -> Result<(), EngineError> {
+        Ok(rustle_protocol::smtp::check(&account.config.smtp, &account.config.username, creds).await?)
     }
 
     async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), EngineError> {

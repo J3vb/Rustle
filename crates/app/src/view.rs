@@ -770,6 +770,7 @@ impl MailView {
             FormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
             FormEvent::SaveSignature { account, text } => this.save_signature(*account, text, cx),
             FormEvent::SaveAliases { account, aliases } => this.save_aliases(*account, aliases, cx),
+            FormEvent::SaveName { account, name } => this.save_account_name(*account, name, cx),
             FormEvent::SaveCalendarAddress { account, text } => {
                 let result = rustle_engine::calendar::set_calendar_address(this.state.store(), *account, text);
                 if result.is_ok() {
@@ -1275,6 +1276,7 @@ impl MailView {
             auth: t.account.config.auth,
             provider: t.account.config.provider,
         };
+        let config = t.account.config.clone();
         self.open_form(mode, cx);
         let signature = self.state.store().signature(account).unwrap_or_default();
         let aliases = self.state.store().aliases(account).unwrap_or_else(|e| {
@@ -1287,6 +1289,7 @@ impl MailView {
         }
         if let Some(form) = &self.form {
             form.update(cx, |f, cx| {
+                f.set_current(&config, cx);
                 f.set_signature(signature, cx);
                 f.set_aliases(&aliases, cx);
                 match calendar {
@@ -5879,7 +5882,9 @@ mod tests {
         cx.simulate_input("newpass");
         cx.simulate_keystrokes("enter");
         match &rec.take()[..] {
-            [Command::SignIn { account, password: Some(p) }] => assert!(*account == id && p.expose() == "newpass"),
+            [Command::SignIn { account, password: Some(p), servers: None }] => {
+                assert!(*account == id && p.expose() == "newpass")
+            }
             other => panic!("{other:?}"),
         }
         view.update(cx, |v, cx| v.close_form(cx));
@@ -8384,6 +8389,7 @@ mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
     }
 
+    mod accounts;
     mod actions;
     mod autostart;
     mod calendar_address;
