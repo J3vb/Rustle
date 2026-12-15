@@ -556,12 +556,12 @@ impl Render for SettingsView {
             }
             entries = rest;
             hits[place] = rows.len();
-            if searching || place == self.tab {
-                if let Some(first) = rows.first_mut() {
-                    // The first row sits right under the title: no line above it.
-                    *first = std::mem::replace(first, div()).border_t_0().pt_0();
-                    cards.push(card(group, rows));
-                }
+            if (searching || place == self.tab)
+                && let Some(first) = rows.first_mut()
+            {
+                // The first row sits right under the title: no line above it.
+                *first = std::mem::replace(first, div()).border_t_0().pt_0();
+                cards.push(card(group, rows));
             }
         }
         self.first_hit = hits.iter().position(|&n| n > 0);
