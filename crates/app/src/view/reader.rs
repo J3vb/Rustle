@@ -281,6 +281,7 @@ impl MailView {
     fn reader_escape(&mut self, _: &CloseMenu, window: &mut Window, cx: &mut Context<Self>) {
         if self.link_warning.is_some() {
             self.close_link_warning(false, cx);
+        } else if self.answer_delete_question(false, cx) {
         } else if self.menu.take().is_some() || std::mem::take(&mut self.move_menu) || self.text_sel.take().is_some() {
             cx.notify();
         } else if self.compose.is_none() && self.ready_to_close(cx) {
@@ -298,6 +299,7 @@ impl MailView {
         };
         let main = div()
             .key_context("MailView")
+            .on_key_down(cx.listener(Self::delete_question_key))
             .track_focus(&self.focus)
             .debug_selector(|| "reader".into())
             .on_action(cx.listener(Self::toggle_read))
@@ -344,6 +346,7 @@ impl MailView {
             .children(self.render_pdf_big(f32::from(window.viewport_size().width), cx))
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
             .children(self.render_link_warning(cx))
+            .children(self.render_delete_question(cx))
             .into_any_element()
     }
 }

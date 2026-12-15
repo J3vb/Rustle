@@ -1,0 +1,183 @@
+//! Deleting mail in the window: a delete waits a few seconds so it can be undone
+//! (Ctrl+Z or the Undo button in the status bar), and a delete for good asks first
+//! with a real question on screen.
+
+use std::time::Duration;
+
+use gpui::prelude::*;
+use gpui::{Context, FontWeight, KeyDownEvent, Window, div, px};
+use rustle_domain::MessageId;
+use rustle_engine::Command;
+
+use super::{DeleteMessage, MailView, UndoDelete};
+use crate::account_form::button;
+use crate::state::Status;
+use crate::theme::{Theme, scaled};
+
+/// A delete waits this long before it goes to the mail server, so it can be undone.
+pub(crate) const UNDO_TIME: Duration = Duration::from_secs(5);
+
+/// A delete that has not gone to the mail server yet.
+pub(super) struct HeldDelete {
+    cmds: Vec<Command>,
+    pub(super) ids: Vec<MessageId>,
+    /// Sends it when the time is up. Dropped (and so stopped) when it is undone or sent earlier.
+    _timer: gpui::Task<()>,
+}
+
+impl MailView {
+    pub(super) fn delete_message(&mut self, _: &DeleteMessage, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_menu = false;
+        if self.state.delete_question().is_some() {
+            // The question is on screen: only its buttons, Enter or Escape answer it.
+            return;
+        }
+        self.delete_now(cx);
+    }
+
+    fn delete_now(&mut self, cx: &mut Context<Self>) {
+        let cmds = self.state.delete_selected();
+        if self.state.single_id().is_some() || cmds.is_empty() {
+            // A one-mail window closes with its mail: nothing to undo from. (Or nothing was deleted yet.)
+            self.send_all(cmds);
+        } else {
+            self.hold_delete(cmds, cx);
+        }
+        self.after_selection(self.state.selected_message, cx);
+    }
+
+    /// Keep a delete back for [`UNDO_TIME`]. The mail is out of the list already; Undo brings it
+    /// back without the mail server ever hearing of it. A delete that was still waiting goes out now.
+    fn hold_delete(&mut self, cmds: Vec<Command>, cx: &mut Context<Self>) {
+        self.send_held_delete();
+        let ids: Vec<MessageId> =
+            cmds.iter().flat_map(|c| if let Command::Delete(ids) = c { ids.clone() } else { Vec::new() }).collect();
+        self.state.hold_back(&ids);
+        let noun = if ids.len() == 1 { "message" } else { "messages" };
+        self.state.status = Status::Ok(format!("Deleted {} {noun}", ids.len()));
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UNDO_TIME).await;
+            let _ = this.update(cx, |view, cx| {
+                view.send_held_delete();
+                cx.notify();
+            });
+        });
+        self.held_delete = Some(HeldDelete { cmds, ids, _timer: timer });
+    }
+
+    /// Send the delete that waits for a possible undo, if there is one. Also called when the window closes.
+    pub fn send_held_delete(&mut self) {
+        if let Some(held) = self.held_delete.take() {
+            tracing::debug!(count = held.ids.len(), "held delete sent");
+            self.send_all(held.cmds);
+        }
+    }
+
+    pub(super) fn undo_delete(&mut self, _: &UndoDelete, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(held) = self.held_delete.take() else { return };
+        self.state.bring_back(&held.ids);
+        self.after_selection(self.state.selected_message, cx);
+    }
+
+    /// Answer the question before a delete for good. `false` when no question was open.
+    pub(super) fn answer_delete_question(&mut self, delete: bool, cx: &mut Context<Self>) -> bool {
+        if self.state.delete_question().is_none() {
+            return false;
+        }
+        if delete {
+            self.delete_now(cx);
+        } else {
+            self.state.forget_delete_question();
+            cx.notify();
+        }
+        true
+    }
+
+    /// Enter says yes to the question. (Escape says no: see `close_menu` and `reader_escape`.)
+    pub(super) fn delete_question_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "enter"
+            && !event.keystroke.modifiers.modified()
+            && self.answer_delete_question(true, cx)
+        {
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn render_undo_button(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        self.held_delete.as_ref()?;
+        Some(
+            div()
+                .id("undo-delete")
+                .debug_selector(|| "undo-delete".into())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(Theme::accent())
+                .text_color(Theme::bright())
+                .cursor_pointer()
+                .hover(|s| s.bg(Theme::hover()))
+                .child("Undo")
+                .child(div().text_color(Theme::muted()).child("Ctrl+Z"))
+                .on_click(cx.listener(|this, _, w, cx| this.undo_delete(&UndoDelete, w, cx)))
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_delete_question(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let question = self.state.delete_question()?.to_string();
+        let card = div()
+            .id("delete-question")
+            .debug_selector(|| "delete-question".into())
+            .w(scaled(400.))
+            .max_w_full()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(Theme::error())
+            .bg(Theme::sidebar())
+            .child(
+                div()
+                    .debug_selector(|| "delete-question-text".into())
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Theme::bright())
+                    .child(question),
+            )
+            .child(div().text_sm().text_color(Theme::muted()).child("Mail deleted for good is not kept in Trash."))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().text_xs().text_color(Theme::muted()).child("Enter deletes, Esc cancels"))
+                    .child(button("delete-question-no", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
+                        this.answer_delete_question(false, cx);
+                    })))
+                    .child(button("delete-question-yes", "Delete", true).on_click(cx.listener(|this, _, _, cx| {
+                        this.answer_delete_question(true, cx);
+                    }))),
+            );
+        Some(
+            div()
+                .id("delete-question-overlay")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .bg(gpui::hsla(0., 0., 0., 0.55))
+                .child(card)
+                .into_any_element(),
+        )
+    }
+}
