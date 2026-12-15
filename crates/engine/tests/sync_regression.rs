@@ -2254,6 +2254,8 @@ mod search;
 
 #[path = "sync_regression/pictures.rs"]
 mod pictures;
+#[path = "sync_regression/unsubscribe.rs"]
+mod unsubscribe;
 
 /// Test report: the log held the full text of every sent mail.
 #[test]
@@ -2276,6 +2278,8 @@ fn command_log_lines_hold_no_mail_text_or_web_addresses() {
     let fetch =
         Command::FetchImages { message: rustle_domain::MessageId(3), urls: vec!["https://track.x.be/?user=me".into()] };
     assert!(!fetch.summary().contains("track.x.be"), "the FetchImages log line holds a web address");
+    let leave = Command::Unsubscribe { message: rustle_domain::MessageId(3), url: "https://list.x.be/u?me=1".into() };
+    assert!(!leave.summary().contains("list.x.be"), "the Unsubscribe log line holds a web address");
 }
 
 // ---- New mail arrives by itself (inbox watch) ----
