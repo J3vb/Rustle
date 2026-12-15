@@ -41,23 +41,23 @@ impl FolderPrefs {
     /// file is written again without it (everything else in the file stays).
     pub fn load(store: &Store, layout_file: Option<&Path>) -> Self {
         let old = layout_file.map(Self::from_old_layout).unwrap_or_default();
-        let prefs = match store.ui_state(NAME) {
-            Ok(Some(json)) => serde_json::from_str(&json).unwrap_or_else(|e| {
-                warn!(error = %e, "folder list arrangement unreadable, using what layout.json has");
-                old
+        let stored = match store.ui_state(NAME) {
+            Ok(Some(json)) => serde_json::from_str(&json).map_err(|e| {
+                // Only where it broke: the error text would quote the addresses and folder names.
+                warn!(kind = ?e.classify(), line = e.line(), column = e.column(), "folder list arrangement unreadable");
             }),
-            Ok(None) if old == Self::default() => old,
-            Ok(None) => {
-                if !old.save(store) {
-                    return old;
-                }
-                old
-            }
+            Ok(None) => Err(()),
             Err(e) => {
                 // Use the file's copy for now and leave the file as it is: the store does not have it yet.
                 warn!(error = %e, "could not read the folder list arrangement");
                 return old;
             }
+        };
+        let prefs = match stored {
+            Ok(prefs) => prefs,
+            // Nothing usable in the store: the file's copy goes there before the file loses it.
+            Err(()) if old == Self::default() || old.save(store) => old,
+            Err(()) => return old,
         };
         if let Some(path) = layout_file
             && remove_old_keys(path)
@@ -104,9 +104,12 @@ fn remove_old_keys(path: &Path) -> bool {
         return false;
     }
     OLD_KEYS.iter().for_each(|key| _ = fields.remove(*key));
+    let partial = path.with_extension("json.part");
     let written = serde_json::to_string_pretty(&fields).map_err(|e| e.to_string()).and_then(|json| {
-        let partial = path.with_extension("json.part");
-        std::fs::write(&partial, json).and_then(|()| std::fs::rename(&partial, path)).map_err(|e| e.to_string())
+        std::fs::write(&partial, json).and_then(|()| std::fs::rename(&partial, path)).map_err(|e| {
+            let _ = std::fs::remove_file(&partial);
+            e.to_string()
+        })
     });
     match written {
         Ok(()) => true,
@@ -186,6 +189,20 @@ mod tests {
         assert_eq!(FolderPrefs::load(&store, Some(&path)).collapsed, arranged().collapsed);
         let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(kept, serde_json::json!({ "sidebar_w": 300.0, "columns": "from a newer or older Rustle" }));
+    }
+
+    #[test]
+    fn a_broken_stored_value_is_replaced_by_the_file_copy_before_the_file_is_cleaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layout.json");
+        let old = serde_json::json!({ "collapsed": arranged().collapsed, "order": arranged().order });
+        std::fs::write(&path, old.to_string()).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.set_ui_state(NAME, "{\"collapsed\": \"me@example.com\"}").unwrap());
+        let first = FolderPrefs::load(&store, Some(&path));
+        assert_eq!((first.collapsed.clone(), first.order.clone()), (arranged().collapsed, arranged().order));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("example.com"));
+        assert_eq!(FolderPrefs::load(&store, Some(&path)), first, "the next start reads it from the store");
     }
 
     #[test]

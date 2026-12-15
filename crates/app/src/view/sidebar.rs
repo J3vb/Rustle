@@ -114,15 +114,17 @@ impl MailView {
 
     /// Save the folder list's arrangement in the store. Not without a layout file
     /// (demo mode, tests, the windows that show one mail): those remember nothing.
-    pub(super) fn save_folder_list(&self) {
-        if self.layout_file.0.is_some() {
-            let prefs = FolderPrefs {
-                collapsed: self.state.collapsed.clone(),
-                order: self.state.order.clone(),
-                last_folder: self.last_folder.clone(),
-            };
-            prefs.save(self.state.store());
+    /// False when the store could not save it.
+    pub(super) fn save_folder_list(&self) -> bool {
+        if self.layout_file.0.is_none() {
+            return true;
         }
+        let prefs = FolderPrefs {
+            collapsed: self.state.collapsed.clone(),
+            order: self.state.order.clone(),
+            last_folder: self.last_folder.clone(),
+        };
+        prefs.save(self.state.store())
     }
 
     fn toggle_account(&mut self, account: AccountId, cx: &mut Context<Self>) {

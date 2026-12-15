@@ -7,8 +7,8 @@ use rustle_domain::{Folder, FolderRole};
 use serde::{Deserialize, Serialize};
 
 /// What is closed in the folder list. Saved in the store (`folder_prefs.rs`), so it survives a restart.
-/// Accounts are known by their mail address and folders by address plus path: those stay
-/// the same when the local database is made again.
+/// Accounts are known by their mail address and folders by address plus path: folder ids
+/// change when the mail is downloaded again, these do not.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Collapsed {
