@@ -43,7 +43,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good (asks first) |
 | A | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
-| Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Results come a moment after you stop typing. Enter or ↓ goes to the results at once, Esc clears. |
+| Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Filters: `has:attachment`, `is:unread`, `is:read`, `is:flagged` (or `is:starred`), `after:2026-12-01` and `before:2026-12-31` (also `1-12-2026`). A filter works on its own too: `has:attachment is:unread`. Results come a moment after you stop typing. Enter or ↓ goes to the results at once, Esc clears. |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 | the Mail, Calendar and Contacts screen |
 | Ctrl+, | settings |
 | Ctrl+` | show or hide the activity log |
@@ -149,6 +149,10 @@ A message you are writing is saved by itself a moment after you stop typing, and
 ## Signature
 
 Click the small wheel behind an account's name in the folder list, type the text under **Signature** and press **Save signature**. It is put under every new message, reply and forward from that account (above the quoted mail). Picking another sender while writing swaps in that account's signature.
+
+## Templates
+
+Text you write often, ready with one click. While writing, press **Templates** at the bottom. Click a template to put its text where the cursor is. To make one: write the text in the mail, type a name next to **Save my text as template** and press it. Only what you typed is saved, not the signature or the quoted mail. The same name saves over the old template. **×** deletes a template (click twice). Templates are kept in the encrypted file on this PC.
 
 ## Big folders
 

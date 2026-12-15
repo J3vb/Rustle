@@ -22,6 +22,8 @@ use crate::rich::{Mark, Spans};
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
+mod templates;
+
 actions!(
     compose,
     [SendMessage, CloseCompose, DiscardMessage, NextField, PrevField, SuggestDown, SuggestUp, AcceptSuggestion]
@@ -103,6 +105,8 @@ pub struct ComposeView {
     pub suggestions: Vec<Address>,
     suggest_field: Option<Field>,
     pub suggest_ix: usize,
+    /// The reply template list, while it is open.
+    templates: Option<templates::Menu>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -225,6 +229,7 @@ impl ComposeView {
             suggestions: Vec::new(),
             suggest_field: None,
             suggest_ix: 0,
+            templates: None,
             focus: cx.focus_handle(),
             _subs: subs,
         }
@@ -937,6 +942,12 @@ impl Render for ComposeView {
                     .debug_selector(|| "compose-attach".into())
                     .on_click(cx.listener(|t, _, _, cx| t.pick_files(cx))),
             )
+            .when(self.store.is_some(), |d| {
+                d.child(
+                    button("compose-templates", if self.templates_open() { "Templates ▴" } else { "Templates" }, false)
+                        .on_click(cx.listener(|t, _, _, cx| t.toggle_templates(cx))),
+                )
+            })
             .child(div().flex_1());
         if let Some(err) = &self.error {
             footer = footer.child(
@@ -1018,6 +1029,7 @@ impl Render for ComposeView {
                     .py(px(14.))
                     .child(self.body.clone()),
             )
+            .children(self.render_templates(cx))
             .child(footer)
     }
 }
