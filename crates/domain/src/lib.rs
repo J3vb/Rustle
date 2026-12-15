@@ -45,6 +45,8 @@ pub struct DraftContent {
     /// Bold, italic and underlined parts of the body: (start, end, marks) in
     /// bytes, marks 1 bold + 2 italic + 4 underline.
     pub marks: Vec<(usize, usize, u8)>,
+    /// The address it is sent from when that is not the account's own (an alias).
+    pub from: Option<Address>,
     /// When it was set to go out (Unix milliseconds), for a message taken back from the outbox.
     pub send_at: Option<i64>,
 }
@@ -775,6 +777,8 @@ pub struct OutgoingDraft {
     pub calendar: Option<CalendarPart>,
     /// Send no earlier than this (Unix time in milliseconds); `None` sends right away.
     pub send_at: Option<i64>,
+    /// Send as another address of the account (an alias). `None`: the account's own address.
+    pub from: Option<Address>,
 }
 
 /// Calendar text inside a mail, with what the receiver should do with it.

@@ -14,6 +14,7 @@ use crate::input::{Changed, TextInput};
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
+mod aliases;
 mod parts;
 
 pub(crate) use parts::button;
@@ -161,6 +162,11 @@ pub enum FormEvent {
         account: AccountId,
         text: String,
     },
+    /// Keep these as the other addresses the account sends as.
+    SaveAliases {
+        account: AccountId,
+        aliases: Vec<rustle_domain::Address>,
+    },
     /// Keep this calendar address (empty: let Rustle find it).
     SaveCalendarAddress {
         account: AccountId,
@@ -183,6 +189,9 @@ pub struct AccountForm {
     signature: Entity<TextArea>,
     /// The signature shown is the one that is stored.
     pub signature_saved: bool,
+    /// Send-as addresses, one per line.
+    aliases: Entity<TextArea>,
+    pub aliases_saved: bool,
     /// Existing account: a calendar address on another domain (iCloud style).
     calendar_address: Entity<TextInput>,
     /// The calendar address shown is the one that is stored.
@@ -226,8 +235,9 @@ impl AccountForm {
         let smtp_host = cx.new(|cx| TextInput::new("smtp.example.com", 6, cx).named("Outgoing server (SMTP)"));
         let smtp_port = cx.new(|cx| TextInput::new("587", 7, cx).named("Outgoing port (SMTP)"));
         let signature = cx.new(|cx| TextArea::new("For example your name and phone number", 8, cx).named("Signature"));
+        let aliases = cx.new(|cx| TextArea::new("Shop <info@example.be>, one per line", 9, cx).named("Send as"));
         let calendar_address = cx.new(|cx| {
-            TextInput::new("Empty: Rustle finds it. iCloud: caldav.icloud.com", 9, cx).named("Calendar address")
+            TextInput::new("Empty: Rustle finds it. iCloud: caldav.icloud.com", 10, cx).named("Calendar address")
         });
         imap_port.update(cx, |i, cx| i.set_text("993", cx));
         smtp_port.update(cx, |i, cx| i.set_text("587", cx));
@@ -255,6 +265,10 @@ impl AccountForm {
             this.signature_saved = false;
             cx.notify();
         }));
+        subs.push(cx.subscribe(&aliases, |this: &mut Self, _, _: &Changed, cx| {
+            this.aliases_saved = false;
+            cx.notify();
+        }));
         let kind = match &mode {
             Mode::Existing { auth: AuthKind::OAuth2, email, .. } => kind_for(email),
             _ => Kind::Imap,
@@ -271,6 +285,8 @@ impl AccountForm {
             smtp_port,
             signature,
             signature_saved: false,
+            aliases,
+            aliases_saved: false,
             calendar_address,
             calendar_saved: false,
             calendar_error: None,
@@ -774,6 +790,43 @@ impl Render for AccountForm {
                                 d.child(
                                     div()
                                         .debug_selector(|| "form-signature-saved".into())
+                                        .text_xs()
+                                        .text_color(Theme::ok())
+                                        .child("Saved"),
+                                )
+                            }),
+                    )
+                    .child(label(
+                        "Send as: other addresses of this account (the server must allow them)",
+                        div()
+                            .id("form-aliases")
+                            .debug_selector(|| "form-aliases".into())
+                            .h(scaled(64.))
+                            .overflow_y_scroll()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(Theme::input_border())
+                            .bg(Theme::bg())
+                            .text_sm()
+                            .text_color(Theme::text())
+                            .child(self.aliases.clone()),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                button("form-save-aliases", "Save addresses", false)
+                                    .debug_selector(|| "form-save-aliases".into())
+                                    .on_click(cx.listener(|t, _, _, cx| t.save_aliases(cx))),
+                            )
+                            .when(self.aliases_saved, |d| {
+                                d.child(
+                                    div()
+                                        .debug_selector(|| "form-aliases-saved".into())
                                         .text_xs()
                                         .text_color(Theme::ok())
                                         .child("Saved"),
