@@ -1,0 +1,205 @@
+//! PDF attachments in the reading pane: a virus check, then the first pages drawn
+//! by the helper process as small pictures to click. A flagged PDF gets a red
+//! warning instead, and no button to open it.
+
+use super::*;
+
+/// Width a PDF page is drawn at: its size when it is shown big.
+pub(super) const PDF_PAGE_W: f32 = 640.;
+/// Width of a PDF page in the reading pane: a small picture to click.
+pub(super) const PDF_THUMB_W: f32 = 120.;
+
+pub(super) enum PdfView {
+    Loading,
+    Ready {
+        pages: Vec<PdfShown>,
+        total: usize,
+    },
+    Failed(String),
+    /// The virus check says the file is dangerous; `by` names who said so.
+    Flagged(&'static str),
+}
+
+/// Why a PDF has no pages to show.
+enum Drawn {
+    Failed(String),
+    Flagged(&'static str),
+}
+
+/// One drawn page of a PDF.
+pub(super) struct PdfShown {
+    pub(super) image: Arc<gpui::Image>,
+    /// The size it has when it is shown big.
+    pub(super) width: f32,
+    pub(super) height: f32,
+    /// Its page number in the file, counted from 1.
+    pub(super) number: usize,
+}
+
+impl MailView {
+    /// Start drawing previews for the PDFs of the open message; forget the others.
+    pub(super) fn sync_pdfs(&mut self, cx: &mut Context<Self>) {
+        let BodyView::Ready(id, body) = &self.state.body else {
+            self.pdfs.clear();
+            return;
+        };
+        let id = *id;
+        self.pdfs.retain(|(m, _), _| *m == id);
+        let wanted: Vec<AttachmentInfo> = body
+            .attachments
+            .iter()
+            .filter(|a| is_pdf(a) && a.size <= crate::pdf::MAX_BYTES && !self.pdfs.contains_key(&(id, a.index)))
+            .cloned()
+            .collect();
+        for att in wanted {
+            self.pdfs.insert((id, att.index), PdfView::Loading);
+            let store = self.state.store().clone();
+            let index = att.index;
+            let name = att.filename.clone();
+            let task = cx.background_spawn(async move {
+                let raw = store.get_body(id).map_err(|e| Drawn::Failed(e.to_string()))?;
+                let raw = raw.ok_or_else(|| Drawn::Failed("message is not downloaded".into()))?;
+                let data = rustle_protocol::mime::attachment_bytes(&raw, index)
+                    .ok_or_else(|| Drawn::Failed("attachment not found".into()))?;
+                if let crate::scan::Verdict::Flagged { by } = crate::scan::scan(&data, &name) {
+                    return Err(Drawn::Flagged(by));
+                }
+                crate::pdf::preview(data, PDF_PAGE_W).map_err(Drawn::Failed)
+            });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |view, cx| {
+                    let Some(slot) = view.pdfs.get_mut(&(id, index)) else { return };
+                    *slot = match result {
+                        Ok(p) => PdfView::Ready {
+                            pages: p
+                                .pages
+                                .into_iter()
+                                .map(|pg| PdfShown {
+                                    image: Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, pg.png)),
+                                    width: pg.width,
+                                    height: pg.height,
+                                    number: pg.number,
+                                })
+                                .collect(),
+                            total: p.total_pages,
+                        },
+                        Err(Drawn::Flagged(by)) => PdfView::Flagged(by),
+                        Err(Drawn::Failed(e)) => {
+                            tracing::warn!(message_id = id.0, error = %e, "PDF preview failed");
+                            PdfView::Failed(e)
+                        }
+                    };
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// A PDF attachment: a bar with its name and an "Open in PDF app" button, then its first pages.
+    pub(super) fn render_pdf_preview(
+        &self,
+        id: MessageId,
+        att: &AttachmentInfo,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let state = self.pdfs.get(&(id, att.index))?;
+        let ix = att.index;
+        if let PdfView::Flagged(by) = state {
+            return Some(flagged_warning(ix, &att.filename, by));
+        }
+        let a = att.clone();
+        let note = match state {
+            PdfView::Loading => "Drawing preview…".to_string(),
+            PdfView::Failed(e) => format!("No preview: {e}"),
+            PdfView::Flagged(_) => unreachable!("shown as a warning above"),
+            PdfView::Ready { pages, total } if *total > pages.len() => {
+                format!(
+                    "Pages 1–{} of {total}. Click a page to see it bigger; open the file to see the rest.",
+                    pages.len()
+                )
+            }
+            PdfView::Ready { total, .. } => {
+                if *total == 1 {
+                    "1 page. Click it to see it bigger.".into()
+                } else {
+                    format!("{total} pages. Click a page to see it bigger.")
+                }
+            }
+        };
+        let bar = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .child(div().text_color(Theme::bright()).child(crate::attachments::display_name(&att.filename)))
+            .child(div().flex_1().min_w_0().truncate().text_color(Theme::muted()).child(note))
+            .child(
+                hint_button(("open-pdf", ix), "Open in PDF app", "")
+                    .debug_selector(move || format!("open-pdf-{ix}"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_attachment(id, a.clone(), cx))),
+            );
+        let mut col = div()
+            .id(("pdf-preview", ix))
+            .debug_selector(move || format!("pdf-preview-{ix}"))
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_2()
+            .pb_3()
+            .child(bar);
+        if let PdfView::Ready { pages, .. } = state {
+            let mut strip = div().flex().flex_wrap().gap_2();
+            for (n, page) in pages.iter().enumerate() {
+                let height = PDF_THUMB_W * page.height / page.width.max(1.);
+                strip = strip.child(
+                    div()
+                        .id(("pdf-page", ix * 100 + n))
+                        .debug_selector(move || format!("pdf-{ix}-page-{n}"))
+                        .flex_none()
+                        .border_1()
+                        .border_color(Theme::border())
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(Theme::accent()))
+                        .child(
+                            gpui::img(page.image.clone())
+                                .w(px(PDF_THUMB_W))
+                                .h(px(height))
+                                .object_fit(gpui::ObjectFit::Contain),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| this.show_pdf_big(id, ix, n, cx))),
+                );
+            }
+            col = col.child(strip);
+        }
+        Some(col.into_any_element())
+    }
+}
+
+/// The red box shown in place of a flagged PDF.
+fn flagged_warning(ix: usize, filename: &str, by: &str) -> gpui::AnyElement {
+    div()
+        .id(("pdf-flagged", ix))
+        .debug_selector(move || format!("pdf-flagged-{ix}"))
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap_1()
+        .mb_3()
+        .p_2()
+        .rounded_md()
+        .border_1()
+        .border_color(Theme::error())
+        .text_xs()
+        .child(div().text_color(Theme::error()).child(format!(
+            "{by} says \"{}\" is dangerous.",
+            crate::attachments::display_name(filename)
+        )))
+        .child(
+            div()
+                .text_color(Theme::muted())
+                .child("Rustle will not show, save or open it. Do not open it another way; delete this mail if you do not trust it."),
+        )
+        .into_any_element()
+}

@@ -31,6 +31,7 @@ mod notify;
 mod pdf;
 mod reminders;
 mod rich;
+mod scan;
 mod selection;
 mod settings;
 mod settings_view;
@@ -67,6 +68,9 @@ use crate::window_place::WindowPlace;
 
 fn main() -> Result<()> {
     rustle_webpane::load_system_dlls_only();
+    if std::env::args().nth(1).as_deref() == Some(pdf::worker::WORKER_ARG) {
+        std::process::exit(pdf::worker::run_worker());
+    }
     let demo = std::env::args().any(|a| a == "--demo");
     let paths = AppPaths::resolve();
     let telemetry = rustle_telemetry::init(TelemetryOptions {

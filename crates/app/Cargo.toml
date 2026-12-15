@@ -37,6 +37,19 @@ self-replace.workspace = true
 
 zeroize.workspace = true
 
+# Virus scan (AMSI) and the locked-down PDF helper process.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Antimalware",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_Debug",
+] }
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio.workspace = true

@@ -232,3 +232,20 @@ fn in_a_narrow_window_the_big_page_is_made_to_fit(cx: &mut TestAppContext) {
         assert!(b.right() <= all.right(), "{name} stays in the window");
     }
 }
+
+/// Jeroen: "need to also make sure the .pdf are not virusses". A PDF the virus
+/// check flags is not drawn and has no open button: only a red warning.
+#[gpui::test]
+fn a_flagged_pdf_shows_a_warning_instead_of_pages(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+    let mut raw = b"From: Anna <anna@example.be>\r\nSubject: Subject 30\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nThe invoice.\r\n--b\r\nContent-Type: application/pdf; name=\"invoice.pdf\"\r\nContent-Disposition: attachment; filename=\"invoice.pdf\"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n".to_vec();
+    raw.extend(crate::scan::tests::eicar());
+    raw.extend_from_slice(b"\r\n--b--\r\n");
+    view.read_with(cx, |v, _| v.state.store().save_body(id, &raw).unwrap());
+    click(cx, "message-0");
+    assert!(cx.debug_bounds("pdf-flagged-0").is_some(), "the warning is shown");
+    assert!(cx.debug_bounds("pdf-0-page-0").is_none(), "nothing is drawn");
+    assert!(cx.debug_bounds("open-pdf-0").is_none(), "no button to open it");
+    view.read_with(cx, |v, _| assert!(matches!(v.pdfs.get(&(id, 0)), Some(PdfView::Flagged(_)))));
+}

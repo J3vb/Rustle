@@ -1,6 +1,12 @@
 //! PDF previews: the first pages of a PDF attachment drawn as pictures, with hayro
-//! (pure Rust, no extra files to ship). Rendering is slow-ish, so it runs off the
-//! UI thread.
+//! (pure Rust, no JavaScript, no extra files to ship). Drawing runs in a helper
+//! process with low rights and time and memory limits (see `worker`), after a
+//! virus check (see `crate::scan`).
+
+#[cfg(windows)]
+mod sandbox;
+mod wire;
+pub mod worker;
 
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
@@ -31,6 +37,12 @@ pub struct PdfPage {
 pub struct PdfPreview {
     pub pages: Vec<PdfPage>,
     pub total_pages: usize,
+}
+
+/// Draw a PDF for the reading pane. The real app uses the helper process; tests
+/// draw in place, because the test program cannot act as the helper.
+pub fn preview(data: Vec<u8>, width: f32) -> Result<PdfPreview, String> {
+    if cfg!(test) { render_preview(data, width) } else { worker::preview_isolated(data, width) }
 }
 
 /// Draw the first pages of a PDF, each `width` pixels wide on screen. Pages are

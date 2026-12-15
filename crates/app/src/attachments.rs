@@ -1,4 +1,4 @@
-//! Saving attachments to disk.
+//! Saving attachments to disk, after a virus check, marked as coming from the internet.
 
 use std::path::{Path, PathBuf};
 
@@ -105,6 +105,7 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
 pub fn save(store: &Store, message: MessageId, index: usize, filename: &str, dir: &Path) -> anyhow::Result<PathBuf> {
     let raw = store.get_body(message)?.ok_or_else(|| anyhow!("message is not downloaded yet"))?;
     let bytes = rustle_protocol::mime::attachment_bytes(&raw, index).ok_or_else(|| anyhow!("attachment not found"))?;
+    crate::scan::refuse_if_flagged(&bytes, filename)?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = unique_path(dir, &safe_file_name(filename));
     std::fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
@@ -118,6 +119,8 @@ pub fn save(store: &Store, message: MessageId, index: usize, filename: &str, dir
 pub fn save_to(store: &Store, message: MessageId, index: usize, path: &Path) -> anyhow::Result<()> {
     let raw = store.get_body(message)?.ok_or_else(|| anyhow!("message is not downloaded yet"))?;
     let bytes = rustle_protocol::mime::attachment_bytes(&raw, index).ok_or_else(|| anyhow!("attachment not found"))?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    crate::scan::refuse_if_flagged(&bytes, &name)?;
     std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
     mark_as_downloaded(path);
     info!(message_id = message.0, index, bytes = bytes.len(), "attachment saved to a chosen place");
@@ -237,8 +240,8 @@ mod tests {
         assert_eq!(unique_path(dir.path(), "README"), dir.path().join("README (2)"));
     }
 
-    #[test]
-    fn save_writes_the_attachment_bytes() {
+    /// A store with one message whose body is `raw`.
+    fn store_with(raw: &[u8]) -> (Store, MessageId) {
         let store = Store::open_in_memory().unwrap();
         let acc = store
             .insert_account(&rustle_accounts::preset(rustle_domain::Provider::Telenet, "me@telenet.be", "Me"))
@@ -262,13 +265,39 @@ mod tests {
             )
             .unwrap();
         let id = store.list_messages(inbox, 1, 0).unwrap()[0].id;
-        let raw = b"From: a@b.c\r\nSubject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: text/plain; name=\"note.txt\"\r\nContent-Disposition: attachment; filename=\"../note.txt\"\r\n\r\nsecret notes\r\n--b--\r\n";
         store.save_body(id, raw).unwrap();
+        (store, id)
+    }
+
+    #[test]
+    fn save_writes_the_attachment_bytes() {
+        let raw = b"From: a@b.c\r\nSubject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: text/plain; name=\"note.txt\"\r\nContent-Disposition: attachment; filename=\"../note.txt\"\r\n\r\nsecret notes\r\n--b--\r\n";
+        let (store, id) = store_with(raw);
         let dir = tempfile::tempdir().unwrap();
         let body = rustle_protocol::mime::parse_body(raw);
         let a = &body.attachments[0];
         let path = save(&store, id, a.index, &a.filename, dir.path()).unwrap();
         assert_eq!(path, dir.path().join("note.txt"));
         assert_eq!(std::fs::read_to_string(path).unwrap().trim_end(), "secret notes");
+    }
+
+    /// Jeroen: "need to also make sure the .pdf are not virusses". A flagged
+    /// attachment is never written to disk, by a click or by Save as.
+    #[test]
+    fn a_flagged_attachment_is_not_saved() {
+        let mut raw = b"From: a@b.c\r\nSubject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: application/pdf; name=\"invoice.pdf\"\r\nContent-Disposition: attachment; filename=\"invoice.pdf\"\r\n\r\n".to_vec();
+        raw.extend(crate::scan::tests::eicar());
+        raw.extend_from_slice(b"\r\n--b--\r\n");
+        let (store, id) = store_with(&raw);
+        let a = rustle_protocol::mime::parse_body(&raw).attachments[0].clone();
+        let dir = tempfile::tempdir().unwrap();
+
+        let err = save(&store, id, a.index, &a.filename, dir.path()).unwrap_err();
+        assert!(err.downcast_ref::<crate::scan::Flagged>().is_some(), "{err}");
+        assert!(!dir.path().join("invoice.pdf").exists());
+
+        let chosen = dir.path().join("chosen.pdf");
+        assert!(save_to(&store, id, a.index, &chosen).is_err());
+        assert!(!chosen.exists());
     }
 }
