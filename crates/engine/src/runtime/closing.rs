@@ -1,5 +1,9 @@
 //! Starting and closing the engine's background work: indexing at start; on close, running
 //! changes get time to finish, then everything stops.
+//!
+//! Changes the user asked for (send, move, delete, flags, folders, events, drafts on the
+//! server) run in the `busy` set: cut off, a change would quietly come undone at the next
+//! sync. Reading (bodies, pictures, older mail), sign-ins and updates are simply cut off.
 
 use std::sync::Arc;
 

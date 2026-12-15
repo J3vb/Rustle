@@ -86,6 +86,17 @@ pub enum Command {
     },
     /// Look at the outbox now: "Send now" was pressed on something in it.
     SendOutbox,
+    /// Keep this version of a draft in the server's Drafts folder, in place of the last one.
+    SaveDraftOnServer {
+        account: AccountId,
+        draft: Box<OutgoingDraft>,
+        token: String,
+    },
+    /// Remove a draft's copy from the server's Drafts folder.
+    DeleteDraftOnServer {
+        account: AccountId,
+        token: String,
+    },
     /// Move messages to another folder of the same account.
     Move {
         messages: Vec<MessageId>,
@@ -136,6 +147,10 @@ impl Command {
             Command::SignIn { account, servers, .. } => format!("SignIn {account} new_servers={}", servers.is_some()),
             Command::RemoveAccount(a) => format!("RemoveAccount {a}"),
             Command::SendOutbox => "SendOutbox".into(),
+            Command::SaveDraftOnServer { account, draft, .. } => {
+                format!("SaveDraftOnServer {account} files={}", draft.files.len())
+            }
+            Command::DeleteDraftOnServer { account, .. } => format!("DeleteDraftOnServer {account}"),
             Command::Send { account, draft, .. } => {
                 format!(
                     "Send {account} recipients={} attachments_from={:?} files={}",
@@ -492,9 +507,7 @@ impl Engine {
             t
         };
         let mut ticker = self.cfg.sync_interval.map(timer);
-        // Changes the user asked for (send, move, delete, flags, folders, events). On stop these
-        // get time to finish: cut off, the change would quietly come undone at the next sync.
-        // Reading (bodies, pictures, older mail), sign-ins and updates are simply cut off.
+        // Changes the user asked for: closing lets them finish (see runtime/closing.rs).
         let mut busy = tokio::task::JoinSet::new();
         loop {
             while busy.try_join_next().is_some() {}
@@ -629,6 +642,12 @@ impl Engine {
                     });
                 }
                 Command::SendOutbox => self.outbox_wake.notify_one(),
+                Command::SaveDraftOnServer { account, draft, token } => {
+                    _ = busy.spawn(self.clone().keep_draft(account, *draft, token))
+                }
+                Command::DeleteDraftOnServer { account, token } => {
+                    _ = busy.spawn(self.clone().drop_draft(account, token))
+                }
                 Command::Move { messages, to } => {
                     let account = self.cfg.store.folder(to).map(|f| f.account_id).ok();
                     let me = self.clone();
@@ -865,19 +884,6 @@ impl Engine {
         }
     }
 
-    /// A message sent as another address must use one the user set up for this account.
-    pub(crate) fn check_sender(&self, account: AccountId, draft: &OutgoingDraft) -> Result<(), crate::EngineError> {
-        let Some(from) = &draft.from else { return Ok(()) };
-        let known = self.cfg.store.aliases(account)?;
-        if known.iter().any(|a| a.email.eq_ignore_ascii_case(from.email.trim())) {
-            Ok(())
-        } else {
-            Err(crate::EngineError::Invalid(
-                "That sender address is not one of this account's addresses. Add it in the account's settings.".into(),
-            ))
-        }
-    }
-
     pub(crate) fn folder_with_role(&self, account: AccountId, role: FolderRole) -> Option<FolderId> {
         self.cfg.store.list_folders(account).ok()?.into_iter().find(|f| f.role == Some(role)).map(|f| f.id)
     }
@@ -946,8 +952,7 @@ impl Engine {
     fn ensure_watching(&self, account: AccountId) {
         let Some(options) = self.cfg.watch.clone() else { return };
         let mut watchers = self.watchers.lock().unwrap();
-        // A sync that ends while closing must not start a new watch (with its own connection).
-        // Checked under the lock: closing sets the flag before it empties this list.
+        // Closing: no new watch. Checked under the lock: closing sets the flag before it empties this list.
         if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
@@ -1063,7 +1068,7 @@ impl Engine {
         self.outlook_calendar_at.lock().unwrap().remove(&account);
     }
 
-    fn spawn_sync(self: Arc<Self>, account: AccountId) {
+    pub(crate) fn spawn_sync(self: Arc<Self>, account: AccountId) {
         // Closing: no new connections to the servers.
         if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             debug!(%account, "closing; no new sync");
