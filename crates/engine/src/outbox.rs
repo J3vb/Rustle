@@ -106,7 +106,7 @@ impl Engine {
         let sent = match checked {
             Ok(()) => self.pool.send(account, item.draft).await,
             Err(e) => {
-                warn!(%account, outbox = id.0, "sender address is no longer one of the account's");
+                warn!(%account, outbox = id.0, error = %e, "sender address check refused the mail");
                 Err(e)
             }
         };
