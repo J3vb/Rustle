@@ -1069,9 +1069,6 @@ impl MailView {
             let ix = self.state.selected_message;
             self.list_scroll.scroll_to_item(ix.unwrap_or(0), ScrollStrategy::Top);
             self.after_selection(ix, cx);
-        } else {
-            // The list may be another one now: start at its top.
-            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
         if self.compose.is_none() && self.form.is_none() {
             window.focus(&self.focus, cx);

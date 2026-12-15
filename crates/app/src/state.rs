@@ -438,7 +438,12 @@ impl MailState {
     fn rearrange(&mut self, keep_selected: Option<MessageId>) {
         let mut all: Vec<MessageSummary> = std::mem::take(&mut self.messages);
         all.extend(std::mem::take(&mut self.folded).into_values().flatten());
-        all.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid, m.id.0)));
+        // The same order as the store gave: search results by date and row, a list by date and uid.
+        if self.search.is_some() {
+            all.sort_by_key(|m| std::cmp::Reverse((m.date, m.id.0)));
+        } else {
+            all.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid, m.id.0)));
+        }
         self.arrange(all);
         self.selected_message = keep_selected.and_then(|id| self.messages.iter().position(|m| m.id == id));
     }
@@ -1287,8 +1292,9 @@ impl MailState {
 
     /// Archive or Spam did nothing because the mail is of several accounts: say so.
     fn say_if_mixed(&mut self) {
-        let Some(first) = self.selected().map(|m| m.folder_id).and_then(|f| self.folder(f)).map(|f| f.account_id)
-        else {
+        let ids = self.selection();
+        let first = self.loaded().find(|m| ids.contains(&m.id)).map(|m| m.folder_id);
+        let Some(first) = first.and_then(|f| self.folder(f)).map(|f| f.account_id) else {
             return;
         };
         if !self.selection_all(|m| self.folder(m.folder_id).map(|f| f.account_id) == Some(first)) {
@@ -1640,6 +1646,15 @@ impl MailState {
         // then that folder opens, as the user wants to see the mail). A folder not known here yet
         // (made in the same sync) waits for the next reload: the notice's folder is used.
         let folder = match self.store.message_summary(message) {
+            // Deleted or marked as spam elsewhere: say so rather than open Trash or Spam.
+            Ok(Some(m))
+                if self
+                    .folder(m.folder_id)
+                    .is_some_and(|f| matches!(f.role, Some(FolderRole::Trash | FolderRole::Junk))) =>
+            {
+                self.status = Status::Ok("That mail was moved or deleted".into());
+                return false;
+            }
             Ok(Some(m)) if self.folder(m.folder_id).is_some() => m.folder_id,
             Ok(Some(_)) => folder,
             // Gone (a move on the server is a delete here and a new mail there): open the folder
@@ -2250,6 +2265,14 @@ mod tests {
         assert!(s.show_message(inbox, moved.id), "the notice still names the Inbox");
         assert_eq!(s.selected_folder, Some(sent));
         assert_eq!(s.selected().map(|m| m.id), Some(moved.id));
+        // Deleted elsewhere and now in Trash: not opened there, the status says why.
+        let trash = store.upsert_folder(s.accounts[0].account.id, "Trash", Some("/"), Some(FolderRole::Trash)).unwrap();
+        store.upsert_messages(trash, &[headers(8, 6)]).unwrap();
+        s.reload();
+        let binned = store.list_messages(trash, 1, 0).unwrap().remove(0);
+        assert!(!s.show_message(inbox, binned.id));
+        assert_eq!(s.selected_folder, Some(sent));
+        assert_eq!(s.status, Status::Ok("That mail was moved or deleted".into()));
         // A move on the server: the row is deleted and the mail is new elsewhere. The notice's
         // folder opens, as before, and the status says why nothing is selected.
         assert!(!s.show_message(inbox, MessageId(99_999)));
