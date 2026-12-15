@@ -214,18 +214,23 @@ async fn a_no_to_a_fetch_a_folder_list_or_a_delete_is_an_error() {
     assert!(refused(conn.fetch_raw(1).await.unwrap_err()));
 }
 
-/// Review: a NO after part of a fetch was kept as a partial answer. Sync then set the
-/// folder's mark, and the mails that did not come stayed away. It is an error.
+/// Review: a server that sent part of a fetch and then said NO (Gmail, for a broken mail
+/// among many) made that folder fail at every sync. What came is kept; a NO with nothing
+/// that answers the question (only a flag line) is still an error.
 #[tokio::test]
-async fn a_no_after_part_of_a_fetch_is_an_error() {
+async fn what_came_before_a_no_to_a_fetch_is_kept() {
     let mut conn = connection_answering_uid_commands_with(
         "* 1 FETCH (UID 4 RFC822.SIZE 900 BODY[HEADER.FIELDS (SUBJECT)] {16}\r\nSubject: Hello\r\n)\r\n\
          * 2 FETCH (UID 9 BODY[] {5}\r\nhello)\r\n\
+         * 3 FETCH (UID 5 FLAGS (\\Seen))\r\n\
          {tag} NO Some messages could not be FETCHed (Failure)\r\n",
     )
     .await;
-    assert!(conn.fetch_headers(&[4, 5]).await.is_err());
-    assert!(conn.fetch_raw(9).await.is_err());
+    let heads = conn.fetch_headers(&[4, 7]).await.unwrap();
+    assert_eq!(heads.iter().map(|h| h.uid).collect::<Vec<_>>(), vec![4]);
+    assert!(conn.fetch_headers(&[5]).await.is_err(), "a flag line alone is not an answer");
+    assert_eq!(conn.fetch_raw(9).await.unwrap().as_deref(), Some(&b"hello"[..]));
+    assert!(conn.fetch_raw(7).await.is_err(), "nothing about mail 7 came: not \"it is gone\"");
 }
 
 /// Every account has an inbox. A list that is empty although the server said OK must

@@ -238,6 +238,32 @@ async fn a_bulk_change_counts_only_mails_that_change() {
     assert!(report.error.is_none());
 }
 
+/// Review: "mark folder read" left out a mail shown read only because a "read" click was
+/// still on its way. When that click failed, the mail ended unread.
+#[tokio::test]
+async fn mark_folder_read_covers_a_mail_whose_read_click_is_still_on_its_way() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    let pool = s.pool();
+    s.server.slow_open(Some(Duration::from_millis(20)));
+    s.server.fail_actions(true);
+    let click = pool.start_flags(m.id, read());
+    let folder = pool.start_mark_folder_read(s.inbox().id);
+    let click_fails_then_server_is_back = async {
+        let clicked = pool.send_flags(click).await;
+        s.server.fail_actions(false);
+        clicked
+    };
+    let (clicked, report) = tokio::join!(click_fails_then_server_is_back, pool.send_flags_many(folder));
+    assert!(clicked.is_err());
+    assert!(report.error.is_none(), "{:?}", report.error);
+    let uid = s.store.message_location(m.id).unwrap().uid;
+    assert!(s.server.flags("INBOX", uid).unwrap().seen, "the folder was marked read last");
+    assert!(s.store.message_flags(m.id).unwrap().seen);
+}
+
 /// A plain no from the server is about that mail: the next click still tries.
 #[tokio::test]
 async fn a_refused_flag_change_does_not_take_back_the_clicks_behind_it() {

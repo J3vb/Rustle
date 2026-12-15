@@ -4,6 +4,11 @@
 use super::FakeBackend;
 
 impl FakeBackend {
+    /// Header fetches leave this mail out, as a server does with a mail it cannot serve.
+    pub fn withhold_header(&self, uid: Option<u32>) {
+        self.state.lock().unwrap().withheld = uid;
+    }
+
     pub fn reject_login(&self, reject: bool) {
         self.state.lock().unwrap().reject_login = reject;
     }

@@ -538,8 +538,12 @@ pub(crate) async fn sync_folder(
     let older = floor.map_or(0, |f| server_uids.iter().filter(|u| **u < f).count());
     store.set_older_on_server(folder, older as u32)?;
 
+    // Some mail the server listed did not come (a server can answer part of a fetch): no
+    // mark, so the next sync asks for it again instead of taking the folder as unchanged.
+    let mut incomplete = false;
     if !missing.is_empty() {
         let headers = session.fetch_headers(&missing).await?;
+        incomplete = headers.len() < missing.len();
         let added = store.upsert_messages(folder, &headers)?;
         report.new_messages = headers.len();
         if synced_before && !renumbered {
@@ -571,8 +575,9 @@ pub(crate) async fn sync_folder(
     }
 
     // Written last: the mail rows changed above cleared the old mark. When a flag
-    // changed here was kept over the server's, no mark: the next sync looks again.
-    store.set_sync_mark(folder, if kept_here { None } else { mark.as_deref() })?;
+    // changed here was kept over the server's, or mail did not come, no mark: the next
+    // sync looks again.
+    store.set_sync_mark(folder, if kept_here || incomplete { None } else { mark.as_deref() })?;
     store.mark_folder_synced(folder)?;
     debug!(
         server = server_uids.len(),

@@ -35,6 +35,8 @@ struct State {
     reject_login: bool,
     /// Logging in gets no answer, as with the line down.
     unreachable: bool,
+    /// A header fetch leaves this UID out (a broken mail the server cannot serve).
+    withheld: Option<u32>,
     panic_on_connect: bool,
     connects: u32,
     fail_folder: Option<String>,
@@ -785,8 +787,13 @@ impl MailSession for FakeSession {
     }
 
     async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<MessageHeaders>, EngineError> {
-        self.state.lock().unwrap().headers_fetched += uids.len() as u32;
-        self.with_selected(|f| uids.iter().filter_map(|u| f.messages.get(u).cloned()).collect())
+        let withheld = {
+            let mut st = self.state.lock().unwrap();
+            st.headers_fetched += uids.len() as u32;
+            st.withheld
+        };
+        let served = |u: &&u32| Some(**u) != withheld;
+        self.with_selected(|f| uids.iter().filter(served).filter_map(|u| f.messages.get(u).cloned()).collect())
     }
 
     async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, EngineError> {

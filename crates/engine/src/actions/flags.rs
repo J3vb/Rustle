@@ -177,6 +177,13 @@ impl OnItsWay {
         list.iter().any(|c| c.number != self.number && self.change.without(&c.change) != self.change)
     }
 
+    /// The mails with an older change on its way that sets "read" or "unread".
+    fn on_their_way_setting_seen(&self) -> Vec<MessageId> {
+        let all = self.all();
+        let older = |c: &InFlight| c.number < self.number && c.change.seen.is_some();
+        all.per_mail.iter().filter(|(_, list)| list.iter().any(older)).map(|(id, _)| *id).collect()
+    }
+
     /// This mail's change starts: `before` is what it goes back to should the server say no.
     fn add(&mut self, message: MessageId, before: Flags) {
         let entry = InFlight { number: self.number, change: self.change, before };
@@ -509,24 +516,42 @@ impl SessionPool {
     /// The second half of [`Self::set_flags_many`].
     pub async fn send_flags_many(&self, started: StartedBulkFlags) -> BulkFlagReport {
         let StartedBulkFlags { mut on_its_way, mails } = started;
-        on_its_way.show_turn().await;
-        let mut error = None;
-        let messages = match mails {
-            BulkMails::These(ids) => ids,
-            BulkMails::UnreadIn(folder) => self.store.unread_messages(folder).unwrap_or_else(|e| {
-                error = Some(e.into());
-                Vec::new()
-            }),
-        };
-        let groups = self.show_flags_many(&mut on_its_way, &messages, &mut error);
-        on_its_way.shown();
-        // Newer changes for other accounts wait for this line until now.
-        on_its_way.goes_to(groups.iter().map(|(loc, _)| loc.account).collect());
-        let mut report = BulkFlagReport { error, ..Default::default() };
-        let change = on_its_way.change;
-        let (add, remove) = change.imap_lists();
-        let span = info_span!("set_flags_many", count = messages.len(), folders = groups.len());
+        let empty = tracing::field::Empty;
+        let span = info_span!("set_flags_many", count = empty, folders = empty, accounts = empty);
         async {
+            on_its_way.show_turn().await;
+            let mut error = None;
+            let messages = match mails {
+                BulkMails::These(ids) => ids,
+                BulkMails::UnreadIn(folder) => match self.store.unread_messages(folder) {
+                    // A mail shown read only because a "read" is still on its way is in it
+                    // too: should that one fail, this one still makes it read.
+                    Ok(mut ids) => {
+                        for id in on_its_way.on_their_way_setting_seen() {
+                            if !ids.contains(&id) && self.store.message_location(id).is_ok_and(|l| l.folder == folder) {
+                                ids.push(id);
+                            }
+                        }
+                        ids
+                    }
+                    Err(e) => {
+                        error = Some(e.into());
+                        Vec::new()
+                    }
+                },
+            };
+            let groups = self.show_flags_many(&mut on_its_way, &messages, &mut error);
+            on_its_way.shown();
+            let mut accounts: Vec<AccountId> = groups.iter().map(|(loc, _)| loc.account).collect();
+            accounts.dedup();
+            let here = tracing::Span::current();
+            here.record("count", messages.len()).record("folders", groups.len());
+            here.record("accounts", tracing::field::debug(&accounts));
+            // Newer changes for other accounts wait for this line until now.
+            on_its_way.goes_to(accounts);
+            let mut report = BulkFlagReport { error, ..Default::default() };
+            let change = on_its_way.change;
+            let (add, remove) = change.imap_lists();
             // The turn is kept for the whole change, so a later click on one of these mails
             // cannot get in between two folders.
             on_its_way.my_turn().await;
@@ -599,10 +624,10 @@ impl SessionPool {
                 on_its_way.done(&ids);
             }
             on_its_way.sent();
+            report
         }
         .instrument(span)
-        .await;
-        report
+        .await
     }
 }
 
