@@ -4,8 +4,8 @@ use gpui::prelude::*;
 use std::path::PathBuf;
 
 use gpui::{
-    App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding,
-    PathPromptOptions, SharedString, Subscription, Window, actions, div, px,
+    App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString,
+    Subscription, Window, actions, div, px,
 };
 use rustle_domain::{AccountId, Address, DraftContent, DraftId, SavedDraft};
 use rustle_engine::Command;
@@ -14,19 +14,23 @@ use tracing::{debug, warn};
 
 use crate::account_form::button;
 use crate::compose_logic::{
-    ComposeKind, Seed, Typed, complete, swap_signature, to_draft, with_signature, worth_suggesting,
+    ComposeKind, Seed, Typed, complete, mentions_attachment, swap_signature, to_draft, with_signature, worth_suggesting,
 };
 use crate::input::{Changed, TextInput};
-use crate::rich::{Mark, Spans};
+use crate::rich::Spans;
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
+mod editing;
 mod templates;
 
 actions!(
     compose,
     [SendMessage, CloseCompose, DiscardMessage, NextField, PrevField, SuggestDown, SuggestUp, AcceptSuggestion]
 );
+
+pub const FORGOT_ATTACHMENT: &str =
+    "You mention an attachment, but nothing is attached. Press Send again to send anyway.";
 
 /// How long after the last change a draft is saved.
 pub const AUTOSAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -64,6 +68,8 @@ pub enum ComposeEvent {
     Discard,
     /// A draft was saved for the first time.
     DraftSaved,
+    /// "Own window": write it in a window of its own.
+    PopOut,
 }
 
 pub struct ComposeView {
@@ -83,8 +89,12 @@ pub struct ComposeView {
     /// Files from disk to attach, with their size in bytes.
     files: Vec<(PathBuf, u64)>,
     pub busy: bool,
+    /// Shown in a window of its own.
+    popped: bool,
     pub error: Option<String>,
     confirm_discard: bool,
+    /// Send was pressed once while the text speaks of a file that isn't attached.
+    warned_attachment: bool,
     /// Where address suggestions come from and drafts go; none in some tests.
     store: Option<Store>,
     /// The saved draft of this message, once there is one.
@@ -207,8 +217,10 @@ impl ComposeView {
             tail,
             files: Vec::new(),
             busy: false,
+            popped: false,
             error: None,
             confirm_discard: false,
+            warned_attachment: false,
             store: None,
             draft_id: None,
             save_round: 0,
@@ -227,7 +239,6 @@ impl ComposeView {
         self
     }
 
-    #[cfg(test)]
     pub fn draft_id(&self) -> Option<DraftId> {
         self.draft_id
     }
@@ -405,6 +416,11 @@ impl ComposeView {
 
     fn touched(&mut self, cx: &mut Context<Self>) {
         self.confirm_discard = false;
+        // After a change the check runs again at the next Send.
+        self.warned_attachment = false;
+        if self.error.as_deref() == Some(FORGOT_ATTACHMENT) {
+            self.error = None;
+        }
         self.save_soon(cx);
         cx.notify();
     }
@@ -435,137 +451,6 @@ impl ComposeView {
         }
     }
 
-    /// The B, I and U buttons: mark the selected text, or what is typed next.
-    pub fn format(&mut self, mark: Mark, window: &mut Window, cx: &mut Context<Self>) {
-        self.body.update(cx, |a, cx| a.toggle_mark(mark, cx));
-        // The click took the cursor out of the text: put it back to keep typing.
-        window.focus(&self.body.read(cx).focus_handle(cx), cx);
-        cx.notify();
-    }
-
-    /// The List button: bullets in front of the selected lines, or off again.
-    pub fn format_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.body.update(cx, |a, cx| a.toggle_list(cx));
-        window.focus(&self.body.read(cx).focus_handle(cx), cx);
-        cx.notify();
-    }
-
-    fn render_format_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = self.body.read(cx).marks_now();
-        let key = |label: &'static str, name: &'static str, on: bool| {
-            div()
-                .id(name)
-                .debug_selector(move || name.to_string())
-                .h(scaled(24.))
-                .min_w(scaled(26.))
-                .px_2()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(3.))
-                .border_1()
-                .border_color(if on { Theme::accent() } else { Theme::border() })
-                .when(on, |d| d.bg(Theme::accent_soft()).text_color(Theme::bright()))
-                .text_xs()
-                .cursor_pointer()
-                .hover(|s| s.bg(Theme::hover()))
-                .child(label)
-        };
-        div()
-            .debug_selector(|| "format-bar".into())
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .px(px(20.))
-            .py(px(6.))
-            .border_b_1()
-            .border_color(Theme::border())
-            .child(
-                key("B", "format-bold", now.bold)
-                    .font_weight(FontWeight::BOLD)
-                    .on_click(cx.listener(|t, _, w, cx| t.format(Mark::Bold, w, cx))),
-            )
-            .child(
-                key("I", "format-italic", now.italic)
-                    .italic()
-                    .on_click(cx.listener(|t, _, w, cx| t.format(Mark::Italic, w, cx))),
-            )
-            .child(
-                key("U", "format-underline", now.underline)
-                    .underline()
-                    .on_click(cx.listener(|t, _, w, cx| t.format(Mark::Underline, w, cx))),
-            )
-            .child(key("• List", "format-list", false).on_click(cx.listener(|t, _, w, cx| t.format_list(w, cx))))
-            .child(
-                div()
-                    .ml_2()
-                    .font_family(Theme::mono_family())
-                    .text_xs()
-                    .text_color(Theme::muted())
-                    .child("Ctrl+B  Ctrl+I  Ctrl+U"),
-            )
-    }
-
-    /// Show the Bcc line and put the cursor in it.
-    pub fn open_bcc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_bcc = true;
-        window.focus(&self.bcc.read(cx).focus_handle(cx), cx);
-        cx.notify();
-    }
-
-    fn bcc_shown(&self, cx: &App) -> bool {
-        self.show_bcc || !self.bcc.read(cx).text().is_empty()
-    }
-
-    /// Attach files. Folders, missing files and files already attached are skipped.
-    pub fn add_files(&mut self, paths: impl IntoIterator<Item = PathBuf>, cx: &mut Context<Self>) {
-        for path in paths {
-            match std::fs::metadata(&path) {
-                Ok(meta) if meta.is_file() => {
-                    if !self.files.iter().any(|(p, _)| *p == path) {
-                        self.files.push((path, meta.len()));
-                    }
-                }
-                Ok(_) => debug!("skipped a folder dropped on compose"),
-                Err(e) => warn!(error = %e, "could not attach a file"),
-            }
-        }
-        debug!(files = self.files.len(), "attachments changed");
-        self.touched(cx);
-    }
-
-    pub fn remove_file(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix < self.files.len() {
-            self.files.remove(ix);
-            self.touched(cx);
-        }
-    }
-
-    #[cfg(test)]
-    pub fn files(&self) -> Vec<PathBuf> {
-        self.files.iter().map(|(p, _)| p.clone()).collect()
-    }
-
-    fn pick_files(&mut self, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Attach".into()),
-        });
-        cx.spawn(async move |this, cx| match picked.await {
-            Ok(Ok(Some(paths))) => {
-                let _ = this.update(cx, |t, cx| t.add_files(paths, cx));
-            }
-            Ok(Err(e)) => {
-                let _ = this.update(cx, |t, cx| t.set_error(format!("Could not open the file picker: {e}"), cx));
-            }
-            _ => {}
-        })
-        .detach();
-    }
-
     #[cfg(test)]
     pub fn set_body_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
         self.body.update(cx, |a, cx| a.set_text(text.to_string(), 0, cx));
@@ -585,6 +470,17 @@ impl ComposeView {
     /// Room between the lines of the message text (from Settings).
     pub fn set_line_px(&mut self, line_px: f32, cx: &mut Context<Self>) {
         self.body.update(cx, |b, cx| b.set_line_px(line_px, cx));
+    }
+
+    /// It moved to a window of its own.
+    pub fn set_popped(&mut self, cx: &mut Context<Self>) {
+        self.popped = true;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn is_popped(&self) -> bool {
+        self.popped
     }
 
     pub fn first_field(&self, cx: &App) -> FocusHandle {
@@ -621,7 +517,13 @@ impl ComposeView {
         let Some(sender) = self.sender().cloned() else {
             return self.set_error("Add an account first.".into(), cx);
         };
-        match to_draft(&self.seed, &self.typed(cx)) {
+        let typed = self.typed(cx);
+        match to_draft(&self.seed, &typed) {
+            Ok(_) if self.forgot_attachment(&typed) => {
+                self.warned_attachment = true;
+                debug!("send held: the text mentions an attachment and none is added");
+                self.set_error(FORGOT_ATTACHMENT.into(), cx);
+            }
             Ok(mut draft) => {
                 draft.files = self.files.iter().map(|(p, _)| p.clone()).collect();
                 self.busy = true;
@@ -632,6 +534,17 @@ impl ComposeView {
             }
             Err(e) => self.set_error(e, cx),
         }
+    }
+
+    /// The text speaks of an attachment, nothing is attached and the user wasn't told yet.
+    fn forgot_attachment(&self, typed: &Typed) -> bool {
+        // A subject that came with a reply or forward ("Re: invoice attached") is not the user's words.
+        let given = self.kind != ComposeKind::New && typed.subject.trim() == self.seed.subject.trim();
+        let subject = if given { "" } else { typed.subject.as_str() };
+        !self.warned_attachment
+            && self.files.is_empty()
+            && self.seed.attachment_names.is_empty()
+            && mentions_attachment(subject, &typed.body, &self.tail)
     }
 
     /// Esc: close the screen. What was typed is kept as a draft.
@@ -694,6 +607,13 @@ impl ComposeView {
 
     fn prev_field(&mut self, _: &PrevField, window: &mut Window, cx: &mut Context<Self>) {
         window.focus_prev(cx);
+    }
+
+    /// The title of its own window: the subject, or what kind of message it is.
+    pub fn window_title(&self, cx: &App) -> String {
+        let subject = self.subject.read(cx).text().trim().to_string();
+        let what = if subject.is_empty() { self.title().to_string() } else { subject };
+        format!("{what} - Rustle")
     }
 
     fn title(&self) -> &'static str {
@@ -921,10 +841,18 @@ impl Render for ComposeView {
                     .text_sm()
                     .child(
                         div()
+                            .flex_1()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(Theme::bright())
                             .child(SharedString::from(self.title())),
-                    ),
+                    )
+                    .when(!self.popped && !self.busy, |d| {
+                        d.child(
+                            button("compose-pop-out", "Own window", false)
+                                .debug_selector(|| "compose-pop-out".into())
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposeEvent::PopOut))),
+                        )
+                    }),
             )
             .child(fields)
             .child(self.render_format_bar(cx))

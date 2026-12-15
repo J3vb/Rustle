@@ -197,4 +197,28 @@ impl MailState {
             self.status = Status::Error("Messages can only move between folders of the same account".into());
         }
     }
+
+    /// Re-read unread/total counts for the sidebar without touching the list, except that
+    /// "All inboxes" lets go of the mail of an Inbox that went away (or closes when one is left).
+    pub(super) fn refresh_counts(&mut self) {
+        // As a set: a new folder order must not count as a change.
+        let mut inboxes_before = self.inbox_ids();
+        inboxes_before.sort_by_key(|f| f.0);
+        for t in &mut self.accounts {
+            if let Ok(folders) = self.store.list_folders(t.account.id) {
+                t.folders = arrange(&t.account.config.email, folders, &self.order);
+            }
+        }
+        // The inboxes of "All inboxes" changed: its list is read again, as a full reload does.
+        let closed = self.close_all_inboxes_if_gone() && self.search.is_none();
+        let mut now = self.inbox_ids();
+        now.sort_by_key(|f| f.0);
+        if self.all_inboxes {
+            // Folder ids can be new after a refresh; only All inboxes shows the labels.
+            self.labels = self.account_labels();
+        }
+        if closed || (self.all_inboxes && self.search.is_none() && now != inboxes_before) {
+            self.reload_messages();
+        }
+    }
 }

@@ -258,3 +258,30 @@ fn accounts_with_the_same_name_are_told_apart_by_address() {
     assert_eq!(s.account_name_of(inbox).as_deref(), Some("me@telenet.be"));
     assert_eq!(s.account_name_of(work).as_deref(), Some("work@telenet.be"));
 }
+
+/// Own replies in All inboxes: every account's answers show in its own conversations,
+/// and the mail of the other Inbox still counts as mail of the list.
+#[test]
+fn all_inboxes_shows_the_answers_of_every_account() {
+    let (store, inbox, sent) = store_with_conversation();
+    let other = store.insert_account(&preset(Provider::Telenet, "you@telenet.be", "You")).unwrap();
+    let other_inbox = store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    let other_sent = store.upsert_folder(other, "Sent", Some("/"), Some(FolderRole::Sent)).unwrap();
+    store.upsert_messages(other_inbox, &[talk(1, 35, "Trip", "<t@y>", &[])]).unwrap();
+    store.upsert_messages(other_sent, &[talk(1, 45, "Re: Trip", "<u@me>", &["<t@y>"])]).unwrap();
+    store.upsert_messages(sent, &[talk(9, 60, "Re: Plan", "<me@x>", &["<a@x>", "<b@x>"])]).unwrap();
+    let mut s = MailState::new(store);
+    s.reload();
+    s.select_all_inboxes();
+    assert_eq!(subjects(&s), [("Re: Plan", 50), ("Trip", 35), ("s2", 20), ("s1", 10)]);
+    assert_eq!(s.loaded_len(), 6, "both Inboxes count, sent answers don't");
+    assert!(
+        matches!(s.thread_row(1), ThreadRow::Lead { count: 2, .. }),
+        "the other account's answer is in its conversation"
+    );
+
+    s.set_thread_open(1, true);
+    assert_eq!(s.messages[2].subject, "Re: Trip");
+    assert!(s.lives_elsewhere(&s.messages[2]) && !s.lives_elsewhere(&s.messages[1]));
+    assert!(s.loaded().any(|m| m.folder_id == inbox) && s.loaded().any(|m| m.folder_id == other_sent));
+}
