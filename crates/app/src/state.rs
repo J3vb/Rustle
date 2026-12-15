@@ -3196,7 +3196,10 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         s.select_message(2);
         let plan = s.select_next_unread().expect("the unread mail inside is found");
         assert_eq!(s.messages[plan].subject, "Plan", "the conversation opened at its unread mail");
-        assert_eq!(s.thread_row(0), ThreadRow::Lead { count: 3, unread: 0, open: true, flagged: false, files: false });
+        assert_eq!(
+            s.thread_row(0),
+            ThreadRow::Lead { count: 3, unread: 0, open: true, flagged: false, files: false, size: 1 }
+        );
         assert_eq!(s.select_next_unread(), None, "nothing else is unread");
 
         // Selected while closed: N opens that one, too.
