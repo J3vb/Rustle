@@ -218,7 +218,10 @@ fn the_dialog_fills_most_of_the_window(cx: &mut TestAppContext) {
     cx.simulate_resize(gpui::size(px(1300.), px(900.)));
     open_settings_dialog(&view, cx);
     let dialog = cx.debug_bounds("settings").unwrap();
-    assert!(f32::from(dialog.size.height) >= 800., "tall: {dialog:?}");
+    // Under Rustle's own title bar (Windows) the dialog lies under the top row.
+    let own = view.read_with(cx, |v, _| v.own_title_bar);
+    let room = 900. - if own { crate::view::top_bar::TITLE_BAR_H } else { 0. };
+    assert!(f32::from(dialog.size.height) >= room - 100., "tall: {dialog:?}");
     assert!(f32::from(dialog.size.width) >= 1100., "wide: {dialog:?}");
 
     // The whole Reading tab fits without scrolling in a window this size.
