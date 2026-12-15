@@ -4,7 +4,7 @@
 //! in the password never leaves a broken account behind.
 
 use rustle_accounts::{Authorizer, CredentialSource, Credentials, SecretKind, SecretStore};
-use rustle_domain::{Account, AccountConfig, AccountId, AuthKind, Provider, Secret, ServerConfig};
+use rustle_domain::{Account, AccountConfig, AccountId, AuthKind, Provider, Secret, Security, ServerConfig};
 use rustle_storage::Store;
 use tracing::{Instrument, info, info_span, warn};
 
@@ -46,6 +46,12 @@ pub fn validate(cfg: &AccountConfig, password: Option<&Secret>) -> Result<(), St
         return Err("Enter your password.".into());
     }
     Ok(())
+}
+
+/// A server name that means this computer itself.
+fn is_this_computer(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 impl AccountSetup<'_> {
@@ -95,14 +101,28 @@ impl AccountSetup<'_> {
                 cfg.imap = imap.clone();
                 cfg.smtp = smtp.clone();
                 validate(&cfg, password.as_ref()).map_err(EngineError::Invalid)?;
+                // The password would go over the network as it is: only to this computer.
+                for s in [imap, smtp] {
+                    if s.security == Security::Plain && !is_this_computer(&s.host) {
+                        return Err(EngineError::Invalid(format!(
+                            "{} has no encryption. Pick SSL/TLS or STARTTLS.",
+                            s.host.trim()
+                        )));
+                    }
+                }
             }
             let (creds, kind, secret) = self.obtain(&cfg, password).await?;
             self.verify(&cfg, &creds).await?;
             if servers.is_some() {
+                // The password goes to the outgoing server at each send: it must take it now.
+                let probe = Account { id: account, config: cfg.clone() };
+                self.backend.check_send(&probe, &creds).await?;
+            }
+            self.secrets.set(account, kind, secret.expose())?;
+            if servers.is_some() {
                 self.store.set_servers(account, &cfg.imap, &cfg.smtp)?;
                 info!("servers changed");
             }
-            self.secrets.set(account, kind, secret.expose())?;
             self.credentials.invalidate(account);
             info!("signed in");
             Ok(())

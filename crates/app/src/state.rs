@@ -1658,6 +1658,8 @@ impl MailState {
             Event::SignedIn { account } => {
                 self.set_sign_in(*account, false);
                 self.status = Status::Ok("Signed in".into());
+                // Its name or servers may have changed with it.
+                self.reload();
             }
             Event::AccountRemoved { .. } => {
                 self.status = Status::Ok("Account removed".into());

@@ -1499,11 +1499,19 @@ mod account_setup {
 
         // A provider's account keeps the provider's servers.
         let telenet_id = w.setup().add(telenet(), Some(Secret::new("pw"))).await.unwrap();
-        let refused = w.setup().sign_in(telenet_id, Some(Secret::new("pw")), Some((imap, smtp))).await;
+        let refused = w.setup().sign_in(telenet_id, Some(Secret::new("pw")), Some((imap.clone(), smtp))).await;
         assert!(refused.unwrap_err().to_string().contains("set by its provider"));
         // An empty server name is caught before anything goes out.
         let empty = ServerConfig { host: " ".into(), port: 993, security: Security::Tls };
         assert!(w.setup().sign_in(id, Some(Secret::new("pw")), Some((empty.clone(), empty))).await.is_err());
+
+        // Review: the password never goes unencrypted to another computer.
+        let plain = ServerConfig { host: "mail.example.org".into(), port: 25, security: Security::Plain };
+        let refused = w.setup().sign_in(id, Some(Secret::new("pw")), Some((imap.clone(), plain))).await;
+        assert!(refused.unwrap_err().to_string().contains("no encryption"));
+        let local = ServerConfig { host: "127.0.0.1".into(), port: 3025, security: Security::Plain };
+        w.setup().sign_in(id, Some(Secret::new("pw")), Some((imap.clone(), local.clone()))).await.unwrap();
+        assert_eq!(w.store.get_account(id).unwrap().config.smtp, local);
     }
 
     #[tokio::test]
