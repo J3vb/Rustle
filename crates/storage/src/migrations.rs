@@ -319,4 +319,9 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE accounts ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]';
     "#,
+    // 24: web calendars the user subscribed to (an .ics link). Read-only; for
+    // them `ctag` holds when the feed was last downloaded (unix seconds).
+    r#"
+    ALTER TABLE calendars ADD COLUMN source TEXT NOT NULL DEFAULT 'dav';
+    "#,
 ];

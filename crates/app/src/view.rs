@@ -63,6 +63,7 @@ mod snooze;
 mod undo_send;
 mod unsubscribe;
 mod web;
+mod web_calendars;
 mod window_place;
 mod zoom;
 
@@ -455,6 +456,10 @@ pub struct MailView {
     _contacts_sub: Subscription,
     _calendar_sub: Subscription,
     _calendar_mode_sub: Subscription,
+    /// The dialog to subscribe to a web calendar.
+    web_form: Option<Entity<crate::web_calendar_form::WebCalendarForm>>,
+    _web_form_sub: Option<Subscription>,
+    _web_request_sub: Subscription,
     event_form: Option<Entity<EventForm>>,
     _event_form_sub: Option<Subscription>,
     pub settings: Settings,
@@ -572,6 +577,7 @@ impl MailView {
             this.settings.calendar_mode = ev.0;
             this.settings_file.save(&this.settings);
         });
+        let web_request_sub = cx.subscribe(&calendar, |this: &mut Self, _, ev, cx| this.web_calendar_request(ev, cx));
         let state = match only {
             Some(message) => MailState::single(store.clone(), message),
             None => MailState::arranged(store.clone(), layout.collapsed.clone(), layout.order.clone()),
@@ -636,6 +642,9 @@ impl MailView {
             _contacts_sub: contacts_sub,
             _calendar_sub: calendar_sub,
             _calendar_mode_sub: calendar_mode_sub,
+            web_form: None,
+            _web_form_sub: None,
+            _web_request_sub: web_request_sub,
             event_form: None,
             _event_form_sub: None,
             settings: Settings::default(),
@@ -698,6 +707,7 @@ impl MailView {
                     view.notice_sees(&event, cx);
                     view.reminders_see(&event, cx);
                     view.invite_sees(&event);
+                    view.web_calendars_see(&event, cx);
                     view.contacts_see(&event, cx);
                     view.readers_see(&event, cx);
                     cx.notify();
@@ -795,7 +805,7 @@ impl MailView {
     pub fn open_event_form(&mut self, target: crate::event_form::Target, cx: &mut Context<Self>) {
         let (calendars, zone, today) = {
             let c = self.calendar.read(cx);
-            (c.state.calendars.clone(), c.state.zone(), c.state.today)
+            (c.state.calendars.iter().filter(|cal| !cal.web).cloned().collect(), c.state.zone(), c.state.today)
         };
         let form = cx.new(|cx| EventForm::new(target, calendars, zone, today, cx));
         self._event_form_sub = Some(cx.subscribe(&form, |this: &mut Self, _, ev: &EventFormEvent, cx| match ev {
@@ -1020,7 +1030,7 @@ impl MailView {
     }
 
     pub fn show_settings(&mut self, cx: &mut Context<Self>) {
-        if self.settings_view.is_some() || self.form.is_some() || self.event_form.is_some() {
+        if self.settings_view.is_some() || self.form.is_some() || self.event_form.is_some() || self.web_form.is_some() {
             return;
         }
         self.move_menu = false;
@@ -3722,6 +3732,7 @@ impl Render for MailView {
                         .child(view),
                 )
             })
+            .when_some(self.web_form.clone(), |d, form| d.child(web_calendars::overlay(form)))
             .when_some(self.event_form.clone(), |d, form| {
                 d.child(
                     div()
@@ -8483,6 +8494,7 @@ mod tests {
     mod templates;
     mod unsubscribe;
     mod web;
+    mod web_calendars;
     mod web_pictures;
     mod window_place;
 }

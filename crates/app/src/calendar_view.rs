@@ -20,6 +20,12 @@ actions!(calendar, [DayLeft, DayRight, WeekUp, WeekDown, PrevMonth, NextMonth, T
 /// Asks the window to open the event dialog.
 pub struct OpenEventForm(pub Target);
 
+/// Web calendars: open the subscribe dialog, or remove one.
+pub enum WebCalendarRequest {
+    Subscribe,
+    Remove(CalendarId),
+}
+
 /// The user switched between month and week; the window remembers it.
 pub struct ModeChanged(pub CalendarMode);
 
@@ -67,6 +73,7 @@ pub struct CalendarView {
 
 impl EventEmitter<OpenEventForm> for CalendarView {}
 impl EventEmitter<ModeChanged> for CalendarView {}
+impl EventEmitter<WebCalendarRequest> for CalendarView {}
 
 impl CalendarView {
     pub fn new(store: Store, cx: &mut Context<Self>) -> Self {
@@ -163,19 +170,25 @@ impl CalendarView {
         self.open_new(cx);
     }
 
+    /// Where a new event goes: the first calendar on screen that can be
+    /// changed (web calendars are read-only).
+    fn calendar_for_new(&self) -> Option<CalendarId> {
+        let mut own = self.state.calendars.iter().filter(|c| !c.web);
+        let shown = own.clone().find(|c| !self.state.hidden.contains(&c.id));
+        shown.or(own.next()).map(|c| c.id)
+    }
+
     /// New event on the chosen day, in the first calendar on screen.
     pub fn open_new(&mut self, cx: &mut Context<Self>) {
-        let shown = self.state.calendars.iter().find(|c| !self.state.hidden.contains(&c.id));
-        if let Some(cal) = shown.or(self.state.calendars.first()) {
-            cx.emit(OpenEventForm(Target::New { day: self.state.selected, calendar: cal.id, hour: None }));
+        if let Some(cal) = self.calendar_for_new() {
+            cx.emit(OpenEventForm(Target::New { day: self.state.selected, calendar: cal, hour: None }));
         }
     }
 
     /// New event on `day` starting at `hour` (a double-click in the week view).
     pub fn open_new_at(&mut self, day: NaiveDate, hour: u32, cx: &mut Context<Self>) {
-        let shown = self.state.calendars.iter().find(|c| !self.state.hidden.contains(&c.id));
-        if let Some(cal) = shown.or(self.state.calendars.first()) {
-            cx.emit(OpenEventForm(Target::New { day, calendar: cal.id, hour: Some(hour) }));
+        if let Some(cal) = self.calendar_for_new() {
+            cx.emit(OpenEventForm(Target::New { day, calendar: cal, hour: Some(hour) }));
         }
     }
 
@@ -251,12 +264,42 @@ impl CalendarView {
                             .when(!hidden, |d| d.bg(self.color_of(id))),
                     )
                     .child(div().flex_1().min_w_0().truncate().child(cal.name.clone()))
+                    .when(cal.web, |d| {
+                        d.child(
+                            div()
+                                .id(("calendar-remove", ix))
+                                .debug_selector(move || format!("calendar-remove-{ix}"))
+                                .flex_none()
+                                .px_1()
+                                .text_xs()
+                                .text_color(Theme::muted())
+                                .hover(|s| s.text_color(Theme::bright()))
+                                .child("✕")
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(WebCalendarRequest::Remove(id));
+                                })),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.toggle_calendar(id);
                         cx.notify();
                     })),
             );
         }
+        col = col.child(
+            div()
+                .id("calendar-subscribe")
+                .debug_selector(|| "calendar-subscribe".into())
+                .pt_2()
+                .px_2()
+                .text_xs()
+                .cursor_pointer()
+                .text_color(Theme::accent())
+                .hover(|s| s.text_color(Theme::bright()))
+                .child("+ Subscribe to a web calendar…")
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(WebCalendarRequest::Subscribe))),
+        );
         for p in &self.problems {
             col = col.child(div().pt_2().text_xs().text_color(Theme::warn()).child(p.clone()));
         }

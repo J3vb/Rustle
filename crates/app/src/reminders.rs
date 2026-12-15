@@ -137,7 +137,8 @@ pub fn find(store: &Store, zone: &DisplayZone, now: NaiveDateTime) -> Vec<Remind
     });
     let (from, to) = (now - Duration::days(1), now + Duration::days(LOOK_AHEAD_DAYS));
     let mut out = Vec::new();
-    for cal in calendars {
+    // Web calendars never remind: their text comes from someone else's web server.
+    for cal in calendars.into_iter().filter(|c| !c.web) {
         let files = match store.calendar_files(cal.id) {
             Ok(files) => files,
             Err(e) => {
@@ -327,6 +328,22 @@ pub(crate) mod tests {
         assert!(r.tick(at(14, 9, 46)).is_empty(), "not announced twice");
         assert_eq!(r.showing.len(), 1);
         assert_eq!(r.next(at(14, 8, 0)), Some(at(14, 9, 45)));
+    }
+
+    /// Review: a web calendar's text comes from someone else's server; it
+    /// must not pop up reminders.
+    #[test]
+    fn web_calendars_never_remind() {
+        let store = Store::open_in_memory().unwrap();
+        let acc =
+            store.insert_account(&rustle_accounts::preset(rustle_domain::Provider::Custom, "me@x.org", "Me")).unwrap();
+        let web = store.add_web_calendar(acc, "https://x.example/f.ics", "Feed").unwrap();
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:w\r\nSUMMARY:Call me\r\nDTSTART:20261214T100000\r\n\
+             DTEND:20261214T103000\r\n{ALARM_15}END:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        store.replace_web_calendar(web, &ics, 1).unwrap();
+        assert!(find(&store, &BRUSSELS, at(14, 8, 0)).is_empty());
     }
 
     #[test]

@@ -1604,7 +1604,10 @@ impl MailState {
                 }
                 self.status = Status::Error(format!("Update: {error}"));
             }
-            Event::CalendarSynced { .. } | Event::ContactsSynced { .. } => {}
+            Event::CalendarSynced { .. }
+            | Event::ContactsSynced { .. }
+            | Event::WebCalendarAdded { .. }
+            | Event::WebCalendarFailed { .. } => {}
             Event::ContactsFailed { account, error, needs_sign_in } => {
                 let email = self
                     .accounts
