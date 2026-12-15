@@ -1077,13 +1077,14 @@ impl Engine {
             let crashed = std::panic::AssertUnwindSafe(self.sync_once(account)).catch_unwind().await.is_err();
             // Free the slot before telling anyone, so "try again" right after the report is not skipped.
             drop(slot);
-            if self.sync_again.lock().unwrap().contains(&account) {
-                self.clone().spawn_sync(account);
-            }
             if crashed {
                 error!(%account, "sync crashed");
                 let error = "sync stopped unexpectedly; the log has the details".to_string();
                 let _ = self.events.send(Event::SyncFailed { account, error, needs_sign_in: false }).await;
+            }
+            // After this sync's last word, so the screen never sees the next one end first.
+            if self.sync_again.lock().unwrap().contains(&account) {
+                self.clone().spawn_sync(account);
             }
         });
     }
