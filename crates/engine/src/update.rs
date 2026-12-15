@@ -1,26 +1,32 @@
 //! Auto-update: look for a newer Rustle on GitHub Releases. When the user asks,
-//! download it and check it against its published SHA-256. Installing (swapping
-//! the exe and restarting) is up to the app, once the user clicks "Restart".
+//! download it and check its signature. Installing (swapping the exe and
+//! restarting) is up to the app, once the user clicks "Restart".
 //!
-//! A release must have two assets: `rustle.exe` and `rustle.exe.sha256`
-//! (the hex digest, optionally followed by the file name).
+//! A release must have `rustle.exe` and `rustle.exe.minisig`: a minisign
+//! signature by Rustle's release key (`update-key.pub`) whose trusted comment is
+//! `rustle <version>`, so an older signed exe cannot pose as a newer one.
+//! Releases also carry `rustle.exe.sha256` for copies from before signing.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use minisign_verify::{PublicKey, Signature};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use crate::EngineError;
 
 pub const EXE_ASSET: &str = "rustle.exe";
-pub const SUM_ASSET: &str = "rustle.exe.sha256";
+pub const SIG_ASSET: &str = "rustle.exe.minisig";
+/// The public half of Rustle's release key. The secret half is the
+/// `RUSTLE_UPDATE_KEY` secret on GitHub; only the release workflow uses it.
+pub const SIGNING_KEY: &str = include_str!("../update-key.pub");
 /// The newest published release of the public repository.
 pub const RELEASES_URL: &str = "https://api.github.com/repos/J3vb/Rustle/releases/latest";
 /// A download bigger than this is refused.
 const MAX_EXE_BYTES: usize = 200 * 1_048_576;
+const MAX_SIG_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct UpdateConfig {
@@ -31,6 +37,8 @@ pub struct UpdateConfig {
     pub dir: PathBuf,
     /// How often to look again after the check at startup.
     pub interval: Duration,
+    /// The minisign public key a download must be signed with ([`SIGNING_KEY`]).
+    pub signing_key: String,
 }
 
 /// A newer version, downloaded and checked, ready to install.
@@ -97,16 +105,16 @@ struct Asset {
     browser_download_url: String,
 }
 
-/// What a release offers: its version and where its two files are.
+/// What a release offers: its version and where the exe and its signature are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
     pub version: String,
     pub exe_url: String,
-    pub sum_url: String,
+    pub sig_url: String,
 }
 
 /// Read the GitHub release JSON. Returns an offer only for a published, stable
-/// release that is newer than `current` and has both files.
+/// release that is newer than `current` and has the exe and its signature.
 pub fn pick_offer(release_json: &[u8], current: &str) -> Result<Option<Offer>, EngineError> {
     let release: Release =
         serde_json::from_slice(release_json).map_err(|e| EngineError::Server(format!("release info: {e}")))?;
@@ -122,25 +130,32 @@ pub fn pick_offer(release_json: &[u8], current: &str) -> Result<Option<Offer>, E
         return Ok(None);
     }
     let url = |name: &str| release.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.clone());
-    match (url(EXE_ASSET), url(SUM_ASSET)) {
-        (Some(exe_url), Some(sum_url)) => Ok(Some(Offer { version, exe_url, sum_url })),
+    match (url(EXE_ASSET), url(SIG_ASSET)) {
+        (Some(exe_url), Some(sig_url)) => Ok(Some(Offer { version, exe_url, sig_url })),
         _ => {
-            warn!(%version, "release has no rustle.exe or checksum, ignored");
+            warn!(%version, "release has no rustle.exe or signature, ignored");
             Ok(None)
         }
     }
 }
 
-/// True when `data` hashes to the digest in a `.sha256` file.
-pub fn checksum_matches(data: &[u8], sum_file: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(sum_file);
-    let Some(expected) = text.split_whitespace().next() else { return false };
-    let actual = hex(&Sha256::digest(data));
-    expected.eq_ignore_ascii_case(&actual)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+/// Ok when `sig_file` is a good minisign signature of `data` by `key` (a
+/// `.pub` file or its key line), made for exactly this `version`.
+pub fn check_signature(data: &[u8], sig_file: &[u8], version: &str, key: &str) -> Result<(), String> {
+    let key_line = key
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty() && !line.starts_with("untrusted comment:"))
+        .ok_or("no release key")?;
+    let key = PublicKey::from_base64(key_line).map_err(|e| format!("release key: {e}"))?;
+    let text = std::str::from_utf8(sig_file).map_err(|_| "the signature is not text")?;
+    let sig = Signature::decode(text).map_err(|e| format!("signature: {e}"))?;
+    key.verify(data, &sig, false).map_err(|e| format!("signature: {e}"))?;
+    let want = format!("rustle {version}");
+    if sig.trusted_comment() != want {
+        return Err(format!("signed as \"{}\", not \"{want}\"", sig.trusted_comment()));
+    }
+    Ok(())
 }
 
 /// Look for a newer version. Downloads nothing but the release info.
@@ -155,23 +170,27 @@ pub async fn find(http: &dyn HttpGet, cfg: &UpdateConfig) -> Result<Option<Offer
 }
 
 /// Download the newest version and check it. Returns it once it is on disk and
-/// its checksum matches; a version downloaded earlier is not fetched again.
+/// its signature is good; a version downloaded earlier is not fetched again.
 pub async fn download(http: &dyn HttpGet, cfg: &UpdateConfig) -> Result<ReadyUpdate, EngineError> {
     let Some(offer) = find(http, cfg).await? else {
         return Err(EngineError::Invalid("no newer version found".into()));
     };
-    let sum = http.get(&offer.sum_url, 4096).await?;
+    let sig = http.get(&offer.sig_url, MAX_SIG_BYTES).await?;
     let path = cfg.dir.join(format!("rustle-{}.exe", offer.version));
     if let Ok(existing) = std::fs::read(&path)
-        && checksum_matches(&existing, &sum)
+        && check_signature(&existing, &sig, &offer.version, &cfg.signing_key).is_ok()
     {
         debug!(version = %offer.version, "update already downloaded");
         return Ok(ReadyUpdate { version: offer.version, path });
     }
     info!(version = %offer.version, "downloading update");
     let exe = http.get(&offer.exe_url, MAX_EXE_BYTES).await?;
-    if !checksum_matches(&exe, &sum) {
-        return Err(EngineError::Server(format!("update {} failed its checksum, not installed", offer.version)));
+    if let Err(why) = check_signature(&exe, &sig, &offer.version, &cfg.signing_key) {
+        warn!(version = %offer.version, %why, "update refused");
+        return Err(EngineError::Server(format!(
+            "update {} is not signed with Rustle's release key, not installed",
+            offer.version
+        )));
     }
     std::fs::create_dir_all(&cfg.dir).map_err(|e| EngineError::Server(format!("update folder: {e}")))?;
     // Write next to the target first, so a half-written file is never taken for a good one.
@@ -198,6 +217,8 @@ fn remove_old_downloads(dir: &std::path::Path, keep: &std::path::Path) {
 mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
+
+    use minisign::{KeyAlgorithm, KeyPair};
 
     use super::*;
 
@@ -227,29 +248,42 @@ mod tests {
             "assets": [
                 {"name": "rustle.exe", "browser_download_url": "https://x/rustle.exe"},
                 {"name": "rustle.exe.sha256", "browser_download_url": "https://x/rustle.exe.sha256"},
+                {"name": "rustle.exe.minisig", "browser_download_url": "https://x/rustle.exe.minisig"},
             ]
         })
         .to_string()
         .into_bytes()
     }
 
-    fn web(tag: &str, exe: &[u8], sum_of: &[u8]) -> FakeWeb {
+    /// A made-up release key, new for each test.
+    fn key(alg: KeyAlgorithm) -> KeyPair {
+        KeyPair::generate_unencrypted_keypair(alg).unwrap()
+    }
+
+    fn public(keys: &KeyPair) -> String {
+        keys.pk.to_box().unwrap().into_string()
+    }
+
+    fn sign(keys: &KeyPair, data: &[u8], comment: &str) -> Vec<u8> {
+        minisign::sign(None, &keys.sk, data, Some(comment), None).unwrap().into_string().into_bytes()
+    }
+
+    /// GitHub with one release: `exe` and a signature of `signed` with `comment`.
+    fn web(tag: &str, exe: &[u8], keys: &KeyPair, signed: &[u8], comment: &str) -> FakeWeb {
         let mut files = HashMap::new();
         files.insert("https://api/latest".to_string(), release(tag, false));
         files.insert("https://x/rustle.exe".to_string(), exe.to_vec());
-        files.insert(
-            "https://x/rustle.exe.sha256".to_string(),
-            format!("{}  rustle.exe\n", hex(&Sha256::digest(sum_of))).into_bytes(),
-        );
+        files.insert("https://x/rustle.exe.minisig".to_string(), sign(keys, signed, comment));
         FakeWeb { files, ..Default::default() }
     }
 
-    fn cfg(dir: &std::path::Path, current: &str) -> UpdateConfig {
+    fn cfg(dir: &std::path::Path, current: &str, keys: &KeyPair) -> UpdateConfig {
         UpdateConfig {
             current_version: current.into(),
             releases_url: "https://api/latest".into(),
             dir: dir.to_path_buf(),
             interval: Duration::from_secs(86_400),
+            signing_key: public(keys),
         }
     }
 
@@ -263,49 +297,87 @@ mod tests {
         assert_eq!(pick_offer(&release("v0.10.0", false), "0.9.0").unwrap().unwrap().version, "0.10.0", "10 > 9");
         let no_assets = br#"{"tag_name":"v9.0.0","assets":[]}"#;
         assert!(pick_offer(no_assets, "0.1.0").unwrap().is_none());
+        let unsigned = br#"{"tag_name":"v9.0.0","assets":[
+            {"name":"rustle.exe","browser_download_url":"https://x/rustle.exe"},
+            {"name":"rustle.exe.sha256","browser_download_url":"https://x/rustle.exe.sha256"}]}"#;
+        assert!(pick_offer(unsigned, "0.1.0").unwrap().is_none(), "a release without a signature is never offered");
     }
 
     #[test]
-    fn checksum_file_formats() {
-        let sum = hex(&Sha256::digest(b"abc"));
-        assert!(checksum_matches(b"abc", sum.as_bytes()));
-        assert!(checksum_matches(b"abc", format!("{}  rustle.exe\r\n", sum.to_uppercase()).as_bytes()));
-        assert!(!checksum_matches(b"abd", sum.as_bytes()));
-        assert!(!checksum_matches(b"abc", b""));
+    fn a_signature_counts_only_for_its_key_its_file_and_its_version() {
+        for alg in [KeyAlgorithm::Ed25519, KeyAlgorithm::SlhDsa] {
+            let ours = key(alg);
+            let good = sign(&ours, b"exe", "rustle 0.2.0");
+            assert_eq!(check_signature(b"exe", &good, "0.2.0", &public(&ours)), Ok(()), "{alg}");
+            let key_line = public(&ours).lines().last().unwrap().to_string();
+            assert_eq!(check_signature(b"exe", &good, "0.2.0", &key_line), Ok(()), "the key line alone works too");
+
+            assert!(check_signature(b"exf", &good, "0.2.0", &public(&ours)).is_err(), "other file");
+            let theirs = key(alg);
+            let forged = sign(&theirs, b"exe", "rustle 0.2.0");
+            assert!(check_signature(b"exe", &forged, "0.2.0", &public(&ours)).is_err(), "other key");
+            let old = sign(&ours, b"exe", "rustle 0.1.0");
+            let err = check_signature(b"exe", &old, "0.2.0", &public(&ours)).unwrap_err();
+            assert!(err.contains("not \"rustle 0.2.0\""), "an old signed exe cannot pose as a new one: {err}");
+        }
+        let ours = key(KeyAlgorithm::Ed25519);
+        assert!(check_signature(b"exe", b"", "0.2.0", &public(&ours)).is_err(), "empty signature");
+        assert!(check_signature(b"exe", &[0xff, 0xfe], "0.2.0", &public(&ours)).is_err(), "not text");
+        let good = sign(&ours, b"exe", "rustle 0.2.0");
+        assert!(check_signature(b"exe", &good, "0.2.0", "").is_err(), "no key");
+    }
+
+    #[test]
+    fn the_shipped_release_key_is_a_minisign_key() {
+        let line = SIGNING_KEY.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap();
+        assert!(PublicKey::from_base64(line).is_ok(), "update-key.pub must hold the release key");
     }
 
     #[tokio::test]
     async fn newer_version_is_downloaded_once() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("rustle-0.1.5.exe"), b"old").unwrap();
-        let w = web("v0.2.0", b"new exe", b"new exe");
-        let offer = find(&w, &cfg(dir.path(), "0.1.0")).await.unwrap().unwrap();
+        let keys = key(KeyAlgorithm::Ed25519);
+        let w = web("v0.2.0", b"new exe", &keys, b"new exe", "rustle 0.2.0");
+        let offer = find(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap().unwrap();
         assert_eq!(offer.version, "0.2.0");
         assert_eq!(*w.asked.lock().unwrap(), ["https://api/latest"], "finding downloads nothing else");
-        let ready = download(&w, &cfg(dir.path(), "0.1.0")).await.unwrap();
+        let ready = download(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap();
         assert_eq!(ready.version, "0.2.0");
         assert_eq!(std::fs::read(&ready.path).unwrap(), b"new exe");
         assert!(!dir.path().join("rustle-0.1.5.exe").exists(), "older downloads are cleaned up");
         w.asked.lock().unwrap().clear();
-        let again = download(&w, &cfg(dir.path(), "0.1.0")).await.unwrap();
+        let again = download(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap();
         assert_eq!(again, ready);
         assert!(!w.asked.lock().unwrap().contains(&"https://x/rustle.exe".to_string()), "not downloaded twice");
     }
 
     #[tokio::test]
-    async fn a_download_that_fails_its_checksum_is_not_kept() {
+    async fn a_download_with_a_bad_signature_is_not_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let w = web("v0.2.0", b"tampered", b"the real exe");
-        let err = download(&w, &cfg(dir.path(), "0.1.0")).await.unwrap_err().to_string();
-        assert!(err.contains("checksum"), "{err}");
+        let keys = key(KeyAlgorithm::Ed25519);
+        let w = web("v0.2.0", b"tampered", &keys, b"the real exe", "rustle 0.2.0");
+        let err = download(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap_err().to_string();
+        assert!(err.contains("not signed"), "{err}");
         assert_eq!(std::fs::read_dir(dir.path()).map(|d| d.count()).unwrap_or(0), 0, "nothing saved");
+    }
+
+    #[tokio::test]
+    async fn a_file_left_on_disk_is_checked_again_before_it_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("rustle-0.2.0.exe"), b"swapped on disk").unwrap();
+        let keys = key(KeyAlgorithm::Ed25519);
+        let w = web("v0.2.0", b"new exe", &keys, b"new exe", "rustle 0.2.0");
+        let ready = download(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap();
+        assert_eq!(std::fs::read(&ready.path).unwrap(), b"new exe", "the signed exe replaced it");
     }
 
     #[tokio::test]
     async fn up_to_date_downloads_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let w = web("v0.1.0", b"x", b"x");
-        assert!(find(&w, &cfg(dir.path(), "0.1.0")).await.unwrap().is_none());
+        let keys = key(KeyAlgorithm::Ed25519);
+        let w = web("v0.1.0", b"x", &keys, b"x", "rustle 0.1.0");
+        assert!(find(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap().is_none());
         assert_eq!(*w.asked.lock().unwrap(), ["https://api/latest"]);
     }
 }

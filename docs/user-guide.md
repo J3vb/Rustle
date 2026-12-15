@@ -285,4 +285,4 @@ What it does not stop: a program spying on you while Rustle is open and unlocked
 
 ## Updates
 
-Release builds check GitHub Releases once a day. When a newer version is out, the status bar offers it; it downloads only when you click, is checked against its SHA-256, and installs on restart. How to publish a version: [releasing.md](releasing.md).
+Release builds check GitHub Releases once a day. When a newer version is out, the status bar offers it; it downloads only when you click, must be signed with Rustle's release key, and installs on restart. How to publish a version: [releasing.md](releasing.md).

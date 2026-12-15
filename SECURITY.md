@@ -25,6 +25,7 @@ Rustle is in early alpha. Only the latest `main` gets fixes.
 ## Code Rustle is built from
 
 - Every crate it uses is checked each day and on each change (`cargo deny`, rules in `deny.toml`): known security holes, licences, and only crates.io as a source.
+- Updates are signed (minisign). Rustle installs only a download signed with its release key for exactly that version; see `docs/releasing.md`.
 - Accepted advisories are listed in `deny.toml` with the reason. Today: `chrono` and `chrono-tz` are unmaintained (no known security hole); moving off them is planned.
 
 ## What the encryption protects, and what not
