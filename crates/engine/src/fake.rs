@@ -49,6 +49,10 @@ struct State {
     /// Sending takes this long.
     slow_send: Option<std::time::Duration>,
     slow_open: Option<std::time::Duration>,
+    /// Moves and deletes wait for a permit here before they act.
+    held_moves: Option<Arc<tokio::sync::Semaphore>>,
+    /// Runs once, right after the next list of a folder's mail is made.
+    after_uid_list: Option<Later>,
     /// A closed connection answers with a plain error, as a broken line can.
     quiet_death: bool,
     half_alive: bool,
@@ -137,6 +141,14 @@ struct FakeDav {
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
+
+struct Later(Hook);
+
+impl std::fmt::Debug for Later {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Later")
+    }
+}
 
 /// Clone it freely; clones share the same mailbox.
 #[derive(Clone, Default)]
@@ -438,6 +450,19 @@ impl FakeBackend {
         self.state.lock().unwrap().slow_open = takes;
     }
 
+    /// Moves and deletes wait until the test adds a permit to the returned gate, one each.
+    pub fn hold_moves(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        self.state.lock().unwrap().held_moves = Some(gate.clone());
+        gate
+    }
+
+    /// Run `f` once, right after the server made the next list of a folder's mail
+    /// (as if something happened while that answer was on its way).
+    pub fn after_next_uid_list(&self, f: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().after_uid_list = Some(Later(Box::new(f)));
+    }
+
     /// Make sending take a while, like a big attachment on a slow line.
     pub fn slow_send(&self, takes: Option<std::time::Duration>) {
         self.state.lock().unwrap().slow_send = takes;
@@ -685,6 +710,13 @@ impl MailBackend for FakeBackend {
 }
 
 impl FakeSession {
+    async fn wait_if_held(&self) {
+        let gate = self.state.lock().unwrap().held_moves.clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.expect("the gate is never closed").forget();
+        }
+    }
+
     fn with_selected<T>(&self, f: impl FnOnce(&FakeFolder) -> T) -> Result<T, EngineError> {
         let st = self.state.lock().unwrap();
         let path = self.selected.as_ref().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
@@ -771,7 +803,12 @@ impl MailSession for FakeSession {
 
     async fn all_uids(&mut self) -> Result<Vec<u32>, EngineError> {
         self.state.lock().unwrap().uid_lists += 1;
-        self.with_selected(|f| f.messages.keys().copied().collect())
+        let uids = self.with_selected(|f| f.messages.keys().copied().collect());
+        let later = self.state.lock().unwrap().after_uid_list.take();
+        if let Some(Later(f)) = later {
+            f();
+        }
+        uids
     }
 
     async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, EngineError> {
@@ -899,6 +936,7 @@ impl MailSession for FakeSession {
     }
 
     async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), EngineError> {
+        self.wait_if_held().await;
         let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {
@@ -929,6 +967,7 @@ impl MailSession for FakeSession {
     }
 
     async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), EngineError> {
+        self.wait_if_held().await;
         let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {

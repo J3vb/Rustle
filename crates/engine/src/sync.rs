@@ -40,11 +40,19 @@ pub struct SyncOptions {
     /// For this many seconds a flag changed here wins over the flags a sync reads
     /// from the server (the change may still be on its way there).
     pub local_flags_seconds: i64,
+    /// Mail a move or delete took out of a folder and the server still has. Give the pool
+    /// the same one ([`crate::SessionPool::with_leaving`]), or a sync can add that mail back.
+    pub leaving: std::sync::Arc<crate::Leaving>,
 }
 
 impl Default for SyncOptions {
     fn default() -> Self {
-        Self { initial_window: 2000, skip_unchanged: true, local_flags_seconds: rustle_storage::LOCAL_FLAGS_WIN }
+        Self {
+            initial_window: 2000,
+            skip_unchanged: true,
+            local_flags_seconds: rustle_storage::LOCAL_FLAGS_WIN,
+            leaving: Default::default(),
+        }
     }
 }
 
@@ -288,11 +296,14 @@ async fn older_batch(
         let r = sync_folder(store, session, folder.id, &folder.path, opts).await?;
         return Ok(OlderReport { loaded: r.new_messages, remaining: store.older_on_server(folder.id)? as usize });
     }
+    let watch = opts.leaving.watch(folder.id);
     let server_uids = session.all_uids().await?;
-    let mut older: Vec<u32> = match store.list_uids(folder.id)?.first().copied() {
-        Some(oldest_local) => server_uids.iter().copied().filter(|u| *u < oldest_local).collect(),
-        None => server_uids,
-    };
+    let local_oldest = store.list_uids(folder.id)?.first().copied();
+    let leaving = watch.left_out();
+    let mut older: Vec<u32> = server_uids
+        .into_iter()
+        .filter(|u| local_oldest.is_none_or(|oldest| *u < oldest) && !leaving.contains(u))
+        .collect();
     let remaining = older.len().saturating_sub(opts.initial_window);
     older.drain(..remaining);
     let loaded = if older.is_empty() {
@@ -410,6 +421,9 @@ pub(crate) async fn sync_folder(
     opts: &SyncOptions,
 ) -> Result<SyncReport, EngineError> {
     let mut report = SyncReport::default();
+    // Before the server is asked anything: mail that starts leaving from here on may
+    // still be in the server's answers.
+    let leaving = opts.leaving.watch(folder);
     // Mail found by a folder's first sync was already there; it is not "new mail".
     let synced_before = store.folder_was_synced(folder)?;
     let status = session.examine(path).await?;
@@ -457,7 +471,8 @@ pub(crate) async fn sync_folder(
             if store.flags_changed_here_after(folder, keep_after)? {
                 // A flag kept from a change made here: the next sync must look again.
                 store.set_sync_mark(folder, None)?;
-            } else if report.flag_changes > 0 {
+            } else if report.flag_changes > 0 && leaving.left_out().is_empty() {
+                // With mail leaving, the mark may be from before a move that can still fail.
                 store.set_sync_mark(folder, mark.as_deref())?;
             }
         }
@@ -496,6 +511,8 @@ pub(crate) async fn sync_folder(
                 let untouched =
                     store.sync_mark(folder)? == stored_mark && !store.flags_changed_here_after(folder, keep_after)?;
                 report.flag_changes = store.update_flags(folder, &flags, keep_after)?;
+                // Mail leaving meanwhile: its move can still fail, and then the next sync must look.
+                let untouched = untouched && leaving.left_out().is_empty();
                 store.set_sync_mark(folder, mark.as_deref().filter(|_| untouched))?;
                 store.mark_folder_synced(folder)?;
                 report.unchanged_folders = usize::from(report.flag_changes == 0);
@@ -522,7 +539,15 @@ pub(crate) async fn sync_folder(
         report.removed_messages = store.delete_uids(folder, &removed)?;
     }
 
-    let mut missing: Vec<u32> = server_uids.iter().copied().filter(|u| !local_set.contains(u)).collect();
+    // Mail a move or delete took out here is still on the server until that step is done.
+    // Read after the store's list: a move takes its rows out after marking them.
+    let leaving_now = leaving.left_out();
+    let left_out = server_uids.iter().filter(|u| !local_set.contains(u) && leaving_now.contains(u)).count();
+    let mut missing: Vec<u32> =
+        server_uids.iter().copied().filter(|u| !local_set.contains(u) && !leaving_now.contains(u)).collect();
+    if left_out > 0 {
+        debug!(count = left_out, "mail on its way out left out");
+    }
     if local_uids.is_empty() && missing.len() > opts.initial_window {
         let skip = missing.len() - opts.initial_window;
         debug!(skipped = skip, "first sync: only fetching newest messages");
@@ -535,7 +560,8 @@ pub(crate) async fn sync_folder(
     // Everything on the server below the oldest message we keep is "older mail"
     // the user can ask for.
     let floor = local_uids.first().copied().into_iter().chain(missing.first().copied()).min();
-    let older = floor.map_or(0, |f| server_uids.iter().filter(|u| **u < f).count());
+    // Mail on its way out is not older mail to offer: "Load older" would bring it back.
+    let older = floor.map_or(0, |f| server_uids.iter().filter(|u| **u < f && !leaving_now.contains(u)).count());
     store.set_older_on_server(folder, older as u32)?;
 
     if !missing.is_empty() {
@@ -572,7 +598,9 @@ pub(crate) async fn sync_folder(
 
     // Written last: the mail rows changed above cleared the old mark. When a flag
     // changed here was kept over the server's, no mark: the next sync looks again.
-    store.set_sync_mark(folder, if kept_here { None } else { mark.as_deref() })?;
+    // The same when mail was leaving: if that move fails, the next sync must bring it back.
+    let look_again = kept_here || left_out > 0 || !leaving.left_out().is_empty();
+    store.set_sync_mark(folder, if look_again { None } else { mark.as_deref() })?;
     store.mark_folder_synced(folder)?;
     debug!(
         server = server_uids.len(),

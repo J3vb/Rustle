@@ -50,12 +50,18 @@ mod away;
 mod columns_row;
 mod compose_window;
 mod delete;
+mod forward_check;
 mod invite;
 mod keys;
 mod mail_file;
 mod message_row;
 mod outbox;
 mod pdf_big;
+mod pdf_preview;
+use pdf_preview::PdfView;
+#[cfg(test)]
+use pdf_preview::{PDF_PAGE_W, PDF_THUMB_W, PdfShown};
+mod picture_check;
 mod quick_filter;
 mod reader;
 mod save_as;
@@ -444,6 +450,13 @@ pub struct MailView {
     reading_shown: Option<MessageId>,
     /// Decoded pictures of the open message, with their size in pixels.
     pictures: HashMap<String, (Arc<gpui::Image>, (f32, f32))>,
+    /// Virus checks of the open message's pictures; only passed ones are drawn.
+    picture_checks: picture_check::PictureChecks,
+    picture_worker: Option<picture_check::PictureWorker>,
+    /// Virus checks of the attachments forwards carry along, by original mail.
+    forward_checks: forward_check::ForwardChecks,
+    /// The page pictures the web view was last given (see `sync_web`).
+    web_pictures: Vec<String>,
     /// PDF previews of the open message, by attachment index.
     pdfs: HashMap<(MessageId, usize), PdfView>,
     /// The PDF page that is shown big, over the window.
@@ -650,6 +663,10 @@ impl MailView {
             reading_scroll: gpui::ScrollHandle::new(),
             reading_shown: None,
             pictures: HashMap::new(),
+            picture_checks: HashMap::new(),
+            picture_worker: None,
+            forward_checks: HashMap::new(),
+            web_pictures: Vec::new(),
             pdfs: HashMap::new(),
             pdf_big: None,
             pdf_big_focus: cx.focus_handle(),
@@ -718,10 +735,10 @@ impl MailView {
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 let alive = this.update(cx, |view, cx| {
-                    if let rustle_engine::Event::Relocated { .. } | rustle_engine::Event::RelocateFailed { .. } = &event
-                    {
-                        let failed = matches!(event, rustle_engine::Event::RelocateFailed { .. });
-                        view.a_delete_ended(failed);
+                    match &event {
+                        rustle_engine::Event::Relocated { .. } => view.a_delete_ended(&[]),
+                        rustle_engine::Event::RelocateFailed { messages, .. } => view.a_delete_ended(messages),
+                        _ => {}
                     }
                     view.state.apply_event(&event);
                     let cmds = view.state.take_pending();
@@ -1032,6 +1049,7 @@ impl MailView {
             view.update(cx, |v, cx| v.set_popped(cx));
         }
         self.pending_focus = Some(view.read(cx).first_field(cx));
+        self.check_forwarded(&view, cx);
         self.compose = Some(view);
         cx.notify();
     }
@@ -1939,30 +1957,37 @@ impl MailView {
     /// Save an attachment to Downloads and open it with its default app, off the UI thread.
     /// Programs and scripts are saved but never opened.
     fn open_attachment(&mut self, message: MessageId, att: AttachmentInfo, cx: &mut Context<Self>) {
+        if self.refuse_if_flagged(message, &att, cx) {
+            return;
+        }
         let Some(dir) = crate::attachments::download_dir() else {
             self.state.status = Status::Error("no Downloads folder found".into());
             cx.notify();
             return;
         };
         let store = self.state.store().clone();
-        let task = cx.background_spawn(async move {
-            let path = crate::attachments::save(&store, message, att.index, &att.filename, &dir)?;
+        let span = self.attachment_span("open", message, Some(att.index));
+        let task = crate::scan::on_own_thread(move || {
+            let _span = span.entered();
+            let (path, checked) = crate::attachments::save(&store, message, att.index, &att.filename, &dir)?;
             let opened = crate::attachments::safe_to_open(&path);
             if opened {
+                let _starting = crate::spawn::lock();
                 open::that_detached(&path)?;
             } else {
                 tracing::warn!(index = att.index, "attachment can run code; saved but not opened");
             }
-            anyhow::Ok((path, opened))
+            anyhow::Ok((path, opened, checked))
         });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let result = task.await.unwrap_or_else(|| Err(anyhow::anyhow!("the save stopped")));
             let _ = this.update(cx, |view, cx| {
                 view.state.status = match result {
-                    Ok((path, true)) => Status::Ok(format!("Saved {}", path.display())),
-                    Ok((path, false)) => Status::Ok(format!(
-                        "Saved {} but did not open it: this kind of file can run programs",
-                        path.display()
+                    Ok((path, true, checked)) => Status::Ok(crate::scan::saved_status(&path, checked)),
+                    Ok((path, false, checked)) => Status::Ok(format!(
+                        "Saved {} but did not open it: this kind of file can run programs.{}",
+                        path.display(),
+                        crate::scan::not_checked_note(checked)
                     )),
                     Err(e) => {
                         tracing::warn!(error = %e, "could not open attachment");
@@ -2656,6 +2681,7 @@ impl MailView {
                 let a = att.clone();
                 let save_as = att.clone();
                 let ix = att.index;
+                let flagged = self.flagged_by(id, ix).is_some();
                 chips = chips.child(
                     div()
                         .id(("attachment", att.index))
@@ -2670,7 +2696,7 @@ impl MailView {
                         .px_2()
                         .rounded(px(3.))
                         .border_1()
-                        .border_color(Theme::border())
+                        .border_color(if flagged { Theme::error() } else { Theme::border() })
                         .bg(Theme::sidebar())
                         .cursor_pointer()
                         .hover(|s| s.bg(Theme::hover()))
@@ -2839,146 +2865,21 @@ impl MailView {
         col.child(text.child(lines))
     }
 
-    /// Turn stored picture bytes into drawable images, once per picture. The bytes
-    /// decide the type; SVG and pictures too big to decode are never drawn.
-    fn sync_pictures(&mut self) {
-        self.pictures.retain(|src, _| self.state.pictures.contains_key(src));
+    /// Turn stored picture bytes into drawable images, once per picture, after
+    /// their virus check. The bytes decide the type; SVG and pictures too big to
+    /// decode are never drawn.
+    fn sync_pictures(&mut self, cx: &mut Context<Self>) {
+        self.sync_picture_checks(cx);
+        let keep: Vec<String> = self.pictures.keys().filter(|src| self.picture_allowed(src)).cloned().collect();
+        self.pictures.retain(|src, _| keep.contains(src));
         for (src, pic) in &self.state.pictures {
-            if self.pictures.contains_key(src) {
+            if self.pictures.contains_key(src) || !self.picture_allowed(src) {
                 continue;
             }
             let Some(format) = rustle_engine::images::drawable(&pic.data).and_then(image_format) else { continue };
             let size = imagesize::blob_size(&pic.data).map(|s| (s.width as f32, s.height as f32)).unwrap_or((0., 0.));
             self.pictures.insert(src.clone(), (Arc::new(gpui::Image::from_bytes(format, pic.data.to_vec())), size));
         }
-    }
-
-    /// Start drawing previews for the PDFs of the open message; forget the others.
-    fn sync_pdfs(&mut self, cx: &mut Context<Self>) {
-        let BodyView::Ready(id, body) = &self.state.body else {
-            self.pdfs.clear();
-            return;
-        };
-        let id = *id;
-        self.pdfs.retain(|(m, _), _| *m == id);
-        let wanted: Vec<AttachmentInfo> = body
-            .attachments
-            .iter()
-            .filter(|a| is_pdf(a) && a.size <= crate::pdf::MAX_BYTES && !self.pdfs.contains_key(&(id, a.index)))
-            .cloned()
-            .collect();
-        for att in wanted {
-            self.pdfs.insert((id, att.index), PdfView::Loading);
-            let store = self.state.store().clone();
-            let index = att.index;
-            let task = cx.background_spawn(async move {
-                let raw = store.get_body(id).map_err(|e| e.to_string())?.ok_or("message is not downloaded")?;
-                let data = rustle_protocol::mime::attachment_bytes(&raw, index).ok_or("attachment not found")?;
-                crate::pdf::render_preview(data, PDF_PAGE_W)
-            });
-            cx.spawn(async move |this, cx| {
-                let result = task.await;
-                let _ = this.update(cx, |view, cx| {
-                    let Some(slot) = view.pdfs.get_mut(&(id, index)) else { return };
-                    *slot = match result {
-                        Ok(p) => PdfView::Ready {
-                            pages: p
-                                .pages
-                                .into_iter()
-                                .map(|pg| PdfShown {
-                                    image: Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, pg.png)),
-                                    width: pg.width,
-                                    height: pg.height,
-                                    number: pg.number,
-                                })
-                                .collect(),
-                            total: p.total_pages,
-                        },
-                        Err(e) => {
-                            tracing::warn!(message_id = id.0, error = %e, "PDF preview failed");
-                            PdfView::Failed(e)
-                        }
-                    };
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-    }
-
-    /// A PDF attachment: a bar with its name and an "Open in PDF app" button, then its first pages.
-    fn render_pdf_preview(
-        &self,
-        id: MessageId,
-        att: &AttachmentInfo,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
-        let state = self.pdfs.get(&(id, att.index))?;
-        let ix = att.index;
-        let a = att.clone();
-        let note = match state {
-            PdfView::Loading => "Drawing preview…".to_string(),
-            PdfView::Failed(e) => format!("No preview: {e}"),
-            PdfView::Ready { pages, total } if *total > pages.len() => {
-                format!(
-                    "Pages 1–{} of {total}. Click a page to see it bigger; open the file to see the rest.",
-                    pages.len()
-                )
-            }
-            PdfView::Ready { total, .. } => {
-                if *total == 1 {
-                    "1 page. Click it to see it bigger.".into()
-                } else {
-                    format!("{total} pages. Click a page to see it bigger.")
-                }
-            }
-        };
-        let bar = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .text_xs()
-            .child(div().text_color(Theme::bright()).child(crate::attachments::display_name(&att.filename)))
-            .child(div().flex_1().min_w_0().truncate().text_color(Theme::muted()).child(note))
-            .child(
-                hint_button(("open-pdf", ix), "Open in PDF app", "")
-                    .debug_selector(move || format!("open-pdf-{ix}"))
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_attachment(id, a.clone(), cx))),
-            );
-        let mut col = div()
-            .id(("pdf-preview", ix))
-            .debug_selector(move || format!("pdf-preview-{ix}"))
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap_2()
-            .pb_3()
-            .child(bar);
-        if let PdfView::Ready { pages, .. } = state {
-            let mut strip = div().flex().flex_wrap().gap_2();
-            for (n, page) in pages.iter().enumerate() {
-                let height = PDF_THUMB_W * page.height / page.width.max(1.);
-                strip = strip.child(
-                    div()
-                        .id(("pdf-page", ix * 100 + n))
-                        .debug_selector(move || format!("pdf-{ix}-page-{n}"))
-                        .flex_none()
-                        .border_1()
-                        .border_color(Theme::border())
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(Theme::accent()))
-                        .child(
-                            gpui::img(page.image.clone())
-                                .w(px(PDF_THUMB_W))
-                                .h(px(height))
-                                .object_fit(gpui::ObjectFit::Contain),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| this.show_pdf_big(id, ix, n, cx))),
-                );
-            }
-            col = col.child(strip);
-        }
-        Some(col.into_any_element())
     }
 
     fn render_body_line(
@@ -3419,27 +3320,6 @@ fn app_icon() -> Arc<gpui::Image> {
     .clone()
 }
 
-/// Width a PDF page is drawn at: its size when it is shown big.
-const PDF_PAGE_W: f32 = 640.;
-/// Width of a PDF page in the reading pane: a small picture to click.
-const PDF_THUMB_W: f32 = 120.;
-
-enum PdfView {
-    Loading,
-    Ready { pages: Vec<PdfShown>, total: usize },
-    Failed(String),
-}
-
-/// One drawn page of a PDF.
-struct PdfShown {
-    image: Arc<gpui::Image>,
-    /// The size it has when it is shown big.
-    width: f32,
-    height: f32,
-    /// Its page number in the file, counted from 1.
-    number: usize,
-}
-
 fn is_pdf(att: &AttachmentInfo) -> bool {
     att.mime == "application/pdf" || att.filename.to_ascii_lowercase().ends_with(".pdf")
 }
@@ -3524,8 +3404,10 @@ impl Render for MailView {
             window.focus(&handle, cx);
         }
         self.use_colours(window, cx);
+        // Pictures first: their checks decide what the web view may show.
+        self.sync_page_pictures();
+        self.sync_pictures(cx);
         self.sync_web(window, cx);
-        self.sync_pictures();
         self.sync_pdfs(cx);
         self.fitted = self.layout.fit(f32::from(window.viewport_size().width));
         let base = px(self.settings.text_size.base_px());
@@ -7900,7 +7782,13 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-1.4\n");
         view.read_with(cx, |v, _| {
-            assert_eq!(v.state.status, Status::Ok(format!("Saved {}", target.display())));
+            // A PC (or CI runner) with no virus scanner answering adds a note after the path.
+            let saved = format!("Saved {}", target.display());
+            assert!(
+                matches!(&v.state.status, Status::Ok(s) if *s == saved || *s == crate::scan::saved_status(&target, false)),
+                "{:?}",
+                v.state.status
+            );
         });
     }
 
@@ -8123,6 +8011,7 @@ mod tests {
     mod more_columns;
     mod notice_privacy;
     mod pdf;
+    mod picture_check;
     mod quick_filter;
     mod quick_keys;
     mod safe_link;
