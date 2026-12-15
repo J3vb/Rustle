@@ -115,6 +115,9 @@ impl rustle_engine::MailBackend for SlowLogin {
     async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), rustle_engine::EngineError> {
         self.0.fetch_web(url).await
     }
+    async fn fetch_feed(&self, url: &str) -> Result<Vec<u8>, rustle_engine::EngineError> {
+        self.0.fetch_feed(url).await
+    }
     async fn unsubscribe_one_click(&self, url: &str) -> Result<(), rustle_engine::EngineError> {
         self.0.unsubscribe_one_click(url).await
     }

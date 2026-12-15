@@ -679,6 +679,12 @@ impl MailBackend for FakeBackend {
         Ok(())
     }
 
+    async fn fetch_feed(&self, url: &str) -> Result<Vec<u8>, EngineError> {
+        let mut st = self.state.lock().unwrap();
+        st.web_fetches += 1;
+        st.web.get(url).map(|(_, data)| data.clone()).ok_or_else(|| EngineError::Server(format!("404 for {url}")))
+    }
+
     async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), EngineError> {
         let mut st = self.state.lock().unwrap();
         st.web_fetches += 1;

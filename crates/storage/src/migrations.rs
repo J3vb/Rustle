@@ -327,7 +327,12 @@ pub const MIGRATIONS: &[&str] = &[
         value TEXT NOT NULL
     );
     "#,
-    // 25: mail rules.
+    // 25: web calendars the user subscribed to (an .ics link). Read-only; for
+    // them `ctag` holds when the feed was last downloaded (unix seconds).
+    r#"
+    ALTER TABLE calendars ADD COLUMN source TEXT NOT NULL DEFAULT 'dav';
+    "#,
+    // 26: mail rules.
     // A rule goes away with its account, and with the folder it moves mail to.
     r#"
     CREATE TABLE rules (

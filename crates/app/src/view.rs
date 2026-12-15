@@ -30,7 +30,7 @@ use crate::columns::{self, Column};
 use crate::compose::{ComposeEvent, ComposeView};
 use crate::compose_logic::{ComposeKind, seed};
 use crate::contacts_view::{ContactsEvent, ContactsView};
-use crate::event_form::{EventForm, EventFormEvent};
+use crate::event_form::EventForm;
 use crate::folder_dialog::{FolderAsk, FolderDialog, FolderDialogEvent};
 use crate::folder_prefs::{FolderKey, FolderPrefs};
 use crate::icons::{Icon, icon};
@@ -51,6 +51,7 @@ mod columns_row;
 mod compose_window;
 mod copy_text;
 mod delete;
+mod event_dialog;
 mod forward_check;
 mod invite;
 mod keys;
@@ -76,6 +77,7 @@ mod subject_line;
 mod undo_send;
 mod unsubscribe;
 mod web;
+mod web_calendars;
 mod window_place;
 mod zoom;
 
@@ -487,6 +489,10 @@ pub struct MailView {
     _contacts_sub: Subscription,
     _calendar_sub: Subscription,
     _calendar_mode_sub: Subscription,
+    /// The dialog to subscribe to a web calendar.
+    web_form: Option<Entity<crate::web_calendar_form::WebCalendarForm>>,
+    _web_form_sub: Option<Subscription>,
+    _web_request_sub: Subscription,
     event_form: Option<Entity<EventForm>>,
     _event_form_sub: Option<Subscription>,
     pub settings: Settings,
@@ -531,8 +537,7 @@ pub struct MailView {
     pub fixed_now: Option<chrono::NaiveDateTime>,
     /// The invitation card of the open mail, read once per mail.
     invite_shown: RefCell<Option<(MessageId, Option<invite::InviteShown>)>>,
-    /// An answer waiting for "Send anyway": the mail is not from the organizer.
-    invite_confirm: Option<(MessageId, rustle_calendar::Answer)>,
+    invite_confirm: invite::InviteConfirm,
     /// This is a window for one mail (opened with a double-click), not the main window.
     reader: bool,
     /// The one-mail windows that are open. The main window passes engine events on to them.
@@ -612,6 +617,7 @@ impl MailView {
             this.settings.calendar_mode = ev.0;
             this.settings_file.save(&this.settings);
         });
+        let web_request_sub = cx.subscribe(&calendar, |this: &mut Self, _, ev, cx| this.web_calendar_request(ev, cx));
         let (state, last_folder, can_save) = match only {
             Some(message) => (MailState::single(store.clone(), message), None, false),
             None => {
@@ -689,6 +695,9 @@ impl MailView {
             _contacts_sub: contacts_sub,
             _calendar_sub: calendar_sub,
             _calendar_mode_sub: calendar_mode_sub,
+            web_form: None,
+            _web_form_sub: None,
+            _web_request_sub: web_request_sub,
             event_form: None,
             _event_form_sub: None,
             settings: Settings::default(),
@@ -717,7 +726,7 @@ impl MailView {
             reminder_checks: 0,
             fixed_now: None,
             invite_shown: RefCell::new(None),
-            invite_confirm: None,
+            invite_confirm: Default::default(),
             reader: only.is_some(),
             readers: Vec::new(),
             text_windows: Vec::new(),
@@ -754,6 +763,7 @@ impl MailView {
                     view.notice_sees(&event, cx);
                     view.reminders_see(&event, cx);
                     view.invite_sees(&event);
+                    view.web_calendars_see(&event, cx);
                     view.contacts_see(&event, cx);
                     view.readers_see(&event, cx);
                     cx.notify();
@@ -848,75 +858,8 @@ impl MailView {
         cx.notify();
     }
 
-    pub fn open_event_form(&mut self, target: crate::event_form::Target, cx: &mut Context<Self>) {
-        let (calendars, zone, today) = {
-            let c = self.calendar.read(cx);
-            (c.state.calendars.clone(), c.state.zone(), c.state.today)
-        };
-        let form = cx.new(|cx| EventForm::new(target, calendars, zone, today, cx));
-        self._event_form_sub = Some(cx.subscribe(&form, |this: &mut Self, _, ev: &EventFormEvent, cx| match ev {
-            EventFormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
-            EventFormEvent::Close => this.close_event_form(cx),
-        }));
-        self.pending_focus = Some(form.read(cx).first_field(cx));
-        self.event_form = Some(form);
-        cx.notify();
-    }
-
-    fn close_event_form(&mut self, cx: &mut Context<Self>) {
-        self.event_form = None;
-        self._event_form_sub = None;
-        self.pending_focus = Some(self.calendar.read(cx).focus_handle(cx));
-        cx.notify();
-    }
-
-    /// Close the dialog when its job is done, or show why it failed.
-    fn calendar_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
-        use rustle_engine::Event;
-        match event {
-            Event::CalendarSynced { changed, .. } => self.calendar.update(cx, |c, cx| {
-                c.problems.clear();
-                if *changed || !c.state.has_calendars() {
-                    c.reload(cx);
-                }
-            }),
-            Event::AccountRemoved { .. } => self.calendar.update(cx, |c, cx| c.reload(cx)),
-            Event::EventSaved { .. } => {
-                self.calendar.update(cx, |c, cx| c.reload(cx));
-                if self.event_form.is_some() {
-                    self.close_event_form(cx);
-                }
-            }
-            Event::EventFailed { error, needs_sign_in } => {
-                let text = if *needs_sign_in {
-                    "The calendar server refused the login. Sign in to this account again, then retry.".to_string()
-                } else {
-                    format!("Not saved: {error}")
-                };
-                if let Some(form) = &self.event_form {
-                    form.update(cx, |f, cx| f.set_error(text, cx));
-                }
-            }
-            Event::CalendarFailed { account, error, needs_sign_in } => {
-                let email = self.state.account_email(*account);
-                let text = if let Some(advice) = self.state.permission_advice(*account, error) {
-                    format!("{email}: {advice}")
-                } else if *needs_sign_in {
-                    format!("{email}: sign in again to allow calendar access.")
-                } else {
-                    format!("{email}: {error}")
-                };
-                self.calendar.update(cx, |c, cx| {
-                    c.problems.retain(|p| !p.starts_with(&format!("{email}:")));
-                    c.problems.push(text);
-                    cx.notify();
-                });
-            }
-            _ => {}
-        }
-    }
-
     pub fn show_screen(&mut self, screen: Screen, cx: &mut Context<Self>) {
+        self.invite_confirm.clear();
         if screen == Screen::Contacts && self.screen != Screen::Contacts {
             // People from mail that came in since the last look.
             let store = self.state.store().clone();
@@ -1078,7 +1021,7 @@ impl MailView {
     }
 
     pub fn show_settings(&mut self, cx: &mut Context<Self>) {
-        if self.settings_view.is_some() || self.form.is_some() || self.event_form.is_some() {
+        if self.settings_view.is_some() || self.form.is_some() || self.event_form.is_some() || self.web_form.is_some() {
             return;
         }
         self.move_menu = false;
@@ -2329,13 +2272,15 @@ impl MailView {
     }
 
     fn render_reading_pane(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        match &self.compose {
+        let pane = match &self.compose {
             Some(c) => div().flex().flex_col().flex_1().min_w_0().h_full().child(c.clone()).into_any_element(),
             None if self.show_drafts => self.render_drafts(cx).into_any_element(),
             None if self.show_outbox => self.render_outbox(cx).into_any_element(),
             None if self.show_snoozed => self.render_snoozed(cx).into_any_element(),
             None => self.render_message_pane(cx).into_any_element(),
-        }
+        };
+        self.invite_confirm.pane_drawn();
+        pane
     }
 
     /// The list of messages that were started and not sent.
@@ -2626,6 +2571,7 @@ impl MailView {
     }
 
     fn render_body(&self, id: MessageId, cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.invite_confirm.seen(id);
         let muted = |text: String| div().text_sm().text_color(Theme::muted()).child(text);
         match &self.state.body {
             BodyView::Ready(b, body) if *b == id => self.render_body_text(id, body, cx).into_any_element(),
@@ -3551,6 +3497,7 @@ impl Render for MailView {
                         .child(view),
                 )
             })
+            .when_some(self.web_form.clone(), |d, form| d.child(web_calendars::overlay(form)))
             .when_some(self.event_form.clone(), |d, form| {
                 d.child(
                     div()
@@ -8005,6 +7952,7 @@ mod tests {
     mod templates;
     mod unsubscribe;
     mod web;
+    mod web_calendars;
     mod web_pictures;
     mod window_place;
 }
