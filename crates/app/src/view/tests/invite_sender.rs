@@ -51,3 +51,43 @@ fn an_invitation_from_the_organizer_answers_at_once_and_shows_no_warning(cx: &mu
     assert!(matches!(&rec.take()[..], [Command::Send { .. }]));
     assert!(cx.debug_bounds("invite-confirm").is_none());
 }
+
+/// Review: the sender was looked up only in the visible list, so a mail
+/// folded into a conversation (or gone from the list) said "(unknown)".
+#[gpui::test]
+fn the_sender_is_found_when_the_mail_is_not_in_the_visible_list(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_invites());
+    let id = open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
+    assert!(cx.debug_bounds("invite-other-sender").is_none());
+    view.update(cx, |v, cx| {
+        v.state.messages.retain(|m| m.id != id);
+        let ics = crate::invite::tests::invite_ics("REQUEST", "");
+        let card = crate::invite::card(&ics, &v.calendar.read(cx).state.zone(), "me@telenet.be").unwrap();
+        assert_eq!(v.other_sender(id, &card), None, "the organizer sent it");
+        assert!(v.account_of_message(id).is_some());
+    });
+}
+
+/// Review: a "Send anyway?" left open came back when the mail was opened again.
+#[gpui::test]
+fn an_unanswered_question_is_gone_after_opening_another_mail(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
+    let accept = center(cx, "invite-accept");
+    cx.simulate_click(accept, Modifiers::none());
+    assert!(cx.debug_bounds("invite-confirm").is_some());
+
+    let other = center(cx, "message-1");
+    cx.simulate_click(other, Modifiers::none());
+    cx.run_until_parked();
+    let first = center(cx, "message-0");
+    cx.simulate_click(first, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("invite-card").is_some());
+    assert!(cx.debug_bounds("invite-confirm").is_none(), "the old question does not come back");
+    rec.take();
+    let accept = center(cx, "invite-accept");
+    cx.simulate_click(accept, Modifiers::none());
+    assert!(rec.take().is_empty(), "the warning still asks first");
+    assert!(cx.debug_bounds("invite-confirm").is_some());
+}

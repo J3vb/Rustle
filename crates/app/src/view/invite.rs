@@ -1,10 +1,12 @@
 //! The invitation card above a mail that carries a meeting invitation, and
 //! the Accept / Maybe / Decline buttons. The rules live in `crate::invite`.
 
+use std::cell::Cell;
+
 use gpui::prelude::*;
 use gpui::{Context, FontWeight, div, px};
 use rustle_calendar::{Answer, Method};
-use rustle_domain::{Account, MessageBody, MessageId};
+use rustle_domain::{Account, MessageBody, MessageId, MessageSummary};
 use rustle_engine::Command;
 
 use super::{MailView, Screen};
@@ -24,10 +26,52 @@ pub(super) struct InviteShown {
     pub(super) other_sender: Option<String>,
 }
 
+/// An answer waiting for "Send anyway" (the mail is not from the organizer),
+/// and which mail's card was drawn last. The question belongs to one visit of
+/// one mail: open another mail and it is gone, not waiting for the way back.
+#[derive(Default)]
+pub(super) struct InviteConfirm {
+    waiting: Cell<Option<(MessageId, Answer)>>,
+    drawn_for: Cell<Option<MessageId>>,
+}
+
+impl InviteConfirm {
+    /// A mail is drawn (also while its text loads). Another mail drops the question.
+    pub(super) fn seen(&self, id: MessageId) {
+        if self.drawn_for.replace(Some(id)) != Some(id) {
+            self.waiting.set(None);
+        }
+    }
+
+    /// The open question for this mail.
+    fn for_mail(&self, id: MessageId) -> Option<Answer> {
+        self.seen(id);
+        self.waiting.get().filter(|(waiting, _)| *waiting == id).map(|(_, answer)| answer)
+    }
+
+    fn ask(&self, id: MessageId, answer: Answer) {
+        self.drawn_for.set(Some(id));
+        self.waiting.set(Some((id, answer)));
+    }
+
+    fn clear(&self) {
+        self.waiting.set(None);
+    }
+}
+
 impl MailView {
+    /// The message's list row, or the store's when it is not in the visible
+    /// list (folded into a conversation, or the list changed since).
+    pub(super) fn message_summary(&self, id: MessageId) -> Option<MessageSummary> {
+        match self.state.messages.iter().find(|m| m.id == id) {
+            Some(m) => Some(m.clone()),
+            None => self.state.store().message_summary(id).ok().flatten(),
+        }
+    }
+
     /// The account that holds this message.
     pub(super) fn account_of_message(&self, id: MessageId) -> Option<&Account> {
-        let folder = self.state.messages.iter().find(|m| m.id == id)?.folder_id;
+        let folder = self.message_summary(id)?.folder_id;
         self.state.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder)).map(|t| &t.account)
     }
 
@@ -66,9 +110,9 @@ impl MailView {
     }
 
     /// The mail's sender, when it is not the organizer the answer goes to.
-    fn other_sender(&self, id: MessageId, card: &InviteCard) -> Option<String> {
-        let sender = self.state.messages.iter().find(|m| m.id == id).and_then(|m| m.from.as_ref());
-        sender_differs(card, sender.map(|a| a.email.as_str()))
+    pub(super) fn other_sender(&self, id: MessageId, card: &InviteCard) -> Option<String> {
+        let sender = self.message_summary(id).and_then(|m| m.from);
+        sender_differs(card, sender.as_ref().map(|a| a.email.as_str()))
     }
 
     /// A button was pressed. When the mail is not from the organizer, only
@@ -76,7 +120,7 @@ impl MailView {
     /// the card itself, never from what was drawn last.
     fn press_answer(&mut self, id: MessageId, invite: &InviteCard, answer: Answer, cx: &mut Context<Self>) {
         if self.other_sender(id, invite).is_some() {
-            self.invite_confirm = Some((id, answer));
+            self.invite_confirm.ask(id, answer);
             cx.notify();
         } else {
             self.answer_invite(id, invite, answer, cx);
@@ -84,7 +128,7 @@ impl MailView {
     }
 
     fn cancel_answer(&mut self, cx: &mut Context<Self>) {
-        self.invite_confirm = None;
+        self.invite_confirm.clear();
         cx.notify();
     }
 
@@ -107,7 +151,7 @@ impl MailView {
             tracing::error!(error = %e, "could not save the answer to the invitation");
         }
         self.state.status = Status::Ok(format!("You {}. Your answer goes to {organizer}.", answer_word(answer)));
-        self.invite_confirm = None;
+        self.invite_confirm.clear();
         self.invite_shown.take();
         cx.notify();
     }
@@ -122,8 +166,8 @@ impl MailView {
 
     /// The card above the mail text. `None` for a mail without an invitation.
     pub(super) fn render_invite(&self, id: MessageId, body: &MessageBody, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let confirm = self.invite_confirm.for_mail(id);
         let InviteShown { card: invite, answered, in_calendar, other_sender } = self.invite_shown(id, body, cx)?;
-        let confirm = self.invite_confirm.filter(|(waiting, _)| *waiting == id).map(|(_, answer)| answer);
 
         let line = |label: &'static str, text: String| {
             div()

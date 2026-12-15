@@ -501,8 +501,7 @@ pub struct MailView {
     pub fixed_now: Option<chrono::NaiveDateTime>,
     /// The invitation card of the open mail, read once per mail.
     invite_shown: RefCell<Option<(MessageId, Option<invite::InviteShown>)>>,
-    /// An answer waiting for "Send anyway": the mail is not from the organizer.
-    invite_confirm: Option<(MessageId, rustle_calendar::Answer)>,
+    invite_confirm: invite::InviteConfirm,
     /// This is a window for one mail (opened with a double-click), not the main window.
     reader: bool,
     /// The one-mail windows that are open. The main window passes engine events on to them.
@@ -671,7 +670,7 @@ impl MailView {
             reminder_checks: 0,
             fixed_now: None,
             invite_shown: RefCell::new(None),
-            invite_confirm: None,
+            invite_confirm: Default::default(),
             reader: only.is_some(),
             readers: Vec::new(),
             text_windows: Vec::new(),
@@ -2679,6 +2678,7 @@ impl MailView {
     }
 
     fn render_body(&self, id: MessageId, cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.invite_confirm.seen(id);
         let muted = |text: String| div().text_sm().text_color(Theme::muted()).child(text);
         match &self.state.body {
             BodyView::Ready(b, body) if *b == id => self.render_body_text(id, body, cx).into_any_element(),
