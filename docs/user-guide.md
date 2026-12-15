@@ -43,11 +43,15 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good (asks first) |
 | A | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
-| Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Results come a moment after you stop typing. Enter or ↓ goes to the results at once, Esc clears. |
+| Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Filters: `has:attachment`, `is:unread`, `is:read`, `is:flagged` (or `is:starred`), `after:2026-12-01` and `before:2026-12-31` (also `1-12-2026`). A filter works on its own too: `has:attachment is:unread`. Results come a moment after you stop typing. Enter or ↓ goes to the results at once, Esc clears. |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 | the Mail, Calendar and Contacts screen |
 | Ctrl+, | settings |
 | Ctrl+` | show or hide the activity log |
 | Ctrl+Q | quit |
+
+## The buttons above a mail
+
+Above an open mail sits one row of buttons, each with an icon, in three groups: answer (**Reply**, **Reply all**, **Forward**), mark (**Mark read**, **Flag**, **Copy text**) and file (**Archive**, **Spam**, **Move to…**, **Delete**). The row always stays on one line. When the reading pane gets narrow the words go and the icons stay, first in the mark group, then in the file group, then in the answer group. In a very narrow pane only Reply, Reply all, Forward and Delete stay, and **⋯** (More) opens a menu with all the rest. Hold the mouse over a button to see its name and its key. The flag is orange on a flagged mail. With several mails selected the row has the buttons that work on all of them.
 
 ## Empty Trash and Junk
 

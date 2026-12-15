@@ -5988,6 +5988,7 @@ dependencies = [
  "argon2",
  "aws-lc-rs",
  "aws-lc-sqlcipher",
+ "chrono",
  "directories",
  "hex",
  "rusqlite",
