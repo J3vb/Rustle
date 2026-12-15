@@ -38,10 +38,6 @@ pub struct Security {
 }
 
 impl Security {
-    pub fn password_set(&self) -> bool {
-        matches!(Vault::new(&*self.slot).lock(), Ok(Lock::Password))
-    }
-
     /// For locking: a slot that cannot be read right now counts as "a password is set", so
     /// a short hiccup in Windows never turns locking off.
     pub fn may_have_password(&self) -> bool {
@@ -500,9 +496,9 @@ mod tests {
     fn set_change_and_remove_the_password() {
         let (first, second, wrong) = (made_up(), made_up(), made_up());
         let s = security();
-        assert!(!s.password_set());
+        assert!(!s.may_have_password());
         apply(PasswordAsk::Set, &s, &typed("", &first, &first)).unwrap();
-        assert!(s.password_set());
+        assert!(s.may_have_password());
 
         let refused = apply(PasswordAsk::Change, &s, &typed(&wrong, &second, &second));
         assert!(refused.unwrap_err().contains("not right"));
@@ -511,7 +507,7 @@ mod tests {
 
         assert!(apply(PasswordAsk::Remove, &s, &typed(&first, "", "")).is_err());
         apply(PasswordAsk::Remove, &s, &typed(&second, "", "")).unwrap();
-        assert!(!s.password_set());
+        assert!(!s.may_have_password());
     }
 
     #[test]
@@ -520,7 +516,7 @@ mod tests {
         let short = &made_up()[..5];
         assert!(apply(PasswordAsk::Set, &s, &typed("", short, short)).unwrap_err().contains("at least"));
         assert!(apply(PasswordAsk::Set, &s, &typed("", &made_up(), &made_up())).unwrap_err().contains("not the same"));
-        assert!(!s.password_set());
+        assert!(!s.may_have_password());
     }
 
     #[test]

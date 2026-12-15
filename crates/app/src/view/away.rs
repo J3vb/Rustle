@@ -73,10 +73,8 @@ impl MailView {
                 cx.background_executor().timer(CHECK_EVERY).await;
                 let alive = this.update(cx, |view, cx| {
                     let seen = view.away.away.look();
-                    // A waiting lock goes on only while its reason holds: Idle and Windows lock are
-                    // seen again by `check`; Lock now and sleep happened once and stay.
-                    let once = view.away.waiting.filter(|(why, _)| matches!(why, Why::Asked | Why::Slept));
-                    let why = view.away.away.check(seen, &view.settings).or(once.map(|(why, _)| why));
+                    // An idle lock that waits for a send goes on only while the user is still away.
+                    let why = view.away.away.check(seen, &view.settings);
                     if why.is_none() {
                         view.away.waiting = None;
                     }
@@ -154,12 +152,7 @@ impl MailView {
                 .iter()
                 .any(|(_, w)| w.read(cx).is_ok_and(|r| r.compose.as_ref().is_some_and(|c| c.read(cx).busy)));
         if sending && why == Why::Idle {
-            let waiting = self.away.waiting.get_or_insert((why, std::time::Instant::now()));
-            // Lock now and sleep must not be forgotten behind an idle lock that may lapse.
-            if matches!(why, Why::Asked | Why::Slept) {
-                waiting.0 = why;
-            }
-            let since = *waiting;
+            let since = *self.away.waiting.get_or_insert((why, std::time::Instant::now()));
             if since.1.elapsed() < SEND_WAIT {
                 tracing::info!(?why, "lock waits for the mail being sent");
                 return;

@@ -907,7 +907,8 @@ impl MailView {
         self.move_menu = false;
         let (settings, fonts) = (self.settings.clone(), crate::settings_view::fonts_to_offer(cx));
         let trusted = self.state.store().picture_sender_count().unwrap_or(0);
-        let lock = self.security.as_ref().map(Security::password_set);
+        // The same rule as locking: a slot that cannot be read counts as "password set".
+        let lock = self.security.as_ref().map(Security::may_have_password);
         let own_folder_order = !self.state.order.folders.is_empty();
         let own_account_order = !self.state.order.accounts.is_empty();
         let view = cx.new(|cx| {
