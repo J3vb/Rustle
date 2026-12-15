@@ -10,6 +10,7 @@ default-members = [
     "crates/protocol",
     "crates/engine",
     "crates/cli",
+    "crates/repo-rules",
 ]
 
 [workspace.package]
