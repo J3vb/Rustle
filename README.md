@@ -19,13 +19,15 @@ A fast email client for Windows. Built in Rust with [GPUI](https://www.gpui.rs/)
 - ⚡ **New mail in seconds**: with a Windows notification.
 - 💬 **Conversations**: a mail and its replies share one row.
 - 🪟 **Own window**: double-click a mail to read it in its own window.
-- 🧱 **Columns**: choose what the mail list shows: From, To, Subject, Size, Date.
+- 🧱 **Columns**: choose what the mail list shows: flag, paperclip, From, To, Correspondents, Subject, read dot, Junk, Size, Date. Click the flag, the dot or Junk right in the row.
 - 🎨 **Original look**: newsletters and order mails look the way the sender made them, or as clean text with one click.
 - ✍️ **Writing**: bold, italic, lists, Bcc, a signature per account, drafts that save themselves.
 - 📤 **Outbox**: mail waits and retries by itself when you are offline.
 - 🔎 **Search**: all your mail, with `from:`, `to:` and `subject:`.
 - 📁 **Folders**: make, rename and delete them. Move mail by dragging it.
 - 🗑️ **Clean up**: archive, spam, delete and empty Trash.
+- ↩️ **Undo a delete**: five seconds to take it back (Ctrl+Z). A delete for good asks first.
+- ⌨️ **Quick keys**: J/K to move, R reply, E archive, C new mail. Press ? for the whole list.
 - 📎 **Attachments**: open or save them with one click.
 - 🛡️ **Privacy**: pictures from the web only load when you allow it.
 - 📅 **Calendar**: Gmail, Outlook and CalDAV. Month and week view. Add, change and delete events.

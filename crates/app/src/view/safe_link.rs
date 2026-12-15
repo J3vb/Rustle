@@ -33,7 +33,11 @@ impl MailView {
             opened.push(url.to_string());
             return;
         }
-        if let Err(e) = open::that_detached(url) {
+        let opened = {
+            let _starting = crate::spawn::lock();
+            open::that_detached(url)
+        };
+        if let Err(e) = opened {
             self.state.status = crate::state::Status::Error(format!("Could not open the link: {e}"));
             cx.notify();
         }

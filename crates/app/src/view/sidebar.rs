@@ -5,11 +5,12 @@
 
 use gpui::prelude::*;
 use gpui::{Context, FontWeight, MouseButton, Render, ScrollStrategy, SharedString, Window, div, px};
-use rustle_domain::{AccountId, FolderId};
+use rustle_domain::{AccountId, FolderId, FolderRole};
 
 use super::{DraggedMessage, MailView, MenuAbout};
 use crate::account_form::Mode;
 use crate::compose_logic::ComposeKind;
+use crate::folder_prefs::FolderPrefs;
 use crate::icons::{Icon, chevron, icon};
 use crate::sidebar::{account_counts, folder_lines};
 use crate::theme::{Theme, scaled};
@@ -104,15 +105,56 @@ fn counts(name: String, unread: u32, total: u32) -> gpui::Div {
         .child(div().text_color(Theme::muted()).child(if total == 0 { "–".to_string() } else { total.to_string() }))
 }
 
+/// Whether the folder list's arrangement still has to reach the store.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FolderListSave {
+    #[default]
+    Saved,
+    Unsaved,
+    /// Like `Unsaved`, and the last try failed (already in the log). Tried again
+    /// at the next change and before quitting, not on every tick.
+    Failing,
+    /// The store could not be read at start: never overwrite what it holds.
+    Never,
+}
+
 impl MailView {
     /// Write down what is closed and the chosen order, so it is the same after a restart.
     pub(super) fn remember_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.layout.collapsed = self.state.collapsed.clone();
-        self.layout.order = self.state.order.clone();
-        if let Some(path) = &self.layout_file.0 {
-            self.layout.save(path);
-        }
+        self.folder_list_changed();
+        self.save_folder_list();
         cx.notify();
+    }
+
+    pub(super) fn folder_list_changed(&mut self) {
+        if self.folder_list_save == FolderListSave::Saved {
+            self.folder_list_save = FolderListSave::Unsaved;
+        }
+    }
+
+    /// Save the folder list's arrangement in the store when it changed. Not without a
+    /// layout file (demo mode, tests, the windows that show one mail): those remember
+    /// nothing. A failed save is logged once.
+    pub(super) fn save_folder_list(&mut self) {
+        if matches!(self.folder_list_save, FolderListSave::Saved | FolderListSave::Never)
+            || self.layout_file.0.is_none()
+        {
+            return;
+        }
+        let prefs = FolderPrefs {
+            collapsed: self.state.collapsed.clone(),
+            order: self.state.order.clone(),
+            last_folder: self.last_folder.clone(),
+        };
+        match prefs.save(self.state.store()) {
+            Ok(()) => self.folder_list_save = FolderListSave::Saved,
+            Err(e) => {
+                if self.folder_list_save != FolderListSave::Failing {
+                    tracing::warn!(error = %e, "could not save the folder list arrangement, trying again");
+                }
+                self.folder_list_save = FolderListSave::Failing;
+            }
+        }
     }
 
     fn toggle_account(&mut self, account: AccountId, cx: &mut Context<Self>) {
@@ -169,6 +211,49 @@ impl MailView {
         Theme::account_tint(older)
     }
 
+    /// The "All inboxes" row above the accounts: the Inbox of every account in one list.
+    fn render_all_inboxes(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.state.all_inboxes;
+        let (unread, total) = self.state.all_inbox_counts();
+        let kind = Icon::for_folder(Some(FolderRole::Inbox));
+        div()
+            .id("all-inboxes")
+            .debug_selector(|| "all-inboxes".into())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(7.))
+            .h(scaled(28.))
+            .mb(px(4.))
+            .pl(px(8.))
+            .pr(px(10.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .text_color(if selected { Theme::bright() } else { Theme::text() })
+            .when(selected, |d| d.bg(Theme::selected()))
+            .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
+            .on_click(cx.listener(|this, _, window, cx| {
+                window.focus(&this.focus, cx);
+                this.move_menu = false;
+                if !this.search.read(cx).text().is_empty() {
+                    this.search.update(cx, |input, cx| input.set_text("", cx));
+                }
+                this.state.select_all_inboxes();
+                this.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            }))
+            .child(icon(kind, 16., kind.folder_color()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(if unread > 0 { FontWeight::BOLD } else { FontWeight::SEMIBOLD })
+                    .child("All inboxes"),
+            )
+            .child(counts("all-inboxes-unread".into(), unread, total))
+    }
+
     pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut col = div()
             .id("sidebar")
@@ -212,6 +297,10 @@ impl MailView {
                         ),
                 ),
             );
+
+        if self.state.has_all_inboxes() {
+            col = col.child(self.render_all_inboxes(cx));
+        }
 
         if self.state.accounts.is_empty() {
             col = col.child(div().px_2().pb_2().text_xs().text_color(Theme::muted()).child("No accounts yet."));
@@ -323,7 +412,7 @@ impl MailView {
             for line in folder_lines(email, &tree.folders, &self.state.collapsed) {
                 let f = line.folder;
                 let id = f.id;
-                let selected = self.state.selected_folder == Some(id);
+                let selected = !self.state.all_inboxes && self.state.selected_folder == Some(id);
                 let selectable = f.selectable;
                 let kind = Icon::for_folder(f.role);
                 let path = f.path.clone();

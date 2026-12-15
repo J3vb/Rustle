@@ -11,17 +11,25 @@ use futures::FutureExt;
 use rustle_accounts::{Authorizer, CredentialSource, SecretStore};
 use rustle_domain::{
     AccountConfig, AccountId, CalendarId, DraftContent, Flags, FolderId, FolderRole, MessageId, NewMail, OutboxId,
-    OutgoingDraft, Secret,
+    OutgoingDraft, Secret, ServerConfig,
 };
 use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
 
-use crate::EngineError;
+mod after;
+
 use crate::actions::{FlagChange, FolderEdit, SessionPool};
 use crate::backend::MailBackend;
 use crate::setup::AccountSetup;
 use crate::sync::{SyncOptions, SyncReport, sync_account_kept};
 
+#[path = "runtime/calendars.rs"]
+mod calendars;
+#[path = "runtime/closing.rs"]
+mod closing;
+
+// A command is sent once over a channel; the size of the biggest one (Send) costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     SyncAll,
@@ -68,6 +76,8 @@ pub enum Command {
     SignIn {
         account: AccountId,
         password: Option<Secret>,
+        /// New incoming and outgoing server, for an account with its own servers.
+        servers: Option<(ServerConfig, ServerConfig)>,
     },
     RemoveAccount(AccountId),
     /// Check a written message and put it in the outbox; it is sent from there.
@@ -79,6 +89,17 @@ pub enum Command {
     },
     /// Look at the outbox now: "Send now" was pressed on something in it.
     SendOutbox,
+    /// Keep this version of a draft in the server's Drafts folder, in place of the last one.
+    SaveDraftOnServer {
+        account: AccountId,
+        draft: Box<OutgoingDraft>,
+        token: String,
+    },
+    /// Remove a draft's copy from the server's Drafts folder.
+    DeleteDraftOnServer {
+        account: AccountId,
+        token: String,
+    },
     /// Move messages to another folder of the same account.
     Move {
         messages: Vec<MessageId>,
@@ -105,6 +126,13 @@ pub enum Command {
         calendar: CalendarId,
         url: String,
     },
+    /// Subscribe the account to a web calendar (an `.ics` or `webcal://` link).
+    SubscribeCalendar {
+        account: AccountId,
+        url: String,
+    },
+    /// Remove a web calendar (only those; server calendars stay).
+    RemoveWebCalendar(CalendarId),
     Shutdown,
 }
 
@@ -128,9 +156,13 @@ impl Command {
             Command::RenameFolder { folder, .. } => format!("RenameFolder folder={folder}"),
             Command::DeleteFolder(f) => format!("DeleteFolder folder={f}"),
             Command::AddAccount { .. } => "AddAccount".into(),
-            Command::SignIn { account, .. } => format!("SignIn {account}"),
+            Command::SignIn { account, servers, .. } => format!("SignIn {account} new_servers={}", servers.is_some()),
             Command::RemoveAccount(a) => format!("RemoveAccount {a}"),
             Command::SendOutbox => "SendOutbox".into(),
+            Command::SaveDraftOnServer { account, draft, .. } => {
+                format!("SaveDraftOnServer {account} files={}", draft.files.len())
+            }
+            Command::DeleteDraftOnServer { account, .. } => format!("DeleteDraftOnServer {account}"),
             Command::Send { account, draft, .. } => {
                 format!(
                     "Send {account} recipients={} attachments_from={:?} files={}",
@@ -146,6 +178,8 @@ impl Command {
             Command::Unsubscribe { message, .. } => format!("Unsubscribe message={}", message.0),
             Command::SaveEvent(d) => format!("SaveEvent calendar={} new={}", d.calendar.0, d.url.is_none()),
             Command::DeleteEvent { calendar, .. } => format!("DeleteEvent calendar={}", calendar.0),
+            Command::SubscribeCalendar { account, .. } => format!("SubscribeCalendar {account}"),
+            Command::RemoveWebCalendar(c) => format!("RemoveWebCalendar calendar={}", c.0),
             Command::Shutdown => "Shutdown".into(),
         }
     }
@@ -262,8 +296,10 @@ pub enum Event {
         count: usize,
     },
     /// A move or delete failed; the account is resynced so the messages come back.
+    /// `messages`: the mail it was about (none when emptying a folder failed).
     RelocateFailed {
         error: String,
+        messages: Vec<MessageId>,
     },
     /// A folder was made, renamed or deleted on the server and in the store.
     FolderEdited {
@@ -293,6 +329,15 @@ pub enum Event {
     CalendarSynced {
         account: AccountId,
         changed: bool,
+    },
+    /// A web calendar was added (`SubscribeCalendar`).
+    WebCalendarAdded {
+        account: AccountId,
+        name: String,
+    },
+    /// Adding or removing a web calendar failed. `error` is for the user.
+    WebCalendarFailed {
+        error: String,
     },
     /// Calendar sync failed. Mail is not affected.
     CalendarFailed {
@@ -362,9 +407,17 @@ pub struct EngineHandle {
 
 impl EngineHandle {
     pub fn send(&self, cmd: Command) {
-        if self.commands.try_send(cmd).is_err() {
+        self.offer(cmd);
+    }
+
+    /// Like [`Self::send`], and says if the engine took the command. `false`: it was
+    /// dropped (the engine stopped or is swamped).
+    pub fn offer(&self, cmd: Command) -> bool {
+        let taken = self.commands.try_send(cmd).is_ok();
+        if !taken {
             warn!("engine is not running; command dropped");
         }
+        taken
     }
 
     /// Stop the engine and wait for it to finish.
@@ -392,12 +445,17 @@ const REFRESH_AGAIN_AFTER: Duration = Duration::from_secs(2);
 pub struct Engine {
     pub(crate) cfg: EngineConfig,
     running: Mutex<HashSet<AccountId>>,
+    /// Accounts that need a sync that starts after now (one running may have started too early).
+    sync_again: Mutex<HashSet<AccountId>>,
     pub(crate) events: Sender<Event>,
     pub(crate) pool: Arc<SessionPool>,
     /// Wakes the outbox worker, see [`crate::outbox`].
     pub(crate) outbox_wake: tokio::sync::Notify,
     /// Held while a message is being sent, so closing the program can wait for it.
     pub(crate) outbox_busy: tokio::sync::Mutex<()>,
+    /// Read-held while a move or delete is at the mail server, so closing the program can
+    /// wait for it: cut off, the mail is gone here and comes back at the next sync.
+    relocating: Arc<tokio::sync::RwLock<()>>,
     /// The engine is closing: the outbox starts nothing new.
     pub(crate) stopping: std::sync::atomic::AtomicBool,
     /// When each Outlook account's calendars were last read in full, see [`outlook_calendar_due`].
@@ -433,14 +491,19 @@ impl Engine {
                         return;
                     }
                 };
-                let pool = Arc::new(SessionPool::new(cfg.store.clone(), cfg.backend.clone(), cfg.credentials.clone()));
+                let pool = Arc::new(
+                    SessionPool::new(cfg.store.clone(), cfg.backend.clone(), cfg.credentials.clone())
+                        .with_leaving(cfg.sync_options.leaving.clone()),
+                );
                 let engine = Arc::new(Engine {
                     cfg,
                     running: Mutex::new(HashSet::new()),
+                    sync_again: Mutex::new(HashSet::new()),
                     events: ev_tx,
                     pool,
                     outbox_wake: tokio::sync::Notify::new(),
                     outbox_busy: tokio::sync::Mutex::new(()),
+                    relocating: Arc::new(tokio::sync::RwLock::new(())),
                     stopping: std::sync::atomic::AtomicBool::new(false),
                     outlook_calendar_at: Mutex::new(HashMap::new()),
                     watchers: Mutex::new(HashMap::new()),
@@ -458,17 +521,7 @@ impl Engine {
 
     async fn run(self: Arc<Self>, commands: Receiver<Command>) {
         info!(interval = ?self.cfg.sync_interval, "engine started");
-        let store = self.cfg.store.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Err(e) = crate::search::index_pending(&store) {
-                warn!(error = %e, "search indexing stopped");
-            }
-            let before = chrono::Utc::now().timestamp() - WEB_IMAGE_KEEP_DAYS * 86_400;
-            match store.web_images_forget_before(before) {
-                Ok(n) => debug!(removed = n, "old web pictures forgotten"),
-                Err(e) => warn!(error = %e, "could not forget old web pictures"),
-            }
-        });
+        let indexing = self.start_indexing();
         if let Some(updates) = self.cfg.updates.clone() {
             let events = self.events.clone();
             tokio::spawn(async move {
@@ -492,7 +545,10 @@ impl Engine {
             t
         };
         let mut ticker = self.cfg.sync_interval.map(timer);
+        // Changes the user asked for: closing lets them finish (see runtime/closing.rs).
+        let mut busy = tokio::task::JoinSet::new();
         loop {
+            while busy.try_join_next().is_some() {}
             let cmd = match &mut ticker {
                 Some(t) => tokio::select! {
                     _ = t.tick() => Command::SyncAll,
@@ -503,17 +559,7 @@ impl Engine {
             debug!(cmd = %cmd.summary(), "engine command");
             match cmd {
                 Command::Shutdown => {
-                    // A message that is going out right now gets time to finish:
-                    // cut off, it would wait for the user at the next start.
-                    self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
-                    if tokio::time::timeout(self.cfg.outbox.finish_on_close, self.outbox_busy.lock()).await.is_err() {
-                        warn!("closing while a message is still being sent");
-                    }
-                    outbox.abort();
-                    for (_, watch) in self.watchers.lock().unwrap().drain() {
-                        watch.abort();
-                    }
-                    self.pool.close_all().await;
+                    self.close(busy, outbox, indexing).await;
                     break;
                 }
                 Command::SyncAll => match self.cfg.store.list_accounts() {
@@ -572,11 +618,11 @@ impl Engine {
                         }
                     });
                 }
-                Command::SignIn { account, password } => {
+                Command::SignIn { account, password, servers } => {
                     let me = self.clone();
                     let attempt = self.next_setup_attempt();
                     tokio::spawn(async move {
-                        let result = me.setup().sign_in(account, password).await;
+                        let result = me.setup().sign_in(account, password, servers).await;
                         match result {
                             Ok(()) => {
                                 me.forget_connections(account).await;
@@ -610,8 +656,12 @@ impl Engine {
                 }
                 Command::Send { account, draft, source } => {
                     let me = self.clone();
-                    tokio::spawn(async move {
-                        let queued = match me.pool.check_outgoing(account, &draft).await {
+                    busy.spawn(async move {
+                        let queued = match me.check_sender(account, &draft) {
+                            Err(e) => Err(e),
+                            Ok(()) => me.pool.check_outgoing(account, &draft).await,
+                        };
+                        let queued = match queued {
                             Ok(()) => me.cfg.store.outbox_add(account, &draft, source.as_deref()).map_err(Into::into),
                             Err(e) => Err(e),
                         };
@@ -630,12 +680,20 @@ impl Engine {
                     });
                 }
                 Command::SendOutbox => self.outbox_wake.notify_one(),
+                Command::SaveDraftOnServer { account, draft, token } => {
+                    _ = busy.spawn(self.clone().keep_draft(account, *draft, token))
+                }
+                Command::DeleteDraftOnServer { account, token } => {
+                    _ = busy.spawn(self.clone().drop_draft(account, token))
+                }
                 Command::Move { messages, to } => {
                     let account = self.cfg.store.folder(to).map(|f| f.account_id).ok();
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    let moving = self.relocating.clone().read_owned().await;
+                    busy.spawn(async move {
                         let result = me.pool.move_messages(&messages, to).await;
-                        me.after_relocate(account, messages.len(), vec![to], result).await;
+                        drop(moving);
+                        me.after_relocate(account, messages, vec![to], result).await;
                     });
                 }
                 Command::Delete(messages) => {
@@ -646,14 +704,16 @@ impl Engine {
                         .and_then(|a| self.folder_with_role(a, FolderRole::Trash))
                         .filter(|t| from.as_ref().is_none_or(|l| l.folder != *t));
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    let moving = self.relocating.clone().read_owned().await;
+                    busy.spawn(async move {
                         let result = me.pool.delete_messages(&messages).await;
-                        me.after_relocate(account, messages.len(), trash.into_iter().collect(), result).await;
+                        drop(moving);
+                        me.after_relocate(account, messages, trash.into_iter().collect(), result).await;
                     });
                 }
                 Command::SaveEvent(draft) => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let cfg = &me.cfg;
                         let result = crate::calendar::save_event(
                             &cfg.store,
@@ -667,7 +727,7 @@ impl Engine {
                 }
                 Command::DeleteEvent { calendar, url } => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let cfg = &me.cfg;
                         let result = crate::calendar::delete_event(
                             &cfg.store,
@@ -680,40 +740,12 @@ impl Engine {
                         me.after_event_write(result, true).await;
                     });
                 }
-                Command::RunRules(folder) => {
-                    let me = self.clone();
-                    tokio::spawn(async move {
-                        let ev = match crate::rules::on_folder(&me.cfg.store, &me.pool, folder).await {
-                            Ok(r) => {
-                                if let Ok(f) = me.cfg.store.folder(folder) {
-                                    me.clone().spawn_refresh(f.account_id, r.refresh);
-                                }
-                                Event::RulesRan { folder, acted: r.acted, error: None }
-                            }
-                            Err(e) => {
-                                warn!(%folder, error = %e, "running the rules failed");
-                                Event::RulesRan { folder, acted: 0, error: Some(e.to_string()) }
-                            }
-                        };
-                        let _ = me.events.send(ev).await;
-                    });
+                Command::SubscribeCalendar { account, url } => {
+                    _ = busy.spawn(self.clone().subscribe_web_calendar(account, url))
                 }
-                Command::Unsubscribe { message, url } => {
-                    let me = self.clone();
-                    tokio::spawn(async move {
-                        let error = match me.cfg.backend.unsubscribe_one_click(&url).await {
-                            Ok(()) => {
-                                info!(message_id = message.0, "one-click unsubscribe sent");
-                                None
-                            }
-                            Err(e) => {
-                                warn!(message_id = message.0, error = %e, "one-click unsubscribe failed");
-                                Some(e.to_string())
-                            }
-                        };
-                        let _ = me.events.send(Event::Unsubscribed { message, error }).await;
-                    });
-                }
+                Command::RemoveWebCalendar(calendar) => self.remove_web_calendar(calendar).await,
+                Command::RunRules(folder) => self.spawn_run_rules(folder),
+                Command::Unsubscribe { message, url } => self.spawn_unsubscribe(message, url),
                 Command::FetchImages { message, urls } => {
                     let me = self.clone();
                     tokio::spawn(async move {
@@ -763,17 +795,17 @@ impl Engine {
                     });
                 }
                 Command::SetFlagsMany { messages, change } => {
-                    let me = self.clone();
-                    tokio::spawn(async move {
-                        let report = me.pool.set_flags_many(&messages, change).await;
+                    let (me, started) = (self.clone(), self.pool.start_flags_many(&messages, change));
+                    busy.spawn(async move {
+                        let report = me.pool.send_flags_many(started).await;
                         let error = report.error.map(|e| e.to_string());
                         let _ = me.events.send(Event::FlagsChanged { changed: report.changed, error }).await;
                     });
                 }
                 Command::MarkFolderRead(folder) => {
-                    let me = self.clone();
-                    tokio::spawn(async move {
-                        let report = me.pool.mark_folder_read(folder).await;
+                    let (me, started) = (self.clone(), self.pool.start_mark_folder_read(folder));
+                    busy.spawn(async move {
+                        let report = me.pool.send_flags_many(started).await;
                         let error = report.error.map(|e| e.to_string());
                         let _ = me.events.send(Event::FlagsChanged { changed: report.changed, error }).await;
                     });
@@ -781,17 +813,20 @@ impl Engine {
                 Command::EmptyFolder(folder) => {
                     let account = self.cfg.store.folder(folder).map(|f| f.account_id).ok();
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         match me.pool.empty_folder(folder).await {
                             Ok((account, count)) => {
                                 let _ = me.events.send(Event::FolderEmptied { account, count }).await;
                             }
                             Err(e) => {
                                 warn!(%folder, error = %e, "emptying the folder failed");
-                                let _ = me.events.send(Event::RelocateFailed { error: e.to_string() }).await;
+                                let _ = me
+                                    .events
+                                    .send(Event::RelocateFailed { error: e.to_string(), messages: Vec::new() })
+                                    .await;
                                 // The list was cleared before the server said no: a sync brings the mail back.
                                 if let Some(account) = account {
-                                    me.spawn_sync(account);
+                                    me.sync_after_now(account);
                                 }
                             }
                         }
@@ -799,29 +834,29 @@ impl Engine {
                 }
                 Command::CreateFolder { account, parent, name } => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let result = me.pool.create_folder(account, parent, &name).await;
                         me.after_folder_edit(result.map(|edit| (account, edit, None))).await;
                     });
                 }
                 Command::RenameFolder { folder, name } => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let result = me.pool.rename_folder(folder, &name).await;
                         me.after_folder_edit(result.map(|(account, edit)| (account, edit, None))).await;
                     });
                 }
                 Command::DeleteFolder(folder) => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    busy.spawn(async move {
                         let result = me.pool.delete_folder(folder).await;
                         me.after_folder_edit(result).await;
                     });
                 }
                 Command::SetFlags { message, change } => {
-                    let me = self.clone();
-                    tokio::spawn(async move {
-                        match me.pool.set_flags(message, change).await {
+                    let (me, started) = (self.clone(), self.pool.start_flags(message, change));
+                    busy.spawn(async move {
+                        match me.pool.send_flags(started).await {
                             Ok(flags) => {
                                 let _ = me.events.send(Event::FlagsUpdated { message, flags }).await;
                             }
@@ -838,48 +873,6 @@ impl Engine {
         }
     }
 
-    async fn after_folder_edit(
-        self: Arc<Self>,
-        result: Result<(AccountId, FolderEdit, Option<FolderId>), crate::EngineError>,
-    ) {
-        match result {
-            Ok((account, edit, landed_in)) => {
-                let _ = self.events.send(Event::FolderEdited { account, edit }).await;
-                // Mail of a deleted folder went to Trash: show it there.
-                self.spawn_refresh(account, landed_in.into_iter().collect());
-            }
-            Err(e) => {
-                warn!(error = %e, "folder change failed");
-                let _ = self.events.send(Event::FolderEditFailed { error: e.to_string() }).await;
-            }
-        }
-    }
-
-    async fn after_relocate(
-        self: Arc<Self>,
-        account: Option<AccountId>,
-        count: usize,
-        landed_in: Vec<FolderId>,
-        result: Result<AccountId, crate::EngineError>,
-    ) {
-        match result {
-            Ok(account) => {
-                let _ = self.events.send(Event::Relocated { account, count }).await;
-                // The source folders are already right locally; only the folder the
-                // mail landed in needs a look.
-                self.spawn_refresh(account, landed_in);
-            }
-            Err(e) => {
-                warn!(error = %e, "move/delete failed");
-                let _ = self.events.send(Event::RelocateFailed { error: e.to_string() }).await;
-                // The mail left the list before the server said no: a full sync brings it back.
-                if let Some(account) = account {
-                    self.spawn_sync(account);
-                }
-            }
-        }
-    }
-
     pub(crate) fn folder_with_role(&self, account: AccountId, role: FolderRole) -> Option<FolderId> {
         self.cfg.store.list_folders(account).ok()?.into_iter().find(|f| f.role == Some(role)).map(|f| f.id)
     }
@@ -890,6 +883,11 @@ impl Engine {
     }
 
     fn spawn_refresh_try(self: Arc<Self>, account: AccountId, folders: Vec<FolderId>, first_try: bool) {
+        // Closing: no new connections to the servers.
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            debug!(%account, "closing; no new sync");
+            return;
+        }
         // A folder that already waits for its look will show this change too.
         let folders: Vec<FolderId> = {
             let mut waiting = self.refresh_waiting.lock().unwrap();
@@ -943,6 +941,10 @@ impl Engine {
     fn ensure_watching(&self, account: AccountId) {
         let Some(options) = self.cfg.watch.clone() else { return };
         let mut watchers = self.watchers.lock().unwrap();
+        // Closing: no new watch. Checked under the lock: closing sets the flag before it empties this list.
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         if watchers.get(&account).is_some_and(|w| !w.is_finished()) {
             return;
         }
@@ -983,68 +985,6 @@ impl Engine {
         }
     }
 
-    /// Tell the UI, then sync the calendar so it holds the server's copy.
-    async fn after_event_write(&self, result: Result<AccountId, EngineError>, deleted: bool) {
-        match result {
-            Ok(account) => {
-                let _ = self.events.send(Event::EventSaved { account, deleted }).await;
-                if let Some(ev) = self.sync_calendars(account).await {
-                    let _ = self.events.send(ev).await;
-                }
-            }
-            Err(e) => {
-                let needs_sign_in = e.needs_sign_in();
-                warn!(error = %e, needs_sign_in, "event change failed");
-                let _ = self.events.send(Event::EventFailed { error: e.to_string(), needs_sign_in }).await;
-            }
-        }
-    }
-
-    /// Contacts sync after calendars, at most every half hour.
-    async fn sync_contacts(&self, account: AccountId) -> Option<Event> {
-        let acc = self.cfg.store.get_account(account).ok()?;
-        let now =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        match crate::contacts::sync_contacts_at(
-            &self.cfg.store,
-            self.cfg.backend.as_ref(),
-            self.cfg.credentials.as_ref(),
-            &acc,
-            now,
-        )
-        .await
-        {
-            Ok(Some(report)) => Some(Event::ContactsSynced { account, changed: report.fetched + report.removed > 0 }),
-            Ok(None) => None,
-            Err(e) => {
-                let needs_sign_in = e.needs_sign_in();
-                warn!(%account, error = %e, needs_sign_in, "contact sync failed");
-                Some(Event::ContactsFailed { account, error: e.to_string(), needs_sign_in })
-            }
-        }
-    }
-
-    /// Calendars sync right after mail, on the same schedule.
-    async fn sync_calendars(&self, account: AccountId) -> Option<Event> {
-        let acc = self.cfg.store.get_account(account).ok()?;
-        match crate::calendar::sync_calendars(
-            &self.cfg.store,
-            self.cfg.backend.as_ref(),
-            self.cfg.credentials.as_ref(),
-            &acc,
-        )
-        .await
-        {
-            Ok(Some(report)) => Some(Event::CalendarSynced { account, changed: report.changed() }),
-            Ok(None) => None,
-            Err(e) => {
-                let needs_sign_in = e.needs_sign_in();
-                warn!(%account, error = %e, needs_sign_in, "calendar sync failed");
-                Some(Event::CalendarFailed { account, error: e.to_string(), needs_sign_in })
-            }
-        }
-    }
-
     /// Close the account's connections and forget what the engine knew about its
     /// last sign-in (after a new sign-in or removal).
     async fn forget_connections(&self, account: AccountId) {
@@ -1052,7 +992,12 @@ impl Engine {
         self.outlook_calendar_at.lock().unwrap().remove(&account);
     }
 
-    fn spawn_sync(self: Arc<Self>, account: AccountId) {
+    pub(crate) fn spawn_sync(self: Arc<Self>, account: AccountId) {
+        // Closing: no new connections to the servers.
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            debug!(%account, "closing; no new sync");
+            return;
+        }
         if !self.running.lock().unwrap().insert(account) {
             debug!(%account, "sync already running, skipped");
             return;
@@ -1061,6 +1006,7 @@ impl Engine {
             // Frees the account's slot however this task ends, so one bad sync
             // can never block all later syncs of the account.
             let slot = SyncSlot { running: &self.running, account };
+            self.sync_again.lock().unwrap().remove(&account);
             let _ = self.events.send(Event::SyncStarted { account }).await;
             let crashed = std::panic::AssertUnwindSafe(self.sync_once(account)).catch_unwind().await.is_err();
             // Free the slot before telling anyone, so "try again" right after the report is not skipped.
@@ -1069,6 +1015,10 @@ impl Engine {
                 error!(%account, "sync crashed");
                 let error = "sync stopped unexpectedly; the log has the details".to_string();
                 let _ = self.events.send(Event::SyncFailed { account, error, needs_sign_in: false }).await;
+            }
+            // After this sync's last word, so the screen never sees the next one end first.
+            if self.sync_again.lock().unwrap().contains(&account) {
+                self.clone().spawn_sync(account);
             }
         });
     }
@@ -1108,14 +1058,7 @@ impl Engine {
         };
         let mail_ok = matches!(event, Event::SyncFinished { .. });
         let _ = self.events.send(event).await;
-        if !new_mail.is_empty() {
-            let (keep, report) = crate::rules::on_new_mail(&self.cfg.store, &self.pool, account, new_mail).await;
-            if report.acted > 0 {
-                let _ = self.events.send(Event::FoldersRefreshed { account }).await;
-            }
-            self.clone().spawn_refresh(account, report.refresh);
-            new_mail = keep;
-        }
+        let new_mail = self.rules_on_new_mail(account, new_mail).await;
         if !new_mail.is_empty() {
             let _ = self.events.send(Event::NewMail { account, mail: new_mail }).await;
         }

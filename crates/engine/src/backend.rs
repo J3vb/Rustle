@@ -16,8 +16,15 @@ pub trait MailBackend: Send + Sync {
     async fn connect(&self, account: &Account, creds: &Credentials) -> Result<Box<dyn MailSession>, EngineError>;
     /// Hand a message to the account's outgoing (SMTP) server.
     async fn send(&self, account: &Account, creds: &Credentials, message: OutgoingMessage) -> Result<(), EngineError>;
+    /// Sign in to the account's outgoing (SMTP) server without sending, to check it before it is saved.
+    /// The real backend overrides this; the default only serves test fakes.
+    async fn check_send(&self, _account: &Account, _creds: &Credentials) -> Result<(), EngineError> {
+        Ok(())
+    }
     /// Download a picture a message shows from the web. Returns (mime type, bytes).
     async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), EngineError>;
+    /// Download a web calendar (`.ics` link): no login, https only.
+    async fn fetch_feed(&self, url: &str) -> Result<Vec<u8>, EngineError>;
     /// Leave a mailing list with one POST (see [`crate::unsubscribe`]).
     async fn unsubscribe_one_click(&self, url: &str) -> Result<(), EngineError>;
     /// A client for the account's calendar server. Only `trusted` hosts (and
@@ -75,6 +82,10 @@ pub trait MailSession: Send {
     /// Is the connection still there? A failed folder on a live connection needs no new login.
     async fn is_alive(&mut self) -> bool;
     async fn can_idle(&mut self) -> Result<bool, EngineError>;
+    /// Can `expunge_messages` remove just those messages (IMAP UIDPLUS)?
+    async fn can_expunge_some(&mut self) -> Result<bool, EngineError> {
+        Ok(true)
+    }
     /// Is the connection still there? (IMAP NOOP.) Used before reusing a kept connection.
     async fn noop(&mut self) -> Result<(), EngineError>;
     /// Wait until something changes in the open folder, for at most `max`.
@@ -99,8 +110,16 @@ impl MailBackend for ImapBackend {
         Ok(rustle_protocol::smtp::send(&account.config.smtp, &account.config.username, creds, message).await?)
     }
 
+    async fn check_send(&self, account: &Account, creds: &Credentials) -> Result<(), EngineError> {
+        Ok(rustle_protocol::smtp::check(&account.config.smtp, &account.config.username, creds).await?)
+    }
+
     async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), EngineError> {
         crate::images::download(url).await
+    }
+
+    async fn fetch_feed(&self, url: &str) -> Result<Vec<u8>, EngineError> {
+        crate::webcal::download(url).await
     }
 
     async fn unsubscribe_one_click(&self, url: &str) -> Result<(), EngineError> {
@@ -217,6 +236,9 @@ impl MailSession for ImapConnection {
     }
     async fn can_idle(&mut self) -> Result<bool, EngineError> {
         Ok(ImapConnection::can_idle(self).await?)
+    }
+    async fn can_expunge_some(&mut self) -> Result<bool, EngineError> {
+        Ok(ImapConnection::can_expunge_some(self).await?)
     }
     async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, bool), EngineError> {
         let (conn, end) = ImapConnection::idle(*self, max).await?;

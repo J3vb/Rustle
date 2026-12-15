@@ -19,12 +19,18 @@ Rustle is in early alpha. Only the latest `main` gets fixes.
 - OAuth client settings live in `%APPDATA%\Rustle\config\oauth_clients.toml`, outside the repo.
 - Mail is cached in a local database under `%LOCALAPPDATA%\Rustle\`. The whole file is encrypted (SQLCipher, AES-256): headers, bodies, pictures, attachments, the search index, drafts and the outbox. Its key is in Credential Manager, optionally locked with an unlock password (Settings).
 - Log files never hold mail content (subjects, text, addresses of other people) or the names of folders you made (they show as a code like `#3f9a` that changes at each start); a test checks this.
-- `layout.json` in the config folder (panel widths, folder order, folded folders) is not encrypted yet and holds account addresses and folder names.
+- `layout.json` in the config folder is not encrypted. It holds only pane sizes, the window's place and the list columns: the folder list's order, closed folders and last open folder are in the encrypted database. A `layout.json` from an older version still names them until the first start moves them into the database (if the database cannot be read then, they stay in the file until a start that can).
 - Answers from servers have a size limit: 20 MB per calendar, contacts or Graph answer, 100 MB per mail.
+
+## Code Rustle is built from
+
+- Every crate it uses is checked each day and on each change (`cargo deny`, rules in `deny.toml`): known security holes, licences, and only crates.io as a source.
+- Accepted advisories are listed in `deny.toml` with the reason. Today: `chrono` and `chrono-tz` are unmaintained (no known security hole); moving off them is planned.
 
 ## What the encryption protects, and what not
 
-- Protects: a stolen or lost PC, a copied Rustle folder, a backup of it, and (with an unlock password) someone who signs in to your Windows account while Rustle is closed.
+- Protects: a stolen or lost PC, a copied Rustle folder, a backup of it, and (with an unlock password) someone who signs in to your Windows account while Rustle is closed or locked.
+- Lock when away (with an unlock password): after a set time without keyboard or mouse (15 minutes unless changed), and when Windows locks or the PC sleeps, Rustle closes the mail window and stops syncing. The database connections close, the key is wiped from memory and the unlock screen asks for the password again. That unlock screen has no "Start fresh". Someone at the unattended PC can still close Rustle and use "Start fresh" on the normal start screen: that never shows the mail, but drafts and unsent mail that were only on this PC are then lost. Notifications Windows already shows are not taken back. While locked, calendar reminders do not show. Sleep is noticed by the time the PC was asleep; on laptops with Modern Standby that time may not count, so there the Windows lock after waking (or the idle time) does the locking.
 - Does not protect: malware running as you while Rustle is open and unlocked. It can read the screen and the app's memory, like with any mail program.
 - Without an unlock password, anyone who can sign in to your Windows account can open Rustle and read the mail.
 - Account passwords and sign-in tokens are in Credential Manager, not behind the unlock password. Someone who can run programs as you can use them to fetch mail from the server.

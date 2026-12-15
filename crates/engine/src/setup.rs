@@ -4,7 +4,7 @@
 //! in the password never leaves a broken account behind.
 
 use rustle_accounts::{Authorizer, CredentialSource, Credentials, SecretKind, SecretStore};
-use rustle_domain::{Account, AccountConfig, AccountId, AuthKind, Secret};
+use rustle_domain::{Account, AccountConfig, AccountId, AuthKind, Provider, Secret, Security, ServerConfig};
 use rustle_storage::Store;
 use tracing::{Instrument, info, info_span, warn};
 
@@ -41,11 +41,21 @@ pub fn validate(cfg: &AccountConfig, password: Option<&Secret>) -> Result<(), St
         if s.port == 0 {
             return Err(format!("{what} port is not set."));
         }
+        // The password would go over the network as it is: only to this computer.
+        if s.security == Security::Plain && !is_this_computer(&s.host) {
+            return Err(format!("{what} server {} has no encryption. Pick SSL/TLS or STARTTLS.", s.host.trim()));
+        }
     }
     if cfg.auth == AuthKind::Password && password.is_none_or(|p| p.expose().is_empty()) {
         return Err("Enter your password.".into());
     }
     Ok(())
+}
+
+/// A server name that means this computer itself.
+fn is_this_computer(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 impl AccountSetup<'_> {
@@ -74,17 +84,51 @@ impl AccountSetup<'_> {
         .await
     }
 
-    /// Replace the stored password or token of an existing account.
-    pub async fn sign_in(&self, account: AccountId, password: Option<Secret>) -> Result<(), EngineError> {
-        let span = info_span!("sign_in", %account);
+    /// Replace the stored password or token of an existing account. With `servers`, an
+    /// account with its own servers moves to them; they are only kept once the sign-in works there.
+    pub async fn sign_in(
+        &self,
+        account: AccountId,
+        password: Option<Secret>,
+        servers: Option<(ServerConfig, ServerConfig)>,
+    ) -> Result<(), EngineError> {
+        let span = info_span!("sign_in", %account, new_servers = servers.is_some());
         async {
-            let acc = self.store.get_account(account)?;
-            if acc.config.auth == AuthKind::Password && password.as_ref().is_none_or(|p| p.expose().is_empty()) {
+            let mut cfg = self.store.get_account(account)?.config;
+            let (old_imap, old_smtp) = (cfg.imap.clone(), cfg.smtp.clone());
+            if cfg.auth == AuthKind::Password && password.as_ref().is_none_or(|p| p.expose().is_empty()) {
                 return Err(EngineError::Invalid("Enter your password.".into()));
             }
-            let (creds, kind, secret) = self.obtain(&acc.config, password).await?;
-            self.verify(&acc.config, &creds).await?;
-            self.secrets.set(account, kind, secret.expose())?;
+            if let Some((imap, smtp)) = &servers {
+                if cfg.provider != Provider::Custom || cfg.auth != AuthKind::Password {
+                    return Err(EngineError::Invalid("The servers of this account are set by its provider.".into()));
+                }
+                cfg.imap = imap.clone();
+                cfg.smtp = smtp.clone();
+                validate(&cfg, password.as_ref()).map_err(EngineError::Invalid)?;
+            }
+            let (creds, kind, secret) = self.obtain(&cfg, password).await?;
+            self.verify(&cfg, &creds).await?;
+            if servers.is_some() {
+                // The password goes to the outgoing server at each send: it must take it now.
+                let probe = Account { id: account, config: cfg.clone() };
+                self.backend.check_send(&probe, &creds).await?;
+            }
+            // Servers and password change together: the new password never sits with the
+            // old servers, nor the new servers with the old password.
+            if servers.is_some() {
+                self.store.set_servers(account, &cfg.imap, &cfg.smtp)?;
+            }
+            if let Err(e) = self.secrets.set(account, kind, secret.expose()) {
+                if servers.is_some() {
+                    warn!(error = %e, "could not save the password; the old servers stay");
+                    self.store.set_servers(account, &old_imap, &old_smtp)?;
+                }
+                return Err(e.into());
+            }
+            if servers.is_some() {
+                info!("servers changed");
+            }
             self.credentials.invalidate(account);
             info!("signed in");
             Ok(())

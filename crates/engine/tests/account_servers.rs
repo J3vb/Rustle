@@ -1,0 +1,204 @@
+//! Changing the servers of an account with its own servers ("Edit account
+//! settings"): new servers are kept only when signing in there works, and a
+//! password never goes unencrypted to another computer.
+
+use std::sync::Arc;
+
+use rustle_accounts::{FakeAuthorizer, MemorySecrets, OAuthClients, StoredCredentials, preset};
+use rustle_domain::{AccountConfig, FolderRole, Provider, Secret};
+use rustle_engine::fake::FakeBackend;
+use rustle_engine::setup::AccountSetup;
+use rustle_storage::Store;
+
+struct World {
+    store: Store,
+    server: FakeBackend,
+    secrets: Arc<MemorySecrets>,
+    creds: StoredCredentials,
+    auth: FakeAuthorizer,
+}
+
+fn world() -> World {
+    let _ = tracing_subscriber::fmt().with_test_writer().with_env_filter("debug").try_init();
+    let secrets = Arc::new(MemorySecrets::default());
+    let server = FakeBackend::new();
+    server.add_folder("INBOX", Some(FolderRole::Inbox));
+    World {
+        store: Store::open_in_memory().unwrap(),
+        server,
+        creds: StoredCredentials::new(secrets.clone(), OAuthClients::default()),
+        secrets,
+        auth: FakeAuthorizer { refuse: false },
+    }
+}
+
+impl World {
+    fn setup(&self) -> AccountSetup<'_> {
+        AccountSetup {
+            store: &self.store,
+            backend: &self.server,
+            secrets: self.secrets.as_ref(),
+            authorizer: &self.auth,
+            credentials: &self.creds,
+        }
+    }
+}
+
+fn telenet() -> AccountConfig {
+    preset(Provider::Telenet, "me@telenet.be", "Me")
+}
+
+/// Feature list: "Edit account settings". New servers are kept only when signing in there works.
+#[tokio::test]
+async fn an_account_with_its_own_servers_can_move_to_new_ones() {
+    use rustle_domain::{Security, ServerConfig};
+    let w = world();
+    let mut own = preset(Provider::Custom, "me@example.org", "Me");
+    own.imap = ServerConfig { host: "imap.example.org".into(), port: 993, security: Security::Tls };
+    own.smtp = ServerConfig { host: "smtp.example.org".into(), port: 587, security: Security::StartTls };
+    let id = w.setup().add(own, Some(Secret::new("pw"))).await.unwrap();
+    let imap = ServerConfig { host: "mail.example.org".into(), port: 993, security: Security::Tls };
+    let smtp = ServerConfig { host: "mail.example.org".into(), port: 465, security: Security::Tls };
+
+    w.server.reject_login(true);
+    assert!(w.setup().sign_in(id, Some(Secret::new("pw")), Some((imap.clone(), smtp.clone()))).await.is_err());
+    assert_eq!(w.store.get_account(id).unwrap().config.imap.host, "imap.example.org", "unchanged");
+    w.server.reject_login(false);
+    w.setup().sign_in(id, Some(Secret::new("pw")), Some((imap.clone(), smtp.clone()))).await.unwrap();
+    let cfg = w.store.get_account(id).unwrap().config;
+    assert_eq!((cfg.imap, cfg.smtp), (imap.clone(), smtp.clone()));
+
+    // A provider's account keeps the provider's servers.
+    let telenet_id = w.setup().add(telenet(), Some(Secret::new("pw"))).await.unwrap();
+    let refused = w.setup().sign_in(telenet_id, Some(Secret::new("pw")), Some((imap.clone(), smtp))).await;
+    assert!(refused.unwrap_err().to_string().contains("set by its provider"));
+    // An empty server name is caught before anything goes out.
+    let empty = ServerConfig { host: " ".into(), port: 993, security: Security::Tls };
+    assert!(w.setup().sign_in(id, Some(Secret::new("pw")), Some((empty.clone(), empty))).await.is_err());
+
+    // Review: the password never goes unencrypted to another computer.
+    let plain = ServerConfig { host: "mail.example.org".into(), port: 25, security: Security::Plain };
+    let refused = w.setup().sign_in(id, Some(Secret::new("pw")), Some((imap.clone(), plain))).await;
+    assert!(refused.unwrap_err().to_string().contains("no encryption"));
+    let local = ServerConfig { host: "127.0.0.1".into(), port: 3025, security: Security::Plain };
+    w.setup().sign_in(id, Some(Secret::new("pw")), Some((imap.clone(), local.clone()))).await.unwrap();
+    assert_eq!(w.store.get_account(id).unwrap().config.smtp, local);
+
+    // A new account cannot be added with an unencrypted server elsewhere either.
+    let mut open = preset(Provider::Custom, "you@example.org", "You");
+    open.imap = imap.clone();
+    open.smtp = ServerConfig { host: "smtp.example.org".into(), port: 25, security: Security::Plain };
+    let refused = w.setup().add(open, Some(Secret::new("pw"))).await;
+    assert!(refused.unwrap_err().to_string().contains("no encryption"));
+
+    // Review: when the new outgoing server refuses the login, nothing is saved.
+    let refusing = RefusingSmtp(&w.server);
+    let setup = AccountSetup { backend: &refusing, ..w.setup() };
+    let other = ServerConfig { host: "smtp.elsewhere.org".into(), port: 465, security: Security::Tls };
+    let refused = setup.sign_in(id, Some(Secret::new("pw")), Some((imap, other))).await;
+    assert!(refused.is_err());
+    assert_eq!(w.store.get_account(id).unwrap().config.smtp, local, "unchanged");
+}
+
+/// The fake server, with an outgoing server that refuses the login.
+struct RefusingSmtp<'a>(&'a FakeBackend);
+
+#[async_trait::async_trait]
+impl rustle_engine::MailBackend for RefusingSmtp<'_> {
+    async fn connect(
+        &self,
+        account: &rustle_domain::Account,
+        creds: &rustle_accounts::Credentials,
+    ) -> Result<Box<dyn rustle_engine::MailSession>, rustle_engine::EngineError> {
+        self.0.connect(account, creds).await
+    }
+    async fn send(
+        &self,
+        account: &rustle_domain::Account,
+        creds: &rustle_accounts::Credentials,
+        message: rustle_protocol::smtp::OutgoingMessage,
+    ) -> Result<(), rustle_engine::EngineError> {
+        self.0.send(account, creds, message).await
+    }
+    async fn check_send(
+        &self,
+        _: &rustle_domain::Account,
+        _: &rustle_accounts::Credentials,
+    ) -> Result<(), rustle_engine::EngineError> {
+        Err(rustle_engine::EngineError::Auth("535 login refused".into()))
+    }
+    async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), rustle_engine::EngineError> {
+        self.0.fetch_web(url).await
+    }
+    async fn fetch_feed(&self, url: &str) -> Result<Vec<u8>, rustle_engine::EngineError> {
+        self.0.fetch_feed(url).await
+    }
+    async fn unsubscribe_one_click(&self, url: &str) -> Result<(), rustle_engine::EngineError> {
+        self.0.unsubscribe_one_click(url).await
+    }
+    async fn dav(
+        &self,
+        account: &rustle_domain::Account,
+        creds: rustle_accounts::Credentials,
+        trusted: Vec<String>,
+    ) -> Result<Box<dyn rustle_engine::calendar::DavSession>, rustle_engine::EngineError> {
+        self.0.dav(account, creds, trusted).await
+    }
+    async fn contacts(
+        &self,
+        account: &rustle_domain::Account,
+        creds: rustle_accounts::Credentials,
+    ) -> Result<Box<dyn rustle_engine::contacts::ContactSession>, rustle_engine::EngineError> {
+        self.0.contacts(account, creds).await
+    }
+}
+
+/// A secret store that will not take a new password.
+struct LockedSecrets<'a>(&'a MemorySecrets);
+
+impl rustle_accounts::SecretStore for LockedSecrets<'_> {
+    fn get(
+        &self,
+        account: rustle_domain::AccountId,
+        kind: rustle_accounts::SecretKind,
+    ) -> Result<Option<String>, rustle_accounts::AccountsError> {
+        self.0.get(account, kind)
+    }
+    fn set(
+        &self,
+        _: rustle_domain::AccountId,
+        _: rustle_accounts::SecretKind,
+        _: &str,
+    ) -> Result<(), rustle_accounts::AccountsError> {
+        Err(rustle_accounts::AccountsError::Secret("locked".into()))
+    }
+    fn delete(
+        &self,
+        account: rustle_domain::AccountId,
+        kind: rustle_accounts::SecretKind,
+    ) -> Result<(), rustle_accounts::AccountsError> {
+        self.0.delete(account, kind)
+    }
+}
+
+/// Review finding: the new password was stored before the new servers. When one of the
+/// two cannot be saved, the account keeps its old servers and its old password.
+#[tokio::test]
+async fn servers_and_password_change_together_or_not_at_all() {
+    use rustle_accounts::{SecretKind, SecretStore};
+    use rustle_domain::{Security, ServerConfig};
+    let w = world();
+    let mut own = preset(Provider::Custom, "me@example.org", "Me");
+    own.imap = ServerConfig { host: "imap.example.org".into(), port: 993, security: Security::Tls };
+    own.smtp = ServerConfig { host: "smtp.example.org".into(), port: 587, security: Security::StartTls };
+    let id = w.setup().add(own.clone(), Some(Secret::new("old-pw"))).await.unwrap();
+    let imap = ServerConfig { host: "mail.example.org".into(), port: 993, security: Security::Tls };
+    let smtp = ServerConfig { host: "mail.example.org".into(), port: 465, security: Security::Tls };
+
+    let locked = LockedSecrets(&w.secrets);
+    let setup = AccountSetup { secrets: &locked, ..w.setup() };
+    assert!(setup.sign_in(id, Some(Secret::new("new-pw")), Some((imap, smtp))).await.is_err());
+    let cfg = w.store.get_account(id).unwrap().config;
+    assert_eq!((cfg.imap, cfg.smtp), (own.imap, own.smtp), "the old servers stay");
+    assert_eq!(w.secrets.get(id, SecretKind::Password).unwrap().as_deref(), Some("old-pw"));
+}

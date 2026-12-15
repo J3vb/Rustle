@@ -1,14 +1,16 @@
 //! The invitation card above a mail that carries a meeting invitation, and
 //! the Accept / Maybe / Decline buttons. The rules live in `crate::invite`.
 
+use std::cell::Cell;
+
 use gpui::prelude::*;
 use gpui::{Context, FontWeight, div, px};
 use rustle_calendar::{Answer, Method};
-use rustle_domain::{Account, MessageBody, MessageId};
+use rustle_domain::{Account, MessageBody, MessageId, MessageSummary};
 use rustle_engine::Command;
 
 use super::{MailView, Screen};
-use crate::invite::{InviteCard, answer_draft, answer_word, card, current_answer};
+use crate::invite::{InviteCard, answer_draft, answer_word, card, current_answer, sender_differs};
 use crate::state::Status;
 use crate::theme::{Theme, scaled};
 
@@ -20,12 +22,68 @@ pub(super) struct InviteShown {
     /// The answer given before, with the version of the meeting it was for.
     pub(super) answered: Option<(Answer, u32)>,
     pub(super) in_calendar: bool,
+    /// The mail came from this address, not from the organizer the answer goes to.
+    pub(super) other_sender: Option<String>,
+}
+
+/// An answer waiting for "Send anyway" (the mail is not from the organizer),
+/// and which mail the reading pane showed last. The question belongs to one
+/// visit of one mail: show another mail, nothing, or another screen, and it
+/// is gone instead of waiting for the way back.
+#[derive(Default)]
+pub(super) struct InviteConfirm {
+    waiting: Cell<Option<(MessageId, Answer)>>,
+    drawn_for: Cell<Option<MessageId>>,
+    drawn_now: Cell<Option<MessageId>>,
+}
+
+impl InviteConfirm {
+    /// A mail is drawn (also while its text loads). Another mail drops the question.
+    pub(super) fn seen(&self, id: MessageId) {
+        self.drawn_now.set(Some(id));
+        if self.drawn_for.replace(Some(id)) != Some(id) {
+            self.waiting.set(None);
+        }
+    }
+
+    /// The reading pane is drawn. When it showed no mail this time (no
+    /// selection, several selected, drafts), the question is dropped.
+    pub(super) fn pane_drawn(&self) {
+        let now = self.drawn_now.take();
+        if self.drawn_for.replace(now) != now {
+            self.waiting.set(None);
+        }
+    }
+
+    /// The open question for this mail.
+    fn for_mail(&self, id: MessageId) -> Option<Answer> {
+        self.seen(id);
+        self.waiting.get().filter(|(waiting, _)| *waiting == id).map(|(_, answer)| answer)
+    }
+
+    fn ask(&self, id: MessageId, answer: Answer) {
+        self.drawn_for.set(Some(id));
+        self.waiting.set(Some((id, answer)));
+    }
+
+    pub(super) fn clear(&self) {
+        self.waiting.set(None);
+    }
 }
 
 impl MailView {
+    /// The message's list row, or the store's when it is not in the visible
+    /// list (folded into a conversation, or the list changed since).
+    pub(super) fn message_summary(&self, id: MessageId) -> Option<MessageSummary> {
+        match self.state.messages.iter().find(|m| m.id == id) {
+            Some(m) => Some(m.clone()),
+            None => self.state.store().message_summary(id).ok().flatten(),
+        }
+    }
+
     /// The account that holds this message.
     pub(super) fn account_of_message(&self, id: MessageId) -> Option<&Account> {
-        let folder = self.state.messages.iter().find(|m| m.id == id)?.folder_id;
+        let folder = self.message_summary(id)?.folder_id;
         self.state.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder)).map(|t| &t.account)
     }
 
@@ -40,7 +98,8 @@ impl MailView {
             .and_then(|a| store.invite_answer(a, &card.event.uid).ok().flatten())
             .and_then(|a| Some((Answer::from_name(&a.answer)?, a.sequence)));
         let in_calendar = account.is_some_and(|a| store.calendar_has_uid(a, &card.event.uid).unwrap_or(false));
-        Some(InviteShown { card, answered, in_calendar })
+        let other_sender = if card.can_answer { self.other_sender(id, &card) } else { None };
+        Some(InviteShown { card, answered, in_calendar, other_sender })
     }
 
     fn invite_shown(&self, id: MessageId, body: &MessageBody, cx: &gpui::App) -> Option<InviteShown> {
@@ -62,6 +121,29 @@ impl MailView {
         }
     }
 
+    /// The mail's sender, when it is not the organizer the answer goes to.
+    pub(super) fn other_sender(&self, id: MessageId, card: &InviteCard) -> Option<String> {
+        let sender = self.message_summary(id).and_then(|m| m.from);
+        sender_differs(card, sender.as_ref().map(|a| a.email.as_str()))
+    }
+
+    /// A button was pressed. When the mail is not from the organizer, only
+    /// ask: the answer would go to an address the sender chose. Decided from
+    /// the card itself, never from what was drawn last.
+    fn press_answer(&mut self, id: MessageId, invite: &InviteCard, answer: Answer, cx: &mut Context<Self>) {
+        if self.other_sender(id, invite).is_some() {
+            self.invite_confirm.ask(id, answer);
+            cx.notify();
+        } else {
+            self.answer_invite(id, invite, answer, cx);
+        }
+    }
+
+    fn cancel_answer(&mut self, cx: &mut Context<Self>) {
+        self.invite_confirm.clear();
+        cx.notify();
+    }
+
     /// Send the answer to the organizer and remember it.
     fn answer_invite(&mut self, id: MessageId, invite: &InviteCard, answer: Answer, cx: &mut Context<Self>) {
         let Some(account) = self.account_of_message(id).cloned() else { return };
@@ -81,6 +163,7 @@ impl MailView {
             tracing::error!(error = %e, "could not save the answer to the invitation");
         }
         self.state.status = Status::Ok(format!("You {}. Your answer goes to {organizer}.", answer_word(answer)));
+        self.invite_confirm.clear();
         self.invite_shown.take();
         cx.notify();
     }
@@ -95,7 +178,8 @@ impl MailView {
 
     /// The card above the mail text. `None` for a mail without an invitation.
     pub(super) fn render_invite(&self, id: MessageId, body: &MessageBody, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let InviteShown { card: invite, answered, in_calendar } = self.invite_shown(id, body, cx)?;
+        let confirm = self.invite_confirm.for_mail(id);
+        let InviteShown { card: invite, answered, in_calendar, other_sender } = self.invite_shown(id, body, cx)?;
 
         let line = |label: &'static str, text: String| {
             div()
@@ -124,6 +208,20 @@ impl MailView {
         }
         if !invite.place.is_empty() {
             box_ = box_.child(line("Where", invite.place.clone()));
+        }
+        if let Some(organizer) = &invite.organizer {
+            box_ = box_.child(line("Organizer", organizer.clone()).debug_selector(|| "invite-organizer".into()));
+        }
+        if let (true, Some(sender)) = (invite.can_answer, &other_sender) {
+            box_ = box_.child(
+                div()
+                    .debug_selector(|| "invite-other-sender".into())
+                    .text_xs()
+                    .text_color(Theme::error())
+                    .child(format!(
+                        "⚠ This mail came from {sender}, not from the organizer. An answer goes to the organizer's address above."
+                    )),
+            );
         }
         if invite.method == Method::Request && invite.guests > 1 {
             box_ = box_.child(line("Guests", format!("{} people are invited", invite.guests)));
@@ -158,7 +256,29 @@ impl MailView {
                             d.child(div().debug_selector(move || format!("{name}-chosen")).pr_1().child("✓"))
                         })
                         .child(label)
-                        .on_click(cx.listener(move |this, _, _, cx| this.answer_invite(id, &invite, answer, cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| this.press_answer(id, &invite, answer, cx))),
+                );
+            }
+            if let (Some(answer), Some(organizer)) = (confirm, &invite.organizer) {
+                let send = invite.clone();
+                actions = actions.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().child(format!("Send \"{}\" to {organizer}?", answer_word(answer))))
+                        .child(
+                            crate::account_form::button("invite-confirm", "Send anyway", true)
+                                .debug_selector(|| "invite-confirm".into())
+                                .on_click(cx.listener(move |this, _, _, cx| this.answer_invite(id, &send, answer, cx))),
+                        )
+                        .child(
+                            crate::account_form::button("invite-cancel", "Don't send", false)
+                                .debug_selector(|| "invite-cancel".into())
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_answer(cx))),
+                        ),
                 );
             }
             let note = match current {

@@ -42,7 +42,10 @@ fn a_message_moves_to_its_own_window_and_is_sent_from_there(cx: &mut TestAppCont
 
     own_cx.simulate_keystrokes("ctrl-enter");
     match &rec.take()[..] {
-        [Command::Send { draft, .. }] => assert_eq!(draft.body, "See you at 3."),
+        [Command::Send { draft, .. }] => {
+            assert_eq!(draft.body, "See you at 3.");
+            assert!(draft.send_at.is_some(), "the Undo send wait counts in its own window too");
+        }
         other => panic!("{other:?}"),
     }
     // Once it is in the Outbox its window closes.
@@ -67,7 +70,8 @@ fn closing_its_window_keeps_a_draft(cx: &mut TestAppContext) {
     let (_, own_cx) = &mut windows[0];
     own_cx.simulate_keystrokes("escape");
     cx.run_until_parked();
-    assert!(rec.take().is_empty(), "nothing sent");
+    let sent = rec.take();
+    assert!(matches!(&sent[..], [Command::SaveDraftOnServer { .. }]), "nothing sent, only a draft copy: {sent:?}");
     assert_eq!(cx.windows().len(), 1);
     assert_eq!(stored_drafts(&view, cx).len(), 1);
     assert!(view.read_with(cx, |v, _| v.popped_windows()).is_empty());

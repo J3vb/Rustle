@@ -5877,6 +5877,7 @@ dependencies = [
  "rustle-storage",
  "rustle-telemetry",
  "rustle-webpane",
+ "rustle-winshell",
  "self-replace",
  "serde",
  "serde_json",
@@ -5886,6 +5887,8 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "usvg",
+ "windows 0.61.3",
+ "windows-sys 0.61.2",
  "winresource",
  "zeroize",
 ]
@@ -5961,7 +5964,6 @@ version = "0.1.0"
 dependencies = [
  "async-imap",
  "chrono",
- "futures",
  "html2text",
  "html5ever",
  "lettre",
@@ -6027,6 +6029,16 @@ dependencies = [
  "tracing",
  "windows 0.61.3",
  "wry",
+]
+
+[[package]]
+name = "rustle-winshell"
+version = "0.1.0"
+dependencies = [
+ "raw-window-handle",
+ "tracing",
+ "windows 0.61.3",
+ "windows-registry",
 ]
 
 [[package]]
