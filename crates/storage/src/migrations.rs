@@ -297,7 +297,12 @@ pub const MIGRATIONS: &[&str] = &[
         updated_at INTEGER NOT NULL DEFAULT (unixepoch())
     );
     "#,
-    // 20: send later: a message in the outbox waits until this time (Unix ms; 0 = now).
+    // 20: when the user last changed a message's flags here, so a sync that read the
+    // server's flags before the change reached the server does not flip them back.
+    r#"
+    ALTER TABLE messages ADD COLUMN flags_changed_at INTEGER NOT NULL DEFAULT 0;
+    "#,
+    // 21: send later: a message in the outbox waits until this time (Unix ms; 0 = now).
     // Kept apart from next_try_at, which a working sync resets to "now".
     r#"
     ALTER TABLE outbox ADD COLUMN send_at INTEGER NOT NULL DEFAULT 0;

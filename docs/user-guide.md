@@ -17,6 +17,8 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Key | Does |
 |---|---|
 | ↑ / ↓ (or k / j) | previous / next message |
+| N | next unread message (from the top again after the last one) |
+| ? (or F1) | show all keys; Esc closes the list |
 | Home / End | first / last message |
 | Ctrl+click, Shift+click | select several messages: Ctrl adds or removes one, Shift selects a range |
 | Shift+↑ / Shift+↓ | grow or shrink the selection |
@@ -40,6 +42,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Shift+U | mark every message in the folder as read (also the **Mark all read** button above the list) |
 | F | flag / unflag (all selected messages) |
 | Ctrl+C | copy text from the open message: drag with the mouse to mark text first (double-click marks a word, triple-click a line, Shift+click extends). With nothing marked it copies the whole message. |
+| Ctrl and + / - (or Ctrl + mouse wheel over the text) | make the open mail bigger or smaller. It stays for the next mail until you close Rustle. Ctrl+0 sets it back. |
 | Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good (asks first) |
 | A | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
@@ -112,7 +115,9 @@ The **Spam** button moves the selected messages to the Junk folder. Inside Junk 
 
 ## Attachments
 
-A 📎 in the list marks mail with a file attached. Click a file in the open message to save it to Downloads and open it; **Save as…** next to the name lets you pick the place and the name, and does not open it.
+A 📎 in the list marks mail with a file attached. Click a file in the open message to save it to the **Rustle** folder in Downloads and open it; **Save as…** next to the name lets you pick the place and the name, and does not open it.
+
+For your safety a click only opens PDFs, pictures, text, calendar and contact files, Office files without macros, zip files, music and video. Anything else (programs, scripts, web pages, Office files with macros, other archives) is saved but not opened: open it yourself only when you trust it. Pictures in SVG format are not shown, and neither are pictures so big they would slow Rustle down.
 
 Forgot to attach? When your text says "attached", "bijlage", "pièce jointe" or similar and nothing is attached, the first **Send** stops and says so. Press **Send** again to send it anyway. Words in the quoted mail and in your signature don't count.
 
@@ -127,7 +132,7 @@ Good to know:
 - A mail that is plain text has no switch: there is only one way to show it.
 - The page can do nothing by itself. Scripts are taken out, it cannot load anything from the internet, and a click on a link goes to Rustle, which opens it in your browser.
 - Pictures from the web follow the same rule as in the clean view (see below). Tracking pixels are never loaded.
-- The page follows the text size of the window. Your font and line spacing only count in the clean view.
+- The page follows the text size of the window and the mail zoom (Ctrl and + / -). Your font and line spacing only count in the clean view.
 - After a click inside the page, the keys (Delete, arrows, R) work again once you click in the message list.
 - While a menu or a window like Settings is open, the card is empty for that moment.
 - The original look uses the web view that comes with Windows (WebView2). If it is missing, Rustle says so above the mail and shows the clean view.
@@ -160,6 +165,10 @@ The first sync brings in the newest 2000 messages of each folder. The list shows
 
 Rustle keeps a connection open on each Inbox, so new mail shows up within seconds (on servers that support IMAP IDLE; most do). Windows shows a notification with the sender and subject; click it to open the mail. The window title shows how many unread messages your inboxes hold, like `(3) Rustle`. All folders are still checked every 5 minutes, and F5 checks right away.
 
+## Problems
+
+When something goes wrong (a server says no, a sign-in ran out, a file would not save), the status bar at the bottom says so in red. It stays there while other accounts keep syncing. Every problem is also kept in a list: click **⚠** in the status bar to see the recent ones with their time, and **Clear** to empty it.
+
 ## Settings
 
 Open it with the **Settings** button at the top, or Ctrl+,. Every choice applies right away and is remembered.
@@ -167,6 +176,7 @@ Open it with the **Settings** button at the top, or Ctrl+,. Every choice applies
 The settings are on one page, in five groups: **Reading**, **Mail**, **Calendar**, **Privacy and security**, **Accounts and folders**. In a wide window two groups stand next to each other. Type in **Search settings** to keep only the settings that fit (a word from the name, the help line or the group); the round chips after **Jump to** bring a group into view. Esc or **Close** closes the page.
 
 - **Text size**: Small, Normal, Large or Extra large, for everything in the window. Rows and buttons grow with the text.
+- **Colours**: Dark, Light, or Like Windows (follows the light or dark mode of Windows, also when it changes).
 - **Line spacing**: more room between the lines of a message you read or write.
 - **Font**: the standard font, or one that is made to be easy to read. OpenDyslexic and Atkinson Hyperlegible come with Rustle; Verdana, Tahoma, Calibri, Comic Sans and Lexend are offered when your computer has them.
 - **Check all folders**: every 1, 5, 15 or 30 minutes, or only when you press F5.
