@@ -16,6 +16,8 @@ use rustle_domain::{
 use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
 
+mod after;
+
 use crate::EngineError;
 use crate::actions::{FlagChange, FolderEdit, SessionPool};
 use crate::backend::MailBackend;
@@ -284,8 +286,10 @@ pub enum Event {
         count: usize,
     },
     /// A move or delete failed; the account is resynced so the messages come back.
+    /// `messages`: the mail it was about (none when emptying a folder failed).
     RelocateFailed {
         error: String,
+        messages: Vec<MessageId>,
     },
     /// A folder was made, renamed or deleted on the server and in the store.
     FolderEdited {
@@ -422,6 +426,8 @@ const REFRESH_AGAIN_AFTER: Duration = Duration::from_secs(2);
 pub struct Engine {
     pub(crate) cfg: EngineConfig,
     running: Mutex<HashSet<AccountId>>,
+    /// Accounts that need a sync that starts after now (one running may have started too early).
+    sync_again: Mutex<HashSet<AccountId>>,
     pub(crate) events: Sender<Event>,
     pub(crate) pool: Arc<SessionPool>,
     /// Wakes the outbox worker, see [`crate::outbox`].
@@ -466,10 +472,14 @@ impl Engine {
                         return;
                     }
                 };
-                let pool = Arc::new(SessionPool::new(cfg.store.clone(), cfg.backend.clone(), cfg.credentials.clone()));
+                let pool = Arc::new(
+                    SessionPool::new(cfg.store.clone(), cfg.backend.clone(), cfg.credentials.clone())
+                        .with_leaving(cfg.sync_options.leaving.clone()),
+                );
                 let engine = Arc::new(Engine {
                     cfg,
                     running: Mutex::new(HashSet::new()),
+                    sync_again: Mutex::new(HashSet::new()),
                     events: ev_tx,
                     pool,
                     outbox_wake: tokio::sync::Notify::new(),
@@ -664,7 +674,7 @@ impl Engine {
                     busy.spawn(async move {
                         let result = me.pool.move_messages(&messages, to).await;
                         drop(moving);
-                        me.after_relocate(account, messages.len(), vec![to], result).await;
+                        me.after_relocate(account, messages, vec![to], result).await;
                     });
                 }
                 Command::Delete(messages) => {
@@ -679,7 +689,7 @@ impl Engine {
                     busy.spawn(async move {
                         let result = me.pool.delete_messages(&messages).await;
                         drop(moving);
-                        me.after_relocate(account, messages.len(), trash.into_iter().collect(), result).await;
+                        me.after_relocate(account, messages, trash.into_iter().collect(), result).await;
                     });
                 }
                 Command::SaveEvent(draft) => {
@@ -762,17 +772,17 @@ impl Engine {
                     });
                 }
                 Command::SetFlagsMany { messages, change } => {
-                    let me = self.clone();
+                    let (me, started) = (self.clone(), self.pool.start_flags_many(&messages, change));
                     busy.spawn(async move {
-                        let report = me.pool.set_flags_many(&messages, change).await;
+                        let report = me.pool.send_flags_many(started).await;
                         let error = report.error.map(|e| e.to_string());
                         let _ = me.events.send(Event::FlagsChanged { changed: report.changed, error }).await;
                     });
                 }
                 Command::MarkFolderRead(folder) => {
-                    let me = self.clone();
+                    let (me, started) = (self.clone(), self.pool.start_mark_folder_read(folder));
                     busy.spawn(async move {
-                        let report = me.pool.mark_folder_read(folder).await;
+                        let report = me.pool.send_flags_many(started).await;
                         let error = report.error.map(|e| e.to_string());
                         let _ = me.events.send(Event::FlagsChanged { changed: report.changed, error }).await;
                     });
@@ -787,10 +797,13 @@ impl Engine {
                             }
                             Err(e) => {
                                 warn!(%folder, error = %e, "emptying the folder failed");
-                                let _ = me.events.send(Event::RelocateFailed { error: e.to_string() }).await;
+                                let _ = me
+                                    .events
+                                    .send(Event::RelocateFailed { error: e.to_string(), messages: Vec::new() })
+                                    .await;
                                 // The list was cleared before the server said no: a sync brings the mail back.
                                 if let Some(account) = account {
-                                    me.spawn_sync(account);
+                                    me.sync_after_now(account);
                                 }
                             }
                         }
@@ -818,9 +831,9 @@ impl Engine {
                     });
                 }
                 Command::SetFlags { message, change } => {
-                    let me = self.clone();
+                    let (me, started) = (self.clone(), self.pool.start_flags(message, change));
                     busy.spawn(async move {
-                        match me.pool.set_flags(message, change).await {
+                        match me.pool.send_flags(started).await {
                             Ok(flags) => {
                                 let _ = me.events.send(Event::FlagsUpdated { message, flags }).await;
                             }
@@ -832,48 +845,6 @@ impl Engine {
                             }
                         }
                     });
-                }
-            }
-        }
-    }
-
-    async fn after_folder_edit(
-        self: Arc<Self>,
-        result: Result<(AccountId, FolderEdit, Option<FolderId>), crate::EngineError>,
-    ) {
-        match result {
-            Ok((account, edit, landed_in)) => {
-                let _ = self.events.send(Event::FolderEdited { account, edit }).await;
-                // Mail of a deleted folder went to Trash: show it there.
-                self.spawn_refresh(account, landed_in.into_iter().collect());
-            }
-            Err(e) => {
-                warn!(error = %e, "folder change failed");
-                let _ = self.events.send(Event::FolderEditFailed { error: e.to_string() }).await;
-            }
-        }
-    }
-
-    async fn after_relocate(
-        self: Arc<Self>,
-        account: Option<AccountId>,
-        count: usize,
-        landed_in: Vec<FolderId>,
-        result: Result<AccountId, crate::EngineError>,
-    ) {
-        match result {
-            Ok(account) => {
-                let _ = self.events.send(Event::Relocated { account, count }).await;
-                // The source folders are already right locally; only the folder the
-                // mail landed in needs a look.
-                self.spawn_refresh(account, landed_in);
-            }
-            Err(e) => {
-                warn!(error = %e, "move/delete failed");
-                let _ = self.events.send(Event::RelocateFailed { error: e.to_string() }).await;
-                // The mail left the list before the server said no: a full sync brings it back.
-                if let Some(account) = account {
-                    self.spawn_sync(account);
                 }
             }
         }
@@ -1078,6 +1049,7 @@ impl Engine {
             // Frees the account's slot however this task ends, so one bad sync
             // can never block all later syncs of the account.
             let slot = SyncSlot { running: &self.running, account };
+            self.sync_again.lock().unwrap().remove(&account);
             let _ = self.events.send(Event::SyncStarted { account }).await;
             let crashed = std::panic::AssertUnwindSafe(self.sync_once(account)).catch_unwind().await.is_err();
             // Free the slot before telling anyone, so "try again" right after the report is not skipped.
@@ -1086,6 +1058,10 @@ impl Engine {
                 error!(%account, "sync crashed");
                 let error = "sync stopped unexpectedly; the log has the details".to_string();
                 let _ = self.events.send(Event::SyncFailed { account, error, needs_sign_in: false }).await;
+            }
+            // After this sync's last word, so the screen never sees the next one end first.
+            if self.sync_again.lock().unwrap().contains(&account) {
+                self.clone().spawn_sync(account);
             }
         });
     }
