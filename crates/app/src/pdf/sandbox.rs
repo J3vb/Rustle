@@ -245,9 +245,12 @@ pub fn spawn_confined(
 fn command_line(program: &Path, args: &[String]) -> String {
     let mut line = format!("\"{}\"", program.display());
     for a in args {
-        debug_assert!(!a.contains(['"', '\\']), "argument needs escaping: {a:?}");
+        // Backslashes only mean something before a quote: none may be inside an
+        // argument, or end one that gets quotes around it.
+        debug_assert!(!a.contains('"'), "argument needs escaping: {a:?}");
         line.push(' ');
         if a.contains([' ', '\t']) {
+            debug_assert!(!a.ends_with('\\'), "argument needs escaping: {a:?}");
             line.push_str(&format!("\"{a}\""));
         } else {
             line.push_str(a);

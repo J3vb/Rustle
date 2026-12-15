@@ -429,7 +429,8 @@ mod windows_tests {
     fn a_helper_that_hangs_is_stopped() {
         let start = Instant::now();
         // A loop that never ends (ping, used before, has no network in the sandbox).
-        let cmd = system("cmd.exe", &["/d", "/c", "for /l %i in (1,0,2) do rem"]);
+        // /q: no echo of each turn, so it writes nothing.
+        let cmd = system("cmd.exe", &["/d", "/q", "/c", "for /l %i in (1,0,2) do rem"]);
         assert_eq!(run(&cmd, Vec::new(), Duration::from_millis(500), 100_000, &NO).unwrap_err(), RunError::TooSlow);
         assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
     }
