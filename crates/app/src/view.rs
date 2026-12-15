@@ -4694,8 +4694,13 @@ mod tests {
                 assert_eq!(d.url, None);
                 assert!(d.change_times);
                 assert_eq!(d.fields.reminder, rustle_calendar::ReminderChoice::Off, "none chosen, none asked");
-                let nine = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap().and_hms_opt(9, 0, 0).unwrap();
-                let start = rustle_calendar::DisplayZone::Local.to_utc(nine).unwrap();
+                // 9:00, or the next full hour when the test runs on that very day (the form
+                // reads the real clock): on 15 Dec 2026 this test failed after 9 o'clock.
+                let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+                use chrono::Timelike;
+                let now = chrono::Local::now().naive_local();
+                let hour = if now.date() == day && now.hour() < 23 { now.hour() + 1 } else { 9 };
+                let start = rustle_calendar::DisplayZone::Local.to_utc(day.and_hms_opt(hour, 0, 0).unwrap()).unwrap();
                 assert_eq!(
                     d.fields.when,
                     rustle_calendar::When::Timed { start, end: start + chrono::Duration::hours(1) }
