@@ -19,7 +19,7 @@ Rustle is in early alpha. Only the latest `main` gets fixes.
 - OAuth client settings live in `%APPDATA%\Rustle\config\oauth_clients.toml`, outside the repo.
 - Mail is cached in a local database under `%LOCALAPPDATA%\Rustle\`. The whole file is encrypted (SQLCipher, AES-256): headers, bodies, pictures, attachments, the search index, drafts and the outbox. Its key is in Credential Manager, optionally locked with an unlock password (Settings).
 - Log files never hold mail content (subjects, text, addresses of other people) or the names of folders you made (they show as a code like `#3f9a` that changes at each start); a test checks this.
-- `layout.json` in the config folder is not encrypted. It holds only pane sizes, the window's place and the list columns: the folder list's order, closed folders and last open folder are in the encrypted database.
+- `layout.json` in the config folder is not encrypted. It holds only pane sizes, the window's place and the list columns: the folder list's order, closed folders and last open folder are in the encrypted database. A `layout.json` from an older version still names them until the first start moves them into the database (if the database cannot be read then, they stay in the file until a start that can).
 - Answers from servers have a size limit: 20 MB per calendar, contacts or Graph answer, 100 MB per mail.
 
 ## Code Rustle is built from

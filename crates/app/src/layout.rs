@@ -106,10 +106,15 @@ impl Layout {
         if let Ok(serde_json::Value::Object(ours)) = serde_json::to_value(self) {
             fields.extend(ours);
         }
+        // Next to it first, so a crash halfway never leaves a cut-off file.
+        let partial = path.with_extension("json.part");
         match serde_json::to_string_pretty(&fields) {
-            Ok(json) => match std::fs::write(path, json) {
+            Ok(json) => match std::fs::write(&partial, json).and_then(|()| std::fs::rename(&partial, path)) {
                 Ok(()) => debug!(?self, "layout saved"),
-                Err(e) => warn!(error = %e, "could not save layout"),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&partial);
+                    warn!(error = %e, "could not save layout");
+                }
             },
             Err(e) => warn!(error = %e, "could not encode layout"),
         }
