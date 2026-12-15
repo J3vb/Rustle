@@ -1572,7 +1572,8 @@ impl MailState {
 
     /// The name of the account a folder belongs to, as the folder list shows it. When
     /// another account has the same name (it is the sender name), the mail address tells them apart.
-    pub fn account_name_of(&self, folder: FolderId) -> Option<String> {
+    #[cfg(test)]
+    fn account_name_of(&self, folder: FolderId) -> Option<String> {
         self.account_labels().remove(&folder)
     }
 
