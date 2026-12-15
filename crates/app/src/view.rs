@@ -60,6 +60,7 @@ mod safe_link;
 mod sidebar;
 mod snooze;
 mod undo_send;
+mod unsubscribe;
 mod web;
 mod window_place;
 mod zoom;
@@ -463,6 +464,8 @@ pub struct MailView {
     /// Tests: web links land here instead of in the browser.
     #[cfg(test)]
     opened_links: Option<Vec<String>>,
+    /// The Unsubscribe card: for which mail, and how.
+    unsubscribe_ask: Option<(MessageId, unsubscribe::Way)>,
     _folder_dialog_sub: Option<Subscription>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
@@ -632,6 +635,7 @@ impl MailView {
             link_warning: None,
             #[cfg(test)]
             opened_links: Some(Vec::new()),
+            unsubscribe_ask: None,
             _folder_dialog_sub: None,
             security: None,
             password_dialog: None,
@@ -989,12 +993,15 @@ impl MailView {
         let (settings, fonts) = (self.settings.clone(), crate::settings_view::fonts_to_offer(cx));
         let trusted = self.state.store().picture_sender_count().unwrap_or(0);
         let lock = self.security.as_ref().map(Security::password_set);
+        // Not in the demo: that would make Windows start the demo.
+        let autostart = self.security.as_ref().and_then(|_| crate::autostart::current());
         let own_folder_order = !self.state.order.folders.is_empty();
         let own_account_order = !self.state.order.accounts.is_empty();
         let view = cx.new(|cx| {
             let mut view = SettingsView::new(settings, fonts, trusted, cx).with_lock(lock);
             view.own_folder_order = own_folder_order;
             view.own_account_order = own_account_order;
+            view.autostart = autostart;
             view
         });
         self._settings_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &SettingsEvent, cx| match ev {
@@ -1603,6 +1610,8 @@ impl MailView {
     fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
         if self.link_warning.is_some() {
             self.close_link_warning(false, cx);
+        } else if self.unsubscribe_ask.is_some() {
+            self.close_unsubscribe(false, cx);
         } else if self.keys_open {
             self.keys_open = false;
             cx.notify();
@@ -2763,6 +2772,7 @@ impl MailView {
                     }),
             );
         }
+        col = col.children(self.render_unsubscribe_bar(id, body, cx));
         col = col.children(self.render_look_switch(id, cx));
         if self.shows_page(id) {
             // The web view draws the mail itself, under this.
@@ -3079,24 +3089,6 @@ impl MailView {
             && let Some(open) = self.checked_link(url, cx)
         {
             self.open_web_link(&open, cx);
-        }
-    }
-
-    fn open_web_link(&mut self, url: &str, cx: &mut Context<Self>) {
-        let Some(url) = rustle_protocol::safelink::clean_web_address(url) else {
-            tracing::info!("a web link that is no clean address was not opened");
-            return;
-        };
-        let url = url.as_str();
-        tracing::info!("web link opened in browser");
-        #[cfg(test)]
-        if let Some(opened) = &mut self.opened_links {
-            opened.push(url.to_string());
-            return;
-        }
-        if let Err(e) = open::that_detached(url) {
-            self.state.status = Status::Error(format!("Could not open the link: {e}"));
-            cx.notify();
         }
     }
 
@@ -3699,6 +3691,7 @@ impl Render for MailView {
                 )
             })
             .children(self.render_link_warning(cx))
+            .children(self.render_unsubscribe_card(cx))
             .into_any_element()
     }
 }
@@ -8429,6 +8422,7 @@ mod tests {
     }
 
     mod actions;
+    mod autostart;
     mod calendar_address;
     mod columns;
     mod compose;
@@ -8439,6 +8433,7 @@ mod tests {
     mod safe_link;
     mod snooze;
     mod templates;
+    mod unsubscribe;
     mod web;
     mod web_pictures;
     mod window_place;
