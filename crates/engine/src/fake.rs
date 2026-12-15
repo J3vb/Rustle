@@ -286,6 +286,14 @@ impl FakeBackend {
         uid
     }
 
+    /// Make the server claim another size for a message (as RFC822.SIZE).
+    pub fn set_size(&self, path: &str, uid: u32, size: u32) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(m) = st.folders.get_mut(path).and_then(|f| f.messages.get_mut(&uid)) {
+            m.size = size;
+        }
+    }
+
     pub fn set_flags(&self, path: &str, uid: u32, flags: Flags) {
         let mut st = self.state.lock().unwrap();
         if let Some(m) = st.folders.get_mut(path).and_then(|f| f.messages.get_mut(&uid)) {

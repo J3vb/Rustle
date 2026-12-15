@@ -5935,6 +5935,7 @@ dependencies = [
  "chrono",
  "futures",
  "imagesize",
+ "psl",
  "reqwest",
  "rustle-accounts",
  "rustle-calendar",
@@ -5951,6 +5952,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
@@ -5980,6 +5982,10 @@ dependencies = [
  "tracing",
  "url",
 ]
+
+[[package]]
+name = "rustle-repo-rules"
+version = "0.1.0"
 
 [[package]]
 name = "rustle-storage"

@@ -10,6 +10,7 @@ default-members = [
     "crates/protocol",
     "crates/engine",
     "crates/cli",
+    "crates/repo-rules",
 ]
 
 [workspace.package]
@@ -48,6 +49,7 @@ markup5ever_rcdom = "0.40"
 oauth2 = "5"
 roxmltree = "0.21"
 rrule = "0.14"
+psl = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 imagesize = "0.15"
 open = "5"
@@ -75,7 +77,6 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt", "registry"] }
 url = "2"
-psl = "2"
 
 [profile.dev.package."*"]
 opt-level = 1

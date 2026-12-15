@@ -87,7 +87,8 @@ impl EventForm {
             Target::New { day, calendar, hour } => {
                 let values = match hour {
                     Some(hour) => FormValues::for_new_at(*day, *hour),
-                    None => FormValues::for_new(*day, now_in(&zone)),
+                    // The calendar's own today (tests set one), at the clock's time.
+                    None => FormValues::for_new(*day, today.and_time(now_in(&zone).time())),
                 };
                 (*calendar, None, false, values)
             }

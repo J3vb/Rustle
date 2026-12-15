@@ -1,5 +1,8 @@
 //! Plain data types shared by every Rustle crate. No I/O lives here.
 
+mod folder_label;
+pub use folder_label::folder_label;
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
