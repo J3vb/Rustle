@@ -1,7 +1,6 @@
 //! Save an attachment where the user picks, without keeping the store alive while the dialog is open.
 
 use gpui::Context;
-use gpui::prelude::*;
 use rustle_domain::{AttachmentInfo, MessageId};
 
 use super::MailView;
@@ -10,6 +9,10 @@ use crate::state::Status;
 impl MailView {
     /// Ask where to save an attachment, then write it there. The file is not opened.
     pub(super) fn save_attachment_as(&mut self, message: MessageId, att: AttachmentInfo, cx: &mut Context<Self>) {
+        if self.refuse_if_flagged(message, &att, cx) {
+            return;
+        }
+        let span = self.attachment_span("save_as", message, Some(att.index));
         let dir = crate::attachments::download_dir().unwrap_or_default();
         let name = crate::attachments::safe_file_name(&att.filename);
         let chosen = cx.prompt_for_new_path(&dir, Some(&name));
@@ -29,11 +32,14 @@ impl MailView {
                             return;
                         }
                     };
-                    cx.background_spawn(async move {
-                        crate::attachments::save_to(&store, message, att.index, &path)?;
-                        anyhow::Ok(path)
+                    // On a thread of its own: the virus check may be slow.
+                    crate::scan::on_own_thread(move || {
+                        let _span = span.entered();
+                        let checked = crate::attachments::save_to(&store, message, att.index, &att.filename, &path)?;
+                        anyhow::Ok((path, checked))
                     })
                     .await
+                    .unwrap_or_else(|| Err(anyhow::anyhow!("the save stopped")))
                 }
                 // The save window was closed without picking a place.
                 Ok(Ok(None)) | Err(_) => return,
@@ -41,7 +47,7 @@ impl MailView {
             };
             let _ = this.update(cx, |view, cx| {
                 view.state.status = match result {
-                    Ok(path) => Status::Ok(format!("Saved {}", path.display())),
+                    Ok((path, checked)) => Status::Ok(crate::scan::saved_status(&path, checked)),
                     Err(e) => {
                         tracing::warn!(error = %e, "could not save attachment");
                         Status::Error(format!("Attachment: {e}"))

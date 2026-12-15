@@ -9,7 +9,7 @@ use mail_parser::{Message, MessageParser, MessagePart, PartKind};
 use rustle_domain::{AttachmentInfo, BodyImage, BodyLine, MessageBody, OutgoingAttachment, Span};
 
 mod file;
-pub use file::{eml_as_text, shown_name};
+pub use file::{eml_as_text, every_file_part, shown_name};
 
 /// Wide enough that html2text never wraps: the reading pane wraps to its own width.
 const NO_WRAP: usize = 4000;
