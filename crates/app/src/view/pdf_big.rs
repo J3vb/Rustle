@@ -156,6 +156,8 @@ impl MailView {
         Some(
             div()
                 .id("pdf-big")
+                .role(gpui::Role::Dialog)
+                .aria_label("PDF preview")
                 .debug_selector(|| "pdf-big".into())
                 .key_context(KEYS)
                 .track_focus(&self.pdf_big_focus)

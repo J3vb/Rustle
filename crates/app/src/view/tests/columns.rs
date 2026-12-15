@@ -159,7 +159,15 @@ fn dragging_the_edge_of_a_name_column_changes_its_width(cx: &mut TestAppContext)
 fn in_a_narrow_list_the_subject_keeps_its_room(cx: &mut TestAppContext) {
     let (view, _rec, cx) = open_wide(cx);
     view.update(cx, |v, cx| {
-        v.layout.columns = ListColumns { from: true, to: true, size: true, date: true, from_w: 200., to_w: 200. };
+        v.layout.columns = ListColumns {
+            from: true,
+            to: true,
+            size: true,
+            date: true,
+            from_w: 200.,
+            to_w: 200.,
+            ..ListColumns::default()
+        };
         cx.notify();
     });
     cx.run_until_parked();
@@ -205,7 +213,15 @@ fn the_columns_grow_with_the_text_size(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_drag_in_a_list_too_narrow_for_the_names_keeps_the_chosen_widths(cx: &mut TestAppContext) {
     let (view, _rec, cx) = open_with(cx, store_with_mail());
-    let chosen = ListColumns { from: true, to: true, size: false, date: true, from_w: 200., to_w: 200. };
+    let chosen = ListColumns {
+        from: true,
+        to: true,
+        size: false,
+        date: true,
+        from_w: 200.,
+        to_w: 200.,
+        ..ListColumns::default()
+    };
     view.update(cx, |v, cx| {
         v.layout.columns = chosen.clone();
         cx.notify();
