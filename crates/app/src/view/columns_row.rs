@@ -1,6 +1,7 @@
 //! The row of column names above the mail list: From, Subject, Date and the ones the
-//! user switched on. The button at its left (or a right-click on the row) chooses the
-//! columns; the edge of a name column can be dragged to make it wider or narrower.
+//! user switched on. A column that holds one mark (flag, paperclip, read dot, Junk) has
+//! a picture for a name. The button at its left (or a right-click on the row) chooses
+//! the columns; the edge of a name column can be dragged to make it wider or narrower.
 
 use gpui::{Context, MouseButton, SharedString, Window, div, px};
 
@@ -8,13 +9,29 @@ use super::actions::tip_box;
 use super::*;
 use crate::columns::{GAP, LEAD};
 
-/// The tip of the button that chooses the columns. It lies on the mail list, never
-/// on the mail, so the window's own tooltip can show it.
-struct Tip(SharedString);
+/// The tip of the button that chooses the columns, or of a column that has a picture
+/// for a name. It lies on the mail list, never on the mail, so the window's own
+/// tooltip can show it.
+struct Tip {
+    says: &'static str,
+    name: &'static str,
+    font: SharedString,
+}
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        tip_box("Choose columns", "", self.0.clone()).debug_selector(|| "columns-tip".into())
+        let name = self.name;
+        tip_box(self.says, "", self.font.clone()).debug_selector(move || name.into())
+    }
+}
+
+/// The picture that stands for the name of a mark column.
+fn mark_name(column: Column) -> gpui::AnyElement {
+    match column {
+        Column::Flag => icon(Icon::Flag, 11., Theme::muted()).into_any_element(),
+        Column::Files => icon(Icon::Clip, 11., Theme::muted()).into_any_element(),
+        Column::Junk => icon(Icon::Spam, 11., Theme::muted()).into_any_element(),
+        _ => div().size(px(6.)).rounded_full().bg(Theme::muted()).into_any_element(),
     }
 }
 
@@ -25,16 +42,16 @@ impl MailView {
         tracing::info!(column = column.name(), shown = self.layout.columns.shows(column), "mail list column switched");
     }
 
+    pub(super) fn default_columns(&mut self) {
+        self.layout.columns = columns::ListColumns::default();
+        self.layout_dirty = true;
+        tracing::info!("mail list columns back to the default");
+    }
+
     /// Where a column starts, in window pixels.
     fn column_left(&self, column: Column) -> f32 {
-        let scale = self.text_scale();
-        let mut left = self.fitted.0 + HANDLE + (columns::ROW_PAD + LEAD) * scale + GAP;
-        if column == Column::To
-            && let Some(from) = self.list_fit.from
-        {
-            left += from + GAP;
-        }
-        left
+        let lead = (columns::ROW_PAD + LEAD) * self.text_scale();
+        self.fitted.0 + HANDLE + lead + self.list_fit.left_of(column)
     }
 
     /// The right edge of a name column is dragged to window x position `x`. In a list
@@ -88,23 +105,35 @@ impl MailView {
                     .cursor_pointer()
                     .hover(|s| s.bg(Theme::hover()))
                     .child(icon(Icon::Columns, 12., Theme::muted()))
-                    .tooltip(move |_, cx| {
+                    .tooltip({
                         let font = font.clone();
-                        cx.new(|_| Tip(font)).into()
+                        move |_, cx| {
+                            let font = font.clone();
+                            cx.new(|_| Tip { says: "Choose columns", name: "columns-tip", font }).into()
+                        }
                     })
                     .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
                         this.open_menu(ev.position(), MenuAbout::Columns, cx)
                     })),
             );
-        for column in [Column::From, Column::To] {
+        for column in columns::ALL {
+            if column == Column::Subject {
+                row = row.child(
+                    div()
+                        .debug_selector(|| "column-subject".into())
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(column.title()),
+                );
+                continue;
+            }
             let Some(width) = fit.width(column) else { continue };
             let name = column.name();
-            row = row.child(
-                div()
-                    .debug_selector(move || format!("column-{name}"))
+            let place = div().debug_selector(move || format!("column-{name}")).flex_none().w(px(width));
+            row = row.child(if column.is_name() {
+                place
                     .relative()
-                    .flex_none()
-                    .w(px(width))
                     .child(div().truncate().child(column.title()))
                     // The edge to drag sits in the gap after the column.
                     .child(
@@ -122,29 +151,24 @@ impl MailView {
                             .hover(|s| s.bg(Theme::selected()))
                             .child(div().w(px(1.)).h_full().bg(Theme::border()))
                             .on_drag(ResizeHandle::Column(column), |_, _, _, cx| cx.new(|_| DragGhost)),
-                    ),
-            );
-        }
-        row = row.child(
-            div()
-                .debug_selector(|| "column-subject".into())
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(Column::Subject.title()),
-        );
-        for column in [Column::Size, Column::Date] {
-            let Some(width) = fit.width(column) else { continue };
-            let name = column.name();
-            row = row.child(
-                div()
-                    .debug_selector(move || format!("column-{name}"))
+                    )
+                    .into_any_element()
+            } else if column.is_mark() {
+                let font = font.clone();
+                place
+                    .id(("column-mark", column as usize))
                     .flex()
-                    .flex_none()
-                    .justify_end()
-                    .w(px(width))
-                    .child(column.title()),
-            );
+                    .items_center()
+                    .justify_center()
+                    .child(mark_name(column))
+                    .tooltip(move |_, cx| {
+                        let font = font.clone();
+                        cx.new(|_| Tip { says: column.title(), name: "column-tip", font }).into()
+                    })
+                    .into_any_element()
+            } else {
+                place.flex().justify_end().child(column.title()).into_any_element()
+            });
         }
         row
     }

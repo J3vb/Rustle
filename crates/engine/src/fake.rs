@@ -17,6 +17,7 @@ use crate::calendar::DavSession;
 use rustle_protocol::contacts::RemoteContact;
 
 mod dav;
+mod line;
 
 #[derive(Debug, Clone)]
 struct FakeFolder {
@@ -32,6 +33,8 @@ struct FakeFolder {
 struct State {
     folders: BTreeMap<String, FakeFolder>,
     reject_login: bool,
+    /// Logging in gets no answer, as with the line down.
+    unreachable: bool,
     panic_on_connect: bool,
     connects: u32,
     fail_folder: Option<String>,
@@ -46,6 +49,10 @@ struct State {
     /// Sending takes this long.
     slow_send: Option<std::time::Duration>,
     slow_open: Option<std::time::Duration>,
+    /// Moves and deletes wait for a permit here before they act.
+    held_moves: Option<Arc<tokio::sync::Semaphore>>,
+    /// Runs once, right after the next list of a folder's mail is made.
+    after_uid_list: Option<Later>,
     /// A closed connection answers with a plain error, as a broken line can.
     quiet_death: bool,
     half_alive: bool,
@@ -136,6 +143,14 @@ struct FakeDav {
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
+
+struct Later(Hook);
+
+impl std::fmt::Debug for Later {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Later")
+    }
+}
 
 /// Clone it freely; clones share the same mailbox.
 #[derive(Clone, Default)]
@@ -412,15 +427,6 @@ impl FakeBackend {
         }
     }
 
-    pub fn reject_login(&self, reject: bool) {
-        self.state.lock().unwrap().reject_login = reject;
-    }
-
-    /// Make connecting crash, to test that a bug in sync can't leave an account stuck.
-    pub fn panic_on_connect(&self, panic: bool) {
-        self.state.lock().unwrap().panic_on_connect = panic;
-    }
-
     /// Make examining this folder fail, to test that one bad folder doesn't stop the rest.
     pub fn fail_folder(&self, path: Option<&str>) {
         self.state.lock().unwrap().fail_folder = path.map(str::to_string);
@@ -444,6 +450,19 @@ impl FakeBackend {
     /// Make opening a folder take a while, as on a real line: commands then overlap.
     pub fn slow_open(&self, takes: Option<std::time::Duration>) {
         self.state.lock().unwrap().slow_open = takes;
+    }
+
+    /// Moves and deletes wait until the test adds a permit to the returned gate, one each.
+    pub fn hold_moves(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        self.state.lock().unwrap().held_moves = Some(gate.clone());
+        gate
+    }
+
+    /// Run `f` once, right after the server made the next list of a folder's mail
+    /// (as if something happened while that answer was on its way).
+    pub fn after_next_uid_list(&self, f: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().after_uid_list = Some(Later(Box::new(f)));
     }
 
     /// Make sending take a while, like a big attachment on a slow line.
@@ -522,27 +541,9 @@ impl FakeBackend {
         (st.idles, st.idling)
     }
 
-    /// Simulate the server closing every open connection (idle timeout).
-    pub fn drop_connections(&self) {
-        self.state.lock().unwrap().generation += 1;
-    }
-
     /// The next folder delete gets through, but the connection is lost before the answer.
     pub fn lose_answer_of_next_folder_delete(&self) {
         self.state.lock().unwrap().lose_delete_answer = true;
-    }
-
-    /// The next `times` tries to open this folder lose the connection.
-    pub fn lose_connection_on(&self, path: &str, times: u32) {
-        self.state.lock().unwrap().lose_on.push((path.to_string(), times));
-    }
-
-    /// The sessions open now go stale: they still answer "are you there", and say BAD
-    /// to opening a folder. New logins work.
-    pub fn sessions_go_stale(&self) {
-        let mut st = self.state.lock().unwrap();
-        st.generation += 1;
-        st.half_alive = true;
     }
 
     /// Make "which flags changed since" take this long.
@@ -550,30 +551,9 @@ impl FakeBackend {
         self.state.lock().unwrap().slow_changed_since = takes;
     }
 
-    /// Like [`Self::drop_connections`], but what fails does not say the connection is gone.
-    pub fn drop_connections_quietly(&self) {
-        let mut st = self.state.lock().unwrap();
-        st.generation += 1;
-        st.quiet_death = true;
-    }
-
-    /// Connections that were opened and not closed or dropped yet.
-    pub fn open_connections(&self) -> u32 {
-        self.state.lock().unwrap().open_connections
-    }
-
-    /// How often a connection was asked "are you there". Taking the number sets it to zero.
-    pub fn take_alive_asks(&self) -> u32 {
-        std::mem::take(&mut self.state.lock().unwrap().alive_asks)
-    }
-
     /// Every folder a sync looked at, in order. Taking it clears the list.
     pub fn take_examined(&self) -> Vec<String> {
         std::mem::take(&mut self.state.lock().unwrap().examined)
-    }
-
-    pub fn connect_count(&self) -> u32 {
-        self.state.lock().unwrap().connects
     }
 
     /// A small realistic mailbox for the demo mode.
@@ -677,6 +657,9 @@ impl MailBackend for FakeBackend {
         if st.reject_login {
             return Err(EngineError::Auth("fake server rejected login".into()));
         }
+        if st.unreachable {
+            return Err(EngineError::Lost("simulated: no route to the server".into()));
+        }
         st.open_connections += 1;
         Ok(Box::new(FakeSession { state: self.state.clone(), selected: None, generation: st.generation }))
     }
@@ -734,6 +717,13 @@ impl MailBackend for FakeBackend {
 }
 
 impl FakeSession {
+    async fn wait_if_held(&self) {
+        let gate = self.state.lock().unwrap().held_moves.clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.expect("the gate is never closed").forget();
+        }
+    }
+
     fn with_selected<T>(&self, f: impl FnOnce(&FakeFolder) -> T) -> Result<T, EngineError> {
         let st = self.state.lock().unwrap();
         let path = self.selected.as_ref().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
@@ -820,7 +810,12 @@ impl MailSession for FakeSession {
 
     async fn all_uids(&mut self) -> Result<Vec<u32>, EngineError> {
         self.state.lock().unwrap().uid_lists += 1;
-        self.with_selected(|f| f.messages.keys().copied().collect())
+        let uids = self.with_selected(|f| f.messages.keys().copied().collect());
+        let later = self.state.lock().unwrap().after_uid_list.take();
+        if let Some(Later(f)) = later {
+            f();
+        }
+        uids
     }
 
     async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, EngineError> {
@@ -948,6 +943,7 @@ impl MailSession for FakeSession {
     }
 
     async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), EngineError> {
+        self.wait_if_held().await;
         let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {
@@ -978,6 +974,7 @@ impl MailSession for FakeSession {
     }
 
     async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), EngineError> {
+        self.wait_if_held().await;
         let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {

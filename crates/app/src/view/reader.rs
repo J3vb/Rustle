@@ -306,7 +306,14 @@ impl MailView {
             Status::Error(text) => Some(text.clone()),
             _ => None,
         };
+        let name: SharedString = match self.state.selected().map(|m| m.subject.trim()) {
+            Some(subject) if !subject.is_empty() => subject.to_string().into(),
+            _ => "Mail".into(),
+        };
         let main = div()
+            .id("reader")
+            .role(gpui::Role::Document)
+            .aria_label(name)
             .key_context(self.key_context())
             .on_action(cx.listener(Self::answer_delete_yes))
             .on_action(cx.listener(Self::answer_delete_no))

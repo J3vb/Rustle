@@ -9,6 +9,7 @@ pub mod calendar;
 pub mod contacts;
 pub mod fake;
 pub mod images;
+pub mod leaving;
 pub mod outbox;
 mod runtime;
 pub mod search;
@@ -19,9 +20,12 @@ pub mod unsubscribe;
 pub mod update;
 pub mod watch;
 
-pub use actions::{BulkFlagReport, FlagChange, FolderEdit, MAX_ATTACHMENTS, SessionPool};
+pub use actions::{
+    BulkFlagReport, FlagChange, FolderEdit, MAX_ATTACHMENTS, SessionPool, StartedBulkFlags, StartedFlags,
+};
 pub use backend::{ImapBackend, MailBackend, MailSession};
 pub use calendar::EventDraft;
+pub use leaving::Leaving;
 pub use outbox::OutboxOptions;
 pub use runtime::{Command, Engine, EngineConfig, EngineHandle, Event, Kept};
 pub use sync::{OlderReport, SyncOptions, SyncReport, load_older, sync_account};
@@ -76,6 +80,21 @@ impl EngineError {
     /// server is not this.
     pub fn connection_lost(&self) -> bool {
         matches!(self, EngineError::Lost(_))
+    }
+
+    /// The same kind of error, for a second step that ends because of the first.
+    pub(crate) fn clone_reason(&self) -> Self {
+        match self {
+            EngineError::Auth(t) => EngineError::Auth(t.clone()),
+            EngineError::Server(t) => EngineError::Server(t.clone()),
+            EngineError::Lost(t) => EngineError::Lost(t.clone()),
+            EngineError::NotUnderstood(t) => EngineError::NotUnderstood(t.clone()),
+            EngineError::Invalid(t) => EngineError::Invalid(t.clone()),
+            // These cannot be copied: the same words, as a sign-in problem where that is
+            // what it is, so whoever asks for a new sign-in sees every copy.
+            other if other.needs_sign_in() => EngineError::Auth(other.to_string()),
+            other => EngineError::Invalid(other.to_string()),
+        }
     }
 
     pub fn is_auth(&self) -> bool {
