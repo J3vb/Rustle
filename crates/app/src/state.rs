@@ -11,6 +11,7 @@ use crate::sidebar::{Collapsed, Order, arrange};
 
 mod all_inboxes;
 mod notice;
+mod outbox;
 mod own_replies;
 mod snooze;
 mod unsubscribe;
@@ -1750,9 +1751,7 @@ impl MailState {
             Event::MessageSent { saved_copy, .. } => {
                 self.status = Status::Ok(if *saved_copy { "Sent, copy saved in Sent".into() } else { "Sent".into() });
             }
-            Event::SendQueued { .. } => {
-                self.status = Status::Ok("Sending…".into());
-            }
+            Event::SendQueued { id, .. } => self.status = Status::Ok(self.queued_text(*id)),
             Event::OutboxChanged => {}
             Event::SendFailed { error, kept, .. } => {
                 use rustle_engine::Kept;
