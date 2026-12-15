@@ -23,9 +23,23 @@ async fn bodies_cached_before_search_get_indexed() {
     s.sync().await;
     let m = s.first_inbox_message();
     s.store.save_body(m.id, b"Subject: Old\r\n\r\nremember the zebra\r\n").unwrap();
-    assert_eq!(rustle_engine::search::index_pending(&s.store).unwrap(), 1);
+    assert_eq!(rustle_engine::search::index_pending(&s.store, &Default::default()).unwrap(), 1);
     assert_eq!(s.store.search("zebra", 10).unwrap().len(), 1);
-    assert_eq!(rustle_engine::search::index_pending(&s.store).unwrap(), 0, "only once");
+    assert_eq!(rustle_engine::search::index_pending(&s.store, &Default::default()).unwrap(), 0, "only once");
+}
+
+/// Review finding (lock when away): indexing kept the database (and its key) open after the
+/// engine stopped. Once stopping is set it indexes nothing more.
+#[tokio::test]
+async fn indexing_stops_when_the_engine_closes() {
+    let s = setup();
+    s.server.deliver("INBOX", "Old", "x@y.be", 1);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    s.store.save_body(m.id, b"Subject: Old\r\n\r\nremember the zebra\r\n").unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    assert_eq!(rustle_engine::search::index_pending(&s.store, &stop).unwrap(), 0);
+    assert_eq!(s.store.unindexed_bodies(10).unwrap().len(), 1, "left for the next start");
 }
 
 #[test]

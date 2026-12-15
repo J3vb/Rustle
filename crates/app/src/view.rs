@@ -45,6 +45,7 @@ use crate::theme::{Theme, scaled};
 
 mod account_edits;
 mod actions;
+mod away;
 mod columns_row;
 mod compose_window;
 mod delete;
@@ -54,7 +55,9 @@ mod mail_file;
 mod message_row;
 mod outbox;
 mod pdf_big;
+mod quick_filter;
 mod reader;
+mod save_as;
 pub use reader::{quit_from_anywhere, set_main_window};
 mod reminders;
 mod safe_link;
@@ -66,6 +69,7 @@ mod web;
 mod window_place;
 mod zoom;
 
+pub use away::Locked;
 use message_row::{MEMBER_STEP, message_row};
 pub use web::WebMaker;
 
@@ -235,6 +239,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("escape", CloseMenu, letters),
         KeyBinding::new("ctrl-c", CopyText, letters),
         KeyBinding::new("ctrl-e", FocusSearch, ctx),
+        KeyBinding::new("ctrl-shift-k", quick_filter::FocusQuickFilter, ctx),
         KeyBinding::new("/", FocusSearch, letters),
         KeyBinding::new("escape", ClearSearch, Some("SearchBox")),
         KeyBinding::new("enter", SearchToList, Some("SearchBox")),
@@ -437,6 +442,9 @@ pub struct MailView {
     pdf_big_focus: FocusHandle,
     search: Entity<TextInput>,
     _search_sub: Subscription,
+    /// The words box of the quick filter bar.
+    quick_text: Entity<TextInput>,
+    _quick_sub: Subscription,
     _quit_sub: Subscription,
     /// Quit was asked for while a web view was still being made: the app stops right after.
     quit_wanted: bool,
@@ -482,6 +490,8 @@ pub struct MailView {
     _folder_dialog_sub: Option<Subscription>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
+    /// Lock when away (main window only).
+    away: away::AwayWatch,
     password_dialog: Option<Entity<PasswordDialog>>,
     _password_dialog_sub: Option<Subscription>,
     /// The newest mail of each "new mail" notice still worth a click, by the notice's tag.
@@ -496,6 +506,8 @@ pub struct MailView {
     pub fixed_now: Option<chrono::NaiveDateTime>,
     /// The invitation card of the open mail, read once per mail.
     invite_shown: RefCell<Option<(MessageId, Option<invite::InviteShown>)>>,
+    /// An answer waiting for "Send anyway": the mail is not from the organizer.
+    invite_confirm: Option<(MessageId, rustle_calendar::Answer)>,
     /// This is a window for one mail (opened with a double-click), not the main window.
     reader: bool,
     /// The one-mail windows that are open. The main window passes engine events on to them.
@@ -512,6 +524,8 @@ pub struct MailView {
     held_delete: Option<delete::HeldDelete>,
     /// The mail the web view shows in this frame (the reading pane then draws no text for it).
     web_shows: Option<MessageId>,
+    /// The dark version of the page last shown, made once: (mail, page it came from, dark page).
+    dark_page: Option<(MessageId, std::sync::Arc<str>, std::sync::Arc<str>)>,
     /// The look the user picked on the open mail itself; it counts for that mail only.
     look_choice: Option<(MessageId, crate::settings::MailLook)>,
 }
@@ -537,9 +551,12 @@ impl MailView {
     ) -> Self {
         if only.is_none() {
             Self::start_background_work(&engine, cx);
+        } else {
+            Self::follow_main_lock(cx);
         }
         let layout = layout_file.0.as_deref().map(Layout::load).unwrap_or_default();
         let search = cx.new(|cx| TextInput::new("Search all mail   Ctrl E", 0, cx));
+        let (quick_text, quick_sub) = quick_filter::text_box(cx);
         let search_sub = cx.subscribe(&search, |this: &mut Self, input, _: &Changed, cx| {
             let query = input.read(cx).text().to_string();
             this.move_menu = false;
@@ -621,6 +638,8 @@ impl MailView {
             pdf_big_focus: cx.focus_handle(),
             search,
             _search_sub: search_sub,
+            quick_text,
+            _quick_sub: quick_sub,
             _quit_sub: quit_sub,
             quit_wanted: false,
             web_window: None,
@@ -652,6 +671,7 @@ impl MailView {
             unsubscribe_ask: None,
             _folder_dialog_sub: None,
             security: None,
+            away: Default::default(),
             password_dialog: None,
             _password_dialog_sub: None,
             noticed: HashMap::new(),
@@ -660,6 +680,7 @@ impl MailView {
             reminder_checks: 0,
             fixed_now: None,
             invite_shown: RefCell::new(None),
+            invite_confirm: None,
             reader: only.is_some(),
             readers: Vec::new(),
             text_windows: Vec::new(),
@@ -669,6 +690,7 @@ impl MailView {
             web: web::Web::default(),
             held_delete: None,
             web_shows: None,
+            dark_page: None,
             look_choice: None,
         }
     }
@@ -1004,6 +1026,7 @@ impl MailView {
         let cmds = self.state.set_ask_before_web_pictures(self.settings.ask_before_web_pictures);
         self.send_all(cmds);
         self.state.set_conversations(self.settings.conversations);
+        self.state.set_list_order(self.settings.list_order);
         let (mode, week_numbers) = (self.settings.calendar_mode, self.settings.calendar_week_numbers);
         self.calendar.update(cx, |c, cx| {
             c.use_mode(mode, cx);
@@ -1023,7 +1046,8 @@ impl MailView {
         self.move_menu = false;
         let (settings, fonts) = (self.settings.clone(), crate::settings_view::fonts_to_offer(cx));
         let trusted = self.state.store().picture_sender_count().unwrap_or(0);
-        let lock = self.security.as_ref().map(Security::password_set);
+        // A slot that cannot be read right now: show what the lock watch last knew.
+        let lock = self.security.as_ref().map(|s| s.password_known().unwrap_or(self.away.away.password_set));
         // Not in the demo: that would make Windows start the demo.
         let autostart = self.security.as_ref().and_then(|_| crate::autostart::current());
         let own_folder_order = !self.state.order.folders.is_empty();
@@ -1049,6 +1073,10 @@ impl MailView {
             SettingsEvent::Password(ask) => {
                 this.close_settings(cx);
                 this.ask_password(*ask, cx);
+            }
+            SettingsEvent::LockNow => {
+                this.close_settings(cx);
+                this.lock_now(crate::away::Why::Asked, cx);
             }
             SettingsEvent::Close => this.close_settings(cx),
         }));
@@ -1084,6 +1112,7 @@ impl MailView {
         let cmds = self.state.set_ask_before_web_pictures(new.ask_before_web_pictures);
         self.send_all(cmds);
         self.state.set_conversations(new.conversations);
+        self.state.set_list_order(new.list_order);
         self.settings_file.save(&new);
         let reminders_on = new.calendar_reminders && !self.settings.calendar_reminders;
         let week_numbers = new.calendar_week_numbers;
@@ -1202,7 +1231,7 @@ impl MailView {
 
     /// Sender, subject and event titles stay out of notices (see `NoticeDetails`).
     fn hide_notice_details(&self) -> bool {
-        let password_set = self.security.as_ref().is_some_and(Security::password_set);
+        let password_set = self.security.as_ref().is_some_and(Security::may_have_password);
         self.settings.notice_details.hide(password_set)
     }
 
@@ -1217,6 +1246,7 @@ impl MailView {
         if !self.search.read(cx).text().is_empty() {
             self.search.update(cx, |input, cx| input.set_text("", cx));
         }
+        self.clear_quick_filter_for(cx);
         self.state.reload();
         if self.state.show_message(mail.folder, mail.message) {
             let ix = self.state.selected_message;
@@ -1516,8 +1546,9 @@ impl MailView {
         })
     }
 
-    pub fn use_security(&mut self, security: Option<Security>) {
+    pub fn use_security(&mut self, security: Option<Security>, cx: &mut Context<Self>) {
         self.security = security;
+        self.watch_away(cx);
     }
 
     fn ask_password(&mut self, ask: PasswordAsk, cx: &mut Context<Self>) {
@@ -1529,6 +1560,7 @@ impl MailView {
         self._password_dialog_sub = Some(cx.subscribe(&dialog, |this: &mut Self, _, ev: &PasswordDialogEvent, cx| {
             if let PasswordDialogEvent::Done(line) = ev {
                 this.state.status = Status::Ok((*line).into());
+                this.password_changed();
             }
             this.password_dialog = None;
             this._password_dialog_sub = None;
@@ -1926,39 +1958,6 @@ impl MailView {
         .detach();
     }
 
-    /// Ask where to save an attachment, then write it there. The file is not opened.
-    fn save_attachment_as(&mut self, message: MessageId, att: AttachmentInfo, cx: &mut Context<Self>) {
-        let dir = crate::attachments::download_dir().unwrap_or_default();
-        let name = crate::attachments::safe_file_name(&att.filename);
-        let chosen = cx.prompt_for_new_path(&dir, Some(&name));
-        let store = self.state.store().clone();
-        cx.spawn(async move |this, cx| {
-            let result = match chosen.await {
-                Ok(Ok(Some(path))) => {
-                    cx.background_spawn(async move {
-                        crate::attachments::save_to(&store, message, att.index, &path)?;
-                        anyhow::Ok(path)
-                    })
-                    .await
-                }
-                // The save window was closed without picking a place.
-                Ok(Ok(None)) | Err(_) => return,
-                Ok(Err(e)) => Err(e),
-            };
-            let _ = this.update(cx, |view, cx| {
-                view.state.status = match result {
-                    Ok(path) => Status::Ok(format!("Saved {}", path.display())),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "could not save attachment");
-                        Status::Error(format!("Attachment: {e}"))
-                    }
-                };
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
         let ix = self.state.move_selection(1);
         self.after_selection(ix, cx);
@@ -2251,19 +2250,9 @@ impl MailView {
             .w(px(self.fitted.1))
             .h_full()
             .child(header)
+            .children(self.render_quick_filter(cx))
             .child(self.render_columns_row(cx))
-            .when(rows == 0, |d| {
-                d.child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_sm()
-                        .text_color(Theme::muted())
-                        .child(if self.state.search.is_some() { "Nothing found" } else { "No messages" }),
-                )
-            })
+            .children((rows == 0).then(|| self.render_empty_list()))
             .when(rows > 0, |d| {
                 d.child(
                     uniform_list(
@@ -3580,7 +3569,14 @@ impl Render for MailView {
         self.list_fit = self.layout.columns.fit(self.fitted.1, self.text_scale());
         self.fit_actions(window);
         if self.reader {
-            return self.render_reader(window, cx);
+            // Mouse moves here count as "here" for the main window's lock, like in the main window.
+            return div()
+                .size_full()
+                .on_mouse_move(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+                .on_scroll(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+                .on_any_mouse_down(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+                .child(self.render_reader(window, cx))
+                .into_any_element();
         }
         let unread = self.state.total_unread();
         if self.title_unread != Some(unread) {
@@ -3592,6 +3588,9 @@ impl Render for MailView {
             .on_action(cx.listener(Self::answer_delete_yes))
             .on_action(cx.listener(Self::answer_delete_no))
             .track_focus(&self.focus)
+            .on_mouse_move(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+            .on_scroll(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
+            .on_any_mouse_down(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
             .on_action(cx.listener(Self::sync_all))
             .on_action(cx.listener(Self::toggle_activity))
             .on_action(cx.listener(Self::open_settings))
@@ -3626,6 +3625,7 @@ impl Render for MailView {
             .on_action(cx.listener(Self::close_menu))
             .on_action(cx.listener(Self::copy_text))
             .on_action(cx.listener(Self::focus_search))
+            .on_action(cx.listener(Self::focus_quick_filter))
             .on_action(cx.listener(Self::show_mail))
             .on_action(cx.listener(Self::show_calendar))
             .on_action(cx.listener(Self::show_contacts))
@@ -3775,6 +3775,11 @@ mod tests {
     }
 
     fn store_with_mail() -> Store {
+        store_with_mail_from("anna@example.be")
+    }
+
+    /// The usual test mail, sent by `sender`.
+    fn store_with_mail_from(sender: &str) -> Store {
         let store = Store::open_in_memory().unwrap();
         let acc = store.insert_account(&preset(Provider::Telenet, "me@telenet.be", "Me")).unwrap();
         let inbox = store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
@@ -3783,7 +3788,7 @@ mod tests {
             .map(|uid| MessageHeaders {
                 uid,
                 subject: format!("Subject {uid}"),
-                from: Some(Address { name: Some("Anna".into()), email: "anna@example.be".into() }),
+                from: Some(Address { name: Some("Anna".into()), email: sender.into() }),
                 to: vec![Address { name: None, email: "me@telenet.be".into() }],
                 date: 1_797_000_000 + uid as i64,
                 flags: Flags { seen: uid % 2 == 0, ..Default::default() },
@@ -4331,11 +4336,16 @@ mod tests {
 
     const MEETING: &str = "meet-1@example.org";
 
+    /// Mail sent by Ann, the organizer of the test meeting.
+    fn store_with_invites() -> Store {
+        store_with_mail_from("ann@example.org")
+    }
+
     /// Review: "Meeting invites: the .ics in a mail is only an attachment."
     #[gpui::test]
     fn an_invitation_in_a_mail_shows_a_card_and_accept_sends_the_answer(cx: &mut TestAppContext) {
         use rustle_calendar::Answer;
-        let store = store_with_mail();
+        let store = store_with_invites();
         let account = store.list_accounts().unwrap()[0].id;
         let (view, rec, cx) = open_with(cx, store.clone());
         let id = open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
@@ -4413,7 +4423,7 @@ mod tests {
 
     #[gpui::test]
     fn a_changed_meeting_asks_again_and_cancelled_or_answer_mails_have_no_buttons(cx: &mut TestAppContext) {
-        let store = store_with_mail();
+        let store = store_with_invites();
         let account = store.list_accounts().unwrap()[0].id;
         store.set_invite_answer(account, MEETING, 1, "accepted", 100).unwrap();
         let (view, _rec, cx) = open_with(cx, store.clone());
@@ -4452,7 +4462,7 @@ mod tests {
 
     #[gpui::test]
     fn a_meeting_that_is_in_the_calendar_can_be_shown_from_the_mail(cx: &mut TestAppContext) {
-        let store = store_with_mail();
+        let store = store_with_invites();
         let account = store.list_accounts().unwrap()[0].id;
         let (view, rec, cx) = open_with(cx, store.clone());
         open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
@@ -8453,14 +8463,17 @@ mod tests {
     mod accounts;
     mod actions;
     mod autostart;
+    mod away;
     mod calendar_address;
     mod columns;
     mod compose;
     mod compose_window;
     mod delete;
+    mod invite_sender;
     mod mail_file;
     mod notice_privacy;
     mod pdf;
+    mod quick_filter;
     mod quick_keys;
     mod safe_link;
     mod server_drafts;

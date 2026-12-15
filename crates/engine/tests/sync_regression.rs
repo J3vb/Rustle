@@ -14,6 +14,9 @@ use rustle_storage::Store;
 mod flags;
 #[path = "sync_regression/pool.rs"]
 mod pool;
+mod slow_servers;
+#[path = "sync_regression/stopping.rs"]
+mod stopping;
 
 struct Setup {
     store: Store,

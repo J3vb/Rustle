@@ -1,0 +1,401 @@
+//! Lock when away (see `view/away.rs` and `crate::away`).
+
+use std::time::{Duration, Instant};
+
+use rustle_storage::{KeySlot, MemorySlot, Vault};
+
+use super::*;
+use crate::away::{CHECK_EVERY, Why};
+use crate::lock::Security;
+use crate::view::Locked;
+
+/// A key with an unlock password set (made up each run), as the app has after unlocking.
+fn security_with_password() -> Security {
+    let slot: Arc<dyn KeySlot> = Arc::new(MemorySlot::default());
+    let key = Vault::new(&*slot).open_without_password().unwrap().unwrap();
+    let password = format!("{:?}", Instant::now()) + "-made-up";
+    Vault::new(&*slot).set_password(&key, &password).unwrap();
+    Security { slot, key }
+}
+
+fn security_without_password() -> Security {
+    let slot: Arc<dyn KeySlot> = Arc::new(MemorySlot::default());
+    let key = Vault::new(&*slot).open_without_password().unwrap().unwrap();
+    Security { slot, key }
+}
+
+/// Every lock the main window asks for.
+fn locks(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Rc<RefCell<Vec<Why>>> {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let into = seen.clone();
+    cx.update(|_, cx| cx.subscribe(view, move |_, locked: &Locked, _| into.borrow_mut().push(locked.why)).detach());
+    seen
+}
+
+#[gpui::test]
+fn lock_now_keeps_the_draft_closes_the_mail_windows_and_lets_go_of_the_view(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail_and_trash());
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
+    let locked = locks(&view, cx);
+
+    // A mail in its own window, and a mail being written.
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    view.read_with(cx, |v, _| v.state.store().save_body(first, RAW_WITH_ATTACHMENT).unwrap());
+    double_click(cx, "message-0");
+    assert_eq!(cx.windows().len(), 2);
+    let drafts_before = view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap().len());
+    cx.simulate_keystrokes("ctrl-n");
+    assert!(compose_of(&view, cx).is_some());
+    cx.simulate_input("someone@example.net");
+    cx.run_until_parked();
+
+    // Settings > Lock now.
+    cx.simulate_keystrokes("ctrl-,");
+    cx.run_until_parked();
+    pick(cx, "lock-now");
+    cx.run_until_parked();
+
+    assert_eq!(*locked.borrow(), vec![Why::Asked]);
+    let drafts = view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap().len());
+    assert_eq!(drafts, drafts_before + 1, "what was being written is kept as a draft");
+    assert!(view.read_with(cx, |v, _| v.reader_windows().is_empty()));
+    assert_eq!(cx.windows().len(), 1, "the one-mail window is closed");
+
+    // A second lock (a later timer tick) does nothing.
+    view.update(cx, |v, cx| v.lock_now(Why::Idle, cx));
+    cx.run_until_parked();
+    assert_eq!(locked.borrow().len(), 1);
+
+    // main.rs then closes the window. Nothing may keep the view (and its store and key) alive.
+    let weak = view.downgrade();
+    drop(view);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(weak.upgrade().is_none(), "the mail view, with the store and the key, is gone");
+}
+
+#[gpui::test]
+fn locks_after_the_idle_time(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.settings.lock_after_minutes = 5;
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
+    let locked = locks(&view, cx);
+
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+    assert!(locked.borrow().is_empty(), "just used");
+
+    view.update(cx, |v, _| v.away.away.last_key = Instant::now() - Duration::from_secs(5 * 60 + 1));
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+    assert_eq!(*locked.borrow(), vec![Why::Idle]);
+}
+
+/// Without an unlock password the key opens by itself: there is nothing to lock with.
+#[gpui::test]
+fn without_a_password_nothing_locks_and_settings_does_not_offer_it(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.settings.lock_after_minutes = 5;
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_without_password()), cx);
+        v.away.away.last_key = Instant::now() - Duration::from_secs(3600);
+    });
+    let locked = locks(&view, cx);
+    cx.executor().advance_clock(CHECK_EVERY * 3);
+    cx.run_until_parked();
+    view.update(cx, |v, cx| v.lock_now(Why::Asked, cx));
+    cx.run_until_parked();
+    assert!(locked.borrow().is_empty());
+
+    cx.simulate_keystrokes("ctrl-,");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("password-set").is_some());
+    assert!(cx.debug_bounds("lock-now").is_none());
+    assert!(cx.debug_bounds("lock-after-15").is_none());
+}
+
+/// An open folder dialog (like a calendar event form) cannot be kept; the lock still goes on, and says so.
+#[gpui::test]
+fn a_lock_says_what_it_could_not_keep(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let into = seen.clone();
+    cx.update(|_, cx| cx.subscribe(&view, move |_, l: &Locked, _| into.borrow_mut().push(l.clone())).detach());
+    view.update(cx, |v, cx| {
+        let account = v.state.accounts[0].account.id;
+        v.ask_folder(crate::folder_dialog::FolderAsk::New { account, parent: None }, cx);
+        v.lock_now(Why::WindowsLocked, cx);
+    });
+    cx.run_until_parked();
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].why, Why::WindowsLocked);
+    assert!(seen[0].not_kept.as_deref().unwrap().contains("folder name"));
+}
+
+/// Setting a password in Settings turns locking on at once, without a restart.
+#[gpui::test]
+fn a_password_set_later_turns_locking_on(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    let security = security_without_password();
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security.clone()), cx);
+    });
+    let password = format!("{:?}", Instant::now()) + "-made-up";
+    Vault::new(&*security.slot).set_password(&security.key, &password).unwrap();
+    view.update(cx, |v, _| v.password_changed());
+    let locked = locks(&view, cx);
+    view.update(cx, |v, cx| v.lock_now(Why::Asked, cx));
+    cx.run_until_parked();
+    assert_eq!(*locked.borrow(), vec![Why::Asked]);
+}
+
+/// The settings row: how long, Windows lock and sleep, and Lock now.
+#[gpui::test]
+fn settings_change_the_lock_time_and_the_windows_switch(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
+    cx.simulate_keystrokes("ctrl-,");
+    cx.run_until_parked();
+    pick(cx, "lock-after-60");
+    pick(cx, "lock-with-windows");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.settings.lock_after_minutes, 60);
+        assert!(!v.settings.lock_with_windows);
+    });
+}
+
+/// Review finding: a lock while a mail was being handed to the engine lost it. The lock now
+/// waits for that. (After `SEND_WAIT` it locks anyway and keeps the mail in Drafts too.)
+#[gpui::test]
+fn a_lock_waits_for_a_mail_being_sent(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.settings.lock_after_minutes = 5;
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
+    let away_for_long = |v: &mut MailView| v.away.away.last_key = Instant::now() - Duration::from_secs(3600);
+    let locked = locks(&view, cx);
+    cx.simulate_keystrokes("ctrl-n");
+    let compose = compose_of(&view, cx).unwrap();
+    compose.update(cx, |c, _| c.busy = true);
+
+    view.update(cx, |v, cx| {
+        away_for_long(v);
+        v.lock_now(Why::Idle, cx);
+    });
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+    assert!(locked.borrow().is_empty(), "waits while the mail is being sent");
+
+    compose.update(cx, |c, _| c.busy = false);
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+    assert_eq!(*locked.borrow(), vec![Why::Idle], "locks on the next check");
+}
+
+/// Review finding: where Windows cannot say how long the user was away, only key presses
+/// counted, so reading with the mouse alone locked Rustle.
+#[gpui::test]
+fn the_mouse_counts_as_being_here(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.settings.lock_after_minutes = 5;
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+        v.away.away.last_key = Instant::now() - Duration::from_secs(3600);
+    });
+    let locked = locks(&view, cx);
+    let at = center(cx, "message-0");
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+    assert!(locked.borrow().is_empty());
+}
+
+/// Review finding: a one-mail window still opening when the lock came was not in the list to
+/// close, and stayed on screen with the mail. Every one-mail window now follows the lock itself.
+#[gpui::test]
+fn a_mail_window_the_lock_missed_closes_itself(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail_and_trash());
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    view.read_with(cx, |v, _| v.state.store().save_body(first, RAW_WITH_ATTACHMENT).unwrap());
+    double_click(cx, "message-0");
+    assert_eq!(cx.windows().len(), 2);
+    // As if the window opened just after the lock took the list.
+    view.update(cx, |v, _| {
+        v.readers.clear();
+        v.away.away.locking = true;
+    });
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1, "the one-mail window closed itself");
+
+    // A window that opens after the lock closes at once, without waiting for a check.
+    let main = view.downgrade();
+    let (store, engine, logs, settings) = view
+        .read_with(cx, |v, _| (v.state.store().clone(), v.engine.commands_only(), v.logs.clone(), v.settings.clone()));
+    cx.update(|_, cx| {
+        cx.open_window(Default::default(), move |_, cx| {
+            cx.new(|cx| MailView::reader(store, engine, logs, first, settings, main, cx))
+        })
+        .detach();
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1, "closed before the next check");
+}
+
+/// Review finding: a reply being sent from a one-mail window did not hold the lock back.
+#[gpui::test]
+fn a_lock_waits_for_a_reply_being_sent_from_a_mail_window(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail_and_trash());
+    view.update(cx, |v, cx| {
+        v.settings.lock_after_minutes = 5;
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
+    let locked = locks(&view, cx);
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    view.read_with(cx, |v, _| v.state.store().save_body(first, RAW_WITH_ATTACHMENT).unwrap());
+    double_click(cx, "message-0");
+    let (_, reader, mut own) = own_windows(&view, cx).remove(0);
+    own.simulate_keystrokes("ctrl-r");
+    let compose = reader.read_with(&own, |r, _| r.compose.clone()).expect("a reply");
+    compose.update(&mut own, |c, _| c.busy = true);
+
+    view.update(cx, |v, cx| {
+        v.away.away.last_key = Instant::now() - Duration::from_secs(3600);
+        v.lock_now(Why::Idle, cx);
+    });
+    cx.run_until_parked();
+    assert!(locked.borrow().is_empty(), "waits for the reply being sent");
+
+    compose.update(&mut own, |c, _| c.busy = false);
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+    assert_eq!(*locked.borrow(), vec![Why::Idle]);
+}
+
+/// Review finding: after the wait, a mail still being sent was neither kept nor mentioned.
+/// It is now kept in Drafts too, and the unlock screen says so.
+#[gpui::test]
+fn a_mail_still_sending_after_the_wait_is_kept_and_mentioned(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let into = seen.clone();
+    cx.update(|_, cx| cx.subscribe(&view, move |_, l: &Locked, _| into.borrow_mut().push(l.clone())).detach());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("someone@example.net");
+    let compose = compose_of(&view, cx).unwrap();
+    compose.update(cx, |c, _| c.busy = true);
+    let drafts_before = view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap().len());
+
+    view.update(cx, |v, cx| {
+        v.away.waiting = Some((Why::Slept, Instant::now() - crate::view::away::SEND_WAIT));
+        v.lock_now(Why::Slept, cx);
+    });
+    cx.run_until_parked();
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].not_kept.as_deref().unwrap().contains("Drafts"));
+    let drafts = view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap().len());
+    assert_eq!(drafts, drafts_before + 1);
+}
+
+/// Review finding: an idle lock that waited for a send still fired after the user came back.
+#[gpui::test]
+fn a_waiting_idle_lock_is_dropped_when_the_user_is_back(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.settings.lock_after_minutes = 5;
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+        v.away.waiting = Some((Why::Idle, Instant::now()));
+    });
+    let locked = locks(&view, cx);
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+    assert!(locked.borrow().is_empty());
+    assert!(view.read_with(cx, |v, _| v.away.waiting.is_none()));
+}
+
+/// Review finding: Lock now waited up to 30 seconds for a mail being sent, with the mail on
+/// screen. It locks at once now (security first) and keeps that mail in Drafts too.
+#[gpui::test]
+fn lock_now_does_not_wait_for_a_mail_being_sent(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
+    let locked = locks(&view, cx);
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("someone@example.net");
+    let compose = compose_of(&view, cx).unwrap();
+    compose.update(cx, |c, _| c.busy = true);
+    let drafts_before = view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap().len());
+    view.update(cx, |v, cx| v.lock_now(Why::Asked, cx));
+    cx.run_until_parked();
+    assert_eq!(*locked.borrow(), vec![Why::Asked]);
+    assert_eq!(view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap().len()), drafts_before + 1);
+}
+
+/// Review finding: mouse moves in a one-mail window did not count, so reading there with the
+/// mouse only could lock Rustle where Windows cannot say how long the user was away.
+#[gpui::test]
+fn the_mouse_in_a_mail_window_counts_as_being_here(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail_and_trash());
+    view.update(cx, |v, cx| {
+        v.settings.lock_after_minutes = 5;
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    view.read_with(cx, |v, _| v.state.store().save_body(first, RAW_WITH_ATTACHMENT).unwrap());
+    double_click(cx, "message-0");
+    let (_, _, mut own) = own_windows(&view, cx).remove(0);
+    let long_ago = Instant::now() - Duration::from_secs(3600);
+    view.update(cx, |v, _| v.away.away.last_key = long_ago);
+    own.simulate_mouse_move(gpui::point(px(200.), px(200.)), None, Modifiers::none());
+    own.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.away.away.last_key > long_ago));
+}
+
+/// Review finding: a short read error of the key slot at start counted as "password set" for
+/// the whole session, so Rustle could lock without a password. The slot is read again first.
+#[gpui::test]
+fn no_lock_when_the_slot_turns_out_to_have_no_password(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_without_password()), cx);
+        // As if the first read had failed.
+        v.away.away.password_set = true;
+    });
+    let locked = locks(&view, cx);
+    view.update(cx, |v, cx| v.lock_now(Why::Asked, cx));
+    cx.run_until_parked();
+    assert!(locked.borrow().is_empty());
+    assert!(!view.read_with(cx, |v, _| v.away.away.password_set));
+}
