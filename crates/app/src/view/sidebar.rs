@@ -113,7 +113,7 @@ impl MailView {
     }
 
     /// Save the folder list's arrangement in the store. Not without a layout file
-    /// (demo mode, the windows that show one mail): those remember nothing.
+    /// (demo mode, tests, the windows that show one mail): those remember nothing.
     pub(super) fn save_folder_list(&self) {
         if self.layout_file.0.is_some() {
             let prefs = FolderPrefs {

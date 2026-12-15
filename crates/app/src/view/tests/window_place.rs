@@ -22,11 +22,17 @@ fn the_folder_that_was_open_opens_again_after_a_restart(cx: &mut TestAppContext)
     let (view, _rec, cx) = open_with_layout(cx, store_with_folder_tree(), LayoutFile(Some(file.clone())));
     click(cx, "folder-Sent");
     assert_eq!(open_path(&view, cx).as_deref(), Some("Sent"));
+    click(cx, "folder-toggle-INBOX");
+    view.update(cx, |v, _| v.window_moved(Some(WindowPlace { x: 1.0, y: 2.0, w: 900.0, h: 600.0, maximized: false })));
     saved_after_a_moment(&file, cx);
     let saved = saved_folder_list(&view, cx).last_folder;
     assert_eq!(saved, Some(FolderKey { account: "me@example.com".into(), path: "Sent".into() }));
-    let text = std::fs::read_to_string(&file).unwrap_or_default();
-    assert!(!text.contains("me@example.com") && !text.contains("Sent"), "the plain file names nothing: {text}");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("\"window\""), "the layout was written: {text}");
+    assert!(
+        !text.contains("example.com") && !text.contains("Sent") && !text.contains("INBOX"),
+        "names nothing: {text}"
+    );
 
     // A restart: the same store, a new window.
     let store = view.read_with(cx, |v, _| v.state.store().clone());

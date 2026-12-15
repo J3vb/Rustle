@@ -225,7 +225,8 @@ fn open_main(
     }
     let engine = Engine::start(engine_cfg);
     engine.send(Command::SyncAll);
-    let layout_file = LayoutFile(Some(paths.config_dir.join("layout.json")));
+    // Demo mode remembers nothing: its made-up mail must not touch the real layout.
+    let layout_file = LayoutFile((!demo).then(|| paths.config_dir.join("layout.json")));
     let web_maker = web_maker(paths.data_dir.join("webview"));
     let place = layout_file.0.as_deref().map(Layout::load).and_then(|l| l.window);
     cx.open_window(placed_window_options("Rustle", 1280., 800., place, cx), |window, cx| {

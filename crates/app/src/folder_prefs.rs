@@ -10,11 +10,12 @@ use rustle_storage::Store;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
-use crate::layout::Layout;
 use crate::sidebar::{Collapsed, Order};
 
 /// Their name in the store.
 const NAME: &str = "folder_list";
+/// Where older copies kept them in `layout.json`.
+const OLD_KEYS: [&str; 3] = ["collapsed", "order", "last_folder"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -36,28 +37,34 @@ pub struct FolderKey {
 
 impl FolderPrefs {
     /// What the store holds. When it holds nothing yet, take what an older
-    /// `layout.json` has, save it in the store, and write the file again without it.
+    /// `layout.json` has and save it in the store. Once the store has it, the
+    /// file is written again without it (everything else in the file stays).
     pub fn load(store: &Store, layout_file: Option<&Path>) -> Self {
-        match store.ui_state(NAME) {
-            Ok(Some(json)) => {
-                return serde_json::from_str(&json).unwrap_or_else(|e| {
-                    warn!(error = %e, "folder list arrangement unreadable, using the default");
-                    Self::default()
-                });
+        let old = layout_file.map(Self::from_old_layout).unwrap_or_default();
+        let prefs = match store.ui_state(NAME) {
+            Ok(Some(json)) => serde_json::from_str(&json).unwrap_or_else(|e| {
+                warn!(error = %e, "folder list arrangement unreadable, using what layout.json has");
+                old
+            }),
+            Ok(None) if old == Self::default() => old,
+            Ok(None) => {
+                if !old.save(store) {
+                    return old;
+                }
+                old
             }
-            Ok(None) => {}
             Err(e) => {
+                // Use the file's copy for now and leave the file as it is: the store does not have it yet.
                 warn!(error = %e, "could not read the folder list arrangement");
-                return Self::default();
+                return old;
             }
+        };
+        if let Some(path) = layout_file
+            && remove_old_keys(path)
+        {
+            info!("moved the folder list arrangement out of layout.json into the encrypted store");
         }
-        let Some(path) = layout_file else { return Self::default() };
-        let old = Self::from_old_layout(path);
-        if old != Self::default() && old.save(store) {
-            Layout::load(path).save(path);
-            info!("moved the folder list arrangement from layout.json into the encrypted store");
-        }
-        old
+        prefs
     }
 
     /// The arrangement an older `layout.json` kept, or the default.
@@ -87,9 +94,33 @@ impl FolderPrefs {
     }
 }
 
+/// Take the arrangement out of an older `layout.json` and keep the rest of it as it
+/// was. True when the file was written again; a file that is missing, unreadable or
+/// already clean is left alone.
+fn remove_old_keys(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else { return false };
+    let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str(&text) else { return false };
+    if !OLD_KEYS.iter().any(|key| fields.contains_key(*key)) {
+        return false;
+    }
+    OLD_KEYS.iter().for_each(|key| _ = fields.remove(*key));
+    let written = serde_json::to_string_pretty(&fields).map_err(|e| e.to_string()).and_then(|json| {
+        let partial = path.with_extension("json.part");
+        std::fs::write(&partial, json).and_then(|()| std::fs::rename(&partial, path)).map_err(|e| e.to_string())
+    });
+    match written {
+        Ok(()) => true,
+        Err(e) => {
+            warn!(error = %e, "could not write layout.json without the folder list arrangement");
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Layout;
 
     fn arranged() -> FolderPrefs {
         let mut prefs = FolderPrefs::default();
@@ -128,14 +159,43 @@ mod tests {
     }
 
     #[test]
-    fn the_store_wins_over_an_old_file() {
+    fn the_store_wins_over_an_old_file_and_the_file_is_still_cleaned() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("layout.json");
-        let old = serde_json::json!({ "order": { "accounts": ["old@example.com"] } });
+        let old = serde_json::json!({ "list_w": 500.0, "order": { "accounts": ["old@example.com"] } });
         std::fs::write(&path, old.to_string()).unwrap();
         let store = Store::open_in_memory().unwrap();
         assert!(arranged().save(&store));
         assert_eq!(FolderPrefs::load(&store, Some(&path)), arranged());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("example.com"), "{text}");
+        assert_eq!(Layout::load(&path).list_w, 500.0);
+    }
+
+    #[test]
+    fn the_rest_of_the_file_is_kept_even_when_this_version_cannot_read_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layout.json");
+        let old = serde_json::json!({
+            "sidebar_w": 300.0,
+            "columns": "from a newer or older Rustle",
+            "collapsed": arranged().collapsed,
+        });
+        std::fs::write(&path, old.to_string()).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(FolderPrefs::load(&store, Some(&path)).collapsed, arranged().collapsed);
+        let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(kept, serde_json::json!({ "sidebar_w": 300.0, "columns": "from a newer or older Rustle" }));
+    }
+
+    #[test]
+    fn an_unreadable_file_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layout.json");
+        std::fs::write(&path, "not json").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(FolderPrefs::load(&store, Some(&path)), FolderPrefs::default());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
     }
 
     #[test]
