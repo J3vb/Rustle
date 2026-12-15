@@ -20,6 +20,25 @@ pub(crate) struct LinkWarning {
 }
 
 impl MailView {
+    /// Open a web link in the browser, as a clean address only.
+    pub(super) fn open_web_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        let Some(url) = rustle_protocol::safelink::clean_web_address(url) else {
+            tracing::info!("a web link that is no clean address was not opened");
+            return;
+        };
+        let url = url.as_str();
+        tracing::info!("web link opened in browser");
+        #[cfg(test)]
+        if let Some(opened) = &mut self.opened_links {
+            opened.push(url.to_string());
+            return;
+        }
+        if let Err(e) = open::that_detached(url) {
+            self.state.status = crate::state::Status::Error(format!("Could not open the link: {e}"));
+            cx.notify();
+        }
+    }
+
     /// The texts the open mail shows for links to `url`: in the clean view and in its own page.
     fn shown_texts(&self, url: &str) -> Vec<String> {
         let mut texts: Vec<String> = Vec::new();
