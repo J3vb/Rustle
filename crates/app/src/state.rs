@@ -287,8 +287,9 @@ impl MailState {
             // Down to one Inbox: the row is gone, so its Inbox shows on its own.
             info!("one inbox left: all inboxes closed");
             self.all_inboxes = false;
-            self.selected_folder = self.default_folder();
+            self.selected_folder = self.inbox_ids().first().copied().or_else(|| self.default_folder());
             if self.search.is_none() {
+                self.clear_marks();
                 self.selected_message = None;
                 self.opened.clear();
                 self.limit = MESSAGE_PAGE;
@@ -1601,22 +1602,29 @@ impl MailState {
                 self.limit = MESSAGE_PAGE;
                 self.reload_messages();
             }
-            // An older mail may not be on the list yet: load a few more pages. Mail older than
-            // that opens in its own Inbox instead, so the list does not grow without end.
-            for _ in 0..10 {
-                if self.open_row(message) {
-                    return true;
-                }
-                if !self.show_more() {
-                    break;
-                }
+            // An older mail may not be on the list yet: a few more pages are loaded.
+            if self.find_row(message) {
+                return true;
             }
         }
         self.select_folder(folder);
         if self.selected_folder != Some(folder) {
             return false;
         }
-        self.open_row(message)
+        self.find_row(message)
+    }
+
+    /// Select the row of `message`, loading a few more pages when it is not on the list yet.
+    fn find_row(&mut self, message: MessageId) -> bool {
+        for _ in 0..10 {
+            if self.open_row(message) {
+                return true;
+            }
+            if !self.show_more() {
+                break;
+            }
+        }
+        false
     }
 
     /// Select the row of `message`, opening its conversation when it is folded away.
@@ -2044,6 +2052,23 @@ mod tests {
         assert!(!s.all_inboxes);
         assert_eq!(s.selected_folder, Some(inbox));
         assert_eq!(s.messages.len(), 2);
+    }
+
+    /// The first account's Inbox goes away: All inboxes closes on the Inbox that is left.
+    #[test]
+    fn all_inboxes_closes_on_the_inbox_that_is_left() {
+        let (store, _, inbox, _) = store_with_mail();
+        let other = store.insert_account(&preset(Provider::Telenet, "you@telenet.be", "You")).unwrap();
+        let other_inbox = store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let mut s = MailState::new(store.clone());
+        s.select_all_inboxes();
+        s.select_message(0);
+        s.select_range_to(1);
+        store.remove_folder(inbox).unwrap();
+        s.reload();
+        assert!(!s.all_inboxes);
+        assert_eq!(s.selected_folder, Some(other_inbox));
+        assert_eq!(s.selection_len(), 0, "marks of the old list are gone");
     }
 
     /// Two accounts with the same sender name: All inboxes tells them apart by address.
