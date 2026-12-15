@@ -339,6 +339,7 @@ impl MailView {
             .font_family(self.font_family())
             .text_color(Theme::text())
             .child(main)
+            .children(self.render_pdf_big(f32::from(window.viewport_size().width), cx))
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
             .children(self.render_link_warning(cx))
             .into_any_element()
