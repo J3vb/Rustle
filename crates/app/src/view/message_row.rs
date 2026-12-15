@@ -17,6 +17,12 @@ pub(super) fn one_line(text: &str) -> String {
     text.chars().map(|c| if breaks(c) { ' ' } else { c }).collect()
 }
 
+/// The subject as a row, a dragged mail or the line above an open mail shows it.
+pub(super) fn shown_subject(subject: &str) -> String {
+    let subject = one_line(subject);
+    if subject.trim().is_empty() { "(no subject)".to_string() } else { subject }
+}
+
 /// Who a mail is with: the sender, or for mail that goes out the people it is to.
 fn correspondents(m: &MessageSummary, outgoing: bool) -> String {
     let names = |list: &[rustle_domain::Address]| list.iter().map(|a| a.display().to_string()).collect::<Vec<_>>();
@@ -29,8 +35,11 @@ fn faint() -> gpui::Hsla {
 }
 
 impl MailView {
-    /// A click on the flag, the read dot or the Junk mark of a row.
-    fn click_mark(&mut self, column: Column, ix: usize, cx: &mut Context<Self>) {
+    /// A click on the flag, the read dot or the Junk mark of a row. Like a click on the
+    /// row it brings the keyboard to the list, but it selects nothing.
+    fn click_mark(&mut self, column: Column, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        let open = self.state.selected().map(|m| m.id);
         let cmds = match column {
             Column::Flag => self.state.toggle_flag_at(ix),
             Column::Read => self.state.toggle_read_at(ix),
@@ -38,9 +47,10 @@ impl MailView {
             _ => return,
         };
         self.send_all(cmds);
-        if column == Column::Junk {
-            // The open mail may have left the list: show the one that took its place.
-            // The list is not scrolled: the click was on a row that is in sight.
+        if self.state.selected().map(|m| m.id) != open {
+            // The open mail went to Junk: show the one that took its place. The list is
+            // not scrolled: the click was on a row that is in sight.
+            self.move_menu = false;
             self.after_selection(None, cx);
         }
         cx.notify();
@@ -61,10 +71,10 @@ fn mark_cell(column: Column, ix: usize, width: f32, cx: &mut Context<MailView>) 
         .h(scaled(20.))
         .rounded(px(3.))
         .hover(|s| s.bg(Theme::hover()))
-        .on_click(cx.listener(move |this, _, _, cx| {
+        .on_click(cx.listener(move |this, _, window, cx| {
             // Not a click on the row: it does not select or open the mail.
             cx.stop_propagation();
-            this.click_mark(column, ix, cx);
+            this.click_mark(column, ix, window, cx);
         }))
 }
 
@@ -93,7 +103,7 @@ pub(super) fn message_row(view: &MailView, ix: usize, cx: &mut Context<MailView>
     let fg = if unread || selected { Theme::bright() } else { Theme::text_read() };
     let (from, to) = (correspondents(m, false), correspondents(m, true));
     let who = correspondents(m, state.is_outgoing(m.folder_id));
-    let subject = if m.subject.is_empty() { "(no subject)".to_string() } else { one_line(&m.subject) };
+    let subject = shown_subject(&m.subject);
     // Search results and sent answers in a conversation say where they live.
     let folder = (state.search.is_some() || state.lives_elsewhere(m))
         .then(|| state.folder(m.folder_id))
@@ -265,6 +275,10 @@ mod tests {
         assert_eq!(one_line("One\r\ntwo\nthree\tfour"), "One  two three four");
         assert_eq!(one_line("Line\u{2028}and\u{2029}paragraph\u{b}tab\0"), "Line and paragraph tab ");
         assert_eq!(one_line("Zoë ✓ 日本"), "Zoë ✓ 日本", "other text is left as it is");
+        assert_eq!(shown_subject("Plans\nfor Saturday"), "Plans for Saturday");
+        for nothing in ["", "  ", "\u{2028}", "\t\r\n"] {
+            assert_eq!(shown_subject(nothing), "(no subject)", "{nothing:?}");
+        }
     }
 
     #[test]

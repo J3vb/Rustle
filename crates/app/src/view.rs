@@ -64,7 +64,7 @@ mod web;
 mod window_place;
 mod zoom;
 
-use message_row::{message_row, one_line};
+use message_row::{message_row, shown_subject};
 pub use web::WebMaker;
 
 actions!(
@@ -2260,10 +2260,8 @@ impl MailView {
                                     let dragged = DraggedMessage {
                                         subject: if ids.len() > 1 {
                                             format!("{} messages", ids.len()).into()
-                                        } else if m.subject.is_empty() {
-                                            "(no subject)".into()
                                         } else {
-                                            one_line(&m.subject).into()
+                                            shown_subject(&m.subject).into()
                                         },
                                         ids,
                                     };

@@ -2,7 +2,7 @@
 //! its mark is clicked in the mail list: that changes the row (a closed conversation:
 //! all its mail) and leaves the selection alone.
 
-use rustle_domain::{FolderId, FolderRole, MessageId};
+use rustle_domain::{FolderId, FolderRole, MessageId, MessageSummary};
 use rustle_engine::{Command, FlagChange};
 use tracing::info;
 
@@ -65,10 +65,14 @@ impl MailState {
         }
     }
 
-    /// Flag the mail of this row, or take the flag off when all of it is flagged.
+    /// Take the flag off the mail of this row when the row shows one (any of its mail is
+    /// flagged), otherwise flag it.
     pub fn toggle_flag_at(&mut self, index: usize) -> Vec<Command> {
         let ids = self.row_ids(index);
-        let flagged = !self.loaded().filter(|m| ids.contains(&m.id)).all(|m| m.flags.flagged);
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let flagged = !self.loaded().any(|m| ids.contains(&m.id) && m.flags.flagged);
         for m in self.loaded_mut().filter(|m| ids.contains(&m.id)) {
             m.flags.flagged = flagged;
         }
@@ -76,10 +80,14 @@ impl MailState {
         Self::flags_command(ids, FlagChange { seen: None, flagged: Some(flagged), answered: None })
     }
 
-    /// Mark the mail of this row read, or unread when all of it is read.
+    /// Mark the mail of this row read when the row shows unread (any of its mail is),
+    /// otherwise unread.
     pub fn toggle_read_at(&mut self, index: usize) -> Vec<Command> {
         let ids = self.row_ids(index);
-        let seen = !self.loaded().filter(|m| ids.contains(&m.id)).all(|m| m.flags.seen);
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let seen = self.loaded().any(|m| ids.contains(&m.id) && !m.flags.seen);
         for id in &ids {
             self.set_seen_locally(*id, seen);
         }
@@ -87,10 +95,21 @@ impl MailState {
         Self::flags_command(ids, FlagChange { seen: Some(seen), flagged: None, answered: None })
     }
 
+    /// The mail of this row that a click on its Junk mark moves: what lives in the folder
+    /// that is shown. Never the user's own mail: a sent answer shown in a conversation,
+    /// or a row of Sent or Drafts.
+    fn junk_ids(&self, index: usize) -> Vec<MessageId> {
+        let row = self.row_ids(index);
+        let moves =
+            |m: &&MessageSummary| row.contains(&m.id) && !self.lives_elsewhere(m) && !self.is_outgoing(m.folder_id);
+        self.loaded().filter(moves).map(|m| m.id).collect()
+    }
+
     /// What a click on the Junk mark of this row does, if anything: to Junk, or from
     /// Junk back to the Inbox. Nothing without such a folder in the mail's account.
     pub fn spam_action_at(&self, index: usize) -> Option<SpamAction> {
-        let from = self.messages.get(index)?.folder_id;
+        let first = *self.junk_ids(index).first()?;
+        let from = self.loaded().find(|m| m.id == first)?.folder_id;
         let tree = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == from))?;
         let in_junk = tree.folders.iter().any(|f| f.id == from && f.role == Some(FolderRole::Junk));
         let wanted = if in_junk { FolderRole::Inbox } else { FolderRole::Junk };
@@ -102,7 +121,7 @@ impl MailState {
     pub fn toggle_spam_at(&mut self, index: usize) -> Vec<Command> {
         match self.spam_action_at(index) {
             Some(SpamAction::Spam(to) | SpamAction::NotSpam(to)) => {
-                let ids = self.row_ids(index);
+                let ids = self.junk_ids(index);
                 self.move_messages(&ids, to)
             }
             None => Vec::new(),

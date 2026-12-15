@@ -239,6 +239,125 @@ fn the_marks_of_a_closed_conversation_are_for_all_its_mail(cx: &mut TestAppConte
     assert!(matches!(view.read_with(cx, |v, _| v.state.thread_row(0)), ThreadRow::Lead { unread: 3, open: false, .. }));
 }
 
+/// Review: the row of a closed conversation shows a flag when any of its mail has one,
+/// so a click on that flag takes it off. It used to flag the rest first.
+#[gpui::test]
+fn a_click_on_a_shown_flag_takes_it_off_the_whole_conversation(cx: &mut TestAppContext) {
+    let columns = ListColumns { flag: true, ..ListColumns::default() };
+    let (view, rec, cx) = open_wide_with(cx, store_with_conversation(), columns);
+    let ids = view.read_with(cx, |v, _| v.state.drag_ids(0));
+    // Flag one older mail of the three, then close the conversation again.
+    click(cx, "thread-arrow-0");
+    click(cx, "flag-2");
+    click(cx, "thread-arrow-0");
+    rec.take();
+    assert!(matches!(
+        view.read_with(cx, |v, _| v.state.thread_row(0)),
+        ThreadRow::Lead { flagged: true, open: false, .. }
+    ));
+
+    click(cx, "flag-0");
+    let change = FlagChange { seen: None, flagged: Some(false), answered: None };
+    assert_eq!(flag_commands(&rec), vec![Command::SetFlagsMany { messages: ids, change }]);
+    assert!(matches!(view.read_with(cx, |v, _| v.state.thread_row(0)), ThreadRow::Lead { flagged: false, .. }));
+}
+
+/// The conversation of `store_with_conversation` with an answer of mine in Sent as its
+/// newest mail, and a Junk folder.
+fn store_with_my_answer() -> (Store, rustle_domain::FolderId, rustle_domain::FolderId) {
+    let store = store_with_conversation();
+    let acc = store.list_accounts().unwrap()[0].id;
+    let sent = store.upsert_folder(acc, "Sent", Some("/"), Some(FolderRole::Sent)).unwrap();
+    let junk = store.upsert_folder(acc, "Junk", Some("/"), Some(FolderRole::Junk)).unwrap();
+    let mut mine = store_headers(1);
+    mine[0].subject = "Re: Plan".into();
+    mine[0].date = 1_797_000_500;
+    mine[0].message_id_header = Some("<me@x>".into());
+    mine[0].references = vec!["<a@x>".into(), "<c@x>".into()];
+    store.upsert_messages(sent, &mine).unwrap();
+    (store, sent, junk)
+}
+
+/// Review: the Junk mark of a sent answer shown in a conversation moved the user's own
+/// mail from Sent to Junk.
+#[gpui::test]
+fn the_junk_mark_never_moves_my_own_sent_mail(cx: &mut TestAppContext) {
+    let (store, sent, junk) = store_with_my_answer();
+    let columns = ListColumns { junk: true, ..ListColumns::default() };
+    let (view, rec, cx) = open_wide_with(cx, store, columns);
+    assert!(matches!(view.read_with(cx, |v, _| v.state.thread_row(0)), ThreadRow::Lead { count: 4, .. }));
+    let mine = view.read_with(cx, |v, _| v.state.drag_ids(0));
+    assert_eq!(mine.len(), 3, "the three of the Inbox");
+
+    // Open: my answer has a row of its own, without a mark.
+    click(cx, "thread-arrow-0");
+    let row = view.read_with(cx, |v, _| v.state.messages.iter().position(|m| m.folder_id == sent).unwrap());
+    let mark: &'static str = Box::leak(format!("junk-{row}").into_boxed_str());
+    assert!(cx.debug_bounds(mark).is_none() && cx.debug_bounds("junk-0").is_some());
+    view.update(cx, |v, _| {
+        assert_eq!(v.state.spam_action_at(row), None);
+        assert!(v.state.toggle_spam_at(row).is_empty());
+    });
+
+    // Closed: the mark moves the mail of the Inbox and leaves my answer in Sent.
+    click(cx, "thread-arrow-0");
+    rec.take();
+    click(cx, "junk-0");
+    let moved = moves_and_deletes(&rec);
+    let [Command::Move { messages, to }] = &moved[..] else { panic!("{moved:?}") };
+    assert_eq!(*to, junk);
+    assert_eq!(messages.len(), 3);
+    assert!(mine.iter().all(|id| messages.contains(id)));
+
+    // In Sent no row has a mark.
+    view.update(cx, |v, cx| {
+        v.state.select_folder(sent);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("message-0").is_some() && cx.debug_bounds("junk-0").is_none());
+    assert!(view.update(cx, |v, _| v.state.toggle_spam_at(0)).is_empty());
+}
+
+/// Review: a Junk click on another row started the "mark read" clock of the open mail
+/// again, so a mail the user had just marked unread became read.
+#[gpui::test]
+fn a_junk_click_on_another_row_leaves_the_open_mail_unread(cx: &mut TestAppContext) {
+    let (store, ..) = store_with_archive_and_junk();
+    let columns = ListColumns { read: true, junk: true, ..ListColumns::default() };
+    let (view, rec, cx) = open_wide_with(cx, store, columns);
+    click(cx, "message-1");
+    cx.executor().advance_clock(READ_DELAY * 2);
+    cx.run_until_parked();
+    let open = view.read_with(cx, |v, _| v.state.selected().unwrap().clone());
+    assert!(open.flags.seen, "an open mail is marked read after a moment");
+    click(cx, "read-1");
+    rec.take();
+
+    click(cx, "junk-3");
+    cx.executor().advance_clock(READ_DELAY * 2);
+    cx.run_until_parked();
+    assert_eq!(flag_commands(&rec), vec![], "nothing marks the open mail read again");
+    view.read_with(cx, |v, _| {
+        let now = v.state.selected().unwrap();
+        assert!(now.id == open.id && !now.flags.seen);
+    });
+}
+
+/// Review: like a click on the row, a click on a mark brings the keyboard to the list.
+#[gpui::test]
+fn a_click_on_a_mark_brings_the_keyboard_to_the_list(cx: &mut TestAppContext) {
+    let columns = ListColumns { flag: true, ..ListColumns::default() };
+    let (view, _rec, cx) = open_wide_with(cx, store_with_mail(), columns);
+    cx.simulate_keystrokes("ctrl-e");
+    let list = view.read_with(cx, |v, _| v.focus.clone());
+    assert!(!cx.update(|window, _| list.is_focused(window)), "the search box has the keyboard");
+    click(cx, "flag-1");
+    assert!(cx.update(|window, _| list.is_focused(window)));
+    cx.simulate_keystrokes("down");
+    view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0), "the arrow keys walk the list"));
+}
+
 /// With a mark column in front, an older mail of an open conversation keeps its marks
 /// in line: only its first text starts a step to the right.
 #[gpui::test]
@@ -319,7 +438,8 @@ fn a_long_subject_above_the_mail_takes_one_line_until_it_is_clicked(cx: &mut Tes
     click(cx, "message-2");
     let line = bounds(cx, "mail-subject").size.height;
 
-    for row in ["message-1", "message-0"] {
+    // Row 0 has line breaks in its subject, row 1 a very long subject.
+    for row in ["message-0", "message-1"] {
         click(cx, row);
         let subject = bounds(cx, "mail-subject");
         assert_eq!(subject.size.height, line, "{row}: one line, like a short subject");
@@ -336,11 +456,17 @@ fn a_long_subject_above_the_mail_takes_one_line_until_it_is_clicked(cx: &mut Tes
 
     // Another mail starts on one line again, also when the first is opened later.
     click(cx, "mail-subject");
-    click(cx, "message-1");
+    click(cx, "message-2");
     assert_eq!(bounds(cx, "mail-subject").size.height, line);
-    click(cx, "message-0");
+    click(cx, "message-1");
     assert!(bounds(cx, "mail-subject").size.height > line * 2., "it was left whole");
-    view.read_with(cx, |v, _| assert!(v.whole_subject.is_some()));
+
+    // Review: shown whole, a subject wraps where the pane ends but its own line breaks
+    // stay out, so its second line cannot pose as another line of the mail's head.
+    click(cx, "message-0");
+    click(cx, "mail-subject");
+    view.read_with(cx, |v, _| assert_eq!(v.whole_subject, Some(v.state.selected().unwrap().id)));
+    assert_eq!(bounds(cx, "mail-subject").size.height, line);
 }
 
 /// A column that has a picture for a name says what it is when the mouse rests on it.

@@ -1,19 +1,15 @@
 //! The subject above an open mail. It takes one line: a long one is cut with "…", so
 //! it cannot push the sender, the buttons and the mail down. A click shows it whole,
-//! a second click folds it again.
+//! a second click folds it again. Whole, it still has no line breaks of its own: it only
+//! wraps where the pane ends.
 
-use super::message_row::one_line;
+use super::message_row::shown_subject;
 use super::*;
 
 impl MailView {
     pub(super) fn render_subject(&self, m: &MessageSummary, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let id = m.id;
         let whole = self.whole_subject == Some(id);
-        let text = match m.subject.trim() {
-            "" => "(no subject)".to_string(),
-            subject if whole => subject.to_string(),
-            subject => one_line(subject),
-        };
         div()
             .id("mail-subject")
             .debug_selector(|| "mail-subject".into())
@@ -27,6 +23,6 @@ impl MailView {
                 this.whole_subject = (this.whole_subject != Some(id)).then_some(id);
                 cx.notify();
             }))
-            .child(text)
+            .child(shown_subject(m.subject.trim()))
     }
 }
