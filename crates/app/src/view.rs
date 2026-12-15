@@ -26,7 +26,7 @@ use tracing::Level;
 use crate::account_form::{AccountForm, FormEvent, Mode};
 use crate::body_window::Piece;
 use crate::calendar_view::{CalendarView, ModeChanged, OpenEventForm};
-use crate::compose::{ComposeEvent, ComposeView, Sender};
+use crate::compose::{ComposeEvent, ComposeView};
 use crate::compose_logic::{ComposeKind, seed};
 use crate::contacts_view::{ContactsEvent, ContactsView};
 use crate::event_form::{EventForm, EventFormEvent};
@@ -42,6 +42,7 @@ use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::state::{BodyView, ListFooter, MailState, SpamAction, Status, ThreadRow};
 use crate::theme::{Theme, scaled};
 
+mod account_edits;
 mod actions;
 mod invite;
 mod keys;
@@ -673,60 +674,6 @@ impl MailView {
         cx.notify();
     }
 
-    fn save_account_name(&mut self, account: rustle_domain::AccountId, name: &str, cx: &mut Context<Self>) {
-        match self.state.store().set_display_name(account, name) {
-            Ok(()) => {
-                self.state.status = Status::Ok("Name saved".into());
-                self.state.reload();
-                if let Some(form) = &self.form {
-                    form.update(cx, |f, cx| f.name_was_saved(cx));
-                }
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "could not save the account name");
-                self.state.status = Status::Error(format!("Could not save the name: {e}"));
-            }
-        }
-        cx.notify();
-    }
-
-    fn save_aliases(
-        &mut self,
-        account: rustle_domain::AccountId,
-        list: &[rustle_domain::Address],
-        cx: &mut Context<Self>,
-    ) {
-        match self.state.store().set_aliases(account, list) {
-            Ok(()) => {
-                self.state.status = Status::Ok("Send-as addresses saved".into());
-                if let Some(form) = &self.form {
-                    form.update(cx, |f, cx| f.aliases_were_saved(cx));
-                }
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "could not save the send-as addresses");
-                self.state.status = Status::Error(format!("Could not save the addresses: {e}"));
-            }
-        }
-        cx.notify();
-    }
-
-    fn save_signature(&mut self, account: rustle_domain::AccountId, text: &str, cx: &mut Context<Self>) {
-        match self.state.store().set_signature(account, text) {
-            Ok(()) => {
-                self.state.status = Status::Ok("Signature saved".into());
-                if let Some(form) = &self.form {
-                    form.update(cx, |f, cx| f.signature_was_saved(cx));
-                }
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "could not save the signature");
-                self.state.status = Status::Error(format!("Could not save the signature: {e}"));
-            }
-        }
-        cx.notify();
-    }
-
     fn close_form(&mut self, cx: &mut Context<Self>) {
         self.form = None;
         self._form_sub = None;
@@ -858,42 +805,6 @@ impl MailView {
     /// Open the compose screen for a new message, or a reply/forward of the selected one.
     pub fn start_compose(&mut self, kind: ComposeKind, cx: &mut Context<Self>) {
         self.start_compose_to(kind, None, cx);
-    }
-
-    /// The accounts a message can be sent from.
-    /// Every address mail can go out as: each account, followed by its send-as addresses.
-    fn senders(&self) -> Vec<Sender> {
-        let store = self.state.store();
-        let mut out = Vec::new();
-        for t in &self.state.accounts {
-            let signature = store.signature(t.account.id).unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "could not read the signature");
-                String::new()
-            });
-            let own = Sender {
-                account: t.account.id,
-                name: t.account.config.display_name.clone(),
-                email: t.account.config.email.clone(),
-                signature,
-                alias: false,
-            };
-            let aliases = store.aliases(t.account.id).unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "could not read the send-as addresses");
-                Vec::new()
-            });
-            let aliases: Vec<Sender> = aliases
-                .into_iter()
-                .map(|a| Sender {
-                    name: a.name.unwrap_or_else(|| own.name.clone()),
-                    email: a.email,
-                    alias: true,
-                    ..own.clone()
-                })
-                .collect();
-            out.push(own);
-            out.extend(aliases);
-        }
-        out
     }
 
     /// Read the saved drafts again after one was added, changed or removed.
