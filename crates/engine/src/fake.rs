@@ -17,6 +17,7 @@ use crate::calendar::DavSession;
 use rustle_protocol::contacts::RemoteContact;
 
 mod dav;
+mod line;
 
 #[derive(Debug, Clone)]
 struct FakeFolder {
@@ -412,20 +413,6 @@ impl FakeBackend {
         }
     }
 
-    pub fn reject_login(&self, reject: bool) {
-        self.state.lock().unwrap().reject_login = reject;
-    }
-
-    /// Logging in fails as with the line down (connections open now keep working).
-    pub fn unreachable(&self, down: bool) {
-        self.state.lock().unwrap().unreachable = down;
-    }
-
-    /// Make connecting crash, to test that a bug in sync can't leave an account stuck.
-    pub fn panic_on_connect(&self, panic: bool) {
-        self.state.lock().unwrap().panic_on_connect = panic;
-    }
-
     /// Make examining this folder fail, to test that one bad folder doesn't stop the rest.
     pub fn fail_folder(&self, path: Option<&str>) {
         self.state.lock().unwrap().fail_folder = path.map(str::to_string);
@@ -522,27 +509,9 @@ impl FakeBackend {
         (st.idles, st.idling)
     }
 
-    /// Simulate the server closing every open connection (idle timeout).
-    pub fn drop_connections(&self) {
-        self.state.lock().unwrap().generation += 1;
-    }
-
     /// The next folder delete gets through, but the connection is lost before the answer.
     pub fn lose_answer_of_next_folder_delete(&self) {
         self.state.lock().unwrap().lose_delete_answer = true;
-    }
-
-    /// The next `times` tries to open this folder lose the connection.
-    pub fn lose_connection_on(&self, path: &str, times: u32) {
-        self.state.lock().unwrap().lose_on.push((path.to_string(), times));
-    }
-
-    /// The sessions open now go stale: they still answer "are you there", and say BAD
-    /// to opening a folder. New logins work.
-    pub fn sessions_go_stale(&self) {
-        let mut st = self.state.lock().unwrap();
-        st.generation += 1;
-        st.half_alive = true;
     }
 
     /// Make "which flags changed since" take this long.
@@ -550,30 +519,9 @@ impl FakeBackend {
         self.state.lock().unwrap().slow_changed_since = takes;
     }
 
-    /// Like [`Self::drop_connections`], but what fails does not say the connection is gone.
-    pub fn drop_connections_quietly(&self) {
-        let mut st = self.state.lock().unwrap();
-        st.generation += 1;
-        st.quiet_death = true;
-    }
-
-    /// Connections that were opened and not closed or dropped yet.
-    pub fn open_connections(&self) -> u32 {
-        self.state.lock().unwrap().open_connections
-    }
-
-    /// How often a connection was asked "are you there". Taking the number sets it to zero.
-    pub fn take_alive_asks(&self) -> u32 {
-        std::mem::take(&mut self.state.lock().unwrap().alive_asks)
-    }
-
     /// Every folder a sync looked at, in order. Taking it clears the list.
     pub fn take_examined(&self) -> Vec<String> {
         std::mem::take(&mut self.state.lock().unwrap().examined)
-    }
-
-    pub fn connect_count(&self) -> u32 {
-        self.state.lock().unwrap().connects
     }
 
     /// A small realistic mailbox for the demo mode.

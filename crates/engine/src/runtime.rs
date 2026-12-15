@@ -736,9 +736,7 @@ impl Engine {
                     });
                 }
                 Command::SetFlagsMany { messages, change } => {
-                    // In line here, in the order of the clicks: spawned tasks start in any order.
-                    let started = self.pool.start_flags_many(&messages, change);
-                    let me = self.clone();
+                    let (me, started) = (self.clone(), self.pool.start_flags_many(&messages, change));
                     tokio::spawn(async move {
                         let report = me.pool.send_flags_many(started).await;
                         let error = report.error.map(|e| e.to_string());
@@ -746,9 +744,7 @@ impl Engine {
                     });
                 }
                 Command::MarkFolderRead(folder) => {
-                    // In line here, so a click on one of its mails right after has the last word.
-                    let started = self.pool.start_mark_folder_read(folder);
-                    let me = self.clone();
+                    let (me, started) = (self.clone(), self.pool.start_mark_folder_read(folder));
                     tokio::spawn(async move {
                         let report = me.pool.send_flags_many(started).await;
                         let error = report.error.map(|e| e.to_string());
@@ -796,9 +792,7 @@ impl Engine {
                     });
                 }
                 Command::SetFlags { message, change } => {
-                    // In line here, in the order of the clicks: spawned tasks start in any order.
-                    let started = self.pool.start_flags(message, change);
-                    let me = self.clone();
+                    let (me, started) = (self.clone(), self.pool.start_flags(message, change));
                     tokio::spawn(async move {
                         match me.pool.send_flags(started).await {
                             Ok(flags) => {
