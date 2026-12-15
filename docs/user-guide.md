@@ -186,6 +186,10 @@ A message you are writing is saved by itself a moment after you stop typing, and
 
 Click the small wheel behind an account's name in the folder list, type the text under **Signature** and press **Save signature**. It is put under every new message, reply and forward from that account (above the quoted mail). Picking another sender while writing swaps in that account's signature.
 
+## Send as another address
+
+Do you also send as `info@yourshop.be` through the same account? Click the small wheel behind the account's name, type the addresses under **Send as** (one per line, like `Shop <info@yourshop.be>`) and press **Save addresses**. While writing, click **From** to switch between the account's own address and these. A reply to mail that was sent to one of them goes out from that address by itself, and a draft remembers which one you picked. The mail server must allow sending as that address (Gmail: add it under *Send mail as* in Gmail's settings first).
+
 ## Columns of the mail list
 
 Above the mail list is a row with the names of its columns: **From**, **Subject** and **Date**. Click the small button at the left of that row (or right-click the row) to choose the columns: **From**, **To**, **Size** and **Date** can be switched on and off; a check mark shows what is on. The subject is always there. **To** is handy in the Sent folder.
