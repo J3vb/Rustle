@@ -17,6 +17,7 @@ pub trait MailBackend: Send + Sync {
     /// Hand a message to the account's outgoing (SMTP) server.
     async fn send(&self, account: &Account, creds: &Credentials, message: OutgoingMessage) -> Result<(), EngineError>;
     /// Sign in to the account's outgoing (SMTP) server without sending, to check it before it is saved.
+    /// The real backend overrides this; the default only serves test fakes.
     async fn check_send(&self, _account: &Account, _creds: &Credentials) -> Result<(), EngineError> {
         Ok(())
     }

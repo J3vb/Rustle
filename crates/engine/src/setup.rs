@@ -41,6 +41,10 @@ pub fn validate(cfg: &AccountConfig, password: Option<&Secret>) -> Result<(), St
         if s.port == 0 {
             return Err(format!("{what} port is not set."));
         }
+        // The password would go over the network as it is: only to this computer.
+        if s.security == Security::Plain && !is_this_computer(&s.host) {
+            return Err(format!("{what} server {} has no encryption. Pick SSL/TLS or STARTTLS.", s.host.trim()));
+        }
     }
     if cfg.auth == AuthKind::Password && password.is_none_or(|p| p.expose().is_empty()) {
         return Err("Enter your password.".into());
@@ -101,15 +105,6 @@ impl AccountSetup<'_> {
                 cfg.imap = imap.clone();
                 cfg.smtp = smtp.clone();
                 validate(&cfg, password.as_ref()).map_err(EngineError::Invalid)?;
-                // The password would go over the network as it is: only to this computer.
-                for s in [imap, smtp] {
-                    if s.security == Security::Plain && !is_this_computer(&s.host) {
-                        return Err(EngineError::Invalid(format!(
-                            "{} has no encryption. Pick SSL/TLS or STARTTLS.",
-                            s.host.trim()
-                        )));
-                    }
-                }
             }
             let (creds, kind, secret) = self.obtain(&cfg, password).await?;
             self.verify(&cfg, &creds).await?;

@@ -1512,6 +1512,67 @@ mod account_setup {
         let local = ServerConfig { host: "127.0.0.1".into(), port: 3025, security: Security::Plain };
         w.setup().sign_in(id, Some(Secret::new("pw")), Some((imap.clone(), local.clone()))).await.unwrap();
         assert_eq!(w.store.get_account(id).unwrap().config.smtp, local);
+
+        // A new account cannot be added with an unencrypted server elsewhere either.
+        let mut open = preset(Provider::Custom, "you@example.org", "You");
+        open.imap = imap.clone();
+        open.smtp = ServerConfig { host: "smtp.example.org".into(), port: 25, security: Security::Plain };
+        let refused = w.setup().add(open, Some(Secret::new("pw"))).await;
+        assert!(refused.unwrap_err().to_string().contains("no encryption"));
+
+        // Review: when the new outgoing server refuses the login, nothing is saved.
+        let refusing = RefusingSmtp(&w.server);
+        let setup = AccountSetup { backend: &refusing, ..w.setup() };
+        let other = ServerConfig { host: "smtp.elsewhere.org".into(), port: 465, security: Security::Tls };
+        let refused = setup.sign_in(id, Some(Secret::new("pw")), Some((imap, other))).await;
+        assert!(refused.is_err());
+        assert_eq!(w.store.get_account(id).unwrap().config.smtp, local, "unchanged");
+    }
+
+    /// The fake server, with an outgoing server that refuses the login.
+    struct RefusingSmtp<'a>(&'a FakeBackend);
+
+    #[async_trait::async_trait]
+    impl rustle_engine::MailBackend for RefusingSmtp<'_> {
+        async fn connect(
+            &self,
+            account: &rustle_domain::Account,
+            creds: &rustle_accounts::Credentials,
+        ) -> Result<Box<dyn rustle_engine::MailSession>, rustle_engine::EngineError> {
+            self.0.connect(account, creds).await
+        }
+        async fn send(
+            &self,
+            account: &rustle_domain::Account,
+            creds: &rustle_accounts::Credentials,
+            message: rustle_protocol::smtp::OutgoingMessage,
+        ) -> Result<(), rustle_engine::EngineError> {
+            self.0.send(account, creds, message).await
+        }
+        async fn check_send(
+            &self,
+            _: &rustle_domain::Account,
+            _: &rustle_accounts::Credentials,
+        ) -> Result<(), rustle_engine::EngineError> {
+            Err(rustle_engine::EngineError::Auth("535 login refused".into()))
+        }
+        async fn fetch_web(&self, url: &str) -> Result<(String, Vec<u8>), rustle_engine::EngineError> {
+            self.0.fetch_web(url).await
+        }
+        async fn dav(
+            &self,
+            account: &rustle_domain::Account,
+            creds: rustle_accounts::Credentials,
+        ) -> Result<Box<dyn rustle_engine::calendar::DavSession>, rustle_engine::EngineError> {
+            self.0.dav(account, creds).await
+        }
+        async fn contacts(
+            &self,
+            account: &rustle_domain::Account,
+            creds: rustle_accounts::Credentials,
+        ) -> Result<Box<dyn rustle_engine::contacts::ContactSession>, rustle_engine::EngineError> {
+            self.0.contacts(account, creds).await
+        }
     }
 
     #[tokio::test]
