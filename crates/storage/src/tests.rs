@@ -1664,3 +1664,14 @@ fn file_database_uses_wal_with_normal_sync() {
     let after: i64 = store.conn().query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
     assert_eq!(after, 1, "and back to NORMAL");
 }
+
+#[test]
+fn old_web_pictures_are_forgotten() {
+    let store = Store::open_in_memory().unwrap();
+    store.save_web_image("https://a.example/old.png", "image/png", b"old").unwrap();
+    store.save_web_image("https://a.example/new.png", "image/png", b"new").unwrap();
+    store.conn().execute("UPDATE web_images SET fetched_at = 100 WHERE url LIKE '%old%'", []).unwrap();
+    assert_eq!(store.web_images_forget_before(1_000).unwrap(), 1);
+    assert!(store.web_image("https://a.example/old.png").unwrap().is_none());
+    assert!(store.web_image("https://a.example/new.png").unwrap().is_some());
+}
