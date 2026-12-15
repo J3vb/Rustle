@@ -19,7 +19,9 @@ impl MailState {
         info!(count = ids.len(), "delete undone");
         self.reload();
         if let Some(ix) = ids.first().and_then(|id| self.messages.iter().position(|m| m.id == *id)) {
-            self.selected_message = Some(ix);
+            // Chosen alone: rows that were marked meanwhile are let go, so the next key
+            // works on the mail that is shown.
+            self.select_message(ix);
         }
         // Counted in the store: mail that went another way meanwhile is not back.
         let back = ids.iter().filter(|id| self.store.message_location(**id).is_ok()).count();

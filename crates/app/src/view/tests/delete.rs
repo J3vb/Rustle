@@ -404,3 +404,55 @@ fn the_question_is_over_when_other_mail_is_chosen_and_does_not_come_back(cx: &mu
     assert_eq!(moves_and_deletes(&rec), vec![]);
     view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 30));
 }
+
+/// Review: the web view that shows a mail in its original look lies over everything GPUI
+/// draws. It has to step aside for the question, or the question is not seen.
+#[gpui::test]
+fn the_web_view_steps_aside_for_the_question(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("down");
+    let first = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
+    assert!(!view.read_with(cx, |v, _| v.page_is_covered(first)));
+    cx.simulate_keystrokes("delete");
+    assert!(view.read_with(cx, |v, _| v.page_is_covered(first)));
+    cx.simulate_keystrokes("escape");
+    assert!(!view.read_with(cx, |v, _| v.page_is_covered(first)));
+}
+
+/// Review: after an undo the rows marked meanwhile stayed marked, so the next Delete
+/// took those and not the mail that had come back and was on screen.
+#[gpui::test]
+fn after_an_undo_the_mail_that_came_back_is_the_only_one_chosen(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    cx.simulate_keystrokes("down");
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    cx.simulate_keystrokes("delete");
+    let (a, b) = (center(cx, "message-1"), center(cx, "message-3"));
+    cx.simulate_click(a, Modifiers::none());
+    cx.simulate_click(b, Modifiers::control());
+    view.read_with(cx, |v, _| assert_eq!(v.state.selection_len(), 2));
+    cx.simulate_keystrokes("ctrl-z");
+    view.read_with(cx, |v, _| assert_eq!(v.state.selection(), vec![first]));
+    rec.take();
+    cx.simulate_keystrokes("delete");
+    undo_time_passes(cx);
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![first])]);
+}
+
+/// Review: a delete that waited, of mail that was gone by then, sent nothing, so no
+/// answer came, and its row number stayed on the hidden list.
+#[gpui::test]
+fn mail_that_was_gone_before_its_delete_went_out_is_forgotten(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    cx.simulate_keystrokes("down");
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    cx.simulate_keystrokes("delete");
+    view.read_with(cx, |v, _| {
+        let at = v.state.store().message_location(first).unwrap();
+        v.state.store().delete_uids(at.folder, &[at.uid]).unwrap();
+    });
+    rec.take();
+    undo_time_passes(cx);
+    assert_eq!(moves_and_deletes(&rec), vec![]);
+    view.read_with(cx, |v, _| assert_eq!(v.state.hidden_for_a_delete(), 0));
+}

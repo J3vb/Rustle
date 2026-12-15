@@ -497,12 +497,15 @@ impl Engine {
                     // A message that is going out right now gets time to finish:
                     // cut off, it would wait for the user at the next start.
                     self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
-                    if tokio::time::timeout(self.cfg.outbox.finish_on_close, self.outbox_busy.lock()).await.is_err() {
-                        warn!("closing while a message is still being sent");
-                    }
-                    // The same for a move or delete that is at the mail server right now.
-                    if tokio::time::timeout(self.cfg.outbox.finish_on_close, self.relocating.write()).await.is_err() {
-                        warn!("closing while a move or delete is still on its way");
+                    // The same for a move or delete that is at the mail server right now:
+                    // cut off, the mail is gone here and comes back at the next sync.
+                    // Both share one wait, so closing never takes longer than before.
+                    let finish = async {
+                        let _sent = self.outbox_busy.lock().await;
+                        let _moved = self.relocating.write().await;
+                    };
+                    if tokio::time::timeout(self.cfg.outbox.finish_on_close, finish).await.is_err() {
+                        warn!("closing while a message, a move or a delete is still on its way");
                     }
                     outbox.abort();
                     for (_, watch) in self.watchers.lock().unwrap().drain() {

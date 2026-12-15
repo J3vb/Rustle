@@ -55,3 +55,24 @@ fn keys_that_change_mail_do_nothing_on_the_other_screens(cx: &mut TestAppContext
     cx.simulate_keystrokes("e");
     assert!(matches!(&moves_and_deletes(&rec)[..], [Command::Move { .. }]), "back on Mail the key works");
 }
+
+/// Review: with the key list or Settings over the mail, E still archived the mail behind it.
+#[gpui::test]
+fn keys_that_change_mail_do_nothing_while_something_lies_over_the_mail(cx: &mut TestAppContext) {
+    let (store, ..) = store_with_archive_and_junk();
+    let (view, rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("down");
+    rec.take();
+    cx.simulate_keystrokes("?");
+    assert!(view.read_with(cx, |v, _| v.keys_open));
+    cx.simulate_keystrokes("e a r c m delete");
+    assert_eq!(moves_and_deletes(&rec), vec![]);
+    view.read_with(cx, |v, _| {
+        assert!(v.compose.is_none() && !v.move_menu);
+        assert_eq!(v.state.delete_question(), None);
+    });
+    cx.simulate_keystrokes("escape");
+    assert!(!view.read_with(cx, |v, _| v.keys_open));
+    cx.simulate_keystrokes("e");
+    assert!(matches!(&moves_and_deletes(&rec)[..], [Command::Move { .. }]));
+}

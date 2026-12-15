@@ -72,6 +72,8 @@ impl MailView {
     /// Send the delete that waits for a possible undo, if there is one. Also called when the window closes.
     pub fn send_held_delete(&mut self) {
         let Some(held) = self.held_delete.take() else { return };
+        // What is gone from the store already is forgotten here: no answer will come for it.
+        self.a_delete_ended(false);
         // Mail that went another way meanwhile (deleted in its own window, Trash emptied)
         // is left out: one unknown mail would make the engine refuse the whole delete.
         let store = self.state.store();
@@ -136,7 +138,7 @@ impl MailView {
 
     /// Which keys work now. While the question before a delete for good is on screen,
     /// only its own two keys do: no key reaches the mail behind it. The keys that write,
-    /// delete or move mail need the Mail screen (`MailScreen`).
+    /// delete or move mail need the mail itself on screen (`MailScreen`).
     pub(super) fn key_context(&self) -> KeyContext {
         let mut keys = KeyContext::default();
         if self.state.delete_question().is_some() {
@@ -144,7 +146,18 @@ impl MailView {
             return keys;
         }
         keys.add("MailView");
-        if self.screen == Screen::Mail {
+        // Not with something lying over the mail either (settings, the key list, a dialog).
+        let covered = self.folder_dialog.is_some()
+            || self.link_warning.is_some()
+            || self.settings_view.is_some()
+            || self.event_form.is_some()
+            || self.form.is_some()
+            || self.pdf_big.is_some()
+            || self.show_drafts
+            || self.show_outbox
+            || self.keys_open
+            || self.notices_open;
+        if self.screen == Screen::Mail && !covered {
             keys.add("MailScreen");
         }
         keys
