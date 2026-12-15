@@ -4723,8 +4723,15 @@ mod tests {
                 assert_eq!(d.url, None);
                 assert!(d.change_times);
                 assert_eq!(d.fields.reminder, rustle_calendar::ReminderChoice::Off, "none chosen, none asked");
-                let nine = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap().and_hms_opt(9, 0, 0).unwrap();
-                let start = rustle_calendar::DisplayZone::Local.to_utc(nine).unwrap();
+                // On the 15th itself the form starts at the next full hour, other days at 9:00.
+                let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+                let now = crate::event_draft::now_in(&rustle_calendar::DisplayZone::Local);
+                let hour = if now.date() == day && chrono::Timelike::hour(&now) < 23 {
+                    chrono::Timelike::hour(&now) + 1
+                } else {
+                    9
+                };
+                let start = rustle_calendar::DisplayZone::Local.to_utc(day.and_hms_opt(hour, 0, 0).unwrap()).unwrap();
                 assert_eq!(
                     d.fields.when,
                     rustle_calendar::When::Timed { start, end: start + chrono::Duration::hours(1) }
@@ -8106,5 +8113,6 @@ mod tests {
 
     mod actions;
     mod mail_file;
+    mod templates;
     mod web;
 }
