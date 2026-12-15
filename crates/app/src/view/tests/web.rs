@@ -238,6 +238,24 @@ fn quit_waits_for_the_web_view_of_a_one_mail_window_too(cx: &mut TestAppContext)
     assert!(view.read_with(cx, |v, _| v.has_quit));
 }
 
+/// Review: Ctrl+Q pressed in a one-mail window skipped that very window (it cannot be
+/// reached while it handles the key), so its reply was not kept and its web view not let go.
+#[gpui::test]
+fn quit_pressed_in_a_one_mail_window_closes_that_window_properly_too(cx: &mut TestAppContext) {
+    let (view, _rec, cx, seen, _, _) = open_shop_mail(cx);
+    cx.update(|_, cx| crate::view::set_main_window(&view, cx));
+    double_click(cx, "message-0");
+    let (_, reader) = view.read_with(cx, |v, _| v.reader_windows()[0]);
+    let mut own = VisualTestContext::from_window(reader.into(), cx);
+    own.run_until_parked();
+    assert_eq!((seen.borrow().asked, seen.borrow().dropped), (2, 0));
+
+    own.update(|_, cx| crate::view::quit_from_anywhere(cx));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().dropped, 2, "both web views were let go");
+    assert!(view.read_with(cx, |v, _| v.has_quit));
+}
+
 /// The app is stopped from outside while a web view is being made: nothing can wait, it is dropped.
 #[gpui::test]
 fn a_web_view_that_is_ready_after_the_app_was_told_to_stop_is_dropped(cx: &mut TestAppContext) {

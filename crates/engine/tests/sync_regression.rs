@@ -1063,6 +1063,52 @@ async fn a_flag_change_that_had_to_wait_is_written_again_when_the_server_has_it(
     assert!(s.store.message_flags(m.id).unwrap().seen, "read here too, not only on the server");
 }
 
+/// Review: read, then at once unread again. When the first change came back it wrote
+/// "read" over the newer "unread", and the mail flipped for a moment.
+#[tokio::test]
+async fn an_older_flag_change_does_not_write_over_a_newer_one_that_is_on_its_way() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    let pool = s.pool();
+    s.server.slow_open(Some(Duration::from_millis(20)));
+    let read = rustle_engine::FlagChange { seen: Some(true), ..Default::default() };
+    let unread = rustle_engine::FlagChange { seen: Some(false), ..Default::default() };
+    let first = pool.set_flags(m.id, read);
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        // The second change is slower: it is still on its way when the first comes back.
+        s.server.slow_open(Some(Duration::from_millis(60)));
+        pool.set_flags(m.id, unread).await
+    };
+    let looks = async {
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        s.store.message_flags(m.id).unwrap().seen
+    };
+    let (a, b, seen_in_between) = tokio::join!(first, second, looks);
+    a.unwrap();
+    b.unwrap();
+    assert!(!seen_in_between, "no flip back to read while the newer change is on its way");
+    assert!(!s.store.message_flags(m.id).unwrap().seen);
+}
+
+/// Review: a folder was removed on the server but the answer got lost. The second try
+/// said "no such folder" although the work was done.
+#[tokio::test]
+async fn a_folder_delete_whose_answer_got_lost_still_counts_as_done() {
+    let s = setup();
+    s.server.add_folder("Old", None);
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let pool = s.pool();
+    pool.fetch_body(s.first_inbox_message().id).await.unwrap();
+    s.server.lose_answer_of_next_folder_delete();
+    let old = folder_id(&s, "Old");
+    pool.delete_folder(old).await.unwrap();
+    assert!(s.store.folder(old).is_err(), "gone here too");
+}
+
 /// Review: a flag change that failed put back its whole old picture of the flags and so
 /// took away a star that was set in the meantime.
 #[tokio::test]
@@ -1102,7 +1148,7 @@ async fn a_sync_that_loses_its_connection_keeps_what_it_read_and_goes_on() {
     let before = s.server.connect_count();
     s.server.lose_connection_on("Archive", 1);
     let report = s.sync().await;
-    assert_eq!((report.new_messages, report.folder_errors.len()), (2, 1), "{:?}", report.folder_errors);
+    assert_eq!((report.new_messages, report.folder_errors.len()), (2, 1));
     assert_eq!(s.server.connect_count(), before + 2, "the sync's own login and one more");
 
     // Again and again: the round ends, with the new mail it had read.

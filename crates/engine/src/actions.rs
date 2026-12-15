@@ -25,6 +25,36 @@ pub struct SessionPool {
     /// Who may use a connection now. With both in use the next one waits its turn instead
     /// of logging in again: a run of quick logins looks like an attack to a mail server.
     turns: std::sync::Mutex<HashMap<AccountId, Arc<tokio::sync::Semaphore>>>,
+    /// Flag changes on their way to the server, counted per mail.
+    flag_changes: std::sync::Mutex<HashMap<MessageId, u32>>,
+}
+
+/// Counts a flag change as on its way until it ends, however it ends.
+struct OnItsWay<'a> {
+    counts: &'a std::sync::Mutex<HashMap<MessageId, u32>>,
+    messages: Vec<MessageId>,
+}
+
+impl OnItsWay<'_> {
+    /// No other change for this mail is on its way: what is stored now can be trusted to
+    /// hold nothing newer than this change.
+    fn is_the_only_one_for(&self, message: MessageId) -> bool {
+        self.counts.lock().unwrap().get(&message).copied().unwrap_or(0) <= 1
+    }
+}
+
+impl Drop for OnItsWay<'_> {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap();
+        for message in &self.messages {
+            if let Some(count) = counts.get_mut(message) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(message);
+                }
+            }
+        }
+    }
 }
 
 /// The connections nobody uses right now.
@@ -118,7 +148,22 @@ impl FlagChange {
 
 impl SessionPool {
     pub fn new(store: Store, backend: Arc<dyn MailBackend>, credentials: Arc<dyn CredentialSource>) -> Self {
-        Self { store, backend, credentials, waiting: Default::default(), turns: Default::default() }
+        Self {
+            store,
+            backend,
+            credentials,
+            waiting: Default::default(),
+            turns: Default::default(),
+            flag_changes: Default::default(),
+        }
+    }
+
+    fn flag_change_on_its_way(&self, messages: Vec<MessageId>) -> OnItsWay<'_> {
+        let mut counts = self.flag_changes.lock().unwrap();
+        for message in &messages {
+            *counts.entry(*message).or_default() += 1;
+        }
+        OnItsWay { counts: &self.flag_changes, messages }
     }
 
     /// A connection for this account: one from the pool, or a new login.
@@ -257,6 +302,9 @@ impl SessionPool {
     /// Sync just these folders over the pooled connection. After a delete or move this
     /// looks at the folder the mail landed in; a login of its own for each one made a
     /// run of deletes look like an attack to the mail server.
+    ///
+    /// Each folder is a step of its own, so one that breaks its connection does not take
+    /// the others with it. An error comes back only when no folder could be read.
     pub async fn refresh_folders(
         &self,
         account: AccountId,
@@ -264,13 +312,32 @@ impl SessionPool {
         opts: &crate::sync::SyncOptions,
     ) -> Result<crate::sync::SyncReport, EngineError> {
         let span = tracing::info_span!("refresh_folders", %account, count = folders.len());
-        tracing::Instrument::instrument(
-            self.run(account, |session| {
-                let (store, folders, opts) = (self.store.clone(), folders.to_vec(), opts.clone());
-                Box::pin(async move { crate::sync::sync_folders_on(&store, session, &folders, &opts).await })
-            }),
-            span,
-        )
+        async {
+            let mut report = crate::sync::SyncReport::default();
+            let mut first_error = None;
+            for folder in folders {
+                let one = self
+                    .run(account, |session| {
+                        let (store, folder, opts) = (self.store.clone(), [*folder], opts.clone());
+                        Box::pin(async move { crate::sync::sync_folders_on(&store, session, &folder, &opts).await })
+                    })
+                    .await;
+                match one {
+                    Ok(r) => report.merge(r),
+                    Err(e) if e.is_auth() => return Err(e),
+                    Err(e) => {
+                        warn!(folder_id = folder.0, error = %e, "folder refresh failed");
+                        report.folder_errors.push((format!("folder {}", folder.0), e.to_string()));
+                        first_error.get_or_insert(e);
+                    }
+                }
+            }
+            match first_error {
+                Some(e) if report.folders == 0 && report.folder_errors.len() == folders.len() => Err(e),
+                _ => Ok(report),
+            }
+        }
+        .instrument(span)
         .await
     }
 
@@ -337,6 +404,7 @@ impl SessionPool {
         if after == before {
             return Ok(after);
         }
+        let on_its_way = self.flag_change_on_its_way(vec![message]);
         self.store.set_message_flags(message, after)?;
         let loc = self.store.message_location(message)?;
         let span = info_span!("set_flags", message_id = message.0, folder = %loc.folder_path, uid = loc.uid);
@@ -356,15 +424,16 @@ impl SessionPool {
         match result {
             Ok(()) => {
                 // A sync that ran while this waited for a connection may have written the
-                // server's old flags over the change, and another change may have come in
-                // between. The server has this change now: put it on what is stored now.
-                // (A mail that is gone here by now needs no flags: the change still worked.)
+                // server's old flags over the change. The server has it now: write it again.
+                // Not with another change for this mail on its way: that one is newer, and
+                // what is stored is its doing. (A mail that is gone here needs no flags.)
                 let after = match self.store.message_flags(message) {
-                    Ok(now) => {
+                    Ok(now) if on_its_way.is_the_only_one_for(message) => {
                         let now = change.apply(now);
                         self.store.set_message_flags(message, now)?;
                         now
                     }
+                    Ok(now) => now,
                     Err(_) => after,
                 };
                 let gmail_like = self.store.list_folders(loc.account)?.iter().any(|f| f.role == Some(FolderRole::All));
@@ -425,6 +494,8 @@ impl SessionPool {
                 None => groups.push((loc, vec![entry])),
             }
         }
+        let on_its_way =
+            self.flag_change_on_its_way(groups.iter().flat_map(|(_, list)| list.iter().map(|c| c.0)).collect());
         let (add, remove) = change.imap_lists();
         let span = info_span!("set_flags_many", count = messages.len(), folders = groups.len());
         async {
@@ -452,7 +523,9 @@ impl SessionPool {
                         report.changed += list.len();
                         // As for one mail: the change goes on what is stored now.
                         for (id, _, _) in &list {
-                            if let Ok(now) = self.store.message_flags(*id) {
+                            if let Ok(now) = self.store.message_flags(*id)
+                                && on_its_way.is_the_only_one_for(*id)
+                            {
                                 let _ = self.store.set_message_flags(*id, change.apply(now));
                             }
                         }
@@ -658,6 +731,11 @@ impl SessionPool {
             self.run_alone(f.account_id, |s| {
                 let (from, to, inbox) = (f.path.clone(), path.clone(), inbox.clone());
                 Box::pin(async move {
+                    // A second try after a lost connection: the first may have got through.
+                    let there = s.list_folders().await?;
+                    if !there.iter().any(|f| f.path == from) && there.iter().any(|f| f.path == to) {
+                        return Ok(());
+                    }
                     // Servers refuse to rename the folder a connection has open.
                     s.examine(&inbox).await?;
                     s.rename_folder(&from, &to).await
@@ -708,6 +786,10 @@ impl SessionPool {
                     let trash = trash.map(|t| t.path.clone());
                     let selectable = f.selectable;
                     Box::pin(async move {
+                        // A second try after a lost connection: the first may have got through.
+                        if !s.list_folders().await?.iter().any(|f| f.path == path) {
+                            return Ok(moved.load(std::sync::atomic::Ordering::SeqCst));
+                        }
                         let mut count = 0;
                         if selectable {
                             s.select(&path).await?;

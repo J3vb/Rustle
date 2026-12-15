@@ -9,6 +9,27 @@ use rustle_storage::Store;
 
 use super::*;
 
+/// The main window's view, for what has to reach it from anywhere (Quit).
+struct MainWindow(gpui::WeakEntity<MailView>);
+
+impl gpui::Global for MainWindow {}
+
+pub fn set_main_window(view: &Entity<MailView>, cx: &mut gpui::App) {
+    cx.set_global(MainWindow(view.downgrade()));
+}
+
+/// Ctrl+Q, in whatever window: the main window stops the app, so that every web view is
+/// let go before its window.
+pub fn quit_from_anywhere(cx: &mut gpui::App) {
+    let main = cx.try_global::<MainWindow>().and_then(|main| main.0.upgrade());
+    match main {
+        // After this key press is done with: until then the window it was pressed in
+        // cannot be reached, and a one-mail window would be skipped.
+        Some(main) => cx.defer(move |cx| main.update(cx, |view, cx| view.quit_app(cx))),
+        None => cx.quit(),
+    }
+}
+
 impl MailView {
     /// The view of a window that shows one mail. It has no folder list, saves no layout
     /// or settings and shows no notices or reminders: the main window does all that.

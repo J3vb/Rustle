@@ -45,6 +45,8 @@ struct State {
     slow_open: Option<std::time::Duration>,
     /// A closed connection answers with a plain error, as a broken line can.
     quiet_death: bool,
+    /// The next folder delete is done, but its connection is lost before the answer.
+    lose_delete_answer: bool,
     /// Opening this folder loses the connection, this many times more.
     lose_on: Vec<(String, u32)>,
     open_connections: u32,
@@ -442,6 +444,11 @@ impl FakeBackend {
     /// Simulate the server closing every open connection (idle timeout).
     pub fn drop_connections(&self) {
         self.state.lock().unwrap().generation += 1;
+    }
+
+    /// The next folder delete gets through, but the connection is lost before the answer.
+    pub fn lose_answer_of_next_folder_delete(&self) {
+        self.state.lock().unwrap().lose_delete_answer = true;
     }
 
     /// The next `times` tries to open this folder lose the connection.
@@ -1037,7 +1044,11 @@ impl MailSession for FakeSession {
         if st.folders.keys().any(|p| p.starts_with(&inside)) {
             return Err(EngineError::Server(format!("folder {path} has subfolders")));
         }
-        st.folders.remove(path).map(|_| ()).ok_or_else(|| EngineError::Server(format!("no folder {path}")))
+        st.folders.remove(path).map(|_| ()).ok_or_else(|| EngineError::Server(format!("no folder {path}")))?;
+        if std::mem::take(&mut st.lose_delete_answer) {
+            return Err(EngineError::Lost("simulated: connection cut off before the answer".into()));
+        }
+        Ok(())
     }
 
     async fn is_alive(&mut self) -> bool {

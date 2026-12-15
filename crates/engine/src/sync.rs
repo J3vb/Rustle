@@ -60,6 +60,17 @@ pub struct SyncReport {
 
 impl SyncReport {
     /// Add one folder's numbers. Only an Inbox announces its new mail.
+    /// Add the numbers of another look at some folders.
+    pub(crate) fn merge(&mut self, r: SyncReport) {
+        self.folders += r.folders;
+        self.unchanged_folders += r.unchanged_folders;
+        self.new_messages += r.new_messages;
+        self.flag_changes += r.flag_changes;
+        self.removed_messages += r.removed_messages;
+        self.new_mail.extend(r.new_mail);
+        self.folder_errors.extend(r.folder_errors);
+    }
+
     fn add_folder(&mut self, folder: &rustle_domain::Folder, r: SyncReport) {
         self.folders += 1;
         self.unchanged_folders += r.unchanged_folders;
@@ -93,7 +104,7 @@ pub async fn sync_account(
             }
         };
 
-        let result = sync_folders(store, &mut session, backend, &credentials, account, opts).await;
+        let result = sync_folders(store, &mut session, backend, creds, account, opts).await;
         session.logout().await;
         let mut report = result?;
         report.duration = started.elapsed();
@@ -112,6 +123,9 @@ pub async fn sync_account(
     .instrument(span)
     .await
 }
+
+/// New connections one sync may make after losing its own.
+const MAX_RECONNECTS_PER_SYNC: u32 = 3;
 
 /// Sync only the given folders, without listing folders first, over a connection that is
 /// already open (it stays open). Used after a move, delete or send, where only the folder
@@ -229,7 +243,7 @@ async fn sync_folders(
     store: &Store,
     session: &mut Box<dyn MailSession>,
     backend: &dyn MailBackend,
-    credentials: &rustle_accounts::Credentials,
+    creds: &dyn CredentialSource,
     account: &Account,
     opts: &SyncOptions,
 ) -> Result<SyncReport, EngineError> {
@@ -248,37 +262,53 @@ async fn sync_folders(
     }
 
     let local_folders = store.list_folders(account.id)?;
-    let mut connected_again = false;
+    // New connections this round, and folders in a row that lost theirs.
+    let (mut connected_again, mut lost_in_a_row) = (0, 0);
     for rf in remote.iter().filter(|f| f.selectable) {
         let Some(local) = local_folders.iter().find(|f| f.path == rf.path) else { continue };
         let span = info_span!("folder", path = %rf.path);
-        match sync_folder(store, session.as_mut(), local.id, &rf.path, opts).instrument(span).await {
-            Ok(r) => report.add_folder(local, r),
+        let error = match sync_folder(store, session.as_mut(), local.id, &rf.path, opts).instrument(span).await {
+            Ok(r) => {
+                report.add_folder(local, r);
+                lost_in_a_row = 0;
+                continue;
+            }
             Err(e) if e.is_auth() => return Err(e),
+            Err(e) => e,
+        };
+        warn!(folder = %rf.path, %error, "folder sync failed, skipping");
+        report.folder_errors.push((rf.path.clone(), error.to_string()));
+        // A line can break without saying so: ask before going on with it.
+        if !error.connection_lost() && session.is_alive().await {
+            lost_in_a_row = 0;
+            continue;
+        }
+        // This connection is of no use any more: the other folders get a new one. Two
+        // folders in a row that lose theirs means the line is down, and a few folders
+        // that each break their connection must not turn into a run of logins. The
+        // round then ends with what was read (the caller still hears about new mail).
+        lost_in_a_row += 1;
+        if lost_in_a_row == 2 || connected_again == MAX_RECONNECTS_PER_SYNC {
+            warn!(
+                lost_in_a_row,
+                connected_again, "the connection keeps getting lost, the rest waits for the next sync"
+            );
+            break;
+        }
+        let credentials = creds.credentials(account).await?;
+        match backend.connect(account, &credentials).await {
+            Ok(fresh) => {
+                debug!("connected again for the other folders");
+                *session = fresh;
+                connected_again += 1;
+            }
+            Err(e) if e.is_auth() => {
+                creds.invalidate(account.id);
+                return Err(e);
+            }
             Err(e) => {
-                warn!(folder = %rf.path, error = %e, "folder sync failed, skipping");
-                report.folder_errors.push((rf.path.clone(), e.to_string()));
-                if !e.connection_lost() {
-                    continue;
-                }
-                // This connection is of no use any more. The other folders get one new
-                // connection; if that goes too, the round ends with what was read so far
-                // (the caller still hears about the new mail in it).
-                if connected_again {
-                    warn!("the connection was lost a second time, the rest waits for the next sync");
-                    break;
-                }
-                match backend.connect(account, credentials).await {
-                    Ok(fresh) => {
-                        debug!("connected again for the other folders");
-                        *session = fresh;
-                        connected_again = true;
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "could not connect again, the rest waits for the next sync");
-                        break;
-                    }
-                }
+                warn!(error = %e, "could not connect again, the rest waits for the next sync");
+                break;
             }
         }
     }
@@ -377,8 +407,7 @@ pub(crate) async fn sync_folder(
             }
             Err(e) if e.is_auth() => return Err(e),
             Err(e) if e.connection_lost() => {
-                // Should the question itself be what breaks the connection, it is not asked
-                // again: without a mark the next look reads the folder in full.
+                // Without a mark the next look reads the folder in full, whatever broke here.
                 store.set_sync_mark(folder, None)?;
                 return Err(e);
             }

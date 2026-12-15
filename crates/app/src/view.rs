@@ -45,6 +45,7 @@ use crate::theme::{Theme, scaled};
 mod invite;
 mod outbox;
 mod reader;
+pub use reader::{quit_from_anywhere, set_main_window};
 mod reminders;
 mod sidebar;
 mod web;
