@@ -664,6 +664,15 @@ impl MailView {
         self._form_sub = Some(cx.subscribe(&form, |this: &mut Self, _, ev: &FormEvent, cx| match ev {
             FormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
             FormEvent::SaveSignature { account, text } => this.save_signature(*account, text, cx),
+            FormEvent::SaveCalendarAddress { account, text } => {
+                let result = rustle_engine::calendar::set_calendar_address(this.state.store(), *account, text);
+                if result.is_ok() {
+                    this.engine.send(Command::SyncAccount(*account));
+                }
+                if let Some(form) = &this.form {
+                    form.update(cx, |f, cx| f.calendar_address_result(result, cx));
+                }
+            }
             FormEvent::Close => this.close_form(cx),
         }));
         self.pending_focus = Some(form.read(cx).first_field(cx));
@@ -1179,8 +1188,18 @@ impl MailView {
         };
         self.open_form(mode, cx);
         let signature = self.state.store().signature(account).unwrap_or_default();
+        let calendar = rustle_engine::calendar::calendar_address(self.state.store(), account);
+        if let Err(e) = &calendar {
+            tracing::warn!(error = %e, "could not read the calendar address");
+        }
         if let Some(form) = &self.form {
-            form.update(cx, |f, cx| f.set_signature(signature, cx));
+            form.update(cx, |f, cx| {
+                f.set_signature(signature, cx);
+                match calendar {
+                    Ok(url) => f.set_calendar_address(url.unwrap_or_default(), cx),
+                    Err(e) => f.calendar_address_unreadable(format!("Could not read the calendar address: {e}"), cx),
+                }
+            });
         }
     }
 
@@ -8434,6 +8453,8 @@ mod tests {
     }
 
     mod actions;
+    mod calendar_address;
+    mod compose;
     mod notice_privacy;
     mod safe_link;
     mod templates;
