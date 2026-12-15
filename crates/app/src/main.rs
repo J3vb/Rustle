@@ -287,9 +287,6 @@ fn open_main(
         window.on_window_should_close(cx, move |_, cx| {
             let _ = main.update(cx, |view, cx| {
                 view.close_readers(cx);
-                // A mail still being handed to the engine is kept as a draft too: closing may
-                // cut that off.
-                view.keep_draft_now(cx);
                 // Closing may wait for a running send or move; the window must not freeze for it.
                 view.stop_engine_in_background();
             });

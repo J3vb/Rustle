@@ -49,7 +49,7 @@ fn close_window_of(view: &gpui::WeakEntity<MailView>, cx: &mut gpui::App) {
 
 impl MailView {
     /// Keep what is being written in this window as a draft, also a mail still being sent.
-    pub fn keep_draft_now(&mut self, cx: &mut Context<Self>) {
+    fn keep_draft_now(&mut self, cx: &mut Context<Self>) {
         if let Some(compose) = self.compose.clone() {
             compose.update(cx, |c, cx| {
                 c.save_draft(cx);
