@@ -14,6 +14,10 @@ impl Engine {
         match result {
             Ok(account) => {
                 let _ = self.events.send(Event::EventSaved { account, deleted }).await;
+                // Closing: the change is saved; reading the calendar again waits for the next start.
+                if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 if let Some(ev) = self.sync_calendars(account).await {
                     let _ = self.events.send(ev).await;
                 }
@@ -86,23 +90,20 @@ impl Engine {
         })
     }
 
-    /// Subscribe to a web calendar in the background (`Command::SubscribeCalendar`).
-    pub(super) fn subscribe_web_calendar(self: Arc<Self>, account: AccountId, url: String) {
-        tokio::spawn(async move {
-            let now = chrono::Utc::now().timestamp();
-            let ev =
-                match crate::webcal::subscribe(&self.cfg.store, self.cfg.backend.as_ref(), account, &url, now).await {
-                    Ok((_, name)) => {
-                        let _ = self.events.send(Event::CalendarSynced { account, changed: true }).await;
-                        Event::WebCalendarAdded { account, name }
-                    }
-                    Err(e) => {
-                        warn!(%account, error = %e, "web calendar not added");
-                        Event::WebCalendarFailed { error: e.to_string() }
-                    }
-                };
-            let _ = self.events.send(ev).await;
-        });
+    /// Subscribe to a web calendar (`Command::SubscribeCalendar`; runs in the background).
+    pub(super) async fn subscribe_web_calendar(self: Arc<Self>, account: AccountId, url: String) {
+        let now = chrono::Utc::now().timestamp();
+        let ev = match crate::webcal::subscribe(&self.cfg.store, self.cfg.backend.as_ref(), account, &url, now).await {
+            Ok((_, name)) => {
+                let _ = self.events.send(Event::CalendarSynced { account, changed: true }).await;
+                Event::WebCalendarAdded { account, name }
+            }
+            Err(e) => {
+                warn!(%account, error = %e, "web calendar not added");
+                Event::WebCalendarFailed { error: e.to_string() }
+            }
+        };
+        let _ = self.events.send(ev).await;
     }
 
     /// Remove a web calendar; server calendars are refused (`Command::RemoveWebCalendar`).
