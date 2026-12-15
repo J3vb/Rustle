@@ -579,6 +579,8 @@ impl Render for SettingsView {
 
         div()
             .id("settings")
+            .role(gpui::Role::Dialog)
+            .aria_label("Settings")
             .debug_selector(|| "settings".into())
             .key_context("Settings")
             .track_focus(&self.focus)

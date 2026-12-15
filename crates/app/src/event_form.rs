@@ -94,23 +94,23 @@ impl EventForm {
             }
             Target::Existing(ev) => (ev.calendar, ev.url.clone(), ev.repeats, FormValues::for_event(&ev.occurrence)),
         };
-        let input = |cx: &mut Context<Self>, placeholder: &'static str, tab: isize, text: &str| {
+        let input = |cx: &mut Context<Self>, name: &'static str, placeholder: &'static str, tab: isize, text: &str| {
             let text = text.to_string();
             cx.new(|cx| {
-                let mut i = TextInput::new(placeholder, tab, cx);
+                let mut i = TextInput::new(placeholder, tab, cx).named(name);
                 i.set_text(text, cx);
                 i
             })
         };
-        let title = input(cx, "Title", 1, &values.title);
-        let start_date = input(cx, "dd/mm/yyyy", 2, &values.start_date);
-        let start_time = input(cx, "hh:mm", 3, &values.start_time);
-        let end_date = input(cx, "dd/mm/yyyy", 4, &values.end_date);
-        let end_time = input(cx, "hh:mm", 5, &values.end_time);
-        let location = input(cx, "Location (optional)", 6, &values.location);
+        let title = input(cx, "Title", "Title", 1, &values.title);
+        let start_date = input(cx, "Start date", "dd/mm/yyyy", 2, &values.start_date);
+        let start_time = input(cx, "Start time", "hh:mm", 3, &values.start_time);
+        let end_date = input(cx, "End date", "dd/mm/yyyy", 4, &values.end_date);
+        let end_time = input(cx, "End time", "hh:mm", 5, &values.end_time);
+        let location = input(cx, "Location", "Location (optional)", 6, &values.location);
         let notes_text = values.notes.clone();
         let notes = cx.new(|cx| {
-            let mut a = TextArea::new("Notes (optional)", 7, cx);
+            let mut a = TextArea::new("Notes (optional)", 7, cx).named("Notes");
             a.set_text(notes_text, 0, cx);
             a
         });
@@ -437,6 +437,8 @@ impl Render for EventForm {
 
         div()
             .id("event-form")
+            .role(gpui::Role::Dialog)
+            .aria_label("Event")
             .debug_selector(|| "event-form".into())
             .key_context("EventForm")
             .track_focus(&self.focus)
