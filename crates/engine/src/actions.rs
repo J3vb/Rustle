@@ -410,9 +410,16 @@ const UIDS_PER_COMMAND: usize = 500;
 impl SessionPool {
     /// Mark every unread message of a folder as read.
     pub async fn mark_folder_read(&self, folder: FolderId) -> BulkFlagReport {
+        let started = self.start_mark_folder_read(folder);
+        self.send_flags_many(started).await
+    }
+
+    /// The first half of [`Self::mark_folder_read`], without waiting (see [`Self::start_flags`]).
+    pub fn start_mark_folder_read(&self, folder: FolderId) -> StartedBulkFlags {
+        let read = FlagChange { seen: Some(true), ..Default::default() };
         match self.store.unread_messages(folder) {
-            Ok(ids) => self.set_flags_many(&ids, FlagChange { seen: Some(true), ..Default::default() }).await,
-            Err(e) => BulkFlagReport { error: Some(e.into()), ..Default::default() },
+            Ok(ids) => self.start_flags_many(&ids, read),
+            Err(e) => self.start_flags_many(&[], read).failed(e.into()),
         }
     }
 

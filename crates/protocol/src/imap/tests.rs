@@ -230,6 +230,7 @@ async fn the_answers_to_a_folder_list_a_header_fetch_and_a_mail_fetch_are_read()
          * 1 FETCH (UID 4 FLAGS (\\Seen) INTERNALDATE \"17-Jul-1996 02:44:25 -0700\" RFC822.SIZE 900 \
          BODY[HEADER.FIELDS (SUBJECT)] {16}\r\nSubject: Hello\r\n)\r\n\
          * 2 FETCH (UID 9 BODY[]<0> {5}\r\nhello)\r\n\
+         * 1 FETCH (UID 4 FLAGS (\\Seen \\Flagged) MODSEQ (20))\r\n\
          * 3 EXISTS\r\n{tag} OK done\r\n",
     )
     .await;
@@ -244,9 +245,11 @@ async fn the_answers_to_a_folder_list_a_header_fetch_and_a_mail_fetch_are_read()
         ]
     );
     let heads = conn.fetch_headers(&[4]).await.unwrap();
-    assert_eq!(heads.len(), 1, "the line about mail 9 was not asked for");
+    // Review: a line about mail 9 (not asked for) and the server's news about a flag of
+    // mail 4 each showed up as an empty mail.
+    assert_eq!(heads.len(), 1, "{heads:?}");
     assert_eq!((heads[0].uid, heads[0].subject.as_str(), heads[0].size), (4, "Hello", 900));
-    assert!(heads[0].flags.seen);
+    assert!(heads[0].flags.seen && heads[0].flags.flagged, "the newest flags");
     assert_eq!(heads[0].date, 837_596_665, "no Date line: the day it arrived");
     assert_eq!(conn.fetch_raw(9).await.unwrap().as_deref(), Some(&b"hello"[..]));
     assert_eq!(conn.fetch_raw(5).await.unwrap(), None, "a line about another mail is not this one");

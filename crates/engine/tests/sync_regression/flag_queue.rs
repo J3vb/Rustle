@@ -118,3 +118,23 @@ async fn a_refused_flag_change_does_not_take_back_the_clicks_behind_it() {
     s.server.fail_actions(false);
     assert!(pool.send_flags(second).await.unwrap().seen);
 }
+
+/// Review: "mark folder read" took its place in line inside its task, after a click on
+/// one of its mails that came right after it. That mail ended read.
+#[tokio::test]
+async fn a_click_right_after_mark_folder_read_has_the_last_word() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.server.deliver("INBOX", "B", "a@example.com", 200);
+    s.sync().await;
+    let m = s.first_inbox_message();
+    let pool = s.pool();
+    let folder = pool.start_mark_folder_read(s.inbox().id);
+    let click = pool.start_flags(m.id, unread()).unwrap();
+    let (b, a) = tokio::join!(pool.send_flags(click), pool.send_flags_many(folder));
+    assert_eq!(a.changed, 2);
+    b.unwrap();
+    let uid = s.store.message_location(m.id).unwrap().uid;
+    assert!(!s.server.flags("INBOX", uid).unwrap().seen, "the last click was unread");
+    assert!(!s.store.message_flags(m.id).unwrap().seen);
+}

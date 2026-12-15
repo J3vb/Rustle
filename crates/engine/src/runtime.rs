@@ -746,9 +746,11 @@ impl Engine {
                     });
                 }
                 Command::MarkFolderRead(folder) => {
+                    // In line here, so a click on one of its mails right after has the last word.
+                    let started = self.pool.start_mark_folder_read(folder);
                     let me = self.clone();
                     tokio::spawn(async move {
-                        let report = me.pool.mark_folder_read(folder).await;
+                        let report = me.pool.send_flags_many(started).await;
                         let error = report.error.map(|e| e.to_string());
                         let _ = me.events.send(Event::FlagsChanged { changed: report.changed, error }).await;
                     });

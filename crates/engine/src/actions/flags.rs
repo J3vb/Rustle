@@ -373,6 +373,14 @@ pub struct StartedBulkFlags {
     error: Option<EngineError>,
 }
 
+impl StartedBulkFlags {
+    /// Nothing could be started: the report says why.
+    pub(super) fn failed(mut self, error: EngineError) -> Self {
+        self.error.get_or_insert(error);
+        self
+    }
+}
+
 impl SessionPool {
     /// Change the same flags on many messages: locally right away, then on the
     /// server with one command per folder. A folder the server refuses is undone locally.
@@ -383,6 +391,7 @@ impl SessionPool {
 
     /// The first half of [`Self::set_flags_many`], without waiting (see [`Self::start_flags`]).
     pub fn start_flags_many(&self, messages: &[MessageId], change: FlagChange) -> StartedBulkFlags {
+        let took = std::time::Instant::now();
         let mut error = None;
         // Each mail is listed just before it is written here, and taken off when its folder is done.
         let mut on_its_way = self.flag_change_on_its_way(change);
@@ -410,6 +419,7 @@ impl SessionPool {
             }
         }
         on_its_way.goes_to(groups.iter().map(|(loc, _)| loc.account).collect());
+        debug!(count = messages.len(), took_ms = took.elapsed().as_millis() as u64, "bulk flag change shown");
         StartedBulkFlags { on_its_way, groups, count: messages.len(), error }
     }
 

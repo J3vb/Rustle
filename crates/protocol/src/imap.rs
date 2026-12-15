@@ -358,10 +358,20 @@ impl ImapConnection {
                 "UID FETCH {} (UID FLAGS INTERNALDATE RFC822.SIZE {LIST_HEADER_FIELDS})",
                 uidset::format(batch)
             );
-            // A server may also tell about other mail meanwhile (a flag set elsewhere): only
-            // the mails asked for count, or such a line would show up as an empty mail.
+            // A server may also tell about other mail meanwhile (a flag set elsewhere), or
+            // split one answer: only the mails asked for count, each once, or such a line
+            // would show up as an empty mail.
             let asked: std::collections::HashSet<u32> = batch.iter().copied().collect();
-            self.ask(&command, |line| out.extend(headers_of(line).filter(|h| asked.contains(&h.uid)))).await?;
+            let mut parts: Vec<HeaderPart> = Vec::with_capacity(batch.len());
+            self.ask(&command, |line| {
+                let Some(part) = HeaderPart::of(line).filter(|p| asked.contains(&p.uid)) else { return };
+                match parts.iter_mut().find(|p| p.uid == part.uid) {
+                    Some(earlier) => earlier.add(part),
+                    None => parts.push(part),
+                }
+            })
+            .await?;
+            out.extend(parts.into_iter().filter(HeaderPart::answers_the_question).map(HeaderPart::into_headers));
         }
         debug!(fetched = out.len(), "headers fetched");
         Ok(out)
@@ -577,40 +587,71 @@ fn uid_and_flags(line: &async_imap::imap_proto::Response<'_>) -> Option<(u32, Fl
     Some((uid, flags))
 }
 
-/// The list's header data in one line of a fetch answer, when it has a UID.
-fn headers_of(line: &async_imap::imap_proto::Response<'_>) -> Option<MessageHeaders> {
-    use async_imap::imap_proto::{AttributeValue, MessageSection, Response, SectionPath};
-    let Response::Fetch(_, attributes) = line else { return None };
-    let (mut uid, mut size, mut flags, mut internal, mut head) = (None, None, Flags::default(), None, None);
-    for a in attributes {
-        match a {
-            AttributeValue::Uid(u) => uid = Some(*u),
-            AttributeValue::Rfc822Size(s) => size = Some(*s),
-            AttributeValue::Flags(f) => flags = Flags::from_imap(f.iter().map(|f| f.as_ref())),
-            AttributeValue::InternalDate(d) => internal = Some(d.as_ref()),
-            AttributeValue::BodySection {
-                section: Some(SectionPath::Full(MessageSection::Header)),
-                data: Some(h),
-                ..
+/// What one line of a header fetch said about one mail. A server may split its answer
+/// over more lines, or add a line of its own when a flag changes meanwhile.
+struct HeaderPart {
+    uid: u32,
+    size: Option<u32>,
+    flags: Option<Flags>,
+    arrived: Option<i64>,
+    head: Option<Vec<u8>>,
+}
+
+impl HeaderPart {
+    fn of(line: &async_imap::imap_proto::Response<'_>) -> Option<Self> {
+        use async_imap::imap_proto::{AttributeValue, MessageSection, Response, SectionPath};
+        let Response::Fetch(_, attributes) = line else { return None };
+        let mut part = HeaderPart { uid: 0, size: None, flags: None, arrived: None, head: None };
+        let mut uid = None;
+        for a in attributes {
+            match a {
+                AttributeValue::Uid(u) => uid = Some(*u),
+                AttributeValue::Rfc822Size(s) => part.size = Some(*s),
+                AttributeValue::Flags(f) => part.flags = Some(Flags::from_imap(f.iter().map(|f| f.as_ref()))),
+                AttributeValue::InternalDate(d) => {
+                    part.arrived = chrono::DateTime::parse_from_str(d, INTERNAL_DATE).ok().map(|d| d.timestamp())
+                }
+                AttributeValue::BodySection {
+                    section: Some(SectionPath::Full(MessageSection::Header)),
+                    data: Some(h),
+                    ..
+                }
+                | AttributeValue::Rfc822Header(Some(h)) => part.head = part.head.or(Some(h.to_vec())),
+                _ => {}
             }
-            | AttributeValue::Rfc822Header(Some(h)) => head = head.or(Some(h.as_ref())),
-            _ => {}
+        }
+        part.uid = uid?;
+        Some(part)
+    }
+
+    fn add(&mut self, more: HeaderPart) {
+        self.size = self.size.or(more.size);
+        self.flags = more.flags.or(self.flags);
+        self.arrived = self.arrived.or(more.arrived);
+        self.head = self.head.take().or(more.head);
+    }
+
+    /// Something only the list's own question asks for: a line with flags alone is the
+    /// server's news about a flag, not a mail.
+    fn answers_the_question(&self) -> bool {
+        self.head.is_some() || self.size.is_some() || self.arrived.is_some()
+    }
+
+    fn into_headers(self) -> MessageHeaders {
+        let parsed = self.head.as_deref().map(headers::parse).unwrap_or_default();
+        MessageHeaders {
+            uid: self.uid,
+            subject: parsed.subject,
+            from: parsed.from,
+            to: parsed.to,
+            date: parsed.date.or(self.arrived).unwrap_or(0),
+            flags: self.flags.unwrap_or_default(),
+            size: self.size.unwrap_or(0),
+            message_id_header: parsed.message_id,
+            has_attachments: parsed.has_attachments,
+            references: parsed.references,
         }
     }
-    let parsed = head.map(headers::parse).unwrap_or_default();
-    let internal = internal.and_then(|d| chrono::DateTime::parse_from_str(d, INTERNAL_DATE).ok());
-    Some(MessageHeaders {
-        uid: uid?,
-        subject: parsed.subject,
-        from: parsed.from,
-        to: parsed.to,
-        date: parsed.date.or_else(|| internal.map(|d| d.timestamp())).unwrap_or(0),
-        flags,
-        size: size.unwrap_or(0),
-        message_id_header: parsed.message_id,
-        has_attachments: parsed.has_attachments,
-        references: parsed.references,
-    })
 }
 
 /// How a server writes when a mail arrived (INTERNALDATE).
