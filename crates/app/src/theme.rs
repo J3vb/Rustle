@@ -1,8 +1,39 @@
-//! "Night" theme: dark, compact, Zed-like. Colours from the chosen mockup (design B).
+//! Colours and sizes of the window. Dark ("Night", compact, Zed-like, from the chosen
+//! mockup, design B) or light, as chosen in Settings.
+//!
+//! Which of the two is a flag of the screen thread, so every `Theme::text()` and the
+//! like picks its colour without passing the theme around.
 
-use gpui::{Hsla, Rems, rems, rgb};
+use std::cell::Cell;
+
+use gpui::{Hsla, Rems, WindowAppearance, rems, rgb};
+
+use crate::settings::Appearance;
 
 pub struct Theme;
+
+thread_local! {
+    static LIGHT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Draw with the light colours from now on (or the dark ones). True when that changed.
+pub fn set_light(light: bool) -> bool {
+    LIGHT.with(|l| l.replace(light) != light)
+}
+
+pub fn is_light() -> bool {
+    LIGHT.with(Cell::get)
+}
+
+/// Use the colours chosen in Settings; `system` is how Windows looks right now.
+pub fn use_appearance(choice: Appearance, system: WindowAppearance) -> bool {
+    let system_light = matches!(system, WindowAppearance::Light | WindowAppearance::VibrantLight);
+    set_light(choice.is_light(system_light))
+}
+
+fn pick(dark: u32, light: u32) -> Hsla {
+    rgb(if is_light() { light } else { dark }).into()
+}
 
 /// Make the fonts that come with Rustle usable by name (see `assets/fonts`).
 pub fn add_bundled_fonts(cx: &gpui::App) {
@@ -25,84 +56,95 @@ pub fn scaled(px_at_normal: f32) -> Rems {
 
 impl Theme {
     pub fn bg() -> Hsla {
-        rgb(0x1b1d22).into()
+        pick(0x1b1d22, 0xffffff)
     }
     pub fn sidebar() -> Hsla {
-        rgb(0x1f2127).into()
+        pick(0x1f2127, 0xf4f5f7)
     }
     pub fn bar() -> Hsla {
-        rgb(0x23262d).into()
+        pick(0x23262d, 0xeceef1)
     }
     pub fn border() -> Hsla {
-        rgb(0x31353d).into()
+        pick(0x31353d, 0xd3d7de)
     }
     /// Edges of inputs, chips and dialogs.
     pub fn input_border() -> Hsla {
-        rgb(0x3a3f48).into()
+        pick(0x3a3f48, 0xb9bfc8)
     }
     /// Links in mail text.
     pub fn link() -> Hsla {
-        rgb(0x7fb4e8).into()
+        pick(0x7fb4e8, 0x1d5fb0)
     }
     /// The bar beside quoted text in replies.
     pub fn quote_bar() -> Hsla {
-        rgb(0x4a505b).into()
+        pick(0x4a505b, 0xc3c8d0)
     }
     /// Background of a chosen chip (accent, dimmed).
     pub fn accent_soft() -> Hsla {
-        rgb(0x3a2e25).into()
+        pick(0x3a2e25, 0xfbe6d4)
     }
     pub fn row_border() -> Hsla {
-        rgb(0x25282f).into()
+        pick(0x25282f, 0xeceef1)
     }
     pub fn hover() -> Hsla {
-        rgb(0x2a2d35).into()
+        pick(0x2a2d35, 0xe6e9ee)
     }
     pub fn selected() -> Hsla {
-        rgb(0x2c3340).into()
+        pick(0x2c3340, 0xd9e4f4)
     }
     /// Background of text marked with the mouse in a message.
     pub fn text_marked() -> Hsla {
-        rgb(0x34496b).into()
+        pick(0x34496b, 0xb3d1f7)
     }
     pub fn text() -> Hsla {
-        rgb(0xd6d9de).into()
+        pick(0xd6d9de, 0x1f2328)
     }
     pub fn text_read() -> Hsla {
-        rgb(0xc3c7ce).into()
+        pick(0xc3c7ce, 0x454b54)
     }
     pub fn bright() -> Hsla {
-        rgb(0xffffff).into()
+        pick(0xffffff, 0x000000)
     }
     pub fn muted() -> Hsla {
-        rgb(0x8a919c).into()
+        pick(0x8a919c, 0x646b76)
     }
     pub fn accent() -> Hsla {
-        rgb(0xe8914f).into()
+        pick(0xe8914f, 0xb85a17)
     }
     pub fn ok() -> Hsla {
-        rgb(0x7bc47f).into()
+        pick(0x7bc47f, 0x2b7a30)
     }
     pub fn error() -> Hsla {
-        rgb(0xf28b82).into()
+        pick(0xf28b82, 0xc0261d)
     }
     pub fn warn() -> Hsla {
-        rgb(0xf59e0b).into()
+        pick(0xf59e0b, 0xa85a04)
     }
     pub fn debug() -> Hsla {
-        rgb(0x6f737a).into()
+        pick(0x6f737a, 0x8a8f96)
     }
 
     /// One colour per account, in the order accounts were added.
     pub fn account_color(index: usize) -> Hsla {
-        const COLORS: [u32; 5] = [0xf59e0b, 0xf28b82, 0x7aa2f7, 0x7bc47f, 0xc9b8ff];
-        rgb(COLORS[index % COLORS.len()]).into()
+        const DARK: [u32; 5] = [0xf59e0b, 0xf28b82, 0x7aa2f7, 0x7bc47f, 0xc9b8ff];
+        const LIGHT: [u32; 5] = [0xc27c06, 0xd2453a, 0x3f6fd9, 0x3c8f41, 0x8061c9];
+        pick(DARK[index % DARK.len()], LIGHT[index % LIGHT.len()])
     }
 
     /// The colour of an account in the folder list: its envelope and its name.
     pub fn account_tint(index: usize) -> Hsla {
-        const COLORS: [u32; 6] = [0xE0B44C, 0x6CA6F0, 0x5CC6B4, 0xB48CF0, 0xF28B82, 0x6CC79A];
-        rgb(COLORS[index % COLORS.len()]).into()
+        const DARK: [u32; 6] = [0xE0B44C, 0x6CA6F0, 0x5CC6B4, 0xB48CF0, 0xF28B82, 0x6CC79A];
+        const LIGHT: [u32; 6] = [0x9A7210, 0x2F68B8, 0x16806F, 0x7650C0, 0xC23B30, 0x2C8456];
+        pick(DARK[index % DARK.len()], LIGHT[index % LIGHT.len()])
+    }
+
+    /// The square with a person's initials on the contacts screen.
+    pub fn initials_bg() -> Hsla {
+        pick(0x3a3550, 0xe6e0f7)
+    }
+
+    pub fn initials_text() -> Hsla {
+        pick(0xc9b8ff, 0x5a3fa8)
     }
 
     pub fn font_family() -> &'static str {
@@ -123,5 +165,51 @@ impl Theme {
         } else {
             "DejaVu Sans Mono"
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contrast(a: Hsla, b: Hsla) -> f32 {
+        let lum = |c: Hsla| {
+            let c = c.to_rgb();
+            let f = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+        };
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn both_looks_keep_text_readable() {
+        for light in [false, true] {
+            set_light(light);
+            for bg in [Theme::bg(), Theme::sidebar(), Theme::bar(), Theme::hover(), Theme::selected()] {
+                assert!(contrast(Theme::text(), bg) >= 7., "text, light={light}");
+                assert!(contrast(Theme::text_read(), bg) >= 4.5, "read text, light={light}");
+                assert!(contrast(Theme::link(), bg) >= 4.5, "links, light={light}");
+                assert!(contrast(Theme::error(), bg) >= 4.5, "errors, light={light}");
+                assert!(contrast(Theme::muted(), bg) >= 3., "muted text, light={light}");
+            }
+            for i in 0..6 {
+                assert!(contrast(Theme::account_tint(i), Theme::sidebar()) >= 3., "account {i}, light={light}");
+            }
+        }
+        set_light(false);
+    }
+
+    #[test]
+    fn the_choice_and_windows_decide_the_look() {
+        assert!(use_appearance(Appearance::Light, WindowAppearance::Dark));
+        assert!(is_light());
+        assert!(!use_appearance(Appearance::Light, WindowAppearance::Dark), "no change the second time");
+        assert!(use_appearance(Appearance::FollowWindows, WindowAppearance::Dark));
+        assert!(!is_light());
+        use_appearance(Appearance::FollowWindows, WindowAppearance::VibrantLight);
+        assert!(is_light());
+        use_appearance(Appearance::Dark, WindowAppearance::Light);
+        assert!(!is_light());
     }
 }

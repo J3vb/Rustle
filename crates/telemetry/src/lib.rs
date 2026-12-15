@@ -270,8 +270,55 @@ pub struct Telemetry {
     _file_guard: Option<WorkerGuard>,
 }
 
+/// Crates that log what goes over the wire: IMAP commands (with the password or
+/// the sign-in token), SMTP commands and whole mails. Their logs are capped here,
+/// whatever `RUSTLE_LOG` asks for.
+const WIRE_LOGGERS: &[(&str, &str)] = &[
+    ("async_imap", "off"),
+    ("imap_proto", "off"),
+    ("lettre", "info"),
+    ("hyper", "info"),
+    ("hyper_util", "info"),
+    ("h2", "info"),
+    ("reqwest", "info"),
+    ("rustls", "info"),
+];
+
+/// A hard cap on [`WIRE_LOGGERS`], next to the `RUSTLE_LOG` filter. Both must let an
+/// event through. Needed because a span directive (`rustle_engine[sync]=trace`)
+/// turns on every event inside that span, whatever its target.
+fn wire_cap() -> tracing_subscriber::filter::Targets {
+    WIRE_LOGGERS.iter().fold(
+        tracing_subscriber::filter::Targets::new().with_default(tracing::level_filters::LevelFilter::TRACE),
+        |targets, (name, level)| {
+            targets.with_target(*name, level.parse().unwrap_or(tracing::level_filters::LevelFilter::OFF))
+        },
+    )
+}
+
 fn filter() -> EnvFilter {
-    EnvFilter::try_from_env(ENV_VAR).unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER))
+    let wanted = std::env::var(ENV_VAR).ok();
+    EnvFilter::try_new(filter_spec(wanted.as_deref())).unwrap_or_else(|_| EnvFilter::new(filter_spec(None)))
+}
+
+/// `RUSTLE_LOG` (or the default) without its directives for [`WIRE_LOGGERS`],
+/// then the caps for those crates.
+fn filter_spec(wanted: Option<&str>) -> String {
+    let wanted = wanted.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_FILTER);
+    let is_wire = |directive: &str| {
+        let target = directive.split(['=', '[']).next().unwrap_or("").trim();
+        WIRE_LOGGERS
+            .iter()
+            .any(|(name, _)| target == *name || target.strip_prefix(name).is_some_and(|rest| rest.starts_with("::")))
+    };
+    wanted
+        .split(',')
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && !is_wire(d))
+        .map(str::to_string)
+        .chain(WIRE_LOGGERS.iter().map(|(name, level)| format!("{name}={level}")))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Install the global subscriber. Call once at startup.
@@ -297,6 +344,7 @@ pub fn init(opts: TelemetryOptions) -> Telemetry {
 
     let result = tracing_subscriber::registry()
         .with(filter())
+        .with(wire_cap())
         .with(console_layer)
         .with(file_layer)
         .with(BufferLayer::new(buffer.clone()))
@@ -349,6 +397,60 @@ fn install_panic_hook() {
 
 #[cfg(test)]
 mod tests {
+
+    /// Security review finding 7: `RUSTLE_LOG=trace` wrote the IMAP password, the
+    /// sign-in token and whole mails into the plain-text log through async-imap.
+    #[test]
+    fn wire_logs_stay_off_whatever_rustle_log_says() {
+        let caps =
+            "async_imap=off,imap_proto=off,lettre=info,hyper=info,hyper_util=info,h2=info,reqwest=info,rustls=info";
+        assert_eq!(filter_spec(Some("trace")), format!("trace,{caps}"));
+        assert_eq!(
+            filter_spec(Some(
+                "info, async_imap::imap_stream=trace,async_imap=trace,lettre[x]=debug,rustle_protocol=trace"
+            )),
+            format!("info,rustle_protocol=trace,{caps}")
+        );
+        assert_eq!(filter_spec(Some("async_imapx=trace")), format!("async_imapx=trace,{caps}"), "another crate");
+        assert_eq!(filter_spec(None), format!("{DEFAULT_FILTER},{caps}"));
+        assert_eq!(filter_spec(Some("  ")), format!("{DEFAULT_FILTER},{caps}"));
+        for spec in [None, Some("trace"), Some("debug,async_imap=trace")] {
+            assert!(EnvFilter::try_new(filter_spec(spec)).is_ok(), "{spec:?}");
+        }
+    }
+
+    /// Review finding on the fix above: a span directive turned on every event in
+    /// the span, async-imap's included. The cap layer stops them anyway.
+    #[test]
+    fn a_span_directive_does_not_turn_wire_logs_back_on() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Count(Arc<AtomicUsize>);
+        impl<S: tracing::Subscriber> Layer<S> for Count {
+            fn on_event(&self, _: &tracing::Event<'_>, _: Context<'_, S>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let seen = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry()
+            .with(EnvFilter::try_new(filter_spec(Some("info,rustle_engine[sync]=trace"))).unwrap())
+            .with(wire_cap())
+            .with(Count(seen.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!(target: "rustle_engine", "sync");
+            let _in = span.enter();
+            tracing::trace!(target: "async_imap::imap_stream", "wire line");
+            tracing::trace!(target: "imap_proto::parser", "wire line");
+            tracing::debug!(target: "lettre::transport", "wire line");
+            assert_eq!(seen.load(Ordering::SeqCst), 0, "no wire log may get through");
+            tracing::trace!(target: "rustle_engine::sync", "our own trace line");
+        });
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "the span directive still works for Rustle's own logs");
+        assert!(!wire_cap().would_enable("async_imap", &tracing::Level::ERROR));
+        assert!(!wire_cap().would_enable("lettre::smtp", &tracing::Level::DEBUG));
+        assert!(wire_cap().would_enable("rustle_engine", &tracing::Level::TRACE));
+    }
+
     use super::*;
     use tracing::subscriber::with_default;
 
