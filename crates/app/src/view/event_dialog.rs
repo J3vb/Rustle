@@ -1,0 +1,78 @@
+//! The event dialog (new or changed event) and what calendar events from the
+//! engine do to the calendar screen and that dialog.
+
+use gpui::prelude::*;
+use gpui::{Context, Focusable};
+
+use super::MailView;
+use crate::event_form::{EventForm, EventFormEvent};
+
+impl MailView {
+    pub fn open_event_form(&mut self, target: crate::event_form::Target, cx: &mut Context<Self>) {
+        let (calendars, zone, today) = {
+            let c = self.calendar.read(cx);
+            (c.state.calendars.iter().filter(|cal| !cal.web).cloned().collect(), c.state.zone(), c.state.today)
+        };
+        let form = cx.new(|cx| EventForm::new(target, calendars, zone, today, cx));
+        self._event_form_sub = Some(cx.subscribe(&form, |this: &mut Self, _, ev: &EventFormEvent, cx| match ev {
+            EventFormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
+            EventFormEvent::Close => this.close_event_form(cx),
+        }));
+        self.pending_focus = Some(form.read(cx).first_field(cx));
+        self.event_form = Some(form);
+        cx.notify();
+    }
+
+    pub(super) fn close_event_form(&mut self, cx: &mut Context<Self>) {
+        self.event_form = None;
+        self._event_form_sub = None;
+        self.pending_focus = Some(self.calendar.read(cx).focus_handle(cx));
+        cx.notify();
+    }
+
+    /// Close the dialog when its job is done, or show why it failed.
+    pub(super) fn calendar_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
+        use rustle_engine::Event;
+        match event {
+            Event::CalendarSynced { changed, .. } => self.calendar.update(cx, |c, cx| {
+                c.problems.clear();
+                if *changed || !c.state.has_calendars() {
+                    c.reload(cx);
+                }
+            }),
+            Event::AccountRemoved { .. } => self.calendar.update(cx, |c, cx| c.reload(cx)),
+            Event::EventSaved { .. } => {
+                self.calendar.update(cx, |c, cx| c.reload(cx));
+                if self.event_form.is_some() {
+                    self.close_event_form(cx);
+                }
+            }
+            Event::EventFailed { error, needs_sign_in } => {
+                let text = if *needs_sign_in {
+                    "The calendar server refused the login. Sign in to this account again, then retry.".to_string()
+                } else {
+                    format!("Not saved: {error}")
+                };
+                if let Some(form) = &self.event_form {
+                    form.update(cx, |f, cx| f.set_error(text, cx));
+                }
+            }
+            Event::CalendarFailed { account, error, needs_sign_in } => {
+                let email = self.state.account_email(*account);
+                let text = if let Some(advice) = self.state.permission_advice(*account, error) {
+                    format!("{email}: {advice}")
+                } else if *needs_sign_in {
+                    format!("{email}: sign in again to allow calendar access.")
+                } else {
+                    format!("{email}: {error}")
+                };
+                self.calendar.update(cx, |c, cx| {
+                    c.problems.retain(|p| !p.starts_with(&format!("{email}:")));
+                    c.problems.push(text);
+                    cx.notify();
+                });
+            }
+            _ => {}
+        }
+    }
+}
