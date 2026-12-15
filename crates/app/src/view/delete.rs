@@ -79,13 +79,13 @@ impl MailView {
         self.a_delete_ended(&[]);
         // Mail that went another way meanwhile (deleted in its own window, Trash emptied)
         // is left out: one unknown mail would make the engine refuse the whole delete.
-        let store = self.state.store();
+        // So is a row number the store gave to a new mail meanwhile.
         let cmds: Vec<Command> = held
             .cmds
             .into_iter()
             .filter_map(|cmd| match cmd {
-                Command::Delete(mut ids) => {
-                    ids.retain(|id| store.message_location(*id).is_ok());
+                Command::Delete(ids) => {
+                    let ids = self.state.still_held(&ids);
                     (!ids.is_empty()).then_some(Command::Delete(ids))
                 }
                 other => Some(other),

@@ -393,6 +393,8 @@ const REFRESH_AGAIN_AFTER: Duration = Duration::from_secs(2);
 pub struct Engine {
     pub(crate) cfg: EngineConfig,
     running: Mutex<HashSet<AccountId>>,
+    /// Accounts that need a sync that starts after now (one running may have started too early).
+    sync_again: Mutex<HashSet<AccountId>>,
     pub(crate) events: Sender<Event>,
     pub(crate) pool: SessionPool,
     /// Wakes the outbox worker, see [`crate::outbox`].
@@ -442,6 +444,7 @@ impl Engine {
                 let engine = Arc::new(Engine {
                     cfg,
                     running: Mutex::new(HashSet::new()),
+                    sync_again: Mutex::new(HashSet::new()),
                     events: ev_tx,
                     pool,
                     outbox_wake: tokio::sync::Notify::new(),
@@ -793,7 +796,7 @@ impl Engine {
                                     .await;
                                 // The list was cleared before the server said no: a sync brings the mail back.
                                 if let Some(account) = account {
-                                    me.spawn_sync(account);
+                                    me.sync_after_now(account);
                                 }
                             }
                         }
@@ -876,7 +879,7 @@ impl Engine {
                 let _ = self.events.send(Event::RelocateFailed { error: e.to_string(), messages }).await;
                 // The mail left the list before the server said no: a full sync brings it back.
                 if let Some(account) = account {
-                    self.spawn_sync(account);
+                    self.sync_after_now(account);
                 }
             }
         }
@@ -1053,6 +1056,13 @@ impl Engine {
         self.outlook_calendar_at.lock().unwrap().remove(&account);
     }
 
+    /// A sync that starts after now: a move or delete failed, and a sync that is already
+    /// running may have left its mail out. Its mail comes back with this one.
+    fn sync_after_now(self: Arc<Self>, account: AccountId) {
+        self.sync_again.lock().unwrap().insert(account);
+        self.spawn_sync(account);
+    }
+
     fn spawn_sync(self: Arc<Self>, account: AccountId) {
         if !self.running.lock().unwrap().insert(account) {
             debug!(%account, "sync already running, skipped");
@@ -1062,10 +1072,14 @@ impl Engine {
             // Frees the account's slot however this task ends, so one bad sync
             // can never block all later syncs of the account.
             let slot = SyncSlot { running: &self.running, account };
+            self.sync_again.lock().unwrap().remove(&account);
             let _ = self.events.send(Event::SyncStarted { account }).await;
             let crashed = std::panic::AssertUnwindSafe(self.sync_once(account)).catch_unwind().await.is_err();
             // Free the slot before telling anyone, so "try again" right after the report is not skipped.
             drop(slot);
+            if self.sync_again.lock().unwrap().contains(&account) {
+                self.clone().spawn_sync(account);
+            }
             if crashed {
                 error!(%account, "sync crashed");
                 let error = "sync stopped unexpectedly; the log has the details".to_string();

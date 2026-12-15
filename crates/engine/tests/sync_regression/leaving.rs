@@ -211,3 +211,60 @@ fn the_engine_does_not_bring_back_mail_whose_delete_waits() {
     assert_eq!(s.server.uids("Trash").len(), 1);
     handle.shutdown();
 }
+
+/// Review: a delete that failed while a sync was running only asked for a sync, which was
+/// skipped ("already running"); that running sync had left the mail out, so it stayed
+/// gone until the next timed sync. Now one more sync follows.
+#[test]
+fn a_delete_that_fails_during_a_sync_comes_back_without_waiting_for_the_timer() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (s, _pool, _opts) = rt.block_on(two_mails());
+    let handle = Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+        outbox: Default::default(),
+        watch: None,
+    });
+    let next = |wanted: fn(&Event) -> bool| {
+        rt.block_on(async {
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap();
+                if wanted(&event) {
+                    return event;
+                }
+            }
+        })
+    };
+    let gate = s.server.hold_moves();
+    handle.send(Command::Delete(vec![victim(&s).id]));
+    let inbox = s.inbox().id;
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while s.store.count_messages(inbox).unwrap() != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the delete takes the row out first")
+    });
+
+    // A slow sync starts while the delete waits; then the server refuses the delete.
+    s.server.slow_open(Some(Duration::from_millis(100)));
+    handle.send(Command::SyncAccount(s.account.id));
+    next(|e| matches!(e, Event::SyncStarted { .. }));
+    s.server.fail_actions(true);
+    gate.add_permits(1);
+    next(|e| matches!(e, Event::RelocateFailed { .. }));
+    s.server.fail_actions(false);
+    next(|e| matches!(e, Event::SyncFinished { .. }));
+    s.server.slow_open(None);
+    next(|e| matches!(e, Event::SyncFinished { .. }));
+    assert_eq!(subjects(&s), ["Delete me", "Keep"], "back after the sync that followed");
+    handle.shutdown();
+}

@@ -615,3 +615,64 @@ fn a_delete_keeps_counts_that_changed_on_screen_a_moment_ago(cx: &mut TestAppCon
     cx.simulate_keystrokes("delete");
     assert_eq!(view.read_with(cx, |v, _| v.state.total_unread()), 0, "still 0, not the store's 30");
 }
+
+/// Review: a mail read on screen a moment ago (the store not told yet) was taken off
+/// the unread number a second time when it was deleted.
+#[gpui::test]
+fn deleting_a_mail_just_read_on_screen_lowers_the_unread_number_once(cx: &mut TestAppContext) {
+    let store = store_with_mail_and_trash();
+    let inbox =
+        store.list_folders(store.list_accounts().unwrap()[0].id).unwrap().into_iter().find(|f| f.path == "INBOX");
+    for m in store.list_messages(inbox.unwrap().id, 100, 0).unwrap() {
+        store.set_message_flags(m.id, Flags { seen: false, ..m.flags }).unwrap();
+    }
+    let (view, _rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("down");
+    view.update(cx, |v, _| {
+        v.state.toggle_read();
+    });
+    let unread = view.read_with(cx, |v, _| v.state.total_unread());
+    cx.simulate_keystrokes("delete");
+    assert_eq!(view.read_with(cx, |v, _| v.state.total_unread()), unread, "it was read already");
+}
+
+/// Review: when the store gave a held mail's row number to a new mail, the held delete
+/// sent that number when its time was up, and the new mail went to Trash unasked.
+/// Deleting the new mail did not hide it either.
+#[gpui::test]
+fn a_held_delete_does_not_take_a_new_mail_with_the_same_row_number(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    cx.simulate_keystrokes("down");
+    let (newest, inbox) = view.read_with(cx, |v, _| (v.state.messages[0].clone(), v.state.selected_folder.unwrap()));
+    rec.take();
+    cx.simulate_keystrokes("delete");
+    // Within the undo time a sync finds it deleted elsewhere, and a new mail comes in.
+    let new = view.read_with(cx, |v, _| {
+        let store = v.state.store();
+        store.delete_uids(inbox, &[newest.uid]).unwrap();
+        let headers = MessageHeaders {
+            uid: 999,
+            subject: "Brand new".into(),
+            from: None,
+            to: vec![],
+            date: newest.date + 1,
+            flags: Flags::default(),
+            size: 1,
+            message_id_header: None,
+            has_attachments: false,
+            references: Vec::new(),
+        };
+        store.upsert_messages(inbox, &[headers]).unwrap()[0].1
+    });
+    assert_eq!(new, newest.id);
+    view.update(cx, |v, _| v.state.reload());
+    undo_time_passes(cx);
+    assert_eq!(moves_and_deletes(&rec), vec![], "nothing left to delete");
+
+    view.update(cx, |v, _| v.state.select_message(0));
+    assert_eq!(view.read_with(cx, |v, _| v.state.selected().unwrap().subject.clone()), "Brand new");
+    cx.simulate_keystrokes("delete");
+    view.read_with(cx, |v, _| assert!(v.state.messages.iter().all(|m| m.subject != "Brand new"), "hidden at once"));
+    undo_time_passes(cx);
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![new])]);
+}

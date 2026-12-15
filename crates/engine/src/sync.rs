@@ -511,6 +511,8 @@ pub(crate) async fn sync_folder(
                 let untouched =
                     store.sync_mark(folder)? == stored_mark && !store.flags_changed_here_after(folder, keep_after)?;
                 report.flag_changes = store.update_flags(folder, &flags, keep_after)?;
+                // Mail leaving meanwhile: its move can still fail, and then the next sync must look.
+                let untouched = untouched && leaving.left_out().is_empty();
                 store.set_sync_mark(folder, mark.as_deref().filter(|_| untouched))?;
                 store.mark_folder_synced(folder)?;
                 report.unchanged_folders = usize::from(report.flag_changes == 0);

@@ -142,7 +142,9 @@ pub struct MailState {
     marked: HashSet<MessageId>,
     /// Mail the user just deleted. The delete is held back for a few seconds so it can be
     /// undone; meanwhile these stay out of the list, whatever a reload reads from the store.
-    held: HashMap<MessageId, delete::HeldMail>,
+    held: HashMap<delete::HeldPlace, MessageId>,
+    /// Read or not on screen, of the mail the last delete took out of the list.
+    taken_seen: HashMap<MessageId, bool>,
     /// The row a Shift selection stretches from.
     anchor: Option<MessageId>,
     /// Emptying Trash or Junk is for good, so the first click only asks.
@@ -249,6 +251,7 @@ impl MailState {
             confirm_delete: None,
             marked: HashSet::new(),
             held: HashMap::new(),
+            taken_seen: HashMap::new(),
             anchor: None,
             confirm_empty: None,
             read_later: None,
