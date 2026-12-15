@@ -244,6 +244,7 @@ The settings are on one page, in five groups: **Reading**, **Mail**, **Calendar*
 - **New mail**: show a notification or not.
 - **Message list**: one row per conversation (the standard) or one row per mail.
 - **Mail look**: original look (the standard) or clean view, for mail that was made as a web page. Every mail also has its own switch.
+- **Mail colours**: **Dark** turns the original look of a mail dark too, so a white mail does not light up your screen. Pictures keep their own colours. Off by default; with the light colours it does nothing.
 - **Pictures from the web**: ask first (the standard) or always show. **Forget trusted senders** empties the list of senders you chose "Always show" for.
 - **Unlock password**: set, change or remove the password Rustle asks for at start (see below).
 

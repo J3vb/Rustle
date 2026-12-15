@@ -595,3 +595,40 @@ fn a_reply_typed_while_the_window_waits_to_close_is_kept(cx: &mut TestAppContext
     assert_eq!(drafts.len(), 1);
     assert!(drafts[0].content.body.contains("Typed while it waited."), "{:?}", drafts[0].content.body);
 }
+
+/// Jeroen, Dec 2026: the app is dark, but a mail in its original look was a white page.
+/// With "Mail colours: Dark" the page gets dark colours too; switched off, it is as sent.
+#[gpui::test]
+fn the_dark_mail_setting_darkens_the_page(cx: &mut TestAppContext) {
+    let (view, _rec, cx, seen, _first, _) = open_shop_mail(cx);
+    assert!(!seen.borrow().html.contains("rustle-dark"), "off by default");
+
+    view.update(cx, |v, cx| v.apply_settings(Settings { dark_mail: true, ..Settings::default() }, cx));
+    cx.run_until_parked();
+    {
+        let seen = seen.borrow();
+        assert!(seen.html.contains("id=\"rustle-dark\""), "{}", seen.html);
+        assert!(seen.html.contains("<h1>Thanks for your order</h1>"));
+        assert_eq!(seen.loads.len(), 2, "the page is loaded again, once");
+    }
+    click(cx, "message-1");
+    click(cx, "message-0");
+    assert!(seen.borrow().html.contains("rustle-dark"));
+
+    // With the light colours the mail is shown as sent: it already fits.
+    view.update(cx, |v, cx| {
+        v.apply_settings(
+            Settings { dark_mail: true, appearance: crate::settings::Appearance::Light, ..Settings::default() },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert!(!seen.borrow().html.contains("rustle-dark"));
+    view.update(cx, |v, cx| v.apply_settings(Settings { dark_mail: true, ..Settings::default() }, cx));
+    cx.run_until_parked();
+    assert!(seen.borrow().html.contains("rustle-dark"));
+
+    view.update(cx, |v, cx| v.apply_settings(Settings::default(), cx));
+    cx.run_until_parked();
+    assert!(!seen.borrow().html.contains("rustle-dark"));
+}

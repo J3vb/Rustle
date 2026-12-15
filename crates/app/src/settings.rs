@@ -181,6 +181,8 @@ pub struct Settings {
     pub notice_details: NoticeDetails,
     /// Dark or light colours.
     pub appearance: Appearance,
+    /// Show the original look of a mail in dark colours, like the rest of the window.
+    pub dark_mail: bool,
 }
 
 impl Default for Settings {
@@ -200,6 +202,7 @@ impl Default for Settings {
             undo_send_seconds: 10,
             notice_details: NoticeDetails::default(),
             appearance: Appearance::default(),
+            dark_mail: false,
         }
     }
 }
@@ -314,6 +317,7 @@ mod tests {
             undo_send_seconds: 0,
             notice_details: NoticeDetails::Show,
             appearance: Appearance::FollowWindows,
+            dark_mail: true,
         };
         file.save(&s);
         assert_eq!(file.load(), s);
