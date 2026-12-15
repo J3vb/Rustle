@@ -168,8 +168,11 @@ fn a_new_name_that_is_hidden_by_default_lets_go_of_the_folder() {
     s.reload();
     s.select_folder(problems);
     s.note_folder_edit(problems);
-    // A failed edit leaves no note behind that could act on a folder later.
-    s.apply_event(&Event::FolderEditFailed { error: "no".into() });
+    // Another folder's failed edit leaves the note; this folder's own failure takes it away.
+    s.apply_event(&Event::FolderEditFailed { folder: Some(inbox), error: "no".into() });
+    s.apply_event(&Event::FolderEditFailed { folder: None, error: "no".into() });
+    assert_eq!(s.folder_edits.len(), 1);
+    s.apply_event(&Event::FolderEditFailed { folder: Some(problems), error: "no".into() });
     assert!(s.folder_edits.is_empty());
     s.note_folder_edit(problems);
 
@@ -189,7 +192,7 @@ fn notes_settle_on_their_own_answer_and_one_folder_stays() {
     use rustle_engine::FolderEdit;
     let (store, acc, inbox, sent) = store_with_mail();
     let jobs = store.upsert_folder(acc, "Jobs", Some("/"), None).unwrap();
-    let mut s = MailState::new(store);
+    let mut s = MailState::new(store.clone());
     s.reload();
     s.note_folder_edit(jobs);
     s.apply_event(&Event::FolderEdited {
@@ -198,7 +201,22 @@ fn notes_settle_on_their_own_answer_and_one_folder_stays() {
     });
     assert!(s.folder_edits.is_empty());
 
-    assert!(s.hide_folder(sent, true) && s.hide_folder(jobs, true));
+    // Renamed twice before the first answer: it stays hidden under the last name.
+    assert!(s.hide_folder(jobs, true));
+    s.note_folder_edit(jobs);
+    s.note_folder_edit(jobs);
+    store.rename_folder(acc, "Jobs", "Work", "/").unwrap();
+    store.rename_folder(acc, "Work", "Clients", "/").unwrap();
+    let renamed = |name: &str| Event::FolderEdited {
+        account: acc,
+        edit: FolderEdit::Renamed { folder: jobs, name: name.into() },
+    };
+    s.apply_event(&renamed("Work"));
+    s.apply_event(&renamed("Clients"));
+    assert!(s.is_hidden(jobs) && s.folder_edits.is_empty());
+    assert_eq!(s.hidden.folders.iter().collect::<Vec<_>>(), ["me@telenet.be\nClients"]);
+
+    assert!(s.hide_folder(sent, true));
     s.select_folder(inbox);
     assert!(!s.hide_folder(inbox, true), "nothing else to open");
     assert!(!s.is_hidden(inbox) && s.selected_folder == Some(inbox));

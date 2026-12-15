@@ -12,6 +12,8 @@ pub(super) struct EditNote {
     delimiter: String,
     /// It was hidden itself (by you or by default).
     hidden: bool,
+    /// Renames and deletes of it the engine has not answered yet.
+    pending: u32,
 }
 use crate::sidebar::{Collapsed, folder_lines, is_under, neighbour};
 
@@ -81,17 +83,13 @@ impl MailState {
         })
     }
 
-    /// A folder edit failed: the notes of folders that kept their name go, so a stale
-    /// note can never forget the settings of a folder later.
-    pub(super) fn drop_unsettled_edits(&mut self) {
-        let unchanged: Vec<FolderId> = self
-            .folder_edits
-            .iter()
-            .filter(|(id, note)| self.folder(**id).is_some_and(|f| f.path == note.path))
-            .map(|(id, _)| *id)
-            .collect();
-        for id in unchanged {
-            self.folder_edits.remove(&id);
+    /// A rename or delete of this folder failed: its note waits for one answer less.
+    pub(super) fn settle_failed_edit(&mut self, folder: FolderId) {
+        if let Some(note) = self.folder_edits.get_mut(&folder) {
+            note.pending -= 1;
+            if note.pending == 0 {
+                self.folder_edits.remove(&folder);
+            }
         }
     }
 
@@ -111,6 +109,11 @@ impl MailState {
     /// A folder is about to be renamed or deleted: note how it is now, so what was
     /// hidden can follow it when the engine is done (`settle_folder_edits`).
     pub fn note_folder_edit(&mut self, folder: FolderId) {
+        if let Some(note) = self.folder_edits.get_mut(&folder) {
+            // Edited again before the engine answered: the first note knows how it was.
+            note.pending += 1;
+            return;
+        }
         let Some(t) = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder)) else { return };
         let Some(f) = t.folders.iter().find(|f| f.id == folder) else { return };
         let email = t.account.config.email.clone();
@@ -119,6 +122,7 @@ impl MailState {
             email,
             path: f.path.clone(),
             delimiter: f.delimiter.clone().unwrap_or_default(),
+            pending: 1,
         };
         self.folder_edits.insert(folder, note);
     }
@@ -128,7 +132,7 @@ impl MailState {
     /// hidden at once. Notes of other edits wait for their own answer.
     pub(super) fn settle_folder_edits(&mut self, renamed: Option<FolderId>) {
         if let Some(folder) = renamed
-            && let Some(note) = self.folder_edits.remove(&folder)
+            && let Some(mut note) = self.folder_edits.remove(&folder)
             && let Some(f) = self.folder(folder).cloned()
         {
             let mut moved = self.hidden.rename(&note.email, &note.path, Some(&f.path), &note.delimiter);
@@ -138,6 +142,12 @@ impl MailState {
             }
             if moved {
                 info!(%folder, "hidden folder settings follow the new name");
+            }
+            // Renamed again since: that answer moves them on from here.
+            if note.pending > 1 {
+                note.pending -= 1;
+                note.path = f.path;
+                self.folder_edits.insert(folder, note);
             }
         }
         let gone: Vec<FolderId> = self.folder_edits.keys().filter(|id| self.folder(**id).is_none()).copied().collect();
@@ -187,6 +197,11 @@ impl MailState {
             .iter()
             .filter(|l| l.hidden)
             .count()
+    }
+
+    /// Is the account closed in the folder list?
+    pub fn account_closed(&self, account: AccountId) -> bool {
+        self.accounts.iter().any(|t| t.account.id == account && self.collapsed.account_closed(&t.account.config.email))
     }
 
     /// Does the account show its hidden folders right now?

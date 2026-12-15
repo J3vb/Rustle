@@ -1517,7 +1517,7 @@ impl MailView {
                 }
                 if self.state.reveals_hidden(id) {
                     items.push((MenuItem::RevealHidden(id), "menu-reveal-hidden", "Leave hidden folders out"));
-                } else if self.state.hidden_count(id) > 0 {
+                } else if self.state.hidden_count(id) > 0 && !self.state.account_closed(id) {
                     items.push((MenuItem::RevealHidden(id), "menu-reveal-hidden", "Show hidden folders"));
                 }
             }

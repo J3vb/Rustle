@@ -1281,8 +1281,9 @@ fn engine_makes_renames_and_deletes_folders_on_command() {
     );
     handle.send(Command::RenameFolder { folder: s.inbox().id, name: "Mail".into() });
     let events = next_events(&handle, 1);
+    let inbox = s.inbox().id;
     assert!(
-        matches!(&events[0], Event::FolderEditFailed { error } if error.contains("cannot be renamed")),
+        matches!(&events[0], Event::FolderEditFailed { folder: Some(f), error } if *f == inbox && error.contains("cannot be renamed")),
         "{events:?}"
     );
 

@@ -289,8 +289,10 @@ pub enum Event {
         account: AccountId,
         edit: FolderEdit,
     },
-    /// The server (or a check before it) said no; nothing changed.
+    /// The server (or a check before it) said no; nothing changed. `folder`: the folder
+    /// that was to be renamed or deleted (none for a new folder).
     FolderEditFailed {
+        folder: Option<FolderId>,
         error: String,
     },
     /// The pictures asked for with `FetchImages` are stored (or known not to load).
@@ -805,21 +807,21 @@ impl Engine {
                     let me = self.clone();
                     busy.spawn(async move {
                         let result = me.pool.create_folder(account, parent, &name).await;
-                        me.after_folder_edit(result.map(|edit| (account, edit, None))).await;
+                        me.after_folder_edit(None, result.map(|edit| (account, edit, None))).await;
                     });
                 }
                 Command::RenameFolder { folder, name } => {
                     let me = self.clone();
                     busy.spawn(async move {
                         let result = me.pool.rename_folder(folder, &name).await;
-                        me.after_folder_edit(result.map(|(account, edit)| (account, edit, None))).await;
+                        me.after_folder_edit(Some(folder), result.map(|(account, edit)| (account, edit, None))).await;
                     });
                 }
                 Command::DeleteFolder(folder) => {
                     let me = self.clone();
                     busy.spawn(async move {
                         let result = me.pool.delete_folder(folder).await;
-                        me.after_folder_edit(result).await;
+                        me.after_folder_edit(Some(folder), result).await;
                     });
                 }
                 Command::SetFlags { message, change } => {
@@ -844,6 +846,7 @@ impl Engine {
 
     async fn after_folder_edit(
         self: Arc<Self>,
+        folder: Option<FolderId>,
         result: Result<(AccountId, FolderEdit, Option<FolderId>), crate::EngineError>,
     ) {
         match result {
@@ -854,7 +857,7 @@ impl Engine {
             }
             Err(e) => {
                 warn!(error = %e, "folder change failed");
-                let _ = self.events.send(Event::FolderEditFailed { error: e.to_string() }).await;
+                let _ = self.events.send(Event::FolderEditFailed { folder, error: e.to_string() }).await;
             }
         }
     }

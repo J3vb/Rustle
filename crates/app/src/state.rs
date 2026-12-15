@@ -1787,9 +1787,11 @@ impl MailState {
                 // A new name can be one that is hidden by default (Sync Issues).
                 self.leave_hidden_folder();
             }
-            Event::FolderEditFailed { error } => {
+            Event::FolderEditFailed { folder, error } => {
                 self.status = Status::Error(format!("Folder not changed: {error}"));
-                self.drop_unsettled_edits();
+                if let Some(folder) = folder {
+                    self.settle_failed_edit(*folder);
+                }
                 self.reload();
             }
         }
@@ -3122,7 +3124,10 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         s.apply_event(&deleted(2, false));
         assert_eq!(status(&s), "Folder \"Clients\" and its 2 messages deleted for good");
 
-        s.apply_event(&Event::FolderEditFailed { error: "There is already a folder with that name.".into() });
+        s.apply_event(&Event::FolderEditFailed {
+            folder: None,
+            error: "There is already a folder with that name.".into(),
+        });
         assert!(
             matches!(&s.status, Status::Error(e) if e == "Folder not changed: There is already a folder with that name.")
         );
