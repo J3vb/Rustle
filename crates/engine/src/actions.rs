@@ -140,7 +140,7 @@ impl SessionPool {
                 .run(loc.account, |s| {
                     let loc = loc.clone();
                     Box::pin(async move {
-                        let status = s.examine(&loc.folder_path).await?;
+                        let status = s.open_read(&loc.folder_path).await?;
                         check_validity(&loc, status.uid_validity)?;
                         s.fetch_raw(loc.uid).await
                     })
@@ -175,7 +175,7 @@ impl SessionPool {
                 let loc = loc.clone();
                 let (add, remove) = (add.clone(), remove.clone());
                 Box::pin(async move {
-                    let status = s.select(&loc.folder_path).await?;
+                    let status = s.open_write(&loc.folder_path).await?;
                     check_validity(&loc, status.uid_validity)?;
                     s.store_flags(&[loc.uid], &add, &remove).await
                 })
@@ -250,7 +250,7 @@ impl SessionPool {
                         let (loc, uids) = (loc.clone(), uids.clone());
                         let (add, remove) = (add.clone(), remove.clone());
                         Box::pin(async move {
-                            let status = s.select(&loc.folder_path).await?;
+                            let status = s.open_write(&loc.folder_path).await?;
                             check_validity(&loc, status.uid_validity)?;
                             for chunk in uids.chunks(UIDS_PER_COMMAND) {
                                 s.store_flags(chunk, &add, &remove).await?;
@@ -728,7 +728,7 @@ impl SessionPool {
                         Target::Expunge => Target::Expunge,
                     };
                     Box::pin(async move {
-                        let status = s.select(&loc.folder_path).await?;
+                        let status = s.open_write(&loc.folder_path).await?;
                         check_validity(&loc, status.uid_validity)?;
                         match t {
                             Target::Folder(dest) => s.move_messages(&uids, &dest).await,

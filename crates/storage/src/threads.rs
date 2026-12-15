@@ -133,11 +133,11 @@ impl Store {
             let places = vec!["?"; part.len()].join(", ");
             let mut stmt = conn.prepare(&format!(
                 "SELECT {SUMMARY_COLUMNS} FROM messages
-                 WHERE folder_id IN (SELECT id FROM folders WHERE account_id = {} AND role = 'sent')
-                   AND thread IN ({places})",
-                account.0
+                 WHERE folder_id IN (SELECT id FROM folders WHERE account_id = ? AND role = 'sent')
+                   AND thread IN ({places})"
             ))?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(part), summary_row)?;
+            let params = std::iter::once(account.0).chain(part.iter().copied());
+            let rows = stmt.query_map(rusqlite::params_from_iter(params), summary_row)?;
             found.extend(rows.collect::<std::result::Result<Vec<_>, _>>()?);
         }
         found.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid)));
