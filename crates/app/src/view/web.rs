@@ -173,10 +173,11 @@ impl MailView {
             return;
         };
         // The page reloads when its pictures change: while checks run it keeps
-        // the pictures it had, and gets the new ones together when all are done.
+        // the pictures it had, and gets the new ones together when all are done
+        // (one reload per batch of downloaded pictures, not one per picture).
         let names = self.state.page_picture_names();
         if !names.iter().any(|src| self.picture_waiting(src)) {
-            self.web_pictures = names.to_vec();
+            self.web_pictures = names.iter().filter(|src| self.picture_allowed(src)).cloned().collect();
         }
         let files = self
             .web_pictures

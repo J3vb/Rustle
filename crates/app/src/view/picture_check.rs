@@ -30,6 +30,12 @@ impl MailView {
     pub(super) fn sync_picture_checks(&mut self, cx: &mut Context<Self>) {
         let pictures = &self.state.pictures;
         self.picture_checks.retain(|src, (data, _)| pictures.get(src).is_some_and(|p| Arc::ptr_eq(data, &p.data)));
+        // One batch at a time, so pictures use one of the scanner's few slots;
+        // pictures that came in meanwhile get the next batch.
+        if self.picture_checks.values().any(|(_, c)| *c == Check::Running) {
+            return;
+        }
+        let pictures = &self.state.pictures;
         let todo: Vec<(String, Arc<Vec<u8>>)> = pictures
             .iter()
             .filter(|(src, _)| !self.picture_checks.contains_key(*src))
@@ -41,7 +47,10 @@ impl MailView {
         for (src, data) in &todo {
             self.picture_checks.insert(src.clone(), (data.clone(), Check::Running));
         }
-        let span = tracing::info_span!("picture_check", count = todo.len());
+        let span = match &self.state.body {
+            crate::state::BodyView::Ready(id, _) => self.attachment_span("picture_check", *id, None),
+            _ => tracing::info_span!("picture_check"),
+        };
         let batch: Vec<Arc<Vec<u8>>> = todo.iter().map(|(_, data)| data.clone()).collect();
         // One picture at a time (the scanner allows only a few checks at once),
         // each answer sent back as soon as it is ready.
@@ -61,7 +70,15 @@ impl MailView {
         if cfg!(test) {
             job();
         } else if let Err(e) = std::thread::Builder::new().name("picture-check".into()).spawn(job) {
-            tracing::warn!(error = %e, "could not start the picture check; pictures stay hidden");
+            tracing::warn!(error = %e, "could not start the picture check; trying again shortly");
+            for data in &batch {
+                let src = self.picture_checks.iter().find(|(_, (d, _))| Arc::ptr_eq(d, data)).map(|(s, _)| s.clone());
+                if let Some(src) = src {
+                    self.picture_checks.insert(src.clone(), (data.clone(), Check::Refused(None)));
+                    self.retry_picture_later(src, data.clone(), cx);
+                }
+            }
+            return;
         }
         cx.spawn(async move |this, cx| {
             while let Ok((src, data, check)) = rx.recv().await {

@@ -26,6 +26,9 @@ use windows::core::{HSTRING, PWSTR, w};
 /// The container's name; Windows keeps one profile for it per user.
 const NAME: windows::core::PCWSTR = w!("Rustle.PdfReader");
 
+/// An exe file as it is now: its path and when it last changed.
+type ExeVersion = (PathBuf, Option<std::time::SystemTime>);
+
 /// The container's SID, freed on drop.
 pub struct Container(PSID);
 
@@ -83,16 +86,18 @@ impl Container {
     /// per file per run of Rustle (an update brings a new file). A failure is
     /// tried again next time (it may pass), but logged only once.
     fn allow_running(&self, program: &Path) -> windows::core::Result<()> {
-        static DONE: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+        // By path and change time: an update writes a new file at the same path.
+        static DONE: Mutex<Option<HashSet<ExeVersion>>> = Mutex::new(None);
         static LOGGED: std::sync::Once = std::sync::Once::new();
         let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
         let done = done.get_or_insert_with(HashSet::new);
-        if done.contains(program) {
+        let key = (program.to_path_buf(), std::fs::metadata(program).and_then(|m| m.modified()).ok());
+        if done.contains(&key) {
             return Ok(());
         }
         match self.grant(program) {
             Ok(()) => {
-                done.insert(program.to_path_buf());
+                done.insert(key);
                 Ok(())
             }
             Err(e) => {
@@ -122,6 +127,13 @@ impl Container {
                 None,
                 &mut descriptor,
             ))?;
+            // No DACL (a FAT or exFAT drive, or a file open to all): everyone,
+            // the container too, may already read and run it. Writing one here
+            // would lock out everyone else.
+            if old.is_null() {
+                LocalFree(Some(HLOCAL(descriptor.0)));
+                return Ok(());
+            }
             let entry = EXPLICIT_ACCESS_W {
                 grfAccessPermissions: (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE).0,
                 grfAccessMode: GRANT_ACCESS,
