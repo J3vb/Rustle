@@ -158,6 +158,9 @@ fn a_scheduled_message_taken_back_keeps_its_time(cx: &mut TestAppContext) {
         [Command::Send { draft, .. }] => assert_eq!(draft.send_at, Some(at)),
         other => panic!("{other:?}"),
     }
+    // The engine answers, so the next message may go.
+    rec.events.try_send(Event::SendQueued { account, id }).unwrap();
+    cx.run_until_parked();
     view.update(cx, |v, cx| v.close_compose(cx));
 
     // "Send now" sends it at once.
