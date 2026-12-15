@@ -196,6 +196,49 @@ pub fn link_to_open(url: &str) -> Option<&str> {
     (lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")).then_some(u)
 }
 
+/// The texts the page shows for links to `url`, for the safe-links check. The address is
+/// compared the way a browser reads it, so "HTTPS://Bank.be" in the page matches the
+/// "https://bank.be/" that a click hands over.
+pub fn link_texts(page: &str, url: &str) -> Vec<String> {
+    let Ok(wanted) = url::Url::parse(url.trim()) else { return Vec::new() };
+    let opts = ParseOpts {
+        tree_builder: TreeBuilderOpts { scripting_enabled: false, ..Default::default() },
+        ..Default::default()
+    };
+    let Ok(dom) = parse_document(RcDom::default(), opts).from_utf8().read_from(&mut page.as_bytes()) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let mut todo = vec![dom.document.clone()];
+    while let Some(node) = todo.pop() {
+        if let NodeData::Element { name, attrs, .. } = &node.data
+            && &*name.local == "a"
+        {
+            let href = attrs.borrow().iter().find(|a| &*a.name.local == "href").map(|a| a.value.trim().to_string());
+            if href.and_then(|h| url::Url::parse(&h).ok()).is_some_and(|h| h == wanted) {
+                let mut text = String::new();
+                text_of(&node, &mut text);
+                let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !text.is_empty() && !found.contains(&text) {
+                    found.push(text);
+                }
+            }
+        }
+        todo.extend(node.children.borrow().iter().rev().cloned());
+    }
+    found
+}
+
+fn text_of(node: &markup5ever_rcdom::Handle, out: &mut String) {
+    for child in node.children.borrow().iter() {
+        match &child.data {
+            NodeData::Text { contents } => out.push_str(&contents.borrow()),
+            NodeData::Element { .. } => text_of(child, out),
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +374,17 @@ mod tests {
         assert!(page.contains("loose cell <b>bold <i>never closed</i></b>"), "{page}");
         let (page, _) = safe_page("");
         assert!(page.contains("<body></body>"));
+    }
+
+    #[test]
+    fn link_texts_are_found_by_the_address_a_click_hands_over() {
+        let (page, _) = safe_page(
+            "<p><a href=\"HTTPS://Bank.be.evil.net\"> www.bank.be </a> and \
+             <a href=\"https://bank.be.evil.net/\"><b>Log</b> in</a> and <a href=\"https://other.example/\">x</a> \
+             <a href=\"https://bank.be.evil.net/\"><img src=\"cid:x\"></a></p>",
+        );
+        assert_eq!(link_texts(&page, "https://bank.be.evil.net/"), vec!["www.bank.be", "Log in"]);
+        assert!(link_texts(&page, "https://nowhere.example/").is_empty());
+        assert!(link_texts(&page, "not an address").is_empty());
     }
 }

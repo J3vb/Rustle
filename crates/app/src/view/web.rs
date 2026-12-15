@@ -81,6 +81,7 @@ impl MailView {
         self.menu.is_some()
             || self.pdf_big.is_some()
             || self.folder_dialog.is_some()
+            || self.link_warning.is_some()
             || self.settings_view.is_some()
             || self.event_form.is_some()
             || self.form.is_some()
