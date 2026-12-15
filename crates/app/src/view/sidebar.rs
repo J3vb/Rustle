@@ -5,7 +5,7 @@
 
 use gpui::prelude::*;
 use gpui::{Context, FontWeight, MouseButton, Render, ScrollStrategy, SharedString, Window, div, px};
-use rustle_domain::{AccountId, FolderId};
+use rustle_domain::{AccountId, FolderId, FolderRole};
 
 use super::{DraggedMessage, MailView, MenuAbout};
 use crate::account_form::Mode;
@@ -211,6 +211,49 @@ impl MailView {
         Theme::account_tint(older)
     }
 
+    /// The "All inboxes" row above the accounts: the Inbox of every account in one list.
+    fn render_all_inboxes(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.state.all_inboxes;
+        let (unread, total) = self.state.all_inbox_counts();
+        let kind = Icon::for_folder(Some(FolderRole::Inbox));
+        div()
+            .id("all-inboxes")
+            .debug_selector(|| "all-inboxes".into())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(7.))
+            .h(scaled(28.))
+            .mb(px(4.))
+            .pl(px(8.))
+            .pr(px(10.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .text_color(if selected { Theme::bright() } else { Theme::text() })
+            .when(selected, |d| d.bg(Theme::selected()))
+            .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
+            .on_click(cx.listener(|this, _, window, cx| {
+                window.focus(&this.focus, cx);
+                this.move_menu = false;
+                if !this.search.read(cx).text().is_empty() {
+                    this.search.update(cx, |input, cx| input.set_text("", cx));
+                }
+                this.state.select_all_inboxes();
+                this.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            }))
+            .child(icon(kind, 16., kind.folder_color()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(if unread > 0 { FontWeight::BOLD } else { FontWeight::SEMIBOLD })
+                    .child("All inboxes"),
+            )
+            .child(counts("all-inboxes-unread".into(), unread, total))
+    }
+
     pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut col = div()
             .id("sidebar")
@@ -254,6 +297,10 @@ impl MailView {
                         ),
                 ),
             );
+
+        if self.state.has_all_inboxes() {
+            col = col.child(self.render_all_inboxes(cx));
+        }
 
         if self.state.accounts.is_empty() {
             col = col.child(div().px_2().pb_2().text_xs().text_color(Theme::muted()).child("No accounts yet."));
@@ -365,7 +412,7 @@ impl MailView {
             for line in folder_lines(email, &tree.folders, &self.state.collapsed) {
                 let f = line.folder;
                 let id = f.id;
-                let selected = self.state.selected_folder == Some(id);
+                let selected = !self.state.all_inboxes && self.state.selected_folder == Some(id);
                 let selectable = f.selectable;
                 let kind = Icon::for_folder(f.role);
                 let path = f.path.clone();

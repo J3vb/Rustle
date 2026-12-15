@@ -29,6 +29,8 @@ pub struct Layout {
     pub columns: ListColumns,
     /// Where the main window was, and its size.
     pub window: Option<WindowPlace>,
+    /// "All inboxes" was open (it is no folder of one account, and names no address).
+    pub all_inboxes: bool,
 }
 
 impl Default for Layout {
@@ -40,6 +42,7 @@ impl Default for Layout {
             show_activity: false,
             columns: ListColumns::default(),
             window: None,
+            all_inboxes: false,
         }
     }
 }
