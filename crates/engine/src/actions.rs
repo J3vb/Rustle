@@ -20,8 +20,8 @@ use crate::backend::{MailBackend, MailSession};
 
 mod flags;
 
-use flags::FlagChanges;
-pub use flags::{BulkFlagReport, FlagChange};
+use flags::FlagQueue;
+pub use flags::{BulkFlagReport, FlagChange, StartedBulkFlags, StartedFlags};
 
 pub struct SessionPool {
     pub(crate) store: Store,
@@ -32,9 +32,7 @@ pub struct SessionPool {
     /// of logging in again: a run of quick logins looks like an attack to a mail server.
     turns: std::sync::Mutex<HashMap<AccountId, Arc<tokio::sync::Semaphore>>>,
     /// Flag changes on their way to the server.
-    flag_changes: std::sync::Mutex<FlagChanges>,
-    /// Wakes the flag changes that wait for their turn.
-    flag_turn: tokio::sync::Notify,
+    flags: Arc<FlagQueue>,
     /// The connection of each account's last timed sync, kept for the next one.
     /// Separate from the pooled ones, so a long sync never holds up a click.
     sync_kept: Mutex<HashMap<AccountId, Box<dyn MailSession>>>,
@@ -100,8 +98,7 @@ impl SessionPool {
             credentials,
             waiting: Default::default(),
             turns: Default::default(),
-            flag_changes: Default::default(),
-            flag_turn: Default::default(),
+            flags: Default::default(),
             sync_kept: Mutex::new(HashMap::new()),
             sync_generation: Mutex::new((0, HashMap::new())),
         }
@@ -194,6 +191,19 @@ impl SessionPool {
     where
         F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
     {
+        self.run_noting_login(account, turns_needed, op).await.0
+    }
+
+    /// Like [`Self::run_with`], and says whether the error came from logging in.
+    async fn run_noting_login<T, F>(
+        &self,
+        account: AccountId,
+        turns_needed: u32,
+        op: F,
+    ) -> (Result<T, EngineError>, bool)
+    where
+        F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
+    {
         let turns = self
             .turns
             .lock()
@@ -203,7 +213,10 @@ impl SessionPool {
             .clone();
         // Never closed, so this cannot fail; the turns are given back when this function ends.
         let _turns = turns.acquire_many_owned(turns_needed).await.ok();
-        let Taken { mut session, reused, taken_at, strikes, quiet } = self.checkout(account).await?;
+        let Taken { mut session, reused, taken_at, strikes, quiet } = match self.checkout(account).await {
+            Ok(taken) => taken,
+            Err(e) => return (Err(e), true),
+        };
         if turns_needed == CONNECTIONS_PER_ACCOUNT {
             // Every turn is ours, so what still waits in the pool is all there is: close it.
             let others = self.waiting.lock().await.idle.remove(&account).unwrap_or_default();
@@ -214,9 +227,9 @@ impl SessionPool {
         let error = match op(session.as_mut()).await {
             Ok(v) => {
                 self.checkin(account, session, taken_at, 0).await;
-                return Ok(v);
+                return (Ok(v), false);
             }
-            Err(e) if e.is_auth() => return Err(e),
+            Err(e) if e.is_auth() => return (Err(e), false),
             Err(e) => e,
         };
         // Something went wrong here (the store, a folder that changed): the connection has
@@ -236,17 +249,20 @@ impl SessionPool {
                 _ => strikes,
             };
             self.checkin(account, session, taken_at, strikes).await;
-            return Err(error);
+            return (Err(error), false);
         }
         drop(session);
         if !reused {
-            return Err(error);
+            return (Err(error), false);
         }
         debug!(%error, "pooled connection was gone, retrying on a fresh one");
         // The account may have signed in again meanwhile: the new connection is of now.
         let taken_at = self.waiting.lock().await.forgotten.get(&account).copied().unwrap_or(0);
-        let mut fresh = self.connect_fresh(account).await?;
-        match op(fresh.as_mut()).await {
+        let mut fresh = match self.connect_fresh(account).await {
+            Ok(fresh) => fresh,
+            Err(e) => return (Err(e), true),
+        };
+        let done = match op(fresh.as_mut()).await {
             Ok(v) => {
                 self.checkin(account, fresh, taken_at, 0).await;
                 Ok(v)
@@ -258,7 +274,8 @@ impl SessionPool {
                 }
                 Err(e)
             }
-        }
+        };
+        (done, false)
     }
 
     /// Sync just these folders over the pooled connection. After a delete or move this
@@ -316,6 +333,7 @@ impl SessionPool {
     /// Drop the pooled connections of one account (after sign-in or removal). One that is
     /// in use right now is logged out when it comes back.
     pub async fn forget(&self, account: AccountId) {
+        self.forget_unreachable(account);
         *self.sync_generation.lock().await.1.entry(account).or_default() += 1;
         let sessions = {
             let mut waiting = self.waiting.lock().await;
@@ -413,10 +431,13 @@ const UIDS_PER_COMMAND: usize = 500;
 impl SessionPool {
     /// Mark every unread message of a folder as read.
     pub async fn mark_folder_read(&self, folder: FolderId) -> BulkFlagReport {
-        match self.store.unread_messages(folder) {
-            Ok(ids) => self.set_flags_many(&ids, FlagChange { seen: Some(true), ..Default::default() }).await,
-            Err(e) => BulkFlagReport { error: Some(e.into()), ..Default::default() },
-        }
+        let started = self.start_mark_folder_read(folder);
+        self.send_flags_many(started).await
+    }
+
+    /// The first half of [`Self::mark_folder_read`], without waiting (see [`Self::start_flags`]).
+    pub fn start_mark_folder_read(&self, folder: FolderId) -> StartedBulkFlags {
+        self.start_bulk(flags::BulkMails::UnreadIn(folder), FlagChange { seen: Some(true), ..Default::default() })
     }
 
     /// Delete everything in Trash or Junk for good, also mail that was never
