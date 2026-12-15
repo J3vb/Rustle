@@ -10,10 +10,12 @@ pub mod contacts;
 pub mod fake;
 pub mod images;
 pub mod outbox;
+pub mod rules;
 mod runtime;
 pub mod search;
 pub mod setup;
 pub mod sync;
+pub mod unsubscribe;
 pub mod update;
 pub mod watch;
 
@@ -35,6 +37,14 @@ pub enum EngineError {
     Auth(String),
     #[error("server: {0}")]
     Server(String),
+    /// The connection is gone (or half read): it is not used again, and the same thing on a
+    /// new connection may work.
+    #[error("server: {0}")]
+    Lost(String),
+    /// The server did not understand a command (BAD). The connection is kept, but one that
+    /// keeps answering like this is replaced: a session can go stale on the server.
+    #[error("server: {0}")]
+    NotUnderstood(String),
     /// Something the user can correct in the form.
     #[error("{0}")]
     Invalid(String),
@@ -46,12 +56,28 @@ impl From<rustle_protocol::ProtocolError> for EngineError {
             e if e.is_auth() => EngineError::Auth(e.to_string()),
             // Trying again will not help: the user has to change the message.
             rustle_protocol::ProtocolError::Rejected(_) => EngineError::Invalid(e.to_string()),
+            e if e.connection_lost() || e.half_read() => EngineError::Lost(e.to_string()),
+            e if e.not_understood() => EngineError::NotUnderstood(e.to_string()),
             e => EngineError::Server(e.to_string()),
         }
     }
 }
 
 impl EngineError {
+    /// The same error, now known to be a connection that is gone.
+    pub(crate) fn into_lost(self) -> Self {
+        match self {
+            EngineError::Server(text) | EngineError::NotUnderstood(text) => EngineError::Lost(text),
+            other => EngineError::Lost(other.to_string()),
+        }
+    }
+
+    /// The connection is gone or cannot be trusted: a new one is needed. A plain no from the
+    /// server is not this.
+    pub fn connection_lost(&self) -> bool {
+        matches!(self, EngineError::Lost(_))
+    }
+
     pub fn is_auth(&self) -> bool {
         matches!(self, EngineError::Auth(_))
     }

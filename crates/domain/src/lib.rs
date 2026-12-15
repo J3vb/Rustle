@@ -1,5 +1,7 @@
 //! Plain data types shared by every Rustle crate. No I/O lives here.
 
+mod rules;
+pub use rules::{Rule, RuleAction, RuleField, RuleId, actions_for};
 mod folder_label;
 pub use folder_label::folder_label;
 
@@ -376,6 +378,56 @@ pub struct Flags {
     pub answered: bool,
     pub deleted: bool,
     pub draft: bool,
+    /// Colour tags: bit `i` is `TAGS[i]`.
+    #[serde(default)]
+    pub tags: u16,
+}
+
+const TAG_MASK: i64 = (1 << TAGS.len()) - 1;
+
+/// One colour tag. On the server it is an IMAP keyword with this name; on Gmail a
+/// label with this name, so Gmail on the web shows the same tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tag {
+    pub name: &'static str,
+    /// 0xRRGGBB.
+    pub color: u32,
+}
+
+/// The nine colour tags, keys 1 to 9. The names are plain words (IMAP atoms): they go
+/// to the server as they are.
+pub const TAGS: [Tag; 9] = [
+    Tag { name: "Urgent", color: 0xe5484d },
+    Tag { name: "Work", color: 0xf76b15 },
+    Tag { name: "Personal", color: 0xffc53d },
+    Tag { name: "ToDo", color: 0x30a46c },
+    Tag { name: "Later", color: 0x0090ff },
+    Tag { name: "Waiting", color: 0x8e4ec6 },
+    Tag { name: "Family", color: 0xd6409f },
+    Tag { name: "Money", color: 0x12a594 },
+    Tag { name: "Travel", color: 0xad7f58 },
+];
+
+/// An IMAP search for mail with any of the tags as a keyword:
+/// `OR KEYWORD Urgent OR KEYWORD Work … KEYWORD Travel`.
+pub fn any_tag_search() -> String {
+    let mut out = String::new();
+    for (i, t) in TAGS.iter().enumerate() {
+        if i + 1 < TAGS.len() {
+            out.push_str("OR ");
+        }
+        out.push_str("KEYWORD ");
+        out.push_str(t.name);
+        if i + 1 < TAGS.len() {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+/// Which tag a server keyword or Gmail label stands for (case does not matter).
+pub fn tag_index(name: &str) -> Option<usize> {
+    TAGS.iter().position(|t| t.name.eq_ignore_ascii_case(name))
 }
 
 impl Flags {
@@ -389,10 +441,42 @@ impl Flags {
                 "\\answered" => out.answered = true,
                 "\\deleted" => out.deleted = true,
                 "\\draft" => out.draft = true,
-                _ => {}
+                _ => {
+                    if let Some(i) = tag_index(f) {
+                        out.tags |= 1 << i;
+                    }
+                }
             }
         }
         out
+    }
+
+    /// Set the tag with this keyword or label name, if it is one of ours.
+    pub fn with_tag_named(self, name: &str) -> Self {
+        match tag_index(name) {
+            Some(i) => self.with_tag(i, true),
+            None => self,
+        }
+    }
+
+    pub fn has_tag(self, ix: usize) -> bool {
+        ix < TAGS.len() && self.tags & (1 << ix) != 0
+    }
+
+    pub fn with_tag(mut self, ix: usize, on: bool) -> Self {
+        if ix < TAGS.len() {
+            if on {
+                self.tags |= 1 << ix;
+            } else {
+                self.tags &= !(1 << ix);
+            }
+        }
+        self
+    }
+
+    /// The tags that are set, in key order.
+    pub fn tag_list(self) -> impl Iterator<Item = (usize, Tag)> {
+        TAGS.into_iter().enumerate().filter(move |(i, _)| self.has_tag(*i))
     }
 
     pub fn to_bits(self) -> i64 {
@@ -401,6 +485,7 @@ impl Flags {
             | (self.answered as i64) << 2
             | (self.deleted as i64) << 3
             | (self.draft as i64) << 4
+            | (self.tags as i64 & TAG_MASK) << 8
     }
 
     pub fn from_bits(bits: i64) -> Self {
@@ -410,6 +495,7 @@ impl Flags {
             answered: bits & 4 != 0,
             deleted: bits & 8 != 0,
             draft: bits & 16 != 0,
+            tags: ((bits >> 8) & TAG_MASK) as u16,
         }
     }
 }
@@ -555,6 +641,20 @@ pub struct MessageBody {
     pub attachments: Vec<AttachmentInfo>,
     /// The calendar text (`.ics`) of a meeting invitation in this mail, if it has one.
     pub invite: Option<String>,
+    /// How to leave the mailing list this mail came from, if it says.
+    pub unsubscribe: Option<Unsubscribe>,
+}
+
+/// The ways a mail offers to leave its mailing list (`List-Unsubscribe`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Unsubscribe {
+    /// An `https` address that unsubscribes with one POST, without a web page
+    /// (`List-Unsubscribe-Post: List-Unsubscribe=One-Click`, RFC 8058).
+    pub one_click: Option<String>,
+    /// A web page (`http`/`https`) where you unsubscribe yourself.
+    pub web: Option<String>,
+    /// A `mailto:` address: a mail to it unsubscribes.
+    pub mail: Option<String>,
 }
 
 /// Where a message lives on the server.
@@ -579,8 +679,27 @@ mod tests {
     }
 
     #[test]
+    fn tags_roundtrip_through_bits_and_keywords() {
+        let f = Flags::default().with_tag(0, true).with_tag(8, true);
+        assert_eq!(Flags::from_bits(f.to_bits()), f);
+        assert!(f.has_tag(0) && f.has_tag(8) && !f.has_tag(1));
+        assert_eq!(f.tag_list().map(|(_, t)| t.name).collect::<Vec<_>>(), vec!["Urgent", "Travel"]);
+        let parsed = Flags::from_imap(["\\Seen", "work", "Money"]);
+        assert!(parsed.seen && parsed.has_tag(1) && parsed.has_tag(7));
+        assert_eq!(parsed.with_tag(1, false).with_tag(99, true).tag_list().count(), 1);
+        for t in TAGS {
+            assert!(t.name.chars().all(|c| c.is_ascii_alphanumeric()), "{} must be a plain IMAP atom", t.name);
+        }
+        let search = any_tag_search();
+        assert!(search.starts_with("OR KEYWORD Urgent OR KEYWORD Work "), "{search}");
+        assert!(search.ends_with("OR KEYWORD Money KEYWORD Travel"), "{search}");
+        assert_eq!(search.matches("OR ").count(), 8);
+    }
+
+    #[test]
     fn flags_parse_imap_case_insensitive() {
         let f = Flags::from_imap(["\\Seen", "\\FLAGGED", "$Junk"]);
+        assert_eq!(f.tags, 0, "an unknown keyword is no tag");
         assert!(f.seen && f.flagged && !f.answered);
     }
 

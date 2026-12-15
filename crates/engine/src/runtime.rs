@@ -20,7 +20,7 @@ use crate::EngineError;
 use crate::actions::{FlagChange, FolderEdit, SessionPool};
 use crate::backend::MailBackend;
 use crate::setup::AccountSetup;
-use crate::sync::{SyncOptions, SyncReport, sync_account, sync_some_folders};
+use crate::sync::{SyncOptions, SyncReport, sync_account_kept};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -91,6 +91,14 @@ pub enum Command {
         message: MessageId,
         urls: Vec<String>,
     },
+    /// Run the account's mail rules on everything in this folder.
+    RunRules(FolderId),
+    /// Leave the mailing list of this message with a one-click POST to `url`
+    /// (the mail's `List-Unsubscribe` address).
+    Unsubscribe {
+        message: MessageId,
+        url: String,
+    },
     /// Create or change a calendar event.
     SaveEvent(crate::calendar::EventDraft),
     DeleteEvent {
@@ -134,6 +142,8 @@ impl Command {
             Command::Move { messages, to } => format!("Move count={} to={to}", messages.len()),
             Command::Delete(messages) => format!("Delete count={}", messages.len()),
             Command::FetchImages { message, urls } => format!("FetchImages message={} count={}", message.0, urls.len()),
+            Command::RunRules(folder) => format!("RunRules folder={}", folder.0),
+            Command::Unsubscribe { message, .. } => format!("Unsubscribe message={}", message.0),
             Command::SaveEvent(d) => format!("SaveEvent calendar={} new={}", d.calendar.0, d.url.is_none()),
             Command::DeleteEvent { calendar, .. } => format!("DeleteEvent calendar={}", calendar.0),
             Command::Shutdown => "Shutdown".into(),
@@ -264,9 +274,20 @@ pub enum Event {
     FolderEditFailed {
         error: String,
     },
+    /// `RunRules` is done: how many mails a rule did something with.
+    RulesRan {
+        folder: FolderId,
+        acted: usize,
+        error: Option<String>,
+    },
     /// The pictures asked for with `FetchImages` are stored (or known not to load).
     ImagesReady {
         message: MessageId,
+    },
+    /// The answer to `Command::Unsubscribe`. `error`: why it did not work.
+    Unsubscribed {
+        message: MessageId,
+        error: Option<String>,
     },
     /// The account's calendars were synced. `changed`: events were added, changed or removed.
     CalendarSynced {
@@ -312,6 +333,9 @@ pub enum Kept {
     /// In the outbox. It waits for the user: change it, delete it, or sign in again.
     Stopped,
 }
+
+/// Pictures from the web in mail are kept this long, then downloaded again when needed.
+const WEB_IMAGE_KEEP_DAYS: i64 = 30;
 
 pub struct EngineConfig {
     pub store: Store,
@@ -362,19 +386,29 @@ impl Drop for EngineHandle {
     }
 }
 
+/// A look at a folder that lost its connection is tried again after this long.
+const REFRESH_AGAIN_AFTER: Duration = Duration::from_secs(2);
+
 pub struct Engine {
     pub(crate) cfg: EngineConfig,
     running: Mutex<HashSet<AccountId>>,
     pub(crate) events: Sender<Event>,
-    pub(crate) pool: SessionPool,
+    pub(crate) pool: Arc<SessionPool>,
     /// Wakes the outbox worker, see [`crate::outbox`].
     pub(crate) outbox_wake: tokio::sync::Notify,
     /// Held while a message is being sent, so closing the program can wait for it.
     pub(crate) outbox_busy: tokio::sync::Mutex<()>,
     /// The engine is closing: the outbox starts nothing new.
     pub(crate) stopping: std::sync::atomic::AtomicBool,
+    /// When each Outlook account's calendars were last read in full, see [`outlook_calendar_due`].
+    outlook_calendar_at: Mutex<HashMap<AccountId, std::time::Instant>>,
     /// One inbox watch per account, see [`crate::watch`].
     watchers: Mutex<HashMap<AccountId, tokio::task::JoinHandle<()>>>,
+    /// Folders waiting for a look after a delete, move or send. A folder that waits already
+    /// is not queued again: ten quick deletes are one look at Trash, not ten.
+    refresh_waiting: Mutex<HashSet<(AccountId, FolderId)>>,
+    /// One look at a time per account, so a connection stays free for what the user clicks.
+    refresh_turn: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
     /// Counts sign-in attempts. A browser sign-in can wait five minutes; when
     /// the user has started a newer attempt, the old one's failure is not news.
     setup_attempt: std::sync::atomic::AtomicU64,
@@ -399,7 +433,7 @@ impl Engine {
                         return;
                     }
                 };
-                let pool = SessionPool::new(cfg.store.clone(), cfg.backend.clone(), cfg.credentials.clone());
+                let pool = Arc::new(SessionPool::new(cfg.store.clone(), cfg.backend.clone(), cfg.credentials.clone()));
                 let engine = Arc::new(Engine {
                     cfg,
                     running: Mutex::new(HashSet::new()),
@@ -408,7 +442,10 @@ impl Engine {
                     outbox_wake: tokio::sync::Notify::new(),
                     outbox_busy: tokio::sync::Mutex::new(()),
                     stopping: std::sync::atomic::AtomicBool::new(false),
+                    outlook_calendar_at: Mutex::new(HashMap::new()),
                     watchers: Mutex::new(HashMap::new()),
+                    refresh_waiting: Mutex::new(HashSet::new()),
+                    refresh_turn: Mutex::new(HashMap::new()),
                     setup_attempt: std::sync::atomic::AtomicU64::new(0),
                 });
                 rt.block_on(engine.run(cmd_rx));
@@ -425,6 +462,11 @@ impl Engine {
         tokio::task::spawn_blocking(move || {
             if let Err(e) = crate::search::index_pending(&store) {
                 warn!(error = %e, "search indexing stopped");
+            }
+            let before = chrono::Utc::now().timestamp() - WEB_IMAGE_KEEP_DAYS * 86_400;
+            match store.web_images_forget_before(before) {
+                Ok(n) => debug!(removed = n, "old web pictures forgotten"),
+                Err(e) => warn!(error = %e, "could not forget old web pictures"),
             }
         });
         if let Some(updates) = self.cfg.updates.clone() {
@@ -482,7 +524,11 @@ impl Engine {
                     }
                     Err(e) => error!(error = %e, "could not list accounts"),
                 },
-                Command::SyncAccount(id) => self.clone().spawn_sync(id),
+                Command::SyncAccount(id) => {
+                    // Asked for by the user: Outlook calendars are read too, however recent.
+                    self.outlook_calendar_at.lock().unwrap().remove(&id);
+                    self.clone().spawn_sync(id)
+                }
                 Command::SetSyncInterval(every) => {
                     info!(interval = ?every, "sync interval changed");
                     ticker = every.filter(|d| !d.is_zero()).map(timer);
@@ -533,7 +579,7 @@ impl Engine {
                         let result = me.setup().sign_in(account, password).await;
                         match result {
                             Ok(()) => {
-                                me.pool.forget(account).await;
+                                me.forget_connections(account).await;
                                 // The watch may have given up on the old sign-in; the sync below starts a new one.
                                 me.stop_watching(account);
                                 let _ = me.events.send(Event::SignedIn { account }).await;
@@ -555,7 +601,7 @@ impl Engine {
                 }
                 Command::RemoveAccount(account) => {
                     self.stop_watching(account);
-                    self.pool.forget(account).await;
+                    self.forget_connections(account).await;
                     let ev = match self.setup().remove(account) {
                         Ok(()) => Event::AccountRemoved { account },
                         Err(e) => Event::AccountSetupFailed { account: Some(account), error: e.to_string() },
@@ -632,6 +678,40 @@ impl Engine {
                         )
                         .await;
                         me.after_event_write(result, true).await;
+                    });
+                }
+                Command::RunRules(folder) => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let ev = match crate::rules::on_folder(&me.cfg.store, &me.pool, folder).await {
+                            Ok(r) => {
+                                if let Ok(f) = me.cfg.store.folder(folder) {
+                                    me.clone().spawn_refresh(f.account_id, r.refresh);
+                                }
+                                Event::RulesRan { folder, acted: r.acted, error: None }
+                            }
+                            Err(e) => {
+                                warn!(%folder, error = %e, "running the rules failed");
+                                Event::RulesRan { folder, acted: 0, error: Some(e.to_string()) }
+                            }
+                        };
+                        let _ = me.events.send(ev).await;
+                    });
+                }
+                Command::Unsubscribe { message, url } => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let error = match me.cfg.backend.unsubscribe_one_click(&url).await {
+                            Ok(()) => {
+                                info!(message_id = message.0, "one-click unsubscribe sent");
+                                None
+                            }
+                            Err(e) => {
+                                warn!(message_id = message.0, error = %e, "one-click unsubscribe failed");
+                                Some(e.to_string())
+                            }
+                        };
+                        let _ = me.events.send(Event::Unsubscribed { message, error }).await;
                     });
                 }
                 Command::FetchImages { message, urls } => {
@@ -806,27 +886,56 @@ impl Engine {
 
     /// Sync just these folders in the background, then tell the UI to reload.
     pub(crate) fn spawn_refresh(self: Arc<Self>, account: AccountId, folders: Vec<FolderId>) {
+        self.spawn_refresh_try(account, folders, true);
+    }
+
+    fn spawn_refresh_try(self: Arc<Self>, account: AccountId, folders: Vec<FolderId>, first_try: bool) {
+        // A folder that already waits for its look will show this change too.
+        let folders: Vec<FolderId> = {
+            let mut waiting = self.refresh_waiting.lock().unwrap();
+            folders.into_iter().filter(|f| waiting.insert((account, *f))).collect()
+        };
         if folders.is_empty() {
             return;
         }
         tokio::spawn(async move {
-            let result = match self.cfg.store.get_account(account) {
-                Ok(acc) => sync_some_folders(
-                    &self.cfg.store,
-                    self.cfg.backend.as_ref(),
-                    self.cfg.credentials.as_ref(),
-                    &acc,
-                    &folders,
-                    &self.cfg.sync_options,
-                )
-                .await
-                .map(|_| ()),
-                Err(e) => Err(e.into()),
-            };
-            if let Err(e) = result {
-                warn!(%account, error = %e, "folder refresh failed");
+            if !first_try {
+                tokio::time::sleep(REFRESH_AGAIN_AFTER).await;
             }
+            let turn = self.refresh_turn.lock().unwrap().entry(account).or_default().clone();
+            let turn = turn.lock().await;
+            // From here on a new change to these folders needs a look of its own.
+            {
+                let mut waiting = self.refresh_waiting.lock().unwrap();
+                for folder in &folders {
+                    waiting.remove(&(account, *folder));
+                }
+            }
+            // A single folder that failed is logged where it happened.
+            let looked = self.pool.refresh_folders(account, &folders, &self.cfg.sync_options).await;
+            drop(turn);
             let _ = self.events.send(Event::FoldersRefreshed { account }).await;
+            // Several deletes may count on this one look: the folders that lost their
+            // connection are tried once more a little later. Quietly; the next sync shows
+            // them anyway.
+            let again = match looked {
+                // `report.new_mail` is left alone on purpose: what is new in the folder is
+                // mostly the mail the user just moved there, and that is no news. A mail
+                // that arrived in the same moment is in the list, only without a notice.
+                Ok(report) => report.lost_folders,
+                Err(e) if e.connection_lost() => {
+                    warn!(%account, error = %e, "folder refresh failed");
+                    folders
+                }
+                Err(e) => {
+                    warn!(%account, error = %e, "folder refresh failed, the next sync will show it");
+                    Vec::new()
+                }
+            };
+            if first_try && !again.is_empty() {
+                debug!(%account, count = again.len(), "trying the look at these folders once more");
+                self.spawn_refresh_try(account, again, false);
+            }
         });
     }
 
@@ -844,6 +953,7 @@ impl Engine {
             sync_options: self.cfg.sync_options.clone(),
             options,
             events: self.events.clone(),
+            rules: self.pool.clone(),
         };
         watchers.insert(account, tokio::spawn(watcher.run(account)));
     }
@@ -935,6 +1045,13 @@ impl Engine {
         }
     }
 
+    /// Close the account's connections and forget what the engine knew about its
+    /// last sign-in (after a new sign-in or removal).
+    async fn forget_connections(&self, account: AccountId) {
+        self.pool.forget(account).await;
+        self.outlook_calendar_at.lock().unwrap().remove(&account);
+    }
+
     fn spawn_sync(self: Arc<Self>, account: AccountId) {
         if !self.running.lock().unwrap().insert(account) {
             debug!(%account, "sync already running, skipped");
@@ -957,19 +1074,25 @@ impl Engine {
     }
 
     /// One full round for an account: mail, then calendars and contacts.
-    async fn sync_once(&self, account: AccountId) {
+    async fn sync_once(self: &Arc<Self>, account: AccountId) {
         let mut new_mail = Vec::new();
         let event = match self.cfg.store.get_account(account) {
             Ok(acc) => {
-                match sync_account(
+                let mut ticket = self.pool.take_for_sync(account).await;
+                let kept = ticket.session.take();
+                let (result, session) = sync_account_kept(
                     &self.cfg.store,
                     self.cfg.backend.as_ref(),
                     self.cfg.credentials.as_ref(),
                     &acc,
                     &self.cfg.sync_options,
+                    kept,
                 )
-                .await
-                {
+                .await;
+                if let Some(s) = session {
+                    self.pool.keep_for_sync(account, ticket, s).await;
+                }
+                match result {
                     Ok(mut report) => {
                         new_mail = std::mem::take(&mut report.new_mail);
                         Event::SyncFinished { account, report }
@@ -986,20 +1109,52 @@ impl Engine {
         let mail_ok = matches!(event, Event::SyncFinished { .. });
         let _ = self.events.send(event).await;
         if !new_mail.is_empty() {
+            let (keep, report) = crate::rules::on_new_mail(&self.cfg.store, &self.pool, account, new_mail).await;
+            if report.acted > 0 {
+                let _ = self.events.send(Event::FoldersRefreshed { account }).await;
+            }
+            self.clone().spawn_refresh(account, report.refresh);
+            new_mail = keep;
+        }
+        if !new_mail.is_empty() {
             let _ = self.events.send(Event::NewMail { account, mail: new_mail }).await;
         }
         if mail_ok {
             // The server can be reached: mail that waited for a connection goes out now.
             self.hurry_outbox(account, false);
             self.ensure_watching(account);
-            if let Some(ev) = self.sync_calendars(account).await {
-                let _ = self.events.send(ev).await;
+            let outlook = self
+                .cfg
+                .store
+                .get_account(account)
+                .is_ok_and(|a| a.config.provider == rustle_domain::Provider::Microsoft);
+            let last = self.outlook_calendar_at.lock().unwrap().get(&account).copied();
+            if outlook_calendar_due(outlook, last, std::time::Instant::now()) {
+                if let Some(ev) = self.sync_calendars(account).await {
+                    if outlook && matches!(ev, Event::CalendarSynced { .. }) {
+                        self.outlook_calendar_at.lock().unwrap().insert(account, std::time::Instant::now());
+                    }
+                    let _ = self.events.send(ev).await;
+                }
+            } else {
+                debug!(%account, "outlook calendars read recently, skipped");
             }
             if let Some(ev) = self.sync_contacts(account).await {
                 let _ = self.events.send(ev).await;
             }
         }
     }
+}
+
+/// Outlook calendars have no cheap "anything changed?" mark, so each look downloads
+/// every event of 545 days. The timed sync does that at most this often; a change
+/// made in Rustle still reads the calendar at once.
+const OUTLOOK_CALENDAR_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// Should this mail sync also read the account's calendars? CalDAV servers say
+/// cheaply whether anything changed, so they are always asked.
+fn outlook_calendar_due(outlook: bool, last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    !outlook || last.is_none_or(|t| now.saturating_duration_since(t) >= OUTLOOK_CALENDAR_EVERY)
 }
 
 /// Marks an account as "sync running" until dropped.
@@ -1011,5 +1166,22 @@ struct SyncSlot<'a> {
 impl Drop for SyncSlot<'_> {
     fn drop(&mut self) {
         self.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.account);
+    }
+}
+
+#[cfg(test)]
+mod calendar_pace_tests {
+    use super::*;
+
+    /// Speed: Outlook calendars were downloaded in full (545 days) every 5 minutes.
+    #[test]
+    fn outlook_calendars_are_read_at_most_every_half_hour() {
+        let start = std::time::Instant::now();
+        let minutes = |m: u64| start + Duration::from_secs(m * 60);
+        assert!(outlook_calendar_due(true, None, start), "the first sync reads them");
+        assert!(!outlook_calendar_due(true, Some(start), minutes(5)));
+        assert!(!outlook_calendar_due(true, Some(start), minutes(29)));
+        assert!(outlook_calendar_due(true, Some(start), minutes(30)));
+        assert!(outlook_calendar_due(false, Some(start), minutes(5)), "CalDAV is cheap to ask");
     }
 }

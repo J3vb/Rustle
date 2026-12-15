@@ -100,11 +100,16 @@ impl Engine {
         }
         let _ = self.events.send(Event::OutboxChanged).await;
         debug!(%account, outbox = id.0, attempt = item.attempts + 1, "sending from the outbox");
-        match self.pool.send(account, item.draft).await {
+        // Out of the outbox as soon as the server has it. The copy in Sent can take a while
+        // (it waits for a free connection); closing the app meanwhile must not leave a
+        // mail that went out looking unsent, to be sent a second time.
+        let gone_out = || {
+            if let Err(e) = store.outbox_sent(id) {
+                error!(error = %e, "sent, but the message could not be taken out of the outbox");
+            }
+        };
+        match self.pool.send_then(account, item.draft, gone_out).await {
             Ok(report) => {
-                if let Err(e) = store.outbox_sent(id) {
-                    error!(error = %e, "sent, but the message could not be taken out of the outbox");
-                }
                 info!(%account, outbox = id.0, "message left the outbox");
                 let _ = self.events.send(Event::MessageSent { account, saved_copy: report.saved_copy }).await;
                 if report.saved_copy {

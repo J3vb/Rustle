@@ -302,7 +302,30 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE messages ADD COLUMN flags_changed_at INTEGER NOT NULL DEFAULT 0;
     "#,
-    // 21: saved searches, search texts kept in the folder list.
+    // 21: snoozed mail, hidden from its folder until `until` (Unix seconds).
+    r#"
+    CREATE TABLE snoozed (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        until      INTEGER NOT NULL
+    );
+    CREATE INDEX snoozed_until ON snoozed(until);
+    "#,
+    // 22: mail rules.
+    // A rule goes away with its account, and with the folder it moves mail to.
+    r#"
+    CREATE TABLE rules (
+        id          INTEGER PRIMARY KEY,
+        account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        field       TEXT NOT NULL,
+        value       TEXT NOT NULL,
+        action      TEXT NOT NULL,
+        folder_id   INTEGER REFERENCES folders(id) ON DELETE CASCADE,
+        enabled     INTEGER NOT NULL DEFAULT 1,
+        position    INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX rules_account ON rules(account_id, position);
+    "#,
+    // 23: saved searches, search texts kept in the folder list.
     r#"
     CREATE TABLE saved_searches (
         id    INTEGER PRIMARY KEY,

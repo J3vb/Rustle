@@ -17,6 +17,7 @@ rustle-storage.workspace = true
 rustle-accounts.workspace = true
 rustle-engine.workspace = true
 rustle-protocol.workspace = true
+url.workspace = true
 rustle-webpane.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
@@ -31,7 +32,6 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 unicode-segmentation.workspace = true
-url.workspace = true
 hayro = "0.10"
 self-replace.workspace = true
 
