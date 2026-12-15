@@ -237,8 +237,31 @@ impl MailView {
             )
     }
 
+    /// Something dims the window: a dialog, or `others` (cards drawn this frame).
+    /// A menu is not counted: a click anywhere closes it.
+    pub(super) fn dims_window(&self, others: bool) -> bool {
+        others
+            || self.keys_open
+            || self.folder_dialog.is_some()
+            || self.password_dialog.is_some()
+            || self.settings_view.is_some()
+            || self.event_form.is_some()
+            || self.form.is_some()
+    }
+
+    /// Where dialogs and big views lie. With Rustle's own title bar they start under
+    /// the top row, so nothing of theirs sits where the window is dragged.
+    pub(super) fn overlay_layer(&self) -> gpui::Div {
+        div().absolute().left_0().right_0().bottom_0().top(if self.own_title_bar {
+            scaled(TITLE_BAR_H)
+        } else {
+            scaled(0.)
+        })
+    }
+
     /// Minimise, maximise and close, drawn last so no dialog covers them. While a
-    /// dialog dims the window, a strip over the top row still moves the window.
+    /// dialog dims the window, a dimmed strip over the top row still moves it and
+    /// keeps the bar's own buttons from being clicked.
     pub(super) fn render_window_buttons(&self, covered: bool, window: &Window) -> impl IntoElement {
         let maximized = window.is_maximized();
         let button = |id: &'static str, picture: Icon, area: WindowControlArea| {
@@ -269,7 +292,10 @@ impl MailView {
             .h(scaled(TITLE_BAR_H))
             .flex()
             .child(div().id("window-drag-strip").flex_1().h_full().when(covered, |d| {
-                d.debug_selector(|| "window-drag-strip".into()).window_control_area(WindowControlArea::Drag).occlude()
+                d.debug_selector(|| "window-drag-strip".into())
+                    .window_control_area(WindowControlArea::Drag)
+                    .occlude()
+                    .bg(gpui::hsla(0., 0., 0., 0.55))
             }))
             .child(button("window-minimise", Icon::WinMinimize, WindowControlArea::Min))
             .child(button(

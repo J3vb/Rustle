@@ -3502,18 +3502,9 @@ impl Render for MailView {
         let link_warning = self.render_link_warning(cx);
         let delete_question = self.render_delete_question(cx);
         let unsubscribe = self.render_unsubscribe_card(cx);
-        // Something dims the whole window, the top row too.
-        let covered = self.menu.is_some()
-            || self.keys_open
-            || self.folder_dialog.is_some()
-            || self.password_dialog.is_some()
-            || self.settings_view.is_some()
-            || self.event_form.is_some()
-            || self.form.is_some()
-            || pdf_big.is_some()
-            || link_warning.is_some()
-            || delete_question.is_some()
-            || unsubscribe.is_some();
+        let covered = self.dims_window(
+            pdf_big.is_some() || link_warning.is_some() || delete_question.is_some() || unsubscribe.is_some(),
+        );
         div()
             .relative()
             .size_full()
@@ -3526,85 +3517,89 @@ impl Render for MailView {
                     this.open_mail_files(paths.paths().to_vec(), cx);
                 }
             }))
-            .children(pdf_big)
+            .child(self.overlay_layer().children(pdf_big))
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
-            .when(self.keys_open, |d| d.child(self.render_key_list(cx)))
-            .when_some(self.folder_dialog.clone(), |d, dialog| {
-                d.child(
-                    div()
-                        .id("folder-dialog-overlay")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_4()
-                        .bg(gpui::hsla(0., 0., 0., 0.55))
-                        .child(dialog),
-                )
-            })
-            .when_some(self.password_dialog.clone(), |d, dialog| {
-                d.child(
-                    div()
-                        .id("password-dialog-overlay")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_4()
-                        .bg(gpui::hsla(0., 0., 0., 0.55))
-                        .child(dialog),
-                )
-            })
-            .when_some(self.settings_view.clone(), |d, view| {
-                d.child(
-                    div()
-                        .id("settings-overlay")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_4()
-                        .bg(gpui::hsla(0., 0., 0., 0.55))
-                        .child(view),
-                )
-            })
-            .when_some(self.event_form.clone(), |d, form| {
-                d.child(
-                    div()
-                        .id("event-form-overlay")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(gpui::hsla(0., 0., 0., 0.55))
-                        .child(form),
-                )
-            })
-            .when_some(self.form.clone(), |d, form| {
-                d.child(
-                    div()
-                        .id("form-overlay")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(gpui::hsla(0., 0., 0., 0.55))
-                        .child(form),
-                )
-            })
-            .children(link_warning)
-            .children(delete_question)
-            .children(unsubscribe)
+            .child(
+                self.overlay_layer()
+                    .when(self.keys_open, |d| d.child(self.render_key_list(cx)))
+                    .when_some(self.folder_dialog.clone(), |d, dialog| {
+                        d.child(
+                            div()
+                                .id("folder-dialog-overlay")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .p_4()
+                                .bg(gpui::hsla(0., 0., 0., 0.55))
+                                .child(dialog),
+                        )
+                    })
+                    .when_some(self.password_dialog.clone(), |d, dialog| {
+                        d.child(
+                            div()
+                                .id("password-dialog-overlay")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .p_4()
+                                .bg(gpui::hsla(0., 0., 0., 0.55))
+                                .child(dialog),
+                        )
+                    })
+                    .when_some(self.settings_view.clone(), |d, view| {
+                        d.child(
+                            div()
+                                .id("settings-overlay")
+                                .debug_selector(|| "settings-overlay".into())
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .p_4()
+                                .bg(gpui::hsla(0., 0., 0., 0.55))
+                                .child(view),
+                        )
+                    })
+                    .when_some(self.event_form.clone(), |d, form| {
+                        d.child(
+                            div()
+                                .id("event-form-overlay")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(gpui::hsla(0., 0., 0., 0.55))
+                                .child(form),
+                        )
+                    })
+                    .when_some(self.form.clone(), |d, form| {
+                        d.child(
+                            div()
+                                .id("form-overlay")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(gpui::hsla(0., 0., 0., 0.55))
+                                .child(form),
+                        )
+                    })
+                    .children(link_warning)
+                    .children(delete_question)
+                    .children(unsubscribe),
+            )
             .when(self.own_title_bar, |d| d.child(self.render_window_buttons(covered, window)))
             .into_any_element()
     }

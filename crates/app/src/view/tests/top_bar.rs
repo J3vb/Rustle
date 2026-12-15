@@ -91,4 +91,7 @@ fn window_buttons_stay_on_top_of_a_dialog(cx: &mut TestAppContext) {
     view.read_with(cx, |v, _| assert!(v.settings_view.is_some()));
     assert!(cx.debug_bounds("window-drag-strip").is_some(), "a strip to move the window");
     assert!(cx.debug_bounds("window-close").is_some());
+    let bar = cx.debug_bounds("title-bar").unwrap();
+    let dialog = cx.debug_bounds("settings-overlay").expect("settings drawn");
+    assert!(dialog.top() >= bar.bottom(), "the dialog lies under the top row, clear of the strip");
 }
