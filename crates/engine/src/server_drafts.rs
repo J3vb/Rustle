@@ -9,6 +9,7 @@ use rustle_domain::{AccountId, FolderRole, OutgoingDraft};
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::actions::{MAX_ATTACHMENTS, SessionPool, read_files};
+use crate::backend::MailSession;
 use crate::{Engine, EngineError};
 
 /// Tokens are made by Rustle itself; anything else never reaches an IMAP command.
@@ -18,6 +19,18 @@ pub fn valid_token(token: &str) -> bool {
 
 fn search_key(token: &str) -> String {
     format!("HEADER Message-ID \"{}\"", rustle_protocol::smtp::draft_message_id(token))
+}
+
+/// Remove old copies from the open folder. A server without UIDPLUS can only expunge
+/// the whole folder, which would also wipe mail other programs marked deleted, so
+/// there the old copy is only marked deleted.
+async fn remove(s: &mut dyn MailSession, uids: &[u32]) -> Result<(), EngineError> {
+    if s.can_expunge_some().await? {
+        s.expunge_messages(uids).await
+    } else {
+        debug!("no UIDPLUS: the old copy is only marked deleted");
+        s.store_flags(uids, &["\\Deleted"], &[]).await
+    }
 }
 
 impl SessionPool {
@@ -74,7 +87,7 @@ impl SessionPool {
                         s.append(&path, &raw, &["\\Draft", "\\Seen"]).await?;
                         if !old.is_empty() {
                             s.open_write(&path).await?;
-                            s.expunge_messages(&old).await?;
+                            remove(&mut *s, &old).await?;
                         }
                         Ok(old.len())
                     })
@@ -103,7 +116,7 @@ impl SessionPool {
                         s.open_write(&path).await?;
                         let old = s.search_uids(&key).await?;
                         if !old.is_empty() {
-                            s.expunge_messages(&old).await?;
+                            remove(&mut *s, &old).await?;
                         }
                         Ok(old.len())
                     })
@@ -119,26 +132,94 @@ impl SessionPool {
 
 impl Engine {
     /// [`crate::Command::SaveDraftOnServer`], then a sync shows the copy. Runs as a change
-    /// that closing lets finish.
-    pub(crate) async fn keep_draft(self: Arc<Self>, account: AccountId, draft: OutgoingDraft, token: String) {
-        match self.pool.save_draft_on_server(account, draft, token).await {
-            Ok(()) => self.spawn_sync(account),
-            Err(e) => warn!(%account, error = %e, "could not keep the draft on the server"),
+    /// that closing lets finish. Its place in the line is taken now, in command order.
+    pub(crate) fn keep_draft(
+        self: Arc<Self>,
+        account: AccountId,
+        draft: OutgoingDraft,
+        token: String,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let turn = self.pool.draft_line.next();
+        async move {
+            let _done = turn.wait().await;
+            match self.pool.save_draft_on_server(account, draft, token).await {
+                Ok(()) => self.spawn_sync(account),
+                Err(e) => warn!(%account, error = %e, "could not keep the draft on the server"),
+            }
         }
     }
 
-    /// [`crate::Command::DeleteDraftOnServer`], then a sync.
-    pub(crate) async fn drop_draft(self: Arc<Self>, account: AccountId, token: String) {
-        match self.pool.delete_draft_on_server(account, token).await {
-            Ok(()) => self.spawn_sync(account),
-            Err(e) => warn!(%account, error = %e, "could not remove the draft from the server"),
+    /// [`crate::Command::DeleteDraftOnServer`], then a sync. Same line as [`Self::keep_draft`].
+    pub(crate) fn drop_draft(
+        self: Arc<Self>,
+        account: AccountId,
+        token: String,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let turn = self.pool.draft_line.next();
+        async move {
+            let _done = turn.wait().await;
+            match self.pool.delete_draft_on_server(account, token).await {
+                Ok(()) => self.spawn_sync(account),
+                Err(e) => warn!(%account, error = %e, "could not remove the draft from the server"),
+            }
         }
+    }
+}
+
+/// A place in the line of server-draft jobs. They run one after the other, in the
+/// order the commands came: a save and then a delete of one draft run at the same
+/// time on the account's two connections would otherwise leave the copy behind.
+pub(crate) struct DraftTurn {
+    before: Option<tokio::sync::oneshot::Receiver<()>>,
+    done: tokio::sync::oneshot::Sender<()>,
+}
+
+impl DraftTurn {
+    /// Wait for the job before this one. Dropping what this gives back lets the next one go.
+    pub(crate) async fn wait(self) -> tokio::sync::oneshot::Sender<()> {
+        if let Some(before) = self.before {
+            let _ = before.await;
+        }
+        self.done
+    }
+}
+
+/// The line of server-draft jobs: the end of the last one taken.
+#[derive(Default)]
+pub(crate) struct DraftLine(std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>);
+
+impl DraftLine {
+    /// Take the next place in the line. Called in command order, before spawning.
+    pub(crate) fn next(&self) -> DraftTurn {
+        let (done, next) = tokio::sync::oneshot::channel();
+        let before = self.0.lock().unwrap().replace(next);
+        DraftTurn { before, done }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn server_draft_jobs_run_in_the_order_they_came() {
+        let line = DraftLine::default();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (first, second) = (line.next(), line.next());
+        // The second starts first, but waits until the first is done.
+        let l2 = log.clone();
+        let later = tokio::spawn(async move {
+            let _done = second.wait().await;
+            l2.lock().unwrap().push("delete");
+        });
+        tokio::task::yield_now().await;
+        assert!(log.lock().unwrap().is_empty(), "the delete waits for the save");
+        let done = first.wait().await;
+        log.lock().unwrap().push("save");
+        drop(done);
+        later.await.unwrap();
+        assert_eq!(*log.lock().unwrap(), ["save", "delete"]);
+    }
 
     #[test]
     fn only_tokens_rustle_makes_reach_the_server() {
