@@ -1,0 +1,234 @@
+//! PDF attachments: small pages in the mail, and one page big over the window.
+
+use super::*;
+
+/// The first mail, open, with a PDF of two pages attached.
+fn open_pdf_mail(cx: &mut TestAppContext) -> (Entity<MailView>, &mut VisualTestContext, MessageId) {
+    let (view, cx) = open(cx);
+    let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+    view.read_with(cx, |v, _| v.state.store().save_body(id, &raw_with_pdf()).unwrap());
+    click(cx, "message-0");
+    (view, cx, id)
+}
+
+/// Jeroen: "the PDF previews are full size. Can they be a tiny small preview that
+/// if I want to check them out, I can click on them so they show up bigger?"
+#[gpui::test]
+fn pdf_pages_are_small_and_side_by_side(cx: &mut TestAppContext) {
+    let (_view, cx, _) = open_pdf_mail(cx);
+    let first = cx.debug_bounds("pdf-0-page-0").expect("first page drawn");
+    let second = cx.debug_bounds("pdf-0-page-1").expect("second page drawn");
+    assert_eq!(f32::from(first.size.width), PDF_THUMB_W + 2.);
+    assert!(f32::from(first.size.height) < 260., "a small picture, not a full page: {first:?}");
+    assert_eq!(first.top(), second.top(), "the pages are next to each other");
+    assert!(second.left() > first.right());
+    assert!(cx.debug_bounds("pdf-big").is_none(), "nothing is shown big before a click");
+}
+
+#[gpui::test]
+fn a_click_on_a_page_shows_it_big_and_esc_closes_it(cx: &mut TestAppContext) {
+    let (view, cx, id) = open_pdf_mail(cx);
+    click(cx, "pdf-0-page-1");
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), Some(pdf_big::PdfBig { message: id, attachment: 0, page: 1 }));
+    let page = cx.debug_bounds("pdf-big-page").expect("the page is drawn big");
+    assert_eq!(f32::from(page.size.width), PDF_PAGE_W + 2.);
+    assert!(page.size.height > page.size.width, "an upright page at its full size: {page:?}");
+    assert_eq!(drawn(cx, &["pdf-big-previous", "pdf-big-next"]), ["pdf-big-previous"], "page 2 of 2 is the last");
+
+    click(cx, "pdf-big-previous");
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big.unwrap().page), 0);
+    assert_eq!(drawn(cx, &["pdf-big-previous", "pdf-big-next"]), ["pdf-big-next"]);
+    click(cx, "pdf-big-next");
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big.unwrap().page), 1);
+
+    // A click on the page itself keeps it open.
+    click(cx, "pdf-big-page");
+    assert!(cx.debug_bounds("pdf-big").is_some());
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pdf-big").is_none(), "Esc closes the big page");
+    assert_eq!(view.read_with(cx, |v, _| v.state.selected().map(|m| m.id)), Some(id), "and nothing else");
+}
+
+#[gpui::test]
+fn a_click_beside_the_page_or_on_close_closes_it(cx: &mut TestAppContext) {
+    let (view, cx, _) = open_pdf_mail(cx);
+    click(cx, "pdf-0-page-0");
+    let (all, page) = (cx.debug_bounds("pdf-big").unwrap(), cx.debug_bounds("pdf-big-page").unwrap());
+    assert!(page.left() - all.left() > px(40.), "there is room beside the page");
+    cx.simulate_click(gpui::point(all.left() + px(20.), page.center().y), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), None);
+
+    click(cx, "pdf-0-page-0");
+    click(cx, "pdf-big-close");
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), None);
+    assert!(cx.debug_bounds("pdf-0-page-0").is_some(), "the small pages are still there");
+}
+
+#[gpui::test]
+fn the_big_page_goes_away_with_its_mail(cx: &mut TestAppContext) {
+    let (view, cx, _) = open_pdf_mail(cx);
+    click(cx, "pdf-0-page-0");
+    assert!(view.read_with(cx, |v, _| v.pdf_big.is_some()));
+    view.update(cx, |v, cx| {
+        v.state.select_message(1);
+        v.after_selection(None, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), None);
+    assert!(cx.debug_bounds("pdf-big").is_none());
+}
+
+/// The web view of the original look lies on top of everything: it must be out of
+/// sight while a PDF page is shown big.
+#[gpui::test]
+fn a_big_page_covers_the_mail(cx: &mut TestAppContext) {
+    let (view, cx, id) = open_pdf_mail(cx);
+    assert!(!view.read_with(cx, |v, _| v.page_is_covered(id)));
+    click(cx, "pdf-0-page-0");
+    assert!(view.read_with(cx, |v, _| v.page_is_covered(id)));
+}
+
+/// Review: with a page shown big, the keys still worked on the mail hidden under it.
+#[gpui::test]
+fn while_a_page_is_big_the_keys_are_for_the_page_only(cx: &mut TestAppContext) {
+    let (view, cx, id) = open_pdf_mail(cx);
+    let rec_before = view.read_with(cx, |v, _| v.state.messages.len());
+    click(cx, "pdf-0-page-0");
+
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big.unwrap().page), 1, "→ is the next page");
+    cx.simulate_keystrokes("right");
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big.unwrap().page), 1, "the last page stays");
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big.unwrap().page), 0, "← is the page before");
+
+    // Delete, archive, flag, read, reply, another mail, another screen: nothing happens.
+    cx.simulate_keystrokes("delete a f u ctrl-r down ctrl-2 m");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.messages.len(), rec_before, "no mail was deleted");
+        let open = v.state.selected().unwrap();
+        assert_eq!(open.id, id, "the same mail is open");
+        assert!(!open.flags.flagged && v.compose.is_none() && !v.move_menu && v.screen == Screen::Mail);
+        assert_eq!(v.pdf_big.map(|big| big.page), Some(0), "and the page is still shown");
+    });
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), None);
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_ne!(view.read_with(cx, |v, _| v.state.selected().unwrap().id), id, "the keys are back with the mail list");
+}
+
+/// Review: the big page stayed on top of the calendar or of a reply being written.
+#[gpui::test]
+fn the_big_page_closes_when_the_window_shows_something_else(cx: &mut TestAppContext) {
+    let (view, cx, _) = open_pdf_mail(cx);
+    click(cx, "pdf-0-page-0");
+    view.update(cx, |v, cx| v.show_screen(Screen::Calendar, cx));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), None);
+    assert!(cx.debug_bounds("pdf-big").is_none());
+
+    view.update(cx, |v, cx| v.show_screen(Screen::Mail, cx));
+    cx.run_until_parked();
+    click(cx, "pdf-0-page-0");
+    view.update(cx, |v, cx| v.start_compose(ComposeKind::Reply, cx));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), None);
+    assert!(view.read_with(cx, |v, _| v.compose.is_some()));
+    assert!(cx.debug_bounds("pdf-big").is_none(), "nothing lies over the reply");
+}
+
+/// Review: when the calendar or a reply took the place of the mail, the keyboard went
+/// to the mail list hidden behind it, and typing there ran mail keys.
+#[gpui::test]
+fn when_the_big_page_gives_way_the_keyboard_goes_to_what_is_shown(cx: &mut TestAppContext) {
+    let (view, cx, id) = open_pdf_mail(cx);
+    let mails = view.read_with(cx, |v, _| v.state.messages.len());
+    let mail_keys = view.read_with(cx, |v, _| v.focus.clone());
+
+    click(cx, "pdf-0-page-0");
+    view.update(cx, |v, cx| v.show_screen(Screen::Calendar, cx));
+    cx.run_until_parked();
+    let calendar = view.read_with(cx, |v, cx| v.calendar.read(cx).focus_handle(cx));
+    assert!(cx.update(|window, _| calendar.is_focused(window)), "the calendar has the keyboard");
+    assert!(!cx.update(|window, _| mail_keys.is_focused(window)));
+
+    view.update(cx, |v, cx| v.show_screen(Screen::Mail, cx));
+    cx.run_until_parked();
+    click(cx, "pdf-0-page-0");
+    view.update(cx, |v, cx| v.start_compose(ComposeKind::Reply, cx));
+    cx.run_until_parked();
+    assert!(!cx.update(|window, _| mail_keys.is_focused(window)), "the reply has the keyboard");
+    cx.simulate_keystrokes("delete a f");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.messages.len(), mails, "typing in the reply deletes no mail");
+        assert!(v.compose.is_some());
+        assert!(!v.state.messages.iter().find(|m| m.id == id).unwrap().flags.flagged);
+    });
+}
+
+/// When the mail itself goes away under the big page, the keyboard is back with the list.
+#[gpui::test]
+fn when_the_mail_of_the_big_page_goes_the_keyboard_is_back_with_the_list(cx: &mut TestAppContext) {
+    let (view, cx, _) = open_pdf_mail(cx);
+    let mail_keys = view.read_with(cx, |v, _| v.focus.clone());
+    click(cx, "pdf-0-page-0");
+    assert!(!cx.update(|window, _| mail_keys.is_focused(window)), "the page has the keyboard");
+    view.update(cx, |v, cx| {
+        v.state.body = BodyView::Nothing;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), None);
+    assert!(cx.update(|window, _| mail_keys.is_focused(window)));
+}
+
+/// Review: if something hands the keyboard back to the mail while the page is still
+/// big (a dialog that closes), the mail keys must not work under the page.
+#[gpui::test]
+fn the_keyboard_stays_with_the_big_page_when_a_dialog_closes(cx: &mut TestAppContext) {
+    let (view, cx, id) = open_pdf_mail(cx);
+    let mails = view.read_with(cx, |v, _| v.state.messages.len());
+    click(cx, "pdf-0-page-0");
+    view.update(cx, |v, cx| v.close_folder_dialog(cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("delete a f");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.messages.len(), mails, "no mail was deleted");
+        assert_eq!(v.state.selected().unwrap().id, id);
+        assert!(v.pdf_big.is_some(), "the page is still shown");
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), None, "and Esc still closes it");
+}
+
+/// Review: in a narrow window the edges of the page fell outside it.
+#[gpui::test]
+fn in_a_narrow_window_the_big_page_is_made_to_fit(cx: &mut TestAppContext) {
+    let (_view, cx, _) = open_pdf_mail(cx);
+    click(cx, "pdf-0-page-0");
+    let full = cx.debug_bounds("pdf-big-page").unwrap();
+    cx.simulate_resize(gpui::size(px(420.), px(600.)));
+    cx.run_until_parked();
+    let all = cx.debug_bounds("pdf-big").unwrap();
+    let page = cx.debug_bounds("pdf-big-page").expect("still shown");
+    assert!(page.left() >= all.left() && page.right() <= all.right(), "{page:?} in {all:?}");
+    assert!(page.size.width < full.size.width);
+    let ratio = |b: gpui::Bounds<gpui::Pixels>| f32::from(b.size.height) / f32::from(b.size.width);
+    assert!((ratio(page) - ratio(full)).abs() < 0.02, "the page keeps its shape");
+    for name in ["pdf-big-open", "pdf-big-close"] {
+        let b = cx.debug_bounds(name).unwrap();
+        assert!(b.right() <= all.right(), "{name} stays in the window");
+    }
+}
