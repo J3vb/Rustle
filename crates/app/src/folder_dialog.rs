@@ -128,6 +128,8 @@ impl Render for FolderDialog {
         let asks_name = !matches!(self.ask, FolderAsk::Delete { .. });
         div()
             .id("folder-dialog")
+            .role(gpui::Role::Dialog)
+            .aria_label(title)
             .debug_selector(|| "folder-dialog".into())
             .key_context("FolderDialog")
             .track_focus(&self.focus)
