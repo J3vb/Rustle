@@ -1,0 +1,12 @@
+[package]
+name = "rustle-winshell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"

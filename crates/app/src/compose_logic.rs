@@ -88,6 +88,26 @@ pub fn email_of(entry: &str) -> String {
     }
 }
 
+/// The send-as addresses typed in the account settings, one per line or separated by commas:
+/// "Shop <info@example.be>" or "info@example.be". The account's own address is left out.
+pub fn parse_aliases(text: &str, own: &str) -> Result<Vec<Address>, String> {
+    let mut out: Vec<Address> = Vec::new();
+    for entry in text.lines().flat_map(split_recipients) {
+        let email = email_of(&entry);
+        let ok = matches!(email.split_once('@'), Some((u, d)) if !u.is_empty() && d.contains('.') && !d.starts_with('.'))
+            && !email.chars().any(|c| c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';' | '"'));
+        if !ok {
+            return Err(format!("\"{entry}\" is not an email address."));
+        }
+        if email == own.trim().to_lowercase() || out.iter().any(|a| a.email == email) {
+            continue;
+        }
+        let name = entry.rfind('<').map(|at| entry[..at].trim().trim_matches('"').trim().to_string());
+        out.push(Address { name: name.filter(|n| !n.is_empty()), email });
+    }
+    Ok(out)
+}
+
 /// Split what the user typed in To/Cc into separate addresses. Commas inside quotes are kept.
 pub fn split_recipients(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -159,17 +179,18 @@ fn forward_block(m: &MessageSummary, original_text: &str) -> String {
     )
 }
 
-/// Fill in a reply or forward of `m`. `me` is the sending account's address, left out of reply-all.
+/// Fill in a reply or forward of `m`. `me` are the sending account's addresses (its own and its aliases),
+/// left out of reply-all.
 pub fn seed(
     kind: ComposeKind,
     m: Option<&MessageSummary>,
     original_text: &str,
     thread: &ThreadInfo,
     attachment_names: Vec<String>,
-    me: &str,
+    me: &[&str],
 ) -> Seed {
     let Some(m) = m.filter(|_| kind != ComposeKind::New) else { return Seed::default() };
-    let me = [me.to_lowercase()];
+    let me: Vec<String> = me.iter().map(|e| e.trim().to_lowercase()).collect();
     let in_reply_to = thread.message_id.clone().or_else(|| m.message_id_header.clone());
     match kind {
         ComposeKind::New => Seed::default(),
@@ -271,13 +292,20 @@ pub fn to_draft(seed: &Seed, typed: &Typed) -> Result<OutgoingDraft, String> {
     if to.is_empty() && cc.is_empty() && bcc.is_empty() {
         return Err("Add at least one recipient.".into());
     }
-    if let Some(bad) = to.iter().chain(&cc).chain(&bcc).find(|e| {
-        let addr = email_of(e);
-        !matches!(addr.split_once('@'), Some((u, d)) if !u.is_empty() && !d.is_empty() && !addr.contains(' '))
-    }) {
+    if let Some(bad) = to.iter().chain(&cc).chain(&bcc).find(|e| !is_address(e)) {
         return Err(format!("\"{bad}\" is not an email address."));
     }
-    Ok(OutgoingDraft {
+    Ok(draft_with(seed, typed, to, cc, bcc))
+}
+
+/// `name@domain`, with or without a name in front.
+fn is_address(entry: &str) -> bool {
+    let addr = email_of(entry);
+    matches!(addr.split_once('@'), Some((u, d)) if !u.is_empty() && !d.is_empty() && !addr.contains(' '))
+}
+
+fn draft_with(seed: &Seed, typed: &Typed, to: Vec<String>, cc: Vec<String>, bcc: Vec<String>) -> OutgoingDraft {
+    OutgoingDraft {
         to,
         cc,
         bcc,
@@ -290,7 +318,16 @@ pub fn to_draft(seed: &Seed, typed: &Typed) -> Result<OutgoingDraft, String> {
         attachments_from: seed.attachments_from,
         files: Vec::new(),
         calendar: None,
-    })
+        send_at: None,
+        from: None,
+    }
+}
+
+/// What the server's Drafts folder gets: like [`to_draft`], but nothing has to be
+/// finished yet. Recipients that are not an address yet are left out of that copy.
+pub fn to_server_draft(seed: &Seed, typed: &Typed) -> OutgoingDraft {
+    let usable = |text: &str| split_recipients(text).into_iter().filter(|e| is_address(e)).collect::<Vec<_>>();
+    draft_with(seed, typed, usable(&typed.to), usable(&typed.cc), usable(&typed.bcc))
 }
 
 /// The line a forwarded mail starts with.
@@ -335,6 +372,77 @@ pub fn mentions_attachment(subject: &str, body: &str, tail: &str) -> bool {
         .join("\n")
         .to_lowercase();
     ATTACHMENT_WORDS.iter().any(|w| text.contains(w))
+}
+/// A moment in Unix milliseconds as the user reads it: "Mon 21 Dec 08:00".
+pub fn local_time(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| d.with_timezone(&chrono::Local).format("%a %d %b %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+/// The quick choices of "Send later", from `now`: in an hour, tomorrow at 8, next Monday at 8.
+pub fn later_choices<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>) -> Vec<(&'static str, chrono::DateTime<Tz>)> {
+    use chrono::{Datelike, Duration, NaiveTime};
+    let tz = now.timezone();
+    let at_eight = |days: i64| {
+        let day = now.date_naive() + Duration::days(days);
+        day.and_time(NaiveTime::from_hms_opt(8, 0, 0).unwrap_or_default()).and_local_timezone(tz.clone()).earliest()
+    };
+    let to_monday = 7 - i64::from(now.weekday().num_days_from_monday());
+    let mut out = vec![("In 1 hour", now.clone() + Duration::hours(1))];
+    out.extend(at_eight(1).map(|t| ("Tomorrow 08:00", t)));
+    out.extend(at_eight(to_monday).map(|t| ("Monday 08:00", t)));
+    out
+}
+
+/// A time typed for "Send later": `2026-12-24 08:30`, `24-12-2026 08:30`, `24/12 8:30`, or only `14:00`
+/// (today, or tomorrow when that has passed). It must be in the future and at most a year ahead.
+pub fn parse_send_time<Tz: chrono::TimeZone>(
+    text: &str,
+    now: &chrono::DateTime<Tz>,
+) -> Result<chrono::DateTime<Tz>, String> {
+    use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
+    let text = text.trim();
+    let bad = || format!("\"{text}\" is not a time. Type it like 2026-12-24 08:30 or 14:00.");
+    let tz = now.timezone();
+    let local_now = now.naive_local();
+    let time_of = |t: &str| NaiveTime::parse_from_str(t, "%H:%M").or_else(|_| NaiveTime::parse_from_str(t, "%H.%M"));
+    let when: NaiveDateTime = match text.split_once(' ') {
+        None => {
+            let time = time_of(text).map_err(|_| bad())?;
+            let today = local_now.date().and_time(time);
+            if today > local_now { today } else { today + Duration::days(1) }
+        }
+        Some((date, time)) => {
+            let time = time_of(time.trim()).map_err(|_| bad())?;
+            let date = ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"]
+                .iter()
+                .find_map(|f| NaiveDate::parse_from_str(date, f).ok())
+                .or_else(|| {
+                    // Day and month only: this year, or next year when that date has passed.
+                    let (d, m) = date.split_once('/').or_else(|| date.split_once('-'))?;
+                    let (d, m) = (d.parse().ok()?, m.parse().ok()?);
+                    let this_year = NaiveDate::from_ymd_opt(local_now.year(), m, d)?;
+                    if this_year.and_time(time) > local_now {
+                        Some(this_year)
+                    } else {
+                        NaiveDate::from_ymd_opt(local_now.year() + 1, m, d)
+                    }
+                })
+                .ok_or_else(bad)?;
+            date.and_time(time)
+        }
+    };
+    let when = when.and_local_timezone(tz).earliest().ok_or_else(|| {
+        format!("\"{text}\" does not exist on that day: the clocks move forward then. Pick another time.")
+    })?;
+    if when <= *now {
+        return Err("That time has passed. Pick a time later than now.".into());
+    }
+    if when > now.clone() + Duration::days(366) {
+        return Err("Pick a time within a year.".into());
+    }
+    Ok(when)
 }
 
 /// Where the address being typed starts: after the last comma or semicolon
@@ -423,7 +531,7 @@ mod tests {
             "See you there.\n\nAnna",
             &ThreadInfo::default(),
             vec![],
-            "me@telenet.be",
+            &["me@telenet.be"],
         );
         assert_eq!(s.to, "Anna <anna@example.be>");
         assert_eq!(s.cc, "");
@@ -437,7 +545,7 @@ mod tests {
     #[test]
     fn reply_respects_reply_to() {
         let t = ThreadInfo { reply_to: vec!["List <list@x.be>".into()], ..Default::default() };
-        let s = seed(ComposeKind::Reply, Some(&original()), "", &t, vec![], "me@telenet.be");
+        let s = seed(ComposeKind::Reply, Some(&original()), "", &t, vec![], &["me@telenet.be"]);
         assert_eq!(s.to, "List <list@x.be>");
     }
 
@@ -449,7 +557,7 @@ mod tests {
             cc: vec!["ME@telenet.be".into(), "carla@example.org".into(), "bart@example.com".into()],
             ..Default::default()
         };
-        let s = seed(ComposeKind::ReplyAll, Some(&original()), "", &t, vec![], "me@telenet.be");
+        let s = seed(ComposeKind::ReplyAll, Some(&original()), "", &t, vec![], &["me@telenet.be"]);
         assert_eq!(s.to, "Anna <anna@example.be>, Bart <bart@example.com>");
         assert_eq!(s.cc, "carla@example.org");
         assert_eq!(s.references, vec!["<p0@example.be>"]);
@@ -463,7 +571,7 @@ mod tests {
             "Hello",
             &ThreadInfo::default(),
             vec!["a.pdf".into()],
-            "me@telenet.be",
+            &["me@telenet.be"],
         );
         assert_eq!(s.to, "");
         assert_eq!(s.subject, "Fwd: Plans for Saturday");
@@ -473,7 +581,8 @@ mod tests {
                 && s.body.contains("Hello")
         );
         assert_eq!(s.attachments_from, Some(MessageId(7)));
-        let none = seed(ComposeKind::Forward, Some(&original()), "", &ThreadInfo::default(), vec![], "me@telenet.be");
+        let none =
+            seed(ComposeKind::Forward, Some(&original()), "", &ThreadInfo::default(), vec![], &["me@telenet.be"]);
         assert_eq!(none.attachments_from, None);
     }
 
@@ -499,6 +608,12 @@ mod tests {
         assert_eq!(d.to, vec!["a@x.be", "B <b@y.be>"]);
         assert_eq!(d.cc, vec!["c@z.be"]);
         assert_eq!(d.bcc, vec!["d@z.be", "e@z.be"]);
+
+        // The copy for the server's Drafts folder needs nothing finished: what is not
+        // an address yet stays out of it.
+        let half = to_server_draft(&seed, &typed("anna, a@x.be", "", "boss"));
+        assert_eq!((half.to, half.bcc, half.subject), (vec!["a@x.be".to_string()], vec![], "Hi".to_string()));
+        assert!(to_server_draft(&seed, &typed("", "", "")).to.is_empty());
         assert_eq!(d.subject, "Hi");
         assert!(to_draft(&seed, &typed("", "", "d@z.be")).is_ok(), "only Bcc is enough");
     }
@@ -541,7 +656,7 @@ mod tests {
     fn names_with_commas_stay_one_recipient() {
         let mut m = original();
         m.from = Some(addr(Some("Anthropic Ireland, Limited"), "invoice@stripe.com"));
-        let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], "me@telenet.be");
+        let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], &["me@telenet.be"]);
         assert_eq!(s.to, "\"Anthropic Ireland, Limited\" <invoice@stripe.com>");
         assert_eq!(split_recipients(&s.to).len(), 1);
         let d = to_draft(&s, &Typed { to: s.to.clone(), body: "ok".into(), ..Default::default() }).unwrap();
@@ -557,7 +672,7 @@ mod tests {
         m.from = Some(addr(Some("me@telenet.be"), "me@telenet.be"));
         m.to = vec![addr(None, "me@telenet.be")];
         for kind in [ComposeKind::Reply, ComposeKind::ReplyAll] {
-            let s = seed(kind, Some(&m), "", &ThreadInfo::default(), vec![], "me@telenet.be");
+            let s = seed(kind, Some(&m), "", &ThreadInfo::default(), vec![], &["me@telenet.be"]);
             assert_eq!(s.to, "me@telenet.be", "{kind:?}");
         }
     }
@@ -567,7 +682,7 @@ mod tests {
         let mut m = original();
         m.from = Some(addr(Some("Jeroen"), "me@telenet.be"));
         m.to = vec![addr(Some("Anna"), "anna@example.be")];
-        let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], "ME@telenet.be");
+        let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], &["ME@telenet.be"]);
         assert_eq!(s.to, "Anna <anna@example.be>");
     }
 
@@ -609,5 +724,58 @@ mod tests {
         let fwd = format!("FYI\n\n{FORWARD_LINE}\nSubject: plan\n\nThe plan is attached.");
         assert!(!mentions_attachment("Fwd: plan", &fwd, "something else"));
         assert!(!mentions_attachment("", "-- \nAttached Ltd.", ""));
+    }
+
+    #[test]
+    fn send_later_choices_and_typed_times() {
+        use chrono::{TimeZone, Utc};
+        // Wednesday 16 December 2026, 17:20.
+        let now = Utc.with_ymd_and_hms(2026, 12, 16, 17, 20, 0).unwrap();
+        let at = |y, mo, d, h, mi| Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap();
+        let choices = later_choices(&now);
+        assert_eq!(
+            choices,
+            vec![
+                ("In 1 hour", at(2026, 12, 16, 18, 20)),
+                ("Tomorrow 08:00", at(2026, 12, 17, 8, 0)),
+                ("Monday 08:00", at(2026, 12, 21, 8, 0)),
+            ]
+        );
+        assert_eq!(parse_send_time("2026-12-24 08:30", &now), Ok(at(2026, 12, 24, 8, 30)));
+        assert_eq!(parse_send_time(" 24-12-2026 8:30 ", &now), Ok(at(2026, 12, 24, 8, 30)));
+        assert_eq!(parse_send_time("24/12 08.30", &now), Ok(at(2026, 12, 24, 8, 30)));
+        assert_eq!(parse_send_time("1/1 09:00", &now), Ok(at(2027, 1, 1, 9, 0)), "next year");
+        assert_eq!(parse_send_time("18:00", &now), Ok(at(2026, 12, 16, 18, 0)), "later today");
+        assert_eq!(parse_send_time("08:00", &now), Ok(at(2026, 12, 17, 8, 0)), "passed today: tomorrow");
+        assert!(parse_send_time("2026-12-01 08:00", &now).unwrap_err().contains("passed"));
+        assert!(parse_send_time("2028-12-01 08:00", &now).unwrap_err().contains("year"));
+        assert!(parse_send_time("soon", &now).unwrap_err().contains("not a time"));
+        assert!(parse_send_time("31/02 08:00", &now).is_err());
+        // On a Monday, "Monday" is next week's.
+        let monday = Utc.with_ymd_and_hms(2026, 12, 21, 9, 0, 0).unwrap();
+        assert_eq!(later_choices(&monday)[2].1, at(2026, 12, 28, 8, 0));
+        // 02:30 on the day the clocks move forward does not exist in Brussels.
+        let brussels = chrono_tz::Europe::Brussels.with_ymd_and_hms(2027, 3, 1, 12, 0, 0).unwrap();
+        assert!(parse_send_time("2027-03-28 02:30", &brussels).unwrap_err().contains("clocks move forward"));
+        assert!(parse_send_time("2027-03-28 03:30", &brussels).is_ok());
+    }
+
+    #[test]
+    fn send_as_addresses_are_read_one_per_line() {
+        let got = parse_aliases(
+            "Shop <Info@Example.be>\n\n sales@example.be, me@telenet.be\ninfo@example.be",
+            "ME@telenet.be",
+        );
+        assert_eq!(
+            got.unwrap(),
+            vec![
+                Address { name: Some("Shop".into()), email: "info@example.be".into() },
+                Address { name: None, email: "sales@example.be".into() },
+            ],
+            "own address and doubles left out"
+        );
+        assert_eq!(parse_aliases("", "me@x.be").unwrap(), vec![]);
+        assert!(parse_aliases("not an address", "me@x.be").unwrap_err().contains("not an email address"));
+        assert!(parse_aliases("a@localhost", "me@x.be").is_err());
     }
 }

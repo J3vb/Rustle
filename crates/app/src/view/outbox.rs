@@ -6,14 +6,17 @@ use rustle_domain::{DraftContent, OutboxId, OutboxItem, OutboxState};
 use rustle_engine::{Command, Event};
 
 use super::{MailView, Screen, format_date};
+use crate::compose_logic::local_time;
 use crate::state::Status;
 use crate::theme::{Theme, scaled};
 
 /// What the outbox says about a message, in one line.
 pub fn state_line(item: &OutboxItem) -> String {
     let why = item.last_error.as_deref().unwrap_or("no reason given");
+    let later = item.send_at > chrono::Utc::now().timestamp_millis();
     match item.state {
         OutboxState::Sending => "Sending…".into(),
+        OutboxState::Waiting if later && item.attempts == 0 => format!("Sends {}", local_time(item.send_at)),
         OutboxState::Waiting if item.attempts == 0 => "Waiting to be sent".into(),
         OutboxState::Waiting => {
             let next = chrono::DateTime::from_timestamp_millis(item.next_try_at)
@@ -28,8 +31,9 @@ pub fn state_line(item: &OutboxItem) -> String {
 
 /// The compose screen for a message taken back out of the outbox.
 pub fn as_draft(item: &OutboxItem) -> DraftContent {
+    let send_at = (item.send_at > 0).then_some(item.send_at);
     if let Some(source) = &item.source {
-        return source.clone();
+        return DraftContent { send_at, ..source.clone() };
     }
     let d = &item.draft;
     DraftContent {
@@ -44,6 +48,8 @@ pub fn as_draft(item: &OutboxItem) -> DraftContent {
         replying_to: d.replying_to,
         attachments_from: d.attachments_from,
         files: d.files.clone(),
+        send_at,
+        from: d.from.clone(),
         ..Default::default()
     }
 }
@@ -285,12 +291,18 @@ mod tests {
             last_error: error.map(str::to_string),
             next_try_at: 0,
             created_at: 0,
+            send_at: 0,
         }
     }
 
     #[test]
     fn the_outbox_says_in_plain_words_where_a_message_stands() {
         assert_eq!(state_line(&item(OutboxState::Waiting, 0, None)), "Waiting to be sent");
+        let mut later = item(OutboxState::Waiting, 0, None);
+        later.send_at = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        assert_eq!(state_line(&later), format!("Sends {}", local_time(later.send_at)));
+        later.send_at = 1;
+        assert_eq!(state_line(&later), "Waiting to be sent", "the time has come");
         assert_eq!(state_line(&item(OutboxState::Sending, 2, Some("old"))), "Sending…");
         let waiting = state_line(&item(OutboxState::Waiting, 1, Some("server: no connection")));
         assert!(waiting.starts_with("Not sent yet: server: no connection. Rustle tries again at "), "{waiting}");

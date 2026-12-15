@@ -11,7 +11,7 @@ use futures::FutureExt;
 use rustle_accounts::{Authorizer, CredentialSource, SecretStore};
 use rustle_domain::{
     AccountConfig, AccountId, CalendarId, DraftContent, Flags, FolderId, FolderRole, MessageId, NewMail, OutboxId,
-    OutgoingDraft, Secret,
+    OutgoingDraft, Secret, ServerConfig,
 };
 use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
@@ -22,6 +22,8 @@ use crate::backend::MailBackend;
 use crate::setup::AccountSetup;
 use crate::sync::{SyncOptions, SyncReport, sync_account_kept};
 
+// A command is sent once over a channel; the size of the biggest one (Send) costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     SyncAll,
@@ -68,6 +70,8 @@ pub enum Command {
     SignIn {
         account: AccountId,
         password: Option<Secret>,
+        /// New incoming and outgoing server, for an account with its own servers.
+        servers: Option<(ServerConfig, ServerConfig)>,
     },
     RemoveAccount(AccountId),
     /// Check a written message and put it in the outbox; it is sent from there.
@@ -79,6 +83,17 @@ pub enum Command {
     },
     /// Look at the outbox now: "Send now" was pressed on something in it.
     SendOutbox,
+    /// Keep this version of a draft in the server's Drafts folder, in place of the last one.
+    SaveDraftOnServer {
+        account: AccountId,
+        draft: Box<OutgoingDraft>,
+        token: String,
+    },
+    /// Remove a draft's copy from the server's Drafts folder.
+    DeleteDraftOnServer {
+        account: AccountId,
+        token: String,
+    },
     /// Move messages to another folder of the same account.
     Move {
         messages: Vec<MessageId>,
@@ -128,9 +143,13 @@ impl Command {
             Command::RenameFolder { folder, .. } => format!("RenameFolder folder={folder}"),
             Command::DeleteFolder(f) => format!("DeleteFolder folder={f}"),
             Command::AddAccount { .. } => "AddAccount".into(),
-            Command::SignIn { account, .. } => format!("SignIn {account}"),
+            Command::SignIn { account, servers, .. } => format!("SignIn {account} new_servers={}", servers.is_some()),
             Command::RemoveAccount(a) => format!("RemoveAccount {a}"),
             Command::SendOutbox => "SendOutbox".into(),
+            Command::SaveDraftOnServer { account, draft, .. } => {
+                format!("SaveDraftOnServer {account} files={}", draft.files.len())
+            }
+            Command::DeleteDraftOnServer { account, .. } => format!("DeleteDraftOnServer {account}"),
             Command::Send { account, draft, .. } => {
                 format!(
                     "Send {account} recipients={} attachments_from={:?} files={}",
@@ -362,9 +381,17 @@ pub struct EngineHandle {
 
 impl EngineHandle {
     pub fn send(&self, cmd: Command) {
-        if self.commands.try_send(cmd).is_err() {
+        self.offer(cmd);
+    }
+
+    /// Like [`Self::send`], and says if the engine took the command. `false`: it was
+    /// dropped (the engine stopped or is swamped).
+    pub fn offer(&self, cmd: Command) -> bool {
+        let taken = self.commands.try_send(cmd).is_ok();
+        if !taken {
             warn!("engine is not running; command dropped");
         }
+        taken
     }
 
     /// Stop the engine and wait for it to finish.
@@ -398,6 +425,9 @@ pub struct Engine {
     pub(crate) outbox_wake: tokio::sync::Notify,
     /// Held while a message is being sent, so closing the program can wait for it.
     pub(crate) outbox_busy: tokio::sync::Mutex<()>,
+    /// Read-held while a move or delete is at the mail server, so closing the program can
+    /// wait for it: cut off, the mail is gone here and comes back at the next sync.
+    relocating: Arc<tokio::sync::RwLock<()>>,
     /// The engine is closing: the outbox starts nothing new.
     pub(crate) stopping: std::sync::atomic::AtomicBool,
     /// When each Outlook account's calendars were last read in full, see [`outlook_calendar_due`].
@@ -441,6 +471,7 @@ impl Engine {
                     pool,
                     outbox_wake: tokio::sync::Notify::new(),
                     outbox_busy: tokio::sync::Mutex::new(()),
+                    relocating: Arc::new(tokio::sync::RwLock::new(())),
                     stopping: std::sync::atomic::AtomicBool::new(false),
                     outlook_calendar_at: Mutex::new(HashMap::new()),
                     watchers: Mutex::new(HashMap::new()),
@@ -506,8 +537,15 @@ impl Engine {
                     // A message that is going out right now gets time to finish:
                     // cut off, it would wait for the user at the next start.
                     self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
-                    if tokio::time::timeout(self.cfg.outbox.finish_on_close, self.outbox_busy.lock()).await.is_err() {
-                        warn!("closing while a message is still being sent");
+                    // The same for a move or delete that is at the mail server right now:
+                    // cut off, the mail is gone here and comes back at the next sync.
+                    // Both share one wait, so closing never takes longer than before.
+                    let finish = async {
+                        let _sent = self.outbox_busy.lock().await;
+                        let _moved = self.relocating.write().await;
+                    };
+                    if tokio::time::timeout(self.cfg.outbox.finish_on_close, finish).await.is_err() {
+                        warn!("closing while a message, a move or a delete is still on its way");
                     }
                     outbox.abort();
                     for (_, watch) in self.watchers.lock().unwrap().drain() {
@@ -572,11 +610,11 @@ impl Engine {
                         }
                     });
                 }
-                Command::SignIn { account, password } => {
+                Command::SignIn { account, password, servers } => {
                     let me = self.clone();
                     let attempt = self.next_setup_attempt();
                     tokio::spawn(async move {
-                        let result = me.setup().sign_in(account, password).await;
+                        let result = me.setup().sign_in(account, password, servers).await;
                         match result {
                             Ok(()) => {
                                 me.forget_connections(account).await;
@@ -611,7 +649,11 @@ impl Engine {
                 Command::Send { account, draft, source } => {
                     let me = self.clone();
                     tokio::spawn(async move {
-                        let queued = match me.pool.check_outgoing(account, &draft).await {
+                        let queued = match me.check_sender(account, &draft) {
+                            Err(e) => Err(e),
+                            Ok(()) => me.pool.check_outgoing(account, &draft).await,
+                        };
+                        let queued = match queued {
                             Ok(()) => me.cfg.store.outbox_add(account, &draft, source.as_deref()).map_err(Into::into),
                             Err(e) => Err(e),
                         };
@@ -630,11 +672,15 @@ impl Engine {
                     });
                 }
                 Command::SendOutbox => self.outbox_wake.notify_one(),
+                Command::SaveDraftOnServer { account, draft, token } => self.clone().keep_draft(account, *draft, token),
+                Command::DeleteDraftOnServer { account, token } => self.clone().drop_draft(account, token),
                 Command::Move { messages, to } => {
                     let account = self.cfg.store.folder(to).map(|f| f.account_id).ok();
                     let me = self.clone();
+                    let busy = self.relocating.clone().read_owned().await;
                     tokio::spawn(async move {
                         let result = me.pool.move_messages(&messages, to).await;
+                        drop(busy);
                         me.after_relocate(account, messages.len(), vec![to], result).await;
                     });
                 }
@@ -646,8 +692,10 @@ impl Engine {
                         .and_then(|a| self.folder_with_role(a, FolderRole::Trash))
                         .filter(|t| from.as_ref().is_none_or(|l| l.folder != *t));
                     let me = self.clone();
+                    let busy = self.relocating.clone().read_owned().await;
                     tokio::spawn(async move {
                         let result = me.pool.delete_messages(&messages).await;
+                        drop(busy);
                         me.after_relocate(account, messages.len(), trash.into_iter().collect(), result).await;
                     });
                 }
@@ -1052,7 +1100,7 @@ impl Engine {
         self.outlook_calendar_at.lock().unwrap().remove(&account);
     }
 
-    fn spawn_sync(self: Arc<Self>, account: AccountId) {
+    pub(crate) fn spawn_sync(self: Arc<Self>, account: AccountId) {
         if !self.running.lock().unwrap().insert(account) {
             debug!(%account, "sync already running, skipped");
             return;

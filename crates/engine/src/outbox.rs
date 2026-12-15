@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustle_domain::{FolderRole, OutboxItem, OutboxState};
+use rustle_domain::{AccountId, FolderRole, OutboxItem, OutboxState, OutgoingDraft};
 use tracing::{debug, error, info, warn};
 
 use crate::EngineError;
@@ -54,6 +54,19 @@ pub(crate) fn after_failure(e: &EngineError) -> (OutboxState, Kept) {
 }
 
 impl Engine {
+    /// A message sent as another address must use one the user set up for this account.
+    pub(crate) fn check_sender(&self, account: AccountId, draft: &OutgoingDraft) -> Result<(), crate::EngineError> {
+        let Some(from) = &draft.from else { return Ok(()) };
+        let known = self.cfg.store.aliases(account)?;
+        if known.iter().any(|a| a.email.eq_ignore_ascii_case(from.email.trim())) {
+            Ok(())
+        } else {
+            Err(crate::EngineError::Invalid(
+                "That sender address is not one of this account's addresses. Add it in the account's settings.".into(),
+            ))
+        }
+    }
+
     /// Runs as long as the engine: sends what is due, then sleeps until the
     /// next message is due or somebody calls.
     pub(crate) async fn run_outbox(self: Arc<Self>) {
@@ -100,6 +113,8 @@ impl Engine {
         }
         let _ = self.events.send(Event::OutboxChanged).await;
         debug!(%account, outbox = id.0, attempt = item.attempts + 1, "sending from the outbox");
+        // Mail that waited (sent for later, or for Undo) is checked again: the address
+        // it goes out from may have been taken off the account in the meantime.
         // Out of the outbox as soon as the server has it. The copy in Sent can take a while
         // (it waits for a free connection); closing the app meanwhile must not leave a
         // mail that went out looking unsent, to be sent a second time.
@@ -108,7 +123,14 @@ impl Engine {
                 error!(error = %e, "sent, but the message could not be taken out of the outbox");
             }
         };
-        match self.pool.send_then(account, item.draft, gone_out).await {
+        let sent = match self.check_sender(account, &item.draft) {
+            Ok(()) => self.pool.send_then(account, item.draft, gone_out).await,
+            Err(e) => {
+                warn!(%account, outbox = id.0, error = %e, "sender address check refused the mail");
+                Err(e)
+            }
+        };
+        match sent {
             Ok(report) => {
                 info!(%account, outbox = id.0, "message left the outbox");
                 let _ = self.events.send(Event::MessageSent { account, saved_copy: report.saved_copy }).await;

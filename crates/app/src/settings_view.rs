@@ -55,6 +55,11 @@ pub struct SettingsView {
     picture_senders: usize,
     /// `Some(password set?)` when the mail is encrypted (not in the demo).
     lock: Option<bool>,
+    /// `Some(on?)` where Rustle can start with Windows.
+    pub autostart: Option<bool>,
+    /// Switches starting with Windows; tests put a stand-in here.
+    pub autostart_switch: fn(bool) -> Result<bool, String>,
+    autostart_problem: Option<String>,
     /// The folders are in an order the user chose.
     pub own_folder_order: bool,
     /// The accounts are in an order the user chose.
@@ -66,6 +71,9 @@ pub struct SettingsView {
 }
 
 /// The groups of settings, in the order they are shown.
+/// The choices of the "Undo send" setting, in seconds.
+pub const UNDO_SEND_CHOICES: [u32; 5] = [0, 5, 10, 20, 30];
+
 pub const GROUPS: [&str; 5] = ["Reading", "Mail", "Calendar", "Privacy and security", "Accounts and folders"];
 
 /// Does the setting `name` (with its line of `help`, in `group`) fit what was typed in the
@@ -98,6 +106,9 @@ impl SettingsView {
             fonts,
             picture_senders,
             lock: None,
+            autostart: None,
+            autostart_switch: crate::autostart::switch,
+            autostart_problem: None,
             own_folder_order: false,
             own_account_order: false,
             search,
@@ -127,6 +138,20 @@ impl SettingsView {
     pub fn with_lock(mut self, password_set: Option<bool>) -> Self {
         self.lock = password_set;
         self
+    }
+
+    fn set_autostart(&mut self, on: bool, cx: &mut Context<Self>) {
+        match (self.autostart_switch)(on) {
+            Ok(now) => {
+                self.autostart = Some(now);
+                self.autostart_problem = None;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, on, "could not switch start with Windows");
+                self.autostart_problem = Some(format!("Windows did not allow it: {e}"));
+            }
+        }
+        cx.notify();
     }
 
     fn forget_picture_senders(&mut self, cx: &mut Context<Self>) {
@@ -329,6 +354,14 @@ impl Render for SettingsView {
         } else {
             chip("account-order-is-standard".into(), "Standard order", true)
         }];
+        let undo = UNDO_SEND_CHOICES
+            .into_iter()
+            .map(|secs| {
+                let label = if secs == 0 { "Off".to_string() } else { format!("{secs} seconds") };
+                chip(format!("undo-send-{secs}"), label, s.undo_send_seconds == secs)
+                    .on_click(cx.listener(move |t, _, _, cx| t.change(|s| s.undo_send_seconds = secs, cx)))
+            })
+            .collect();
         let conversations = vec![
             chip("conversations-on".into(), "One row per conversation", s.conversations)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.conversations = true, cx))),
@@ -350,6 +383,35 @@ impl Render for SettingsView {
             details("notice-details-show", "Always show", NoticeDetails::Show),
             details("notice-details-hide", "Always hide", NoticeDetails::Hide),
         ];
+        let dark_mail = vec![
+            chip("dark-mail-on".into(), "Dark", s.dark_mail)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.dark_mail = true, cx))),
+            chip("dark-mail-off".into(), "As the sender made it", !s.dark_mail)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.dark_mail = false, cx))),
+        ];
+        let autostart = self.autostart.map(|on| {
+            let mut chips = vec![
+                chip("autostart-on".into(), "Start with Windows", on)
+                    .on_click(cx.listener(|t, _, _, cx| t.set_autostart(true, cx))),
+                chip("autostart-off".into(), "Only when I open it", !on)
+                    .on_click(cx.listener(|t, _, _, cx| t.set_autostart(false, cx))),
+            ];
+            if let Some(problem) = &self.autostart_problem {
+                chips.push(
+                    div()
+                        .id("autostart-problem")
+                        .debug_selector(|| "autostart-problem".into())
+                        .text_color(Theme::error())
+                        .child(problem.clone()),
+                );
+            }
+            entry(
+                GROUPS[1],
+                "Start with Windows",
+                "Rustle opens in the background when you sign in to Windows, so new mail comes in from the start.",
+                chips,
+            )
+        });
         let mut pictures = vec![
             chip("pictures-ask".into(), "Ask first", s.ask_before_web_pictures)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.ask_before_web_pictures = true, cx))),
@@ -429,12 +491,25 @@ impl Render for SettingsView {
                 looks,
             ),
             entry(
+                reading,
+                "Mail colours",
+                "Dark turns the original look of a mail dark, like the rest of Rustle (dark mode). \
+                 Pictures keep their own colours. The clean view is always dark.",
+                dark_mail,
+            ),
+            entry(
                 mail,
                 "Check all folders",
                 "New mail in the Inbox comes in by itself. This is how often every other folder is checked.",
                 intervals,
             ),
             entry(mail, "New mail", "What happens when new mail arrives in an Inbox.", notices),
+            entry(
+                mail,
+                "Undo send",
+                "After Send, a message waits this long with an Undo button before it goes out.",
+                undo,
+            ),
             entry(
                 mail,
                 "Message list",
@@ -468,6 +543,7 @@ impl Render for SettingsView {
                 notice_details,
             ),
         ];
+        entries.extend(autostart);
         entries.extend(lock);
         entries.extend([
             entry(

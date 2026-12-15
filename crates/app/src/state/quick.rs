@@ -2,9 +2,7 @@
 //! folder view, not search results. They stay when another folder opens (the bar
 //! shows them), until the user clears them.
 
-use std::cmp::Ordering;
-
-use rustle_domain::{FolderId, MessageId, MessageSummary};
+use rustle_domain::{FolderId, MessageSummary};
 use rustle_storage::{ListOrder, QuickFilter, SortBy};
 use tracing::{debug, error};
 
@@ -64,8 +62,9 @@ impl MailState {
     /// Put loaded rows in the list's order, the same as the store's `ORDER BY`.
     pub(super) fn sort_rows(&self, rows: &mut [MessageSummary]) {
         // ASCII only, like SQLite's lower(), so this matches a fresh load.
-        // Search results come newest first, whatever the folder view's order.
-        let order = if self.search.is_some() { ListOrder::default() } else { self.list_order };
+        // Search results and "All inboxes" come newest first, whatever the folder view's order.
+        let plain = self.search.is_some() || self.all_inboxes;
+        let order = if plain { ListOrder::default() } else { self.list_order };
         let sender = |m: &MessageSummary| {
             m.from
                 .as_ref()
@@ -80,7 +79,13 @@ impl MailState {
                 SortBy::Size => a.size.cmp(&b.size),
             };
             let first = if order.ascending { first } else { first.reverse() };
-            first.then_with(|| (b.date, b.uid).cmp(&(a.date, a.uid))).then(Ordering::Equal)
+            // Ties: the store's order. Search results by date and row, a list by date, uid and row.
+            let tie = if self.search.is_some() {
+                (b.date, 0, b.id.0).cmp(&(a.date, 0, a.id.0))
+            } else {
+                (b.date, b.uid, b.id.0).cmp(&(a.date, a.uid, a.id.0))
+            };
+            first.then(tie)
         });
     }
 
@@ -90,18 +95,6 @@ impl MailState {
             error!(error = %e, "could not load messages");
             Vec::new()
         })
-    }
-
-    /// In another order than newest first a mail can lie past the first page: load more
-    /// pages (at most 20) until it is there.
-    pub(super) fn page_until_loaded(&mut self, message: MessageId) {
-        while self.has_more
-            && self.limit < 20 * MESSAGE_PAGE
-            && !self.messages.iter().chain(self.folded.values().flatten()).any(|m| m.id == message)
-        {
-            self.limit += MESSAGE_PAGE;
-            self.reload_messages();
-        }
     }
 
     /// Mail is grouped by conversation in a folder, not in search results, and only in

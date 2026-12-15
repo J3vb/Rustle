@@ -8,20 +8,20 @@ use tracing::debug;
 
 use crate::{Result, Store, StoreError};
 
-const COLUMNS: &str = "id, account_id, draft, source, state, attempts, last_error, next_try_at, created_at";
+const COLUMNS: &str = "id, account_id, draft, source, state, attempts, last_error, next_try_at, created_at, send_at";
 
 /// What a message that was being sent when the program stopped is told.
 pub const INTERRUPTED: &str =
     "Rustle was closed while this was being sent. It may have gone out: look in Sent before you send it again.";
 
-type Row = (i64, i64, String, Option<String>, String, u32, Option<String>, i64, i64);
+type Row = (i64, i64, String, Option<String>, String, u32, Option<String>, i64, i64, i64);
 
 fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
 }
 
 fn to_item(
-    (id, account, draft, source, state, attempts, last_error, next_try_at, created_at): Row,
+    (id, account, draft, source, state, attempts, last_error, next_try_at, created_at, send_at): Row,
 ) -> Result<OutboxItem> {
     let draft: OutgoingDraft = serde_json::from_str(&draft)
         .map_err(|_| StoreError::Corrupt { column: "outbox.draft", value: String::new() })?;
@@ -37,11 +37,12 @@ fn to_item(
         last_error,
         next_try_at,
         created_at,
+        send_at,
     })
 }
 
 impl Store {
-    /// Put a message in the outbox, to be sent right away.
+    /// Put a message in the outbox, to be sent right away or at `draft.send_at`.
     pub fn outbox_add(
         &self,
         account: AccountId,
@@ -49,12 +50,13 @@ impl Store {
         source: Option<&DraftContent>,
     ) -> Result<OutboxId> {
         let json = |e: serde_json::Error| StoreError::Corrupt { column: "outbox.draft", value: e.to_string() };
+        let send_at = draft.send_at.unwrap_or(0).max(0);
         let draft = serde_json::to_string(draft).map_err(json)?;
         let source = source.map(serde_json::to_string).transpose().map_err(json)?;
         let id = self.durable(|conn| {
             conn.execute(
-                "INSERT INTO outbox (account_id, draft, source) VALUES (?1, ?2, ?3)",
-                params![account.0, draft, source],
+                "INSERT INTO outbox (account_id, draft, source, send_at) VALUES (?1, ?2, ?3, ?4)",
+                params![account.0, draft, source, send_at],
             )?;
             Ok(OutboxId(conn.last_insert_rowid()))
         })?;
@@ -86,7 +88,7 @@ impl Store {
     pub fn outbox_due(&self, now: i64) -> Result<Vec<OutboxItem>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM outbox WHERE state = 'waiting' AND next_try_at <= ?1 ORDER BY id"
+            "SELECT {COLUMNS} FROM outbox WHERE state = 'waiting' AND max(next_try_at, send_at) <= ?1 ORDER BY id"
         ))?;
         let rows = stmt.query_map([now], read_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter().map(to_item).collect()
@@ -94,7 +96,11 @@ impl Store {
 
     /// When the next waiting message is due, if any.
     pub fn outbox_next_due(&self) -> Result<Option<i64>> {
-        Ok(self.conn().query_row("SELECT min(next_try_at) FROM outbox WHERE state = 'waiting'", [], |r| r.get(0))?)
+        Ok(self.conn().query_row(
+            "SELECT min(max(next_try_at, send_at)) FROM outbox WHERE state = 'waiting'",
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     /// Mark a waiting message as being sent. False when it is gone or not
@@ -141,7 +147,7 @@ impl Store {
     /// False when it is gone or already being sent.
     pub fn outbox_retry_now(&self, id: OutboxId) -> Result<bool> {
         let changed = self.conn().execute(
-            "UPDATE outbox SET state = 'waiting', next_try_at = 0 WHERE id = ?1 AND state <> 'sending'",
+            "UPDATE outbox SET state = 'waiting', next_try_at = 0, send_at = 0 WHERE id = ?1 AND state <> 'sending'",
             [id.0],
         )?;
         Ok(changed == 1)
