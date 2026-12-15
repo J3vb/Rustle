@@ -27,7 +27,9 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Alt+↑ / Alt+↓ | previous / next folder |
 | F5 | sync now |
 | Ctrl+N | new message |
-| Ctrl+R / Ctrl+Shift+R | reply / reply all |
+| Ctrl+R or R / Ctrl+Shift+R | reply / reply all |
+| C | new message (same as Ctrl+N) |
+| Ctrl+Z | undo the last delete (for five seconds) |
 | Ctrl+F | forward (attachments go along) |
 | Ctrl+U | view the source of the open mail (while reading) |
 | Ctrl+O | open an .eml mail file |
@@ -45,8 +47,8 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | F | flag / unflag (all selected messages) |
 | Ctrl+C | copy text from the open message: drag with the mouse to mark text first (double-click marks a word, triple-click a line, Shift+click extends). With nothing marked it copies the whole message. |
 | Ctrl and + / - (or Ctrl + mouse wheel over the text) | make the open mail bigger or smaller. It stays for the next mail until you close Rustle. Ctrl+0 sets it back. |
-| Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good (asks first) |
-| A | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
+| Delete (or Ctrl+D) | move the selected messages to Trash; inside Trash it deletes for good, after a question on screen (Enter = delete, Esc = cancel) |
+| A or E | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
 | B | snooze the selected messages: they come back later (see Snooze). Also the **Snooze** button. |
 | Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Filters: `has:attachment`, `is:unread`, `is:read`, `is:flagged` (or `is:starred`), `after:2026-12-01` and `before:2026-12-31` (also `1-12-2026`). A filter works on its own too: `has:attachment is:unread`. Results come a moment after you stop typing. Enter or ↓ goes to the results at once, Esc clears. |
@@ -84,6 +86,8 @@ The **B**, **I**, **U** and **• List** buttons sit above the text you write. M
 ## Outbox
 
 When you press Send the message goes into the Outbox and the screen is free again at once. Rustle sends it in the background. If the mail server cannot be reached (no internet, server down) the message stays in the Outbox and Rustle tries again by itself: after 30 seconds, then 1, 2 and 5 minutes, then every 15 minutes, and right away when a sync works again. This also goes on after you close and open Rustle. The **Outbox** button at the top only shows when something waits; it lists each message with the reason, and **Send now**, **Change** (opens it as a draft again) and **Delete**. A message the server refuses for good (for example an address that does not exist) is not tried again: change or delete it. A message that waits for a new sign-in is sent as soon as you have signed in. If you close Rustle while a message is going out, it gets up to 10 seconds to finish.
+
+**Undo send**: after **Send** a bar at the bottom says *Sending in a moment…* with an **Undo** button. For 10 seconds you can take the message back; it opens again in the compose screen. Settings, **Undo send**, sets the time (5 to 30 seconds) or turns it off.
 
 **Send later**: next to **Send**, pick *In 1 hour*, *Tomorrow 08:00* or *Monday 08:00*, or type a time (`2026-12-24 08:30`, `24/12 8:30`, or just `14:00`) and press Enter. The message waits in the Outbox, which says when it goes ("Sends Mon 21 Dec 08:00"). **Send now** sends it at once, **Change** takes it back as a draft. Rustle has to be running at that time; if it isn't, the message goes out the next time you start it.
 
@@ -201,6 +205,12 @@ The first sync brings in the newest 2000 messages of each folder. The list shows
 ## New mail
 
 Rustle keeps a connection open on each Inbox, so new mail shows up within seconds (on servers that support IMAP IDLE; most do). Windows shows a notification with the sender and subject; click it to open the mail. The window title shows how many unread messages your inboxes hold, like `(3) Rustle`. All folders are still checked every 5 minutes, and F5 checks right away.
+
+## Undo a delete
+
+A deleted mail leaves the list at once, but Rustle waits five seconds before it tells the mail server. In that time the status bar at the bottom shows **Undo**: click it or press Ctrl+Z and the mail is back, as if nothing happened. Only the last delete can be undone; a new delete, or closing Rustle, sends the one that was waiting. A mail deleted from its own window is deleted right away.
+
+A delete **for good** (inside Trash, or in an account without a Trash folder) first asks "Delete for good?" in the middle of the window. **Enter** or the Delete button says yes, **Esc** or Cancel says no. Pressing Delete a second time does nothing, so a hurried double press cannot remove mail.
 
 ## Problems
 
