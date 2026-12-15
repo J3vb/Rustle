@@ -19,6 +19,7 @@ pub mod sync;
 pub mod unsubscribe;
 pub mod update;
 pub mod watch;
+pub mod webcal;
 
 pub use actions::{
     BulkFlagReport, FlagChange, FolderEdit, MAX_ATTACHMENTS, SessionPool, StartedBulkFlags, StartedFlags,
