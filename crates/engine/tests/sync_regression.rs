@@ -1234,6 +1234,43 @@ async fn a_sync_does_not_go_on_with_a_connection_that_is_out_of_step() {
     assert_eq!(s.store.count_messages(folder_id(&s, "Work")).unwrap(), 2, "the other folders were still read");
 }
 
+/// Review: two folders next to each other that each lose their connection (an answer
+/// that cannot be read, every time) ended the sync, and the folders after them were
+/// never read again.
+#[tokio::test]
+async fn two_folders_in_a_row_that_break_their_connection_do_not_stop_the_rest() {
+    let s = setup();
+    s.server.add_folder("Archive", None);
+    s.server.add_folder("Brief", None);
+    s.sync().await;
+    s.server.deliver("INBOX", "New", "a@example.com", 100);
+    s.server.lose_connection_on("Archive", 1);
+    s.server.lose_connection_on("Brief", 1);
+    let report = s.sync().await;
+    assert_eq!(report.folder_errors.len(), 2);
+    assert_eq!(s.store.count_messages(s.inbox().id).unwrap(), 1, "the inbox comes after them and was read");
+}
+
+/// And when a sync does give up (new connections keep getting lost), the folders it did
+/// not get to are in the report.
+#[tokio::test]
+async fn folders_a_sync_did_not_get_to_are_in_its_report() {
+    let s = setup();
+    for path in ["A", "B", "C", "D"] {
+        s.server.add_folder(path, None);
+    }
+    s.sync().await;
+    for path in ["A", "B", "C", "D"] {
+        s.server.lose_connection_on(path, 1);
+    }
+    let before = s.server.connect_count();
+    let report = s.sync().await;
+    assert_eq!(s.server.connect_count(), before + 4, "its own login and three more, then it stops");
+    let not_read: Vec<_> = report.folder_errors.iter().filter(|(_, e)| e.starts_with("not read")).collect();
+    assert_eq!(report.folder_errors.len() - not_read.len(), 4);
+    assert!(not_read.iter().any(|(path, _)| path == "INBOX"), "{not_read:?}");
+}
+
 /// Review: a rename whose first try never reached the server (dead connection) took a
 /// folder with the new name, made elsewhere, for its own work.
 #[tokio::test]

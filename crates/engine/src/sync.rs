@@ -273,15 +273,16 @@ async fn sync_folders(
     }
 
     let local_folders = store.list_folders(account.id)?;
-    // New connections this round, and folders in a row that lost theirs.
-    let (mut connected_again, mut lost_in_a_row) = (0, 0);
+    // New connections this round, and whether the round ended before every folder was tried.
+    let (mut connected_again, mut gave_up) = (0, false);
+    let mut reached = 0;
     for rf in remote.iter().filter(|f| f.selectable) {
+        reached += 1;
         let Some(local) = local_folders.iter().find(|f| f.path == rf.path) else { continue };
         let span = info_span!("folder", path = %rf.path);
         let error = match sync_folder(store, session.as_mut(), local.id, &rf.path, opts).instrument(span).await {
             Ok(r) => {
                 report.add_folder(local, r);
-                lost_in_a_row = 0;
                 continue;
             }
             Err(e) if e.is_auth() => return Err(e),
@@ -294,19 +295,15 @@ async fn sync_folders(
         // is lost (cut off, or an answer read halfway) is not used again, whatever it
         // answers now: the rest of the old answer may still be on the line.
         if !error.connection_lost() && session.is_alive().await {
-            lost_in_a_row = 0;
             continue;
         }
-        // This connection is of no use any more: the other folders get a new one. Two
-        // folders in a row that lose theirs means the line is down, and a few folders
-        // that each break their connection must not turn into a run of logins. The
-        // round then ends with what was read (the caller still hears about new mail).
-        lost_in_a_row += 1;
-        if lost_in_a_row == 2 || connected_again == MAX_RECONNECTS_PER_SYNC {
-            warn!(
-                lost_in_a_row,
-                connected_again, "the connection keeps getting lost, the rest waits for the next sync"
-            );
+        // This connection is of no use any more: the other folders get a new one. A few
+        // folders that each break their connection must not turn into a run of logins:
+        // after some new connections the round ends with what was read (the caller still
+        // hears about new mail). A line that is down ends it sooner: connecting fails.
+        if connected_again == MAX_RECONNECTS_PER_SYNC {
+            warn!(connected_again, "the connection keeps getting lost, the rest waits for the next sync");
+            gave_up = true;
             break;
         }
         let fresh = match creds.credentials(account).await {
@@ -325,7 +322,16 @@ async fn sync_folders(
             }
             Err(e) => {
                 warn!(error = %e, "could not connect again, the rest waits for the next sync");
+                gave_up = true;
                 break;
+            }
+        }
+    }
+    if gave_up {
+        // The folders that were not reached are in the report too, not silently left out.
+        for rf in remote.iter().filter(|f| f.selectable).skip(reached) {
+            if local_folders.iter().any(|f| f.path == rf.path) {
+                report.folder_errors.push((rf.path.clone(), "not read: the connection was lost".into()));
             }
         }
     }

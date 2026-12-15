@@ -27,9 +27,8 @@ pub struct SessionPool {
     turns: std::sync::Mutex<HashMap<AccountId, Arc<tokio::sync::Semaphore>>>,
     /// Flag changes on their way to the server.
     flag_changes: std::sync::Mutex<FlagChanges>,
-    /// Flag changes of an account go to the server one at a time, in the order they were
-    /// asked for. Over two connections "read" then "unread" could arrive the other way round.
-    flag_lanes: std::sync::Mutex<HashMap<AccountId, Arc<Mutex<()>>>>,
+    /// Wakes the flag changes that wait for their turn.
+    flag_turn: tokio::sync::Notify,
 }
 
 /// Per mail, the flag changes on their way, each with a number of its own.
@@ -37,6 +36,10 @@ pub struct SessionPool {
 struct FlagChanges {
     next: u64,
     per_mail: HashMap<MessageId, Vec<InFlight>>,
+    /// The changes not yet sent, by number, each with the accounts it is for (`None`: not
+    /// known yet). They go to the server in the order they were asked for: over two
+    /// connections "read" then "unread" could arrive the other way round.
+    sending: std::collections::BTreeMap<u64, Option<Vec<AccountId>>>,
 }
 
 struct InFlight {
@@ -49,12 +52,49 @@ struct InFlight {
 /// Keeps a flag change listed as on its way until it ends, however it ends.
 struct OnItsWay<'a> {
     all: &'a std::sync::Mutex<FlagChanges>,
+    turn: &'a tokio::sync::Notify,
     number: u64,
     change: FlagChange,
     messages: Vec<MessageId>,
 }
 
 impl OnItsWay<'_> {
+    /// The accounts this change is for are known now.
+    fn goes_to(&self, accounts: Vec<AccountId>) {
+        if let Some(entry) = self.all.lock().unwrap().sending.get_mut(&self.number) {
+            *entry = Some(accounts);
+        }
+        self.turn.notify_waiters();
+    }
+
+    /// Wait until every older change for one of this change's accounts was sent.
+    async fn my_turn(&self) {
+        loop {
+            let woken = self.turn.notified();
+            tokio::pin!(woken);
+            // Listening before looking, so a wake-up in between is not missed.
+            woken.as_mut().enable();
+            let may_go = {
+                let all = self.all.lock().unwrap();
+                let mine = all.sending.get(&self.number).cloned().flatten().unwrap_or_default();
+                all.sending.range(..self.number).all(|(_, older)| match older {
+                    Some(theirs) => !theirs.iter().any(|a| mine.contains(a)),
+                    None => false,
+                })
+            };
+            if may_go {
+                return;
+            }
+            woken.await;
+        }
+    }
+
+    /// This change was sent (or gave up): the next one may go.
+    fn sent(&self) {
+        self.all.lock().unwrap().sending.remove(&self.number);
+        self.turn.notify_waiters();
+    }
+
     /// The part of `change` that no other change on its way for this mail sets too. That
     /// other one is newer or still coming: what is stored for its flags is left alone.
     fn mine_alone(&self, message: MessageId, mut change: FlagChange) -> FlagChange {
@@ -119,6 +159,7 @@ impl Drop for OnItsWay<'_> {
     fn drop(&mut self) {
         let left = std::mem::take(&mut self.messages);
         self.done(&left);
+        self.sent();
     }
 }
 
@@ -234,7 +275,7 @@ impl SessionPool {
             waiting: Default::default(),
             turns: Default::default(),
             flag_changes: Default::default(),
-            flag_lanes: Default::default(),
+            flag_turn: Default::default(),
         }
     }
 
@@ -243,13 +284,10 @@ impl SessionPool {
     fn flag_change_on_its_way(&self, change: FlagChange) -> OnItsWay<'_> {
         let mut all = self.flag_changes.lock().unwrap();
         all.next += 1;
-        OnItsWay { all: &self.flag_changes, number: all.next, change, messages: Vec::new() }
-    }
-
-    /// Wait for this account's turn to send a flag change. Who asks first goes first.
-    async fn flag_turn(&self, account: AccountId) -> tokio::sync::OwnedMutexGuard<()> {
-        let lane = self.flag_lanes.lock().unwrap().entry(account).or_default().clone();
-        lane.lock_owned().await
+        let number = all.next;
+        // In line from this moment on, so no later change can get ahead of it.
+        all.sending.insert(number, None);
+        OnItsWay { all: &self.flag_changes, turn: &self.flag_turn, number, change, messages: Vec::new() }
     }
 
     /// How many flag changes for this mail are on their way to the server (for tests).
@@ -328,6 +366,11 @@ impl SessionPool {
     /// meanwhile. For removing or renaming a folder: a server can refuse that while another
     /// connection still has the folder open. (A sync or the inbox watch has a connection of
     /// its own; this does not wait for those.)
+    ///
+    /// While this waits for a connection that is in use, the account's other actions wait
+    /// behind it, also when the second connection is free. That is meant: letting them
+    /// pass could keep a rename waiting for ever, and the wait ends with the step that
+    /// is running (a step that gets no answer times out).
     async fn run_alone<T, F>(&self, account: AccountId, op: F) -> Result<T, EngineError>
     where
         F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
@@ -523,7 +566,8 @@ impl SessionPool {
         let loc = self.store.message_location(message)?;
         let span = info_span!("set_flags", message_id = message.0, folder = %loc.folder_path, uid = loc.uid);
         let (add, remove) = change.imap_lists();
-        let turn = self.flag_turn(loc.account).await;
+        on_its_way.goes_to(vec![loc.account]);
+        on_its_way.my_turn().await;
         let result = self
             .run(loc.account, |s| {
                 let loc = loc.clone();
@@ -536,7 +580,7 @@ impl SessionPool {
             })
             .instrument(span)
             .await;
-        drop(turn);
+        on_its_way.sent();
         match result {
             Ok(()) => {
                 // A sync that ran while this waited for a connection may have written the
@@ -617,15 +661,9 @@ impl SessionPool {
         let span = info_span!("set_flags_many", count = messages.len(), folders = groups.len());
         async {
             // The turn is kept for the whole change, so a later click on one of these mails
-            // cannot get in between two folders. Always in the same order: two changes
-            // that each wait for the other's account would wait for ever.
-            let mut accounts: Vec<AccountId> = groups.iter().map(|(loc, _)| loc.account).collect();
-            accounts.sort_by_key(|a| a.0);
-            accounts.dedup();
-            let mut turns = Vec::new();
-            for account in accounts {
-                turns.push(self.flag_turn(account).await);
-            }
+            // cannot get in between two folders.
+            on_its_way.goes_to(groups.iter().map(|(loc, _)| loc.account).collect());
+            on_its_way.my_turn().await;
             for (loc, list) in groups {
                 let uids: Vec<u32> = list.iter().map(|(_, uid)| *uid).collect();
                 let result = self
@@ -679,7 +717,7 @@ impl SessionPool {
                 }
                 on_its_way.done(&ids);
             }
-            drop(turns);
+            on_its_way.sent();
         }
         .instrument(span)
         .await;
