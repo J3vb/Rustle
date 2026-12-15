@@ -346,12 +346,13 @@ impl ImapConnection {
     pub async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), ProtocolError> {
         let set = uidset::format(uids);
         let gmail = self.caps().await?.3;
-        let split = |names: &[&str]| -> (Vec<String>, Vec<String>) {
-            let (system, tags): (Vec<&str>, Vec<&str>) = names.iter().partition(|n| n.starts_with('\\') || !gmail);
-            (system.into_iter().map(str::to_string).collect(), tags.into_iter().map(str::to_string).collect())
-        };
-        let (add, add_labels) = split(add);
-        let (remove, remove_labels) = split(remove);
+        let is_tag = |n: &&str| gmail && !n.starts_with('\\');
+        // Gmail: a tag goes on as a label. It comes off as a label and as a keyword,
+        // which another program may have set; a keyword left behind would bring it back.
+        let add_labels: Vec<&str> = add.iter().copied().filter(is_tag).collect();
+        let add: Vec<&str> = add.iter().copied().filter(|n| !is_tag(n)).collect();
+        let remove_labels: Vec<&str> = remove.iter().copied().filter(is_tag).collect();
+        let remove = remove.to_vec();
         for (sign, item, names) in [
             ('+', "FLAGS.SILENT", &add),
             ('-', "FLAGS.SILENT", &remove),
@@ -801,7 +802,8 @@ mod tests {
         assert!(cmds.iter().any(|c| c.contains("+FLAGS.SILENT (\\Seen)")), "{cmds:?}");
         assert!(cmds.iter().any(|c| c.contains("+X-GM-LABELS (Work)")), "{cmds:?}");
         assert!(cmds.iter().any(|c| c.contains("-X-GM-LABELS (Money)")), "{cmds:?}");
-        assert!(!cmds.iter().any(|c| c.contains("FLAGS.SILENT (Money)") || c.contains("(\\Seen Work)")), "{cmds:?}");
+        assert!(cmds.iter().any(|c| c.contains("-FLAGS.SILENT (Money)")), "an old keyword comes off too: {cmds:?}");
+        assert!(!cmds.iter().any(|c| c.contains("(\\Seen Work)")), "a new tag is a label, not a keyword: {cmds:?}");
     }
 
     /// Speed: opening a mail asked EXAMINE every time, also when the folder was open already.

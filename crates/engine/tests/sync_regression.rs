@@ -745,7 +745,7 @@ async fn without_modseq_read_and_flagged_follow_the_server_cheaply() {
     s.server.set_flags("INBOX", b, Flags { flagged: true, ..Default::default() });
     let r = s.sync().await;
     assert_eq!((r.unchanged_folders, r.flag_changes), (2, 2));
-    assert_eq!(s.server.take_sync_work(), (0, 0, 4), "two short searches per folder, nothing else");
+    assert_eq!(s.server.take_sync_work(), (0, 0, 6), "three short searches per folder, nothing else");
     let msgs = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
     let flags = |subject: &str| msgs.iter().find(|m| m.subject == subject).unwrap().flags;
     assert!(flags("A").seen && !flags("A").flagged);
@@ -2527,5 +2527,29 @@ mod colour_tags {
         let bill = s.store.list_messages(s.inbox().id, 10, 0).unwrap().into_iter().find(|m| m.uid == other).unwrap();
         assert!(bill.flags.has_tag(7), "Money came in from the server");
         assert_eq!(Flags::from_bits(bill.flags.to_bits()), bill.flags);
+    }
+
+    /// Review: on a server without CONDSTORE, a folder where no mail came or went only
+    /// asked for unread and flagged, so a tag set or taken off elsewhere never came in.
+    #[tokio::test]
+    async fn without_modseq_tags_set_elsewhere_still_come_in() {
+        let s = setup();
+        s.server.without_modseq(true);
+        let a = s.server.deliver("INBOX", "A", "a@example.com", 100);
+        let b = s.server.deliver("INBOX", "B", "a@example.com", 200);
+        s.server.set_flags("INBOX", b, Flags::default().with_tag(1, true));
+        s.sync().await;
+        s.server.take_sync_work();
+
+        s.server.set_flags("INBOX", a, Flags::default().with_tag(4, true));
+        s.server.set_flags("INBOX", b, Flags::default());
+        let r = s.sync().await;
+        assert_eq!(r.unchanged_folders, 2, "no mail came or went");
+        let (_, flag_fetches, _) = s.server.take_sync_work();
+        assert_eq!(flag_fetches, 1, "one fetch, for the tagged mail only");
+        let msgs = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+        let tags = |uid: u32| msgs.iter().find(|m| m.uid == uid).unwrap().flags.tags;
+        assert_eq!(tags(a), 1 << 4, "Later came in");
+        assert_eq!(tags(b), 0, "Work went away");
     }
 }

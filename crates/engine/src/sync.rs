@@ -290,6 +290,16 @@ pub(crate) async fn sync_folder(
             let unseen = session.search_uids("UNSEEN").await?;
             let flagged = session.search_uids("FLAGGED").await?;
             report.flag_changes = store.apply_unseen_and_flagged(folder, &unseen, &flagged)?;
+            // Colour tags: one more short search finds mail tagged on the server; with the
+            // mail tagged here, those are the only rows whose tags can have changed.
+            let mut look = session.search_uids(&rustle_domain::any_tag_search()).await?;
+            look.extend(store.tagged_uids(folder)?);
+            look.sort_unstable();
+            look.dedup();
+            if !look.is_empty() {
+                let fresh = session.fetch_flags(&look).await?;
+                report.flag_changes += store.update_flags(folder, &fresh)?;
+            }
             if report.flag_changes > 0 {
                 store.set_sync_mark(folder, mark.as_deref())?;
             }

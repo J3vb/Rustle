@@ -403,6 +403,23 @@ pub const TAGS: [Tag; 9] = [
     Tag { name: "Travel", color: 0xad7f58 },
 ];
 
+/// An IMAP search for mail with any of the tags as a keyword:
+/// `OR KEYWORD Urgent OR KEYWORD Work … KEYWORD Travel`.
+pub fn any_tag_search() -> String {
+    let mut out = String::new();
+    for (i, t) in TAGS.iter().enumerate() {
+        if i + 1 < TAGS.len() {
+            out.push_str("OR ");
+        }
+        out.push_str("KEYWORD ");
+        out.push_str(t.name);
+        if i + 1 < TAGS.len() {
+            out.push(' ');
+        }
+    }
+    out
+}
+
 /// Which tag a server keyword or Gmail label stands for (case does not matter).
 pub fn tag_index(name: &str) -> Option<usize> {
     TAGS.iter().position(|t| t.name.eq_ignore_ascii_case(name))
@@ -654,6 +671,10 @@ mod tests {
         for t in TAGS {
             assert!(t.name.chars().all(|c| c.is_ascii_alphanumeric()), "{} must be a plain IMAP atom", t.name);
         }
+        let search = any_tag_search();
+        assert!(search.starts_with("OR KEYWORD Urgent OR KEYWORD Work "), "{search}");
+        assert!(search.ends_with("OR KEYWORD Money KEYWORD Travel"), "{search}");
+        assert_eq!(search.matches("OR ").count(), 8);
     }
 
     #[test]
