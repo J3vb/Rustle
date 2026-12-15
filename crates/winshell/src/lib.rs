@@ -3,3 +3,4 @@
 //! every part says it is not there and does nothing.
 
 pub mod autostart;
+pub mod badge;

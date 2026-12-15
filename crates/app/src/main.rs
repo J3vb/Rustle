@@ -335,6 +335,7 @@ fn open_main(
         window.focus(&view.read(cx).focus_handle_clone(), cx);
         notify::open_on_click(window, &view, cx);
         view::set_main_window(&view, cx);
+        view::show_unread_on_taskbar(window, &view, cx);
         // The windows that show one mail close together with the main window.
         let main = view.downgrade();
         window.on_window_should_close(cx, move |_, cx| {

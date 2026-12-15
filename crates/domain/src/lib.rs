@@ -54,6 +54,9 @@ pub struct DraftContent {
     /// Marks the copy of this draft in the server's Drafts folder (a header of that copy),
     /// so a newer copy can replace it and sending or discarding can remove it.
     pub server_token: Option<String>,
+    /// The account whose Drafts folder has that copy. The draft here can move to another
+    /// account (the sender was changed) before the copy follows.
+    pub server_account: Option<AccountId>,
 }
 
 /// A draft as kept on this computer.
