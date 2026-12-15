@@ -7,10 +7,11 @@ use rustle_engine::{Command, Event, FlagChange, FolderEdit};
 use rustle_storage::Store;
 use tracing::{debug, error, info};
 
-use crate::sidebar::{Collapsed, Order, arrange};
+use crate::sidebar::{Collapsed, Hidden, Order, arrange};
 
 mod all_inboxes;
 mod delete;
+mod hidden;
 mod notice;
 mod outbox;
 mod own_replies;
@@ -111,6 +112,10 @@ pub struct MailState {
     pub collapsed: Collapsed,
     /// Your own order of the folder list.
     pub order: Order,
+    /// The folders left out of the folder list.
+    pub hidden: Hidden,
+    /// The accounts that show their hidden folders for now (not saved).
+    revealed: HashSet<AccountId>,
     /// A window for one mail: the list holds only this message, whatever folder or search is open elsewhere.
     single: Option<MessageId>,
     pub selected_folder: Option<FolderId>,
@@ -241,6 +246,8 @@ impl MailState {
             accounts: Vec::new(),
             collapsed,
             order,
+            hidden: Hidden::default(),
+            revealed: HashSet::new(),
             single: None,
             selected_folder: None,
             all_inboxes: false,
@@ -859,13 +866,15 @@ impl MailState {
         self.selected_message
     }
 
-    /// The folders on screen in the folder list, in order: not the ones inside a closed account or folder.
+    /// The folders on screen in the folder list, in order: not the ones inside a closed
+    /// account or folder, nor hidden ones.
     fn folder_order(&self) -> Vec<FolderId> {
         self.accounts
             .iter()
             .filter(|t| !self.collapsed.account_closed(&t.account.config.email))
             .flat_map(|t| {
-                crate::sidebar::folder_lines(&t.account.config.email, &t.folders, &self.collapsed)
+                let reveal = self.reveals_hidden(t.account.id);
+                crate::sidebar::folder_lines(&t.account.config.email, &t.folders, &self.collapsed, &self.hidden, reveal)
                     .into_iter()
                     .filter(|l| l.folder.selectable)
                     .map(|l| l.folder.id)

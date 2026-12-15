@@ -168,6 +168,10 @@ enum MenuItem {
     AccountSettings(AccountId),
     /// One place up (-1) or down (+1) in the folder list.
     StepFolder(FolderId, isize),
+    /// Leave the folder out of the folder list (true) or put it back (false).
+    HideFolder(FolderId, bool),
+    /// Show the account's hidden folders for now, or leave them out again.
+    RevealHidden(AccountId),
     StepAccount(AccountId, isize),
 }
 const TITLE_BAR_H: f32 = 36.0;
@@ -594,9 +598,11 @@ impl MailView {
         let (state, last_folder, can_save) = match only {
             Some(message) => (MailState::single(store.clone(), message), None, false),
             None => {
-                let (FolderPrefs { collapsed, order, last_folder }, can_save) =
+                let (FolderPrefs { collapsed, order, last_folder, hidden }, can_save) =
                     FolderPrefs::load(&store, layout_file.0.as_deref());
-                (MailState::arranged(store.clone(), collapsed, order), last_folder, can_save)
+                let mut state = MailState::arranged(store.clone(), collapsed, order);
+                state.hidden = hidden;
+                (state, last_folder, can_save)
             }
         };
         Self {
@@ -1479,6 +1485,11 @@ impl MailView {
                 if self.state.can_step_folder(id, 1) {
                     items.push((MenuItem::StepFolder(id, 1), "menu-folder-down", "Move down"));
                 }
+                if self.state.is_hidden(id) {
+                    items.push((MenuItem::HideFolder(id, false), "menu-show-folder", "Show in folder list"));
+                } else {
+                    items.push((MenuItem::HideFolder(id, true), "menu-hide-folder", "Hide folder"));
+                }
             }
             MenuAbout::Columns => {
                 items.push((MenuItem::ToggleColumn(Column::From), "menu-column-from", "From"));
@@ -1495,6 +1506,11 @@ impl MailView {
                 }
                 if self.state.can_step_account(id, 1) {
                     items.push((MenuItem::StepAccount(id, 1), "menu-account-down", "Move down"));
+                }
+                if self.state.reveals_hidden(id) {
+                    items.push((MenuItem::RevealHidden(id), "menu-reveal-hidden", "Leave hidden folders out"));
+                } else if self.state.hidden_count(id) > 0 {
+                    items.push((MenuItem::RevealHidden(id), "menu-reveal-hidden", "Show hidden folders"));
                 }
             }
         }
@@ -1525,6 +1541,8 @@ impl MailView {
             MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
             MenuItem::StepAccount(account, by) => self.step_account(account, by, cx),
+            MenuItem::HideFolder(folder, hide) => self.hide_folder(folder, hide, cx),
+            MenuItem::RevealHidden(account) => self.state.toggle_reveal(account),
             MenuItem::NewFolder(account, parent) => {
                 let parent = parent.and_then(|id| self.state.folder(id)).map(|f| (f.id, f.display_name()));
                 self.ask_folder(FolderAsk::New { account, parent }, cx);

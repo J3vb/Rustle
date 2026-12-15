@@ -123,7 +123,8 @@ fn folders_and_accounts_close_and_open_and_that_is_remembered(cx: &mut TestAppCo
     assert_eq!(selected(&view, cx).as_deref(), Some("INBOX"), "the arrow does not select the folder");
     let jobs = view.read_with(cx, |v, _| {
         let tree = &v.state.accounts[0];
-        let lines = crate::sidebar::folder_lines("me@example.com", &tree.folders, &v.state.collapsed);
+        let lines =
+            crate::sidebar::folder_lines("me@example.com", &tree.folders, &v.state.collapsed, &v.state.hidden, false);
         lines.iter().find(|l| l.folder.path == "INBOX/Jobs").map(|l| (l.unread, l.total)).unwrap()
     });
     assert_eq!(jobs, (5, 6), "1 of its own and 4 inside");
@@ -357,4 +358,60 @@ fn the_account_order_survives_a_restart_and_the_menu_and_settings_change_it(cx: 
     assert_eq!(account_names(&view, cx), ["Home", "Work mail"]);
     assert!(saved_folder_list(&view, cx).order.accounts.is_empty());
     assert_eq!(drawn(cx, &["account-order-standard", "account-order-is-standard"]), ["account-order-is-standard"]);
+}
+
+/// Jeroen: folders can be hidden by choice, and Gmail's "All Mail" is hidden from the start.
+#[gpui::test]
+fn hidden_folders_leave_the_list_and_stay_hidden_after_a_restart(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("layout.json");
+    let store = store_with_folder_tree();
+    store.upsert_folder(AccountId(2), "[Gmail]/All Mail", Some("/"), Some(FolderRole::All)).unwrap();
+    let (view, rec, cx) = open_with_layout(cx, store, LayoutFile(Some(file.clone())));
+    let folders = ["folder-INBOX/Jobs", "folder-INBOX/Jobs/Old", "folder-Sent", "folder-[Gmail]/All Mail"];
+    assert_eq!(drawn(cx, &folders), ["folder-INBOX/Jobs", "folder-INBOX/Jobs/Old", "folder-Sent"]);
+
+    right_click(cx, "folder-INBOX/Jobs");
+    assert_eq!(drawn(cx, &["menu-hide-folder", "menu-show-folder"]), ["menu-hide-folder"]);
+    pick(cx, "menu-hide-folder");
+    assert_eq!(drawn(cx, &folders), ["folder-Sent"], "with what sits in it");
+    click(cx, "folder-INBOX");
+    cx.simulate_keystrokes("alt-down");
+    let open =
+        view.read_with(cx, |v, _| v.state.selected_folder.and_then(|f| v.state.folder(f)).map(|f| f.path.clone()));
+    assert_eq!(open.as_deref(), Some("Sent"), "the folder keys skip it");
+    let saved = saved_folder_list(&view, cx).hidden;
+    assert!(saved.folders.contains("me@example.com\nINBOX/Jobs") && saved.shown.is_empty());
+
+    // The account's menu shows them for a while, dimmed; one is put back for good.
+    right_click(cx, "account-2");
+    pick(cx, "menu-reveal-hidden");
+    assert!(cx.debug_bounds("folder-[Gmail]/All Mail").is_some());
+    right_click(cx, "folder-[Gmail]/All Mail");
+    pick(cx, "menu-show-folder");
+    right_click(cx, "account-2");
+    pick(cx, "menu-reveal-hidden");
+    assert!(cx.debug_bounds("folder-[Gmail]/All Mail").is_some(), "shown for good now");
+    right_click(cx, "account-2");
+    assert!(cx.debug_bounds("menu-reveal-hidden").is_none(), "nothing hidden in this account any more");
+    cx.simulate_keystrokes("escape");
+    assert!(rec.take().is_empty(), "nothing of this goes to the mail server");
+
+    let saved = saved_folder_list(&view, cx).hidden;
+    assert!(saved.shown.contains("work@example.com\n[Gmail]/All Mail"));
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    assert!(!text.contains("example.com"), "no addresses or folder names in layout.json: {text}");
+}
+
+#[gpui::test]
+fn hidden_folders_stay_hidden_after_a_restart(cx: &mut TestAppContext) {
+    let store = store_with_folder_tree();
+    store.upsert_folder(AccountId(2), "[Gmail]/All Mail", Some("/"), Some(FolderRole::All)).unwrap();
+    let mut prefs = FolderPrefs::default();
+    prefs.hidden.folders.insert("me@example.com\nINBOX/Jobs".into());
+    prefs.save(&store).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (_view, _rec, cx) = open_with_layout(cx, store, LayoutFile(Some(dir.path().join("layout.json"))));
+    let folders = ["folder-INBOX", "folder-INBOX/Jobs", "folder-INBOX/Jobs/Old", "folder-[Gmail]/All Mail"];
+    assert_eq!(drawn(cx, &folders), ["folder-INBOX"]);
 }

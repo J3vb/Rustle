@@ -145,6 +145,7 @@ impl MailView {
             collapsed: self.state.collapsed.clone(),
             order: self.state.order.clone(),
             last_folder: self.last_folder.clone(),
+            hidden: self.state.hidden.clone(),
         };
         match prefs.save(self.state.store()) {
             Ok(()) => self.folder_list_save = FolderListSave::Saved,
@@ -176,6 +177,13 @@ impl MailView {
 
     pub(super) fn step_folder(&mut self, folder: FolderId, by: isize, cx: &mut Context<Self>) {
         if self.state.step_folder(folder, by) {
+            self.remember_sidebar(cx);
+        }
+    }
+
+    /// Leave a folder out of the folder list, or put it back.
+    pub(super) fn hide_folder(&mut self, folder: FolderId, hide: bool, cx: &mut Context<Self>) {
+        if self.state.hide_folder(folder, hide) {
             self.remember_sidebar(cx);
         }
     }
@@ -312,7 +320,7 @@ impl MailView {
             let closed = self.state.collapsed.account_closed(email);
             let tint = self.account_tint(account_id);
             let syncing = self.state.is_syncing(account_id);
-            let (unread, total) = account_counts(&tree.folders);
+            let (unread, total) = account_counts(email, &tree.folders, &self.state.hidden);
             col = col.child(
                 div()
                     .id(("account", account_id.0 as u64))
@@ -409,7 +417,8 @@ impl MailView {
             if closed {
                 continue;
             }
-            for line in folder_lines(email, &tree.folders, &self.state.collapsed) {
+            let reveal = self.state.reveals_hidden(account_id);
+            for line in folder_lines(email, &tree.folders, &self.state.collapsed, &self.state.hidden, reveal) {
                 let f = line.folder;
                 let id = f.id;
                 let selected = !self.state.all_inboxes && self.state.selected_folder == Some(id);
@@ -431,6 +440,7 @@ impl MailView {
                         .pl(px(8. + f.depth() as f32 * INDENT))
                         .pr(px(10.))
                         .rounded(px(5.))
+                        .when(line.hidden, |d| d.opacity(0.5))
                         .when(!selectable, |d| d.text_color(Theme::muted()))
                         .when(selectable, |d| {
                             d.cursor_pointer()
