@@ -11,7 +11,7 @@ use futures::FutureExt;
 use rustle_accounts::{Authorizer, CredentialSource, SecretStore};
 use rustle_domain::{
     AccountConfig, AccountId, CalendarId, DraftContent, Flags, FolderId, FolderRole, MessageId, NewMail, OutboxId,
-    OutgoingDraft, Secret,
+    OutgoingDraft, Secret, ServerConfig,
 };
 use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
@@ -73,6 +73,8 @@ pub enum Command {
     SignIn {
         account: AccountId,
         password: Option<Secret>,
+        /// New incoming and outgoing server, for an account with its own servers.
+        servers: Option<(ServerConfig, ServerConfig)>,
     },
     RemoveAccount(AccountId),
     /// Check a written message and put it in the outbox; it is sent from there.
@@ -131,7 +133,7 @@ impl Command {
             Command::RenameFolder { folder, .. } => format!("RenameFolder folder={folder}"),
             Command::DeleteFolder(f) => format!("DeleteFolder folder={f}"),
             Command::AddAccount { .. } => "AddAccount".into(),
-            Command::SignIn { account, .. } => format!("SignIn {account}"),
+            Command::SignIn { account, servers, .. } => format!("SignIn {account} new_servers={}", servers.is_some()),
             Command::RemoveAccount(a) => format!("RemoveAccount {a}"),
             Command::SendOutbox => "SendOutbox".into(),
             Command::Send { account, draft, .. } => {
@@ -565,11 +567,11 @@ impl Engine {
                         }
                     });
                 }
-                Command::SignIn { account, password } => {
+                Command::SignIn { account, password, servers } => {
                     let me = self.clone();
                     let attempt = self.next_setup_attempt();
                     tokio::spawn(async move {
-                        let result = me.setup().sign_in(account, password).await;
+                        let result = me.setup().sign_in(account, password, servers).await;
                         match result {
                             Ok(()) => {
                                 me.forget_connections(account).await;

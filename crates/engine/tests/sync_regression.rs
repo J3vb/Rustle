@@ -1536,13 +1536,13 @@ mod account_setup {
         assert!(
             matches!(w.creds.credentials(&acc).await.unwrap(), rustle_accounts::Credentials::Password(p) if p == "old")
         );
-        w.setup().sign_in(id, Some(Secret::new("new"))).await.unwrap();
+        w.setup().sign_in(id, Some(Secret::new("new")), None).await.unwrap();
         assert!(
             matches!(w.creds.credentials(&acc).await.unwrap(), rustle_accounts::Credentials::Password(p) if p == "new")
         );
         // A rejected new password keeps the old one.
         w.server.reject_login(true);
-        assert!(w.setup().sign_in(id, Some(Secret::new("bad"))).await.is_err());
+        assert!(w.setup().sign_in(id, Some(Secret::new("bad")), None).await.is_err());
         assert_eq!(w.secrets.get(id, SecretKind::Password).unwrap().as_deref(), Some("new"));
     }
 
@@ -1966,7 +1966,8 @@ mod sending {
         assert!(matches!(events.last(), Some(Event::SendFailed { kept: Kept::Stopped, .. })), "{events:?}");
 
         s.server.reject_login(false);
-        let again = Command::SignIn { account: s.account.id, password: Some(rustle_domain::Secret::new("pw")) };
+        let again =
+            Command::SignIn { account: s.account.id, password: Some(rustle_domain::Secret::new("pw")), servers: None };
         handle.send(again);
         let events = wait_for(&handle, |e| matches!(e, Event::MessageSent { .. }));
         assert!(events.contains(&Event::SignedIn { account: s.account.id }), "{events:?}");
