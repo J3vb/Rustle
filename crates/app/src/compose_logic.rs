@@ -179,17 +179,18 @@ fn forward_block(m: &MessageSummary, original_text: &str) -> String {
     )
 }
 
-/// Fill in a reply or forward of `m`. `me` is the sending account's address, left out of reply-all.
+/// Fill in a reply or forward of `m`. `me` are the sending account's addresses (its own and its aliases),
+/// left out of reply-all.
 pub fn seed(
     kind: ComposeKind,
     m: Option<&MessageSummary>,
     original_text: &str,
     thread: &ThreadInfo,
     attachment_names: Vec<String>,
-    me: &str,
+    me: &[&str],
 ) -> Seed {
     let Some(m) = m.filter(|_| kind != ComposeKind::New) else { return Seed::default() };
-    let me = [me.to_lowercase()];
+    let me: Vec<String> = me.iter().map(|e| e.trim().to_lowercase()).collect();
     let in_reply_to = thread.message_id.clone().or_else(|| m.message_id_header.clone());
     match kind {
         ComposeKind::New => Seed::default(),
@@ -516,7 +517,7 @@ mod tests {
             "See you there.\n\nAnna",
             &ThreadInfo::default(),
             vec![],
-            "me@telenet.be",
+            &["me@telenet.be"],
         );
         assert_eq!(s.to, "Anna <anna@example.be>");
         assert_eq!(s.cc, "");
@@ -530,7 +531,7 @@ mod tests {
     #[test]
     fn reply_respects_reply_to() {
         let t = ThreadInfo { reply_to: vec!["List <list@x.be>".into()], ..Default::default() };
-        let s = seed(ComposeKind::Reply, Some(&original()), "", &t, vec![], "me@telenet.be");
+        let s = seed(ComposeKind::Reply, Some(&original()), "", &t, vec![], &["me@telenet.be"]);
         assert_eq!(s.to, "List <list@x.be>");
     }
 
@@ -542,7 +543,7 @@ mod tests {
             cc: vec!["ME@telenet.be".into(), "carla@example.org".into(), "bart@example.com".into()],
             ..Default::default()
         };
-        let s = seed(ComposeKind::ReplyAll, Some(&original()), "", &t, vec![], "me@telenet.be");
+        let s = seed(ComposeKind::ReplyAll, Some(&original()), "", &t, vec![], &["me@telenet.be"]);
         assert_eq!(s.to, "Anna <anna@example.be>, Bart <bart@example.com>");
         assert_eq!(s.cc, "carla@example.org");
         assert_eq!(s.references, vec!["<p0@example.be>"]);
@@ -556,7 +557,7 @@ mod tests {
             "Hello",
             &ThreadInfo::default(),
             vec!["a.pdf".into()],
-            "me@telenet.be",
+            &["me@telenet.be"],
         );
         assert_eq!(s.to, "");
         assert_eq!(s.subject, "Fwd: Plans for Saturday");
@@ -566,7 +567,8 @@ mod tests {
                 && s.body.contains("Hello")
         );
         assert_eq!(s.attachments_from, Some(MessageId(7)));
-        let none = seed(ComposeKind::Forward, Some(&original()), "", &ThreadInfo::default(), vec![], "me@telenet.be");
+        let none =
+            seed(ComposeKind::Forward, Some(&original()), "", &ThreadInfo::default(), vec![], &["me@telenet.be"]);
         assert_eq!(none.attachments_from, None);
     }
 
@@ -634,7 +636,7 @@ mod tests {
     fn names_with_commas_stay_one_recipient() {
         let mut m = original();
         m.from = Some(addr(Some("Anthropic Ireland, Limited"), "invoice@stripe.com"));
-        let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], "me@telenet.be");
+        let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], &["me@telenet.be"]);
         assert_eq!(s.to, "\"Anthropic Ireland, Limited\" <invoice@stripe.com>");
         assert_eq!(split_recipients(&s.to).len(), 1);
         let d = to_draft(&s, &Typed { to: s.to.clone(), body: "ok".into(), ..Default::default() }).unwrap();
@@ -650,7 +652,7 @@ mod tests {
         m.from = Some(addr(Some("me@telenet.be"), "me@telenet.be"));
         m.to = vec![addr(None, "me@telenet.be")];
         for kind in [ComposeKind::Reply, ComposeKind::ReplyAll] {
-            let s = seed(kind, Some(&m), "", &ThreadInfo::default(), vec![], "me@telenet.be");
+            let s = seed(kind, Some(&m), "", &ThreadInfo::default(), vec![], &["me@telenet.be"]);
             assert_eq!(s.to, "me@telenet.be", "{kind:?}");
         }
     }
@@ -660,7 +662,7 @@ mod tests {
         let mut m = original();
         m.from = Some(addr(Some("Jeroen"), "me@telenet.be"));
         m.to = vec![addr(Some("Anna"), "anna@example.be")];
-        let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], "ME@telenet.be");
+        let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], &["ME@telenet.be"]);
         assert_eq!(s.to, "Anna <anna@example.be>");
     }
 

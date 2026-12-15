@@ -392,3 +392,45 @@ fn mail_sent_to_an_alias_is_answered_from_it_and_a_draft_remembers_it(cx: &mut T
         other => panic!("{other:?}"),
     }
 }
+
+/// Codex review on PR 78: an alias in Cc picks the alias, and reply-all leaves out every address of the account.
+#[gpui::test]
+fn reply_all_from_an_alias_in_cc_leaves_out_all_my_addresses(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap().remove(0);
+    let (acc, me) = (account.id, account.config.email.clone());
+    let info = Address { name: Some("Shop".into()), email: "info@example.be".into() };
+    store.set_aliases(acc, std::slice::from_ref(&info)).unwrap();
+    let inbox = store.list_folders(acc).unwrap().into_iter().find(|f| f.role == Some(FolderRole::Inbox)).unwrap().id;
+    let order = MessageHeaders {
+        uid: 99,
+        subject: "Order".into(),
+        from: Some(Address { name: None, email: "client@example.org".into() }),
+        to: vec![Address { name: None, email: me.clone() }],
+        date: 1_798_000_000,
+        flags: Flags::default(),
+        size: 100,
+        message_id_header: None,
+        has_attachments: false,
+        references: Vec::new(),
+    };
+    store.upsert_messages(inbox, &[order]).unwrap();
+    let id = store.list_messages(inbox, 10, 0).unwrap().into_iter().find(|m| m.uid == 99).unwrap().id;
+    let raw = format!(
+        "From: client@example.org\r\nTo: {me}\r\nCc: info@example.be, bart@example.org\r\nSubject: Order\r\n\r\nHello\r\n"
+    );
+    store.save_body(id, raw.as_bytes()).unwrap();
+    let (view, rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("down");
+    rec.take();
+    cx.simulate_keystrokes("ctrl-shift-r");
+    let compose = compose_of(&view, cx).expect("reply all open");
+    let (to, cc, _, _) = compose.read_with(cx, |c, cx| c.fields(cx));
+    assert_eq!(to, "client@example.org");
+    assert_eq!(cc, "bart@example.org", "neither my own address nor my alias");
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => assert_eq!(draft.from, Some(info)),
+        other => panic!("{other:?}"),
+    }
+}
