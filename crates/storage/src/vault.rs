@@ -249,6 +249,13 @@ fn password_key(
     lanes: u32,
 ) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> {
     use argon2::{Algorithm, Argon2, Params, Version};
+    // The slot is read from outside the database: values far from Rustle's own are
+    // refused, so a changed slot cannot make every start use gigabytes or hours.
+    if !(8 * 1024..=1024 * 1024).contains(&memory_kib) || !(1..=10).contains(&passes) || !(1..=8).contains(&lanes) {
+        return Err(VaultError::Damaged(format!(
+            "unusual password settings ({memory_kib} KiB, {passes} passes, {lanes} lanes)"
+        )));
+    }
     let params =
         Params::new(memory_kib, passes, lanes, Some(KEY_LEN)).map_err(|e| VaultError::Damaged(e.to_string()))?;
     let mut out = Zeroizing::new([0u8; KEY_LEN]);
@@ -312,6 +319,27 @@ mod tests {
         let key = v.open_without_password().unwrap().unwrap();
         assert!(matches!(v.set_password(&key, &made_up()[..5]), Err(VaultError::PasswordTooShort)));
         assert_eq!(v.lock().unwrap(), Lock::Device);
+    }
+
+    /// Security review: the Argon2 settings come from the slot, outside the
+    /// database. A changed slot asking for 4 GB made every start run out of memory.
+    #[test]
+    fn unusual_password_settings_are_refused_before_any_work() {
+        let slot = MemorySlot::default();
+        let v = Vault::new(&slot);
+        let key = v.open_without_password().unwrap().unwrap();
+        let password = made_up();
+        v.set_password(&key, &password).unwrap();
+        let raw = slot.raw().unwrap();
+        let huge = raw.replace(&format!("\"memory_kib\":{ARGON_MEMORY_KIB}"), "\"memory_kib\":4194304");
+        assert_ne!(raw, huge, "the slot holds the memory setting");
+        slot.save(&huge).unwrap();
+        assert!(matches!(v.unlock(&password), Err(VaultError::Damaged(m)) if m.contains("unusual")));
+        let slow = raw.replace(&format!("\"passes\":{ARGON_PASSES}"), "\"passes\":100000");
+        slot.save(&slow).unwrap();
+        assert!(matches!(v.unlock(&password), Err(VaultError::Damaged(_))));
+        slot.save(&raw).unwrap();
+        assert_eq!(v.unlock(&password).unwrap().0.as_ref(), key.0.as_ref());
     }
 
     #[test]
