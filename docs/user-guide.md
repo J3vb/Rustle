@@ -29,6 +29,8 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+N | new message |
 | Ctrl+R / Ctrl+Shift+R | reply / reply all |
 | Ctrl+F | forward (attachments go along) |
+| Ctrl+U | view the source of the open mail (while reading) |
+| Ctrl+O | open an .eml mail file |
 | Ctrl+Enter | send (while writing) |
 | Ctrl+B / Ctrl+I / Ctrl+U | bold / italic / underline (while writing): for the marked text, or for what you type next |
 | Ctrl+Shift+L | bullet list on the marked lines, or off again (while writing) |
@@ -62,13 +64,17 @@ In Trash and Junk, the **Empty** button above the list deletes everything in the
 
 ## Conversations
 
-A mail and its replies are one row in the list. The row shows the newest mail and a number: how many mails it stands for. The arrow in front (or →) opens the conversation so every mail has its own row; ← closes it. Delete, Move, Archive, Flag and Mark read on a closed conversation act on all its mail in that folder; Reply answers the newest. A reply with a new subject starts a new conversation. Search results are never grouped. Prefer one row per mail? Settings, **Message list**.
+A mail and its replies are one row in the list. The row shows the newest mail and a number: how many mails it stands for. The arrow in front (or →) opens the conversation so every mail has its own row; ← closes it. Delete, Move, Archive, Flag and Mark read on a closed conversation act on all its mail in that folder; Reply answers the newest. Your own answers from Sent show inside the conversation too, marked with the folder they live in; they don't move the conversation up, and acting on the whole conversation leaves them in Sent. A reply with a new subject starts a new conversation. Search results are never grouped. Prefer one row per mail? Settings, **Message list**.
 
 ## A mail in its own window
 
 Double-click a mail in the list, or right-click it and pick **Open in its own window**. The mail opens in a window of its own, so you can keep it next to the list, or open a few mails side by side. The window has the same buttons and keys as the reading pane: Reply, Forward, Delete, Archive, Move, Flag. A reply is written in that window.
 
 Esc closes the window. It also closes by itself when its mail is deleted or moved, here or in the main window. Double-click the same mail again and its window comes to the front. On a closed conversation the double-click opens the newest mail. All these windows close together with the main window; a reply you were writing is kept as a draft.
+
+## Writing in its own window
+
+**Own window** at the top of the message you are writing moves it to a window of its own. The main window is free again, so you can read other mail while you write. You can have several of these windows at once. Send, Esc and Discard work there as usual. Closing the window with the X, or closing Rustle, keeps what you wrote as a draft.
 
 ## Writing with bold and lists
 
@@ -81,6 +87,8 @@ When you press Send the message goes into the Outbox and the screen is free agai
 ## Calendar
 
 **Month** and **Week** at the top (or the keys M and W) switch the view; Rustle remembers your choice. The week view shows Monday to Sunday with the hours down the side, opens on 07:00, and puts all-day events in a row above the hours. Events at the same time stand side by side. A red line marks now. Click a day's name to see its events on the right, click an event to open it, double-click an empty hour to make a new event there. ← → move a day, PageUp / PageDown go back or on (a month in the month view, a week in the week view), T goes to today, N makes a new event. In the month view a click on a grey day of the month before or after selects that day and shows its events; the month stays where it is until you use the arrows. Week numbers stand in front of each week in the month view and in the title of the week view (counted the European way: weeks start on Monday, week 1 holds the first Thursday of the year). Settings has a switch to hide them.
+
+**Calendars on another server than your mail** (for example iCloud): open the account (the gear next to its name), type the address in **Calendar address** and press **Save calendar address**. For iCloud that is `caldav.icloud.com`, with an app-specific password from appleid.apple.com as the account password. The address must use https, because your password goes there. Rustle looks for your calendars there at once. Empty the field and save to let Rustle find the server itself again. Gmail and Outlook calendars always come from Google and Microsoft, so those accounts have no such field.
 
 ## Reminders
 
@@ -117,6 +125,14 @@ A 📎 in the list marks mail with a file attached. Click a file in the open mes
 
 For your safety a click only opens PDFs, pictures, text, calendar and contact files, Office files without macros, zip files, music and video. Anything else (programs, scripts, web pages, Office files with macros, other archives) is saved but not opened: open it yourself only when you trust it. Pictures in SVG format are not shown, and neither are pictures so big they would slow Rustle down.
 
+A PDF shows its first pages as small pictures under the file names. Click a page to see it big over the window; **Previous** and **Next** (or ← and →) go through the pages, and Esc, **Close** or a click beside the page closes it. While a page is big, the other keys do nothing, so you cannot delete the mail under it by accident. **Open in PDF app** opens the file in your own PDF program.
+
+Forgot to attach? When your text says "attached", "bijlage", "pièce jointe" or similar and nothing is attached, the first **Send** stops and says so. Press **Send** again to send it anyway. Words in the quoted mail and in your signature don't count.
+
+## Mail as a file
+
+Right-click a mail and pick **Save as .eml…** to keep it as one file that other mail programs open too. **View source** (or Ctrl+U) shows the mail exactly as it came from the server, in a window you can copy from. To read an `.eml` file, press Ctrl+O or drop the file on Rustle's window: it opens as plain text in its own window, with who sent it, when, its attachments and its text. Nothing in the file is run or loaded from the web, and it is not added to a folder. Esc closes these windows. The mail must have been opened once so Rustle has downloaded it.
+
 ## Original look and clean view
 
 A mail that was made as a web page (most newsletters, order confirmations and invoices) is shown the way its sender made it: its layout, colours, tables and pictures, on a light card under the header. The card scrolls by itself; the subject and the buttons stay at the top.
@@ -133,6 +149,10 @@ Good to know:
 - While a menu or a window like Settings is open, the card is empty for that moment.
 - The original look uses the web view that comes with Windows (WebView2). If it is missing, Rustle says so above the mail and shows the clean view.
 
+## Safe links
+
+Before a web link from a mail opens, Rustle looks for the tricks of fake mail. When the link shows one site but goes to another (the text says `www.bank.be`, the link goes to `bank.be.evil.net`), hides its real site behind an `@`, goes to a bare number (an IP address) or uses letters from other alphabets that look like ours, a card asks first. It says where the link really goes. **Don't open** (or Esc) keeps it closed; **Open anyway** opens it in your browser. Ordinary links open at once. Rustle checks this from the mail alone; nothing is sent anywhere.
+
 ## Pictures from the web
 
 A sender can see that you opened a message when it loads pictures from the web, so Rustle waits. **Show pictures** loads them for that message; **Always show from …** also does it for all later mail from that sender. Pictures sent inside the mail always show. You can change this under Settings. Mail in Junk always asks first.
@@ -148,6 +168,14 @@ A message you are writing is saved by itself a moment after you stop typing, and
 ## Signature
 
 Click the small wheel behind an account's name in the folder list, type the text under **Signature** and press **Save signature**. It is put under every new message, reply and forward from that account (above the quoted mail). Picking another sender while writing swaps in that account's signature.
+
+## Columns of the mail list
+
+Above the mail list is a row with the names of its columns: **From**, **Subject** and **Date**. Click the small button at the left of that row (or right-click the row) to choose the columns: **From**, **To**, **Size** and **Date** can be switched on and off; a check mark shows what is on. The subject is always there. **To** is handy in the Sent folder.
+
+Drag the line behind **From** or **To** to make that column wider or narrower. A column stops growing where the list runs out of room; make the list wider first if you want more. When the list is too narrow for everything, the name columns shrink first; after that Size is left out, and then To (unless From is switched off), until there is room again. While the names are shrunk like that, their edges cannot be dragged. Your choice and the widths are remembered.
+
+A closed conversation shows the size of all its mails together.
 
 ## Templates
 

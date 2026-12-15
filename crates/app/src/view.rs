@@ -26,6 +26,7 @@ use tracing::Level;
 use crate::account_form::{AccountForm, FormEvent, Mode};
 use crate::body_window::Piece;
 use crate::calendar_view::{CalendarView, ModeChanged, OpenEventForm};
+use crate::columns::{self, Column};
 use crate::compose::{ComposeEvent, ComposeView, Sender};
 use crate::compose_logic::{ComposeKind, seed};
 use crate::contacts_view::{ContactsEvent, ContactsView};
@@ -43,21 +44,30 @@ use crate::state::{BodyView, ListFooter, MailState, SpamAction, Status, ThreadRo
 use crate::theme::{Theme, scaled};
 
 mod actions;
+mod columns_row;
+mod compose_window;
 mod invite;
 mod keys;
+mod mail_file;
+mod message_row;
 mod outbox;
+mod pdf_big;
 mod reader;
 mod reminders;
+mod safe_link;
 mod sidebar;
 mod web;
 mod window_place;
 mod zoom;
 
+use message_row::{MEMBER_STEP, message_row};
 pub use web::WebMaker;
 
 actions!(
     rustle,
     [
+        OpenMailFile,
+        ViewSource,
         SyncAll,
         ToggleActivity,
         OpenSettings,
@@ -114,6 +124,8 @@ enum MenuAbout {
     Messages,
     Folder(FolderId),
     Account(AccountId),
+    /// The columns of the mail list.
+    Columns,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +141,9 @@ enum MenuItem {
     Delete,
     OpenWindow,
     CopyText,
+    SaveEml,
+    ViewSource,
+    ToggleColumn(Column),
     MarkFolderRead(FolderId),
     NewFolder(AccountId, Option<FolderId>),
     RenameFolder(FolderId),
@@ -187,6 +202,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl--", ZoomOut, ctx),
         KeyBinding::new("ctrl-0", ZoomReset, ctx),
         KeyBinding::new("ctrl-n", NewMessage, ctx),
+        KeyBinding::new("ctrl-o", OpenMailFile, ctx),
+        KeyBinding::new("ctrl-u", ViewSource, ctx),
         KeyBinding::new("ctrl-r", Reply, ctx),
         KeyBinding::new("ctrl-shift-r", ReplyAll, ctx),
         KeyBinding::new("ctrl-f", Forward, ctx),
@@ -206,6 +223,9 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-3", ShowContacts, ctx),
         KeyBinding::new("ctrl-q", Quit, None),
     ]
+    .into_iter()
+    .chain(pdf_big::key_bindings())
+    .collect()
 }
 
 /// The big screens.
@@ -222,6 +242,8 @@ pub enum ResizeHandle {
     Sidebar,
     List,
     Activity,
+    /// The right edge of a name column of the mail list.
+    Column(Column),
 }
 
 /// Where the text lines of the open message are on screen: (line number, layout).
@@ -329,6 +351,8 @@ pub struct MailView {
     layout: Layout,
     /// Sidebar and list widths that fit the current window (see `Layout::fit`).
     fitted: (f32, f32),
+    /// The columns of the mail list that fit the list as it is now.
+    list_fit: columns::Fit,
     layout_file: LayoutFile,
     layout_dirty: bool,
     list_scroll: UniformListScrollHandle,
@@ -337,6 +361,8 @@ pub struct MailView {
     _form_sub: Option<Subscription>,
     compose: Option<Entity<ComposeView>>,
     _compose_sub: Option<Subscription>,
+    /// Messages written in windows of their own.
+    popped: Vec<compose_window::Popped>,
     move_menu: bool,
     /// How much of the row of buttons above a mail fits in the reading pane.
     action_shape: actions::Shape,
@@ -377,6 +403,10 @@ pub struct MailView {
     pictures: HashMap<String, (Arc<gpui::Image>, (f32, f32))>,
     /// PDF previews of the open message, by attachment index.
     pdfs: HashMap<(MessageId, usize), PdfView>,
+    /// The PDF page that is shown big, over the window.
+    pdf_big: Option<pdf_big::PdfBig>,
+    /// Holds the keyboard while a PDF page is shown big.
+    pdf_big_focus: FocusHandle,
     search: Entity<TextInput>,
     _search_sub: Subscription,
     /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
@@ -406,6 +436,11 @@ pub struct MailView {
     /// How big the open mail is drawn (Ctrl and + / -).
     zoom: zoom::MailZoom,
     folder_dialog: Option<Entity<FolderDialog>>,
+    /// A web link held back by the safe-links check, waiting for the user's choice.
+    link_warning: Option<safe_link::LinkWarning>,
+    /// Tests: web links land here instead of in the browser.
+    #[cfg(test)]
+    opened_links: Option<Vec<String>>,
     _folder_dialog_sub: Option<Subscription>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
@@ -427,6 +462,8 @@ pub struct MailView {
     reader: bool,
     /// The one-mail windows that are open. The main window passes engine events on to them.
     readers: Vec<(MessageId, gpui::WindowHandle<MailView>)>,
+    /// Windows that show a mail's source or an opened mail file.
+    text_windows: Vec<gpui::WindowHandle<mail_file::TextWindow>>,
     /// In a one-mail window: the main window, to tell it when the mail was deleted or moved here.
     main: Option<gpui::WeakEntity<MailView>>,
     /// Makes the web view that shows HTML mail in its original look. `None`: clean view only.
@@ -499,6 +536,7 @@ impl MailView {
             fitted: (layout.sidebar_w, layout.list_w),
             layout,
             layout_file,
+            list_fit: columns::Fit::default(),
             layout_dirty: false,
             list_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -506,6 +544,7 @@ impl MailView {
             _form_sub: None,
             compose: None,
             _compose_sub: None,
+            popped: Vec::new(),
             move_menu: false,
             action_shape: actions::Shape::default(),
             action_row: Vec::new(),
@@ -528,6 +567,8 @@ impl MailView {
             reading_shown: None,
             pictures: HashMap::new(),
             pdfs: HashMap::new(),
+            pdf_big: None,
+            pdf_big_focus: cx.focus_handle(),
             search,
             _search_sub: search_sub,
             search_round: 0,
@@ -550,6 +591,9 @@ impl MailView {
             keys_open: false,
             zoom: zoom::MailZoom::default(),
             folder_dialog: None,
+            link_warning: None,
+            #[cfg(test)]
+            opened_links: Some(Vec::new()),
             _folder_dialog_sub: None,
             security: None,
             password_dialog: None,
@@ -562,6 +606,7 @@ impl MailView {
             invite_shown: RefCell::new(None),
             reader: only.is_some(),
             readers: Vec::new(),
+            text_windows: Vec::new(),
             main: None,
             web_maker: None,
             web: web::Web::default(),
@@ -651,6 +696,15 @@ impl MailView {
         self._form_sub = Some(cx.subscribe(&form, |this: &mut Self, _, ev: &FormEvent, cx| match ev {
             FormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
             FormEvent::SaveSignature { account, text } => this.save_signature(*account, text, cx),
+            FormEvent::SaveCalendarAddress { account, text } => {
+                let result = rustle_engine::calendar::set_calendar_address(this.state.store(), *account, text);
+                if result.is_ok() {
+                    this.engine.send(Command::SyncAccount(*account));
+                }
+                if let Some(form) = &this.form {
+                    form.update(cx, |f, cx| f.calendar_address_result(result, cx));
+                }
+            }
             FormEvent::Close => this.close_form(cx),
         }));
         self.pending_focus = Some(form.read(cx).first_field(cx));
@@ -847,7 +901,7 @@ impl MailView {
 
     /// Go on writing a saved draft.
     fn resume_draft(&mut self, id: DraftId, cx: &mut Context<Self>) {
-        if self.compose.is_some() {
+        if self.compose.is_some() || self.raise_popped(id, cx) {
             return;
         }
         let Some(draft) = self.drafts.iter().find(|d| d.id == id).cloned() else { return };
@@ -865,6 +919,11 @@ impl MailView {
 
     /// The × on a draft: the first click asks, the second deletes.
     fn delete_draft(&mut self, id: DraftId, cx: &mut Context<Self>) {
+        if self.raise_popped(id, cx) {
+            // It is being written in its own window: Discard is there.
+            self.state.status = Status::Error("That draft is open in its own window. Discard it there.".into());
+            return;
+        }
         if self.confirm_draft_delete != Some(id) {
             self.confirm_draft_delete = Some(id);
             cx.notify();
@@ -878,20 +937,14 @@ impl MailView {
     }
 
     fn show_compose(&mut self, view: Entity<ComposeView>, cx: &mut Context<Self>) {
-        self._compose_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &ComposeEvent, cx| match ev {
-            ComposeEvent::Send(cmd) => this.engine.send((**cmd).clone()),
-            ComposeEvent::Close { kept } => {
-                if *kept {
-                    this.state.status =
-                        Status::Ok("Kept as a draft. The Drafts button at the top opens it again.".into());
-                }
-                this.close_compose(cx);
-            }
-            ComposeEvent::Discard => this.close_compose(cx),
-            ComposeEvent::DraftSaved => this.refresh_drafts(cx),
-        }));
+        self._compose_sub =
+            Some(cx.subscribe(&view, |this: &mut Self, from, ev: &ComposeEvent, cx| this.compose_event(&from, ev, cx)));
         let line_px = self.settings.line_spacing.line_px();
         view.update(cx, |v, cx| v.set_line_px(line_px, cx));
+        if self.reader {
+            // A one-mail window is a window of its own already.
+            view.update(cx, |v, cx| v.set_popped(cx));
+        }
         self.pending_focus = Some(view.read(cx).first_field(cx));
         self.compose = Some(view);
         cx.notify();
@@ -977,6 +1030,7 @@ impl MailView {
             let line_px = new.line_spacing.line_px();
             compose.update(cx, |v, cx| v.set_line_px(line_px, cx));
         }
+        self.popped_take_settings(&new, cx);
         let cmds = self.state.set_ask_before_web_pictures(new.ask_before_web_pictures);
         self.send_all(cmds);
         self.state.set_conversations(new.conversations);
@@ -1122,15 +1176,20 @@ impl MailView {
 
     fn compose_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
         use rustle_engine::Event;
-        let Some(view) = self.compose.clone() else { return };
-        if !view.read(cx).busy {
-            return;
+        if matches!(event, Event::SendQueued { .. } | Event::SendFailed { kept: rustle_engine::Kept::No, .. }) {
+            compose_window::set_sending(false, cx);
         }
+        // The one that was sent: in the main window, or in a window of its own.
+        let Some(view) =
+            self.compose.iter().chain(self.popped.iter().map(|p| &p.compose)).find(|c| c.read(cx).busy).cloned()
+        else {
+            return;
+        };
         match event {
             Event::SendQueued { .. } => {
                 // It is in the outbox now and goes out from there; the draft has done its job.
                 view.update(cx, |v, _| v.drop_draft());
-                self.close_compose(cx);
+                self.close_compose_of(&view, cx);
             }
             // It did not pass the checks: the screen stays open to put it right.
             Event::SendFailed { error, kept: rustle_engine::Kept::No, .. } => {
@@ -1166,8 +1225,18 @@ impl MailView {
         };
         self.open_form(mode, cx);
         let signature = self.state.store().signature(account).unwrap_or_default();
+        let calendar = rustle_engine::calendar::calendar_address(self.state.store(), account);
+        if let Err(e) = &calendar {
+            tracing::warn!(error = %e, "could not read the calendar address");
+        }
         if let Some(form) = &self.form {
-            form.update(cx, |f, cx| f.set_signature(signature, cx));
+            form.update(cx, |f, cx| {
+                f.set_signature(signature, cx);
+                match calendar {
+                    Ok(url) => f.set_calendar_address(url.unwrap_or_default(), cx),
+                    Err(e) => f.calendar_address_unreadable(format!("Could not read the calendar address: {e}"), cx),
+                }
+            });
         }
     }
 
@@ -1270,6 +1339,8 @@ impl MailView {
                     if !self.reader {
                         items.push((MenuItem::OpenWindow, "menu-open-window", "Open in its own window"));
                     }
+                    items.push((MenuItem::SaveEml, "menu-save-eml", "Save as .eml…"));
+                    items.push((MenuItem::ViewSource, "menu-view-source", "View source"));
                 }
                 let all_read = self.state.selection_all(|m| m.flags.seen);
                 let all_flagged = self.state.selection_all(|m| m.flags.flagged);
@@ -1307,6 +1378,12 @@ impl MailView {
                     items.push((MenuItem::StepFolder(id, 1), "menu-folder-down", "Move down"));
                 }
             }
+            MenuAbout::Columns => {
+                items.push((MenuItem::ToggleColumn(Column::From), "menu-column-from", "From"));
+                items.push((MenuItem::ToggleColumn(Column::To), "menu-column-to", "To"));
+                items.push((MenuItem::ToggleColumn(Column::Size), "menu-column-size", "Size"));
+                items.push((MenuItem::ToggleColumn(Column::Date), "menu-column-date", "Date"));
+            }
             MenuAbout::Account(id) => {
                 items.push((MenuItem::NewFolder(id, None), "menu-new-folder", "New folder…"));
                 items.push((MenuItem::SyncAccount(id), "menu-sync", "Sync now"));
@@ -1336,6 +1413,12 @@ impl MailView {
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
             MenuItem::OpenWindow => self.pop_out_selected(cx),
             MenuItem::CopyText => self.copy_text(&CopyText, window, cx),
+            MenuItem::SaveEml | MenuItem::ViewSource => {
+                if let Some(id) = self.state.selected().map(|m| m.id).filter(|_| self.state.selection_len() == 1) {
+                    if item == MenuItem::SaveEml { self.save_eml(id, cx) } else { self.view_source_of(id, cx) }
+                }
+            }
+            MenuItem::ToggleColumn(column) => self.toggle_column(column),
             MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
             MenuItem::StepAccount(account, by) => self.step_account(account, by, cx),
@@ -1433,6 +1516,11 @@ impl MailView {
             .shadow_lg()
             .text_sm();
         for (item, name, text) in self.menu_items(menu.about) {
+            // A line that switches something on and off has a check mark in front.
+            let mark = match item {
+                MenuItem::ToggleColumn(column) => Some(self.layout.columns.shows(column)),
+                _ => None,
+            };
             list = list.child(
                 div()
                     .id(name)
@@ -1446,6 +1534,16 @@ impl MailView {
                     .cursor_pointer()
                     .text_color(Theme::text())
                     .hover(|s| s.bg(Theme::hover()))
+                    .when_some(mark, |d, on| {
+                        d.child(
+                            div()
+                                .debug_selector(move || format!("{name}-{}", if on { "on" } else { "off" }))
+                                .flex_none()
+                                .w(scaled(18.))
+                                .text_color(Theme::accent())
+                                .child(if on { "✓" } else { "" }),
+                        )
+                    })
                     .child(text)
                     .on_click(cx.listener(move |this, _, window, cx| this.run_menu_item(item, window, cx))),
             );
@@ -1472,7 +1570,9 @@ impl MailView {
     }
 
     fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
-        if self.keys_open {
+        if self.link_warning.is_some() {
+            self.close_link_warning(false, cx);
+        } else if self.keys_open {
             self.keys_open = false;
             cx.notify();
         } else if self.menu.take().is_some() {
@@ -1878,6 +1978,7 @@ impl MailView {
                 let bottom: f32 = f32::from(size.height) - STATUS_BAR_H * k;
                 self.layout.drag_activity(pos.y.into(), bottom, TITLE_BAR_H * k)
             }
+            ResizeHandle::Column(column) => self.drag_column(*column, pos.x.into()),
         }
         if self.layout != before {
             self.layout_dirty = true;
@@ -2068,6 +2169,7 @@ impl MailView {
             .w(px(self.fitted.1))
             .h_full()
             .child(header)
+            .child(self.render_columns_row(cx))
             .when(rows == 0, |d| {
                 d.child(
                     div()
@@ -2111,11 +2213,10 @@ impl MailView {
                                         },
                                         ids,
                                     };
-                                    let folder = this
-                                        .state
-                                        .search
-                                        .as_ref()
-                                        .and_then(|_| this.state.folder(m.folder_id))
+                                    // Search results and sent answers in a conversation say where they live.
+                                    let folder = (this.state.search.is_some() || this.state.lives_elsewhere(m))
+                                        .then(|| this.state.folder(m.folder_id))
+                                        .flatten()
                                         .map(|f| f.display_name());
                                     let thread = this.state.thread_row(ix);
                                     let arrow = matches!(thread, ThreadRow::Lead { .. }).then(|| {
@@ -2138,7 +2239,12 @@ impl MailView {
                                             }))
                                             .into_any_element()
                                     });
-                                    message_row(m, ix, selected, folder, thread, arrow)
+                                    let columns = if thread == ThreadRow::Member {
+                                        this.list_fit.stepped(MEMBER_STEP * this.text_scale())
+                                    } else {
+                                        this.list_fit
+                                    };
+                                    message_row(m, ix, selected, folder, thread, arrow, columns)
                                         .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
                                         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                                             this.click_row(ix, ev.modifiers(), window, cx);
@@ -2726,11 +2832,11 @@ impl MailView {
                             pages: p
                                 .pages
                                 .into_iter()
-                                .map(|pg| {
-                                    (
-                                        Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, pg.png)),
-                                        (pg.width, pg.height),
-                                    )
+                                .map(|pg| PdfShown {
+                                    image: Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, pg.png)),
+                                    width: pg.width,
+                                    height: pg.height,
+                                    number: pg.number,
                                 })
                                 .collect(),
                             total: p.total_pages,
@@ -2761,13 +2867,16 @@ impl MailView {
             PdfView::Loading => "Drawing preview…".to_string(),
             PdfView::Failed(e) => format!("No preview: {e}"),
             PdfView::Ready { pages, total } if *total > pages.len() => {
-                format!("Pages 1–{} of {total}. Open it to see the rest.", pages.len())
+                format!(
+                    "Pages 1–{} of {total}. Click a page to see it bigger; open the file to see the rest.",
+                    pages.len()
+                )
             }
             PdfView::Ready { total, .. } => {
                 if *total == 1 {
-                    "1 page".into()
+                    "1 page. Click it to see it bigger.".into()
                 } else {
-                    format!("{total} pages")
+                    format!("{total} pages. Click a page to see it bigger.")
                 }
             }
         };
@@ -2793,17 +2902,28 @@ impl MailView {
             .pb_3()
             .child(bar);
         if let PdfView::Ready { pages, .. } = state {
-            for (n, (img, (w, h))) in pages.iter().enumerate() {
-                col = col.child(
-                    div().flex().child(
-                        div()
-                            .debug_selector(move || format!("pdf-{ix}-page-{n}"))
-                            .border_1()
-                            .border_color(Theme::border())
-                            .child(gpui::img(img.clone()).w(px(*w)).h(px(*h)).object_fit(gpui::ObjectFit::Contain)),
-                    ),
+            let mut strip = div().flex().flex_wrap().gap_2();
+            for (n, page) in pages.iter().enumerate() {
+                let height = PDF_THUMB_W * page.height / page.width.max(1.);
+                strip = strip.child(
+                    div()
+                        .id(("pdf-page", ix * 100 + n))
+                        .debug_selector(move || format!("pdf-{ix}-page-{n}"))
+                        .flex_none()
+                        .border_1()
+                        .border_color(Theme::border())
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(Theme::accent()))
+                        .child(
+                            gpui::img(page.image.clone())
+                                .w(px(PDF_THUMB_W))
+                                .h(px(height))
+                                .object_fit(gpui::ObjectFit::Contain),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| this.show_pdf_big(id, ix, n, cx))),
                 );
             }
+            col = col.child(strip);
         }
         Some(col.into_any_element())
     }
@@ -2919,12 +3039,28 @@ impl MailView {
             let address = rest.split('?').next().unwrap_or("").to_string();
             tracing::info!("mail link opened in compose");
             self.start_compose_to(ComposeKind::New, Some(address), cx);
-        } else if let Some(clean) = web_link(url) {
-            tracing::info!("web link opened in browser");
-            if let Err(e) = open::that_detached(clean) {
-                self.state.status = Status::Error(format!("Could not open the link: {e}"));
-                cx.notify();
-            }
+        } else if (lower.starts_with("https://") || lower.starts_with("http://"))
+            && let Some(open) = self.checked_link(url, cx)
+        {
+            self.open_web_link(&open, cx);
+        }
+    }
+
+    fn open_web_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        let Some(url) = rustle_protocol::safelink::clean_web_address(url) else {
+            tracing::info!("a web link that is no clean address was not opened");
+            return;
+        };
+        let url = url.as_str();
+        tracing::info!("web link opened in browser");
+        #[cfg(test)]
+        if let Some(opened) = &mut self.opened_links {
+            opened.push(url.to_string());
+            return;
+        }
+        if let Err(e) = open::that_detached(url) {
+            self.state.status = Status::Error(format!("Could not open the link: {e}"));
+            cx.notify();
         }
     }
 
@@ -2984,7 +3120,10 @@ impl MailView {
                 self.send_all(cmds);
             }
             crate::state::Update::Ready { path, .. } => {
-                if self.compose.as_ref().is_some_and(|c| c.read(cx).is_edited(cx)) {
+                if self.compose.iter().chain(self.popped.iter().map(|p| &p.compose)).any(|c| {
+                    let c = c.read(cx);
+                    c.busy || c.is_edited(cx)
+                }) {
                     self.state.status = Status::Error("Send or discard your message first, then restart.".into());
                 } else if cfg!(test) {
                     tracing::info!("update install skipped in tests");
@@ -3147,112 +3286,6 @@ fn resize_handle(id: &'static str, handle: ResizeHandle) -> impl IntoElement {
         .on_drag(handle, |_, _, _, cx| cx.new(|_| DragGhost))
 }
 
-fn message_row(
-    m: &MessageSummary,
-    ix: usize,
-    selected: bool,
-    folder: Option<String>,
-    thread: ThreadRow,
-    arrow: Option<gpui::AnyElement>,
-) -> gpui::Stateful<gpui::Div> {
-    // A closed conversation speaks for all its mail: unread, flag and paperclip of any of them.
-    let (unread, flagged, files, count) = match thread {
-        ThreadRow::Lead { count, unread, flagged, files, .. } => (unread > 0, flagged, files, Some(count)),
-        _ => (!m.flags.seen, m.flags.flagged, m.has_attachments, None),
-    };
-    let member = thread == ThreadRow::Member;
-    let fg = if unread || selected { Theme::bright() } else { Theme::text_read() };
-    let from = m.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default();
-    let subject = if m.subject.is_empty() { "(no subject)".to_string() } else { m.subject.clone() };
-    div()
-        .id(ix)
-        .debug_selector(move || format!("message-{ix}"))
-        .w_full()
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .h(scaled(32.))
-        .px_3()
-        .text_sm()
-        .border_b_1()
-        .border_color(Theme::row_border())
-        .cursor_pointer()
-        .relative()
-        .when(selected, |d| {
-            d.bg(Theme::selected()).child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(Theme::accent()))
-        })
-        .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
-        // An older mail of an opened conversation sits a step to the right.
-        .when(member, |d| d.pl(scaled(34.)))
-        // The first column: the arrow of a conversation, or the dot of an unread mail.
-        // An unread conversation has its arrow in the accent colour.
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(scaled(16.))
-                .text_color(if unread { Theme::accent() } else { Theme::muted() })
-                .map(|d| match arrow {
-                    Some(arrow) => d.child(arrow),
-                    None => d.child(div().size(px(6.)).rounded_full().when(unread, |d| d.bg(Theme::accent()))),
-                }),
-        )
-        .child(
-            div()
-                .debug_selector(move || format!("from-{ix}"))
-                .flex_none()
-                .w(scaled(if member { 100. } else { 116. }))
-                .truncate()
-                .text_color(fg)
-                .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
-                .child(from),
-        )
-        .child(div().flex_1().min_w_0().truncate().text_color(fg).child(subject))
-        .when_some(count, |d, count| {
-            d.child(
-                div()
-                    .debug_selector(move || format!("thread-count-{ix}"))
-                    .flex_none()
-                    .px(px(5.))
-                    .rounded(px(3.))
-                    .bg(Theme::hover())
-                    .font_family(Theme::mono_family())
-                    .text_xs()
-                    .text_color(Theme::text())
-                    .child(count.to_string()),
-            )
-        })
-        .when_some(folder, |d, f| {
-            d.child(div().flex_none().max_w(scaled(90.)).truncate().text_xs().text_color(Theme::muted()).child(f))
-        })
-        .when(files, |d| {
-            d.child(
-                div()
-                    .debug_selector(move || format!("clip-{ix}"))
-                    .flex_none()
-                    .text_xs()
-                    .text_color(Theme::muted())
-                    .child("📎"),
-            )
-        })
-        .when(flagged, |d| d.child(div().flex_none().text_xs().text_color(Theme::accent()).child("⚑")))
-        .child(
-            div()
-                .debug_selector(move || format!("date-{ix}"))
-                .flex_none()
-                .w(scaled(64.))
-                .flex()
-                .justify_end()
-                .font_family(Theme::mono_family())
-                .text_xs()
-                .text_color(Theme::muted())
-                .child(format_date(m.date)),
-        )
-}
-
 /// The row under the last message: more mail here, or older mail on the server.
 fn footer_row(ix: usize, footer: ListFooter) -> gpui::Stateful<gpui::Div> {
     let (text, clickable) = match footer {
@@ -3345,13 +3378,25 @@ fn app_icon() -> Arc<gpui::Image> {
     .clone()
 }
 
-/// Width of a PDF page in the reading pane.
+/// Width a PDF page is drawn at: its size when it is shown big.
 const PDF_PAGE_W: f32 = 640.;
+/// Width of a PDF page in the reading pane: a small picture to click.
+const PDF_THUMB_W: f32 = 120.;
 
 enum PdfView {
     Loading,
-    Ready { pages: Vec<(Arc<gpui::Image>, (f32, f32))>, total: usize },
+    Ready { pages: Vec<PdfShown>, total: usize },
     Failed(String),
+}
+
+/// One drawn page of a PDF.
+struct PdfShown {
+    image: Arc<gpui::Image>,
+    /// The size it has when it is shown big.
+    width: f32,
+    height: f32,
+    /// Its page number in the file, counted from 1.
+    number: usize,
 }
 
 fn is_pdf(att: &AttachmentInfo) -> bool {
@@ -3360,11 +3405,6 @@ fn is_pdf(att: &AttachmentInfo) -> bool {
 
 /// A link from a mail as a clean http(s) address, or None. Only what the URL
 /// parser wrote goes to the shell (spaces and quotes encoded), never the mail's raw text.
-fn web_link(raw: &str) -> Option<String> {
-    let parsed = url::Url::parse(raw.trim()).ok()?;
-    (matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some()).then(|| parsed.to_string())
-}
-
 fn image_format(mime: &str) -> Option<gpui::ImageFormat> {
     use gpui::ImageFormat::*;
     Some(match mime {
@@ -3424,6 +3464,7 @@ impl Focusable for MailView {
 
 impl Render for MailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.check_pdf_big();
         self.body_layouts.borrow_mut().clear();
         // Problems the view itself put on the status line (an attachment that would
         // not save, a link that would not open) go in the notice list too.
@@ -3449,6 +3490,7 @@ impl Render for MailView {
         if window.rem_size() != base {
             window.set_rem_size(base);
         }
+        self.list_fit = self.layout.columns.fit(self.fitted.1, self.text_scale());
         self.fit_actions(window);
         if self.reader {
             return self.render_reader(window, cx);
@@ -3496,6 +3538,8 @@ impl Render for MailView {
             .on_action(cx.listener(Self::show_mail))
             .on_action(cx.listener(Self::show_calendar))
             .on_action(cx.listener(Self::show_contacts))
+            .on_action(cx.listener(Self::view_source))
+            .on_action(cx.listener(Self::pick_mail_file))
             .on_drag_move(cx.listener(Self::on_resize))
             .flex()
             .flex_col()
@@ -3529,6 +3573,13 @@ impl Render for MailView {
             .font_family(self.font_family())
             .text_color(Theme::text())
             .child(main)
+            // A mail file dropped on the window opens; other files only count in a message being written.
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                if this.compose.is_none() {
+                    this.open_mail_files(paths.paths().to_vec(), cx);
+                }
+            }))
+            .children(self.render_pdf_big(f32::from(window.viewport_size().width), cx))
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
             .when(self.keys_open, |d| d.child(self.render_key_list(cx)))
             .when_some(self.folder_dialog.clone(), |d, dialog| {
@@ -3604,6 +3655,7 @@ impl Render for MailView {
                         .child(form),
                 )
             })
+            .children(self.render_link_warning(cx))
             .into_any_element()
     }
 }
@@ -5350,14 +5402,17 @@ mod tests {
     #[test]
     fn only_clean_web_links_are_opened() {
         assert_eq!(
-            web_link(" https://example.org/a b?q=\"x\" ").as_deref(),
+            rustle_protocol::safelink::clean_web_address(" https://example.org/a b?q=\"x\" ").as_deref(),
             Some("https://example.org/a%20b?q=%22x%22")
         );
-        assert_eq!(web_link("HTTP://Example.org").as_deref(), Some("http://example.org/"));
+        assert_eq!(
+            rustle_protocol::safelink::clean_web_address("HTTP://Example.org").as_deref(),
+            Some("http://example.org/")
+        );
         for bad in
             ["javascript:alert(1)", "file:///C:/x.exe", "https://", "ms-settings:", "\\\\host\\share", "not a link"]
         {
-            assert_eq!(web_link(bad), None, "{bad}");
+            assert_eq!(rustle_protocol::safelink::clean_web_address(bad), None, "{bad}");
         }
     }
 
@@ -5436,7 +5491,7 @@ mod tests {
         assert!(cx.debug_bounds("pdf-preview-0").is_some(), "preview block drawn");
         assert!(cx.debug_bounds("open-pdf-0").is_some(), "open-in-PDF-app button is there");
         let page = cx.debug_bounds("pdf-0-page-0").expect("first page drawn");
-        assert!((f32::from(page.size.width) - (PDF_PAGE_W + 2.)).abs() < 1., "{page:?}");
+        assert!((f32::from(page.size.width) - (PDF_THUMB_W + 2.)).abs() < 1., "a small picture: {page:?}");
         assert!(cx.debug_bounds("pdf-0-page-1").is_some(), "second page drawn");
         view.read_with(cx, |v, _| match v.pdfs.get(&(id, 0)) {
             Some(PdfView::Ready { total, .. }) => assert_eq!(*total, 2),
@@ -8400,7 +8455,14 @@ mod tests {
     }
 
     mod actions;
+    mod calendar_address;
+    mod columns;
+    mod compose;
+    mod compose_window;
+    mod mail_file;
     mod notice_privacy;
+    mod pdf;
+    mod safe_link;
     mod templates;
     mod web;
     mod window_place;

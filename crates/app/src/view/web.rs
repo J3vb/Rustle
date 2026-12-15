@@ -77,9 +77,11 @@ impl MailView {
     }
 
     /// Something GPUI draws lies over the mail, or the mail is not what the window shows.
-    fn page_is_covered(&self, id: MessageId) -> bool {
+    pub(super) fn page_is_covered(&self, id: MessageId) -> bool {
         self.menu.is_some()
+            || self.pdf_big.is_some()
             || self.folder_dialog.is_some()
+            || self.link_warning.is_some()
             || self.settings_view.is_some()
             || self.event_form.is_some()
             || self.form.is_some()
