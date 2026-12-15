@@ -79,6 +79,8 @@ struct State {
     searches: u32,
     /// The server cannot report changes by itself (no IDLE).
     no_idle: bool,
+    /// The server cannot expunge just some messages (no UIDPLUS).
+    no_uidplus: bool,
     /// Waits for news started so far, and how many are going on right now.
     idles: u32,
     idling: u32,
@@ -507,6 +509,11 @@ impl FakeBackend {
     /// Behave like a server without IDLE: it never reports new mail by itself.
     pub fn without_idle(&self, off: bool) {
         self.state.lock().unwrap().no_idle = off;
+    }
+
+    /// Behave like a server without UIDPLUS.
+    pub fn without_uidplus(&self, off: bool) {
+        self.state.lock().unwrap().no_uidplus = off;
     }
 
     /// (waits for news started so far, waits going on right now)
@@ -1057,6 +1064,10 @@ impl MailSession for FakeSession {
 
     async fn can_idle(&mut self) -> Result<bool, EngineError> {
         Ok(!self.state.lock().unwrap().no_idle)
+    }
+
+    async fn can_expunge_some(&mut self) -> Result<bool, EngineError> {
+        Ok(!self.state.lock().unwrap().no_uidplus)
     }
 
     async fn noop(&mut self) -> Result<(), EngineError> {

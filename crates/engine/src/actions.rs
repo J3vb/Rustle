@@ -41,6 +41,8 @@ pub struct SessionPool {
     /// Raised by `forget` (per account) and `close_all` (for all). A sync that ran
     /// across one of those (sign-in, removal, closing) does not keep its connection.
     sync_generation: Mutex<(u64, HashMap<AccountId, u64>)>,
+    /// The end of the last server-draft job; the next one waits for it (see `server_drafts`).
+    pub(crate) draft_line: crate::server_drafts::DraftLine,
 }
 
 /// What [`SessionPool::take_for_sync`] gives: the kept connection, and a ticket
@@ -104,6 +106,7 @@ impl SessionPool {
             flag_turn: Default::default(),
             sync_kept: Mutex::new(HashMap::new()),
             sync_generation: Mutex::new((0, HashMap::new())),
+            draft_line: Default::default(),
         }
     }
 

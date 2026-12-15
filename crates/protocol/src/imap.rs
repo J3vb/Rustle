@@ -467,6 +467,12 @@ impl ImapConnection {
         Ok(self.caps().await?.2)
     }
 
+    /// Can the server remove just some messages (UIDPLUS)? Without it an expunge
+    /// removes every message marked deleted in the folder, also other programs' ones.
+    pub async fn can_expunge_some(&mut self) -> Result<bool, ProtocolError> {
+        Ok(self.caps().await?.1)
+    }
+
     /// Wait until the server reports a change in the open folder, for at most `max`.
     ///
     /// Open the folder first (`examine`). An error means the connection is gone;
