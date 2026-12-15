@@ -4,8 +4,8 @@ use gpui::prelude::*;
 use std::path::PathBuf;
 
 use gpui::{
-    App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding,
-    PathPromptOptions, SharedString, Subscription, Window, actions, div, px,
+    App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString,
+    Subscription, Window, actions, div, px,
 };
 use rustle_domain::{AccountId, Address, DraftContent, DraftId, SavedDraft};
 use rustle_engine::Command;
@@ -14,14 +14,15 @@ use tracing::{debug, warn};
 
 use crate::account_form::button;
 use crate::compose_logic::{
-    ComposeKind, Seed, Typed, complete, later_choices, local_time, mentions_attachment, parse_send_time,
-    swap_signature, to_draft, with_signature, worth_suggesting,
+    ComposeKind, Seed, Typed, complete, mentions_attachment, swap_signature, to_draft, with_signature, worth_suggesting,
 };
 use crate::input::{Changed, TextInput};
-use crate::rich::{Mark, Spans};
+use crate::rich::Spans;
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
+mod editing;
+mod later;
 mod templates;
 
 actions!(
@@ -486,137 +487,6 @@ impl ComposeView {
         }
     }
 
-    /// The B, I and U buttons: mark the selected text, or what is typed next.
-    pub fn format(&mut self, mark: Mark, window: &mut Window, cx: &mut Context<Self>) {
-        self.body.update(cx, |a, cx| a.toggle_mark(mark, cx));
-        // The click took the cursor out of the text: put it back to keep typing.
-        window.focus(&self.body.read(cx).focus_handle(cx), cx);
-        cx.notify();
-    }
-
-    /// The List button: bullets in front of the selected lines, or off again.
-    pub fn format_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.body.update(cx, |a, cx| a.toggle_list(cx));
-        window.focus(&self.body.read(cx).focus_handle(cx), cx);
-        cx.notify();
-    }
-
-    fn render_format_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = self.body.read(cx).marks_now();
-        let key = |label: &'static str, name: &'static str, on: bool| {
-            div()
-                .id(name)
-                .debug_selector(move || name.to_string())
-                .h(scaled(24.))
-                .min_w(scaled(26.))
-                .px_2()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(3.))
-                .border_1()
-                .border_color(if on { Theme::accent() } else { Theme::border() })
-                .when(on, |d| d.bg(Theme::accent_soft()).text_color(Theme::bright()))
-                .text_xs()
-                .cursor_pointer()
-                .hover(|s| s.bg(Theme::hover()))
-                .child(label)
-        };
-        div()
-            .debug_selector(|| "format-bar".into())
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .px(px(20.))
-            .py(px(6.))
-            .border_b_1()
-            .border_color(Theme::border())
-            .child(
-                key("B", "format-bold", now.bold)
-                    .font_weight(FontWeight::BOLD)
-                    .on_click(cx.listener(|t, _, w, cx| t.format(Mark::Bold, w, cx))),
-            )
-            .child(
-                key("I", "format-italic", now.italic)
-                    .italic()
-                    .on_click(cx.listener(|t, _, w, cx| t.format(Mark::Italic, w, cx))),
-            )
-            .child(
-                key("U", "format-underline", now.underline)
-                    .underline()
-                    .on_click(cx.listener(|t, _, w, cx| t.format(Mark::Underline, w, cx))),
-            )
-            .child(key("• List", "format-list", false).on_click(cx.listener(|t, _, w, cx| t.format_list(w, cx))))
-            .child(
-                div()
-                    .ml_2()
-                    .font_family(Theme::mono_family())
-                    .text_xs()
-                    .text_color(Theme::muted())
-                    .child("Ctrl+B  Ctrl+I  Ctrl+U"),
-            )
-    }
-
-    /// Show the Bcc line and put the cursor in it.
-    pub fn open_bcc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_bcc = true;
-        window.focus(&self.bcc.read(cx).focus_handle(cx), cx);
-        cx.notify();
-    }
-
-    fn bcc_shown(&self, cx: &App) -> bool {
-        self.show_bcc || !self.bcc.read(cx).text().is_empty()
-    }
-
-    /// Attach files. Folders, missing files and files already attached are skipped.
-    pub fn add_files(&mut self, paths: impl IntoIterator<Item = PathBuf>, cx: &mut Context<Self>) {
-        for path in paths {
-            match std::fs::metadata(&path) {
-                Ok(meta) if meta.is_file() => {
-                    if !self.files.iter().any(|(p, _)| *p == path) {
-                        self.files.push((path, meta.len()));
-                    }
-                }
-                Ok(_) => debug!("skipped a folder dropped on compose"),
-                Err(e) => warn!(error = %e, "could not attach a file"),
-            }
-        }
-        debug!(files = self.files.len(), "attachments changed");
-        self.touched(cx);
-    }
-
-    pub fn remove_file(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix < self.files.len() {
-            self.files.remove(ix);
-            self.touched(cx);
-        }
-    }
-
-    #[cfg(test)]
-    pub fn files(&self) -> Vec<PathBuf> {
-        self.files.iter().map(|(p, _)| p.clone()).collect()
-    }
-
-    fn pick_files(&mut self, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Attach".into()),
-        });
-        cx.spawn(async move |this, cx| match picked.await {
-            Ok(Ok(Some(paths))) => {
-                let _ = this.update(cx, |t, cx| t.add_files(paths, cx));
-            }
-            Ok(Err(e)) => {
-                let _ = this.update(cx, |t, cx| t.set_error(format!("Could not open the file picker: {e}"), cx));
-            }
-            _ => {}
-        })
-        .detach();
-    }
-
     #[cfg(test)]
     pub fn set_body_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
         self.body.update(cx, |a, cx| a.set_text(text.to_string(), 0, cx));
@@ -674,33 +544,6 @@ impl ComposeView {
     /// Forget the time it was set for: Send sends it now again.
     pub fn forget_schedule(&mut self) {
         self.scheduled = None;
-    }
-
-    /// "Send now" on a message that was set to go out later.
-    pub fn send_now(&mut self, cx: &mut Context<Self>) {
-        self.scheduled = None;
-        self.send_at(None, cx);
-    }
-
-    /// The "Send later" button: show the choices, or hide them again.
-    pub fn toggle_later(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.later.take().is_none() {
-            let input = cx.new(|cx| TextInput::new("2026-12-24 08:30, or 14:00", 7, cx));
-            let focus = input.read(cx).focus_handle(cx);
-            self.later = Some(input);
-            window.focus(&focus, cx);
-        }
-        cx.notify();
-    }
-
-    /// "Schedule": send at the time typed in the box.
-    pub fn schedule_typed(&mut self, cx: &mut Context<Self>) {
-        let Some(input) = &self.later else { return };
-        let text = input.read(cx).text().to_string();
-        match parse_send_time(&text, &chrono::Local::now()) {
-            Ok(at) => self.send_at(Some(at.timestamp_millis()), cx),
-            Err(e) => self.set_error(e, cx),
-        }
     }
 
     /// Put the message in the outbox, to go out now or at `at` (Unix milliseconds).
@@ -1059,63 +902,6 @@ impl Render for ComposeView {
             )
             .children(self.render_templates(cx))
             .child(footer)
-    }
-}
-
-const LATER_IDS: [&str; 3] = ["compose-later-0", "compose-later-1", "compose-later-2"];
-
-impl ComposeView {
-    /// The "Send later" row: quick choices and a box for a time of your own.
-    fn render_later(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let row = || {
-            div()
-                .flex()
-                .flex_none()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .px(px(20.))
-                .py(px(8.))
-                .border_b_1()
-                .border_color(Theme::border())
-        };
-        let Some(input) = self.later.clone() else {
-            // Taken back from the outbox: Send keeps the time it was set for.
-            let at = self.scheduled.filter(|at| *at > chrono::Utc::now().timestamp_millis())?;
-            return Some(
-                row()
-                    .debug_selector(|| "compose-scheduled".into())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(Theme::muted())
-                            .child(SharedString::from(format!("Set to go out {}", local_time(at)))),
-                    )
-                    .child(
-                        button("compose-send-now", "Send now", false)
-                            .debug_selector(|| "compose-send-now".into())
-                            .on_click(cx.listener(|t, _, _, cx| t.send_now(cx))),
-                    ),
-            );
-        };
-        let mut row = row()
-            .debug_selector(|| "compose-later-row".into())
-            .child(div().text_xs().text_color(Theme::muted()).child("Send at"));
-        for (id, (label, at)) in LATER_IDS.into_iter().zip(later_choices(&chrono::Local::now())) {
-            let ms = at.timestamp_millis();
-            row = row.child(
-                button(id, label, false)
-                    .debug_selector(move || id.into())
-                    .on_click(cx.listener(move |t, _, _, cx| t.send_at(Some(ms), cx))),
-            );
-        }
-        Some(
-            row.child(div().w(scaled(200.)).child(input)).child(
-                button("compose-later-go", "Schedule", true)
-                    .debug_selector(|| "compose-later-go".into())
-                    .on_click(cx.listener(|t, _, _, cx| t.schedule_typed(cx))),
-            ),
-        )
     }
 }
 
