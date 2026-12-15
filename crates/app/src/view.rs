@@ -49,7 +49,6 @@ mod reader;
 mod reminders;
 mod sidebar;
 mod web;
-mod window_place;
 
 pub use web::WebMaker;
 
@@ -575,7 +574,12 @@ impl MailView {
             loop {
                 cx.background_executor().timer(Duration::from_millis(400)).await;
                 let alive = this.update(cx, |view, cx| {
-                    view.save_layout_now();
+                    if view.layout_dirty {
+                        view.layout_dirty = false;
+                        if let Some(path) = &view.layout_file.0 {
+                            view.layout.save(path);
+                        }
+                    }
                     let latest = view.logs.latest_seq();
                     if view.layout.show_activity && latest != view.log_seen {
                         view.log_seen = latest;
@@ -4694,12 +4698,14 @@ mod tests {
                 assert_eq!(d.url, None);
                 assert!(d.change_times);
                 assert_eq!(d.fields.reminder, rustle_calendar::ReminderChoice::Off, "none chosen, none asked");
-                // 9:00, or the next full hour when the test runs on that very day (the form
-                // reads the real clock): on 15 Dec 2026 this test failed after 9 o'clock.
+                // On the 15th itself the form starts at the next full hour, other days at 9:00.
                 let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
-                use chrono::Timelike;
-                let now = chrono::Local::now().naive_local();
-                let hour = if now.date() == day && now.hour() < 23 { now.hour() + 1 } else { 9 };
+                let now = crate::event_draft::now_in(&rustle_calendar::DisplayZone::Local);
+                let hour = if now.date() == day && chrono::Timelike::hour(&now) < 23 {
+                    chrono::Timelike::hour(&now) + 1
+                } else {
+                    9
+                };
                 let start = rustle_calendar::DisplayZone::Local.to_utc(day.and_hms_opt(hour, 0, 0).unwrap()).unwrap();
                 assert_eq!(
                     d.fields.when,
@@ -8081,6 +8087,6 @@ mod tests {
     }
 
     mod actions;
+    mod templates;
     mod web;
-    mod window_place;
 }
