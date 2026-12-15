@@ -53,6 +53,7 @@ mod message_row;
 mod outbox;
 mod pdf_big;
 mod reader;
+pub use reader::{quit_from_anywhere, set_main_window};
 mod reminders;
 mod safe_link;
 mod sidebar;
@@ -409,6 +410,14 @@ pub struct MailView {
     pdf_big_focus: FocusHandle,
     search: Entity<TextInput>,
     _search_sub: Subscription,
+    _quit_sub: Subscription,
+    /// Quit was asked for while a web view was still being made: the app stops right after.
+    quit_wanted: bool,
+    /// The window the web view sits in, for closing it once the web view is there.
+    web_window: Option<gpui::AnyWindowHandle>,
+    /// The app was told to stop from here (tests look at this).
+    #[cfg(test)]
+    pub(crate) has_quit: bool,
     /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
     search_round: u64,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
@@ -466,6 +475,8 @@ pub struct MailView {
     text_windows: Vec<gpui::WindowHandle<mail_file::TextWindow>>,
     /// In a one-mail window: the main window, to tell it when the mail was deleted or moved here.
     main: Option<gpui::WeakEntity<MailView>>,
+    /// This one-mail window has told the main window that its mail is gone.
+    told_main: bool,
     /// Makes the web view that shows HTML mail in its original look. `None`: clean view only.
     web_maker: Option<WebMaker>,
     web: web::Web,
@@ -503,6 +514,11 @@ impl MailView {
             let query = input.read(cx).text().to_string();
             this.move_menu = false;
             this.search_typed(query, cx);
+        });
+        // Ctrl+Q and the restart after an update do not ask the windows whether they may close.
+        let quit_sub = cx.on_app_quit(|this: &mut Self, cx| {
+            this.before_quit(cx);
+            async {}
         });
         let calendar = cx.new(|cx| CalendarView::new(store.clone(), cx));
         let calendar_sub = cx
@@ -571,6 +587,11 @@ impl MailView {
             pdf_big_focus: cx.focus_handle(),
             search,
             _search_sub: search_sub,
+            _quit_sub: quit_sub,
+            quit_wanted: false,
+            web_window: None,
+            #[cfg(test)]
+            has_quit: false,
             search_round: 0,
             pending_focus: None,
             screen: Screen::Mail,
@@ -608,6 +629,7 @@ impl MailView {
             readers: Vec::new(),
             text_windows: Vec::new(),
             main: None,
+            told_main: false,
             web_maker: None,
             web: web::Web::default(),
             web_shows: None,
@@ -3129,7 +3151,12 @@ impl MailView {
                     tracing::info!("update install skipped in tests");
                 } else {
                     match crate::installer::install_and_restart(&path) {
-                        Ok(()) => cx.quit(),
+                        // The new version is starting: stop at once, without waiting for
+                        // a web view that is being made (two Rustles would run side by side).
+                        Ok(()) => {
+                            self.before_quit(cx);
+                            cx.quit();
+                        }
                         Err(e) => {
                             tracing::error!(error = %e, "update install failed");
                             self.state.status = Status::Error(format!("Update: {e}"));
