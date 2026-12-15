@@ -69,6 +69,8 @@ pub enum ComposeEvent {
     Discard,
     /// A draft was saved for the first time.
     DraftSaved,
+    /// "Own window": write it in a window of its own.
+    PopOut,
 }
 
 pub struct ComposeView {
@@ -88,6 +90,8 @@ pub struct ComposeView {
     /// Files from disk to attach, with their size in bytes.
     files: Vec<(PathBuf, u64)>,
     pub busy: bool,
+    /// Shown in a window of its own.
+    popped: bool,
     pub error: Option<String>,
     confirm_discard: bool,
     /// "Send later": the time typed in its box, shown while the choices are open.
@@ -219,6 +223,7 @@ impl ComposeView {
             tail,
             files: Vec::new(),
             busy: false,
+            popped: false,
             error: None,
             confirm_discard: false,
             warned_attachment: false,
@@ -242,7 +247,6 @@ impl ComposeView {
         self
     }
 
-    #[cfg(test)]
     pub fn draft_id(&self) -> Option<DraftId> {
         self.draft_id
     }
@@ -481,6 +485,17 @@ impl ComposeView {
         self.body.update(cx, |b, cx| b.set_line_px(line_px, cx));
     }
 
+    /// It moved to a window of its own.
+    pub fn set_popped(&mut self, cx: &mut Context<Self>) {
+        self.popped = true;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn is_popped(&self) -> bool {
+        self.popped
+    }
+
     pub fn first_field(&self, cx: &App) -> FocusHandle {
         match self.kind {
             ComposeKind::Reply | ComposeKind::ReplyAll => self.body.read(cx).focus_handle(cx),
@@ -616,6 +631,13 @@ impl ComposeView {
 
     fn prev_field(&mut self, _: &PrevField, window: &mut Window, cx: &mut Context<Self>) {
         window.focus_prev(cx);
+    }
+
+    /// The title of its own window: the subject, or what kind of message it is.
+    pub fn window_title(&self, cx: &App) -> String {
+        let subject = self.subject.read(cx).text().trim().to_string();
+        let what = if subject.is_empty() { self.title().to_string() } else { subject };
+        format!("{what} - Rustle")
     }
 
     fn title(&self) -> &'static str {
@@ -849,10 +871,18 @@ impl Render for ComposeView {
                     .text_sm()
                     .child(
                         div()
+                            .flex_1()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(Theme::bright())
                             .child(SharedString::from(self.title())),
-                    ),
+                    )
+                    .when(!self.popped && !self.busy, |d| {
+                        d.child(
+                            button("compose-pop-out", "Own window", false)
+                                .debug_selector(|| "compose-pop-out".into())
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposeEvent::PopOut))),
+                        )
+                    }),
             )
             .child(fields)
             .children(self.render_later(cx))
