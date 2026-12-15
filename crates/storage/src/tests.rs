@@ -143,7 +143,7 @@ fn wipe_overwrites_before_deleting() {
     encrypt::wipe_file(&p).unwrap();
 }
 
-fn sample_config(email: &str) -> AccountConfig {
+pub(crate) fn sample_config(email: &str) -> AccountConfig {
     AccountConfig {
         display_name: "Test".into(),
         email: email.into(),
