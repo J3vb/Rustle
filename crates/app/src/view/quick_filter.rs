@@ -101,6 +101,25 @@ impl MailView {
     }
 
     /// The bar under the list header. Not shown for search results.
+    /// What the mail list shows when it is empty.
+    pub(super) fn render_empty_list(&self) -> gpui::Div {
+        let text = if self.state.search.is_some() {
+            "Nothing found"
+        } else if !self.state.quick_filter().is_empty() {
+            "No messages match the filter"
+        } else {
+            "No messages"
+        };
+        div().flex_1().flex().items_center().justify_center().text_sm().text_color(Theme::muted()).child(text)
+    }
+
+    /// A mail from a notice opens: it may not pass the filter, so the whole folder shows.
+    pub(super) fn clear_quick_filter_for(&mut self, cx: &mut Context<Self>) {
+        if !self.state.quick_filter().is_empty() {
+            self.clear_quick_filter(cx);
+        }
+    }
+
     pub(super) fn render_quick_filter(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         if self.state.search.is_some() || self.state.all_inboxes {
             return None;

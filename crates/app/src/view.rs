@@ -1230,10 +1230,7 @@ impl MailView {
         if !self.search.read(cx).text().is_empty() {
             self.search.update(cx, |input, cx| input.set_text("", cx));
         }
-        if !self.state.quick_filter().is_empty() {
-            // The new mail may not pass the filter: show the whole folder.
-            self.clear_quick_filter(cx);
-        }
+        self.clear_quick_filter_for(cx);
         self.state.reload();
         if self.state.show_message(mail.folder, mail.message) {
             let ix = self.state.selected_message;
@@ -2270,19 +2267,7 @@ impl MailView {
             .child(header)
             .children(self.render_quick_filter(cx))
             .child(self.render_columns_row(cx))
-            .when(rows == 0, |d| {
-                d.child(
-                    div().flex_1().flex().items_center().justify_center().text_sm().text_color(Theme::muted()).child(
-                        if self.state.search.is_some() {
-                            "Nothing found"
-                        } else if !self.state.quick_filter().is_empty() {
-                            "No messages match the filter"
-                        } else {
-                            "No messages"
-                        },
-                    ),
-                )
-            })
+            .children((rows == 0).then(|| self.render_empty_list()))
             .when(rows > 0, |d| {
                 d.child(
                     uniform_list(
