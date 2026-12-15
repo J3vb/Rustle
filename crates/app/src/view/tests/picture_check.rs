@@ -96,3 +96,25 @@ fn a_picture_whose_check_did_not_finish_is_checked_again(cx: &mut TestAppContext
         assert!(v.pictures.contains_key(&key), "and drawn");
     });
 }
+
+/// Review finding: a picture skipped because its mail was left stayed "being
+/// checked" for good when the next mail showed the same picture.
+#[gpui::test]
+fn a_skipped_picture_is_checked_again(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+    view.read_with(cx, |v, _| v.state.store().save_body(id, RAW_WITH_PHOTO).unwrap());
+    click(cx, "message-0");
+    let key = crate::state::attachment_key(0);
+    view.update(cx, |v, cx| {
+        let data = v.state.pictures[&key].data.clone();
+        v.picture_checks.insert(key.clone(), (data.clone(), Check::Running));
+        v.pictures.clear();
+        v.picture_answered((key.clone(), data, None), cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.picture_allowed(&key), "queued and checked again");
+        assert!(v.pictures.contains_key(&key));
+    });
+}

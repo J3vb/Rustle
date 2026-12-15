@@ -26,8 +26,8 @@ pub(super) type PictureChecks = HashMap<String, (Arc<Vec<u8>>, Check)>;
 
 /// One picture waiting for its check: its mail, key and bytes, and the span.
 type Job = (i64, String, Arc<Vec<u8>>, tracing::Span);
-/// One answer.
-type Answer = (String, Arc<Vec<u8>>, Check);
+/// One answer; `None` when the picture was skipped (its mail was left).
+type Answer = (String, Arc<Vec<u8>>, Option<Check>);
 
 /// The view's one picture-check worker: a thread that checks one picture at a
 /// time, in the order they came, so pictures use one of the scanner's few
@@ -69,7 +69,7 @@ impl MailView {
             self.picture_checks.insert(src.clone(), (data.clone(), Check::Running));
             if cfg!(test) {
                 let check = check_picture(&data);
-                self.picture_answered((src, data, check), cx);
+                self.picture_answered((src, data, Some(check)), cx);
                 continue;
             }
             let sent = self
@@ -78,7 +78,7 @@ impl MailView {
             if sent.is_none() {
                 // No worker (it could not start, or it stopped): try again later.
                 self.picture_worker = None;
-                self.picture_answered((src, data, Check::Refused(None)), cx);
+                self.picture_answered((src, data, Some(Check::Refused(None))), cx);
             }
         }
     }
@@ -92,12 +92,13 @@ impl MailView {
             let now_open = open.clone();
             let started = std::thread::Builder::new().name("picture-check".into()).spawn(move || {
                 while let Ok((mail, src, data, span)) = queue.recv_blocking() {
-                    if now_open.load(std::sync::atomic::Ordering::Relaxed) != mail {
-                        continue;
-                    }
-                    let _span = span.entered();
-                    // A panic in the check must not leave the picture waiting for ever.
-                    let check = std::panic::catch_unwind(|| check_picture(&data)).unwrap_or(Check::Refused(None));
+                    let check = if now_open.load(std::sync::atomic::Ordering::Relaxed) != mail {
+                        None
+                    } else {
+                        let _span = span.entered();
+                        // A panic in the check must not leave the picture waiting for ever.
+                        Some(std::panic::catch_unwind(|| check_picture(&data)).unwrap_or(Check::Refused(None)))
+                    };
                     if answers.send_blocking((src, data, check)).is_err() {
                         break;
                     }
@@ -120,11 +121,17 @@ impl MailView {
         self.picture_worker.as_ref()
     }
 
-    /// Keep an answer, if the picture is still the one that was checked.
-    fn picture_answered(&mut self, (src, data, check): Answer, cx: &mut Context<Self>) {
+    /// Keep an answer, if the picture is still the one that was checked. A
+    /// skipped one is forgotten, so a mail that still shows it queues it again.
+    pub(super) fn picture_answered(&mut self, (src, data, check): Answer, cx: &mut Context<Self>) {
         if !self.picture_checks.get(&src).is_some_and(|(d, _)| Arc::ptr_eq(d, &data)) {
             return;
         }
+        let Some(check) = check else {
+            self.picture_checks.remove(&src);
+            cx.notify();
+            return;
+        };
         match check {
             Check::Refused(Some(by)) => {
                 self.state.status =
