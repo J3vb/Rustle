@@ -606,7 +606,7 @@ pub fn thread_info(raw: &[u8]) -> ThreadInfo {
 
 /// A file name as it may be shown: no control characters and no marks that turn the
 /// writing direction, so `invoice\u{202E}fdp.exe` cannot pass for a PDF.
-fn shown_name(name: &str) -> String {
+pub fn shown_name(name: &str) -> String {
     name.chars()
         .filter(|c| {
             !c.is_control() && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')

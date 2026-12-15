@@ -195,7 +195,8 @@ impl MailView {
             paths.into_iter().filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("eml"))).collect();
         let any = !mails.is_empty();
         for path in mails {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name =
+                path.file_name().map(|n| rustle_protocol::mime::shown_name(&n.to_string_lossy())).unwrap_or_default();
             // Reading and parsing a big file takes a while: not on the window's thread.
             let read = cx.background_spawn(async move { read_mail_file(&path) });
             cx.spawn(async move |this, cx| {
