@@ -9,7 +9,13 @@ use tracing::{debug, error, info};
 
 use crate::sidebar::{Collapsed, Order, arrange};
 
+mod all_inboxes;
+mod delete;
+mod notice;
+mod outbox;
 mod own_replies;
+mod snooze;
+mod unsubscribe;
 
 /// How many messages the list loads at first, and how many more each time the
 /// end of the list comes into view.
@@ -107,6 +113,10 @@ pub struct MailState {
     /// A window for one mail: the list holds only this message, whatever folder or search is open elsewhere.
     single: Option<MessageId>,
     pub selected_folder: Option<FolderId>,
+    /// The list shows the Inbox of every account together ("All inboxes").
+    pub all_inboxes: bool,
+    /// The account name of every folder, as the rows of All inboxes show it.
+    pub labels: HashMap<FolderId, String>,
     pub messages: Vec<MessageSummary>,
     pub selected_message: Option<usize>,
     pub status: Status,
@@ -133,10 +143,13 @@ pub struct MailState {
     pub read_later: Option<MessageId>,
     pub update: Update,
     /// Deleting from Trash is for good, so the first Delete press only asks.
-    confirm_delete: Option<Vec<MessageId>>,
+    confirm_delete: Option<(Vec<MessageId>, String)>,
     /// The rows picked with Ctrl or Shift, when there is more than one.
     /// Empty means: only the open row (`selected_message`) is selected.
     marked: HashSet<MessageId>,
+    /// Mail the user just deleted. The delete is held back for a few seconds so it can be
+    /// undone; meanwhile these stay out of the list, whatever a reload reads from the store.
+    held: HashSet<MessageId>,
     /// The row a Shift selection stretches from.
     anchor: Option<MessageId>,
     /// Emptying Trash or Junk is for good, so the first click only asks.
@@ -227,6 +240,8 @@ impl MailState {
             order,
             single: None,
             selected_folder: None,
+            all_inboxes: false,
+            labels: HashMap::new(),
             messages: Vec::new(),
             selected_message: None,
             status: Status::Idle,
@@ -242,6 +257,7 @@ impl MailState {
             ask_before_web_pictures: true,
             confirm_delete: None,
             marked: HashSet::new(),
+            held: HashSet::new(),
             anchor: None,
             confirm_empty: None,
             read_later: None,
@@ -283,12 +299,16 @@ impl MailState {
             .collect();
         // Stable: accounts without a chosen place keep the order they were added in, after the others.
         self.accounts.sort_by_key(|t| self.order.account_place(&t.account.config.email));
+        self.labels = self.account_labels();
 
         let still_exists =
             self.selected_folder.is_some_and(|sel| self.accounts.iter().any(|t| t.folders.iter().any(|f| f.id == sel)));
-        if !still_exists {
+        if !self.close_all_inboxes_if_gone() && !still_exists {
             self.selected_folder = self.default_folder();
-            self.selected_message = None;
+            // The list of All inboxes does not depend on that folder: its open mail stays open.
+            if !self.all_inboxes {
+                self.selected_message = None;
+            }
         }
         self.reload_messages();
     }
@@ -318,6 +338,10 @@ impl MailState {
                 error!(error = %e, "search failed");
                 Vec::new()
             }),
+            (None, _) if self.all_inboxes => self.store.list_messages_in(&self.inbox_ids(), ask).unwrap_or_else(|e| {
+                error!(error = %e, "could not load all inboxes");
+                Vec::new()
+            }),
             (None, Some(f)) => self.store.list_messages(f, ask, 0).unwrap_or_else(|e| {
                 error!(error = %e, "could not load messages");
                 Vec::new()
@@ -329,10 +353,18 @@ impl MailState {
 
     /// Put a freshly read list on screen: at most `limit` messages, one more tells there are more.
     fn show_messages(&mut self, mut found: Vec<MessageSummary>) {
-        let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
+        // Counted before held mail is taken out: the one extra row may be a held one.
         self.has_more = found.len() > self.limit as usize;
+        if !self.held.is_empty() {
+            found.retain(|m| !self.held.contains(&m.id));
+        }
+        let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
         found.truncate(self.limit as usize);
         self.add_own_replies(&mut found);
+        if !self.held.is_empty() {
+            // Own answers come from other folders: one of them can be held too.
+            found.retain(|m| !self.held.contains(&m.id));
+        }
         // The open message stays on screen: when newer mail of its conversation
         // came in and would fold it away, the conversation is shown opened.
         if let Some(open) = selected_uid.and_then(|id| found.iter().find(|m| m.id == id))
@@ -345,7 +377,7 @@ impl MailState {
         }
         self.arrange(found);
         self.older_on_server = match (&self.search, self.selected_folder) {
-            (None, Some(f)) => self.store.older_on_server(f).unwrap_or(0),
+            (None, Some(f)) if !self.all_inboxes => self.store.older_on_server(f).unwrap_or(0),
             _ => 0,
         };
         // Keep the same message selected after a refresh, even if its position moved.
@@ -423,7 +455,12 @@ impl MailState {
     fn rearrange(&mut self, keep_selected: Option<MessageId>) {
         let mut all: Vec<MessageSummary> = std::mem::take(&mut self.messages);
         all.extend(std::mem::take(&mut self.folded).into_values().flatten());
-        all.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid)));
+        // The same order as the store gave: search results by date and row, a list by date and uid.
+        if self.search.is_some() {
+            all.sort_by_key(|m| std::cmp::Reverse((m.date, m.id.0)));
+        } else {
+            all.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid, m.id.0)));
+        }
         self.arrange(all);
         self.selected_message = keep_selected.and_then(|id| self.messages.iter().position(|m| m.id == id));
     }
@@ -575,7 +612,8 @@ impl MailState {
             return;
         }
         let was_searching = self.search.take().is_some();
-        if self.selected_folder == Some(folder) && !was_searching {
+        let was_all_inboxes = std::mem::take(&mut self.all_inboxes);
+        if self.selected_folder == Some(folder) && !was_searching && !was_all_inboxes {
             return;
         }
         debug!(%folder, "folder selected");
@@ -592,7 +630,7 @@ impl MailState {
     pub fn footer(&self) -> ListFooter {
         if self.has_more {
             ListFooter::MoreHere
-        } else if self.search.is_some() {
+        } else if self.search.is_some() || self.all_inboxes {
             ListFooter::None
         } else if self.loading_older.is_some() && self.loading_older == self.selected_folder {
             ListFooter::LoadingOlder
@@ -972,20 +1010,6 @@ impl MailState {
         }
     }
 
-    /// Move to the folder above (-1) or below (+1) in the sidebar.
-    pub fn move_folder(&mut self, delta: isize) {
-        let order = self.folder_order();
-        if order.is_empty() {
-            return;
-        }
-        let current = self.selected_folder.and_then(|id| order.iter().position(|f| *f == id));
-        let next = match current {
-            Some(i) => (i as isize + delta).clamp(0, order.len() as isize - 1) as usize,
-            None => 0,
-        };
-        self.select_folder(order[next]);
-    }
-
     pub fn store(&self) -> &Store {
         &self.store
     }
@@ -1094,42 +1118,11 @@ impl MailState {
         }]
     }
 
-    /// Delete the selected message: it leaves the list now and the next one is selected.
-    pub fn delete_selected(&mut self) -> Vec<Command> {
-        let ids = self.selection();
-        if ids.is_empty() {
-            return Vec::new();
-        }
-        // (message, its folder) of everything chosen.
-        let chosen: Vec<(MessageId, FolderId)> =
-            self.loaded().filter(|m| ids.contains(&m.id)).map(|m| (m.id, m.folder_id)).collect();
-        let for_good = chosen.iter().filter(|(_, folder)| self.deletes_for_good(*folder)).count();
-        if for_good > 0 && self.confirm_delete.as_ref() != Some(&ids) {
-            self.status = Status::Error(match (ids.len(), for_good) {
-                (1, _) => "This deletes the message for good. Press Delete again to confirm.".into(),
-                (n, g) if n == g => format!("This deletes {n} messages for good. Press Delete again to confirm."),
-                (n, g) => format!("This deletes {g} of the {n} messages for good. Press Delete again to confirm."),
-            });
-            self.confirm_delete = Some(ids);
-            return Vec::new();
-        }
-        self.confirm_delete = None;
-        // One command per account: the engine works on one mailbox at a time.
-        let mut per_account: Vec<(Option<AccountId>, Vec<MessageId>)> = Vec::new();
-        for (id, folder) in &chosen {
-            let account = self.folder(*folder).map(|f| f.account_id);
-            match per_account.iter_mut().find(|(a, _)| *a == account) {
-                Some((_, list)) => list.push(*id),
-                None => per_account.push((account, vec![*id])),
-            }
-        }
-        self.take_out(&ids);
-        info!(count = ids.len(), "delete requested");
-        per_account.into_iter().map(|(_, list)| Command::Delete(list)).collect()
-    }
-
     /// The open folder, when the list shows a folder and not search results.
     fn open_folder(&self) -> Option<&Folder> {
+        if self.all_inboxes {
+            return None;
+        }
         self.search.as_ref().map_or(self.selected_folder, |_| None).and_then(|id| self.folder(id))
     }
 
@@ -1186,15 +1179,6 @@ impl MailState {
         vec![Command::EmptyFolder(folder)]
     }
 
-    /// True when Delete in this folder can't be undone: it is the Trash, or the
-    /// account has no Trash at all.
-    fn deletes_for_good(&self, folder: FolderId) -> bool {
-        let Some(tree) = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder)) else {
-            return false;
-        };
-        tree.folders.iter().find(|f| f.role == Some(FolderRole::Trash)).is_none_or(|trash| trash.id == folder)
-    }
-
     /// Move messages to another folder. Messages already in that folder are skipped.
     pub fn move_messages(&mut self, ids: &[MessageId], to: FolderId) -> Vec<Command> {
         let Some(target) = self.folder(to) else { return Vec::new() };
@@ -1224,8 +1208,12 @@ impl MailState {
     /// unless the selection is already in it.
     fn role_target(&self, roles: &[FolderRole]) -> Option<FolderId> {
         let first = *self.selection().first()?;
-        let from = self.messages.iter().find(|m| m.id == first)?.folder_id;
+        let from = self.loaded().find(|m| m.id == first)?.folder_id;
         let tree = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == from))?;
+        // Mail of several accounts (All inboxes, search) can't go to one folder.
+        if !self.selection_all(|m| tree.folders.iter().any(|f| f.id == m.folder_id)) {
+            return None;
+        }
         let target =
             roles.iter().find_map(|role| tree.folders.iter().find(|f| f.role == Some(*role) && f.selectable))?;
         (target.id != from).then_some(target.id)
@@ -1242,7 +1230,10 @@ impl MailState {
     pub fn archive_selected(&mut self) -> Vec<Command> {
         match self.archive_target() {
             Some(to) => self.move_selected(to),
-            None => Vec::new(),
+            None => {
+                self.say_if_mixed();
+                Vec::new()
+            }
         }
     }
 
@@ -1264,7 +1255,10 @@ impl MailState {
     pub fn toggle_spam(&mut self) -> Vec<Command> {
         match self.spam_action() {
             Some(SpamAction::Spam(to) | SpamAction::NotSpam(to)) => self.move_selected(to),
-            None => Vec::new(),
+            None => {
+                self.say_if_mixed();
+                Vec::new()
+            }
         }
     }
 
@@ -1280,9 +1274,15 @@ impl MailState {
 
     /// Folders the selected message can be moved to: the other folders of its account.
     pub fn move_targets(&self) -> Vec<Folder> {
-        let Some(current) = self.selected().map(|m| m.folder_id).or(self.selected_folder) else {
+        let open = self.selected_folder.filter(|_| !self.all_inboxes);
+        let Some(current) = self.selected().map(|m| m.folder_id).or(open) else {
             return Vec::new();
         };
+        // Mail of several accounts (All inboxes, search) can't go to one folder.
+        let same_account = |folder: FolderId| self.folder(folder).map(|f| f.account_id);
+        if !self.selection_all(|m| same_account(m.folder_id) == same_account(current)) {
+            return Vec::new();
+        }
         self.accounts
             .iter()
             .find(|t| t.folders.iter().any(|f| f.id == current))
@@ -1543,26 +1543,6 @@ impl MailState {
             .sum()
     }
 
-    /// Show one message: open its folder and select it. False when it is not there (any more).
-    pub fn show_message(&mut self, folder: FolderId, message: MessageId) -> bool {
-        self.select_folder(folder);
-        if self.selected_folder != Some(folder) {
-            return false;
-        }
-        if let Some(key) = self.folded.values().flatten().find(|m| m.id == message).map(thread_key) {
-            // It sits folded inside a conversation: open that up.
-            self.opened.insert(key);
-            self.rearrange(None);
-        }
-        match self.messages.iter().position(|m| m.id == message) {
-            Some(ix) => {
-                self.select_message(ix);
-                true
-            }
-            None => false,
-        }
-    }
-
     /// Plain words for a calendar or contacts error that is about a missing
     /// permission or a switched-off API: what is wrong and what to change.
     pub fn permission_advice(&self, account: AccountId, error: &str) -> Option<String> {
@@ -1673,7 +1653,7 @@ impl MailState {
                     1 => "Loaded 1 older message".into(),
                     n => format!("Loaded {n} older messages"),
                 });
-                if self.selected_folder == Some(*folder) && self.search.is_none() {
+                if self.selected_folder == Some(*folder) && self.search.is_none() && !self.all_inboxes {
                     // Make room so the new rows show up right under the ones already there.
                     self.limit = self.limit.max(self.loaded_len() as u32).saturating_add(*loaded as u32);
                 }
@@ -1741,9 +1721,7 @@ impl MailState {
             Event::MessageSent { saved_copy, .. } => {
                 self.status = Status::Ok(if *saved_copy { "Sent, copy saved in Sent".into() } else { "Sent".into() });
             }
-            Event::SendQueued { .. } => {
-                self.status = Status::Ok("Sending…".into());
-            }
+            Event::SendQueued { id, .. } => self.status = Status::Ok(self.queued_text(*id)),
             Event::OutboxChanged => {}
             Event::SendFailed { error, kept, .. } => {
                 use rustle_engine::Kept;
@@ -1765,6 +1743,7 @@ impl MailState {
                 self.status = Status::Ok(format!("Moved {count} {noun}"));
                 self.refresh_counts();
             }
+            Event::Unsubscribed { error, .. } => self.status = unsubscribe::status(error.as_deref()),
             Event::ImagesReady { message } => {
                 if matches!(&self.body, BodyView::Ready(id, _) if id == message) {
                     self.load_pictures(false);
@@ -1818,15 +1797,6 @@ impl MailState {
         self.syncing.len()
     }
 
-    /// Re-read unread/total counts for the sidebar without touching the list.
-    fn refresh_counts(&mut self) {
-        for t in &mut self.accounts {
-            if let Ok(folders) = self.store.list_folders(t.account.id) {
-                t.folders = arrange(&t.account.config.email, folders, &self.order);
-            }
-        }
-    }
-
     fn set_sign_in(&mut self, account: AccountId, value: bool) {
         if let Some(t) = self.accounts.iter_mut().find(|t| t.account.id == account) {
             t.needs_sign_in = value;
@@ -1837,6 +1807,8 @@ impl MailState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod all_inboxes;
     use rustle_accounts::preset;
     use rustle_domain::{Address, Flags, MessageHeaders, Provider};
     use rustle_engine::SyncReport;
@@ -2089,7 +2061,7 @@ mod tests {
         s.select_folder(trash);
         s.select_all();
         assert!(s.delete_selected().is_empty());
-        assert!(matches!(&s.status, Status::Error(m) if m.contains("3 messages for good")), "{:?}", s.status);
+        assert!(matches!(&s.status, Status::Ok(m) if m.contains("3 messages for good")), "{:?}", s.status);
         assert_eq!(s.messages.len(), 3);
         // Changing the selection in between asks again.
         s.select_message(0);
@@ -2575,7 +2547,7 @@ mod tests {
         s.select_message(0);
         let id = s.messages[0].id;
         assert!(s.delete_selected().is_empty(), "first press only asks");
-        assert!(matches!(&s.status, Status::Error(m) if m.contains("for good")));
+        assert!(matches!(&s.status, Status::Ok(m) if m.contains("for good")));
         assert_eq!(s.messages.len(), 1);
         assert_eq!(s.delete_selected(), vec![Command::Delete(vec![id])]);
         assert!(s.messages.is_empty());
@@ -3322,7 +3294,7 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         let mut s = MailState::new(store.clone());
         s.select_message(0);
         assert!(s.delete_selected().is_empty());
-        assert_eq!(s.status, Status::Error("This deletes 3 messages for good. Press Delete again to confirm.".into()));
+        assert_eq!(s.status, Status::Ok("Delete 3 messages for good?".into()));
         assert_eq!(s.delete_selected(), vec![Command::Delete(plan.clone())]);
         assert_eq!(subjects(&s), [("s2", 20), ("s1", 10)]);
         assert_eq!(s.selected_message, Some(0));

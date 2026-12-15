@@ -26,7 +26,7 @@ pub(super) struct InviteShown {
 
 impl MailView {
     /// The account that holds this message.
-    fn account_of_message(&self, id: MessageId) -> Option<&Account> {
+    pub(super) fn account_of_message(&self, id: MessageId) -> Option<&Account> {
         let folder = self.state.messages.iter().find(|m| m.id == id)?.folder_id;
         self.state.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder)).map(|t| &t.account)
     }

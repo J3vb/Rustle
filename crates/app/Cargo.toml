@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 
 [[bin]]
 name = "rustle"
@@ -17,7 +18,9 @@ rustle-storage.workspace = true
 rustle-accounts.workspace = true
 rustle-engine.workspace = true
 rustle-protocol.workspace = true
+url.workspace = true
 rustle-webpane.workspace = true
+rustle-winshell.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
 chrono.workspace = true
@@ -31,7 +34,6 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 unicode-segmentation.workspace = true
-url.workspace = true
 hayro = "0.10"
 self-replace.workspace = true
 

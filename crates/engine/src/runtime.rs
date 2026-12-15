@@ -20,7 +20,7 @@ use crate::EngineError;
 use crate::actions::{FlagChange, FolderEdit, SessionPool};
 use crate::backend::MailBackend;
 use crate::setup::AccountSetup;
-use crate::sync::{SyncOptions, SyncReport, sync_account_kept, sync_some_folders};
+use crate::sync::{SyncOptions, SyncReport, sync_account_kept};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -91,6 +91,12 @@ pub enum Command {
         message: MessageId,
         urls: Vec<String>,
     },
+    /// Leave the mailing list of this message with a one-click POST to `url`
+    /// (the mail's `List-Unsubscribe` address).
+    Unsubscribe {
+        message: MessageId,
+        url: String,
+    },
     /// Create or change a calendar event.
     SaveEvent(crate::calendar::EventDraft),
     DeleteEvent {
@@ -134,6 +140,7 @@ impl Command {
             Command::Move { messages, to } => format!("Move count={} to={to}", messages.len()),
             Command::Delete(messages) => format!("Delete count={}", messages.len()),
             Command::FetchImages { message, urls } => format!("FetchImages message={} count={}", message.0, urls.len()),
+            Command::Unsubscribe { message, .. } => format!("Unsubscribe message={}", message.0),
             Command::SaveEvent(d) => format!("SaveEvent calendar={} new={}", d.calendar.0, d.url.is_none()),
             Command::DeleteEvent { calendar, .. } => format!("DeleteEvent calendar={}", calendar.0),
             Command::Shutdown => "Shutdown".into(),
@@ -268,6 +275,11 @@ pub enum Event {
     ImagesReady {
         message: MessageId,
     },
+    /// The answer to `Command::Unsubscribe`. `error`: why it did not work.
+    Unsubscribed {
+        message: MessageId,
+        error: Option<String>,
+    },
     /// The account's calendars were synced. `changed`: events were added, changed or removed.
     CalendarSynced {
         account: AccountId,
@@ -341,9 +353,17 @@ pub struct EngineHandle {
 
 impl EngineHandle {
     pub fn send(&self, cmd: Command) {
-        if self.commands.try_send(cmd).is_err() {
+        self.offer(cmd);
+    }
+
+    /// Like [`Self::send`], and says if the engine took the command. `false`: it was
+    /// dropped (the engine stopped or is swamped).
+    pub fn offer(&self, cmd: Command) -> bool {
+        let taken = self.commands.try_send(cmd).is_ok();
+        if !taken {
             warn!("engine is not running; command dropped");
         }
+        taken
     }
 
     /// Stop the engine and wait for it to finish.
@@ -365,6 +385,9 @@ impl Drop for EngineHandle {
     }
 }
 
+/// A look at a folder that lost its connection is tried again after this long.
+const REFRESH_AGAIN_AFTER: Duration = Duration::from_secs(2);
+
 pub struct Engine {
     pub(crate) cfg: EngineConfig,
     running: Mutex<HashSet<AccountId>>,
@@ -374,12 +397,20 @@ pub struct Engine {
     pub(crate) outbox_wake: tokio::sync::Notify,
     /// Held while a message is being sent, so closing the program can wait for it.
     pub(crate) outbox_busy: tokio::sync::Mutex<()>,
+    /// Read-held while a move or delete is at the mail server, so closing the program can
+    /// wait for it: cut off, the mail is gone here and comes back at the next sync.
+    relocating: Arc<tokio::sync::RwLock<()>>,
     /// The engine is closing: the outbox starts nothing new.
     pub(crate) stopping: std::sync::atomic::AtomicBool,
     /// When each Outlook account's calendars were last read in full, see [`outlook_calendar_due`].
     outlook_calendar_at: Mutex<HashMap<AccountId, std::time::Instant>>,
     /// One inbox watch per account, see [`crate::watch`].
     watchers: Mutex<HashMap<AccountId, tokio::task::JoinHandle<()>>>,
+    /// Folders waiting for a look after a delete, move or send. A folder that waits already
+    /// is not queued again: ten quick deletes are one look at Trash, not ten.
+    refresh_waiting: Mutex<HashSet<(AccountId, FolderId)>>,
+    /// One look at a time per account, so a connection stays free for what the user clicks.
+    refresh_turn: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
     /// Counts sign-in attempts. A browser sign-in can wait five minutes; when
     /// the user has started a newer attempt, the old one's failure is not news.
     setup_attempt: std::sync::atomic::AtomicU64,
@@ -412,9 +443,12 @@ impl Engine {
                     pool,
                     outbox_wake: tokio::sync::Notify::new(),
                     outbox_busy: tokio::sync::Mutex::new(()),
+                    relocating: Arc::new(tokio::sync::RwLock::new(())),
                     stopping: std::sync::atomic::AtomicBool::new(false),
                     outlook_calendar_at: Mutex::new(HashMap::new()),
                     watchers: Mutex::new(HashMap::new()),
+                    refresh_waiting: Mutex::new(HashSet::new()),
+                    refresh_turn: Mutex::new(HashMap::new()),
                     setup_attempt: std::sync::atomic::AtomicU64::new(0),
                 });
                 rt.block_on(engine.run(cmd_rx));
@@ -475,8 +509,15 @@ impl Engine {
                     // A message that is going out right now gets time to finish:
                     // cut off, it would wait for the user at the next start.
                     self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
-                    if tokio::time::timeout(self.cfg.outbox.finish_on_close, self.outbox_busy.lock()).await.is_err() {
-                        warn!("closing while a message is still being sent");
+                    // The same for a move or delete that is at the mail server right now:
+                    // cut off, the mail is gone here and comes back at the next sync.
+                    // Both share one wait, so closing never takes longer than before.
+                    let finish = async {
+                        let _sent = self.outbox_busy.lock().await;
+                        let _moved = self.relocating.write().await;
+                    };
+                    if tokio::time::timeout(self.cfg.outbox.finish_on_close, finish).await.is_err() {
+                        warn!("closing while a message, a move or a delete is still on its way");
                     }
                     outbox.abort();
                     for (_, watch) in self.watchers.lock().unwrap().drain() {
@@ -602,8 +643,10 @@ impl Engine {
                 Command::Move { messages, to } => {
                     let account = self.cfg.store.folder(to).map(|f| f.account_id).ok();
                     let me = self.clone();
+                    let busy = self.relocating.clone().read_owned().await;
                     tokio::spawn(async move {
                         let result = me.pool.move_messages(&messages, to).await;
+                        drop(busy);
                         me.after_relocate(account, messages.len(), vec![to], result).await;
                     });
                 }
@@ -615,8 +658,10 @@ impl Engine {
                         .and_then(|a| self.folder_with_role(a, FolderRole::Trash))
                         .filter(|t| from.as_ref().is_none_or(|l| l.folder != *t));
                     let me = self.clone();
+                    let busy = self.relocating.clone().read_owned().await;
                     tokio::spawn(async move {
                         let result = me.pool.delete_messages(&messages).await;
+                        drop(busy);
                         me.after_relocate(account, messages.len(), trash.into_iter().collect(), result).await;
                     });
                 }
@@ -647,6 +692,22 @@ impl Engine {
                         )
                         .await;
                         me.after_event_write(result, true).await;
+                    });
+                }
+                Command::Unsubscribe { message, url } => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let error = match me.cfg.backend.unsubscribe_one_click(&url).await {
+                            Ok(()) => {
+                                info!(message_id = message.0, "one-click unsubscribe sent");
+                                None
+                            }
+                            Err(e) => {
+                                warn!(message_id = message.0, error = %e, "one-click unsubscribe failed");
+                                Some(e.to_string())
+                            }
+                        };
+                        let _ = me.events.send(Event::Unsubscribed { message, error }).await;
                     });
                 }
                 Command::FetchImages { message, urls } => {
@@ -821,27 +882,56 @@ impl Engine {
 
     /// Sync just these folders in the background, then tell the UI to reload.
     pub(crate) fn spawn_refresh(self: Arc<Self>, account: AccountId, folders: Vec<FolderId>) {
+        self.spawn_refresh_try(account, folders, true);
+    }
+
+    fn spawn_refresh_try(self: Arc<Self>, account: AccountId, folders: Vec<FolderId>, first_try: bool) {
+        // A folder that already waits for its look will show this change too.
+        let folders: Vec<FolderId> = {
+            let mut waiting = self.refresh_waiting.lock().unwrap();
+            folders.into_iter().filter(|f| waiting.insert((account, *f))).collect()
+        };
         if folders.is_empty() {
             return;
         }
         tokio::spawn(async move {
-            let result = match self.cfg.store.get_account(account) {
-                Ok(acc) => sync_some_folders(
-                    &self.cfg.store,
-                    self.cfg.backend.as_ref(),
-                    self.cfg.credentials.as_ref(),
-                    &acc,
-                    &folders,
-                    &self.cfg.sync_options,
-                )
-                .await
-                .map(|_| ()),
-                Err(e) => Err(e.into()),
-            };
-            if let Err(e) = result {
-                warn!(%account, error = %e, "folder refresh failed");
+            if !first_try {
+                tokio::time::sleep(REFRESH_AGAIN_AFTER).await;
             }
+            let turn = self.refresh_turn.lock().unwrap().entry(account).or_default().clone();
+            let turn = turn.lock().await;
+            // From here on a new change to these folders needs a look of its own.
+            {
+                let mut waiting = self.refresh_waiting.lock().unwrap();
+                for folder in &folders {
+                    waiting.remove(&(account, *folder));
+                }
+            }
+            // A single folder that failed is logged where it happened.
+            let looked = self.pool.refresh_folders(account, &folders, &self.cfg.sync_options).await;
+            drop(turn);
             let _ = self.events.send(Event::FoldersRefreshed { account }).await;
+            // Several deletes may count on this one look: the folders that lost their
+            // connection are tried once more a little later. Quietly; the next sync shows
+            // them anyway.
+            let again = match looked {
+                // `report.new_mail` is left alone on purpose: what is new in the folder is
+                // mostly the mail the user just moved there, and that is no news. A mail
+                // that arrived in the same moment is in the list, only without a notice.
+                Ok(report) => report.lost_folders,
+                Err(e) if e.connection_lost() => {
+                    warn!(%account, error = %e, "folder refresh failed");
+                    folders
+                }
+                Err(e) => {
+                    warn!(%account, error = %e, "folder refresh failed, the next sync will show it");
+                    Vec::new()
+                }
+            };
+            if first_try && !again.is_empty() {
+                debug!(%account, count = again.len(), "trying the look at these folders once more");
+                self.spawn_refresh_try(account, again, false);
+            }
         });
     }
 

@@ -45,6 +45,8 @@ pub struct DraftContent {
     /// Bold, italic and underlined parts of the body: (start, end, marks) in
     /// bytes, marks 1 bold + 2 italic + 4 underline.
     pub marks: Vec<(usize, usize, u8)>,
+    /// When it was set to go out (Unix milliseconds), for a message taken back from the outbox.
+    pub send_at: Option<i64>,
 }
 
 /// A draft as kept on this computer.
@@ -555,6 +557,20 @@ pub struct MessageBody {
     pub attachments: Vec<AttachmentInfo>,
     /// The calendar text (`.ics`) of a meeting invitation in this mail, if it has one.
     pub invite: Option<String>,
+    /// How to leave the mailing list this mail came from, if it says.
+    pub unsubscribe: Option<Unsubscribe>,
+}
+
+/// The ways a mail offers to leave its mailing list (`List-Unsubscribe`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Unsubscribe {
+    /// An `https` address that unsubscribes with one POST, without a web page
+    /// (`List-Unsubscribe-Post: List-Unsubscribe=One-Click`, RFC 8058).
+    pub one_click: Option<String>,
+    /// A web page (`http`/`https`) where you unsubscribe yourself.
+    pub web: Option<String>,
+    /// A `mailto:` address: a mail to it unsubscribes.
+    pub mail: Option<String>,
 }
 
 /// Where a message lives on the server.
@@ -757,6 +773,8 @@ pub struct OutgoingDraft {
     /// The answer to a meeting invitation, sent next to the text so the
     /// organizer's calendar program can read it.
     pub calendar: Option<CalendarPart>,
+    /// Send no earlier than this (Unix time in milliseconds); `None` sends right away.
+    pub send_at: Option<i64>,
 }
 
 /// Calendar text inside a mail, with what the receiver should do with it.
@@ -819,6 +837,8 @@ pub struct OutboxItem {
     pub last_error: Option<String>,
     /// Unix time of the next try (for `Waiting`).
     pub next_try_at: i64,
+    /// Not sent before this time (Unix milliseconds); 0 when it was not sent for later.
+    pub send_at: i64,
     pub created_at: i64,
 }
 

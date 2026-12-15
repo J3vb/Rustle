@@ -46,6 +46,7 @@ use crate::theme::{Theme, scaled};
 mod actions;
 mod columns_row;
 mod compose_window;
+mod delete;
 mod invite;
 mod keys;
 mod mail_file;
@@ -53,9 +54,12 @@ mod message_row;
 mod outbox;
 mod pdf_big;
 mod reader;
+pub use reader::{quit_from_anywhere, set_main_window};
 mod reminders;
 mod safe_link;
 mod sidebar;
+mod snooze;
+mod unsubscribe;
 mod web;
 mod window_place;
 mod zoom;
@@ -91,8 +95,12 @@ actions!(
         ReplyAll,
         Forward,
         DeleteMessage,
+        UndoDelete,
+        AnswerDeleteYes,
+        AnswerDeleteNo,
         ArchiveMessage,
         OpenMoveMenu,
+        OpenSnoozeMenu,
         CloseMenu,
         CopyText,
         FocusSearch,
@@ -137,6 +145,7 @@ enum MenuItem {
     ToggleFlag,
     Archive,
     Spam,
+    Snooze,
     Move,
     Delete,
     OpenWindow,
@@ -173,6 +182,9 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some("MailView");
     // Plain letters must not fire while typing in a text field.
     let letters = Some("MailView && !TextInput && !TextArea");
+    // Keys that write, delete or move mail: only where the mail is on screen, not on the
+    // Calendar or Contacts screen. (`MailScreen` is set by `MailView::key_context`.)
+    let mail = Some("MailView && MailScreen && !TextInput && !TextArea");
     vec![
         KeyBinding::new("f5", SyncAll, ctx),
         KeyBinding::new("ctrl-`", ToggleActivity, ctx),
@@ -204,13 +216,20 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-n", NewMessage, ctx),
         KeyBinding::new("ctrl-o", OpenMailFile, ctx),
         KeyBinding::new("ctrl-u", ViewSource, ctx),
+        KeyBinding::new("c", NewMessage, mail),
         KeyBinding::new("ctrl-r", Reply, ctx),
+        KeyBinding::new("r", Reply, mail),
         KeyBinding::new("ctrl-shift-r", ReplyAll, ctx),
         KeyBinding::new("ctrl-f", Forward, ctx),
-        KeyBinding::new("delete", DeleteMessage, letters),
-        KeyBinding::new("ctrl-d", DeleteMessage, letters),
-        KeyBinding::new("a", ArchiveMessage, letters),
-        KeyBinding::new("m", OpenMoveMenu, letters),
+        KeyBinding::new("ctrl-z", UndoDelete, letters),
+        KeyBinding::new("delete", DeleteMessage, mail),
+        KeyBinding::new("ctrl-d", DeleteMessage, mail),
+        KeyBinding::new("a", ArchiveMessage, mail),
+        KeyBinding::new("enter", AnswerDeleteYes, Some("DeleteQuestion && !TextInput && !TextArea")),
+        KeyBinding::new("escape", AnswerDeleteNo, Some("DeleteQuestion")),
+        KeyBinding::new("e", ArchiveMessage, mail),
+        KeyBinding::new("m", OpenMoveMenu, mail),
+        KeyBinding::new("b", OpenSnoozeMenu, mail),
         KeyBinding::new("escape", CloseMenu, letters),
         KeyBinding::new("ctrl-c", CopyText, letters),
         KeyBinding::new("ctrl-e", FocusSearch, ctx),
@@ -373,6 +392,12 @@ pub struct MailView {
     action_tip: Option<&'static str>,
     /// The rest of the mouse on a button that ends with its tip. Dropping it ends the wait.
     action_tip_wait: Option<gpui::Task<()>>,
+    /// The Snooze button's list of return times is open.
+    snooze_menu: bool,
+    /// Snoozed mail and when each comes back (Unix seconds), soonest first.
+    snoozed: Vec<(MessageSummary, i64)>,
+    /// The reading pane shows the snoozed mail.
+    show_snoozed: bool,
     /// The next page of the list is asked for and not shown yet.
     more_scheduled: bool,
     /// Messages started and not sent, newest first.
@@ -409,6 +434,14 @@ pub struct MailView {
     pdf_big_focus: FocusHandle,
     search: Entity<TextInput>,
     _search_sub: Subscription,
+    _quit_sub: Subscription,
+    /// Quit was asked for while a web view was still being made: the app stops right after.
+    quit_wanted: bool,
+    /// The window the web view sits in, for closing it once the web view is there.
+    web_window: Option<gpui::AnyWindowHandle>,
+    /// The app was told to stop from here (tests look at this).
+    #[cfg(test)]
+    pub(crate) has_quit: bool,
     /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
     search_round: u64,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
@@ -441,6 +474,8 @@ pub struct MailView {
     /// Tests: web links land here instead of in the browser.
     #[cfg(test)]
     opened_links: Option<Vec<String>>,
+    /// The Unsubscribe card: for which mail, and how.
+    unsubscribe_ask: Option<(MessageId, unsubscribe::Way)>,
     _folder_dialog_sub: Option<Subscription>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
@@ -468,9 +503,12 @@ pub struct MailView {
     text_windows: Vec<gpui::WindowHandle<mail_file::TextWindow>>,
     /// In a one-mail window: the main window, to tell it when the mail was deleted or moved here.
     main: Option<gpui::WeakEntity<MailView>>,
+    /// This one-mail window has told the main window that its mail is gone.
+    told_main: bool,
     /// Makes the web view that shows HTML mail in its original look. `None`: clean view only.
     web_maker: Option<WebMaker>,
     web: web::Web,
+    held_delete: Option<delete::HeldDelete>,
     /// The mail the web view shows in this frame (the reading pane then draws no text for it).
     web_shows: Option<MessageId>,
     /// The look the user picked on the open mail itself; it counts for that mail only.
@@ -505,6 +543,11 @@ impl MailView {
             let query = input.read(cx).text().to_string();
             this.move_menu = false;
             this.search_typed(query, cx);
+        });
+        // Ctrl+Q and the restart after an update do not ask the windows whether they may close.
+        let quit_sub = cx.on_app_quit(|this: &mut Self, cx| {
+            this.before_quit(cx);
+            async {}
         });
         let calendar = cx.new(|cx| CalendarView::new(store.clone(), cx));
         let calendar_sub = cx
@@ -553,6 +596,9 @@ impl MailView {
             action_hover: None,
             action_tip: None,
             action_tip_wait: None,
+            snooze_menu: false,
+            snoozed: store.snoozed().unwrap_or_default(),
+            show_snoozed: false,
             more_scheduled: false,
             drafts: store.list_drafts().unwrap_or_default(),
             show_drafts: false,
@@ -573,6 +619,11 @@ impl MailView {
             pdf_big_focus: cx.focus_handle(),
             search,
             _search_sub: search_sub,
+            _quit_sub: quit_sub,
+            quit_wanted: false,
+            web_window: None,
+            #[cfg(test)]
+            has_quit: false,
             search_round: 0,
             pending_focus: None,
             screen: Screen::Mail,
@@ -596,6 +647,7 @@ impl MailView {
             link_warning: None,
             #[cfg(test)]
             opened_links: Some(Vec::new()),
+            unsubscribe_ask: None,
             _folder_dialog_sub: None,
             security: None,
             password_dialog: None,
@@ -611,8 +663,10 @@ impl MailView {
             readers: Vec::new(),
             text_windows: Vec::new(),
             main: None,
+            told_main: false,
             web_maker: None,
             web: web::Web::default(),
+            held_delete: None,
             web_shows: None,
             look_choice: None,
         }
@@ -624,6 +678,11 @@ impl MailView {
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 let alive = this.update(cx, |view, cx| {
+                    if let rustle_engine::Event::Relocated { .. } | rustle_engine::Event::RelocateFailed { .. } = &event
+                    {
+                        let failed = matches!(event, rustle_engine::Event::RelocateFailed { .. });
+                        view.a_delete_ended(failed);
+                    }
                     view.state.apply_event(&event);
                     let cmds = view.state.take_pending();
                     view.send_all(cmds);
@@ -670,7 +729,11 @@ impl MailView {
             loop {
                 cx.background_executor().timer(wait).await;
                 wait = REMINDER_CHECK;
-                if this.update(cx, |view, cx| view.reminder_beat(cx)).is_err() {
+                let beat = this.update(cx, |view, cx| {
+                    view.reminder_beat(cx);
+                    view.wake_snoozed(cx);
+                });
+                if beat.is_err() {
                     break;
                 }
             }
@@ -980,12 +1043,15 @@ impl MailView {
         let (settings, fonts) = (self.settings.clone(), crate::settings_view::fonts_to_offer(cx));
         let trusted = self.state.store().picture_sender_count().unwrap_or(0);
         let lock = self.security.as_ref().map(Security::password_set);
+        // Not in the demo: that would make Windows start the demo.
+        let autostart = self.security.as_ref().and_then(|_| crate::autostart::current());
         let own_folder_order = !self.state.order.folders.is_empty();
         let own_account_order = !self.state.order.accounts.is_empty();
         let view = cx.new(|cx| {
             let mut view = SettingsView::new(settings, fonts, trusted, cx).with_lock(lock);
             view.own_folder_order = own_folder_order;
             view.own_account_order = own_account_order;
+            view.autostart = autostart;
             view
         });
         self._settings_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &SettingsEvent, cx| match ev {
@@ -1087,13 +1153,7 @@ impl MailView {
         if kind != ComposeKind::New && message.is_none() {
             return;
         }
-        let owner = |folder| self.state.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder));
-        let account = message
-            .as_ref()
-            .and_then(|m| owner(m.folder_id))
-            .or_else(|| self.state.selected_folder.and_then(owner))
-            .or(self.state.accounts.first())
-            .map(|t| t.account.id);
+        let account = self.state.sender_account(message.as_ref());
         let Some(account) = account else {
             self.state.status = Status::Error("Add an account first.".into());
             cx.notify();
@@ -1170,6 +1230,9 @@ impl MailView {
             let ix = self.state.selected_message;
             self.list_scroll.scroll_to_item(ix.unwrap_or(0), ScrollStrategy::Top);
             self.after_selection(ix, cx);
+        } else {
+            // Nothing selected, and the list may be another one now: start at its top.
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
         if self.compose.is_none() && self.form.is_none() {
             window.focus(&self.focus, cx);
@@ -1284,13 +1347,6 @@ impl MailView {
         cx.notify();
     }
 
-    fn delete_message(&mut self, _: &DeleteMessage, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_menu = false;
-        let cmds = self.state.delete_selected();
-        self.send_all(cmds);
-        self.after_selection(self.state.selected_message, cx);
-    }
-
     fn archive_message(&mut self, _: &ArchiveMessage, _: &mut Window, cx: &mut Context<Self>) {
         self.move_menu = false;
         let cmds = self.state.archive_selected();
@@ -1308,6 +1364,7 @@ impl MailView {
     fn open_move_menu(&mut self, _: &OpenMoveMenu, _: &mut Window, cx: &mut Context<Self>) {
         if self.state.selection_len() > 0 {
             self.move_menu = !self.move_menu;
+            self.snooze_menu = false;
             cx.notify();
         }
     }
@@ -1360,6 +1417,7 @@ impl MailView {
                     Some(SpamAction::NotSpam(_)) => items.push((MenuItem::Spam, "menu-spam", "Not spam")),
                     None => {}
                 }
+                items.push((MenuItem::Snooze, "menu-snooze", "Snooze…"));
                 items.push((MenuItem::Move, "menu-move", "Move to…"));
                 items.push((MenuItem::Delete, "menu-delete", "Delete"));
             }
@@ -1412,6 +1470,7 @@ impl MailView {
             MenuItem::ToggleFlag => self.toggle_flag(&ToggleFlag, window, cx),
             MenuItem::Archive => self.archive_message(&ArchiveMessage, window, cx),
             MenuItem::Spam => self.toggle_spam(cx),
+            MenuItem::Snooze => self.snooze_menu = true,
             MenuItem::Move => self.move_menu = true,
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
             MenuItem::OpenWindow => self.pop_out_selected(cx),
@@ -1575,13 +1634,16 @@ impl MailView {
     fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
         if self.link_warning.is_some() {
             self.close_link_warning(false, cx);
+        } else if self.unsubscribe_ask.is_some() {
+            self.close_unsubscribe(false, cx);
         } else if self.keys_open {
             self.keys_open = false;
             cx.notify();
         } else if self.menu.take().is_some() {
             cx.notify();
-        } else if self.move_menu {
+        } else if self.move_menu || self.snooze_menu {
             self.move_menu = false;
+            self.snooze_menu = false;
             cx.notify();
         } else if self.text_sel.take().is_some() {
             cx.notify();
@@ -1958,15 +2020,27 @@ impl MailView {
     }
 
     fn next_folder(&mut self, _: &NextFolder, _: &mut Window, cx: &mut Context<Self>) {
-        self.state.move_folder(1);
-        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        // A folder key leaves the search, also one still waiting for a pause in typing.
+        if self.state.move_folder(1) {
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        self.clear_search_box(cx);
         cx.notify();
     }
 
     fn prev_folder(&mut self, _: &PrevFolder, _: &mut Window, cx: &mut Context<Self>) {
-        self.state.move_folder(-1);
-        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        if self.state.move_folder(-1) {
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        self.clear_search_box(cx);
         cx.notify();
+    }
+
+    /// A folder change ends the search: the box is emptied too, so it does not run again.
+    fn clear_search_box(&mut self, cx: &mut Context<Self>) {
+        if !self.search.read(cx).text().is_empty() {
+            self.search.update(cx, |input, cx| input.set_text("", cx));
+        }
     }
 
     fn on_resize(&mut self, e: &DragMoveEvent<ResizeHandle>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1992,6 +2066,9 @@ impl MailView {
     fn folder_title(&self) -> String {
         if self.state.search.is_some() {
             return "Search results".into();
+        }
+        if self.state.all_inboxes {
+            return "All inboxes".into();
         }
         self.state
             .selected_folder
@@ -2058,6 +2135,7 @@ impl MailView {
                         .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::New, cx))),
                 )
             })
+            .children(self.snoozed_button(cx))
             .when(!self.drafts.is_empty(), |d| {
                 d.child(
                     hint_button("drafts-button", "Drafts", "")
@@ -2191,6 +2269,7 @@ impl MailView {
                         "messages",
                         rows,
                         cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                            let labels = this.state.all_inboxes.then(|| this.state.labels.clone());
                             range
                                 .map(|ix| {
                                     // The row after the last message offers more mail.
@@ -2217,10 +2296,21 @@ impl MailView {
                                         ids,
                                     };
                                     // Search results and sent answers in a conversation say where they live.
-                                    let folder = (this.state.search.is_some() || this.state.lives_elsewhere(m))
-                                        .then(|| this.state.folder(m.folder_id))
-                                        .flatten()
-                                        .map(|f| f.display_name());
+                                    let folder = if this.state.search.is_some() || this.state.lives_elsewhere(m) {
+                                        // On top of All inboxes every Inbox has the same name: the account tells them apart.
+                                        this.state.folder(m.folder_id).map(|f| {
+                                            match labels.as_ref().and_then(|l| l.get(&m.folder_id)) {
+                                                Some(account) if f.role == Some(FolderRole::Inbox) => {
+                                                    format!("{} · {account}", f.display_name())
+                                                }
+                                                _ => f.display_name(),
+                                            }
+                                        })
+                                    } else if this.state.all_inboxes {
+                                        labels.as_ref().and_then(|l| l.get(&m.folder_id).cloned())
+                                    } else {
+                                        None
+                                    };
                                     let thread = this.state.thread_row(ix);
                                     let arrow = matches!(thread, ThreadRow::Lead { .. }).then(|| {
                                         let open = matches!(thread, ThreadRow::Lead { open: true, .. });
@@ -2277,6 +2367,7 @@ impl MailView {
             Some(c) => div().flex().flex_col().flex_1().min_w_0().h_full().child(c.clone()).into_any_element(),
             None if self.show_drafts => self.render_drafts(cx).into_any_element(),
             None if self.show_outbox => self.render_outbox(cx).into_any_element(),
+            None if self.show_snoozed => self.render_snoozed(cx).into_any_element(),
             None => self.render_message_pane(cx).into_any_element(),
         }
     }
@@ -2386,6 +2477,7 @@ impl MailView {
                 )
                 .child(self.render_actions("selection-actions", cx))
                 .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
+                .when(self.snooze_menu, |d| d.child(self.render_snooze_menu(cx)))
                 .child(
                     div()
                         .text_xs()
@@ -2474,6 +2566,7 @@ impl MailView {
             )
             .child(self.render_actions("message-actions", cx))
             .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
+            .when(self.snooze_menu, |d| d.child(self.render_snooze_menu(cx)))
             .children(self.render_thread_note(cx))
             .child(self.render_body(m.id, cx));
         if !self.shows_page(m.id) {
@@ -2730,6 +2823,7 @@ impl MailView {
                     }),
             );
         }
+        col = col.children(self.render_unsubscribe_bar(id, body, cx));
         col = col.children(self.render_look_switch(id, cx));
         if self.shows_page(id) {
             // The web view draws the mail itself, under this.
@@ -3049,24 +3143,6 @@ impl MailView {
         }
     }
 
-    fn open_web_link(&mut self, url: &str, cx: &mut Context<Self>) {
-        let Some(url) = rustle_protocol::safelink::clean_web_address(url) else {
-            tracing::info!("a web link that is no clean address was not opened");
-            return;
-        };
-        let url = url.as_str();
-        tracing::info!("web link opened in browser");
-        #[cfg(test)]
-        if let Some(opened) = &mut self.opened_links {
-            opened.push(url.to_string());
-            return;
-        }
-        if let Err(e) = open::that_detached(url) {
-            self.state.status = Status::Error(format!("Could not open the link: {e}"));
-            cx.notify();
-        }
-    }
-
     fn render_activity(&self) -> impl IntoElement {
         let entries = self.logs.snapshot();
         let start = entries.len().saturating_sub(ACTIVITY_ROWS);
@@ -3132,7 +3208,12 @@ impl MailView {
                     tracing::info!("update install skipped in tests");
                 } else {
                     match crate::installer::install_and_restart(&path) {
-                        Ok(()) => cx.quit(),
+                        // The new version is starting: stop at once, without waiting for
+                        // a web view that is being made (two Rustles would run side by side).
+                        Ok(()) => {
+                            self.before_quit(cx);
+                            cx.quit();
+                        }
                         Err(e) => {
                             tracing::error!(error = %e, "update install failed");
                             self.state.status = Status::Error(format!("Update: {e}"));
@@ -3262,6 +3343,7 @@ impl MailView {
                 bar.child(format!("syncing {} account(s)", self.state.syncing_accounts()))
             })
             .children(self.render_notices_chip(cx))
+            .children(self.render_undo_button(cx))
             .child(last)
             .child(div().flex_1())
             .children(self.render_update(cx))
@@ -3468,6 +3550,7 @@ impl Focusable for MailView {
 impl Render for MailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_pdf_big();
+        self.state.settle_delete_question();
         self.body_layouts.borrow_mut().clear();
         // Problems the view itself put on the status line (an attachment that would
         // not save, a link that would not open) go in the notice list too.
@@ -3504,7 +3587,9 @@ impl Render for MailView {
             window.set_window_title(&window_title(unread));
         }
         let main = div()
-            .key_context("MailView")
+            .key_context(self.key_context())
+            .on_action(cx.listener(Self::answer_delete_yes))
+            .on_action(cx.listener(Self::answer_delete_no))
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::sync_all))
             .on_action(cx.listener(Self::toggle_activity))
@@ -3533,8 +3618,10 @@ impl Render for MailView {
             .on_action(cx.listener(Self::reply_all))
             .on_action(cx.listener(Self::forward))
             .on_action(cx.listener(Self::delete_message))
+            .on_action(cx.listener(Self::undo_delete))
             .on_action(cx.listener(Self::archive_message))
             .on_action(cx.listener(Self::open_move_menu))
+            .on_action(cx.listener(Self::open_snooze_menu))
             .on_action(cx.listener(Self::close_menu))
             .on_action(cx.listener(Self::copy_text))
             .on_action(cx.listener(Self::focus_search))
@@ -3659,6 +3746,8 @@ impl Render for MailView {
                 )
             })
             .children(self.render_link_warning(cx))
+            .children(self.render_delete_question(cx))
+            .children(self.render_unsubscribe_card(cx))
             .into_any_element()
     }
 }
@@ -6203,6 +6292,7 @@ mod tests {
         double_click(cx, "message-0");
         assert_eq!(cx.windows().len(), 2);
         cx.simulate_keystrokes("delete");
+        undo_time_passes(cx);
         assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![first])]);
         // The engine does the work and says so; until then the window stays.
         assert_eq!(cx.windows().len(), 2);
@@ -6304,6 +6394,12 @@ mod tests {
         assert_eq!(cx.windows().len(), 1, "they close together with the main window");
     }
 
+    /// A delete waits for a possible undo before it goes to the engine: let that time pass.
+    pub(super) fn undo_time_passes(cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(super::delete::UNDO_TIME + Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+
     fn moves_and_deletes(rec: &crate::link::Recorder) -> Vec<Command> {
         rec.take().into_iter().filter(|c| matches!(c, Command::Move { .. } | Command::Delete(_))).collect()
     }
@@ -6332,25 +6428,6 @@ mod tests {
         let actions = cx.debug_bounds("message-actions").expect("actions drawn");
         let delete = cx.debug_bounds("delete").expect("delete drawn");
         assert!(delete.right() <= actions.right() && delete.right() <= reading.right(), "delete button not cut off");
-    }
-
-    #[gpui::test]
-    fn delete_key_and_button_remove_the_message(cx: &mut TestAppContext) {
-        let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
-        cx.simulate_keystrokes("down");
-        let (first, second) = view.read_with(cx, |v, _| (v.state.messages[0].id, v.state.messages[1].id));
-        cx.simulate_keystrokes("delete");
-        assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![first])]);
-        view.read_with(cx, |v, _| {
-            assert_eq!(v.state.messages.len(), 29);
-            assert_eq!(v.state.selected().unwrap().id, second, "next message is selected");
-        });
-        let button = center(cx, "delete");
-        cx.simulate_click(button, Modifiers::none());
-        assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![second])]);
-        cx.simulate_keystrokes("ctrl-d");
-        assert_eq!(moves_and_deletes(&rec).len(), 1);
-        view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 27));
     }
 
     #[gpui::test]
@@ -6396,6 +6473,7 @@ mod tests {
         assert!(rec.take().iter().any(|c| matches!(c, Command::SetFlagsMany { messages, change }
             if *messages == chosen && change.seen == Some(true))));
         cx.simulate_keystrokes("delete");
+        undo_time_passes(cx);
         assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(chosen)]);
         view.read_with(cx, |v, _| {
             assert_eq!(v.state.messages.len(), 27);
@@ -6492,20 +6570,6 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn delete_key_while_typing_does_not_delete_mail(cx: &mut TestAppContext) {
-        let (view, rec, cx) = open_with(cx, store_with_mail());
-        cx.simulate_keystrokes("down ctrl-n");
-        cx.run_until_parked();
-        cx.simulate_input("abc");
-        cx.simulate_keystrokes("left delete m");
-        assert!(moves_and_deletes(&rec).is_empty());
-        view.read_with(cx, |v, _| {
-            assert_eq!(v.state.messages.len(), 30);
-            assert!(!v.move_menu);
-        });
-    }
-
     fn search_text(view: &Entity<MailView>, cx: &mut VisualTestContext) -> String {
         view.read_with(cx, |v, cx| v.search.read(cx).text().to_string())
     }
@@ -6596,16 +6660,6 @@ mod tests {
             assert_eq!(v.state.search, None);
             assert_eq!(v.state.messages.len(), 30);
         });
-    }
-
-    #[gpui::test]
-    fn search_results_can_be_deleted(cx: &mut TestAppContext) {
-        let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
-        cx.simulate_keystrokes("ctrl-e");
-        cx.simulate_input("Subject 30");
-        cx.simulate_keystrokes("enter delete");
-        assert!(matches!(moves_and_deletes(&rec)[..], [Command::Delete(_)]));
-        view.read_with(cx, |v, _| assert!(v.state.messages.is_empty()));
     }
 
     const HTML_WITH_PICTURE: &str = "From: Shop <news@shop.example>\r\nSubject: Subject 30\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"R\"\r\n\r\n--R\r\nContent-Type: text/html\r\n\r\n<h1>Sale</h1><p>Mail <a href=\"mailto:help@shop.example\">us</a></p><img src=\"cid:logo@shop\" alt=\"Logo\"><blockquote>Old text</blockquote>\r\n--R\r\nContent-Type: image/png\r\nContent-ID: <logo@shop>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAAMElEQVR4nO3OsQ0AAAjDsJ7O5+UKFIYM3p1O+lnogEGDdMCgQTpg0CAdMGiQDhi8toT2yioiEGpUAAAAAElFTkSuQmCC\r\n--R--\r\n";
@@ -8056,6 +8110,7 @@ mod tests {
 
         rec.take();
         cx.simulate_keystrokes("delete");
+        undo_time_passes(cx);
         let deleted: Vec<Command> = moves_and_deletes(&rec);
         assert!(matches!(&deleted[..], [Command::Delete(ids)] if ids.len() == 3), "{deleted:?}");
         assert_eq!(row_subjects(&view, cx, 2), ["Subject 30", "Subject 29"]);
@@ -8160,75 +8215,6 @@ mod tests {
 
     fn fetches(rec: &crate::link::Recorder) -> Vec<Command> {
         rec.take().into_iter().filter(|c| matches!(c, Command::FetchImages { .. })).collect()
-    }
-
-    /// Review finding: web pictures loaded by themselves, which tells the sender the mail was opened.
-    #[gpui::test]
-    fn web_pictures_wait_for_a_click_and_a_sender_can_be_trusted(cx: &mut TestAppContext) {
-        let store = store_with_mail();
-        let (view, rec, cx) = open_with(cx, store.clone());
-        let (first, second) = view.read_with(cx, |v, _| (v.state.messages[0].id, v.state.messages[1].id));
-        store.save_body(first, RAW_WITH_WEB_PICTURE).unwrap();
-        store.save_body(second, RAW_WITH_WEB_PICTURE).unwrap();
-        let banner =
-            |id| vec![Command::FetchImages { message: id, urls: vec!["https://img.example.be/banner.png".into()] }];
-
-        let row = center(cx, "message-0");
-        cx.simulate_click(row, Modifiers::none());
-        assert!(fetches(&rec).is_empty(), "nothing is asked from the web");
-        assert!(cx.debug_bounds("pictures-bar").is_some());
-        let show = center(cx, "show-pictures");
-        cx.simulate_click(show, Modifiers::none());
-        assert_eq!(fetches(&rec), banner(first));
-        assert!(cx.debug_bounds("pictures-bar").is_none());
-
-        // The next mail of the same sender asks again, until the sender is trusted.
-        let row = center(cx, "message-1");
-        cx.simulate_click(row, Modifiers::none());
-        assert!(fetches(&rec).is_empty());
-        let always = center(cx, "always-show-pictures");
-        cx.simulate_click(always, Modifiers::none());
-        assert_eq!(fetches(&rec), banner(second));
-        assert!(cx.debug_bounds("pictures-bar").is_none());
-        assert!(store.pictures_allowed_from("anna@example.be").unwrap());
-
-        // Settings can forget the trusted senders again.
-        open_settings_dialog(&view, cx);
-        pick(cx, "pictures-forget");
-        assert!(cx.debug_bounds("pictures-forget").is_none());
-        assert_eq!(store.picture_sender_count().unwrap(), 0);
-    }
-
-    #[gpui::test]
-    fn the_setting_always_show_loads_web_pictures_without_asking_and_is_saved(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let file = SettingsFile(Some(dir.path().join("settings.json")));
-        let store = store_with_mail();
-        let (view, rec, cx) = open_with(cx, store.clone());
-        view.update(cx, |v, cx| v.use_settings(file.clone(), cx));
-        let first = view.read_with(cx, |v, _| v.state.messages[0].id);
-        store.save_body(first, RAW_WITH_WEB_PICTURE).unwrap();
-        let row = center(cx, "message-0");
-        cx.simulate_click(row, Modifiers::none());
-        assert!(fetches(&rec).is_empty());
-        assert!(cx.debug_bounds("pictures-forget").is_none(), "no trusted senders, nothing to forget");
-
-        // Choosing "Always show" loads the pictures of the open mail right away.
-        open_settings_dialog(&view, cx);
-        pick(cx, "pictures-always");
-        assert_eq!(fetches(&rec).len(), 1);
-        assert!(!file.load().ask_before_web_pictures);
-        cx.simulate_keystrokes("escape");
-        assert!(cx.debug_bounds("pictures-bar").is_none());
-
-        // The saved choice is used at the next start.
-        let again = MailState::new(store.clone());
-        assert!(again.ask_before_web_pictures, "a fresh state asks first");
-        view.update(cx, |v, cx| {
-            v.state.ask_before_web_pictures = true;
-            v.use_settings(file.clone(), cx);
-        });
-        view.read_with(cx, |v, _| assert!(!v.state.ask_before_web_pictures));
     }
 
     /// Review finding: an attachment could only be saved to Downloads and was opened at once.
@@ -8468,16 +8454,23 @@ mod tests {
     }
 
     mod actions;
+    mod autostart;
     mod calendar_address;
     mod columns;
     mod compose;
     mod compose_window;
+    mod delete;
     mod invite_sender;
     mod mail_file;
     mod notice_privacy;
     mod pdf;
+    mod quick_keys;
     mod safe_link;
+    mod sidebar;
+    mod snooze;
     mod templates;
+    mod unsubscribe;
     mod web;
+    mod web_pictures;
     mod window_place;
 }

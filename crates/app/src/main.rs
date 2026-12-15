@@ -7,6 +7,7 @@
 
 mod account_form;
 mod attachments;
+mod autostart;
 mod body_window;
 mod calendar_state;
 mod calendar_view;
@@ -35,6 +36,7 @@ mod selection;
 mod settings;
 mod settings_view;
 mod sidebar;
+mod snooze;
 mod state;
 mod textarea;
 mod theme;
@@ -42,6 +44,7 @@ mod view;
 mod window_place;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -64,9 +67,18 @@ use crate::settings::SettingsFile;
 use crate::view::{MailView, Quit, key_bindings};
 use crate::window_place::WindowPlace;
 
+/// Started by Windows at sign-in: the first window opens minimized and does not take the focus.
+/// Cleared once the user has typed the unlock password, because then they are here.
+static START_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+fn start_hidden() -> bool {
+    START_HIDDEN.load(Ordering::Relaxed)
+}
+
 fn main() -> Result<()> {
     rustle_webpane::load_system_dlls_only();
     let demo = std::env::args().any(|a| a == "--demo");
+    START_HIDDEN.store(!demo && autostart::started_in_background(), Ordering::Relaxed);
     let paths = AppPaths::resolve();
     let telemetry = rustle_telemetry::init(TelemetryOptions {
         log_dir: Some(paths.log_dir()),
@@ -92,7 +104,7 @@ fn main() -> Result<()> {
         cx.bind_keys(settings_view::key_bindings());
         cx.bind_keys(folder_dialog::key_bindings());
         cx.bind_keys(lock::key_bindings());
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Quit, cx| view::quit_from_anywhere(cx));
         theme::add_bundled_fonts(cx);
         notify::identify(cx);
 
@@ -103,7 +115,11 @@ fn main() -> Result<()> {
             }
             Start::Locked(mode) => open_unlock(mode, slot, paths, logs, cx),
         }
-        cx.activate(true);
+        if start_hidden() {
+            tracing::info!("started with Windows: the window waits minimized");
+        } else {
+            cx.activate(true);
+        }
     });
     drop(telemetry);
     Ok(())
@@ -149,6 +165,7 @@ fn placed_window_options(title: &str, w: f32, h: f32, place: Option<WindowPlace>
     WindowOptions {
         window_bounds: Some(bounds),
         display_id,
+        focus: !start_hidden(),
         titlebar: Some(TitlebarOptions { title: Some(title.to_string().into()), ..Default::default() }),
         ..Default::default()
     }
@@ -166,6 +183,7 @@ fn open_unlock(mode: UnlockMode, slot: Arc<dyn KeySlot>, paths: AppPaths, logs: 
             let UnlockEvent::Unlocked(key) = ev;
             match real_setup(&paths, key) {
                 Ok(ready) => {
+                    START_HIDDEN.store(false, Ordering::Relaxed);
                     let security = Security { slot: slot.clone(), key: key.clone() };
                     open_main(ready.0, ready.1, Some(security), false, &paths, logs.clone(), cx);
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -183,6 +201,9 @@ fn open_unlock(mode: UnlockMode, slot: Arc<dyn KeySlot>, paths: AppPaths, logs: 
         })
         .detach();
         window.focus(&view.read(cx).first_field(cx), cx);
+        if start_hidden() {
+            window.minimize_window();
+        }
         view
     })
     .detach_and_log_err(cx);
@@ -218,17 +239,24 @@ fn open_main(
             view.remember_window_place(window, cx);
             view
         });
+        if start_hidden() {
+            window.minimize_window();
+        }
         window.focus(&view.read(cx).focus_handle_clone(), cx);
         notify::open_on_click(window, &view, cx);
+        view::set_main_window(&view, cx);
         // The windows that show one mail close together with the main window.
         let main = view.downgrade();
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = main.update(cx, |view, cx| {
+            // Not while a web view is being made: then the window closes right after.
+            main.update(cx, |view, cx| {
                 view.save_layout_now();
+                // A delete that still waits for an undo goes to the server before the window is gone.
+                view.send_held_delete();
                 view.close_readers(cx);
-                view.close_popped_all(cx);
-            });
-            true
+                view.ready_to_close(cx)
+            })
+            .unwrap_or(true)
         });
         view
     })
