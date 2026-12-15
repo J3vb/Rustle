@@ -6,7 +6,7 @@ mod invite;
 mod recur;
 mod write;
 
-pub use ics::{Alarm, Attendee, EventTime, PartStat, Person, VEvent, parse};
+pub use ics::{Alarm, Attendee, EventTime, PartStat, Person, VEvent, name_and_value, parse, unfold_lines};
 pub use invite::{Answer, Invite, Method, read_invite, reply_ics};
 pub use recur::{DisplayZone, Occurrence, expand};
 pub use write::{EventFields, ReminderChoice, When, new_event_ics, update_event_ics};

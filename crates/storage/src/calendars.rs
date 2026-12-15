@@ -17,6 +17,10 @@ pub struct DavEndpoint {
     pub checked_at: i64,
 }
 
+/// `calendars.source` of a subscribed web calendar.
+const WEB: &str = "web";
+const COLUMNS: &str = "id, account_id, url, name, color, source";
+
 fn read_calendar(r: &rusqlite::Row) -> rusqlite::Result<Calendar> {
     Ok(Calendar {
         id: CalendarId(r.get(0)?),
@@ -24,6 +28,7 @@ fn read_calendar(r: &rusqlite::Row) -> rusqlite::Result<Calendar> {
         url: r.get(2)?,
         name: r.get(3)?,
         color: r.get(4)?,
+        web: r.get::<_, String>(5)? == WEB,
     })
 }
 
@@ -39,11 +44,12 @@ impl Store {
         let conn = self.conn();
         conn.execute(
             "INSERT INTO calendars (account_id, url, name, color) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (account_id, url) DO UPDATE SET name = excluded.name, color = excluded.color",
+             ON CONFLICT (account_id, url) DO UPDATE SET name = excluded.name, color = excluded.color
+             WHERE calendars.source = 'dav'",
             params![account.0, url, name, color],
         )?;
         let id = conn.query_row(
-            "SELECT id FROM calendars WHERE account_id = ?1 AND url = ?2",
+            "SELECT id FROM calendars WHERE account_id = ?1 AND url = ?2 AND source = 'dav'",
             params![account.0, url],
             |r| r.get(0),
         )?;
@@ -54,7 +60,7 @@ impl Store {
     #[instrument(skip(self, keep))]
     pub fn remove_calendars_except(&self, account: AccountId, keep: &[&str]) -> Result<usize> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT id, url FROM calendars WHERE account_id = ?1")?;
+        let mut stmt = conn.prepare("SELECT id, url FROM calendars WHERE account_id = ?1 AND source = 'dav'")?;
         let gone: Vec<i64> = stmt
             .query_map([account.0], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
             .filter_map(|r| r.ok())
@@ -72,9 +78,8 @@ impl Store {
 
     pub fn list_calendars(&self, account: AccountId) -> Result<Vec<Calendar>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, account_id, url, name, color FROM calendars WHERE account_id = ?1 ORDER BY name COLLATE NOCASE",
-        )?;
+        let mut stmt = conn
+            .prepare(&format!("SELECT {COLUMNS} FROM calendars WHERE account_id = ?1 ORDER BY name COLLATE NOCASE"))?;
         let rows = stmt.query_map([account.0], read_calendar)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -82,9 +87,8 @@ impl Store {
     /// Every calendar of every account, accounts in order.
     pub fn all_calendars(&self) -> Result<Vec<Calendar>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, account_id, url, name, color FROM calendars ORDER BY account_id, name COLLATE NOCASE",
-        )?;
+        let mut stmt =
+            conn.prepare(&format!("SELECT {COLUMNS} FROM calendars ORDER BY account_id, name COLLATE NOCASE"))?;
         let rows = stmt.query_map([], read_calendar)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -132,7 +136,7 @@ impl Store {
     pub fn calendar(&self, id: CalendarId) -> Result<Option<Calendar>> {
         let conn = self.conn();
         let cal = conn
-            .query_row("SELECT id, account_id, url, name, color FROM calendars WHERE id = ?1", [id.0], read_calendar)
+            .query_row(&format!("SELECT {COLUMNS} FROM calendars WHERE id = ?1"), [id.0], read_calendar)
             .optional()?;
         Ok(cal)
     }
@@ -164,6 +168,62 @@ impl Store {
         let mut stmt = conn.prepare("SELECT ics FROM calendar_objects WHERE calendar_id = ?1 ORDER BY id")?;
         let rows = stmt.query_map([id.0], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// Add a web calendar (an `.ics` link) to the account. Fails when the
+    /// account already has a calendar at that address.
+    pub fn add_web_calendar(&self, account: AccountId, url: &str, name: &str) -> Result<CalendarId> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO calendars (account_id, url, name, source) VALUES (?1, ?2, ?3, 'web')",
+            params![account.0, url, name],
+        )?;
+        Ok(CalendarId(conn.last_insert_rowid()))
+    }
+
+    /// The account's web calendars, with when each was last downloaded.
+    pub fn web_calendars(&self, account: AccountId) -> Result<Vec<(Calendar, Option<i64>)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COLUMNS}, ctag FROM calendars WHERE account_id = ?1 AND source = 'web' ORDER BY id"
+        ))?;
+        let rows = stmt
+            .query_map([account.0], |r| {
+                let fetched: Option<String> = r.get(6)?;
+                Ok((read_calendar(r)?, fetched.and_then(|t| t.parse().ok())))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Put the whole downloaded feed in place of the old one.
+    pub fn replace_web_calendar(&self, id: CalendarId, ics: &str, fetched_at: i64) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let url: String =
+            tx.query_row("SELECT url FROM calendars WHERE id = ?1 AND source = 'web'", [id.0], |r| r.get(0))?;
+        tx.execute("DELETE FROM calendar_objects WHERE calendar_id = ?1", [id.0])?;
+        tx.execute(
+            "INSERT INTO calendar_objects (calendar_id, url, etag, ics) VALUES (?1, ?2, '', ?3)",
+            params![id.0, url, ics],
+        )?;
+        tx.execute("UPDATE calendars SET ctag = ?2 WHERE id = ?1", params![id.0, fetched_at.to_string()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Mark a web calendar as looked at, without new content (download failed).
+    pub fn web_calendar_tried(&self, id: CalendarId, at: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE calendars SET ctag = ?2 WHERE id = ?1 AND source = 'web'",
+            params![id.0, at.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Remove a web calendar and its events. Calendars from a server are not touched.
+    pub fn remove_web_calendar(&self, id: CalendarId) -> Result<bool> {
+        Ok(self.conn().execute("DELETE FROM calendars WHERE id = ?1 AND source = 'web'", [id.0])? > 0)
     }
 
     pub fn dav_endpoint(&self, account: AccountId, kind: &str) -> Result<Option<DavEndpoint>> {

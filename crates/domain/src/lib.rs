@@ -77,6 +77,8 @@ pub struct Calendar {
     pub name: String,
     /// Like `#3A87AD` or `#3A87ADFF`, if the server has one.
     pub color: Option<String>,
+    /// A web calendar the user subscribed to (an `.ics` link): read-only.
+    pub web: bool,
 }
 
 impl fmt::Display for AccountId {
