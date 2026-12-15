@@ -247,6 +247,19 @@ fn a_mail_window_the_lock_missed_closes_itself(cx: &mut TestAppContext) {
     cx.executor().advance_clock(CHECK_EVERY);
     cx.run_until_parked();
     assert_eq!(cx.windows().len(), 1, "the one-mail window closed itself");
+
+    // A window that opens after the lock closes at once, without waiting for a check.
+    let main = view.downgrade();
+    let (store, engine, logs, settings) = view
+        .read_with(cx, |v, _| (v.state.store().clone(), v.engine.commands_only(), v.logs.clone(), v.settings.clone()));
+    cx.update(|_, cx| {
+        cx.open_window(Default::default(), move |_, cx| {
+            cx.new(|cx| MailView::reader(store, engine, logs, first, settings, main, cx))
+        })
+        .detach();
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1, "closed before the next check");
 }
 
 /// Review finding: a reply being sent from a one-mail window did not hold the lock back.

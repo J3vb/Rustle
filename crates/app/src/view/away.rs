@@ -105,8 +105,14 @@ impl MailView {
     /// that was still opening when the lock came is not in the main window's list to close.
     pub(super) fn follow_main_lock(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
+            // The first look comes right after the window is made: one that opened just after
+            // the lock closes before it shows the mail.
+            let mut first = true;
             loop {
-                cx.background_executor().timer(CHECK_EVERY).await;
+                if !first {
+                    cx.background_executor().timer(CHECK_EVERY).await;
+                }
+                first = false;
                 let Ok(close) = this.update(cx, |view, cx| {
                     view.main.as_ref().is_some_and(|main| main.upgrade().is_none_or(|m| m.read(cx).away.away.locking))
                 }) else {
