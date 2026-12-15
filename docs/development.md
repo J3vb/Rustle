@@ -32,3 +32,23 @@ cargo test -p rustle-engine --test greenmail -- --ignored
 ```
 
 See [architecture.md](architecture.md) for how the pieces fit.
+
+## File size and code layout
+
+`cargo test` also checks the repository itself (`crates/repo-rules`):
+
+- **A Rust file has at most 1000 lines**, tests and comments included. Aim for 200 to 600 in new files.
+- Files that were bigger when the rule came in are listed in `crates/repo-rules/oversized.txt` with the most lines each may have. They may shrink freely. A PR that splits one lowers its number, and removes the line once the file is under the limit. Never raise a number: move code out instead.
+- **Every `.rs` file starts with a `//!` line** that says what it is for.
+
+Where code goes when a file gets big:
+
+| Kind | Where |
+|---|---|
+| Short unit tests (under about 150 lines) | `mod tests` at the bottom of the file |
+| Longer unit tests | `foo.rs` says `#[cfg(test)] mod tests;`, the tests go in `foo/tests.rs` |
+| Unit tests on many topics | `foo/tests.rs` keeps the shared helpers, topics go in `foo/tests/<topic>.rs` (like `view/tests/web.rs`) |
+| Integration tests past the limit | `tests/<suite>/main.rs` plus topic files next to it: still one test binary |
+| Parts of a big module | `foo.rs` plus `foo/<part>.rs`. Never `mod.rs` |
+
+A split moves code and changes nothing else, so the review only has to check that nothing changed.

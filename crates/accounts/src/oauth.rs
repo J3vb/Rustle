@@ -194,11 +194,22 @@ const MS_GRAPH_SCOPES: &[&str] = &[
     "offline_access",
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TokenSet {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at: Option<Instant>,
+}
+
+/// Never shows the tokens, so a `?tokens` in a log line cannot leak them.
+impl std::fmt::Debug for TokenSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenSet")
+            .field("access_token", &"[hidden]")
+            .field("refresh_token", &self.refresh_token.as_ref().map(|_| "[hidden]"))
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 impl TokenSet {
@@ -414,6 +425,16 @@ pub fn xoauth2_string(user: &str, access_token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Security review: TokenSet printed both tokens with `{:?}`.
+    #[test]
+    fn tokens_never_show_in_debug_output() {
+        let secret = format!("tok{}", std::process::id());
+        let t = TokenSet { access_token: secret.clone(), refresh_token: Some(secret.clone()), expires_at: None };
+        let shown = format!("{t:?}");
+        assert!(!shown.contains(&secret), "{shown}");
+        assert!(shown.contains("[hidden]"));
+    }
 
     #[test]
     fn parses_good_redirect() {

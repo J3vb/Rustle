@@ -141,6 +141,8 @@ impl MailView {
             || self.compose.is_some()
             || self.show_drafts
             || self.show_outbox
+            || self.keys_open
+            || self.notices_open
             || self.screen != Screen::Mail
             || self.state.selected().map(|m| m.id) != Some(id)
     }
@@ -178,7 +180,7 @@ impl MailView {
         };
         let shown = {
             let mut pane = pane.borrow_mut();
-            pane.set_zoom(f64::from(self.text_scale()));
+            pane.set_zoom(f64::from(self.text_scale() * self.zoom.factor()));
             let shown = pane.show(&page);
             if shown.is_err() || self.page_is_covered(id) {
                 pane.hide();

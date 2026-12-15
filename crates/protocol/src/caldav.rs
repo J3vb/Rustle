@@ -132,7 +132,7 @@ impl DavClient {
                 continue;
             }
             if status == StatusCode::FORBIDDEN {
-                let body = resp.text().await.unwrap_or_default();
+                let body = crate::answer::error_text(resp).await;
                 return Err(crate::forbidden("calendar server", &body));
             }
             if status == StatusCode::UNAUTHORIZED {
@@ -141,7 +141,7 @@ impl DavClient {
             if !status.is_success() {
                 return Err(ProtocolError::HttpStatus(status.as_u16()));
             }
-            let text = resp.text().await.map_err(|e| ProtocolError::Http(e.without_url().to_string()))?;
+            let text = crate::answer::text_up_to(resp, crate::answer::MAX_ANSWER).await?;
             return Ok((url, text));
         }
         Err(ProtocolError::Http("too many redirects".into()))

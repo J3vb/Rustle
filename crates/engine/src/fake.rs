@@ -14,8 +14,9 @@ use rustle_protocol::{RemoteFolder, RemoteFolderStatus};
 use crate::EngineError;
 use crate::backend::{MailBackend, MailSession};
 use crate::calendar::DavSession;
-use rustle_protocol::caldav::{DavObject, RemoteCalendar};
 use rustle_protocol::contacts::RemoteContact;
+
+mod dav;
 
 #[derive(Debug, Clone)]
 struct FakeFolder {
@@ -313,6 +314,14 @@ impl FakeBackend {
             },
         );
         uid
+    }
+
+    /// Make the server claim another size for a message (as RFC822.SIZE).
+    pub fn set_size(&self, path: &str, uid: u32, size: u32) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(m) = st.folders.get_mut(path).and_then(|f| f.messages.get_mut(&uid)) {
+            m.size = size;
+        }
     }
 
     pub fn set_flags(&self, path: &str, uid: u32, flags: Flags) {
@@ -684,130 +693,6 @@ impl FakeSession {
         let path = self.selected.as_ref().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
         let folder = st.folders.get(path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
         Ok(f(folder))
-    }
-}
-
-impl FakeBackend {
-    fn dav_state<T>(&self, f: impl FnOnce(&mut FakeDav) -> Result<T, EngineError>) -> Result<T, EngineError> {
-        let mut st = self.state.lock().unwrap();
-        if st.dav.reject {
-            return Err(EngineError::Auth("fake calendar server said 403".into()));
-        }
-        f(&mut st.dav)
-    }
-}
-
-#[async_trait]
-impl DavSession for FakeBackend {
-    async fn find_calendar_home(&self, start: &str) -> Result<Option<String>, EngineError> {
-        self.dav_state(|d| {
-            d.starts.push(start.into());
-            Ok(d.home.clone())
-        })
-    }
-
-    async fn list_calendars(&self, _home: &str) -> Result<Vec<RemoteCalendar>, EngineError> {
-        self.dav_state(|d| {
-            Ok(d.calendars
-                .iter()
-                .map(|(url, c)| RemoteCalendar {
-                    url: url.clone(),
-                    name: c.name.clone(),
-                    color: None,
-                    ctag: Some(c.ctag.to_string()),
-                })
-                .collect())
-        })
-    }
-
-    async fn list_events(&self, calendar: &str) -> Result<Vec<DavObject>, EngineError> {
-        self.dav_state(|d| {
-            d.lists += 1;
-            if d.broken.contains(calendar) {
-                return Err(EngineError::Server("500 broken calendar".into()));
-            }
-            let cal = d.calendars.get(calendar).ok_or_else(|| EngineError::Server("404".into()))?;
-            Ok(cal
-                .events
-                .iter()
-                .map(|(url, (etag, _))| DavObject { url: url.clone(), etag: etag.clone(), ics: None })
-                .collect())
-        })
-    }
-
-    async fn fetch_events(&self, calendar: &str, urls: &[String]) -> Result<Vec<DavObject>, EngineError> {
-        self.dav_state(|d| {
-            let cal = d.calendars.get(calendar).cloned().ok_or_else(|| EngineError::Server("404".into()))?;
-            let out: Vec<DavObject> = urls
-                .iter()
-                .filter_map(|u| {
-                    cal.events.get(u).map(|(etag, ics)| DavObject {
-                        url: u.clone(),
-                        etag: etag.clone(),
-                        ics: Some(ics.clone()),
-                    })
-                })
-                .collect();
-            d.fetched += out.len() as u32;
-            Ok(out)
-        })
-    }
-
-    async fn save_event(
-        &self,
-        calendar: &str,
-        existing: Option<&DavObject>,
-        fields: &rustle_calendar::EventFields,
-        change_times: bool,
-    ) -> Result<DavObject, EngineError> {
-        self.dav_state(|d| {
-            if d.fail_writes {
-                return Err(EngineError::Server("fake calendar server said 500".into()));
-            }
-            let now = chrono::Utc::now();
-            let cal = d.calendars.get_mut(calendar).ok_or_else(|| EngineError::Server("404".into()))?;
-            let (url, ics) = match existing {
-                Some(old) => {
-                    let current = cal.events.get(&old.url).map(|(etag, _)| etag);
-                    if current != Some(&old.etag) {
-                        return Err(EngineError::Server("this event was changed somewhere else".into()));
-                    }
-                    let ics = rustle_calendar::update_event_ics(
-                        old.ics.as_deref().unwrap_or_default(),
-                        fields,
-                        change_times,
-                        now,
-                    );
-                    (old.url.clone(), ics)
-                }
-                None => {
-                    let uid = crate::calendar::new_uid();
-                    (crate::calendar::event_url(calendar, &uid), rustle_calendar::new_event_ics(&uid, fields, now))
-                }
-            };
-            d.next_etag += 1;
-            d.writes += 1;
-            let etag = format!("\"{}\"", d.next_etag);
-            let cal = d.calendars.get_mut(calendar).expect("checked above");
-            cal.ctag += 1;
-            cal.events.insert(url.clone(), (etag.clone(), ics.clone()));
-            Ok(DavObject { url, etag, ics: Some(ics) })
-        })
-    }
-
-    async fn remove_event(&self, url: &str, _etag: &str) -> Result<(), EngineError> {
-        self.dav_state(|d| {
-            if d.fail_writes {
-                return Err(EngineError::Server("fake calendar server said 500".into()));
-            }
-            d.writes += 1;
-            for cal in d.calendars.values_mut() {
-                if cal.events.remove(url).is_some() {
-                    cal.ctag += 1;
-                }
-            }
-            Ok(())
-        })
     }
 }
 
@@ -1199,29 +1084,3 @@ h1{margin:0;color:#b4552d} th{text-align:left;border-bottom:2px solid #b4552d;pa
 <tr><td><b>Both together</b></td><td class=\"price\"><b>&euro;8.00</b></td></tr></table>\
 <p style=\"margin-top:20px\"><a class=\"button\" href=\"https://example.com\">Visit the shop</a></p>\
 </td></tr></table></td></tr></table></body></html>\r\n";
-
-#[async_trait]
-impl crate::contacts::ContactSession for FakeBackend {
-    async fn find_home(&self, _start: &str) -> Result<Option<String>, EngineError> {
-        let st = self.state.lock().unwrap();
-        if st.contacts.reject {
-            return Err(EngineError::Auth("fake address book said 403".into()));
-        }
-        Ok(st.contacts.home.clone())
-    }
-
-    async fn contact_versions(&self, _home: &str) -> Result<Vec<(String, String)>, EngineError> {
-        let st = self.state.lock().unwrap();
-        if st.contacts.reject {
-            return Err(EngineError::Auth("fake address book said 403".into()));
-        }
-        Ok(st.contacts.cards.values().map(|c| (c.source.clone(), c.etag.clone())).collect())
-    }
-
-    async fn fetch_contacts(&self, sources: &[String]) -> Result<Vec<RemoteContact>, EngineError> {
-        let mut st = self.state.lock().unwrap();
-        let out: Vec<RemoteContact> = sources.iter().filter_map(|s| st.contacts.cards.get(s).cloned()).collect();
-        st.contacts.fetched += out.len() as u32;
-        Ok(out)
-    }
-}
