@@ -155,6 +155,8 @@ impl MailView {
     /// One whose web view is being made at this moment stays on the list: it closes by itself
     /// right after and then says so ([`Self::a_reader_closed`]).
     pub fn close_readers(&mut self, cx: &mut Context<Self>) {
+        // Messages being written in windows of their own are kept as drafts and close too.
+        self.close_popped_all(cx);
         self.readers.retain(|(_, w)| {
             let waits = w.update(cx, |reader, window, cx| {
                 reader.keep_draft(cx);
