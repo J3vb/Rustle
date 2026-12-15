@@ -267,12 +267,15 @@ The settings are on one page, in five groups: **Reading**, **Mail**, **Calendar*
 - **Mail colours**: **Dark** turns the original look of a mail dark too, so a white mail does not light up your screen. Pictures keep their own colours. Off by default; with the light colours it does nothing.
 - **Pictures from the web**: ask first (the standard) or always show. **Forget trusted senders** empties the list of senders you chose "Always show" for.
 - **Unlock password**: set, change or remove the password Rustle asks for at start (see below).
+- **Lock when away** (only with an unlock password): after how long without keyboard or mouse Rustle locks itself, whether it also locks when Windows locks or the PC sleeps, and **Lock now**.
 
 ## Your mail on this PC is encrypted
 
 Everything Rustle keeps on your PC (mail, pictures, attachments, the search index, drafts and the outbox) is in one encrypted file. Its key is kept in Windows Credential Manager. A stolen laptop or a copied Rustle folder shows nothing readable. An older Rustle's unencrypted file is converted on the first start, then overwritten and deleted.
 
 Without an unlock password, anyone who can sign in to your Windows account can open Rustle. With one (Settings → **Unlock password**), Rustle asks for it every time it starts. Pick at least 8 characters; a short sentence works well. There is no way to get a forgotten password back: **Start fresh** on the unlock screen keeps the old file aside and downloads your mail again, but drafts and unsent mail that were only on this PC are lost.
+
+With an unlock password, Rustle also locks itself when you are away: after 15 minutes without keyboard or mouse, and when Windows locks or the PC goes to sleep (change both in Settings → **Lock when away**). A mail you were writing is kept as a draft. While Rustle is locked no new mail comes in and calendar reminders do not show; type the password to go on. Forgot it? Close Rustle and open it again: the start screen has **Start fresh**.
 
 What it does not stop: a program spying on you while Rustle is open and unlocked. More in [SECURITY.md](../SECURITY.md).
 
