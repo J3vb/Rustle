@@ -148,6 +148,16 @@ pub trait WebPane {
     fn set_zoom(&mut self, factor: f64);
 }
 
+/// Let Windows load DLLs only from System32, never from the folder rustle.exe runs
+/// in or the current folder. rustle.exe often runs from Downloads, where a mail
+/// attachment named like a system DLL could otherwise be loaded. Call it first
+/// thing in `main`. Lives here because the WebView2 test checks the web view
+/// still works with it. Does nothing on other systems.
+pub fn load_system_dlls_only() {
+    #[cfg(windows)]
+    windows::load_system_dlls_only();
+}
+
 /// Make the system's web view as a child of `window`. Links the user clicks arrive on
 /// `links`; the web view itself never follows one. `data_dir` is where the web view
 /// keeps its own files.
