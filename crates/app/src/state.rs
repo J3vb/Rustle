@@ -1652,6 +1652,9 @@ impl MailState {
                     .folder(m.folder_id)
                     .is_some_and(|f| matches!(f.role, Some(FolderRole::Trash | FolderRole::Junk))) =>
             {
+                if self.all_inboxes {
+                    self.end_search_on_all_inboxes();
+                }
                 self.status = Status::Ok("That mail was moved or deleted".into());
                 return false;
             }
@@ -1697,6 +1700,10 @@ impl MailState {
         // Older mail of the folder (or too far down in All inboxes): look a few pages further.
         if self.find_row(message, true) {
             return true;
+        }
+        if !from_all_inboxes {
+            // Most likely moved to a folder this window does not know yet.
+            self.status = Status::Ok("That mail was moved or deleted".into());
         }
         if from_all_inboxes {
             self.status =
