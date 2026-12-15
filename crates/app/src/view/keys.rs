@@ -47,6 +47,7 @@ pub(super) const WHAT_KEYS_DO: &[(&str, &str)] = &[
     ("NextPage", "big PDF page: the next page"),
     ("ClosePage", "big PDF page: close it"),
     ("FocusSearch", "search all mail"),
+    ("FocusQuickFilter", "filter the open folder (quick filter)"),
     ("ClearSearch", "clear the search"),
     ("SearchToList", "go from the search box to the results"),
     ("ShowMail", "Mail screen"),
