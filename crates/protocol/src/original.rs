@@ -119,12 +119,27 @@ pub fn safe_page(html: &str) -> (String, Vec<String>) {
     (format!("<!DOCTYPE html>{page}"), pictures)
 }
 
+// What `DARK_STYLE` turns back to its own colours.
+macro_rules! turned_back {
+    () => {
+        "img,video,picture,canvas,svg image,[background],[style*=\"background-image\"],\
+[style*=\"background:url\"],[style*=\"background: url\"]"
+    };
+}
+
 /// Turns the whole page around (white becomes near black, dark text light) with the hue kept, and
-/// pictures are turned back so photos and logos look as they should.
-const DARK_STYLE: &str = "<style id=\"rustle-dark\">html{filter:invert(1) hue-rotate(180deg)!important;\
-background:#fff!important}img,video,picture,canvas,svg image,[background],\
-[style*=\"background-image\"],[style*=\"background:url\"],[style*=\"background: url\"]\
-{filter:invert(1) hue-rotate(180deg)!important}</style>";
+/// pictures are turned back so photos and logos look as they should. A picture inside something that was
+/// already turned back (a cell with a background, a `<picture>`) is left as it is,
+/// or it would be turned twice and end up inverted.
+const DARK_STYLE: &str = concat!(
+    "<style id=\"rustle-dark\">html{filter:invert(1) hue-rotate(180deg)!important;background:#fff!important}",
+    turned_back!(),
+    "{filter:invert(1) hue-rotate(180deg)!important}:is(",
+    turned_back!(),
+    ") :is(",
+    turned_back!(),
+    "){filter:none!important}</style>"
+);
 
 /// The same safe page with dark colours, for the "Dark mail" setting. Only adds a style:
 /// the page stays as safe as [`safe_page`] made it.
@@ -413,5 +428,7 @@ mod tests {
         assert!(ours < dark.find("/*").unwrap(), "the mail's text cannot come before it");
         assert!(dark.ends_with("<body>Hi</body></html>"), "{dark}");
         assert_eq!(dark.replace(DARK_STYLE, ""), page, "nothing else changes");
+        // Review: a picture in a cell with a background was turned back twice.
+        assert!(DARK_STYLE.contains(") :is(img,video,picture,") && DARK_STYLE.contains("){filter:none!important}"));
     }
 }
