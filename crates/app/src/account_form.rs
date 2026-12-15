@@ -7,7 +7,7 @@ use gpui::{
 };
 use rustle_accounts::preset;
 use rustle_accounts::presets::guess_provider;
-use rustle_domain::{AccountConfig, AccountId, AuthKind, Provider, Secret, Security, ServerConfig};
+use rustle_domain::{AccountConfig, AccountId, AuthKind, Provider, Secret};
 use rustle_engine::Command;
 
 use crate::input::{Changed, TextInput};
@@ -15,10 +15,13 @@ use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
 mod aliases;
+mod existing;
 mod parts;
+mod servers;
 
 pub(crate) use parts::button;
 use parts::{label, link, server_row, steps, tab};
+use servers::custom_servers;
 
 actions!(account_form, [FocusNext, FocusPrev, Submit, Cancel]);
 
@@ -85,13 +88,6 @@ pub fn kind_for(email: &str) -> Kind {
     }
 }
 
-fn parse_port(text: &str, what: &str) -> Result<u16, String> {
-    match text.trim().parse::<u16>() {
-        Ok(p) if p > 0 => Ok(p),
-        _ => Err(format!("{what} port must be a number like 993.")),
-    }
-}
-
 /// Turn the form into an account config, or say what to fix.
 pub fn build_config(kind: Kind, v: &Values) -> Result<AccountConfig, String> {
     let email = v.email.trim();
@@ -114,22 +110,10 @@ pub fn build_config(kind: Kind, v: &Values) -> Result<AccountConfig, String> {
                 c
             }
             None => {
-                let imap_port = parse_port(&v.imap_port, "IMAP")?;
-                let smtp_port = parse_port(&v.smtp_port, "SMTP")?;
-                let imap_security = match imap_port {
-                    993 => Security::Tls,
-                    143 => return Err("Rustle needs IMAP over SSL. Use port 993.".into()),
-                    _ => Security::Tls,
-                };
-                let smtp_security = match smtp_port {
-                    465 => Security::Tls,
-                    _ => Security::StartTls,
-                };
+                let (imap, smtp) = custom_servers(v)?;
                 let mut c = preset(Provider::Custom, email, &name);
-                c.imap =
-                    ServerConfig { host: v.imap_host.trim().to_string(), port: imap_port, security: imap_security };
-                c.smtp =
-                    ServerConfig { host: v.smtp_host.trim().to_string(), port: smtp_port, security: smtp_security };
+                c.imap = imap;
+                c.smtp = smtp;
                 c
             }
         },
@@ -161,6 +145,11 @@ pub enum FormEvent {
     SaveSignature {
         account: AccountId,
         text: String,
+    },
+    /// Keep this as the name in front of the account's address.
+    SaveName {
+        account: AccountId,
+        name: String,
     },
     /// Keep these as the other addresses the account sends as.
     SaveAliases {
@@ -217,6 +206,9 @@ pub struct AccountForm {
     confirm_remove: bool,
     /// Server fields the user edited; those are no longer filled in automatically.
     servers_touched: bool,
+    /// The account as it is stored, for an existing one: what the fields started with.
+    current: Option<AccountConfig>,
+    pub name_saved: bool,
     suggested: (String, String),
     focus: FocusHandle,
     _subs: Vec<Subscription>,
@@ -301,6 +293,8 @@ impl AccountForm {
             app_password: false,
             confirm_remove: false,
             servers_touched: false,
+            current: None,
+            name_saved: false,
             suggested: Default::default(),
             focus: cx.focus_handle(),
             _subs: subs,
@@ -505,7 +499,16 @@ impl AccountForm {
                 if password.as_ref().is_some_and(|p| p.expose().is_empty()) {
                     return self.set_error("Enter your password.".into(), cx);
                 }
-                Command::SignIn { account: *account, password }
+                // Changed servers are tried with this sign-in and only kept when it works.
+                let servers = match self.current.as_ref().filter(|_| self.servers_editable()) {
+                    Some(cur) => match custom_servers(&v) {
+                        Ok(new) if (&new.0, &new.1) != (&cur.imap, &cur.smtp) => Some(new),
+                        Ok(_) => None,
+                        Err(e) => return self.set_error(e, cx),
+                    },
+                    None => None,
+                };
+                Command::SignIn { account: *account, password, servers }
             }
         };
         self.busy = true;
@@ -758,6 +761,7 @@ impl Render for AccountForm {
                 if *auth == AuthKind::Password {
                     body = body.child(label("Password", self.password.clone()));
                 }
+                body = self.render_name_and_servers(body, cx);
                 body = body
                     .child(label(
                         "Signature: put under every new message, reply and forward from this account",
