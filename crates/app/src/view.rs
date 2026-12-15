@@ -4705,7 +4705,8 @@ mod tests {
     #[gpui::test]
     fn new_event_from_the_day_pane(cx: &mut TestAppContext) {
         let (view, rec, cx) = open_calendar(cx);
-        select_day(&view, cx, 15);
+        // A day in the past: today itself would start at the next full hour.
+        select_day(&view, cx, 14);
         {
             let at = center(cx, "new-event");
             cx.simulate_click(at, Modifiers::none());
@@ -4717,7 +4718,7 @@ mod tests {
         cx.simulate_input(" ");
         cx.simulate_keystrokes("enter");
         let calendar = view.read_with(cx, |v, cx| v.calendar.read(cx).state.selected);
-        assert_eq!(calendar, chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(), "typing moved nothing");
+        assert_eq!(calendar, chrono::NaiveDate::from_ymd_opt(2026, 12, 14).unwrap(), "typing moved nothing");
         let home = view.read_with(cx, |v, cx| v.calendar.read(cx).state.calendars[0].id);
         match &rec.take()[..] {
             [Command::SaveEvent(d)] => {
@@ -4726,7 +4727,7 @@ mod tests {
                 assert_eq!(d.url, None);
                 assert!(d.change_times);
                 assert_eq!(d.fields.reminder, rustle_calendar::ReminderChoice::Off, "none chosen, none asked");
-                let nine = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap().and_hms_opt(9, 0, 0).unwrap();
+                let nine = chrono::NaiveDate::from_ymd_opt(2026, 12, 14).unwrap().and_hms_opt(9, 0, 0).unwrap();
                 let start = rustle_calendar::DisplayZone::Local.to_utc(nine).unwrap();
                 assert_eq!(
                     d.fields.when,
