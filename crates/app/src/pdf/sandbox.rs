@@ -1,6 +1,8 @@
 //! Windows locks for the PDF helper: a job object (memory cap, no child processes,
 //! no clipboard or desktop, killed with Rustle) and low integrity, so the helper
-//! cannot write to the user's files or send input to other windows.
+//! cannot write to the user's files or send input to other windows. It can still
+//! read what the user can read and open network connections; the helper has no
+//! code that does either, and the mail database is encrypted.
 
 use std::os::windows::io::AsRawHandle;
 use std::process::Child;

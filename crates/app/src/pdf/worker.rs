@@ -5,7 +5,8 @@
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use tracing::{debug, info_span, warn};
@@ -29,12 +30,17 @@ pub fn run_worker() -> i32 {
     let sandboxed = drop_rights();
     let mut input = Vec::new();
     let read = std::io::stdin().lock().take((MAX_BYTES + 5) as u64).read_to_end(&mut input);
-    let result = match read {
-        Ok(_) => wire::decode_request(input).and_then(|(width, data)| {
-            std::panic::catch_unwind(|| render_preview(data, width))
-                .unwrap_or_else(|_| Err("the PDF reader gave up on this file".into()))
-        }),
-        Err(e) => Err(format!("could not read the request: {e}")),
+    let result = if cfg!(windows) && !sandboxed {
+        // Never read an untrusted PDF with the user's full rights.
+        Err("could not lock down the PDF reader".into())
+    } else {
+        match read {
+            Ok(_) => wire::decode_request(input).and_then(|(width, data)| {
+                std::panic::catch_unwind(|| render_preview(data, width))
+                    .unwrap_or_else(|_| Err("the PDF reader gave up on this file".into()))
+            }),
+            Err(e) => Err(format!("could not read the request: {e}")),
+        }
     };
     let reply = wire::encode_reply(sandboxed, &result);
     let mut out = std::io::stdout().lock();
@@ -63,6 +69,8 @@ pub enum RunError {
     TooSlow,
     TooMuch,
     Crashed,
+    /// Nobody wants the preview any more (the mail was closed).
+    Cancelled,
 }
 
 impl std::fmt::Display for RunError {
@@ -72,24 +80,29 @@ impl std::fmt::Display for RunError {
             RunError::TooSlow => write!(f, "the PDF took too long to draw"),
             RunError::TooMuch => write!(f, "the PDF made the preview too big"),
             RunError::Crashed => write!(f, "the PDF made the preview stop"),
+            RunError::Cancelled => write!(f, "the preview was no longer needed"),
         }
     }
 }
 
-/// Draw a PDF in a helper process: Rustle's own exe with [`WORKER_ARG`].
-pub fn preview_isolated(data: Vec<u8>, width: f32) -> Result<PdfPreview, String> {
+/// Draw a PDF in a helper process: Rustle's own exe with [`WORKER_ARG`]. Blocks;
+/// call it from a thread of its own. Setting `cancel` stops the wait and the helper.
+pub fn preview_isolated(data: Vec<u8>, width: f32, cancel: &AtomicBool) -> Result<PdfPreview, String> {
     let _span = info_span!("pdf_helper", bytes = data.len()).entered();
     let exe = std::env::current_exe().map_err(|e| format!("could not find Rustle itself ({e})"))?;
     let mut cmd = Command::new(exe);
     cmd.arg(WORKER_ARG);
-    let _turn = Gate::enter();
-    let out = run(cmd, wire::encode_request(width, &data), TIME_LIMIT, MAX_REPLY).map_err(|e| {
-        warn!(error = %e, "PDF helper failed");
+    let Some(_turn) = Gate::enter(cancel) else { return Err(RunError::Cancelled.to_string()) };
+    let out = run(cmd, wire::encode_request(width, &data), TIME_LIMIT, MAX_REPLY, cancel).map_err(|e| {
+        if e != RunError::Cancelled {
+            warn!(error = %e, "PDF helper failed");
+        }
         e.to_string()
     })?;
     let reply = wire::decode_reply(&out)?;
-    if !reply.sandboxed && cfg!(windows) {
-        warn!("the PDF helper could not lower its rights");
+    if cfg!(windows) && !reply.sandboxed {
+        warn!("the PDF helper could not lower its rights; preview refused");
+        return Err("could not lock down the PDF reader".into());
     }
     debug!(sandboxed = reply.sandboxed, "PDF helper answered");
     reply.result
@@ -97,7 +110,13 @@ pub fn preview_isolated(data: Vec<u8>, width: f32) -> Result<PdfPreview, String>
 
 /// Run a helper: give it `input`, wait at most `limit`, read at most `max_out` bytes.
 /// The helper is stopped on every way out.
-pub fn run(mut cmd: Command, input: Vec<u8>, limit: Duration, max_out: usize) -> Result<Vec<u8>, RunError> {
+pub fn run(
+    mut cmd: Command,
+    input: Vec<u8>,
+    limit: Duration,
+    max_out: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, RunError> {
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     {
@@ -116,16 +135,29 @@ pub fn run(mut cmd: Command, input: Vec<u8>, limit: Duration, max_out: usize) ->
         let _ = stdin.write_all(&input);
     });
     let mut stdout = child.0.stdout.take().expect("piped");
-    let reader = std::thread::spawn(move || {
+    let mut reader = Some(std::thread::spawn(move || {
         let mut out = Vec::new();
         let _ = (&mut stdout).take(max_out as u64 + 1).read_to_end(&mut out);
         out
-    });
+    }));
+    let mut out = None;
 
     let deadline = Instant::now() + limit;
     let status = loop {
+        if reader.as_ref().is_some_and(|r| r.is_finished()) {
+            let got = reader.take().expect("checked").join().unwrap_or_default();
+            if got.len() > max_out {
+                child.stop();
+                return Err(RunError::TooMuch);
+            }
+            out = Some(got);
+        }
         match child.0.try_wait() {
             Ok(Some(status)) => break status,
+            Ok(None) if cancel.load(Ordering::Relaxed) => {
+                child.stop();
+                return Err(RunError::Cancelled);
+            }
             Ok(None) if Instant::now() >= deadline => {
                 child.stop();
                 return Err(RunError::TooSlow);
@@ -137,7 +169,11 @@ pub fn run(mut cmd: Command, input: Vec<u8>, limit: Duration, max_out: usize) ->
             }
         }
     };
-    let out = reader.join().unwrap_or_default();
+    let out = match (out, reader) {
+        (Some(out), _) => out,
+        (None, Some(reader)) => reader.join().unwrap_or_default(),
+        (None, None) => Vec::new(),
+    };
     let _ = writer.join();
     if out.len() > max_out {
         return Err(RunError::TooMuch);
@@ -173,13 +209,20 @@ static RUNNING: Mutex<usize> = Mutex::new(0);
 static FREED: Condvar = Condvar::new();
 
 impl Gate {
-    fn enter() -> Gate {
+    /// Wait for a turn. None when `cancel` is set while waiting.
+    fn enter(cancel: &AtomicBool) -> Option<Gate> {
         let mut n = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         while *n >= AT_ONCE {
-            n = FREED.wait(n).unwrap_or_else(|e| e.into_inner());
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            n = FREED.wait_timeout(n, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return None;
         }
         *n += 1;
-        Gate
+        Some(Gate)
     }
 }
 
@@ -190,9 +233,27 @@ impl Drop for Gate {
     }
 }
 
+/// Set on drop: the reading pane holds one per PDF it waits for, so closing the
+/// mail stops its helpers and frees their turns.
+pub struct Cancel(pub Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn new() -> Cancel {
+        Cancel(Arc::new(AtomicBool::new(false)))
+    }
+}
+
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    static NO: AtomicBool = AtomicBool::new(false);
 
     fn sh(script: &str) -> Command {
         let mut c = Command::new("sh");
@@ -202,7 +263,7 @@ mod tests {
 
     #[test]
     fn the_answer_comes_back() {
-        let out = run(sh("cat"), b"hello".to_vec(), Duration::from_secs(10), 100).unwrap();
+        let out = run(sh("cat"), b"hello".to_vec(), Duration::from_secs(10), 100, &NO).unwrap();
         assert_eq!(out, b"hello");
     }
 
@@ -210,32 +271,63 @@ mod tests {
     #[test]
     fn a_helper_that_hangs_is_stopped() {
         let start = Instant::now();
-        let err = run(sh("sleep 30"), Vec::new(), Duration::from_millis(300), 100).unwrap_err();
+        let err = run(sh("sleep 30"), Vec::new(), Duration::from_millis(300), 100, &NO).unwrap_err();
         assert_eq!(err, RunError::TooSlow);
         assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     }
 
     #[test]
     fn a_helper_that_sends_too_much_is_refused() {
-        let err = run(sh("head -c 5000 /dev/zero"), Vec::new(), Duration::from_secs(10), 1000).unwrap_err();
+        let err = run(sh("head -c 5000 /dev/zero"), Vec::new(), Duration::from_secs(10), 1000, &NO).unwrap_err();
         assert_eq!(err, RunError::TooMuch);
+    }
+
+    /// Review finding: a helper that kept going after its reply was too big held
+    /// the preview until the time limit.
+    #[test]
+    fn too_much_output_stops_the_helper_at_once() {
+        let start = Instant::now();
+        let script = "head -c 5000 /dev/zero; trap '' PIPE; sleep 30";
+        let err = run(sh(script), Vec::new(), Duration::from_secs(20), 1000, &NO).unwrap_err();
+        assert_eq!(err, RunError::TooMuch);
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    }
+
+    /// Review finding: leaving a mail must stop its helpers, not let them run on
+    /// and hold the turns the next mail needs.
+    #[test]
+    fn a_cancelled_preview_stops_its_helper() {
+        let cancel = Cancel::new();
+        let flag = cancel.0.clone();
+        let start = Instant::now();
+        let waiter = std::thread::spawn(move || run(sh("sleep 30"), Vec::new(), Duration::from_secs(20), 100, &flag));
+        std::thread::sleep(Duration::from_millis(200));
+        drop(cancel);
+        assert_eq!(waiter.join().unwrap().unwrap_err(), RunError::Cancelled);
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_cancelled_wait_for_a_turn_gives_up() {
+        let flag = AtomicBool::new(true);
+        assert!(Gate::enter(&flag).is_none());
     }
 
     #[test]
     fn a_helper_that_crashes_is_reported() {
-        let err = run(sh("cat >/dev/null; exit 3"), vec![0; 100_000], Duration::from_secs(10), 100).unwrap_err();
+        let err = run(sh("cat >/dev/null; exit 3"), vec![0; 100_000], Duration::from_secs(10), 100, &NO).unwrap_err();
         assert_eq!(err, RunError::Crashed);
     }
 
     #[test]
     fn a_helper_that_ignores_its_input_does_not_block() {
-        let out = run(sh("echo done"), vec![0; 4_000_000], Duration::from_secs(10), 100).unwrap();
+        let out = run(sh("echo done"), vec![0; 4_000_000], Duration::from_secs(10), 100, &NO).unwrap();
         assert_eq!(out, b"done\n");
     }
 
     #[test]
     fn a_missing_helper_is_a_start_error() {
-        let err = run(Command::new("/no/such/rustle"), Vec::new(), Duration::from_secs(1), 100).unwrap_err();
+        let err = run(Command::new("/no/such/rustle"), Vec::new(), Duration::from_secs(1), 100, &NO).unwrap_err();
         assert!(matches!(err, RunError::Start(_)), "{err:?}");
     }
 }

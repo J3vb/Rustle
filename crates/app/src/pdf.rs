@@ -22,6 +22,10 @@ pub const MAX_BYTES: usize = 25 * 1_048_576;
 /// size, so a very long page is drawn at a lower resolution instead.
 pub const MAX_PAGE_PIXELS: f32 = 8_000_000.0;
 
+/// Tallest a page may be shown, in pixels. A sliver of a page that would be
+/// taller is left out: there is nothing to see on it.
+pub const MAX_SHOWN_HEIGHT: f32 = 1_000_000.0;
+
 /// One drawn page: PNG bytes plus the size to show it at, in pixels.
 #[derive(Clone)]
 pub struct PdfPage {
@@ -39,10 +43,26 @@ pub struct PdfPreview {
     pub total_pages: usize,
 }
 
-/// Draw a PDF for the reading pane. The real app uses the helper process; tests
-/// draw in place, because the test program cannot act as the helper.
-pub fn preview(data: Vec<u8>, width: f32) -> Result<PdfPreview, String> {
-    if cfg!(test) { render_preview(data, width) } else { worker::preview_isolated(data, width) }
+/// Draw a PDF for the reading pane. The real app runs the helper process from a
+/// thread of its own, so waiting for it never holds up Rustle's other background
+/// work; setting `cancel` stops it. Tests draw in place, because the test program
+/// cannot act as the helper.
+pub fn preview(
+    data: Vec<u8>,
+    width: f32,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> impl Future<Output = Result<PdfPreview, String>> {
+    let (tx, rx) = async_channel::bounded(1);
+    if cfg!(test) {
+        let _ = tx.try_send(render_preview(data, width));
+    } else {
+        let span = tracing::Span::current();
+        std::thread::spawn(move || {
+            let _span = span.entered();
+            let _ = tx.send_blocking(worker::preview_isolated(data, width, &cancel));
+        });
+    }
+    async move { rx.recv().await.unwrap_or_else(|_| Err("the preview stopped".into())) }
 }
 
 /// Draw the first pages of a PDF, each `width` pixels wide on screen. Pages are
@@ -57,7 +77,9 @@ pub fn render_preview(data: Vec<u8>, width: f32) -> Result<PdfPreview, String> {
     let mut out = Vec::new();
     for (ix, page) in pages.iter().enumerate().take(MAX_PAGES) {
         let (w, h) = page.render_dimensions();
-        if w <= 0.0 || h <= 0.0 {
+        let shown_height = h * width / w;
+        if w <= 0.0 || h <= 0.0 || !shown_height.is_finite() || shown_height > MAX_SHOWN_HEIGHT {
+            debug!(page = ix + 1, "PDF page left out: no size or a sliver");
             continue;
         }
         let scale = (width * 2.0 / w).min(4.0).min((MAX_PAGE_PIXELS / (w * h)).sqrt());
@@ -69,7 +91,7 @@ pub fn render_preview(data: Vec<u8>, width: f32) -> Result<PdfPreview, String> {
             &PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE },
         );
         match pixmap.into_png() {
-            Ok(png) => out.push(PdfPage { png, width, height: h * width / w, number: ix + 1 }),
+            Ok(png) => out.push(PdfPage { png, width, height: shown_height, number: ix + 1 }),
             Err(e) => warn!(error = %e, "could not encode a PDF page"),
         }
     }
@@ -135,6 +157,16 @@ pub mod tests {
         assert!((size.width * size.height) as f32 <= MAX_PAGE_PIXELS * 1.01, "{size:?}");
         assert_eq!(p.pages[0].width, 640.0, "shown at the same size, only less sharp");
         assert_eq!(p.pages[0].height, 28_000.0);
+    }
+
+    /// Review finding: a page a fraction of a point wide was drawn with a shown
+    /// height the reply check refuses, so the whole preview failed.
+    #[test]
+    fn a_sliver_page_is_left_out_not_the_whole_preview() {
+        let p = render_preview(pdf_with_pages_of(1, 14_400), 640.0);
+        assert!(p.is_err(), "both pages are slivers, so there is nothing to show");
+        let p = render_preview(pdf_with_pages_of(400, 800), 640.0).unwrap();
+        assert!(p.pages.iter().all(|pg| pg.height <= MAX_SHOWN_HEIGHT));
     }
 
     #[test]

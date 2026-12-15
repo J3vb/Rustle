@@ -1,7 +1,7 @@
 //! The bytes that go between Rustle and its PDF helper process: a request in,
 //! a reply out. The reply is checked hard, because the helper may have been fooled.
 
-use super::{MAX_BYTES, MAX_PAGE_PIXELS, MAX_PAGES, PdfPage, PdfPreview};
+use super::{MAX_BYTES, MAX_PAGE_PIXELS, MAX_PAGES, MAX_SHOWN_HEIGHT, PdfPage, PdfPreview};
 
 const MAGIC: &[u8; 5] = b"RPDF1";
 /// The longest reason text a failed helper may send back.
@@ -107,7 +107,7 @@ fn read_pages(r: &mut Reader) -> Result<PdfPreview, String> {
         let height = r.f32()?;
         let len = r.u32()? as usize;
         let png = r.take(len)?.to_vec();
-        let sane = |v: f32| v.is_finite() && v > 0.0 && v <= 1_000_000.0;
+        let sane = |v: f32| v.is_finite() && v > 0.0 && v <= MAX_SHOWN_HEIGHT;
         if number <= last || number > total_pages || !sane(width) || !sane(height) {
             return Err("bad reply: page".into());
         }

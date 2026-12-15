@@ -10,7 +10,8 @@ pub(super) const PDF_PAGE_W: f32 = 640.;
 pub(super) const PDF_THUMB_W: f32 = 120.;
 
 pub(super) enum PdfView {
-    Loading,
+    /// Being checked and drawn. Dropping it (the mail closed) stops the helper.
+    Loading(#[allow(dead_code, reason = "held only so that dropping it stops the helper")] crate::pdf::worker::Cancel),
     Ready {
         pages: Vec<PdfShown>,
         total: usize,
@@ -51,21 +52,28 @@ impl MailView {
             .filter(|a| is_pdf(a) && a.size <= crate::pdf::MAX_BYTES && !self.pdfs.contains_key(&(id, a.index)))
             .cloned()
             .collect();
+        let folder = self.state.selected().filter(|m| m.id == id).map(|m| m.folder_id.0);
         for att in wanted {
-            self.pdfs.insert((id, att.index), PdfView::Loading);
+            let cancel = crate::pdf::worker::Cancel::new();
+            let flag = cancel.0.clone();
+            self.pdfs.insert((id, att.index), PdfView::Loading(cancel));
             let store = self.state.store().clone();
             let index = att.index;
             let name = att.filename.clone();
-            let task = cx.background_spawn(async move {
-                let raw = store.get_body(id).map_err(|e| Drawn::Failed(e.to_string()))?;
-                let raw = raw.ok_or_else(|| Drawn::Failed("message is not downloaded".into()))?;
-                let data = rustle_protocol::mime::attachment_bytes(&raw, index)
-                    .ok_or_else(|| Drawn::Failed("attachment not found".into()))?;
-                if let crate::scan::Verdict::Flagged { by } = crate::scan::scan(&data, &name) {
-                    return Err(Drawn::Flagged(by));
-                }
-                crate::pdf::preview(data, PDF_PAGE_W).map_err(Drawn::Failed)
-            });
+            let span = tracing::info_span!("pdf_preview", message_id = id.0, folder_id = folder, attachment = index);
+            let task = cx.background_spawn(tracing::Instrument::instrument(
+                async move {
+                    let raw = store.get_body(id).map_err(|e| Drawn::Failed(e.to_string()))?;
+                    let raw = raw.ok_or_else(|| Drawn::Failed("message is not downloaded".into()))?;
+                    let data = rustle_protocol::mime::attachment_bytes(&raw, index)
+                        .ok_or_else(|| Drawn::Failed("attachment not found".into()))?;
+                    if let crate::scan::Verdict::Flagged { by } = crate::scan::scan(&data, &name) {
+                        return Err(Drawn::Flagged(by));
+                    }
+                    crate::pdf::preview(data, PDF_PAGE_W, flag).await.map_err(Drawn::Failed)
+                },
+                span,
+            ));
             cx.spawn(async move |this, cx| {
                 let result = task.await;
                 let _ = this.update(cx, |view, cx| {
@@ -111,7 +119,7 @@ impl MailView {
         }
         let a = att.clone();
         let note = match state {
-            PdfView::Loading => "Drawing preview…".to_string(),
+            PdfView::Loading(_) => "Drawing preview…".to_string(),
             PdfView::Failed(e) => format!("No preview: {e}"),
             PdfView::Flagged(_) => unreachable!("shown as a warning above"),
             PdfView::Ready { pages, total } if *total > pages.len() => {
