@@ -88,3 +88,30 @@ fn the_snoozed_list_brings_mail_back_at_once(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("snoozed").is_none(), "the empty list closes");
     assert_eq!(view.read_with(cx, |v, _| v.state.messages.len()), 30.min(crate::state::MESSAGE_PAGE as usize));
 }
+
+/// Security review finding 12 also holds for mail coming back from snooze.
+#[gpui::test]
+fn the_back_notice_hides_sender_and_subject_when_details_are_hidden(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    cx.update(crate::notify::identify);
+    let (view, _rec, cx) = open_with(cx, store.clone());
+    view.update(cx, |v, cx| {
+        let settings = Settings { notice_details: crate::settings::NoticeDetails::Hide, ..v.settings.clone() };
+        v.apply_settings(settings, cx);
+    });
+    on_tuesday_morning(&view, cx);
+    let row = center(cx, "message-0");
+    cx.simulate_click(row, Modifiers::none());
+    let subject = view.read_with(cx, |v, _| v.state.selected().unwrap().subject.clone());
+    cx.simulate_keystrokes("b");
+    let later = center(cx, "snooze-choice-0");
+    cx.simulate_click(later, Modifiers::none());
+
+    set_clock(&view, cx, 15, 13);
+    cx.executor().advance_clock(Duration::from_secs(21));
+    cx.run_until_parked();
+    let shown = cx.shown_system_notifications();
+    let back = shown.iter().find(|n| n.title.as_ref() == "Snoozed mail is back").expect("a notice");
+    assert_eq!(back.body.as_ref(), "1 message");
+    assert!(!back.body.contains(&subject));
+}

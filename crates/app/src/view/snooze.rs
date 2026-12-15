@@ -94,9 +94,11 @@ impl MailView {
                 first.from.as_ref().map(|a| a.name.clone().unwrap_or_else(|| a.email.clone())).unwrap_or_default();
             let subject =
                 if first.subject.trim().is_empty() { "(no subject)".to_string() } else { first.subject.clone() };
-            let body = match back.len() {
-                1 => format!("{from}: {subject}"),
-                n => format!("{from}: {subject}\nand {} more", n - 1),
+            let body = match (self.hide_notice_details(), back.len()) {
+                (true, 1) => "1 message".to_string(),
+                (true, n) => format!("{n} messages"),
+                (false, 1) => format!("{from}: {subject}"),
+                (false, n) => format!("{from}: {subject}\nand {} more", n - 1),
             };
             self.noticed
                 .insert(BACK_TAG.to_string(), NewMail { message: first.id, folder: first.folder_id, from, subject });
