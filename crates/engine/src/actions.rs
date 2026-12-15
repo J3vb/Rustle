@@ -9,7 +9,7 @@ use std::sync::Arc;
 use rustle_accounts::CredentialSource;
 use rustle_domain::folder_label;
 use rustle_domain::{
-    AccountId, Flags, FolderId, FolderRole, MessageId, MessageLocation, OutgoingAttachment, OutgoingDraft, Provider,
+    AccountId, FolderId, FolderRole, MessageId, MessageLocation, OutgoingAttachment, OutgoingDraft, Provider,
 };
 use rustle_storage::Store;
 use tokio::sync::Mutex;
@@ -18,13 +18,25 @@ use tracing::{Instrument, debug, info, info_span, warn};
 use crate::EngineError;
 use crate::backend::{MailBackend, MailSession};
 
+mod flags;
+
+use flags::FlagChanges;
+pub use flags::{BulkFlagReport, FlagChange};
+
 pub struct SessionPool {
     store: Store,
     backend: Arc<dyn MailBackend>,
     credentials: Arc<dyn CredentialSource>,
-    idle: Mutex<HashMap<AccountId, Box<dyn MailSession>>>,
+    waiting: Mutex<Waiting>,
+    /// Who may use a connection now. With both in use the next one waits its turn instead
+    /// of logging in again: a run of quick logins looks like an attack to a mail server.
+    turns: std::sync::Mutex<HashMap<AccountId, Arc<tokio::sync::Semaphore>>>,
+    /// Flag changes on their way to the server.
+    flag_changes: std::sync::Mutex<FlagChanges>,
+    /// Wakes the flag changes that wait for their turn.
+    flag_turn: tokio::sync::Notify,
     /// The connection of each account's last timed sync, kept for the next one.
-    /// Separate from `idle`, so a long sync never holds up a click.
+    /// Separate from the pooled ones, so a long sync never holds up a click.
     sync_kept: Mutex<HashMap<AccountId, Box<dyn MailSession>>>,
     /// Raised by `forget` (per account) and `close_all` (for all). A sync that ran
     /// across one of those (sign-in, removal, closing) does not keep its connection.
@@ -38,40 +50,47 @@ pub(crate) struct SyncTicket {
     generation: (u64, u64),
 }
 
-/// Which flags to change. `None` leaves a flag as it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct FlagChange {
-    pub seen: Option<bool>,
-    pub flagged: Option<bool>,
-    pub answered: Option<bool>,
+/// The connections nobody uses right now.
+#[derive(Default)]
+struct Waiting {
+    idle: HashMap<AccountId, Vec<Pooled>>,
+    /// Counts [`SessionPool::forget`] per account, so a connection that was in use then is not kept.
+    forgotten: HashMap<AccountId, u64>,
+    /// The program is closing: a connection that comes back now is logged out.
+    closed: bool,
 }
 
-impl FlagChange {
-    pub fn apply(&self, mut f: Flags) -> Flags {
-        if let Some(v) = self.seen {
-            f.seen = v;
-        }
-        if let Some(v) = self.flagged {
-            f.flagged = v;
-        }
-        if let Some(v) = self.answered {
-            f.answered = v;
-        }
-        f
-    }
-
-    fn imap_lists(&self) -> (Vec<&'static str>, Vec<&'static str>) {
-        let (mut add, mut remove) = (Vec::new(), Vec::new());
-        for (change, name) in [(self.seen, "\\Seen"), (self.flagged, "\\Flagged"), (self.answered, "\\Answered")] {
-            match change {
-                Some(true) => add.push(name),
-                Some(false) => remove.push(name),
-                None => {}
-            }
-        }
-        (add, remove)
-    }
+struct Pooled {
+    session: Box<dyn MailSession>,
+    since: tokio::time::Instant,
+    /// Uses in a row that ended in an error although the connection still answered.
+    strikes: u8,
 }
+
+/// A connection that keeps answering "are you there" but fails this many uses in a row
+/// is not kept: some servers leave a session half alive.
+const STRIKES_BEFORE_DROP: u8 = 2;
+
+/// A connection taken from the pool, or made for it.
+struct Taken {
+    session: Box<dyn MailSession>,
+    /// It was used before, so the server may have closed it since.
+    reused: bool,
+    /// How often the account was forgotten when it was taken.
+    taken_at: u64,
+    strikes: u8,
+    /// It sat unused for a while before this. A server can let such a session go stale:
+    /// it still answers "are you there", and says BAD to everything else.
+    quiet: bool,
+}
+
+/// Connections the pool keeps per account. Two, so that a slow step (a big download, the
+/// look at Trash after a delete) does not hold up the next click.
+const CONNECTIONS_PER_ACCOUNT: u32 = 2;
+
+/// A connection that sat unused for longer is asked "are you there" before it is used.
+/// After the computer slept, a dead one would otherwise hold up a click until it times out.
+const QUIET_BEFORE_ASKING: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl SessionPool {
     pub fn new(store: Store, backend: Arc<dyn MailBackend>, credentials: Arc<dyn CredentialSource>) -> Self {
@@ -79,22 +98,43 @@ impl SessionPool {
             store,
             backend,
             credentials,
-            idle: Mutex::new(HashMap::new()),
+            waiting: Default::default(),
+            turns: Default::default(),
+            flag_changes: Default::default(),
+            flag_turn: Default::default(),
             sync_kept: Mutex::new(HashMap::new()),
             sync_generation: Mutex::new((0, HashMap::new())),
         }
     }
 
-    async fn checkout(&self, account: AccountId) -> Result<(Box<dyn MailSession>, bool), EngineError> {
-        if let Some(s) = self.idle.lock().await.remove(&account) {
-            return Ok((s, true));
+    /// A connection for this account: one from the pool, or a new login.
+    async fn checkout(&self, account: AccountId) -> Result<Taken, EngineError> {
+        loop {
+            let (pooled, taken_at) = {
+                let mut waiting = self.waiting.lock().await;
+                let taken_at = waiting.forgotten.get(&account).copied().unwrap_or(0);
+                (waiting.idle.get_mut(&account).and_then(Vec::pop), taken_at)
+            };
+            let Some(Pooled { mut session, since, strikes }) = pooled else {
+                let session = self.connect_fresh(account).await?;
+                return Ok(Taken { session, reused: false, taken_at, strikes: 0, quiet: false });
+            };
+            let quiet = since.elapsed() >= QUIET_BEFORE_ASKING;
+            if !quiet || session.is_alive().await {
+                return Ok(Taken { session, reused: true, taken_at, strikes, quiet });
+            }
+            debug!(%account, "a pooled connection was closed while it waited");
         }
+    }
+
+    /// Log in anew, whatever is waiting in the pool.
+    async fn connect_fresh(&self, account: AccountId) -> Result<Box<dyn MailSession>, EngineError> {
         let acc = self.store.get_account(account)?;
         let creds = self.credentials.credentials(&acc).await?;
         match self.backend.connect(&acc, &creds).await {
             Ok(s) => {
                 debug!(%account, "new pooled connection");
-                Ok((s, false))
+                Ok(s)
             }
             Err(e) => {
                 if e.is_auth() {
@@ -105,52 +145,200 @@ impl SessionPool {
         }
     }
 
-    async fn checkin(&self, account: AccountId, session: Box<dyn MailSession>) {
-        if let Some(old) = self.idle.lock().await.insert(account, session) {
-            old.logout().await;
+    /// Put a connection back for the next user. One from before a `forget` (the account
+    /// signed in again or was removed meanwhile) or the close is logged out instead, and
+    /// so is one that failed too often in a row.
+    async fn checkin(&self, account: AccountId, session: Box<dyn MailSession>, taken_at: u64, strikes: u8) {
+        if strikes < STRIKES_BEFORE_DROP {
+            let mut waiting = self.waiting.lock().await;
+            if !waiting.closed && waiting.forgotten.get(&account).copied().unwrap_or(0) == taken_at {
+                let since = tokio::time::Instant::now();
+                waiting.idle.entry(account).or_default().push(Pooled { session, since, strikes });
+                return;
+            }
         }
+        debug!(%account, strikes, "connection not kept, logged out");
+        session.logout().await;
     }
 
-    /// Run `op` on a pooled connection. A reused connection that fails (the
-    /// server may have closed it) is replaced once with a fresh one.
+    /// Run `op` on a pooled connection. A reused connection that turns out to be gone
+    /// (the server may have closed it) is replaced once with a fresh one.
+    ///
+    /// With both connections of the account in use this waits for one. That wait ends: a
+    /// read or write that makes no progress fails after the connection's time limit
+    /// (`rustle_protocol::timeout::IdleTimeout`), and the turn is given back.
     async fn run<T, F>(&self, account: AccountId, op: F) -> Result<T, EngineError>
     where
         F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
     {
-        let (mut session, reused) = self.checkout(account).await?;
-        match op(session.as_mut()).await {
+        self.run_with(account, 1, op).await
+    }
+
+    /// Like [`Self::run`], with no other connection of this pool open for the account
+    /// meanwhile. For removing or renaming a folder: a server can refuse that while another
+    /// connection still has the folder open. (A sync or the inbox watch has a connection of
+    /// its own; this does not wait for those.)
+    ///
+    /// While this waits for a connection that is in use, the account's other actions wait
+    /// behind it, also when the second connection is free. That is meant: letting them
+    /// pass could keep a rename waiting for ever, and the wait ends with the step that
+    /// is running (a step that gets no answer times out).
+    async fn run_alone<T, F>(&self, account: AccountId, op: F) -> Result<T, EngineError>
+    where
+        F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
+    {
+        self.run_with(account, CONNECTIONS_PER_ACCOUNT, op).await
+    }
+
+    async fn run_with<T, F>(&self, account: AccountId, turns_needed: u32, op: F) -> Result<T, EngineError>
+    where
+        F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
+    {
+        let turns = self
+            .turns
+            .lock()
+            .unwrap()
+            .entry(account)
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(CONNECTIONS_PER_ACCOUNT as usize)))
+            .clone();
+        // Never closed, so this cannot fail; the turns are given back when this function ends.
+        let _turns = turns.acquire_many_owned(turns_needed).await.ok();
+        let Taken { mut session, reused, taken_at, strikes, quiet } = self.checkout(account).await?;
+        if turns_needed == CONNECTIONS_PER_ACCOUNT {
+            // Every turn is ours, so what still waits in the pool is all there is: close it.
+            let others = self.waiting.lock().await.idle.remove(&account).unwrap_or_default();
+            for other in others {
+                other.session.logout().await;
+            }
+        }
+        let error = match op(session.as_mut()).await {
             Ok(v) => {
-                self.checkin(account, session).await;
+                self.checkin(account, session, taken_at, 0).await;
+                return Ok(v);
+            }
+            Err(e) if e.is_auth() => return Err(e),
+            Err(e) => e,
+        };
+        // Something went wrong here (the store, a folder that changed): the connection has
+        // nothing to do with it. Or the server said no: then the connection is asked whether
+        // it is still there. Only "I do not understand" (BAD) counts against it: a session
+        // gone stale answers everything that way, a plain no is about the request.
+        let from_server = matches!(error, EngineError::Server(_) | EngineError::NotUnderstood(_));
+        // "Not understood" as the first answer after a quiet spell: the session went stale
+        // on the server. A new login does the work, as for a connection that is gone. On a
+        // connection used a moment ago it is about the command, and costs no login.
+        let stale = quiet && matches!(error, EngineError::NotUnderstood(_));
+        if !stale && !error.connection_lost() && (!from_server || session.is_alive().await) {
+            // "In a row": a no that made sense shows the session is in step again.
+            let strikes = match error {
+                EngineError::NotUnderstood(_) => strikes + 1,
+                EngineError::Server(_) => 0,
+                _ => strikes,
+            };
+            self.checkin(account, session, taken_at, strikes).await;
+            return Err(error);
+        }
+        drop(session);
+        if !reused {
+            return Err(error);
+        }
+        debug!(%error, "pooled connection was gone, retrying on a fresh one");
+        // The account may have signed in again meanwhile: the new connection is of now.
+        let taken_at = self.waiting.lock().await.forgotten.get(&account).copied().unwrap_or(0);
+        let mut fresh = self.connect_fresh(account).await?;
+        match op(fresh.as_mut()).await {
+            Ok(v) => {
+                self.checkin(account, fresh, taken_at, 0).await;
                 Ok(v)
             }
-            Err(e) if reused && !e.is_auth() => {
-                debug!(error = %e, "pooled connection failed, retrying on a fresh one");
-                let (mut fresh, _) = self.checkout(account).await?;
-                let v = op(fresh.as_mut()).await?;
-                self.checkin(account, fresh).await;
-                Ok(v)
+            Err(e) => {
+                if !e.is_auth() && !e.connection_lost() && fresh.is_alive().await {
+                    let strike = u8::from(matches!(e, EngineError::NotUnderstood(_)));
+                    self.checkin(account, fresh, taken_at, strike).await;
+                }
+                Err(e)
             }
-            Err(e) => Err(e),
         }
     }
 
-    /// Drop the pooled connections of one account (after sign-in or removal).
+    /// Sync just these folders over the pooled connection. After a delete or move this
+    /// looks at the folder the mail landed in; a login of its own for each one made a
+    /// run of deletes look like an attack to the mail server.
+    ///
+    /// Each folder is a step of its own, so one that breaks its connection does not take
+    /// the others with it. An error comes back only when no folder could be read.
+    pub async fn refresh_folders(
+        &self,
+        account: AccountId,
+        folders: &[rustle_domain::FolderId],
+        opts: &crate::sync::SyncOptions,
+    ) -> Result<crate::sync::SyncReport, EngineError> {
+        let span = tracing::info_span!("refresh_folders", %account, count = folders.len());
+        async {
+            let mut report = crate::sync::SyncReport::default();
+            let mut first_error = None;
+            for folder in folders {
+                let one = self
+                    .run(account, |session| {
+                        let (store, folder, opts) = (self.store.clone(), [*folder], opts.clone());
+                        Box::pin(async move {
+                            let report = crate::sync::sync_folders_on(&store, session, &folder, &opts).await?;
+                            // Handed on as an error, so it counts against the connection.
+                            match report.not_understood {
+                                Some(text) => Err(EngineError::NotUnderstood(text)),
+                                None => Ok(report),
+                            }
+                        })
+                    })
+                    .await;
+                match one {
+                    Ok(r) => report.merge(r),
+                    Err(e) if e.is_auth() => return Err(e),
+                    Err(e) => {
+                        warn!(folder_id = folder.0, error = %e, "folder refresh failed");
+                        if e.connection_lost() {
+                            report.lost_folders.push(*folder);
+                        }
+                        report.folder_errors.push((format!("folder {}", folder.0), e.to_string()));
+                        first_error.get_or_insert(e);
+                    }
+                }
+            }
+            match first_error {
+                Some(e) if report.folders == 0 && report.folder_errors.len() == folders.len() => Err(e),
+                _ => Ok(report),
+            }
+        }
+        .instrument(span)
+        .await
+    }
+
+    /// Drop the pooled connections of one account (after sign-in or removal). One that is
+    /// in use right now is logged out when it comes back.
     pub async fn forget(&self, account: AccountId) {
         *self.sync_generation.lock().await.1.entry(account).or_default() += 1;
-        let pooled = self.idle.lock().await.remove(&account);
+        let sessions = {
+            let mut waiting = self.waiting.lock().await;
+            *waiting.forgotten.entry(account).or_default() += 1;
+            waiting.idle.remove(&account).unwrap_or_default()
+        };
         let kept = self.sync_kept.lock().await.remove(&account);
-        for s in pooled.into_iter().chain(kept) {
-            s.logout().await;
+        for session in sessions.into_iter().map(|pooled| pooled.session).chain(kept) {
+            session.logout().await;
         }
     }
 
-    /// Close every pooled connection.
+    /// Close every pooled connection. One that is in use right now is logged out when it comes back.
     pub async fn close_all(&self) {
         self.sync_generation.lock().await.0 += 1;
-        let mut sessions: Vec<_> = self.idle.lock().await.drain().map(|(_, s)| s).collect();
+        let mut sessions: Vec<_> = {
+            let mut waiting = self.waiting.lock().await;
+            waiting.closed = true;
+            waiting.idle.drain().flat_map(|(_, s)| s).map(|pooled| pooled.session).collect()
+        };
         sessions.extend(self.sync_kept.lock().await.drain().map(|(_, s)| s));
-        for s in sessions {
-            s.logout().await;
+        for session in sessions {
+            session.logout().await;
         }
     }
 
@@ -217,141 +405,10 @@ impl SessionPool {
         .instrument(span)
         .await
     }
-
-    /// Change flags locally right away, then on the server. If the server
-    /// refuses, the local change is undone. Returns the flags now in effect.
-    pub async fn set_flags(&self, message: MessageId, change: FlagChange) -> Result<Flags, EngineError> {
-        let before = self.store.message_flags(message)?;
-        let after = change.apply(before);
-        if after == before {
-            return Ok(after);
-        }
-        self.store.set_message_flags(message, after)?;
-        let loc = self.store.message_location(message)?;
-        let span =
-            info_span!("set_flags", message_id = message.0, folder = %folder_label(&loc.folder_path), uid = loc.uid);
-        let (add, remove) = change.imap_lists();
-        let result = self
-            .run(loc.account, |s| {
-                let loc = loc.clone();
-                let (add, remove) = (add.clone(), remove.clone());
-                Box::pin(async move {
-                    let status = s.open_write(&loc.folder_path).await?;
-                    check_validity(&loc, status.uid_validity)?;
-                    s.store_flags(&[loc.uid], &add, &remove).await
-                })
-            })
-            .instrument(span)
-            .await;
-        match result {
-            Ok(()) => {
-                let gmail_like = self.store.list_folders(loc.account)?.iter().any(|f| f.role == Some(FolderRole::All));
-                let copies = if gmail_like { self.store.copy_flags_to_label_copies(message)? } else { 0 };
-                debug!(message_id = message.0, ?after, copies, "flags updated");
-                Ok(after)
-            }
-            Err(e) => {
-                warn!(message_id = message.0, error = %e, "flag change failed, undone locally");
-                self.store.set_message_flags(message, before)?;
-                Err(e)
-            }
-        }
-    }
 }
-
-/// What a flag change on many messages did.
-#[derive(Debug, Default)]
-pub struct BulkFlagReport {
-    /// Messages whose flags are now different.
-    pub changed: usize,
-    /// The first folder that failed, if any. Its messages keep their old flags.
-    pub error: Option<EngineError>,
-    pub accounts: Vec<AccountId>,
-}
-
-/// A message whose flags were changed locally: its id, UID and the flags it had before.
-type Changed = (MessageId, u32, Flags);
 
 /// So one command to the server never gets too long.
 const UIDS_PER_COMMAND: usize = 500;
-
-impl SessionPool {
-    /// Change the same flags on many messages: locally right away, then on the
-    /// server with one command per folder. A folder the server refuses is undone locally.
-    pub async fn set_flags_many(&self, messages: &[MessageId], change: FlagChange) -> BulkFlagReport {
-        let mut report = BulkFlagReport::default();
-        let mut groups: Vec<(MessageLocation, Vec<Changed>)> = Vec::new();
-        for id in messages {
-            let (before, loc) = match (self.store.message_flags(*id), self.store.message_location(*id)) {
-                (Ok(f), Ok(l)) => (f, l),
-                // Gone in the meantime (moved or deleted): nothing to change.
-                _ => continue,
-            };
-            let after = change.apply(before);
-            if after == before {
-                continue;
-            }
-            if let Err(e) = self.store.set_message_flags(*id, after) {
-                report.error.get_or_insert(e.into());
-                continue;
-            }
-            let entry = (*id, loc.uid, before);
-            match groups.iter_mut().find(|(l, _)| l.folder == loc.folder) {
-                Some((_, list)) => list.push(entry),
-                None => groups.push((loc, vec![entry])),
-            }
-        }
-        let (add, remove) = change.imap_lists();
-        let span = info_span!("set_flags_many", count = messages.len(), folders = groups.len());
-        async {
-            for (loc, list) in groups {
-                let uids: Vec<u32> = list.iter().map(|(_, uid, _)| *uid).collect();
-                let result = self
-                    .run(loc.account, |s| {
-                        let (loc, uids) = (loc.clone(), uids.clone());
-                        let (add, remove) = (add.clone(), remove.clone());
-                        Box::pin(async move {
-                            let status = s.open_write(&loc.folder_path).await?;
-                            check_validity(&loc, status.uid_validity)?;
-                            for chunk in uids.chunks(UIDS_PER_COMMAND) {
-                                s.store_flags(chunk, &add, &remove).await?;
-                            }
-                            Ok(())
-                        })
-                    })
-                    .await;
-                if !report.accounts.contains(&loc.account) {
-                    report.accounts.push(loc.account);
-                }
-                match result {
-                    Ok(()) => {
-                        report.changed += list.len();
-                        let gmail_like = self
-                            .store
-                            .list_folders(loc.account)
-                            .is_ok_and(|fs| fs.iter().any(|f| f.role == Some(FolderRole::All)));
-                        if gmail_like {
-                            for (id, _, _) in &list {
-                                let _ = self.store.copy_flags_to_label_copies(*id);
-                            }
-                        }
-                        debug!(folder = %folder_label(&loc.folder_path), count = list.len(), "flags updated");
-                    }
-                    Err(e) => {
-                        warn!(folder = %folder_label(&loc.folder_path), error = %e, "flag change failed, undone locally");
-                        for (id, _, before) in &list {
-                            let _ = self.store.set_message_flags(*id, *before);
-                        }
-                        report.error.get_or_insert(e);
-                    }
-                }
-            }
-        }
-        .instrument(span)
-        .await;
-        report
-    }
-}
 
 impl SessionPool {
     /// Mark every unread message of a folder as read.
@@ -517,9 +574,30 @@ impl SessionPool {
         }
         let span = info_span!("rename_folder", account = %f.account_id, %folder);
         async {
-            self.run(f.account_id, |s| {
-                let (from, to) = (f.path.clone(), path.clone());
-                Box::pin(async move { s.rename_folder(&from, &to).await })
+            let inbox = self
+                .store
+                .list_folders(f.account_id)?
+                .iter()
+                .find(|i| i.role == Some(FolderRole::Inbox))
+                .map_or_else(|| "INBOX".to_string(), |i| i.path.clone());
+            let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.run_alone(f.account_id, |s| {
+                let (from, to, inbox, asked) = (f.path.clone(), path.clone(), inbox.clone(), asked.clone());
+                Box::pin(async move {
+                    // A second try after the rename was sent and its connection lost: it
+                    // may have got through. Only then; a first try that never got that far
+                    // says nothing about a folder with the new name on the server.
+                    if asked.load(std::sync::atomic::Ordering::SeqCst) {
+                        let there = s.list_folders().await?;
+                        if !there.iter().any(|f| f.path == from) && there.iter().any(|f| f.path == to) {
+                            return Ok(());
+                        }
+                    }
+                    // Servers refuse to rename the folder a connection has open.
+                    s.examine(&inbox).await?;
+                    asked.store(true, std::sync::atomic::Ordering::SeqCst);
+                    s.rename_folder(&from, &to).await
+                })
             })
             .await?;
             let moved = self.store.rename_folder(f.account_id, &f.path, &path, &delimiter)?;
@@ -558,25 +636,41 @@ impl SessionPool {
             .map_or_else(|| "INBOX".to_string(), |i| i.path.clone());
         let span = info_span!("delete_folder", account = %f.account_id, %folder);
         async {
+            // A second try on a new connection finds the mail already moved: the first count stands.
+            let moved = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let messages = self
-                .run(f.account_id, |s| {
-                    let (path, inbox) = (f.path.clone(), inbox.clone());
+                .run_alone(f.account_id, |s| {
+                    let (path, inbox, moved, asked) = (f.path.clone(), inbox.clone(), moved.clone(), asked.clone());
                     let trash = trash.map(|t| t.path.clone());
                     let selectable = f.selectable;
                     Box::pin(async move {
+                        // A second try after the delete was sent and its connection lost: it
+                        // may have got through. Only then; a folder that is gone for another
+                        // reason (renamed elsewhere) is not our work, and the server says so.
+                        if asked.load(std::sync::atomic::Ordering::SeqCst)
+                            && !s.list_folders().await?.iter().any(|f| f.path == path)
+                        {
+                            return Ok(moved.load(std::sync::atomic::Ordering::SeqCst));
+                        }
                         let mut count = 0;
                         if selectable {
                             s.select(&path).await?;
                             let uids = s.all_uids().await?;
-                            count = uids.len();
                             if let Some(trash) = &trash {
                                 for chunk in uids.chunks(UIDS_PER_COMMAND) {
                                     s.move_messages(chunk, trash).await?;
+                                    moved.fetch_add(chunk.len(), std::sync::atomic::Ordering::SeqCst);
                                 }
+                                count = moved.load(std::sync::atomic::Ordering::SeqCst);
+                            } else {
+                                count = uids.len();
+                                moved.store(count, std::sync::atomic::Ordering::SeqCst);
                             }
                             // Servers refuse to delete the folder a connection has open.
                             s.examine(&inbox).await?;
                         }
+                        asked.store(true, std::sync::atomic::Ordering::SeqCst);
                         s.delete_folder(&path).await?;
                         Ok(count)
                     })
@@ -654,6 +748,18 @@ impl SessionPool {
 
     /// Send a message, keep a copy in Sent, and mark the original as answered.
     pub async fn send(&self, account: AccountId, draft: OutgoingDraft) -> Result<SendReport, EngineError> {
+        self.send_then(account, draft, || {}).await
+    }
+
+    /// [`Self::send`], with `gone_out` called the moment the mail server has taken the
+    /// message. The copy in Sent and the answered mark come after that and can wait for a
+    /// connection that is in use; whoever keeps track of the message must not wait with them.
+    pub async fn send_then(
+        &self,
+        account: AccountId,
+        draft: OutgoingDraft,
+        gone_out: impl FnOnce() + Send,
+    ) -> Result<SendReport, EngineError> {
         let span = info_span!("send", %account, to = draft.to.len(), cc = draft.cc.len(), bcc = draft.bcc.len());
         async {
             let acc = self.store.get_account(account)?;
@@ -685,11 +791,17 @@ impl SessionPool {
                 return Err(e);
             }
             info!(bytes = raw.len(), attachments = attachments.len(), "message sent");
+            gone_out();
 
             let provider_saves = matches!(acc.config.provider, Provider::Gmail | Provider::Microsoft);
+            // From here on nothing is an error any more: the mail went out.
             let sent_folder = self
                 .store
-                .list_folders(account)?
+                .list_folders(account)
+                .unwrap_or_else(|e| {
+                    warn!(error = %e, "sent, but the folders could not be read; no copy saved");
+                    Vec::new()
+                })
                 .into_iter()
                 .find(|f| f.role == Some(FolderRole::Sent))
                 .map(|f| f.path);
@@ -827,15 +939,6 @@ fn check_validity(loc: &MessageLocation, server: u32) -> Result<(), EngineError>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn flag_change_lists() {
-        let c = FlagChange { seen: Some(true), flagged: Some(false), answered: None };
-        assert_eq!(c.imap_lists(), (vec!["\\Seen"], vec!["\\Flagged"]));
-        let f = c.apply(Flags { flagged: true, ..Default::default() });
-        assert!(f.seen && !f.flagged);
-        assert_eq!(FlagChange::default().imap_lists(), (vec![], vec![]));
-    }
 
     /// Review finding: a sync that ran across a new sign-in (or removal, or closing)
     /// put its old connection back, and the next sync used it.

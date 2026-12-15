@@ -20,7 +20,7 @@ use crate::EngineError;
 use crate::actions::{FlagChange, FolderEdit, SessionPool};
 use crate::backend::MailBackend;
 use crate::setup::AccountSetup;
-use crate::sync::{SyncOptions, SyncReport, sync_account_kept, sync_some_folders};
+use crate::sync::{SyncOptions, SyncReport, sync_account_kept};
 
 // A command is sent once over a channel; the size of the biggest one (Send) costs nothing.
 #[allow(clippy::large_enum_variant)]
@@ -369,6 +369,9 @@ impl Drop for EngineHandle {
     }
 }
 
+/// A look at a folder that lost its connection is tried again after this long.
+const REFRESH_AGAIN_AFTER: Duration = Duration::from_secs(2);
+
 pub struct Engine {
     pub(crate) cfg: EngineConfig,
     running: Mutex<HashSet<AccountId>>,
@@ -384,6 +387,11 @@ pub struct Engine {
     outlook_calendar_at: Mutex<HashMap<AccountId, std::time::Instant>>,
     /// One inbox watch per account, see [`crate::watch`].
     watchers: Mutex<HashMap<AccountId, tokio::task::JoinHandle<()>>>,
+    /// Folders waiting for a look after a delete, move or send. A folder that waits already
+    /// is not queued again: ten quick deletes are one look at Trash, not ten.
+    refresh_waiting: Mutex<HashSet<(AccountId, FolderId)>>,
+    /// One look at a time per account, so a connection stays free for what the user clicks.
+    refresh_turn: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
     /// Counts sign-in attempts. A browser sign-in can wait five minutes; when
     /// the user has started a newer attempt, the old one's failure is not news.
     setup_attempt: std::sync::atomic::AtomicU64,
@@ -419,6 +427,8 @@ impl Engine {
                     stopping: std::sync::atomic::AtomicBool::new(false),
                     outlook_calendar_at: Mutex::new(HashMap::new()),
                     watchers: Mutex::new(HashMap::new()),
+                    refresh_waiting: Mutex::new(HashSet::new()),
+                    refresh_turn: Mutex::new(HashMap::new()),
                     setup_attempt: std::sync::atomic::AtomicU64::new(0),
                 });
                 rt.block_on(engine.run(cmd_rx));
@@ -842,27 +852,56 @@ impl Engine {
 
     /// Sync just these folders in the background, then tell the UI to reload.
     pub(crate) fn spawn_refresh(self: Arc<Self>, account: AccountId, folders: Vec<FolderId>) {
+        self.spawn_refresh_try(account, folders, true);
+    }
+
+    fn spawn_refresh_try(self: Arc<Self>, account: AccountId, folders: Vec<FolderId>, first_try: bool) {
+        // A folder that already waits for its look will show this change too.
+        let folders: Vec<FolderId> = {
+            let mut waiting = self.refresh_waiting.lock().unwrap();
+            folders.into_iter().filter(|f| waiting.insert((account, *f))).collect()
+        };
         if folders.is_empty() {
             return;
         }
         tokio::spawn(async move {
-            let result = match self.cfg.store.get_account(account) {
-                Ok(acc) => sync_some_folders(
-                    &self.cfg.store,
-                    self.cfg.backend.as_ref(),
-                    self.cfg.credentials.as_ref(),
-                    &acc,
-                    &folders,
-                    &self.cfg.sync_options,
-                )
-                .await
-                .map(|_| ()),
-                Err(e) => Err(e.into()),
-            };
-            if let Err(e) = result {
-                warn!(%account, error = %e, "folder refresh failed");
+            if !first_try {
+                tokio::time::sleep(REFRESH_AGAIN_AFTER).await;
             }
+            let turn = self.refresh_turn.lock().unwrap().entry(account).or_default().clone();
+            let turn = turn.lock().await;
+            // From here on a new change to these folders needs a look of its own.
+            {
+                let mut waiting = self.refresh_waiting.lock().unwrap();
+                for folder in &folders {
+                    waiting.remove(&(account, *folder));
+                }
+            }
+            // A single folder that failed is logged where it happened.
+            let looked = self.pool.refresh_folders(account, &folders, &self.cfg.sync_options).await;
+            drop(turn);
             let _ = self.events.send(Event::FoldersRefreshed { account }).await;
+            // Several deletes may count on this one look: the folders that lost their
+            // connection are tried once more a little later. Quietly; the next sync shows
+            // them anyway.
+            let again = match looked {
+                // `report.new_mail` is left alone on purpose: what is new in the folder is
+                // mostly the mail the user just moved there, and that is no news. A mail
+                // that arrived in the same moment is in the list, only without a notice.
+                Ok(report) => report.lost_folders,
+                Err(e) if e.connection_lost() => {
+                    warn!(%account, error = %e, "folder refresh failed");
+                    folders
+                }
+                Err(e) => {
+                    warn!(%account, error = %e, "folder refresh failed, the next sync will show it");
+                    Vec::new()
+                }
+            };
+            if first_try && !again.is_empty() {
+                debug!(%account, count = again.len(), "trying the look at these folders once more");
+                self.spawn_refresh_try(account, again, false);
+            }
         });
     }
 

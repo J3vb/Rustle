@@ -9,6 +9,27 @@ use rustle_storage::Store;
 
 use super::*;
 
+/// The main window's view, for what has to reach it from anywhere (Quit).
+struct MainWindow(gpui::WeakEntity<MailView>);
+
+impl gpui::Global for MainWindow {}
+
+pub fn set_main_window(view: &Entity<MailView>, cx: &mut gpui::App) {
+    cx.set_global(MainWindow(view.downgrade()));
+}
+
+/// Ctrl+Q, in whatever window: the main window stops the app, so that every web view is
+/// let go before its window.
+pub fn quit_from_anywhere(cx: &mut gpui::App) {
+    let main = cx.try_global::<MainWindow>().and_then(|main| main.0.upgrade());
+    match main {
+        // After this key press is done with: until then the window it was pressed in
+        // cannot be reached, and a one-mail window would be skipped.
+        Some(main) => cx.defer(move |cx| main.update(cx, |view, cx| view.quit_app(cx))),
+        None => cx.quit(),
+    }
+}
+
 impl MailView {
     /// The view of a window that shows one mail. It has no folder list, saves no layout
     /// or settings and shows no notices or reminders: the main window does all that.
@@ -76,8 +97,11 @@ impl MailView {
                     // Closed with the X in the middle of a reply: the reply is kept as a draft.
                     let closing = view.downgrade();
                     window.on_window_should_close(cx, move |_, cx| {
-                        let _ = closing.update(cx, |view, cx| view.keep_draft(cx));
-                        true
+                        let closing = closing.update(cx, |view, cx| {
+                            view.keep_draft(cx);
+                            view.ready_to_close(cx)
+                        });
+                        closing.unwrap_or(true)
                     });
                     view
                 },
@@ -128,13 +152,74 @@ impl MailView {
     }
 
     /// The main window closes: the one-mail windows go with it. A reply being written there is kept as a draft.
+    /// One whose web view is being made at this moment stays on the list: it closes by itself
+    /// right after and then says so ([`Self::a_reader_closed`]).
     pub fn close_readers(&mut self, cx: &mut Context<Self>) {
-        for (_, w) in std::mem::take(&mut self.readers) {
-            let _ = w.update(cx, |reader, window, cx| {
+        // Messages being written in windows of their own are kept as drafts and close too.
+        self.close_popped_all(cx);
+        self.readers.retain(|(_, w)| {
+            let waits = w.update(cx, |reader, window, cx| {
                 reader.keep_draft(cx);
-                window.remove_window();
+                let ready = reader.ready_to_close(cx);
+                if ready {
+                    window.remove_window();
+                }
+                !ready
+            });
+            waits.unwrap_or(false)
+        });
+    }
+
+    /// Stop the app (Ctrl+Q, the restart after an update). Every web view goes before its
+    /// window; one that is being made at this moment is waited for, a fraction of a second.
+    pub fn quit_app(&mut self, cx: &mut Context<Self>) {
+        self.quit_wanted = true;
+        self.quit_if_ready(cx);
+    }
+
+    fn quit_if_ready(&mut self, cx: &mut Context<Self>) {
+        if !self.quit_wanted {
+            return;
+        }
+        self.close_readers(cx);
+        if self.readers.is_empty() && self.ready_to_close(cx) {
+            #[cfg(test)]
+            {
+                self.has_quit = true;
+            }
+            cx.quit();
+        }
+    }
+
+    /// A one-mail window that waited for its web view has closed now.
+    pub(super) fn a_reader_closed(&mut self, cx: &mut Context<Self>) {
+        self.readers.retain(|(_, w)| w.update(cx, |_, _, _| ()).is_ok());
+        self.quit_if_ready(cx);
+    }
+
+    /// The web view this window waited for is there (and dropped): now the window closes,
+    /// or the whole app when that was asked.
+    pub(super) fn close_after_web(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quit_wanted {
+            self.quit_if_ready(cx);
+            return;
+        }
+        self.close_readers(cx);
+        // The window stayed usable while it waited: what was typed since is kept too.
+        self.keep_draft(cx);
+        window.remove_window();
+        if let Some(main) = self.main.clone() {
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |main, cx| main.a_reader_closed(cx));
             });
         }
+    }
+
+    /// The app is about to stop, or this window is about to close: the one-mail windows
+    /// close first, and every web view is let go before the window it sits in.
+    pub fn before_quit(&mut self, cx: &mut Context<Self>) {
+        self.close_readers(cx);
+        self.let_go_of_web(cx);
     }
 
     /// How many one-mail windows are open.
@@ -143,7 +228,7 @@ impl MailView {
         self.readers.clone()
     }
 
-    fn keep_draft(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn keep_draft(&mut self, cx: &mut Context<Self>) {
         if let Some(compose) = self.compose.clone() {
             compose.update(cx, |c, cx| {
                 if !c.busy {
@@ -161,7 +246,7 @@ impl MailView {
         self.send_all(cmds);
         self.compose_sees(event, cx);
         self.invite_sees(event);
-        if self.reader_is_done() {
+        if self.reader_is_done() && self.ready_to_close(cx) {
             window.remove_window();
         }
         cx.notify();
@@ -178,7 +263,11 @@ impl MailView {
         if !self.reader || !self.state.single_is_gone() {
             return;
         }
-        let (Some(main), Some(id)) = (self.main.take(), self.state.single_id()) else { return };
+        if std::mem::replace(&mut self.told_main, true) {
+            return;
+        }
+        // The link to the main window stays: this window still tells it when it has closed.
+        let (Some(main), Some(id)) = (self.main.clone(), self.state.single_id()) else { return };
         cx.defer(move |cx| {
             let _ = main.update(cx, |main, cx| {
                 if main.state.removed_elsewhere(&[id]) {
@@ -194,13 +283,13 @@ impl MailView {
             self.close_link_warning(false, cx);
         } else if self.menu.take().is_some() || std::mem::take(&mut self.move_menu) || self.text_sel.take().is_some() {
             cx.notify();
-        } else if self.compose.is_none() {
+        } else if self.compose.is_none() && self.ready_to_close(cx) {
             window.remove_window();
         }
     }
 
     pub(super) fn render_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        if self.reader_is_done() {
+        if self.reader_is_done() && self.ready_to_close(cx) {
             window.remove_window();
         }
         let trouble = match &self.state.status {
