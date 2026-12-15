@@ -218,12 +218,17 @@ pub fn trusted_hosts_with(account: &Account, manual: Option<&str>) -> Vec<String
     }
     let typed = manual.and_then(|m| reqwest::Url::parse(m).ok()).and_then(|u| u.host_str().map(host_name));
     if let Some(host) = typed.filter(|h| !h.is_empty()) {
+        let email_domain = account.config.email.rsplit_once('@').map(|(_, d)| host_name(d));
         let below = if host == "icloud.com" || host.ends_with(".icloud.com") {
-            "*.icloud.com".to_string()
+            Some("*.icloud.com".to_string())
+        } else if psl::suffix_str(&host) == Some(host.as_str()) || email_domain.as_deref() == Some(host.as_str()) {
+            // A name anyone can register under (`duckdns.org`), or the mail domain's own
+            // website: only that host itself, never everything below it.
+            None
         } else {
-            format!("*.{host}")
+            Some(format!("*.{host}"))
         };
-        for h in [host, below] {
+        for h in std::iter::once(host).chain(below) {
             if !hosts.contains(&h) {
                 hosts.push(h);
             }
@@ -640,6 +645,15 @@ mod tests {
         let trusted = trusted_hosts_with(&account, Some("https://me.duckdns.org/dav/"));
         assert!(rustle_protocol::caldav::host_is_trusted("me.duckdns.org", &trusted));
         assert!(!rustle_protocol::caldav::host_is_trusted("you.duckdns.org", &trusted));
+        // Typed the shared name itself, or the mail domain: only that one host.
+        assert_eq!(
+            trusted_hosts_with(&account, Some("https://duckdns.org/")),
+            [base.clone(), vec!["duckdns.org".to_string()]].concat()
+        );
+        assert_eq!(
+            trusted_hosts_with(&account, Some("https://me.com/")),
+            [base.clone(), vec!["me.com".to_string()]].concat()
+        );
         assert_eq!(
             start_url_with(&account, Some("https://caldav.icloud.com/")).as_deref(),
             Some("https://caldav.icloud.com/")
