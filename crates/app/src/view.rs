@@ -1906,9 +1906,7 @@ impl MailView {
             let result = task.await.unwrap_or_else(|| Err(anyhow::anyhow!("the save stopped")));
             let _ = this.update(cx, |view, cx| {
                 view.state.status = match result {
-                    Ok((path, true, checked)) => {
-                        Status::Ok(format!("Saved {}.{}", path.display(), crate::scan::not_checked_note(checked)))
-                    }
+                    Ok((path, true, checked)) => Status::Ok(crate::scan::saved_status(&path, checked)),
                     Ok((path, false, checked)) => Status::Ok(format!(
                         "Saved {} but did not open it: this kind of file can run programs.{}",
                         path.display(),
@@ -1950,9 +1948,7 @@ impl MailView {
             };
             let _ = this.update(cx, |view, cx| {
                 view.state.status = match result {
-                    Ok((path, checked)) => {
-                        Status::Ok(format!("Saved {}.{}", path.display(), crate::scan::not_checked_note(checked)))
-                    }
+                    Ok((path, checked)) => Status::Ok(crate::scan::saved_status(&path, checked)),
                     Err(e) => {
                         tracing::warn!(error = %e, "could not save attachment");
                         Status::Error(format!("Attachment: {e}"))
@@ -8094,7 +8090,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-1.4\n");
         view.read_with(cx, |v, _| {
-            assert_eq!(v.state.status, Status::Ok(format!("Saved {}.", target.display())));
+            assert_eq!(v.state.status, Status::Ok(format!("Saved {}", target.display())));
         });
     }
 

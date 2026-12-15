@@ -151,7 +151,7 @@ impl MailView {
                 view.state.status = match result {
                     Ok((path, checked)) => {
                         tracing::info!(checked, "mail saved as a file");
-                        Status::Ok(format!("Saved {}.{}", path.display(), crate::scan::not_checked_note(checked)))
+                        Status::Ok(crate::scan::saved_status(&path, checked))
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "could not save the mail as a file");

@@ -33,8 +33,8 @@ use windows::Win32::System::SystemServices::{SE_GROUP_INTEGRITY, SECURITY_MANDAT
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
     GetCurrentProcess, GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_FORCEOFFFEEDBACK,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -174,7 +174,7 @@ pub fn spawn_confined(program: &Path, args: &[String], memory_limit: usize) -> s
         .and_then(|_| {
             let mut info = STARTUPINFOEXW::default();
             info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-            info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            info.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_FORCEOFFFEEDBACK;
             info.StartupInfo.hStdInput = in_read.0;
             info.StartupInfo.hStdOutput = out_write.0;
             info.lpAttributeList = list;

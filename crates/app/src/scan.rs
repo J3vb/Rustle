@@ -3,6 +3,11 @@
 //! Windows it asks the installed virus scanner (Windows Security or another one
 //! that plugs into AMSI). The EICAR test file is always caught, so the warning
 //! can be tried on any PC without real malware.
+//!
+//! Known limit: when no scanner is registered with AMSI, Windows answers "clean"
+//! rather than an error, so Rustle cannot tell "checked and clean" from "nobody
+//! looked". Windows Security is on by default, so this only matters on PCs where
+//! it was turned off without another scanner taking its place.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
@@ -87,6 +92,16 @@ pub fn not_checked_note(checked: bool) -> &'static str {
     if cfg!(windows) && !checked { " Not checked for viruses: no virus scanner answered." } else { "" }
 }
 
+/// The status line after a save. The path is left without a full stop after it,
+/// so it can be copied as it is.
+pub fn saved_status(path: &std::path::Path, checked: bool) -> String {
+    if not_checked_note(checked).is_empty() {
+        format!("Saved {}", path.display())
+    } else {
+        format!("Saved {} (not checked for viruses: no virus scanner answered)", path.display())
+    }
+}
+
 /// Check, and turn a flagged result into an error that says what happened.
 /// Ok(true) when a scanner looked, Ok(false) when none could.
 pub fn refuse_if_flagged(bytes: &[u8], name: &str) -> Result<bool, Flagged> {
@@ -123,11 +138,15 @@ fn refuse_nested(bytes: &[u8], name: &str, depth: usize) -> Result<bool, Flagged
 fn is_a_mail(bytes: &[u8], name: &str) -> bool {
     const KNOWN: &[&str] =
         &["from", "to", "subject", "date", "received", "return-path", "mime-version", "message-id", "content-type"];
-    if name.to_ascii_lowercase().ends_with(".eml") {
+    if crate::attachments::safe_file_name(name).to_ascii_lowercase().ends_with(".eml") {
         return true;
     }
     // Long Received and signature chains can take many kilobytes.
     let mut head = &bytes[..bytes.len().min(1_048_576)];
+    head = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    while let [b' ' | b'\t' | b'\r' | b'\n', rest @ ..] = head {
+        head = rest;
+    }
     // A mailbox file starts with a "From sender date" line before the headers.
     if head.starts_with(b"From ") {
         let Some(end) = head.iter().position(|b| *b == b'\n') else { return false };
@@ -158,12 +177,13 @@ fn is_a_mail(bytes: &[u8], name: &str) -> bool {
 /// [`refuse_attachment`] with a time limit; gives the bytes back when they may be
 /// used, and whether a scanner looked at them.
 pub fn attachment_in_time(bytes: Vec<u8>, name: String) -> anyhow::Result<(Vec<u8>, bool)> {
+    let len = bytes.len();
     let (bytes, verdict) = in_time(
         move || {
             let verdict = refuse_attachment(&bytes, &name);
             (bytes, verdict)
         },
-        TIME_LIMIT,
+        limit_for(len),
         None,
     )
     .map_err(|e| anyhow::anyhow!("{e}. Rustle did not save or open it."))?;
@@ -173,12 +193,13 @@ pub fn attachment_in_time(bytes: Vec<u8>, name: String) -> anyhow::Result<(Vec<u
 
 /// [`refuse_if_any_attachment_flagged`] with a time limit, for a whole mail.
 pub fn whole_mail_in_time(raw: Vec<u8>) -> anyhow::Result<(Vec<u8>, bool)> {
+    let len = raw.len();
     let (raw, verdict) = in_time(
         move || {
             let verdict = refuse_if_any_attachment_flagged(&raw);
             (raw, verdict)
         },
-        TIME_LIMIT,
+        limit_for(len),
         None,
     )
     .map_err(|e| anyhow::anyhow!("{e}. Rustle did not save the mail."))?;
@@ -205,6 +226,13 @@ pub fn on_own_thread<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static
 
 /// Longest a virus check may take before Rustle gives up on the file.
 pub const TIME_LIMIT: Duration = Duration::from_secs(60);
+
+/// Time for checking `len` bytes, which may hold many parts each checked on
+/// their own: [`TIME_LIMIT`] plus 2 seconds a megabyte, at most 10 minutes.
+fn limit_for(len: usize) -> Duration {
+    let extra = Duration::from_secs(2 * (len / 1_048_576) as u64);
+    (TIME_LIMIT + extra).min(Duration::from_secs(600))
+}
 
 /// Check `bytes` on a thread of its own, within `limit`; gives them back with the
 /// answer. It is not given up when the mail closes: the preview pool waits for
@@ -466,9 +494,14 @@ pub mod tests {
         assert!(!is_a_mail(b"PK\x03\x04 zip data", "a.zip"));
         assert!(!is_a_mail(b"INFO: started\nWARN: slow\n\nrest", "server.log"), "no header every mail has");
         assert!(!is_a_mail(b"From: a@b.c\nno colon here\n\n", "note.txt"));
+        assert!(is_a_mail(b"\xEF\xBB\xBF\r\n From: a@b.c\nSubject: x\n\nbody", "x"), "BOM and blank lines first");
+        assert!(is_a_mail(b"data", "mail.eml."), "name as it is saved");
         assert!(is_a_mail(b"From a@b.c Mon Jan  1 00:00:00 2024\nFrom: a@b.c\nSubject: x\n\nbody", "archive"), "mbox");
         assert!(!not_checked_note(true).contains("Not checked"));
         assert_eq!(not_checked_note(false).is_empty(), cfg!(not(windows)));
+        let path = std::path::Path::new("x.pdf");
+        assert_eq!(saved_status(path, true), "Saved x.pdf");
+        assert!(saved_status(path, false).starts_with("Saved x.pdf"));
     }
 
     /// Review finding: a mail sent as plain bytes inside a mail was not unpacked
@@ -515,6 +548,14 @@ pub mod tests {
         }
         assert_eq!(in_time(|| 1, Duration::from_secs(5), None), Ok(1), "still checks after many panics");
         assert!(RUNNING.load(Ordering::SeqCst) <= before + 2, "other tests may run checks too");
+    }
+
+    /// Review finding: a big mail could run out of time with a fixed limit.
+    #[test]
+    fn big_files_get_more_time() {
+        assert_eq!(limit_for(0), TIME_LIMIT);
+        assert_eq!(limit_for(25 * 1_048_576), TIME_LIMIT + Duration::from_secs(50));
+        assert_eq!(limit_for(usize::MAX), Duration::from_secs(600));
     }
 
     /// Review finding: a scanner that hangs held a background thread for ever.
