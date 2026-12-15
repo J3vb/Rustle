@@ -62,6 +62,7 @@ struct State {
     modseq_of: BTreeMap<String, (u64, u64)>,
     web: BTreeMap<String, (String, Vec<u8>)>,
     web_fetches: u32,
+    unsubscribed: Vec<String>,
     examined: Vec<String>,
     /// The server does not tell whether flags changed (no CONDSTORE).
     no_modseq: bool,
@@ -283,6 +284,11 @@ impl FakeBackend {
     /// The addresses calendar discovery started from.
     pub fn calendar_starts(&self) -> Vec<String> {
         self.state.lock().unwrap().dav.starts.clone()
+    }
+
+    /// The one-click unsubscribe addresses that were asked.
+    pub fn unsubscribed(&self) -> Vec<String> {
+        self.state.lock().unwrap().unsubscribed.clone()
     }
 
     /// The hosts the last calendar client may send the login to.
@@ -694,6 +700,11 @@ impl MailBackend for FakeBackend {
         let mut st = self.state.lock().unwrap();
         st.web_fetches += 1;
         st.web.get(url).cloned().ok_or_else(|| EngineError::Server(format!("404 for {url}")))
+    }
+
+    async fn unsubscribe_one_click(&self, url: &str) -> Result<(), EngineError> {
+        self.state.lock().unwrap().unsubscribed.push(url.to_string());
+        Ok(())
     }
 
     async fn dav(
