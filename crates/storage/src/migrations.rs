@@ -302,4 +302,11 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE messages ADD COLUMN flags_changed_at INTEGER NOT NULL DEFAULT 0;
     "#,
+    // 21: saved searches, search texts kept in the folder list.
+    r#"
+    CREATE TABLE saved_searches (
+        id    INTEGER PRIMARY KEY,
+        query TEXT NOT NULL UNIQUE COLLATE NOCASE
+    );
+    "#,
 ];

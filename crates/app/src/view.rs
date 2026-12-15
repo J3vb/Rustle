@@ -48,6 +48,7 @@ mod keys;
 mod outbox;
 mod reader;
 mod reminders;
+mod saved_searches;
 mod sidebar;
 mod web;
 mod window_place;
@@ -379,6 +380,8 @@ pub struct MailView {
     pdfs: HashMap<(MessageId, usize), PdfView>,
     search: Entity<TextInput>,
     _search_sub: Subscription,
+    /// Searches kept in the folder list.
+    saved_searches: Vec<rustle_storage::SavedSearch>,
     /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
     search_round: u64,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
@@ -528,6 +531,7 @@ impl MailView {
             reading_shown: None,
             pictures: HashMap::new(),
             pdfs: HashMap::new(),
+            saved_searches: Self::load_saved_searches(&store),
             search,
             _search_sub: search_sub,
             search_round: 0,
@@ -1945,6 +1949,7 @@ impl MailView {
                         .w(scaled(280.))
                         .child(self.search.clone()),
                 )
+                .children(self.render_save_search(cx))
             })
             // On the mail screen the orange New mail button of the folder list does this.
             .when(self.screen != Screen::Mail, |d| {
@@ -6438,7 +6443,7 @@ mod tests {
         });
     }
 
-    fn search_text(view: &Entity<MailView>, cx: &mut VisualTestContext) -> String {
+    pub(super) fn search_text(view: &Entity<MailView>, cx: &mut VisualTestContext) -> String {
         view.read_with(cx, |v, cx| v.search.read(cx).text().to_string())
     }
 
@@ -8401,6 +8406,7 @@ mod tests {
 
     mod actions;
     mod notice_privacy;
+    mod saved_searches;
     mod templates;
     mod web;
     mod window_place;
