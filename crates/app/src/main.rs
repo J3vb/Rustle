@@ -97,7 +97,7 @@ fn main() -> Result<()> {
         match start {
             Start::Ready(ready, security) => {
                 let (store, cfg) = *ready;
-                open_main(store, cfg, security, demo, &paths, logs, cx).detach_and_log_err(cx)
+                open_main(store, cfg, security, &paths, logs, None, cx).detach_and_log_err(cx)
             }
             Start::Locked(mode) => {
                 open_unlock(mode, slot, paths, logs, AfterLock::default(), cx).detach_and_log_err(cx);
@@ -151,6 +151,8 @@ struct AfterLock {
     not_kept: Option<String>,
     /// Closes when the old engine has stopped. A new engine waits for it, so two never run at once.
     stopping: Option<async_channel::Receiver<()>>,
+    /// Where the mail window was, so it comes back in the same place and size.
+    bounds: Option<WindowBounds>,
 }
 
 /// The small window that asks for the unlock password; opens the mail window once it is right.
@@ -168,6 +170,7 @@ fn open_unlock(
         let view = cx.new(|cx| UnlockView::new(mode, slot.clone(), db, cx).with_note(after.not_kept));
         let handle = window.window_handle();
         let stopping = Rc::new(RefCell::new(after.stopping));
+        let bounds = after.bounds;
         cx.subscribe(&view, move |view, ev: &UnlockEvent, cx| {
             let UnlockEvent::Unlocked(key) = ev;
             let (key, slot, paths, logs) = (key.clone(), slot.clone(), paths.clone(), logs.clone());
@@ -176,7 +179,7 @@ fn open_unlock(
                     let security = Security { slot, key };
                     // Remove the unlock window only once the mail window exists: with no window
                     // at all for a moment, the app would quit.
-                    let opening = open_main(ready.0, ready.1, Some(security), false, &paths, logs, cx);
+                    let opening = open_main(ready.0, ready.1, Some(security), &paths, logs, bounds, cx);
                     cx.spawn(async move |cx| {
                         let opened = opening.await;
                         cx.update(|cx| match opened {
@@ -208,6 +211,9 @@ fn open_unlock(
                 None => open(view, cx),
                 Some(stopped) => {
                     tracing::info!("waiting for the old engine to stop before opening the mail");
+                    view.update(cx, |v, cx| {
+                        v.set_note("Finishing what was still running (a mail being sent, a move)…", cx)
+                    });
                     cx.spawn(async move |cx| {
                         // Closed (an error) once the engine has stopped.
                         let _ = stopped.recv().await;
@@ -227,12 +233,14 @@ fn open_main(
     store: Store,
     mut engine_cfg: EngineConfig,
     security: Option<Security>,
-    demo: bool,
     paths: &AppPaths,
     logs: LogBuffer,
+    bounds: Option<WindowBounds>,
     cx: &mut App,
 ) -> gpui::Task<anyhow::Result<gpui::WindowHandle<MailView>>> {
     let settings_file = SettingsFile(Some(paths.config_dir.join("settings.json")));
+    // Only the demo has no key (its store is in memory); it keeps its own quick sync time.
+    let demo = security.is_none();
     if !demo {
         engine_cfg.sync_interval = settings_file.load().sync_interval();
     }
@@ -243,7 +251,11 @@ fn open_main(
     // Only where the key is kept, never the key itself: the lock handler outlives the window.
     let slot = security.as_ref().map(|s| s.slot.clone());
     let paths = paths.clone();
-    cx.open_window(window_options("Rustle", 1280., 800., cx), move |window, cx| {
+    let mut options = window_options("Rustle", 1280., 800., cx);
+    if bounds.is_some() {
+        options.window_bounds = bounds;
+    }
+    cx.open_window(options, move |window, cx| {
         let view = cx.new(|cx| {
             let mut view = MailView::new(store, link::EngineLink::new(engine), logs.clone(), layout_file, cx);
             view.use_settings(settings_file, cx);
@@ -270,7 +282,8 @@ fn open_main(
             cx.subscribe(&view, move |view, locked: &Locked, cx| {
                 tracing::info!(why = ?locked.why, "locked; asking for the unlock password again");
                 let stopping = view.update(cx, |v, _| v.take_engine_stopper());
-                let after = AfterLock { not_kept: locked.not_kept.clone(), stopping };
+                let bounds = handle.update(cx, |_, window, _| window.window_bounds()).ok();
+                let after = AfterLock { not_kept: locked.not_kept.clone(), stopping, bounds };
                 // The unlock window opens first, so the app is never without a window. Without
                 // it the mail must not stay on screen: close Rustle instead.
                 let opening = open_unlock(UnlockMode::Away, slot.clone(), paths.clone(), logs.clone(), after, cx);

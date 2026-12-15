@@ -1731,10 +1731,15 @@ impl MailView {
         let dir = crate::attachments::download_dir().unwrap_or_default();
         let name = crate::attachments::safe_file_name(&att.filename);
         let chosen = cx.prompt_for_new_path(&dir, Some(&name));
-        let store = self.state.store().clone();
         cx.spawn(async move |this, cx| {
             let result = match chosen.await {
                 Ok(Ok(Some(path))) => {
+                    // The store is taken only now: a save window left open while Rustle locked
+                    // must not keep the key alive, nor write the attachment after the lock.
+                    let Ok(Some(store)) = this.update(cx, |view, cx| view.store_if_unlocked(cx)) else {
+                        tracing::info!("save window answered after a lock; nothing saved");
+                        return;
+                    };
                     cx.background_spawn(async move {
                         crate::attachments::save_to(&store, message, att.index, &path)?;
                         anyhow::Ok(path)

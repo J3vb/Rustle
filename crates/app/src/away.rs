@@ -107,6 +107,21 @@ impl Away {
     }
 }
 
+#[cfg(windows)]
+static IDLE_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static LOCK_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static SLEEP_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// These checks run every 2 seconds: say once when one fails, not every time.
+#[cfg(windows)]
+fn warn_once(flag: &std::sync::atomic::AtomicBool, what: &str) {
+    if !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "{what}");
+    }
+}
+
 /// Total time asleep since Windows started: the tick count runs on during sleep, the
 /// "unbiased" interrupt time does not. A clock change or a busy window changes neither.
 #[cfg(windows)]
@@ -116,6 +131,7 @@ pub fn time_asleep() -> Option<Duration> {
     let mut awake_100ns = 0u64;
     // SAFETY: an out-pointer to a local u64.
     if unsafe { QueryUnbiasedInterruptTime(&mut awake_100ns) } == 0 {
+        warn_once(&SLEEP_FAILED, "Windows did not say how long it slept; Rustle cannot lock on sleep");
         return None;
     }
     // SAFETY: no arguments.
@@ -137,6 +153,7 @@ pub fn system_idle() -> Option<Duration> {
     let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     // SAFETY: `info` is a valid LASTINPUTINFO with cbSize set, as the call asks.
     if unsafe { GetLastInputInfo(&mut info) } == 0 {
+        warn_once(&IDLE_FAILED, "Windows did not say how long the user was away; key presses in Rustle count");
         return None;
     }
     // SAFETY: no arguments. Both counts wrap after 49 days; wrapping_sub keeps the difference right.
@@ -169,6 +186,7 @@ pub fn windows_locked() -> bool {
         )
     };
     if ok == 0 || buffer.is_null() {
+        warn_once(&LOCK_FAILED, "Windows did not say whether it is locked; Rustle cannot lock with it");
         return false;
     }
     let locked = if bytes as usize >= std::mem::size_of::<WTSINFOEXW>() {

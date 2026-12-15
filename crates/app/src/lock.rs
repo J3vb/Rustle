@@ -169,6 +169,12 @@ impl UnlockView {
         }
     }
 
+    /// Show a line under the text, for example why unlocking takes a moment.
+    pub fn set_note(&mut self, note: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.note = Some(note.into());
+        cx.notify();
+    }
+
     pub fn with_note(mut self, note: Option<String>) -> Self {
         self.note = note.map(Into::into);
         self

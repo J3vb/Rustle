@@ -205,6 +205,15 @@ impl MailView {
         cx.emit(Locked { why, not_kept });
     }
 
+    /// The store, unless a lock has started (for work that waited on the user, such as a save window).
+    pub(super) fn store_if_unlocked(&self, cx: &gpui::App) -> Option<rustle_storage::Store> {
+        let locked = match &self.main {
+            Some(main) => main.upgrade().is_none_or(|m| m.read(cx).away.away.locking),
+            None => self.away.away.locking,
+        };
+        (!locked).then(|| self.state.store().clone())
+    }
+
     /// The main window closes (quit): stop the engine without making the window wait.
     pub fn stop_engine_in_background(&mut self) {
         self.engine.stop_in_background();
