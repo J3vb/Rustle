@@ -10,7 +10,7 @@ use rustle_storage::Store;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
-use crate::sidebar::{Collapsed, Order};
+use crate::sidebar::{Collapsed, Hidden, Order};
 
 /// Their name in the store.
 const NAME: &str = "folder_list";
@@ -26,6 +26,8 @@ pub struct FolderPrefs {
     pub order: Order,
     /// The folder that was open, so it opens again at the next start.
     pub last_folder: Option<FolderKey>,
+    /// The folders left out of the folder list.
+    pub hidden: Hidden,
 }
 
 /// A folder by account address and path: folder ids change when the mail is downloaded again.

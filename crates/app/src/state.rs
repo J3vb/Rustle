@@ -7,10 +7,11 @@ use rustle_engine::{Command, Event, FlagChange, FolderEdit};
 use rustle_storage::Store;
 use tracing::{debug, error, info};
 
-use crate::sidebar::{Collapsed, Order, arrange};
+use crate::sidebar::{Collapsed, Hidden, Order, arrange};
 
 mod all_inboxes;
 mod delete;
+mod hidden;
 mod marks;
 mod notice;
 mod outbox;
@@ -114,6 +115,12 @@ pub struct MailState {
     pub collapsed: Collapsed,
     /// Your own order of the folder list.
     pub order: Order,
+    /// The folders left out of the folder list.
+    pub hidden: Hidden,
+    /// The accounts that show their hidden folders for now (not saved).
+    revealed: HashSet<AccountId>,
+    /// Folders being renamed or deleted, as they were: what was hidden follows them.
+    folder_edits: HashMap<FolderId, hidden::EditNote>,
     /// A window for one mail: the list holds only this message, whatever folder or search is open elsewhere.
     single: Option<MessageId>,
     pub selected_folder: Option<FolderId>,
@@ -194,13 +201,13 @@ fn thread_key(m: &MessageSummary) -> i64 {
 impl MailState {
     #[cfg(test)]
     pub fn new(store: Store) -> Self {
-        Self::arranged(store, Collapsed::default(), Order::default())
+        Self::arranged(store, Collapsed::default(), Order::default(), Hidden::default())
     }
 
     /// The state behind a window that shows one mail. The message is selected; `open_selected`
     /// shows it. When it is deleted or moved away the list is empty and nothing is selected.
     pub fn single(store: Store, message: MessageId) -> Self {
-        let mut s = Self::arranged(store, Collapsed::default(), Order::default());
+        let mut s = Self::arranged(store, Collapsed::default(), Order::default(), Hidden::default());
         s.single = Some(message);
         s.conversations = false;
         s.selected_folder = s.store.message_summary(message).ok().flatten().map(|m| m.folder_id);
@@ -242,12 +249,15 @@ impl MailState {
 
     /// Start with what the user closed and the order they chose, so the first folder
     /// that opens is the Inbox of the account they put on top.
-    pub fn arranged(store: Store, collapsed: Collapsed, order: Order) -> Self {
+    pub fn arranged(store: Store, collapsed: Collapsed, order: Order, hidden: Hidden) -> Self {
         let mut s = Self {
             store,
             accounts: Vec::new(),
             collapsed,
             order,
+            hidden,
+            revealed: HashSet::new(),
+            folder_edits: HashMap::new(),
             single: None,
             selected_folder: None,
             all_inboxes: false,
@@ -330,7 +340,10 @@ impl MailState {
 
     fn default_folder(&self) -> Option<FolderId> {
         let first = self.accounts.first()?;
-        first.folders.iter().find(|f| f.role == Some(FolderRole::Inbox)).or(first.folders.first()).map(|f| f.id)
+        // A folder on screen if there is one: not one you hid.
+        self.first_shown(Some(first.account.id)).or_else(|| self.first_shown(None)).or_else(|| {
+            first.folders.iter().find(|f| f.role == Some(FolderRole::Inbox)).or(first.folders.first()).map(|f| f.id)
+        })
     }
 
     fn reload_messages(&mut self) {
@@ -869,13 +882,15 @@ impl MailState {
         self.selected_message
     }
 
-    /// The folders on screen in the folder list, in order: not the ones inside a closed account or folder.
+    /// The folders on screen in the folder list, in order: not the ones inside a closed
+    /// account or folder, nor hidden ones.
     fn folder_order(&self) -> Vec<FolderId> {
         self.accounts
             .iter()
             .filter(|t| !self.collapsed.account_closed(&t.account.config.email))
             .flat_map(|t| {
-                crate::sidebar::folder_lines(&t.account.config.email, &t.folders, &self.collapsed)
+                let reveal = self.reveals_hidden(t.account.id);
+                crate::sidebar::folder_lines(&t.account.config.email, &t.folders, &self.collapsed, &self.hidden, reveal)
                     .into_iter()
                     .filter(|l| l.folder.selectable)
                     .map(|l| l.folder.id)
@@ -919,15 +934,15 @@ impl MailState {
 
     /// Can the folder go one place up (-1) or down (+1)?
     pub fn can_step_folder(&self, folder: FolderId, by: isize) -> bool {
-        self.place_of(folder)
-            .is_some_and(|(ix, path)| crate::sidebar::neighbour(&self.accounts[ix].folders, &path, by).is_some())
+        self.place_of(folder).is_some_and(|(ix, path)| self.visible_neighbour(ix, &path, by).is_some())
     }
 
-    /// Move a folder one place up (-1) or down (+1) among the folders next to it.
+    /// Move a folder one place up (-1) or down (+1) among the folders next to it on screen.
     pub fn step_folder(&mut self, folder: FolderId, by: isize) -> bool {
         let Some((ix, path)) = self.place_of(folder) else { return false };
+        let Some(target) = self.visible_neighbour(ix, &path, by) else { return false };
         let tree = &self.accounts[ix];
-        let changed = self.order.step_folder(&tree.account.config.email, &tree.folders, &path, by);
+        let changed = self.order.move_folder(&tree.account.config.email, &tree.folders, &path, &target);
         if changed {
             debug!(%folder, by, "folder moved one place in the folder list");
             self.refresh_counts();
@@ -1743,9 +1758,18 @@ impl MailState {
                 });
                 // If the open folder was the deleted one, this goes back to the Inbox.
                 self.reload();
+                self.settle_folder_edits(match edit {
+                    FolderEdit::Renamed { folder, .. } => Some(*folder),
+                    _ => None,
+                });
+                // A new name can be one that is hidden by default (Sync Issues).
+                self.leave_hidden_folder();
             }
-            Event::FolderEditFailed { error } => {
+            Event::FolderEditFailed { folder, error } => {
                 self.status = Status::Error(format!("Folder not changed: {error}"));
+                if let Some(folder) = folder {
+                    self.settle_failed_edit(*folder);
+                }
                 self.reload();
             }
         }
@@ -1781,6 +1805,7 @@ mod tests {
     use super::*;
 
     mod all_inboxes;
+    mod hidden;
     use rustle_accounts::preset;
     use rustle_domain::{Address, Flags, MessageHeaders, Provider};
     use rustle_engine::SyncReport;
@@ -3092,7 +3117,10 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         s.apply_event(&deleted(2, false));
         assert_eq!(status(&s), "Folder \"Clients\" and its 2 messages deleted for good");
 
-        s.apply_event(&Event::FolderEditFailed { error: "There is already a folder with that name.".into() });
+        s.apply_event(&Event::FolderEditFailed {
+            folder: None,
+            error: "There is already a folder with that name.".into(),
+        });
         assert!(
             matches!(&s.status, Status::Error(e) if e == "Folder not changed: There is already a folder with that name.")
         );
