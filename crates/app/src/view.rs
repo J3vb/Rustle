@@ -43,6 +43,7 @@ use crate::state::{BodyView, ListFooter, MailState, SpamAction, Status, ThreadRo
 use crate::theme::{Theme, scaled};
 
 mod actions;
+mod compose_window;
 mod invite;
 mod outbox;
 mod reader;
@@ -321,6 +322,8 @@ pub struct MailView {
     _form_sub: Option<Subscription>,
     compose: Option<Entity<ComposeView>>,
     _compose_sub: Option<Subscription>,
+    /// Messages written in windows of their own.
+    popped: Vec<compose_window::Popped>,
     move_menu: bool,
     /// How much of the row of buttons above a mail fits in the reading pane.
     action_shape: actions::Shape,
@@ -482,6 +485,7 @@ impl MailView {
             _form_sub: None,
             compose: None,
             _compose_sub: None,
+            popped: Vec::new(),
             move_menu: false,
             action_shape: actions::Shape::default(),
             action_row: Vec::new(),
@@ -855,23 +859,42 @@ impl MailView {
     }
 
     fn show_compose(&mut self, view: Entity<ComposeView>, cx: &mut Context<Self>) {
-        self._compose_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &ComposeEvent, cx| match ev {
-            ComposeEvent::Send(cmd) => this.engine.send((**cmd).clone()),
-            ComposeEvent::Close { kept } => {
-                if *kept {
-                    this.state.status =
-                        Status::Ok("Kept as a draft. The Drafts button at the top opens it again.".into());
-                }
-                this.close_compose(cx);
-            }
-            ComposeEvent::Discard => this.close_compose(cx),
-            ComposeEvent::DraftSaved => this.refresh_drafts(cx),
-        }));
+        self._compose_sub =
+            Some(cx.subscribe(&view, |this: &mut Self, from, ev: &ComposeEvent, cx| this.compose_event(&from, ev, cx)));
         let line_px = self.settings.line_spacing.line_px();
         view.update(cx, |v, cx| v.set_line_px(line_px, cx));
+        if self.reader {
+            // A one-mail window is a window of its own already.
+            view.update(cx, |v, cx| v.set_popped(cx));
+        }
         self.pending_focus = Some(view.read(cx).first_field(cx));
         self.compose = Some(view);
         cx.notify();
+    }
+
+    /// What a message being written asks for, in the main window or in its own.
+    fn compose_event(&mut self, from: &Entity<ComposeView>, ev: &ComposeEvent, cx: &mut Context<Self>) {
+        match ev {
+            ComposeEvent::Send(cmd) => self.engine.send((**cmd).clone()),
+            ComposeEvent::Close { kept } => {
+                if *kept {
+                    self.state.status =
+                        Status::Ok("Kept as a draft. The Drafts button at the top opens it again.".into());
+                }
+                self.close_compose_of(from, cx);
+            }
+            ComposeEvent::Discard => self.close_compose_of(from, cx),
+            ComposeEvent::DraftSaved => self.refresh_drafts(cx),
+            ComposeEvent::PopOut => self.pop_out_compose(cx),
+        }
+    }
+
+    fn close_compose_of(&mut self, compose: &Entity<ComposeView>, cx: &mut Context<Self>) {
+        if self.compose.as_ref() == Some(compose) {
+            self.close_compose(cx);
+        } else {
+            self.close_popped(compose, cx);
+        }
     }
 
     /// Use the settings stored in this file, and save later changes there.
@@ -1077,15 +1100,17 @@ impl MailView {
 
     fn compose_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
         use rustle_engine::Event;
-        let Some(view) = self.compose.clone() else { return };
-        if !view.read(cx).busy {
+        // The one that was sent: in the main window, or in a window of its own.
+        let Some(view) =
+            self.compose.iter().chain(self.popped.iter().map(|p| &p.compose)).find(|c| c.read(cx).busy).cloned()
+        else {
             return;
-        }
+        };
         match event {
             Event::SendQueued { .. } => {
                 // It is in the outbox now and goes out from there; the draft has done its job.
                 view.update(cx, |v, _| v.drop_draft());
-                self.close_compose(cx);
+                self.close_compose_of(&view, cx);
             }
             // It did not pass the checks: the screen stays open to put it right.
             Event::SendFailed { error, kept: rustle_engine::Kept::No, .. } => {
@@ -8087,6 +8112,7 @@ mod tests {
     }
 
     mod actions;
+    mod compose_window;
     mod templates;
     mod web;
 }

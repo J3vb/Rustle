@@ -67,6 +67,10 @@ Double-click a mail in the list, or right-click it and pick **Open in its own wi
 
 Esc closes the window. It also closes by itself when its mail is deleted or moved, here or in the main window. Double-click the same mail again and its window comes to the front. On a closed conversation the double-click opens the newest mail. All these windows close together with the main window; a reply you were writing is kept as a draft.
 
+## Writing in its own window
+
+**Own window** at the top of the message you are writing moves it to a window of its own. The main window is free again, so you can read other mail while you write. You can have several of these windows at once. Send, Esc and Discard work there as usual. Closing the window with the X, or closing Rustle, keeps what you wrote as a draft.
+
 ## Writing with bold and lists
 
 The **B**, **I**, **U** and **• List** buttons sit above the text you write. Mark text and press one, or press it first and type. In a list, Enter starts the next bullet (a line like `1. ` counts on); Enter on an empty bullet ends the list. A mail with bold, italic, underline or a list goes out with two versions inside, plain text and HTML, so every mail program can show it. In the HTML version web addresses become links and quoted lines (`>`) get a line in front. A mail without any of this is sent as plain text, as before.
