@@ -38,12 +38,12 @@ impl MailState {
     }
 
     /// Sort on a column. The same column again turns the direction around; a new
-    /// column starts newest first for the date and A to Z (small to big) for the rest.
+    /// column starts with what matters first (see `SortBy::starts_ascending`).
     pub fn sort_by(&mut self, by: SortBy) {
         self.list_order = if self.list_order.by == by {
             ListOrder { by, ascending: !self.list_order.ascending }
         } else {
-            ListOrder { by, ascending: by != SortBy::Date }
+            ListOrder { by, ascending: by.starts_ascending() }
         };
         debug!(by = ?self.list_order.by, ascending = self.list_order.ascending, "list order changed");
         self.limit = MESSAGE_PAGE;
@@ -71,12 +71,22 @@ impl MailState {
                 .map(|a| a.name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&a.email).to_ascii_lowercase())
                 .unwrap_or_default()
         };
+        let first_to = |m: &MessageSummary| {
+            let first = m.to.first();
+            first.map(|a| a.name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&a.email).to_ascii_lowercase())
+        };
+        let who = |m: &MessageSummary| if self.is_outgoing(m) { first_to(m).unwrap_or_default() } else { sender(m) };
         rows.sort_by(|a, b| {
             let first = match order.by {
                 SortBy::Date => a.date.cmp(&b.date),
                 SortBy::From => sender(a).cmp(&sender(b)),
                 SortBy::Subject => a.subject.to_ascii_lowercase().cmp(&b.subject.to_ascii_lowercase()),
                 SortBy::Size => a.size.cmp(&b.size),
+                SortBy::To => first_to(a).unwrap_or_default().cmp(&first_to(b).unwrap_or_default()),
+                SortBy::Who => who(a).cmp(&who(b)),
+                SortBy::Flag => a.flags.flagged.cmp(&b.flags.flagged),
+                SortBy::Files => a.has_attachments.cmp(&b.has_attachments),
+                SortBy::Read => a.flags.seen.cmp(&b.flags.seen),
             };
             let first = if order.ascending { first } else { first.reverse() };
             // Ties: the store's order. Search results by date and row, a list by date, uid and row.
@@ -91,10 +101,35 @@ impl MailState {
 
     /// One page of the open folder, filtered and in the list's order.
     pub(super) fn load_folder(&self, folder: FolderId, ask: u32) -> Vec<MessageSummary> {
-        self.store.list_messages_filtered(folder, &self.quick, self.list_order, ask, 0).unwrap_or_else(|e| {
-            error!(error = %e, "could not load messages");
-            Vec::new()
-        })
+        let mut found =
+            self.store.list_messages_filtered(folder, &self.quick, self.list_order, ask, 0).unwrap_or_else(|e| {
+                error!(error = %e, "could not load messages");
+                Vec::new()
+            });
+        self.keep_open_mail(folder, ask, &mut found);
+        found
+    }
+
+    /// Sorted on the flag or the read dot, a mail changes place while it is read: once
+    /// open it is not unread any more. When its new place lies past the loaded page it
+    /// would leave the list and the reading pane would go empty. It stays instead, as
+    /// the last row of the page, until more is loaded.
+    fn keep_open_mail(&self, folder: FolderId, ask: u32, found: &mut [MessageSummary]) {
+        let page = ask.saturating_sub(1) as usize;
+        let moves = matches!(self.list_order.by, SortBy::Flag | SortBy::Read) && self.quick.is_empty();
+        let Some(open) = self.selected().map(|m| m.id).filter(|_| moves && page > 0) else { return };
+        // Everything is loaded and it is not there: it left the folder.
+        if found.len() <= page || found.iter().any(|m| m.id == open) {
+            return;
+        }
+        let hidden = self.store.snoozed().is_ok_and(|all| all.iter().any(|(m, _)| m.id == open));
+        if let Ok(Some(mail)) = self.store.message_summary(open)
+            && mail.folder_id == folder
+            && !hidden
+        {
+            debug!("the open mail moved past the loaded page: kept as its last row");
+            found[page - 1] = mail;
+        }
     }
 
     /// Mail is grouped by conversation in a folder, not in search results, and only in
@@ -110,6 +145,128 @@ mod tests {
     use rustle_storage::{ListOrder, SortBy, Store};
 
     use super::*;
+
+    /// Rows arranged again in memory (after a move, a conversation opened) must lie
+    /// as the store gives them, for every column and both ways.
+    #[test]
+    fn the_order_in_memory_is_the_order_of_the_store() {
+        let person = |name: &str, email: &str| Address { name: Some(name.into()), email: email.into() };
+        for role in [Some(FolderRole::Inbox), Some(FolderRole::Sent), None] {
+            let store = Store::open_in_memory().unwrap();
+            let config = rustle_accounts::presets::preset(rustle_domain::Provider::Telenet, "me@telenet.be", "Me");
+            let acc = store.insert_account(&config).unwrap();
+            let folder = store.upsert_folder(acc, "Folder", Some("/"), role).unwrap();
+            let mail: Vec<_> = (1..=24u32)
+                .map(|uid| MessageHeaders {
+                    uid,
+                    subject: format!("Subject {}", (uid * 7) % 5),
+                    from: Some(match uid % 4 {
+                        0 => person("Me", "ME@telenet.be"),
+                        1 => person("", "carl@example.be"),
+                        2 => person("anna", "a@example.be"),
+                        _ => person("Bert", "b@example.be"),
+                    }),
+                    to: match uid % 3 {
+                        0 => vec![],
+                        1 => vec![person("", "zoe@example.be"), person("Al", "al@example.be")],
+                        _ => vec![person("Dirk", "d@example.be")],
+                    },
+                    date: 1_000 + (uid as i64 * 5) % 7,
+                    flags: Flags { seen: uid % 2 == 0, flagged: uid % 5 == 0, ..Default::default() },
+                    size: 10 + uid % 6,
+                    message_id_header: None,
+                    has_attachments: uid % 4 == 1,
+                    references: Vec::new(),
+                })
+                .collect();
+            store.upsert_messages(folder, &mail).unwrap();
+            let mut s = MailState::new(store);
+            s.select_folder(folder);
+            let ids = |s: &MailState| s.messages.iter().map(|m| m.id).collect::<Vec<_>>();
+            for by in [
+                SortBy::Date,
+                SortBy::From,
+                SortBy::Subject,
+                SortBy::Size,
+                SortBy::To,
+                SortBy::Who,
+                SortBy::Flag,
+                SortBy::Files,
+                SortBy::Read,
+            ] {
+                for ascending in [true, false] {
+                    s.set_list_order(ListOrder { by, ascending });
+                    let from_store = ids(&s);
+                    assert_eq!(from_store.len(), 24);
+                    s.messages.reverse();
+                    s.rearrange(None);
+                    assert_eq!(ids(&s), from_store, "{by:?} ascending={ascending} role={role:?}");
+                }
+            }
+        }
+    }
+
+    /// Review: sorted unread first, the mail being read turned read, and at the next
+    /// reload its new place was past the loaded page: the reading pane went empty.
+    #[test]
+    fn the_open_mail_stays_when_its_mark_moves_it_past_the_page() {
+        let store = Store::open_in_memory().unwrap();
+        let config = rustle_accounts::presets::preset(rustle_domain::Provider::Telenet, "me@telenet.be", "Me");
+        let acc = store.insert_account(&config).unwrap();
+        let inbox = store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let mail = |uid: u32, seen: bool| MessageHeaders {
+            uid,
+            subject: format!("Subject {uid}"),
+            from: Some(Address { name: None, email: "a@b.example".into() }),
+            to: vec![],
+            date: 1_000 + uid as i64,
+            flags: Flags { seen, ..Default::default() },
+            size: 10,
+            message_id_header: None,
+            has_attachments: false,
+            references: Vec::new(),
+        };
+        // 30 unread mails; uid 1 is the oldest.
+        store.upsert_messages(inbox, &(1..=30).map(|uid| mail(uid, false)).collect::<Vec<_>>()).unwrap();
+        let mut s = MailState::new(store.clone());
+        s.select_folder(inbox);
+        s.limit = 10;
+        s.set_list_order(ListOrder { by: SortBy::Read, ascending: true });
+        s.select_message(4);
+        let open = s.selected().unwrap().clone();
+        assert_eq!(open.subject, "Subject 26");
+
+        // It is marked read on the server side: among read mail it now sorts last of all.
+        store.upsert_messages(inbox, &[mail(open.uid, true)]).unwrap();
+        s.reload_messages();
+        assert_eq!(s.selected().map(|m| m.id), Some(open.id), "still selected");
+        assert_eq!(s.messages.len(), 10);
+        assert_eq!(s.messages.last().map(|m| m.id), Some(open.id), "as the last row of the page");
+        assert!(s.has_more);
+        s.rearrange(Some(open.id));
+        assert_eq!(s.messages.last().map(|m| m.id), Some(open.id), "arranged again it keeps that place");
+
+        // Snoozed, or gone from the folder, it does leave the list.
+        store.snooze(&[open.id], i64::MAX).unwrap();
+        s.reload_messages();
+        assert_eq!(s.selected(), None);
+        assert!(!s.messages.iter().any(|m| m.id == open.id));
+        s.select_message(0);
+        let first = s.selected().unwrap().clone();
+        store.delete_uids(inbox, &[first.uid]).unwrap();
+        s.reload_messages();
+        assert_eq!(s.selected(), None);
+        assert_eq!(s.messages.len(), 10);
+
+        // Sorted by date nothing is kept: a mail does not change place by being read.
+        s.set_list_order(ListOrder::default());
+        s.select_message(9);
+        let last = s.selected().unwrap().id;
+        s.limit = 5;
+        s.reload_messages();
+        assert_eq!(s.selected(), None);
+        assert!(!s.messages.iter().any(|m| m.id == last));
+    }
 
     /// Review: in another order than newest first, a mail opened from elsewhere (a
     /// notice) could lie past the first page and was not found.
