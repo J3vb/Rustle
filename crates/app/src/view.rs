@@ -903,9 +903,19 @@ impl MailView {
             cx.notify();
             return;
         }
-        if let Err(e) = self.state.store().delete_draft(id) {
-            tracing::error!(error = %e, "could not delete the draft");
-            self.state.status = Status::Error(format!("Could not delete the draft: {e}"));
+        // Its copy in the server's Drafts folder goes too.
+        let copy =
+            self.state.store().get_draft(id).ok().flatten().and_then(|d| Some((d.account, d.content.server_token?)));
+        match self.state.store().delete_draft(id) {
+            Ok(()) => {
+                if let Some((account, token)) = copy {
+                    self.engine.send(Command::DeleteDraftOnServer { account, token });
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "could not delete the draft");
+                self.state.status = Status::Error(format!("Could not delete the draft: {e}"));
+            }
         }
         self.refresh_drafts(cx);
     }
@@ -1173,7 +1183,9 @@ impl MailView {
         match event {
             Event::SendQueued { .. } => {
                 // It is in the outbox now and goes out from there; the draft has done its job.
-                view.update(cx, |v, _| v.drop_draft());
+                if let Some(cmd) = view.update(cx, |v, _| v.drop_draft()) {
+                    self.engine.send(cmd);
+                }
                 self.close_compose_of(&view, cx);
             }
             // It did not pass the checks: the screen stays open to put it right.
@@ -7155,6 +7167,7 @@ mod tests {
         cx.run_until_parked();
         let compose = compose_of(&view, cx).expect("draft opened");
         compose.update(cx, |c, cx| c.set_body_for_test("The whole message", cx));
+        rec.take(); // the copy for the server's Drafts folder, made on closing
         cx.simulate_keystrokes("ctrl-enter");
         match &rec.take()[..] {
             [Command::Send { draft, .. }] => {
@@ -7204,6 +7217,7 @@ mod tests {
         let compose = compose_of(&view, cx).expect("draft opened");
         assert_eq!(compose.read_with(cx, |c, cx| c.typed(cx).marks.to_saved()), vec![(6, 13, 1)]);
 
+        rec.take(); // the copy for the server's Drafts folder, made on closing
         cx.simulate_keystrokes("ctrl-enter");
         match &rec.take()[..] {
             [Command::Send { draft, .. }] => {
@@ -7439,6 +7453,7 @@ mod tests {
         assert_eq!(compose.read_with(cx, |c, cx| c.typed(cx)), before, "exactly as it was left, one signature");
         assert!(cx.debug_bounds("compose-bcc").is_some(), "the Bcc line shows because it holds an address");
         assert_eq!(before.body.matches("-- \nJeroen").count(), 1);
+        rec.take(); // the copy for the server's Drafts folder, made on closing
         cx.simulate_keystrokes("ctrl-enter");
         match &rec.take()[..] {
             [Command::Send { draft, .. }] => {
@@ -8459,6 +8474,7 @@ mod tests {
     mod notice_privacy;
     mod pdf;
     mod safe_link;
+    mod server_drafts;
     mod templates;
     mod web;
     mod window_place;

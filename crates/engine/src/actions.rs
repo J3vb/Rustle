@@ -19,7 +19,7 @@ use crate::EngineError;
 use crate::backend::{MailBackend, MailSession};
 
 pub struct SessionPool {
-    store: Store,
+    pub(crate) store: Store,
     backend: Arc<dyn MailBackend>,
     credentials: Arc<dyn CredentialSource>,
     idle: Mutex<HashMap<AccountId, Box<dyn MailSession>>>,
@@ -113,7 +113,7 @@ impl SessionPool {
 
     /// Run `op` on a pooled connection. A reused connection that fails (the
     /// server may have closed it) is replaced once with a fresh one.
-    async fn run<T, F>(&self, account: AccountId, op: F) -> Result<T, EngineError>
+    pub(crate) async fn run<T, F>(&self, account: AccountId, op: F) -> Result<T, EngineError>
     where
         F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
     {
@@ -614,7 +614,7 @@ fn too_big(bytes: usize) -> EngineError {
 pub const MAX_ATTACHMENTS: usize = 18 * 1_048_576;
 
 /// Read the files picked in the compose screen.
-async fn read_files(paths: &[std::path::PathBuf]) -> Result<Vec<OutgoingAttachment>, EngineError> {
+pub(crate) async fn read_files(paths: &[std::path::PathBuf]) -> Result<Vec<OutgoingAttachment>, EngineError> {
     let mut out = Vec::new();
     for path in paths {
         let filename =

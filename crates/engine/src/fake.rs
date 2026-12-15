@@ -782,6 +782,14 @@ impl MailSession for FakeSession {
 
     async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, EngineError> {
         self.state.lock().unwrap().searches += 1;
+        // A mail carrying one header with one value, like a draft's X-Rustle-Draft mark.
+        if let Some((name, value)) = key.strip_prefix("HEADER ").and_then(|k| k.split_once(' ')) {
+            let line = format!("{name}: {}\r\n", value.trim_matches('"'));
+            return self.with_selected(|f| {
+                let has = |raw: &Vec<u8>| String::from_utf8_lossy(raw).contains(&line);
+                f.raw.iter().filter(|(_, raw)| has(raw)).map(|(u, _)| *u).collect()
+            });
+        }
         let wanted: fn(&Flags) -> bool = match key {
             "UNSEEN" => |f| !f.seen,
             "FLAGGED" => |f| f.flagged,

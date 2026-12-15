@@ -57,6 +57,12 @@ pub fn message_id_for(from_email: &str) -> String {
     format!("<{:x}.{:016x}@{domain}>", nanos, std::hash::Hasher::finish(&h))
 }
 
+/// A mark for one draft's copies on the server: letters and digits only, unique enough.
+pub fn draft_token() -> String {
+    let id = message_id_for("x@rustle.invalid");
+    id.trim_start_matches('<').split('@').next().unwrap_or_default().replace('.', "")
+}
+
 /// A message ready to go out.
 pub struct Composed {
     /// What the server gets. It has no Bcc line, so nobody can see who was in Bcc.
@@ -71,6 +77,31 @@ pub fn compose(
     from_email: &str,
     d: &OutgoingDraft,
     attachments: &[OutgoingAttachment],
+) -> Result<Composed, ProtocolError> {
+    compose_inner(from_name, from_email, d, attachments, None)
+}
+
+/// The header that marks a copy kept in the server's Drafts folder.
+pub const DRAFT_HEADER: &str = "X-Rustle-Draft";
+
+/// A message still being written, for the server's Drafts folder: it may have no
+/// recipients yet, and carries `X-Rustle-Draft: token` so a newer copy can replace it.
+pub fn compose_draft(
+    from_name: &str,
+    from_email: &str,
+    d: &OutgoingDraft,
+    attachments: &[OutgoingAttachment],
+    token: &str,
+) -> Result<Vec<u8>, ProtocolError> {
+    Ok(compose_inner(from_name, from_email, d, attachments, Some(token))?.sent_copy)
+}
+
+fn compose_inner(
+    from_name: &str,
+    from_email: &str,
+    d: &OutgoingDraft,
+    attachments: &[OutgoingAttachment],
+    draft_token: Option<&str>,
 ) -> Result<Composed, ProtocolError> {
     let bad = |s: &str, e: &dyn std::fmt::Display| ProtocolError::Smtp(format!("bad address {s}: {e}"));
     // Sent as one of the account's other addresses: that address and its name.
@@ -89,10 +120,17 @@ pub fn compose(
             )
         })
         .map_err(|e| bad(from_email, &e))?;
+    let own = from.email.clone();
     let mut b =
         Message::builder().from(from).subject(d.subject.trim()).message_id(Some(message_id_for(from_email))).date_now();
     if d.to.is_empty() && d.cc.is_empty() && d.bcc.is_empty() {
-        return Err(ProtocolError::Smtp("no recipients".into()));
+        if draft_token.is_none() {
+            return Err(ProtocolError::Smtp("no recipients".into()));
+        }
+        // A draft is never sent from here; the builder only wants someone to address.
+        let envelope = lettre::address::Envelope::new(Some(own.clone()), vec![own])
+            .map_err(|e| ProtocolError::Smtp(e.to_string()))?;
+        b = b.envelope(envelope);
     }
     for to in &d.to {
         b = b.to(parse_recipient(to)?);
@@ -152,6 +190,10 @@ pub fn compose(
         b.multipart(mixed)
     };
     let mut message = result.map_err(|e| ProtocolError::Smtp(e.to_string()))?;
+    if let Some(token) = draft_token {
+        use lettre::message::header::{HeaderName, HeaderValue};
+        message.headers_mut().insert_raw(HeaderValue::new(HeaderName::new_from_ascii_str(DRAFT_HEADER), token.into()));
+    }
     let sent_copy = message.formatted();
     message.headers_mut().remove::<lettre::message::header::Bcc>();
     Ok(Composed { message, sent_copy })
@@ -309,6 +351,22 @@ mod tests {
         // Only Bcc is enough to send.
         let only = OutgoingDraft { bcc: vec!["boss@example.com".into()], ..Default::default() };
         assert!(compose("", "me@example.com", &only, &[]).is_ok());
+    }
+
+    /// Feature list: "Drafts saved to the server Drafts folder".
+    #[test]
+    fn a_draft_for_the_server_may_have_no_recipients_and_carries_its_mark() {
+        let empty = OutgoingDraft { subject: "Half done".into(), body: "Dear".into(), ..Default::default() };
+        assert!(compose("", "me@example.com", &empty, &[]).is_err(), "never sent like this");
+        let raw = String::from_utf8(compose_draft("Me", "me@example.com", &empty, &[], "abc123").unwrap()).unwrap();
+        assert!(raw.contains("X-Rustle-Draft: abc123\r\n"), "{raw}");
+        assert!(raw.contains("Subject: Half done"), "{raw}");
+        assert!(!raw.contains("To:"), "{raw}");
+        let with_bcc = OutgoingDraft { bcc: vec!["boss@example.com".into()], ..draft() };
+        let raw = String::from_utf8(compose_draft("", "me@example.com", &with_bcc, &[], "t").unwrap()).unwrap();
+        assert!(raw.contains("Bcc: boss@example.com"), "the own copy keeps Bcc: {raw}");
+        let (a, b) = (draft_token(), draft_token());
+        assert!(a != b && a.len() >= 16 && a.bytes().all(|c| c.is_ascii_alphanumeric()), "{a}");
     }
 
     #[test]
