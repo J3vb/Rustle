@@ -83,6 +83,26 @@ pub fn refuse_if_flagged(bytes: &[u8], name: &str) -> Result<(), Flagged> {
     }
 }
 
+/// Check one attachment before it is saved or opened. A mail attached to the mail
+/// (`.eml`) is also checked part by part, because a scanner may not look inside it.
+pub fn refuse_attachment(bytes: &[u8], name: &str) -> Result<(), Flagged> {
+    refuse_if_flagged(bytes, name)?;
+    if looks_like_a_mail(bytes, name) {
+        refuse_if_any_attachment_flagged(bytes)?;
+    }
+    Ok(())
+}
+
+/// A `.eml` name, or a first line shaped like a mail header (`Name: value`).
+fn looks_like_a_mail(bytes: &[u8], name: &str) -> bool {
+    let first = bytes.split(|b| *b == b'\n').next().unwrap_or_default();
+    let header = first
+        .iter()
+        .position(|b| *b == b':')
+        .is_some_and(|colon| colon > 0 && first[..colon].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-'));
+    name.to_ascii_lowercase().ends_with(".eml") || header
+}
+
 /// Check every file part of a whole mail (attachments, inline pictures, files in
 /// forwarded mails), before the mail is written to disk.
 pub fn refuse_if_any_attachment_flagged(raw: &[u8]) -> Result<(), Flagged> {
@@ -232,6 +252,27 @@ pub mod tests {
             "tool.exe",
             "file in a forwarded mail"
         );
+    }
+
+    /// Review finding: a text attachment (a script) was not checked before Save as .eml.
+    #[test]
+    fn text_attachments_of_a_whole_mail_are_checked() {
+        let mut raw = b"From: a@b.c\r\nSubject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: text/plain; name=\"run.vbs\"\r\nContent-Disposition: attachment; filename=\"run.vbs\"\r\n\r\n".to_vec();
+        raw.extend(eicar());
+        raw.extend_from_slice(b"\r\n--b--\r\n");
+        assert_eq!(refuse_if_any_attachment_flagged(&raw).unwrap_err().name, "run.vbs");
+    }
+
+    /// Review finding: a forwarded mail saved from its chip was not checked inside.
+    #[test]
+    fn an_attached_mail_is_checked_inside_before_it_is_saved() {
+        let mut inner = b"From: c@d.e\r\nSubject: y\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"i\"\r\n\r\n--i\r\nContent-Type: text/plain\r\n\r\nsee file\r\n--i\r\nContent-Type: application/octet-stream; name=\"tool.exe\"\r\nContent-Disposition: attachment; filename=\"tool.exe\"\r\n\r\n".to_vec();
+        inner.extend(eicar());
+        inner.extend_from_slice(b"\r\n--i--\r\n");
+        assert_eq!(refuse_attachment(&inner, "fwd.eml").unwrap_err().name, "tool.exe");
+        assert_eq!(refuse_attachment(&inner, "attachment").unwrap_err().name, "tool.exe", "found by its header too");
+        assert!(refuse_attachment(b"%PDF-1.4 hello", "a.pdf").is_ok());
+        assert!(!looks_like_a_mail(b"%PDF-1.4\n", "a.pdf"));
     }
 
     #[test]

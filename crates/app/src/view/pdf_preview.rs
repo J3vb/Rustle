@@ -254,7 +254,10 @@ impl MailView {
         message: MessageId,
         index: Option<usize>,
     ) -> tracing::Span {
-        let folder = self.state.messages.iter().find(|m| m.id == message).map(|m| m.folder_id);
+        let folder = self.state.messages.iter().find(|m| m.id == message).map(|m| m.folder_id).or_else(|| {
+            // Not in the list any more (another folder or a search): ask the store.
+            self.state.store().message_summary(message).ok().flatten().map(|m| m.folder_id)
+        });
         let account = folder.and_then(|f| self.state.folder(f)).map(|f| f.account_id.0);
         tracing::info_span!(
             "attachment",

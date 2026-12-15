@@ -58,13 +58,13 @@ pub fn eml_as_text(raw: &[u8]) -> String {
     out
 }
 
-/// Every part of a mail that is not text or a container, decoded, with its name:
-/// attachments, inline pictures and the files inside forwarded mails. For a virus
-/// check before the whole mail is written to disk; the mail is parsed once.
+/// Every part of a mail that is not a container, decoded, with its name: the text,
+/// attachments (text ones too), inline pictures and what is inside forwarded mails.
+/// For a virus check before the whole mail is written to disk; parsed once.
 pub fn every_file_part(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
     let Some(msg) = MessageParser::default().parse(raw) else { return Vec::new() };
     msg.parts()
-        .filter(|p| !p.is_text() && !p.is_multipart() && !p.is_message())
+        .filter(|p| !p.is_multipart() && !p.is_message())
         .map(|p| (p.attachment_name().unwrap_or("part").to_string(), p.decoded().into_owned()))
         .collect()
 }
