@@ -229,7 +229,7 @@ pub const TIME_LIMIT: Duration = Duration::from_secs(60);
 
 /// Time for checking `len` bytes, which may hold many parts each checked on
 /// their own: [`TIME_LIMIT`] plus 2 seconds a megabyte, at most 10 minutes.
-fn limit_for(len: usize) -> Duration {
+pub fn limit_for(len: usize) -> Duration {
     let extra = Duration::from_secs(2 * (len / 1_048_576) as u64);
     (TIME_LIMIT + extra).min(Duration::from_secs(600))
 }
@@ -562,11 +562,12 @@ pub mod tests {
     #[test]
     fn a_check_that_hangs_is_given_up() {
         let start = Instant::now();
-        let err = in_time(|| std::thread::sleep(Duration::from_secs(2)), Duration::from_millis(200), None).unwrap_err();
+        // Short sleeps: the stuck checks count against MAX_RUNNING for every test.
+        let err = in_time(|| std::thread::sleep(Duration::from_secs(1)), Duration::from_millis(100), None).unwrap_err();
         assert_eq!(err, "the virus check took too long");
-        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(start.elapsed() < Duration::from_millis(800));
         let cancel = AtomicBool::new(true);
-        let err = in_time(|| std::thread::sleep(Duration::from_secs(2)), Duration::from_secs(5), Some(&cancel));
+        let err = in_time(|| std::thread::sleep(Duration::from_millis(400)), Duration::from_secs(5), Some(&cancel));
         assert_eq!(err.unwrap_err(), "the preview was no longer needed");
         assert_eq!(in_time(|| 7, Duration::from_secs(5), None), Ok(7));
     }
