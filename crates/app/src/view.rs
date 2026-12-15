@@ -1784,15 +1784,17 @@ impl MailView {
     }
 
     fn next_folder(&mut self, _: &NextFolder, _: &mut Window, cx: &mut Context<Self>) {
-        self.clear_search_box(cx);
-        self.state.move_folder(1);
+        if self.state.move_folder(1) {
+            self.clear_search_box(cx);
+        }
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }
 
     fn prev_folder(&mut self, _: &PrevFolder, _: &mut Window, cx: &mut Context<Self>) {
-        self.clear_search_box(cx);
-        self.state.move_folder(-1);
+        if self.state.move_folder(-1) {
+            self.clear_search_box(cx);
+        }
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }

@@ -298,9 +298,9 @@ impl MailState {
         if !self.all_inboxes || self.has_all_inboxes() {
             return false;
         }
-        info!("one inbox left: all inboxes closed");
         self.all_inboxes = false;
         self.selected_folder = self.inbox_ids().first().copied().or_else(|| self.default_folder());
+        info!(folder = ?self.selected_folder, "one inbox left: all inboxes closed");
         // A search on top keeps its list as it is.
         if self.search.is_none() {
             self.opened.clear();
@@ -982,13 +982,14 @@ impl MailState {
     }
 
     /// Move to the folder above (-1) or below (+1) in the sidebar.
-    pub fn move_folder(&mut self, delta: isize) {
+    /// False when there is nowhere to go.
+    pub fn move_folder(&mut self, delta: isize) -> bool {
         let order = self.folder_order();
         // "All inboxes" is the place above the first folder (-1) when it is there.
         let top = if self.has_all_inboxes() { -1 } else { 0 };
         let last = order.len() as isize - 1;
         if last < top {
-            return;
+            return false;
         }
         let current = if self.all_inboxes {
             Some(-1)
@@ -999,13 +1000,14 @@ impl MailState {
             Some(i) => (i + delta).clamp(top, last),
             // The open folder is hidden (its account is closed): up goes to the top.
             None if delta < 0 => top,
-            None if last < 0 => return,
+            None if last < 0 => return false,
             None => 0,
         };
         match usize::try_from(next) {
             Ok(next) => self.select_folder(order[next]),
             Err(_) => self.select_all_inboxes(),
         }
+        true
     }
 
     pub fn store(&self) -> &Store {
@@ -1250,6 +1252,10 @@ impl MailState {
         let first = *self.selection().first()?;
         let from = self.messages.iter().find(|m| m.id == first)?.folder_id;
         let tree = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == from))?;
+        // Mail of several accounts (All inboxes, search) can't go to one folder.
+        if !self.selection_all(|m| tree.folders.iter().any(|f| f.id == m.folder_id)) {
+            return None;
+        }
         let target =
             roles.iter().find_map(|role| tree.folders.iter().find(|f| f.role == Some(*role) && f.selectable))?;
         (target.id != from).then_some(target.id)
@@ -1582,8 +1588,9 @@ impl MailState {
         let mut labels = HashMap::new();
         for tree in &self.accounts {
             let name = &tree.account.config.display_name;
+            let same = |other: &str| other.trim().to_lowercase() == name.trim().to_lowercase();
             let shared =
-                self.accounts.iter().any(|t| t.account.id != tree.account.id && t.account.config.display_name == *name);
+                self.accounts.iter().any(|t| t.account.id != tree.account.id && same(&t.account.config.display_name));
             let label = if shared || name.trim().is_empty() { &tree.account.config.email } else { name };
             labels.extend(tree.folders.iter().map(|f| (f.id, label.clone())));
         }
@@ -1607,7 +1614,7 @@ impl MailState {
             // Not stored (any more): nothing to open, so the list stays as it is.
             Ok(None) => return false,
             Err(e) => {
-                error!(error = %e, message = message.0, "could not look up the mail of a notice");
+                error!(error = %e, message = message.0, %folder, "could not look up the mail of a notice");
                 folder
             }
         };
@@ -1630,7 +1637,7 @@ impl MailState {
         if self.selected_folder != Some(folder) {
             return false;
         }
-        self.find_row(message)
+        self.open_row(message)
     }
 
     /// Select the row of `message`, loading a few more pages when it is not on the list yet.
@@ -1649,7 +1656,12 @@ impl MailState {
         if self.open_row(message) {
             return true;
         }
-        debug!(message = message.0, "mail not on the list, also not ten pages further");
+        debug!(
+            message = message.0,
+            folder = ?self.selected_folder,
+            all_inboxes = self.all_inboxes,
+            "mail not on the list, also not ten pages further"
+        );
         self.limit = limit;
         self.reload_messages();
         false
@@ -2041,7 +2053,9 @@ mod tests {
         s.select_range_to(2);
         let folders: HashSet<FolderId> = s.messages[1..3].iter().map(|m| m.folder_id).collect();
         assert_eq!(folders.len(), 2, "one of each account");
+        assert_eq!(s.spam_action(), None, "no Spam button for a mix");
         assert!(s.toggle_spam().is_empty());
+        assert!(s.move_selected(sent).is_empty());
         assert!(matches!(&s.status, Status::Error(e) if e.contains("same account")));
         assert_eq!(s.messages.len(), 5, "nothing left the list");
         s.select_folder(inbox);
