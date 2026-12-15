@@ -9,6 +9,8 @@ use tracing::{debug, error, info};
 
 use crate::sidebar::{Collapsed, Order, arrange};
 
+mod own_replies;
+
 /// How many messages the list loads at first, and how many more each time the
 /// end of the list comes into view.
 pub const MESSAGE_PAGE: u32 = 500;
@@ -355,29 +357,6 @@ impl MailState {
         if self.selected_message.is_none() {
             self.body = BodyView::Nothing;
         }
-    }
-
-    /// In a conversation, the answers the user sent are shown too, from the Sent folder,
-    /// like Outlook and Gmail do. Not when the open folder is Sent itself.
-    fn add_own_replies(&self, found: &mut Vec<MessageSummary>) {
-        if !self.grouping() || self.single.is_some() {
-            return;
-        }
-        let Some(folder) = self.selected_folder.and_then(|f| self.folder(f)) else { return };
-        if folder.role == Some(FolderRole::Sent) {
-            return;
-        }
-        let threads: Vec<i64> = found.iter().map(|m| m.thread).filter(|t| *t != 0).collect();
-        let sent = self.store.sent_in_threads(folder.account_id, &threads).unwrap_or_else(|e| {
-            error!(error = %e, "could not load sent answers");
-            Vec::new()
-        });
-        if sent.is_empty() {
-            return;
-        }
-        debug!(count = sent.len(), "sent answers shown in conversations");
-        found.extend(sent);
-        found.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid)));
     }
 
     /// A sent answer shown in a conversation of another folder: it doesn't live here.
