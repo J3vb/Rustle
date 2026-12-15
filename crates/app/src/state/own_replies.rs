@@ -29,4 +29,15 @@ impl MailState {
         found.extend(sent);
         found.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid)));
     }
+
+    /// A sent answer shown in a conversation of another folder: it doesn't live here.
+    pub fn lives_elsewhere(&self, m: &MessageSummary) -> bool {
+        self.grouping() && self.single.is_none() && self.selected_folder.is_some_and(|f| f != m.folder_id)
+    }
+
+    /// How many messages of this folder the list holds, folded ones included.
+    /// Sent answers from another folder are not counted.
+    pub fn loaded_len(&self) -> usize {
+        self.loaded().filter(|m| !self.lives_elsewhere(m)).count()
+    }
 }

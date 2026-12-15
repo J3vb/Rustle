@@ -91,7 +91,8 @@ pub enum ThreadRow {
     Single,
     /// The newest mail of a conversation of `count` mails in this list. `flagged`
     /// and `files`: what the row should show, for a closed conversation any of its mail.
-    Lead { count: usize, unread: usize, open: bool, flagged: bool, files: bool },
+    /// `size`: the bytes the row stands for, for a closed conversation all its mail.
+    Lead { count: usize, unread: usize, open: bool, flagged: bool, files: bool, size: usize },
     /// An older mail of a conversation that is shown opened.
     Member,
 }
@@ -359,11 +360,6 @@ impl MailState {
         }
     }
 
-    /// A sent answer shown in a conversation of another folder: it doesn't live here.
-    pub fn lives_elsewhere(&self, m: &MessageSummary) -> bool {
-        self.grouping() && self.single.is_none() && self.selected_folder.is_some_and(|f| f != m.folder_id)
-    }
-
     /// Mail is grouped by conversation in a folder, not in search results.
     fn grouping(&self) -> bool {
         self.conversations && self.search.is_none()
@@ -422,12 +418,6 @@ impl MailState {
         self.messages.iter_mut().chain(self.folded.values_mut().flatten())
     }
 
-    /// How many messages of this folder the list holds, folded ones included.
-    /// Sent answers from another folder are not counted.
-    pub fn loaded_len(&self) -> usize {
-        self.loaded().filter(|m| !self.lives_elsewhere(m)).count()
-    }
-
     /// Arrange the rows again after conversations were opened, closed or lost mail,
     /// without asking the store: changes not yet confirmed by the server stay.
     fn rearrange(&mut self, keep_selected: Option<MessageId>) {
@@ -451,6 +441,8 @@ impl MailState {
                 open: false,
                 flagged: m.flags.flagged || rest.iter().any(|m| m.flags.flagged && !self.lives_elsewhere(m)),
                 files: m.has_attachments || rest.iter().any(|m| m.has_attachments && !self.lives_elsewhere(m)),
+                size: m.size as usize
+                    + rest.iter().filter(|m| !self.lives_elsewhere(m)).map(|m| m.size as usize).sum::<usize>(),
             };
         }
         if index > 0 && thread_key(&self.messages[index - 1]) == key {
@@ -461,7 +453,14 @@ impl MailState {
         if count > 1 {
             // Opened: every mail has its own row, so this row only speaks for itself.
             let unread = unread.min(usize::from(!m.flags.seen));
-            ThreadRow::Lead { count, unread, open: true, flagged: m.flags.flagged, files: m.has_attachments }
+            ThreadRow::Lead {
+                count,
+                unread,
+                open: true,
+                flagged: m.flags.flagged,
+                files: m.has_attachments,
+                size: m.size as usize,
+            }
         } else {
             ThreadRow::Single
         }
@@ -3215,7 +3214,10 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         s.select_message(2);
         let plan = s.select_next_unread().expect("the unread mail inside is found");
         assert_eq!(s.messages[plan].subject, "Plan", "the conversation opened at its unread mail");
-        assert_eq!(s.thread_row(0), ThreadRow::Lead { count: 3, unread: 0, open: true, flagged: false, files: false });
+        assert_eq!(
+            s.thread_row(0),
+            ThreadRow::Lead { count: 3, unread: 0, open: true, flagged: false, files: false, size: 1 }
+        );
         assert_eq!(s.select_next_unread(), None, "nothing else is unread");
 
         // Selected while closed: N opens that one, too.
@@ -3232,7 +3234,11 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         let mut s = MailState::new(store);
         assert_eq!(subjects(&s), [("Re: Plan", 50), ("s2", 20), ("s1", 10)]);
         assert_eq!(s.loaded_len(), 5);
-        assert_eq!(s.thread_row(0), ThreadRow::Lead { count: 3, unread: 3, open: false, flagged: false, files: false });
+        assert_eq!(
+            s.thread_row(0),
+            ThreadRow::Lead { count: 3, unread: 3, open: false, flagged: false, files: false, size: 3 },
+            "closed: the row stands for all three mails, also for their size"
+        );
         assert_eq!(s.thread_row(1), ThreadRow::Single);
         assert_eq!(s.thread_row(9), ThreadRow::Single);
 
@@ -3240,7 +3246,11 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
         s.select_message(1);
         assert!(s.set_thread_open(0, true));
         assert_eq!(subjects(&s), [("Re: Plan", 50), ("Re: Plan", 40), ("Plan", 30), ("s2", 20), ("s1", 10)]);
-        assert_eq!(s.thread_row(0), ThreadRow::Lead { count: 3, unread: 1, open: true, flagged: false, files: false });
+        assert_eq!(
+            s.thread_row(0),
+            ThreadRow::Lead { count: 3, unread: 1, open: true, flagged: false, files: false, size: 1 },
+            "opened: the row stands for its own mail"
+        );
         assert_eq!(
             (s.thread_row(1), s.thread_row(2), s.thread_row(3)),
             (ThreadRow::Member, ThreadRow::Member, ThreadRow::Single)
