@@ -6,9 +6,9 @@
 //! subject without "Re:"/"Fwd:" is the same; otherwise it starts its own.
 
 use rusqlite::{OptionalExtension, Transaction, params};
-use rustle_domain::{FolderId, MessageId, subject_key};
+use rustle_domain::{AccountId, FolderId, MessageId, MessageSummary, subject_key};
 
-use crate::{Result, Store, StoreError, write_tx};
+use crate::{Result, SUMMARY_COLUMNS, Store, StoreError, summary_row, write_tx};
 
 /// Put message `row` in the conversation its ids point to, joining conversations
 /// that turn out to be one. Returns the conversation number.
@@ -115,5 +115,32 @@ impl Store {
             .query_row("SELECT thread FROM messages WHERE id = ?1", [id.0], |r| r.get(0))
             .optional()?
             .ok_or_else(|| StoreError::NotFound(format!("message {}", id.0)))
+    }
+
+    /// The account's own sent mail in these conversations, newest first, so a
+    /// conversation in another folder can show the answers that were sent.
+    pub fn sent_in_threads(&self, account: AccountId, threads: &[i64]) -> Result<Vec<MessageSummary>> {
+        let mut threads: Vec<i64> = threads.iter().copied().filter(|t| *t != 0).collect();
+        threads.sort_unstable();
+        threads.dedup();
+        if threads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut found = Vec::new();
+        let conn = self.conn();
+        // A few hundred at a time stays far under SQLite's limit on `?` places.
+        for part in threads.chunks(500) {
+            let places = vec!["?"; part.len()].join(", ");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {SUMMARY_COLUMNS} FROM messages
+                 WHERE folder_id IN (SELECT id FROM folders WHERE account_id = ? AND role = 'sent')
+                   AND thread IN ({places})"
+            ))?;
+            let params = std::iter::once(account.0).chain(part.iter().copied());
+            let rows = stmt.query_map(rusqlite::params_from_iter(params), summary_row)?;
+            found.extend(rows.collect::<std::result::Result<Vec<_>, _>>()?);
+        }
+        found.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid)));
+        Ok(found)
     }
 }

@@ -37,6 +37,18 @@ impl rustle_engine::MailSession for HangingLogout {
     async fn select(&mut self, path: &str) -> Result<rustle_protocol::RemoteFolderStatus, rustle_engine::EngineError> {
         self.0.select(path).await
     }
+    async fn fetch_flags_changed_since(
+        &mut self,
+        modseq: u64,
+    ) -> Result<Vec<(u32, Flags)>, rustle_engine::EngineError> {
+        self.0.fetch_flags_changed_since(modseq).await
+    }
+    async fn is_alive(&mut self) -> bool {
+        self.0.is_alive().await
+    }
+    async fn noop(&mut self) -> Result<(), rustle_engine::EngineError> {
+        self.0.noop().await
+    }
     async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, rustle_engine::EngineError> {
         self.0.fetch_raw(uid).await
     }

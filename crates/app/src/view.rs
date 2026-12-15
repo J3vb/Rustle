@@ -46,12 +46,16 @@ use crate::theme::{Theme, scaled};
 mod actions;
 mod away;
 mod columns_row;
+mod compose_window;
 mod invite;
 mod keys;
+mod mail_file;
 mod message_row;
 mod outbox;
 mod pdf_big;
 mod reader;
+mod save_as;
+pub use reader::{quit_from_anywhere, set_main_window};
 mod reminders;
 mod safe_link;
 mod sidebar;
@@ -66,6 +70,8 @@ pub use web::WebMaker;
 actions!(
     rustle,
     [
+        OpenMailFile,
+        ViewSource,
         SyncAll,
         ToggleActivity,
         OpenSettings,
@@ -139,6 +145,8 @@ enum MenuItem {
     Delete,
     OpenWindow,
     CopyText,
+    SaveEml,
+    ViewSource,
     ToggleColumn(Column),
     MarkFolderRead(FolderId),
     NewFolder(AccountId, Option<FolderId>),
@@ -198,6 +206,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl--", ZoomOut, ctx),
         KeyBinding::new("ctrl-0", ZoomReset, ctx),
         KeyBinding::new("ctrl-n", NewMessage, ctx),
+        KeyBinding::new("ctrl-o", OpenMailFile, ctx),
+        KeyBinding::new("ctrl-u", ViewSource, ctx),
         KeyBinding::new("ctrl-r", Reply, ctx),
         KeyBinding::new("ctrl-shift-r", ReplyAll, ctx),
         KeyBinding::new("ctrl-f", Forward, ctx),
@@ -355,6 +365,8 @@ pub struct MailView {
     _form_sub: Option<Subscription>,
     compose: Option<Entity<ComposeView>>,
     _compose_sub: Option<Subscription>,
+    /// Messages written in windows of their own.
+    popped: Vec<compose_window::Popped>,
     move_menu: bool,
     /// How much of the row of buttons above a mail fits in the reading pane.
     action_shape: actions::Shape,
@@ -401,6 +413,14 @@ pub struct MailView {
     pdf_big_focus: FocusHandle,
     search: Entity<TextInput>,
     _search_sub: Subscription,
+    _quit_sub: Subscription,
+    /// Quit was asked for while a web view was still being made: the app stops right after.
+    quit_wanted: bool,
+    /// The window the web view sits in, for closing it once the web view is there.
+    web_window: Option<gpui::AnyWindowHandle>,
+    /// The app was told to stop from here (tests look at this).
+    #[cfg(test)]
+    pub(crate) has_quit: bool,
     /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
     search_round: u64,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
@@ -456,8 +476,12 @@ pub struct MailView {
     reader: bool,
     /// The one-mail windows that are open. The main window passes engine events on to them.
     readers: Vec<(MessageId, gpui::WindowHandle<MailView>)>,
+    /// Windows that show a mail's source or an opened mail file.
+    text_windows: Vec<gpui::WindowHandle<mail_file::TextWindow>>,
     /// In a one-mail window: the main window, to tell it when the mail was deleted or moved here.
     main: Option<gpui::WeakEntity<MailView>>,
+    /// This one-mail window has told the main window that its mail is gone.
+    told_main: bool,
     /// Makes the web view that shows HTML mail in its original look. `None`: clean view only.
     web_maker: Option<WebMaker>,
     web: web::Web,
@@ -497,6 +521,11 @@ impl MailView {
             let query = input.read(cx).text().to_string();
             this.move_menu = false;
             this.search_typed(query, cx);
+        });
+        // Ctrl+Q and the restart after an update do not ask the windows whether they may close.
+        let quit_sub = cx.on_app_quit(|this: &mut Self, cx| {
+            this.before_quit(cx);
+            async {}
         });
         let calendar = cx.new(|cx| CalendarView::new(store.clone(), cx));
         let calendar_sub = cx
@@ -538,6 +567,7 @@ impl MailView {
             _form_sub: None,
             compose: None,
             _compose_sub: None,
+            popped: Vec::new(),
             move_menu: false,
             action_shape: actions::Shape::default(),
             action_row: Vec::new(),
@@ -564,6 +594,11 @@ impl MailView {
             pdf_big_focus: cx.focus_handle(),
             search,
             _search_sub: search_sub,
+            _quit_sub: quit_sub,
+            quit_wanted: false,
+            web_window: None,
+            #[cfg(test)]
+            has_quit: false,
             search_round: 0,
             pending_focus: None,
             screen: Screen::Mail,
@@ -600,7 +635,9 @@ impl MailView {
             invite_shown: RefCell::new(None),
             reader: only.is_some(),
             readers: Vec::new(),
+            text_windows: Vec::new(),
             main: None,
+            told_main: false,
             web_maker: None,
             web: web::Web::default(),
             web_shows: None,
@@ -894,7 +931,7 @@ impl MailView {
 
     /// Go on writing a saved draft.
     fn resume_draft(&mut self, id: DraftId, cx: &mut Context<Self>) {
-        if self.compose.is_some() {
+        if self.compose.is_some() || self.raise_popped(id, cx) {
             return;
         }
         let Some(draft) = self.drafts.iter().find(|d| d.id == id).cloned() else { return };
@@ -912,6 +949,11 @@ impl MailView {
 
     /// The × on a draft: the first click asks, the second deletes.
     fn delete_draft(&mut self, id: DraftId, cx: &mut Context<Self>) {
+        if self.raise_popped(id, cx) {
+            // It is being written in its own window: Discard is there.
+            self.state.status = Status::Error("That draft is open in its own window. Discard it there.".into());
+            return;
+        }
         if self.confirm_draft_delete != Some(id) {
             self.confirm_draft_delete = Some(id);
             cx.notify();
@@ -925,20 +967,14 @@ impl MailView {
     }
 
     fn show_compose(&mut self, view: Entity<ComposeView>, cx: &mut Context<Self>) {
-        self._compose_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &ComposeEvent, cx| match ev {
-            ComposeEvent::Send(cmd) => this.engine.send((**cmd).clone()),
-            ComposeEvent::Close { kept } => {
-                if *kept {
-                    this.state.status =
-                        Status::Ok("Kept as a draft. The Drafts button at the top opens it again.".into());
-                }
-                this.close_compose(cx);
-            }
-            ComposeEvent::Discard => this.close_compose(cx),
-            ComposeEvent::DraftSaved => this.refresh_drafts(cx),
-        }));
+        self._compose_sub =
+            Some(cx.subscribe(&view, |this: &mut Self, from, ev: &ComposeEvent, cx| this.compose_event(&from, ev, cx)));
         let line_px = self.settings.line_spacing.line_px();
         view.update(cx, |v, cx| v.set_line_px(line_px, cx));
+        if self.reader {
+            // A one-mail window is a window of its own already.
+            view.update(cx, |v, cx| v.set_popped(cx));
+        }
         self.pending_focus = Some(view.read(cx).first_field(cx));
         self.compose = Some(view);
         cx.notify();
@@ -1029,6 +1065,7 @@ impl MailView {
             let line_px = new.line_spacing.line_px();
             compose.update(cx, |v, cx| v.set_line_px(line_px, cx));
         }
+        self.popped_take_settings(&new, cx);
         let cmds = self.state.set_ask_before_web_pictures(new.ask_before_web_pictures);
         self.send_all(cmds);
         self.state.set_conversations(new.conversations);
@@ -1174,15 +1211,20 @@ impl MailView {
 
     fn compose_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
         use rustle_engine::Event;
-        let Some(view) = self.compose.clone() else { return };
-        if !view.read(cx).busy {
-            return;
+        if matches!(event, Event::SendQueued { .. } | Event::SendFailed { kept: rustle_engine::Kept::No, .. }) {
+            compose_window::set_sending(false, cx);
         }
+        // The one that was sent: in the main window, or in a window of its own.
+        let Some(view) =
+            self.compose.iter().chain(self.popped.iter().map(|p| &p.compose)).find(|c| c.read(cx).busy).cloned()
+        else {
+            return;
+        };
         match event {
             Event::SendQueued { .. } => {
                 // It is in the outbox now and goes out from there; the draft has done its job.
                 view.update(cx, |v, _| v.drop_draft());
-                self.close_compose(cx);
+                self.close_compose_of(&view, cx);
             }
             // It did not pass the checks: the screen stays open to put it right.
             Event::SendFailed { error, kept: rustle_engine::Kept::No, .. } => {
@@ -1332,6 +1374,8 @@ impl MailView {
                     if !self.reader {
                         items.push((MenuItem::OpenWindow, "menu-open-window", "Open in its own window"));
                     }
+                    items.push((MenuItem::SaveEml, "menu-save-eml", "Save as .eml…"));
+                    items.push((MenuItem::ViewSource, "menu-view-source", "View source"));
                 }
                 let all_read = self.state.selection_all(|m| m.flags.seen);
                 let all_flagged = self.state.selection_all(|m| m.flags.flagged);
@@ -1404,6 +1448,11 @@ impl MailView {
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
             MenuItem::OpenWindow => self.pop_out_selected(cx),
             MenuItem::CopyText => self.copy_text(&CopyText, window, cx),
+            MenuItem::SaveEml | MenuItem::ViewSource => {
+                if let Some(id) = self.state.selected().map(|m| m.id).filter(|_| self.state.selection_len() == 1) {
+                    if item == MenuItem::SaveEml { self.save_eml(id, cx) } else { self.view_source_of(id, cx) }
+                }
+            }
             MenuItem::ToggleColumn(column) => self.toggle_column(column),
             MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
             MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
@@ -1848,51 +1897,6 @@ impl MailView {
         .detach();
     }
 
-    /// Ask where to save an attachment, then write it there. The file is not opened.
-    fn save_attachment_as(&mut self, message: MessageId, att: AttachmentInfo, cx: &mut Context<Self>) {
-        let dir = crate::attachments::download_dir().unwrap_or_default();
-        let name = crate::attachments::safe_file_name(&att.filename);
-        let chosen = cx.prompt_for_new_path(&dir, Some(&name));
-        cx.spawn(async move |this, cx| {
-            let result = match chosen.await {
-                Ok(Ok(Some(path))) => {
-                    // The store is taken only now: a save window left open while Rustle locked
-                    // must not keep the key alive, nor write the attachment after the lock.
-                    let store = match this.update(cx, |view, cx| view.store_if_unlocked(cx)) {
-                        Ok(Some(store)) => store,
-                        Ok(None) => {
-                            tracing::info!("save window answered after a lock; nothing saved");
-                            return;
-                        }
-                        Err(_) => {
-                            tracing::info!("save window answered after its window closed; nothing saved");
-                            return;
-                        }
-                    };
-                    cx.background_spawn(async move {
-                        crate::attachments::save_to(&store, message, att.index, &path)?;
-                        anyhow::Ok(path)
-                    })
-                    .await
-                }
-                // The save window was closed without picking a place.
-                Ok(Ok(None)) | Err(_) => return,
-                Ok(Err(e)) => Err(e),
-            };
-            let _ = this.update(cx, |view, cx| {
-                view.state.status = match result {
-                    Ok(path) => Status::Ok(format!("Saved {}", path.display())),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "could not save attachment");
-                        Status::Error(format!("Attachment: {e}"))
-                    }
-                };
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
         let ix = self.state.move_selection(1);
         self.after_selection(ix, cx);
@@ -2213,11 +2217,10 @@ impl MailView {
                                         },
                                         ids,
                                     };
-                                    let folder = this
-                                        .state
-                                        .search
-                                        .as_ref()
-                                        .and_then(|_| this.state.folder(m.folder_id))
+                                    // Search results and sent answers in a conversation say where they live.
+                                    let folder = (this.state.search.is_some() || this.state.lives_elsewhere(m))
+                                        .then(|| this.state.folder(m.folder_id))
+                                        .flatten()
                                         .map(|f| f.display_name());
                                     let thread = this.state.thread_row(ix);
                                     let arrow = matches!(thread, ThreadRow::Lead { .. }).then(|| {
@@ -3121,13 +3124,21 @@ impl MailView {
                 self.send_all(cmds);
             }
             crate::state::Update::Ready { path, .. } => {
-                if self.compose.as_ref().is_some_and(|c| c.read(cx).is_edited(cx)) {
+                if self.compose.iter().chain(self.popped.iter().map(|p| &p.compose)).any(|c| {
+                    let c = c.read(cx);
+                    c.busy || c.is_edited(cx)
+                }) {
                     self.state.status = Status::Error("Send or discard your message first, then restart.".into());
                 } else if cfg!(test) {
                     tracing::info!("update install skipped in tests");
                 } else {
                     match crate::installer::install_and_restart(&path) {
-                        Ok(()) => cx.quit(),
+                        // The new version is starting: stop at once, without waiting for
+                        // a web view that is being made (two Rustles would run side by side).
+                        Ok(()) => {
+                            self.before_quit(cx);
+                            cx.quit();
+                        }
                         Err(e) => {
                             tracing::error!(error = %e, "update install failed");
                             self.state.status = Status::Error(format!("Update: {e}"));
@@ -3546,6 +3557,8 @@ impl Render for MailView {
             .on_action(cx.listener(Self::show_mail))
             .on_action(cx.listener(Self::show_calendar))
             .on_action(cx.listener(Self::show_contacts))
+            .on_action(cx.listener(Self::view_source))
+            .on_action(cx.listener(Self::pick_mail_file))
             .on_drag_move(cx.listener(Self::on_resize))
             .flex()
             .flex_col()
@@ -3579,6 +3592,12 @@ impl Render for MailView {
             .font_family(self.font_family())
             .text_color(Theme::text())
             .child(main)
+            // A mail file dropped on the window opens; other files only count in a message being written.
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                if this.compose.is_none() {
+                    this.open_mail_files(paths.paths().to_vec(), cx);
+                }
+            }))
             .children(self.render_pdf_big(f32::from(window.viewport_size().width), cx))
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
             .when(self.keys_open, |d| d.child(self.render_key_list(cx)))
@@ -8459,6 +8478,8 @@ mod tests {
     mod calendar_address;
     mod columns;
     mod compose;
+    mod compose_window;
+    mod mail_file;
     mod notice_privacy;
     mod pdf;
     mod safe_link;

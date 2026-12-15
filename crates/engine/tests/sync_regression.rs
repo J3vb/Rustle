@@ -7,10 +7,16 @@ use std::time::Duration;
 use rustle_accounts::{MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials, preset};
 use rustle_domain::{Account, Flags, FolderRole, Provider};
 use rustle_engine::fake::FakeBackend;
-use rustle_engine::{Command, Engine, EngineConfig, Event, SyncOptions, sync_account};
+use rustle_engine::{Command, Engine, EngineConfig, Event, SyncOptions, SyncReport, sync_account};
 use rustle_storage::Store;
 
+#[path = "sync_regression/flags.rs"]
+mod flags;
+#[path = "sync_regression/pool.rs"]
+mod pool;
 mod slow_servers;
+#[path = "sync_regression/stopping.rs"]
+mod stopping;
 
 struct Setup {
     store: Store,
@@ -767,7 +773,7 @@ async fn without_modseq_read_and_flagged_follow_the_server_cheaply() {
     s.server.set_flags("INBOX", b, Flags { flagged: true, ..Default::default() });
     let r = s.sync().await;
     assert_eq!((r.unchanged_folders, r.flag_changes), (2, 2));
-    assert_eq!(s.server.take_sync_work(), (0, 0, 4), "two short searches per folder, nothing else");
+    assert_eq!(s.server.take_sync_work(), (0, 1, 0), "one flags question for INBOX, nothing for the empty Sent");
     let msgs = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
     let flags = |subject: &str| msgs.iter().find(|m| m.subject == subject).unwrap().flags;
     assert!(flags("A").seen && !flags("A").flagged);
@@ -1602,6 +1608,26 @@ mod sending {
         OutgoingDraft { to: vec![to.into()], subject: "Hello".into(), body: "Hi there".into(), ..Default::default() }
     }
 
+    /// Review: the outbox heard "sent" only after the copy was in Sent, and that copy can
+    /// wait for a connection that is busy. Closing the app then left a mail that had gone
+    /// out as "may not have been sent", to be sent a second time.
+    #[tokio::test]
+    async fn the_outbox_hears_that_a_mail_went_out_before_the_copy_in_sent_is_made() {
+        let s = setup();
+        s.sync().await;
+        let seen = std::sync::Mutex::new(None);
+        let gone_out = || *seen.lock().unwrap() = Some((s.server.sent().len(), s.server.uids("Sent").len()));
+        let report = s.pool().send_then(s.account.id, draft("anna@example.be"), gone_out).await.unwrap();
+        assert!(report.saved_copy);
+        assert_eq!(*seen.lock().unwrap(), Some((1, 0)), "told when the server had it, with no copy yet");
+        // A mail the server refused is never reported as gone.
+        s.server.fail_send(true);
+        let told = std::sync::atomic::AtomicBool::new(false);
+        let gone_out = || told.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(s.pool().send_then(s.account.id, draft("anna@example.be"), gone_out).await.is_err());
+        assert!(!told.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
     #[tokio::test]
     async fn sent_mail_goes_out_and_a_copy_lands_in_sent() {
         let s = setup();
@@ -2066,6 +2092,43 @@ mod relocate {
         assert_eq!(s.store.count_messages(s.inbox().id).unwrap(), 1, "nothing removed locally");
     }
 
+    /// Review: the look at a folder after a move must not announce "new mail". What is
+    /// new there is the mail the user moved himself.
+    #[test]
+    fn mail_moved_into_the_inbox_is_not_announced_as_new() {
+        let s = with_trash();
+        s.server.deliver("INBOX", "Stays", "x@y.be", 1);
+        s.server.deliver("Trash", "Comes back", "x@y.be", 2);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(s.sync());
+        let back = s.store.list_messages(folder(&s, "Trash").id, 10, 0).unwrap()[0].id;
+        let handle = Engine::start(EngineConfig {
+            store: s.store.clone(),
+            backend: Arc::new(s.server.clone()),
+            credentials: s.creds.clone(),
+            secrets: Arc::new(MemorySecrets::default()),
+            authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+            sync_interval: None,
+            sync_options: SyncOptions::default(),
+            updates: None,
+            outbox: Default::default(),
+            watch: None,
+        });
+        handle.send(Command::Move { messages: vec![back], to: s.inbox().id });
+        let mut events = Vec::new();
+        rt.block_on(async {
+            while !matches!(events.last(), Some(Event::FoldersRefreshed { .. })) {
+                events.push(tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap());
+            }
+            // Nothing may follow the refresh.
+            let more = tokio::time::timeout(Duration::from_millis(150), handle.events.recv()).await;
+            assert!(more.is_err(), "{more:?}");
+        });
+        assert!(!events.iter().any(|e| matches!(e, Event::NewMail { .. })), "{events:?}");
+        assert_eq!(s.inbox().total, 2, "the mail is in the inbox");
+        handle.shutdown();
+    }
+
     #[test]
     /// Test report: every action started a full sync of all folders.
     fn engine_delete_reports_and_refreshes_only_trash() {
@@ -2104,13 +2167,10 @@ mod relocate {
         handle.shutdown();
     }
 
-    use super::slow_servers::SlowLogin;
-
-    /// Review finding (lock when away): stopping the engine cut off a delete that was still
-    /// running, so the mail came back after the next sync without a word. A running action
-    /// now gets time to finish, like a message that is going out.
+    /// Review: several deletes can count on one look at Trash. When that look loses its
+    /// connection for good, it is tried once more a little later.
     #[test]
-    fn stopping_lets_a_running_delete_finish() {
+    fn a_look_at_trash_that_lost_its_connection_is_tried_once_more() {
         let s = with_trash();
         s.server.deliver("INBOX", "Gone", "x@y.be", 1);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -2118,7 +2178,7 @@ mod relocate {
         let m = s.first_inbox_message();
         let handle = Engine::start(EngineConfig {
             store: s.store.clone(),
-            backend: Arc::new(SlowLogin(s.server.clone(), false)),
+            backend: Arc::new(s.server.clone()),
             credentials: s.creds.clone(),
             secrets: Arc::new(MemorySecrets::default()),
             authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
@@ -2128,25 +2188,36 @@ mod relocate {
             outbox: Default::default(),
             watch: None,
         });
+        // Both tries of the first look lose their connection; the look after it gets through.
+        s.server.lose_connection_on("Trash", 2);
         handle.send(Command::Delete(vec![m.id]));
-        std::thread::sleep(Duration::from_millis(50));
+        let events: Vec<Event> = rt.block_on(async {
+            let mut events = Vec::new();
+            while events.len() < 3 {
+                events.push(tokio::time::timeout(Duration::from_secs(8), handle.events.recv()).await.unwrap().unwrap());
+            }
+            events
+        });
+        let looked = Event::FoldersRefreshed { account: s.account.id };
+        assert_eq!(events, [Event::Relocated { account: s.account.id, count: 1 }, looked.clone(), looked]);
+        assert_eq!(folder(&s, "Trash").total, 1, "Trash shows the mail after all");
         handle.shutdown();
-        assert!(s.server.uids("INBOX").is_empty(), "the delete was done on the server");
-        assert_eq!(s.server.uids("Trash").len(), 1);
     }
 
-    /// Review finding (lock when away): after sleep the servers are gone, and closing waited
-    /// for each goodbye until the network timeout, so unlocking hung for minutes.
+    /// Review: every delete queued its own look at Trash on the connections that clicks
+    /// use too. A folder that already waits for its look is not queued again.
     #[test]
-    fn closing_does_not_wait_long_for_a_server_that_never_says_goodbye() {
+    fn many_quick_deletes_are_a_few_looks_at_trash_not_one_each() {
         let s = with_trash();
-        s.server.deliver("INBOX", "Gone", "x@y.be", 1);
+        for date in 1..=8 {
+            s.server.deliver("INBOX", &format!("mail {date}"), "x@y.be", date);
+        }
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(s.sync());
-        let m = s.first_inbox_message();
+        let ids: Vec<_> = s.store.list_messages(s.inbox().id, 10, 0).unwrap().iter().map(|m| m.id).collect();
         let handle = Engine::start(EngineConfig {
             store: s.store.clone(),
-            backend: Arc::new(SlowLogin(s.server.clone(), true)),
+            backend: Arc::new(s.server.clone()),
             credentials: s.creds.clone(),
             secrets: Arc::new(MemorySecrets::default()),
             authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
@@ -2156,170 +2227,36 @@ mod relocate {
             outbox: Default::default(),
             watch: None,
         });
-        // The delete leaves its session in the pool, to be said goodbye to at closing.
-        handle.send(Command::Delete(vec![m.id]));
+        s.server.slow_open(Some(Duration::from_millis(20)));
+        s.server.take_examined();
+        for id in &ids {
+            handle.send(Command::Delete(vec![*id]));
+        }
         rt.block_on(async {
-            while !matches!(
-                tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap(),
-                Event::Relocated { .. }
-            ) {}
+            let mut deleted = 0;
+            while deleted < ids.len() {
+                let event = tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap();
+                deleted += usize::from(matches!(event, Event::Relocated { .. }));
+            }
+            // The last look at Trash ends with this event; then it stays quiet.
+            while tokio::time::timeout(Duration::from_millis(400), handle.events.recv()).await.is_ok() {}
         });
-        let started = std::time::Instant::now();
+        let looks = s.server.take_examined().iter().filter(|path| *path == "Trash").count();
+        assert!((1..=4).contains(&looks), "{looks} looks at Trash for {} deletes", ids.len());
+        assert_eq!(folder(&s, "Trash").total, 8, "and Trash still shows every mail");
         handle.shutdown();
-        assert!(started.elapsed() < Duration::from_secs(8), "closed in {:?}", started.elapsed());
     }
 }
 
 // ---- Search ----
 
-mod search {
-    use super::*;
-
-    #[tokio::test]
-    async fn opened_message_text_and_attachment_names_are_searchable() {
-        let s = setup();
-        let raw = b"Subject: Order\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nYour parcel code is QX77\r\n--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"label-print.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERg==\r\n--b--\r\n".to_vec();
-        s.server.deliver_with_raw("INBOX", "Order", "shop@x.be", 1, raw);
-        s.sync().await;
-        assert!(s.store.search("qx77", 10).unwrap().is_empty(), "not downloaded yet");
-        let m = s.first_inbox_message();
-        s.pool().fetch_body(m.id).await.unwrap();
-        assert_eq!(s.store.search("parcel qx77", 10).unwrap().len(), 1);
-        assert_eq!(s.store.search("label", 10).unwrap().len(), 1, "attachment names count");
-        assert!(s.store.unindexed_bodies(10).unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn bodies_cached_before_search_get_indexed() {
-        let s = setup();
-        s.server.deliver("INBOX", "Old", "x@y.be", 1);
-        s.sync().await;
-        let m = s.first_inbox_message();
-        s.store.save_body(m.id, b"Subject: Old\r\n\r\nremember the zebra\r\n").unwrap();
-        assert_eq!(rustle_engine::search::index_pending(&s.store, &Default::default()).unwrap(), 1);
-        assert_eq!(s.store.search("zebra", 10).unwrap().len(), 1);
-        assert_eq!(rustle_engine::search::index_pending(&s.store, &Default::default()).unwrap(), 0, "only once");
-    }
-
-    /// Review finding (lock when away): indexing kept the database (and its key) open after the
-    /// engine stopped. Once stopping is set it indexes nothing more.
-    #[tokio::test]
-    async fn indexing_stops_when_the_engine_closes() {
-        let s = setup();
-        s.server.deliver("INBOX", "Old", "x@y.be", 1);
-        s.sync().await;
-        let m = s.first_inbox_message();
-        s.store.save_body(m.id, b"Subject: Old\r\n\r\nremember the zebra\r\n").unwrap();
-        let stop = std::sync::atomic::AtomicBool::new(true);
-        assert_eq!(rustle_engine::search::index_pending(&s.store, &stop).unwrap(), 0);
-        assert_eq!(s.store.unindexed_bodies(10).unwrap().len(), 1, "left for the next start");
-    }
-
-    #[test]
-    fn engine_indexes_old_bodies_on_start() {
-        let s = setup();
-        s.server.deliver("INBOX", "Old", "x@y.be", 1);
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(s.sync());
-        let m = s.first_inbox_message();
-        s.store.save_body(m.id, b"Subject: Old\r\n\r\nkangaroo\r\n").unwrap();
-        let handle = Engine::start(EngineConfig {
-            store: s.store.clone(),
-            backend: Arc::new(s.server.clone()),
-            credentials: s.creds.clone(),
-            secrets: Arc::new(MemorySecrets::default()),
-            authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
-            sync_interval: None,
-            sync_options: SyncOptions::default(),
-            updates: None,
-            outbox: Default::default(),
-            watch: None,
-        });
-        let mut found = false;
-        for _ in 0..100 {
-            if !s.store.search("kangaroo", 10).unwrap().is_empty() {
-                found = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        handle.shutdown();
-        assert!(found, "old body was never indexed");
-    }
-}
+#[path = "sync_regression/search.rs"]
+mod search;
 
 // ---- Pictures in mail ----
 
-mod pictures {
-    use super::*;
-
-    /// Just enough of a PNG for its size to be read.
-    fn png(w: u32, h: u32) -> Vec<u8> {
-        let mut v = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
-        v.extend_from_slice(&w.to_be_bytes());
-        v.extend_from_slice(&h.to_be_bytes());
-        v.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
-        v
-    }
-
-    #[tokio::test]
-    async fn pictures_are_downloaded_once_and_pixels_are_dropped() {
-        let s = setup();
-        s.server.serve_web("https://img.x.be/banner.png", "image/png", &png(600, 200));
-        s.server.serve_web("https://t.x.be/open.png", "image/png", &png(1, 1));
-        s.server.serve_web("https://x.be/page.html", "text/html", b"<html></html>");
-        let urls: Vec<String> = [
-            "https://img.x.be/banner.png",
-            "https://t.x.be/open.png",
-            "https://x.be/page.html",
-            "https://img.x.be/missing.png",
-            "cid:logo@x",
-        ]
-        .iter()
-        .map(|u| u.to_string())
-        .collect();
-        let backend = s.server.clone();
-        let shown = rustle_engine::images::fetch_all(&s.store, &backend, &urls).await;
-        assert_eq!(shown, 1);
-        assert_eq!(s.server.web_fetch_count(), 4, "cid pictures are not fetched from the web");
-        let (mime, data) = s.store.web_image("https://img.x.be/banner.png").unwrap().unwrap();
-        assert_eq!((mime.as_str(), data.len()), ("image/png", png(600, 200).len()));
-        for hidden in ["https://t.x.be/open.png", "https://x.be/page.html", "https://img.x.be/missing.png"] {
-            assert_eq!(s.store.web_image(hidden).unwrap(), Some((String::new(), Vec::new())), "{hidden}");
-        }
-        rustle_engine::images::fetch_all(&s.store, &backend, &urls).await;
-        assert_eq!(s.server.web_fetch_count(), 4, "nothing is downloaded twice");
-    }
-
-    #[test]
-    fn engine_reports_when_pictures_are_ready() {
-        let s = setup();
-        s.server.deliver("INBOX", "News", "x@y.be", 1);
-        s.server.serve_web("https://img.x.be/a.png", "image/png", &png(50, 50));
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(s.sync());
-        let m = s.first_inbox_message();
-        let handle = Engine::start(EngineConfig {
-            store: s.store.clone(),
-            backend: Arc::new(s.server.clone()),
-            credentials: s.creds.clone(),
-            secrets: Arc::new(MemorySecrets::default()),
-            authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
-            sync_interval: None,
-            sync_options: SyncOptions::default(),
-            updates: None,
-            outbox: Default::default(),
-            watch: None,
-        });
-        handle.send(Command::FetchImages { message: m.id, urls: vec!["https://img.x.be/a.png".into()] });
-        let ev = rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap()
-        });
-        assert_eq!(ev, Event::ImagesReady { message: m.id });
-        assert!(s.store.web_image("https://img.x.be/a.png").unwrap().is_some_and(|(_, d)| !d.is_empty()));
-        handle.shutdown();
-    }
-}
+#[path = "sync_regression/pictures.rs"]
+mod pictures;
 
 /// Test report: the log held the full text of every sent mail.
 #[test]
@@ -2503,7 +2440,8 @@ fn a_server_without_idle_is_left_alone_and_the_sync_announces_new_mail() {
     assert!(matches!(&events[events.len() - 2], Event::SyncFinished { report, .. } if report.new_messages == 1));
     assert_eq!(new_mail_subjects(&events), vec!["Found by the timed sync"]);
     assert_quiet(&handle);
-    assert_eq!(s.server.connect_count(), 3, "the second sync must not start another watch");
+    // 2: the second sync reuses the first one's connection and starts no other watch.
+    assert_eq!(s.server.connect_count(), 2, "the second sync must not start another watch");
     handle.shutdown();
 }
 
@@ -2615,4 +2553,58 @@ async fn one_broken_calendar_does_not_stop_the_others() {
     s.server.break_calendar(broken, false);
     let r = sync_calendars_at(&s.store, &s.server, s.creds.as_ref(), &s.account, 1100).await.unwrap().unwrap();
     assert_eq!((r.fetched, r.failed), (1, 0), "the healed calendar catches up");
+}
+
+/// Wait for the next `SyncFinished`, then for the rest of that round (calendars,
+/// contacts) to end, so the next sync is not skipped as "already running".
+fn finish_round(handle: &rustle_engine::EngineHandle) -> SyncReport {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(async {
+        let report = loop {
+            match tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap() {
+                Event::SyncFinished { report, .. } => break report,
+                Event::SyncFailed { error, .. } => panic!("sync failed: {error}"),
+                _ => {}
+            }
+        };
+        while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(300), handle.events.recv()).await {}
+        report
+    })
+}
+
+/// Speed: every timed sync logged in again (overview, speed round 2).
+#[test]
+fn timed_sync_reuses_its_connection_and_logs_in_again_when_it_is_gone() {
+    let s = setup();
+    s.server.deliver("INBOX", "Hello", "a@example.com", 100);
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets.set(s.account.id, SecretKind::Password, "pw").unwrap();
+    let handle = Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: Arc::new(StoredCredentials::new(secrets, OAuthClients::default())),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+        outbox: Default::default(),
+        watch: None,
+    });
+    handle.send(Command::SyncAll);
+    assert_eq!(finish_round(&handle).new_messages, 1);
+    let after_first = s.server.connect_count();
+
+    s.server.deliver("INBOX", "Again", "a@example.com", 200);
+    handle.send(Command::SyncAll);
+    assert_eq!(finish_round(&handle).new_messages, 1);
+    assert_eq!(s.server.connect_count(), after_first, "the second sync used the kept connection");
+
+    // The server closed it in the meantime: log in again, and the sync still works.
+    s.server.drop_connections();
+    s.server.deliver("INBOX", "Third", "a@example.com", 300);
+    handle.send(Command::SyncAll);
+    assert_eq!(finish_round(&handle).new_messages, 1);
+    assert_eq!(s.server.connect_count(), after_first + 1);
+    handle.shutdown();
 }

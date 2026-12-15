@@ -95,7 +95,7 @@ fn main() -> Result<()> {
         cx.bind_keys(settings_view::key_bindings());
         cx.bind_keys(folder_dialog::key_bindings());
         cx.bind_keys(lock::key_bindings());
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Quit, cx| view::quit_from_anywhere(cx));
         theme::add_bundled_fonts(cx);
         notify::identify(cx);
 
@@ -300,16 +300,22 @@ fn open_main(
         });
         window.focus(&view.read(cx).focus_handle_clone(), cx);
         notify::open_on_click(window, &view, cx);
+        view::set_main_window(&view, cx);
         // The windows that show one mail close together with the main window.
         let main = view.downgrade();
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = main.update(cx, |view, cx| {
+            // Not while a web view is being made: then the window closes right after.
+            main.update(cx, |view, cx| {
                 view.save_layout_now();
                 view.close_readers(cx);
-                // Closing may wait for a running send or move; the window must not freeze for it.
-                view.stop_engine_in_background();
-            });
-            true
+                let ready = view.ready_to_close(cx);
+                if ready {
+                    // Closing may wait for a running send or move; the window must not freeze for it.
+                    view.stop_engine_in_background();
+                }
+                ready
+            })
+            .unwrap_or(true)
         });
         if let Some(slot) = slot {
             let handle = window.window_handle();
@@ -322,6 +328,7 @@ fn open_main(
                 // The unlock window opens first, so the app is never without a window. Without
                 // it the mail must not stay on screen: close Rustle instead.
                 let opening = open_unlock(UnlockMode::Away, slot.clone(), paths.clone(), logs.clone(), after, cx);
+                let mail = view.downgrade();
                 cx.spawn(async move |cx| {
                     let opened = opening.await;
                     cx.update(|cx| {
@@ -329,7 +336,11 @@ fn open_main(
                             tracing::error!(error = %e, "closing Rustle: the lock could not show the unlock window");
                             cx.quit();
                         }
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        // A web view being made: the window closes itself as soon as it is there.
+                        let ready = mail.update(cx, |view, cx| view.ready_to_close(cx)).unwrap_or(true);
+                        if ready {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        }
                     })
                 })
                 .detach();
