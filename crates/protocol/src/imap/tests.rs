@@ -214,6 +214,22 @@ async fn a_no_to_a_fetch_a_folder_list_or_a_delete_is_an_error() {
     assert!(refused(conn.fetch_raw(1).await.unwrap_err()));
 }
 
+/// Review: a server that sent part of a fetch and then said NO (a broken mail among many)
+/// made the whole folder fail at every sync. What came is kept.
+#[tokio::test]
+async fn what_came_before_a_no_to_a_fetch_is_kept() {
+    let mut conn = connection_answering_uid_commands_with(
+        "* 1 FETCH (UID 4 RFC822.SIZE 900 BODY[HEADER.FIELDS (SUBJECT)] {16}\r\nSubject: Hello\r\n)\r\n\
+         * 2 FETCH (UID 9 BODY[] {5}\r\nhello)\r\n\
+         {tag} NO Some messages could not be FETCHed (Failure)\r\n",
+    )
+    .await;
+    let heads = conn.fetch_headers(&[4, 5]).await.unwrap();
+    assert_eq!(heads.iter().map(|h| h.uid).collect::<Vec<_>>(), vec![4]);
+    assert_eq!(conn.fetch_raw(9).await.unwrap().as_deref(), Some(&b"hello"[..]));
+    assert!(conn.fetch_raw(5).await.is_err(), "nothing about mail 5 came: not \"it is gone\"");
+}
+
 /// Every account has an inbox. A list that is empty although the server said OK must
 /// not make the sync remove every folder here.
 #[tokio::test]

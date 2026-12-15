@@ -363,14 +363,14 @@ impl ImapConnection {
             // would show up as an empty mail.
             let asked: std::collections::HashSet<u32> = batch.iter().copied().collect();
             let mut parts: Vec<HeaderPart> = Vec::with_capacity(batch.len());
-            self.ask(&command, |line| {
+            let asked_for = self.ask(&command, |line| {
                 let Some(part) = HeaderPart::of(line).filter(|p| asked.contains(&p.uid)) else { return };
                 match parts.iter_mut().find(|p| p.uid == part.uid) {
                     Some(earlier) => earlier.add(part),
                     None => parts.push(part),
                 }
-            })
-            .await?;
+            });
+            keep_if_some_came(asked_for.await, !parts.is_empty())?;
             out.extend(parts.into_iter().filter(HeaderPart::answers_the_question).map(HeaderPart::into_headers));
         }
         debug!(fetched = out.len(), "headers fetched");
@@ -443,7 +443,7 @@ impl ImapConnection {
             })
             .await;
         self.session.as_mut().set_read_budget(None);
-        asked?;
+        keep_if_some_came(asked, raw.is_some())?;
         debug!(bytes = raw.as_ref().map(Vec::len), "message source fetched");
         Ok(raw)
     }
@@ -585,6 +585,20 @@ fn uid_and_flags(line: &async_imap::imap_proto::Response<'_>) -> Option<(u32, Fl
         _ => None,
     })?;
     Some((uid, flags))
+}
+
+/// A server can say NO to a fetch after it sent part of the answer: Gmail for a broken
+/// mail among many, Dovecot when mail was deleted meanwhile. What came is kept (what did
+/// not is asked for again at the next sync). A NO with nothing at all is an error: read
+/// as "no such mail", it would hide new mail or count a mail as gone.
+fn keep_if_some_came(asked: Result<(), ProtocolError>, some_came: bool) -> Result<(), ProtocolError> {
+    match asked {
+        Err(ProtocolError::Imap(async_imap::error::Error::No(_))) if some_came => {
+            warn!("the server said no to part of a fetch; what came is kept");
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 /// What one line of a header fetch said about one mail. A server may split its answer

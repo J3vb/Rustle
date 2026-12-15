@@ -21,8 +21,8 @@ async fn the_place_in_line_is_the_order_of_the_clicks_not_of_the_tasks() {
     s.sync().await;
     let m = s.first_inbox_message();
     let pool = s.pool();
-    let first = pool.start_flags(m.id, read()).unwrap();
-    let second = pool.start_flags(m.id, unread()).unwrap();
+    let first = pool.start_flags(m.id, read());
+    let second = pool.start_flags(m.id, unread());
     assert!(!s.store.message_flags(m.id).unwrap().seen, "shown at once: the last click");
     // The task of the second click runs first.
     let (b, a) = tokio::join!(pool.send_flags(second), pool.send_flags(first));
@@ -42,7 +42,7 @@ async fn a_bulk_change_keeps_its_place_in_line_too() {
     let m = s.first_inbox_message();
     let pool = s.pool();
     let first = pool.start_flags_many(&[m.id], read());
-    let second = pool.start_flags(m.id, unread()).unwrap();
+    let second = pool.start_flags(m.id, unread());
     let (b, a) = tokio::join!(pool.send_flags(second), pool.send_flags_many(first));
     assert_eq!(a.changed, 1);
     b.unwrap();
@@ -63,8 +63,7 @@ async fn flag_clicks_waiting_behind_one_that_cannot_reach_the_server_are_taken_b
     let pool = s.pool();
     s.server.unreachable(true);
     let before = s.server.connect_count();
-    let started: Vec<_> = ids.iter().map(|id| pool.start_flags(*id, read()).unwrap()).collect();
-    assert!(ids.iter().all(|id| s.store.message_flags(*id).unwrap().seen), "shown at once");
+    let started: Vec<_> = ids.iter().map(|id| pool.start_flags(*id, read())).collect();
     let sent = futures::future::join_all(started.into_iter().map(|st| pool.send_flags(st))).await;
     assert!(sent.iter().all(|r| r.as_ref().is_err_and(|e| e.connection_lost())), "{sent:?}");
     assert_eq!(s.server.connect_count() - before, 1, "only the first click tried the server");
@@ -91,8 +90,8 @@ async fn one_broken_connection_does_not_take_back_the_clicks_behind_it() {
     let ids: Vec<_> = s.store.list_messages(s.inbox().id, 10, 0).unwrap().iter().map(|m| m.id).collect();
     let pool = s.pool();
     s.server.lose_connection_on("INBOX", 1);
-    let first = pool.start_flags(ids[0], read()).unwrap();
-    let second = pool.start_flags(ids[1], read()).unwrap();
+    let first = pool.start_flags(ids[0], read());
+    let second = pool.start_flags(ids[1], read());
     let (a, b) = tokio::join!(pool.send_flags(first), pool.send_flags(second));
     assert!(a.is_err_and(|e| e.connection_lost()));
     assert!(b.unwrap().seen, "tried on a new connection");
@@ -110,9 +109,9 @@ async fn flag_clicks_behind_a_refused_sign_in_do_not_each_log_in() {
     let pool = s.pool();
     s.server.reject_login(true);
     let before = s.server.connect_count();
-    let first = pool.start_flags(ids[0], read()).unwrap();
-    let second = pool.start_flags(ids[1], read()).unwrap();
-    let waiting = pool.start_flags(ids[1], unread()).unwrap();
+    let first = pool.start_flags(ids[0], read());
+    let second = pool.start_flags(ids[1], read());
+    let waiting = pool.start_flags(ids[1], unread());
     assert!(pool.send_flags(first).await.is_err_and(|e| e.is_auth()));
     assert!(pool.send_flags(second).await.is_err_and(|e| e.is_auth()));
     assert_eq!(s.server.connect_count() - before, 1);
@@ -143,42 +142,23 @@ async fn a_bulk_change_gives_up_on_the_other_folders_of_a_server_it_cannot_reach
     assert!(!s.store.message_flags(a).unwrap().seen && !s.store.message_flags(x).unwrap().seen);
 }
 
-/// Review: a bulk change now looks at its mails in its own task, after a newer click on
-/// one of them may be shown already. That click stays shown, and a failed bulk change
-/// takes back only its own flag.
+/// Review: a bulk change is now shown in its own task. "Unread" right after a bulk
+/// "read", both refused: the mail goes back to how it was before either.
 #[tokio::test]
-async fn a_click_shown_before_the_bulk_change_looked_at_its_mails_stays() {
-    let s = setup();
-    s.server.deliver("INBOX", "A", "a@example.com", 100);
-    s.sync().await;
-    let m = s.first_inbox_message();
-    let pool = s.pool();
-    let star = rustle_engine::FlagChange { flagged: Some(true), ..Default::default() };
-    let bulk = pool.start_flags_many(&[m.id], read());
-    let click = pool.start_flags(m.id, star).unwrap();
-    s.server.fail_actions(true);
-    assert!(pool.send_flags_many(bulk).await.error.is_some());
-    let shown = s.store.message_flags(m.id).unwrap();
-    assert!(!shown.seen && shown.flagged, "unread again, the star stays: {shown:?}");
-    s.server.fail_actions(false);
-    assert!(pool.send_flags(click).await.unwrap().flagged);
-}
-
-/// Review: "unread" on a mail that a bulk "read" (not yet shown here) was about to change
-/// looked like no change and was dropped; the mail ended read. And when both fail, the
-/// mail goes back to how it was before either.
-#[tokio::test]
-async fn a_click_against_a_bulk_change_not_shown_yet_still_counts() {
+async fn a_click_right_after_a_bulk_change_both_refused_leave_the_mail_as_it_was() {
     let s = setup();
     s.server.deliver("INBOX", "A", "a@example.com", 100);
     s.sync().await;
     let m = s.first_inbox_message();
     let pool = s.pool();
     let bulk = pool.start_flags_many(&[m.id], read());
-    let click = pool.start_flags(m.id, unread()).unwrap();
+    let click = pool.start_flags(m.id, unread());
     s.server.fail_actions(true);
     let (report, clicked) = tokio::join!(pool.send_flags_many(bulk), pool.send_flags(click));
-    assert!(report.error.is_some() && clicked.is_err());
+    assert!(report.error.is_some());
+    // The click is refused too, or (when the bulk change was already taken back) it
+    // changes nothing.
+    assert!(clicked.map_or(true, |f| !f.seen));
     assert!(!s.store.message_flags(m.id).unwrap().seen, "unread, as on the server");
     assert_eq!(pool.flag_changes_on_their_way(m.id), 0);
 }
@@ -193,8 +173,8 @@ async fn a_refused_flag_change_does_not_take_back_the_clicks_behind_it() {
     let ids: Vec<_> = s.store.list_messages(s.inbox().id, 10, 0).unwrap().iter().map(|m| m.id).collect();
     let pool = s.pool();
     s.server.fail_actions(true);
-    let first = pool.start_flags(ids[0], read()).unwrap();
-    let second = pool.start_flags(ids[1], read()).unwrap();
+    let first = pool.start_flags(ids[0], read());
+    let second = pool.start_flags(ids[1], read());
     let failed = pool.send_flags(first).await;
     assert!(failed.is_err_and(|e| !e.connection_lost()));
     s.server.fail_actions(false);
@@ -212,7 +192,7 @@ async fn a_click_right_after_mark_folder_read_has_the_last_word() {
     let m = s.first_inbox_message();
     let pool = s.pool();
     let folder = pool.start_mark_folder_read(s.inbox().id);
-    let click = pool.start_flags(m.id, unread()).unwrap();
+    let click = pool.start_flags(m.id, unread());
     let (b, a) = tokio::join!(pool.send_flags(click), pool.send_flags_many(folder));
     assert_eq!(a.changed, 2);
     b.unwrap();

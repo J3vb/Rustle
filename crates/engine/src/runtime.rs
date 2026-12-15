@@ -800,11 +800,7 @@ impl Engine {
                     let started = self.pool.start_flags(message, change);
                     let me = self.clone();
                     tokio::spawn(async move {
-                        let sent = match started {
-                            Ok(started) => me.pool.send_flags(started).await,
-                            Err(e) => Err(e),
-                        };
-                        match sent {
+                        match me.pool.send_flags(started).await {
                             Ok(flags) => {
                                 let _ = me.events.send(Event::FlagsUpdated { message, flags }).await;
                             }

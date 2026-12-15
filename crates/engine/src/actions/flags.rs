@@ -27,6 +27,9 @@ struct FlagChanges {
     /// known yet). They go to the server in the order they were asked for: over two
     /// connections "read" then "unread" could arrive the other way round.
     sending: std::collections::BTreeMap<u64, Option<Vec<AccountId>>>,
+    /// The changes not yet shown here. Each is shown in its task, in the order they were
+    /// asked for, so the engine does not wait for a big selection to be written.
+    not_shown: std::collections::BTreeSet<u64>,
     /// Per account, the last time the server could not be reached for a flag change.
     /// The changes that were waiting behind it then are taken back at once, together,
     /// instead of each waiting for a time-out of its own.
@@ -80,8 +83,8 @@ impl OnItsWay {
     /// This change could not reach the server of `account`: the changes for it that wait
     /// now give up too. One asked for after this moment tries again.
     ///
-    /// `login_failed`: the last try to log in to this account failed. A connection that
-    /// breaks once is not this: the next change gets a new one.
+    /// `login_failed`: this change's own try to log in failed. A connection that breaks
+    /// once is not this: the next change gets a new one.
     fn could_not_reach(&self, account: AccountId, error: &EngineError, login_failed: bool) {
         if !error.needs_sign_in() && !(login_failed && error.connection_lost()) {
             return;
@@ -114,9 +117,31 @@ impl OnItsWay {
         }
     }
 
+    /// Wait until every older change was shown here, so this one is written after them.
+    async fn show_turn(&self) {
+        loop {
+            let woken = self.queue.turn.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            if self.all().not_shown.range(..self.number).next().is_none() {
+                return;
+            }
+            woken.await;
+        }
+    }
+
+    /// This change is shown here: the next one may be shown.
+    fn shown(&self) {
+        self.all().not_shown.remove(&self.number);
+        self.queue.turn.notify_waiters();
+    }
+
     /// This change was sent (or gave up): the next one may go.
     fn sent(&self) {
-        self.all().sending.remove(&self.number);
+        let mut all = self.all();
+        all.sending.remove(&self.number);
+        all.not_shown.remove(&self.number);
+        drop(all);
         self.queue.turn.notify_waiters();
     }
 
@@ -133,37 +158,10 @@ impl OnItsWay {
     }
 
     /// This mail's change starts: `before` is what it goes back to should the server say no.
-    ///
-    /// A bulk change looks at its mails after newer clicks may have been shown already
-    /// ([`SessionPool::send_flags_many`]). For a flag such a newer change set, what is
-    /// stored is that change's: this one goes back to what that one would go back to.
-    fn add(&mut self, message: MessageId, mut before: Flags) {
-        let mut all = self.queue.changes.lock().unwrap();
-        let list = all.per_mail.entry(message).or_default();
-        macro_rules! flag {
-            ($name:ident) => {
-                let newer = list.iter().filter(|c| c.number > self.number && c.change.$name.is_some());
-                if let Some(oldest_newer) = newer.min_by_key(|c| c.number) {
-                    before.$name = oldest_newer.before.$name;
-                }
-            };
-        }
-        flag!(seen);
-        flag!(flagged);
-        flag!(answered);
-        list.push(InFlight { number: self.number, change: self.change, before });
+    fn add(&mut self, message: MessageId, before: Flags) {
+        let entry = InFlight { number: self.number, change: self.change, before };
+        self.all().per_mail.entry(message).or_default().push(entry);
         self.messages.push(message);
-    }
-
-    /// The part of `change` that no newer change on its way for this mail sets too.
-    fn newer_alone(&self, message: MessageId, mut change: FlagChange) -> FlagChange {
-        let all = self.all();
-        for other in all.per_mail.get(&message).map(Vec::as_slice).unwrap_or_default() {
-            if other.number > self.number {
-                change = change.without(&other.change);
-            }
-        }
-        change
     }
 
     /// The server said no: what the mail's flags are now, given what is stored (`now`).
@@ -275,6 +273,7 @@ impl SessionPool {
         let number = all.next;
         // In line from this moment on, so no later change can get ahead of it.
         all.sending.insert(number, None);
+        all.not_shown.insert(number);
         OnItsWay { queue: self.flags.clone(), number, change, messages: Vec::new() }
     }
 
@@ -293,36 +292,26 @@ impl SessionPool {
     /// Change flags locally right away, then on the server. If the server
     /// refuses, the local change is undone. Returns the flags now in effect.
     pub async fn set_flags(&self, message: MessageId, change: FlagChange) -> Result<Flags, EngineError> {
-        let started = self.start_flags(message, change)?;
+        let started = self.start_flags(message, change);
         self.send_flags(started).await
     }
 
     /// The first half of [`Self::set_flags`], without waiting: the change gets its place in
-    /// line and is shown here. Call it in the order of the clicks, before handing the
-    /// rest ([`Self::send_flags`]) to a task of its own: tasks can start in any order.
-    pub fn start_flags(&self, message: MessageId, change: FlagChange) -> Result<StartedFlags, EngineError> {
-        let before = self.store.message_flags(message)?;
-        let after = change.apply(before);
-        // A bulk change asked for earlier may not be shown here yet: then this click can
-        // change what that one will show, and is sent all the same.
-        let bulk_not_shown = self.flags.changes.lock().unwrap().sending.values().any(Option::is_none);
-        if after == before && !bulk_not_shown {
-            return Ok(StartedFlags(Err(after)));
-        }
-        let loc = self.store.message_location(message)?;
-        let mut on_its_way = self.flag_change_on_its_way(change);
-        on_its_way.goes_to(vec![loc.account]);
-        on_its_way.add(message, before);
-        self.store.set_message_flags(message, after)?;
-        Ok(StartedFlags(Ok(Started { on_its_way, message, after, loc })))
+    /// line. Call it in the order of the clicks, before handing the rest
+    /// ([`Self::send_flags`]) to a task of its own: tasks can start in any order.
+    pub fn start_flags(&self, message: MessageId, change: FlagChange) -> StartedFlags {
+        StartedFlags { on_its_way: self.flag_change_on_its_way(change), message }
     }
 
-    /// The second half of [`Self::set_flags`]: send the change, and take it back here
-    /// should the server say no.
+    /// The second half of [`Self::set_flags`]: show the change here (after the changes
+    /// asked for before it), send it, and take it back here should the server say no.
     pub async fn send_flags(&self, started: StartedFlags) -> Result<Flags, EngineError> {
-        let Started { on_its_way, message, after, loc } = match started.0 {
-            Ok(started) => started,
-            Err(unchanged) => return Ok(unchanged),
+        let StartedFlags { mut on_its_way, message } = started;
+        on_its_way.show_turn().await;
+        let shown = self.show_flags(&mut on_its_way, message);
+        on_its_way.shown();
+        let Some((after, loc)) = shown? else {
+            return self.store.message_flags(message).map_err(Into::into);
         };
         let change = on_its_way.change;
         let span =
@@ -332,8 +321,8 @@ impl SessionPool {
         let result = match on_its_way.unreachable(loc.account) {
             Some(e) => Err(e),
             None => {
-                let result = self
-                    .run(loc.account, |s| {
+                let (result, login_failed) = self
+                    .run_noting_login(loc.account, 1, |s| {
                         let loc = loc.clone();
                         let (add, remove) = (add.clone(), remove.clone());
                         Box::pin(async move {
@@ -345,7 +334,7 @@ impl SessionPool {
                     .instrument(span)
                     .await;
                 if let Err(e) = &result {
-                    on_its_way.could_not_reach(loc.account, e, self.login_failed(loc.account));
+                    on_its_way.could_not_reach(loc.account, e, login_failed);
                 }
                 result
             }
@@ -383,14 +372,29 @@ impl SessionPool {
 }
 
 /// A flag change on one mail that has its place in line ([`SessionPool::start_flags`]).
-/// `Err`: the mail had these flags already, and these are they.
-pub struct StartedFlags(Result<Started, Flags>);
-
-struct Started {
+pub struct StartedFlags {
     on_its_way: OnItsWay,
     message: MessageId,
-    after: Flags,
-    loc: MessageLocation,
+}
+
+impl SessionPool {
+    /// Write the change here. `None`: the mail has these flags already.
+    fn show_flags(
+        &self,
+        on_its_way: &mut OnItsWay,
+        message: MessageId,
+    ) -> Result<Option<(Flags, MessageLocation)>, EngineError> {
+        let before = self.store.message_flags(message)?;
+        let after = on_its_way.change.apply(before);
+        if after == before {
+            return Ok(None);
+        }
+        let loc = self.store.message_location(message)?;
+        on_its_way.goes_to(vec![loc.account]);
+        on_its_way.add(message, before);
+        self.store.set_message_flags(message, after)?;
+        Ok(Some((after, loc)))
+    }
 }
 
 /// What a flag change on many messages did.
@@ -409,16 +413,13 @@ type Changed = (MessageId, u32);
 /// A flag change on many mails that has its place in line ([`SessionPool::start_flags_many`]).
 pub struct StartedBulkFlags {
     on_its_way: OnItsWay,
-    messages: Vec<MessageId>,
-    error: Option<EngineError>,
+    mails: BulkMails,
 }
 
-impl StartedBulkFlags {
-    /// Nothing could be started: the report says why.
-    pub(super) fn failed(mut self, error: EngineError) -> Self {
-        self.error.get_or_insert(error);
-        self
-    }
+/// Which mails a bulk change is for. Looked up when the change is shown, in line.
+pub(super) enum BulkMails {
+    These(Vec<MessageId>),
+    UnreadIn(rustle_domain::FolderId),
 }
 
 impl SessionPool {
@@ -430,10 +431,14 @@ impl SessionPool {
     }
 
     /// The first half of [`Self::set_flags_many`], without waiting (see [`Self::start_flags`]):
-    /// only the place in line. The mails are looked at and changed here in the second
-    /// half, so a big selection does not hold up the engine.
+    /// only the place in line. The mails are changed here in the second half, so a big
+    /// selection does not hold up the engine.
     pub fn start_flags_many(&self, messages: &[MessageId], change: FlagChange) -> StartedBulkFlags {
-        StartedBulkFlags { on_its_way: self.flag_change_on_its_way(change), messages: messages.to_vec(), error: None }
+        self.start_bulk(BulkMails::These(messages.to_vec()), change)
+    }
+
+    pub(super) fn start_bulk(&self, mails: BulkMails, change: FlagChange) -> StartedBulkFlags {
+        StartedBulkFlags { on_its_way: self.flag_change_on_its_way(change), mails }
     }
 
     /// Show the change here, mail by mail, and group the mails by folder.
@@ -457,9 +462,7 @@ impl SessionPool {
                 continue;
             }
             on_its_way.add(*id, before);
-            // A click on this mail made after this change was asked for is shown already
-            // and stays: it reaches the server after this one.
-            let after = on_its_way.newer_alone(*id, change).apply(before);
+            let after = change.apply(before);
             if let Err(e) = self.store.set_message_flags(*id, after) {
                 error.get_or_insert(e.into());
                 on_its_way.done(&[*id]);
@@ -477,8 +480,18 @@ impl SessionPool {
 
     /// The second half of [`Self::set_flags_many`].
     pub async fn send_flags_many(&self, started: StartedBulkFlags) -> BulkFlagReport {
-        let StartedBulkFlags { mut on_its_way, messages, mut error } = started;
+        let StartedBulkFlags { mut on_its_way, mails } = started;
+        on_its_way.show_turn().await;
+        let mut error = None;
+        let messages = match mails {
+            BulkMails::These(ids) => ids,
+            BulkMails::UnreadIn(folder) => self.store.unread_messages(folder).unwrap_or_else(|e| {
+                error = Some(e.into());
+                Vec::new()
+            }),
+        };
         let groups = self.show_flags_many(&mut on_its_way, &messages, &mut error);
+        on_its_way.shown();
         // Newer changes for other accounts wait for this line until now.
         on_its_way.goes_to(groups.iter().map(|(loc, _)| loc.account).collect());
         let mut report = BulkFlagReport { error, ..Default::default() };
@@ -496,8 +509,8 @@ impl SessionPool {
                     // the server gone: this folder is not tried, and waits no time-out.
                     Some(e) => Err(e),
                     None => {
-                        let result = self
-                            .run(loc.account, |s| {
+                        let (result, login_failed) = self
+                            .run_noting_login(loc.account, 1, |s| {
                                 let (loc, uids) = (loc.clone(), uids.clone());
                                 let (add, remove) = (add.clone(), remove.clone());
                                 Box::pin(async move {
@@ -511,7 +524,7 @@ impl SessionPool {
                             })
                             .await;
                         if let Err(e) = &result {
-                            on_its_way.could_not_reach(loc.account, e, self.login_failed(loc.account));
+                            on_its_way.could_not_reach(loc.account, e, login_failed);
                         }
                         result
                     }
