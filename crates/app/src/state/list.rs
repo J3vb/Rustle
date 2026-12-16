@@ -68,11 +68,8 @@ impl MailState {
                 error!(error = %e, "search failed");
                 Vec::new()
             }),
-            (None, _) if self.all_inboxes => self.store.list_messages_in(&self.inbox_ids(), ask).unwrap_or_else(|e| {
-                error!(error = %e, "could not load all inboxes");
-                Vec::new()
-            }),
-            (None, Some(f)) => self.load_folder(f, ask),
+            (None, _) if self.all_inboxes => self.load_folders(&self.inbox_ids(), ask),
+            (None, Some(f)) => self.load_folders(&[f], ask),
             (None, None) => Vec::new(),
         };
         self.show_messages(found);

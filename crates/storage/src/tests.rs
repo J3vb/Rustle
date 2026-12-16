@@ -1680,14 +1680,15 @@ fn mail_of_several_folders_comes_together_newest_first() {
     store.upsert_messages(inbox, &[msg(1, 100, false), msg(2, 300, true), msg(3, 500, false)]).unwrap();
     store.upsert_messages(other_inbox, &[msg(1, 200, false), msg(2, 400, false)]).unwrap();
 
-    let all = store.list_messages_in(&[inbox, other_inbox], 10).unwrap();
+    let all = store.list_messages_in(&[inbox, other_inbox], &QuickFilter::default(), ListOrder::default(), 10).unwrap();
     let dates: Vec<i64> = all.iter().map(|m| m.date).collect();
     assert_eq!(dates, vec![500, 400, 300, 200, 100]);
     assert_eq!(all[1].folder_id, other_inbox, "each row knows its own folder");
 
-    let first = store.list_messages_in(&[inbox, other_inbox], 3).unwrap();
+    let first =
+        store.list_messages_in(&[inbox, other_inbox], &QuickFilter::default(), ListOrder::default(), 3).unwrap();
     assert_eq!(first.iter().map(|m| m.date).collect::<Vec<_>>(), vec![500, 400, 300]);
-    assert!(store.list_messages_in(&[], 10).unwrap().is_empty());
+    assert!(store.list_messages_in(&[], &QuickFilter::default(), ListOrder::default(), 10).unwrap().is_empty());
 }
 
 /// Feature list: "Own replies shown inside conversations".

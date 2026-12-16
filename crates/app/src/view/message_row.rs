@@ -105,13 +105,16 @@ pub(super) fn message_row(view: &MailView, ix: usize, cx: &mut Context<MailView>
     // Search results and sent answers in a conversation say where they live. On top of
     // All inboxes every Inbox has the same name: there the account tells them apart.
     let account = state.all_inboxes.then(|| state.labels.get(&m.folder_id)).flatten();
-    let folder = if state.search.is_some() || state.lives_elsewhere(m) {
-        state.folder(m.folder_id).map(|f| match account {
+    let (folder, tint) = if state.search.is_some() || state.lives_elsewhere(m) {
+        let place = state.folder(m.folder_id).map(|f| match account {
             Some(account) if f.role == Some(FolderRole::Inbox) => format!("{} · {account}", f.display_name()),
             _ => f.display_name(),
-        })
+        });
+        (place, None)
     } else {
-        account.cloned()
+        // In All inboxes the account name has the colour of its envelope in the folder list.
+        let tint = account.and_then(|_| state.folder(m.folder_id)).map(|f| view.account_tint(f.account_id));
+        (account.cloned(), tint)
     };
     let arrow = matches!(thread, ThreadRow::Lead { .. }).then(|| {
         let open = matches!(thread, ThreadRow::Lead { open: true, .. });
@@ -218,7 +221,16 @@ pub(super) fn message_row(view: &MailView, ix: usize, cx: &mut Context<MailView>
             )
         })
         .when_some(folder, |d, f| {
-            d.child(div().flex_none().max_w(scaled(90.)).truncate().text_xs().text_color(Theme::muted()).child(f))
+            d.child(
+                div()
+                    .debug_selector(move || format!("place-{ix}"))
+                    .flex_none()
+                    .max_w(scaled(90.))
+                    .truncate()
+                    .text_xs()
+                    .text_color(tint.unwrap_or_else(Theme::muted))
+                    .child(f),
+            )
         })
         // Without their own column the paperclip and the flag follow the subject.
         .when(files && columns.files.is_none(), |d| {
