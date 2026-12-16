@@ -280,7 +280,7 @@ fn a_lock_waits_for_a_reply_being_sent_from_a_mail_window(cx: &mut TestAppContex
     double_click(cx, "message-0");
     let (_, reader, mut own) = own_windows(&view, cx).remove(0);
     own.simulate_keystrokes("ctrl-r");
-    let compose = reader.read_with(&own, |r, _| r.compose.clone()).expect("a reply");
+    let compose = reader.read_with(&own, |r, _| r.compose.as_deref().cloned()).expect("a reply");
     compose.update(&mut own, |c, _| c.busy = true);
 
     view.update(cx, |v, cx| {

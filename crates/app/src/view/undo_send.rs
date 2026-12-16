@@ -78,7 +78,7 @@ impl MailView {
         let Some(id) = self.undo_send.take().and_then(|u| u.id) else { return };
         tracing::info!(outbox = id.0, "send undone");
         self.outbox_edit(id, cx);
-        if let Some(compose) = self.compose.clone() {
+        if let Some(compose) = self.compose.as_deref().cloned() {
             // The wait was only there to undo it: sending again starts a new one.
             compose.update(cx, |c, _| c.forget_schedule());
             self.state.status = crate::state::Status::Ok("Not sent. You can change it and send it again.".into());

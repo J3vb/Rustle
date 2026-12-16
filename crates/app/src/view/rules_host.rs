@@ -6,7 +6,7 @@ use gpui::{Context, div};
 use rustle_domain::{AccountId, MessageId};
 use rustle_engine::Command;
 
-use super::{MailView, MenuItem};
+use super::{MailView, MenuItem, Open};
 use crate::state::Status;
 
 impl MailView {
@@ -38,7 +38,7 @@ impl MailView {
         });
         tracing::info!("mail rules opened");
         self.pending_focus = Some(dialog.read(cx).first_field(cx));
-        self.rules_dialog = Some((dialog, sub));
+        self.rules_dialog = Some(Open::new(dialog, sub));
         cx.notify();
     }
 
@@ -53,7 +53,7 @@ impl MailView {
     }
 
     pub(super) fn render_rules_dialog(&self) -> Option<impl IntoElement + use<>> {
-        let dialog = self.rules_dialog.as_ref()?.0.clone();
+        let dialog = self.rules_dialog.as_deref()?.clone();
         Some(
             div()
                 .id("rules-dialog-overlay")

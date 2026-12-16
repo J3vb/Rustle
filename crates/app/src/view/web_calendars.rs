@@ -4,7 +4,7 @@
 use gpui::{AppContext, Context, Focusable};
 use rustle_engine::{Command, Event};
 
-use super::MailView;
+use super::{MailView, Open};
 use crate::calendar_view::WebCalendarRequest;
 use crate::state::Status;
 use crate::web_calendar_form::{WebCalendarForm, WebCalendarFormEvent};
@@ -26,18 +26,17 @@ impl MailView {
         }
         let accounts = self.state.accounts.iter().map(|t| t.account.clone()).collect();
         let form = cx.new(|cx| WebCalendarForm::new(accounts, cx));
-        self._web_form_sub = Some(cx.subscribe(&form, |this: &mut Self, _, ev: &WebCalendarFormEvent, cx| match ev {
+        let events = cx.subscribe(&form, |this: &mut Self, _, ev: &WebCalendarFormEvent, cx| match ev {
             WebCalendarFormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
             WebCalendarFormEvent::Close => this.close_web_form(cx),
-        }));
+        });
         self.pending_focus = Some(form.read(cx).first_field(cx));
-        self.web_form = Some(form);
+        self.web_form = Some(Open::new(form, events));
         cx.notify();
     }
 
     pub(super) fn close_web_form(&mut self, cx: &mut Context<Self>) {
         self.web_form = None;
-        self._web_form_sub = None;
         self.pending_focus = Some(self.calendar.read(cx).focus_handle(cx));
         cx.notify();
     }

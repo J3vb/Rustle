@@ -43,7 +43,7 @@ impl MailView {
             view.autostart = autostart;
             view
         });
-        self._settings_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &SettingsEvent, cx| match ev {
+        let events = cx.subscribe(&view, |this: &mut Self, _, ev: &SettingsEvent, cx| match ev {
             SettingsEvent::Changed(new) => this.apply_settings(new.clone(), cx),
             SettingsEvent::StandardFolderOrder => this.reset_folder_order(cx),
             SettingsEvent::StandardAccountOrder => this.reset_account_order(cx),
@@ -63,15 +63,14 @@ impl MailView {
                 this.lock_now(crate::away::Why::Asked, cx);
             }
             SettingsEvent::Close => this.close_settings(cx),
-        }));
+        });
         self.pending_focus = Some(view.read(cx).focus_handle(cx));
-        self.settings_view = Some(view);
+        self.settings_view = Some(Open::new(view, events));
         cx.notify();
     }
 
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_view = None;
-        self._settings_sub = None;
         self.pending_focus = Some(match &self.compose {
             Some(compose) => compose.read(cx).first_field(cx),
             None => self.screen_focus(cx),
