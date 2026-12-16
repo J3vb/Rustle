@@ -182,3 +182,38 @@ fn failed_send_keeps_the_message_and_discard_asks_first(cx: &mut TestAppContext)
     assert!(compose_of(&view, cx).is_none());
     view.read_with(cx, |v, _| assert!(v.state.store().list_drafts().unwrap().is_empty(), "nothing stays behind"));
 }
+
+/// Jeroen's ask of 16 Dec 2026: the write window's buttons sit in its top row
+/// (design C), the writing tools above the text, and keys show on hover only.
+#[gpui::test]
+fn send_and_its_buttons_sit_in_the_top_row(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    let compose = compose_of(&view, cx).unwrap();
+    compose.update(cx, |c, cx| c.set_body_for_test("See you.", cx));
+
+    let top = |name: &'static str, cx: &mut VisualTestContext| cx.debug_bounds(name).expect(name).origin.y;
+    let subject_row = top("compose-from", cx);
+    for name in ["compose-send", "compose-later", "compose-discard", "compose-close", "compose-pop-out"] {
+        assert!(top(name, cx) < subject_row, "{name} is in the top row");
+    }
+    let tools = top("format-bar", cx);
+    assert!(top("compose-attach", cx) >= tools && top("compose-templates", cx) >= tools, "with B, I, U above the text");
+
+    // No key printed next to Send: it shows when the mouse is on the button.
+    assert!(cx.debug_bounds("compose-tip").is_none());
+    let send = center(cx, "compose-send");
+    cx.simulate_mouse_move(send, None, Modifiers::none());
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("compose-tip").is_some(), "Send and Ctrl+Enter show under the button");
+
+    // The arrow beside Send opens Send later; Send itself sends.
+    click(cx, "compose-later");
+    assert!(cx.debug_bounds("compose-later-row").is_some());
+    click(cx, "compose-later");
+    assert!(cx.debug_bounds("compose-later-row").is_none());
+    click(cx, "compose-send");
+    assert!(matches!(&rec.take()[..], [Command::Send { .. }]));
+}

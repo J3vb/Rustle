@@ -107,6 +107,7 @@ mod web_calendars;
 mod window_place;
 mod writing;
 mod zoom;
+pub(crate) use actions::tip_box;
 use body::BodyLayouts;
 use drag::DragGhost;
 pub use drag::DraggedMessage;

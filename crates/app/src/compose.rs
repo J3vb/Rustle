@@ -12,7 +12,6 @@ use rustle_engine::Command;
 use rustle_storage::Store;
 use tracing::{debug, warn};
 
-use crate::account_form::button;
 use crate::compose_logic::{
     ComposeKind, Seed, Typed, changed_part, complete, mentions_attachment, swap_signature, to_draft, with_signature,
     worth_suggesting,
@@ -22,6 +21,7 @@ use crate::rich::Spans;
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
+mod bars;
 mod editing;
 mod later;
 mod server_copy;
@@ -834,72 +834,6 @@ impl Render for ComposeView {
             fields = fields.child(row("Attached", chips));
         }
 
-        let mut footer = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .h(scaled(52.))
-            .px(px(20.))
-            .border_t_1()
-            .border_color(Theme::border())
-            .child(
-                button("compose-send", if self.busy { "Sending…" } else { "Send" }, true)
-                    .when(self.busy, |d| d.opacity(0.6))
-                    .on_click(cx.listener(|t, _, w, cx| t.send(&SendMessage, w, cx))),
-            )
-            .child(div().font_family(Theme::mono_family()).text_xs().text_color(Theme::muted()).child("Ctrl+Enter"))
-            .child(
-                button("compose-later", "Send later", false)
-                    .debug_selector(|| "compose-later".into())
-                    .when(self.later.is_some(), |d| d.bg(Theme::selected()))
-                    .on_click(cx.listener(|t, _, w, cx| t.toggle_later(w, cx))),
-            )
-            .child(
-                button("compose-attach", "Attach file", false)
-                    .debug_selector(|| "compose-attach".into())
-                    .on_click(cx.listener(|t, _, _, cx| t.pick_files(cx))),
-            )
-            .when(self.store.is_some(), |d| {
-                d.child(
-                    button("compose-templates", if self.templates_open() { "Templates ▴" } else { "Templates" }, false)
-                        .on_click(cx.listener(|t, _, _, cx| t.toggle_templates(cx))),
-                )
-            })
-            .child(div().flex_1());
-        if let Some(err) = &self.error {
-            footer = footer.child(
-                div()
-                    .debug_selector(|| "compose-error".into())
-                    .text_xs()
-                    .text_color(Theme::error())
-                    .truncate()
-                    .child(err.clone()),
-            );
-        }
-        if self.draft_id.is_some() && self.error.is_none() {
-            footer = footer.child(
-                div()
-                    .debug_selector(|| "compose-draft-saved".into())
-                    .text_xs()
-                    .text_color(Theme::muted())
-                    .child("Draft saved"),
-            );
-        }
-        footer = footer
-            .child(
-                button("compose-close", "Close", false)
-                    .debug_selector(|| "compose-close".into())
-                    .on_click(cx.listener(|t, _, w, cx| t.close(&CloseCompose, w, cx))),
-            )
-            .child(div().font_family(Theme::mono_family()).text_xs().text_color(Theme::muted()).child("Esc"))
-            .child(
-                button("compose-discard", if self.confirm_discard { "Discard? Press again" } else { "Discard" }, false)
-                    .debug_selector(|| "compose-discard".into())
-                    .when(self.confirm_discard, |d| d.text_color(Theme::error()))
-                    .on_click(cx.listener(|t, _, w, cx| t.discard(&DiscardMessage, w, cx))),
-            );
-
         div()
             .id("compose")
             .role(gpui::Role::Form)
@@ -924,8 +858,10 @@ impl Render for ComposeView {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .h(scaled(36.))
-                    .px(px(20.))
+                    .gap_1()
+                    .h(scaled(44.))
+                    .pl(px(20.))
+                    .pr(px(10.))
                     .border_b_1()
                     .border_color(Theme::border())
                     .text_sm()
@@ -936,16 +872,11 @@ impl Render for ComposeView {
                             .text_color(Theme::bright())
                             .child(SharedString::from(self.title())),
                     )
-                    .when(!self.popped && !self.busy, |d| {
-                        d.child(
-                            button("compose-pop-out", "Own window", false)
-                                .debug_selector(|| "compose-pop-out".into())
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposeEvent::PopOut))),
-                        )
-                    }),
+                    .child(self.render_header_actions(cx)),
             )
-            .child(fields)
+            .children(self.render_error())
             .children(self.render_later(cx))
+            .child(fields)
             .child(self.render_format_bar(cx))
             .child(
                 div()
@@ -958,7 +889,6 @@ impl Render for ComposeView {
                     .child(self.body.clone()),
             )
             .children(self.render_templates(cx))
-            .child(footer)
     }
 }
 
