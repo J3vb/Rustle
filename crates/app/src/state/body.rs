@@ -56,6 +56,21 @@ impl MailState {
         vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(true), ..Default::default() } }]
     }
 
+    /// Mark these read without opening them (a button on a new-mail notice).
+    pub fn mark_read(&mut self, ids: &[MessageId]) -> Vec<Command> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        for id in ids {
+            self.set_seen_locally(*id, true);
+        }
+        info!(count = ids.len(), "marked read from a notice");
+        vec![Command::SetFlagsMany {
+            messages: ids.to_vec(),
+            change: FlagChange { seen: Some(true), ..Default::default() },
+        }]
+    }
+
     /// Try again after a failed download.
     pub fn retry_body(&mut self) -> Vec<Command> {
         if let BodyView::Failed(id, _) = self.body {

@@ -4,3 +4,5 @@
 
 pub mod autostart;
 pub mod badge;
+pub mod single;
+pub mod tray;

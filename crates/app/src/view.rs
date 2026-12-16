@@ -58,6 +58,7 @@ mod invite;
 mod keys;
 mod mail_file;
 mod message_row;
+mod notice_buttons;
 mod open_view;
 mod outbox;
 mod pdf_big;
@@ -391,6 +392,8 @@ pub struct MailView {
     password_dialog: Option<Open<PasswordDialog>>,
     /// The newest mail of each "new mail" notice still worth a click, by the notice's tag.
     noticed: HashMap<String, rustle_domain::NewMail>,
+    /// Every mail a new-mail notice is about, for its buttons.
+    notice_mail: HashMap<String, (u64, Vec<MessageId>)>,
     /// The unread count the window title shows now.
     title_unread: Option<u32>,
     /// Calendar reminders: planned, on screen, snoozed and dismissed.
@@ -581,6 +584,7 @@ impl MailView {
             away: Default::default(),
             password_dialog: None,
             noticed: HashMap::new(),
+            notice_mail: HashMap::new(),
             title_unread: None,
             reminders: Self::stored_reminders(&store),
             reminder_checks: 0,
