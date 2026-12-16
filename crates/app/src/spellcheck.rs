@@ -7,15 +7,16 @@ use std::rc::Rc;
 
 /// What the text area needs from a spell checker; tests use a stand-in.
 pub trait SpellCheck {
-    /// Misspelled words as byte ranges, in order.
-    fn check(&self, text: &str) -> Vec<Range<usize>>;
+    /// Misspelled words as byte ranges, in order. `None`: not checked this time (the
+    /// checker did not answer in time); ask again later.
+    fn check(&self, text: &str) -> Option<Vec<Range<usize>>>;
     fn suggest(&self, word: &str) -> Vec<String>;
     /// Put the word in the user's own dictionary.
     fn add(&self, word: &str);
 }
 
 impl SpellCheck for rustle_winshell::spell::Checker {
-    fn check(&self, text: &str) -> Vec<Range<usize>> {
+    fn check(&self, text: &str) -> Option<Vec<Range<usize>>> {
         rustle_winshell::spell::Checker::check(self, text)
     }
     fn suggest(&self, word: &str) -> Vec<String> {
@@ -52,6 +53,12 @@ pub fn use_language(setting: &str) {
         })
     };
     CURRENT.with(|c| *c.borrow_mut() = Some((setting.to_string(), checker)));
+}
+
+/// Let go of the spell checker, at the end: it is let go on its own thread, not at the
+/// very end of the program, where letting go of it can hang it.
+pub fn let_go() {
+    CURRENT.with(|c| c.borrow_mut().take());
 }
 
 /// The checker for a new mail, if spell check is on and there is one.

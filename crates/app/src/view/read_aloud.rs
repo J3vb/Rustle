@@ -27,6 +27,12 @@ pub fn stop_reading() {
     }
 }
 
+/// Let go of the voice, at the end (see `spellcheck::let_go`).
+pub fn let_go_of_voice() {
+    READING.set(None);
+    VOICE.with(|v| v.borrow_mut().take());
+}
+
 impl MailView {
     /// The Read aloud / Stop reading button for the open mail, once its text is there.
     pub(super) fn read_aloud_button(&self) -> Option<Button> {
@@ -85,7 +91,13 @@ impl MailView {
                 let speaking = VOICE.with(|v| v.borrow().as_ref().is_some_and(Voice::is_speaking));
                 if !speaking || READING.get().is_none() {
                     READING.set(None);
-                    let _ = this.update(cx, |_, cx| cx.notify());
+                    let failed = VOICE.with(|v| v.borrow().as_ref().and_then(Voice::take_error));
+                    let _ = this.update(cx, |view, cx| {
+                        if let Some(e) = failed {
+                            view.state.status = crate::state::Status::Error(format!("Could not read aloud: {e}"));
+                        }
+                        cx.notify()
+                    });
                     return;
                 }
             }

@@ -49,6 +49,14 @@ pub fn start(view: &Entity<MailView>, show: fn(&mut App), cx: &mut App) {
     .detach();
 }
 
+/// Take the icon out of the tray, at the end, while Windows still answers. Left to the
+/// very end of the program, this can hang it.
+pub fn remove() {
+    if TRAY.with(|t| t.borrow_mut().take()).is_some() {
+        tracing::debug!("tray icon removed");
+    }
+}
+
 /// Hide the window to the tray. False when it can't be hidden (then it should close).
 /// `tell`: say once that Rustle keeps running (not for a start by Windows at sign-in).
 pub fn hide(window: &Window, tell: bool, cx: &mut App) -> bool {
@@ -72,8 +80,14 @@ pub fn hide(window: &Window, tell: bool, cx: &mut App) -> bool {
 
 /// Show the window again when it was hidden to the tray, and bring it to the front.
 pub fn bring_back(window: &mut Window) {
-    if let Some(raw) = HasWindowHandle::window_handle(&*window).ok().map(|h| h.as_raw()) {
-        show_window(raw);
+    let raw = HasWindowHandle::window_handle(&*window).ok().map(|h| h.as_raw());
+    if raw.is_some_and(show_window) {
+        // Back from the tray: the show is posted (see `show_window`), so activate once
+        // it has happened and the window draws again.
+        window.on_next_frame(|window, _| window.activate_window());
+    } else {
+        // Shown already, or minimized (which draws nothing): activate now, as before.
+        // GPUI's activate restores a minimized window.
+        window.activate_window();
     }
-    window.activate_window();
 }
