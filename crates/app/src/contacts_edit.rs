@@ -8,8 +8,10 @@ use gpui::{
 use rustle_storage::{Group, Person, Store, clean_email};
 use tracing::{info, warn};
 
+use crate::contacts_sources::avatar;
 use crate::contacts_state::Show;
 use crate::contacts_view::{ContactsEvent, ContactsView, recipient};
+use crate::icons::{Icon, icon};
 use crate::input::TextInput;
 use crate::theme::{Theme, scaled};
 
@@ -37,6 +39,8 @@ pub struct OwnContacts {
     member: Entity<TextInput>,
     pub error: Option<String>,
     pub confirm: Option<Confirm>,
+    /// The name box for a new group is open on the left.
+    pub naming_group: bool,
 }
 
 /// The addresses typed in the form: split on commas, semicolons and spaces.
@@ -89,19 +93,15 @@ fn button(name: String, label: impl Into<SharedString>) -> gpui::Stateful<gpui::
         .child(label.into())
 }
 
+/// A text box at full width. The box itself draws its border (a second one around it
+/// cut the first one off, and the text with it).
 fn field(selector: &'static str, input: &Entity<TextInput>, cx: &gpui::App) -> gpui::Div {
     let focus = input.focus_handle(cx);
     div()
         .debug_selector(move || selector.into())
-        .px_2()
-        .h(scaled(30.))
         .flex()
-        .items_center()
-        .rounded(px(4.))
-        .border_1()
-        .border_color(Theme::input_border())
-        .bg(Theme::bg())
-        .text_sm()
+        .flex_col()
+        .flex_none()
         // Clicks here keep the keys in this box (the screen gives them to the search box otherwise).
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             window.focus(&focus, cx);
@@ -127,6 +127,7 @@ impl OwnContacts {
             member,
             error: None,
             confirm: None,
+            naming_group: false,
         };
         own.reload_groups();
         own
@@ -147,28 +148,8 @@ impl OwnContacts {
         };
     }
 
-    /// Keep the selection on a group the list shows (the search box filters groups too).
-    pub fn snap_group(&mut self, query: &str) {
-        let shown = self.shown_groups(query);
-        if self.group_selected.is_none_or(|g| !shown.contains(&g)) {
-            self.group_selected = shown.first().copied();
-            self.confirm = None;
-        }
-    }
-
     pub fn group(&self) -> Option<&Group> {
         self.group_selected.and_then(|ix| self.groups.get(ix))
-    }
-
-    /// Groups whose name has every word typed in the search box.
-    pub fn shown_groups(&self, query: &str) -> Vec<usize> {
-        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-        (0..self.groups.len())
-            .filter(|ix| {
-                let name = self.groups[*ix].name.to_lowercase();
-                words.iter().all(|w| name.contains(w))
-            })
-            .collect()
     }
 
     fn failed(&mut self, what: &str, e: rustle_storage::StoreError) {
@@ -405,13 +386,12 @@ impl ContactsView {
     }
 
     pub(crate) fn move_group(&mut self, rows: i64, cx: &mut Context<Self>) {
-        let shown = self.own.shown_groups(self.state.query());
-        if shown.is_empty() {
+        let count = self.own.groups.len();
+        if count == 0 {
             return;
         }
-        let now = self.own.group_selected.and_then(|g| shown.iter().position(|ix| *ix == g)).unwrap_or(0) as i64;
-        let to = (now + rows).clamp(0, shown.len() as i64 - 1) as usize;
-        self.own.group_selected = Some(shown[to]);
+        let now = self.own.group_selected.unwrap_or(0) as i64;
+        self.own.group_selected = Some((now + rows).clamp(0, count as i64 - 1) as usize);
         self.own.confirm = None;
         cx.notify();
     }
@@ -432,12 +412,10 @@ impl ContactsView {
                     Ok(Some(id)) => {
                         info!("group made from the contacts screen");
                         self.own.error = None;
+                        self.own.naming_group = false;
+                        self.own.form = None;
                         self.own.new_group.update(cx, |i, cx| i.set_text("", cx));
-                        // The new group must be on screen: the search box is emptied.
-                        if !self.state.query().is_empty() || !self.search.read(cx).text().is_empty() {
-                            self.state.set_query("");
-                            self.search.update(cx, |i, cx| i.set_text("", cx));
-                        }
+                        self.state.set_show(Show::Groups);
                         self.own.reload_groups();
                         self.own.group_selected = self.own.groups.iter().position(|g| g.id == id);
                         self.own.confirm = None;
@@ -448,7 +426,11 @@ impl ContactsView {
                     Err(e) => self.own.failed("Making the group", e),
                 }
             }
-            "escape" => window.focus(&self.search.focus_handle(cx), cx),
+            "escape" => {
+                self.own.naming_group = false;
+                self.own.error = None;
+                window.focus(&self.search.focus_handle(cx), cx);
+            }
             _ => return,
         }
         cx.stop_propagation();
@@ -476,7 +458,6 @@ impl ContactsView {
                     },
                 }
                 self.own.reload_groups();
-                self.own.snap_group(self.state.query());
             }
             "escape" => window.focus(&self.search.focus_handle(cx), cx),
             _ => return,
@@ -492,117 +473,201 @@ impl ContactsView {
         }
         self.own.confirm = None;
         match self.own.store.delete_group(id) {
-            Ok(()) => {
-                self.own.reload_groups();
-                self.own.snap_group(self.state.query());
-            }
+            Ok(()) => self.own.reload_groups(),
             Err(e) => self.own.failed("Deleting the group", e),
         }
         cx.notify();
     }
 
-    /// The left side when Groups is chosen.
-    pub(crate) fn render_group_list(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let mut col = div().flex().flex_col().flex_1().min_h_0().child(
-            div()
-                .key_context("ContactForm")
-                .on_key_down(cx.listener(Self::new_group_key))
-                .mx(px(10.))
-                .mb(px(8.))
-                .child(field("group-new", &self.own.new_group, cx)),
-        );
-        if let Some(e) = &self.own.error {
-            col = col.child(
+    fn start_new_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.own.naming_group = true;
+        self.own.error = None;
+        window.focus(&self.own.new_group.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Under the groups on the left: "New group", or the box to type its name.
+    pub(crate) fn render_new_group(&self, cx: &mut Context<Self>) -> gpui::Div {
+        if !self.own.naming_group {
+            return div().flex_none().child(
                 div()
-                    .debug_selector(|| "groups-error".into())
-                    .px(px(14.))
-                    .text_xs()
-                    .text_color(Theme::error())
-                    .child(e.clone()),
+                    .id("contacts-new-group")
+                    .debug_selector(|| "contacts-new-group".into())
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .h(scaled(30.))
+                    .px(px(10.))
+                    .rounded(px(5.))
+                    .text_color(Theme::muted())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(Theme::hover()))
+                    .on_click(cx.listener(|this, _, window, cx| this.start_new_group(window, cx)))
+                    .child(icon(Icon::Plus, 14., Theme::muted()))
+                    .child("New group"),
             );
         }
-        let shown = self.own.shown_groups(self.state.query());
-        if shown.is_empty() {
-            let text = if self.own.groups.is_empty() {
-                "No groups yet. Type a name above and press Enter."
-            } else {
-                "No group fits what you typed."
-            };
-            return col.child(
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_1()
+            .pt_1()
+            .key_context("ContactForm")
+            .on_key_down(cx.listener(Self::new_group_key))
+            .child(field("group-new", &self.own.new_group, cx))
+            .child(div().px(px(2.)).text_xs().text_color(Theme::muted()).child("Enter makes it, Esc stops."))
+            .when_some(self.own.error.clone(), |d, e| {
+                d.child(
+                    div()
+                        .debug_selector(|| "groups-error".into())
+                        .px(px(2.))
+                        .text_xs()
+                        .text_color(Theme::error())
+                        .child(e),
+                )
+            })
+    }
+
+    /// The middle column when a group is open: who is in it.
+    pub(crate) fn render_group_members(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let mut list = div().id("group-members").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
+        let Some(g) = self.own.group() else { return list };
+        if g.members.is_empty() {
+            return list.child(
                 div()
-                    .debug_selector(|| "groups-empty".into())
+                    .debug_selector(|| "group-members-empty".into())
                     .px(px(14.))
-                    .py(px(10.))
+                    .py(px(12.))
                     .text_sm()
                     .text_color(Theme::muted())
-                    .child(text),
+                    .child("Nobody in this group yet. Add people on the right, or with the group buttons on a person."),
             );
         }
-        let mut list = div().id("groups").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
-        for (row, ix) in shown.into_iter().enumerate() {
-            let g = &self.own.groups[ix];
-            let selected = self.own.group_selected == Some(ix);
-            let count = match g.members.len() {
-                1 => "1 address".to_string(),
-                n => format!("{n} addresses"),
-            };
+        let id = g.id;
+        for (n, (name, email)) in g.members.iter().enumerate() {
+            let label = if name.is_empty() { email.clone() } else { name.clone() };
+            let remove = email.clone();
             list = list.child(
                 div()
-                    .id(("group", row))
-                    .debug_selector(move || format!("group-{row}"))
                     .flex()
-                    .flex_col()
-                    .justify_center()
-                    .h(scaled(46.))
+                    .flex_none()
+                    .items_center()
+                    .gap_3()
+                    .h(scaled(52.))
                     .px(px(14.))
                     .border_b_1()
                     .border_color(Theme::row_border())
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(Theme::selected()))
-                    .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.own.group_selected = Some(ix);
-                        this.own.confirm = None;
-                        cx.notify();
-                    }))
-                    .child(div().truncate().text_sm().text_color(Theme::bright()).child(g.name.clone()))
-                    .child(div().text_xs().text_color(Theme::muted()).child(count)),
+                    .child(avatar(&label, 32.))
+                    .child(
+                        div()
+                            .debug_selector(move || format!("group-member-{n}"))
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().text_sm().text_color(Theme::text()).child(label))
+                            .when(!name.is_empty(), |d| {
+                                d.child(div().truncate().text_xs().text_color(Theme::muted()).child(email.clone()))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("group-remove", n))
+                            .debug_selector(move || format!("group-remove-{n}"))
+                            .role(gpui::Role::Button)
+                            .aria_label("Take out of the group")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(scaled(26.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Theme::hover()))
+                            .child(icon(Icon::WinClose, 12., Theme::muted()))
+                            .on_click(cx.listener(move |this, ev, _, cx| {
+                                if single(ev) {
+                                    this.toggle_member(id, "", &remove, true, cx);
+                                }
+                            })),
+                    ),
             );
         }
-        col.child(list)
+        list
     }
 
-    /// The right side when Groups is chosen: the selected group.
+    /// The right side when a group is open: its name, writing to it, adding to it, deleting it.
     pub(crate) fn render_group(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let Some(g) = self.own.group() else { return div().flex_1() };
+        let Some(g) = self.own.group() else {
+            return div()
+                .debug_selector(|| "groups-empty".into())
+                .flex_1()
+                .px(px(32.))
+                .py(px(26.))
+                .text_sm()
+                .text_color(Theme::muted())
+                .child("No groups yet. New group, on the left, makes one.");
+        };
         let (id, empty) = (g.id, g.members.is_empty());
         let sure = self.own.confirm == Some(Confirm::Group(id));
-        let mut pane = div()
+        let count = match g.members.len() {
+            1 => "1 address".to_string(),
+            n => format!("{n} addresses"),
+        };
+        div()
             .debug_selector(|| "group-pane".into())
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
-            .gap_2()
-            .px(px(24.))
-            .py(px(18.))
+            .gap(px(16.))
+            .px(px(32.))
+            .py(px(26.))
             .text_sm()
             .child(
                 div()
-                    .debug_selector(|| "group-name".into())
-                    .text_xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(Theme::bright())
-                    .child(g.name.clone()),
+                    .flex()
+                    .items_center()
+                    .gap(px(18.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(scaled(64.))
+                            .rounded_full()
+                            .bg(Theme::accent_soft())
+                            .child(icon(Icon::Group, 30., Theme::accent())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .debug_selector(|| "group-name".into())
+                                    .text_size(scaled(22.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Theme::bright())
+                                    .child(g.name.clone()),
+                            )
+                            .child(div().text_xs().text_color(Theme::muted()).child(count)),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .gap_2()
-                    .pb_2()
                     .when(!empty, |d| {
                         d.child(
                             button("group-write".into(), "Write mail to the group")
+                                .bg(Theme::accent())
+                                .border_color(Theme::accent())
+                                .text_color(Theme::bg())
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .on_click(cx.listener(|this, _, _, cx| this.write_to_group(cx))),
                         )
                     })
@@ -616,43 +681,25 @@ impl ContactsView {
                             })),
                     ),
             )
+            .child(div().pt_2().text_xs().text_color(Theme::muted()).child("Add someone"))
             .child(
                 div()
                     .key_context("ContactForm")
                     .on_key_down(cx.listener(Self::member_key))
                     .max_w(scaled(420.))
                     .child(field("group-add", &self.own.member, cx)),
-            );
-        for (n, (name, email)) in g.members.iter().enumerate() {
-            let label = if name.is_empty() { email.clone() } else { format!("{name} <{email}>") };
-            let email = email.clone();
-            pane = pane.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .debug_selector(move || format!("group-member-{n}"))
-                            .min_w(scaled(260.))
-                            .text_color(Theme::text())
-                            .child(label),
+            )
+            .when(!self.own.naming_group, |d| {
+                d.when_some(self.own.error.clone(), |d, e| {
+                    d.child(
+                        div().debug_selector(|| "groups-error".into()).text_xs().text_color(Theme::error()).child(e),
                     )
-                    .child(button(format!("group-remove-{n}"), "✕").on_click(cx.listener(move |this, ev, _, cx| {
-                        if single(ev) {
-                            this.toggle_member(id, "", &email, true, cx);
-                        }
-                    }))),
-            );
-        }
-        pane.child(div().pt_3().text_xs().text_color(Theme::muted()).child(
-            "Groups stay on this PC. Add people here or with the group buttons on a person. \
-             ↑ ↓ move through the groups, Enter writes to the whole group.",
-        ))
-    }
-
-    pub(crate) fn groups_count(&self) -> usize {
-        self.own.groups.len()
+                })
+            })
+            .child(div().mt_auto().pt_3().text_xs().text_color(Theme::muted()).child(
+                "Groups stay on this PC. Add people here or with the group buttons on a person. \
+                 ↑ ↓ move through the groups, Enter writes to the whole group, typing searches people again.",
+            ))
     }
 
     pub(crate) fn is_groups(&self) -> bool {

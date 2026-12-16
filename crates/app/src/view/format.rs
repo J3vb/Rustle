@@ -30,7 +30,7 @@ pub(crate) fn human_size(bytes: usize) -> String {
     }
 }
 
-pub(super) fn initials(name: &str) -> String {
+pub(crate) fn initials(name: &str) -> String {
     let letters: String = name
         .split(|c: char| c.is_whitespace() || c == '.' || c == '@')
         .filter_map(|w| w.chars().next())

@@ -1,17 +1,20 @@
-//! The contacts screen: a list of people on the left, the selected person on
-//! the right. Address books of accounts are read-only (they are changed where
-//! they live: Google, Outlook, a CardDAV server); contacts and groups made in
-//! Rustle are changed here (`contacts_edit.rs`).
+//! The contacts screen: where people come from on the left (`contacts_sources.rs`),
+//! the list of people in the middle, the selected person on the right. Address
+//! books of accounts are read-only (they are changed where they live: Google,
+//! Outlook, a CardDAV server); contacts and groups made in Rustle are changed
+//! here (`contacts_edit.rs`).
 
 use gpui::prelude::*;
 use gpui::{
-    ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, ScrollStrategy,
-    SharedString, Subscription, UniformListScrollHandle, Window, actions, div, px, uniform_list,
+    ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, KeyDownEvent,
+    ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window, actions, div, px, uniform_list,
 };
 use rustle_domain::AccountId;
 use rustle_storage::{Person, Store};
 
+use crate::contacts_sources::avatar;
 use crate::contacts_state::{ContactsState, Show};
+use crate::icons::{Icon, icon};
 use crate::input::{Changed, TextInput};
 use crate::theme::{Theme, scaled};
 
@@ -35,8 +38,8 @@ pub enum ContactsEvent {
     ShowMail(String),
 }
 
-const LIST_W: f32 = 380.;
-const ROW_H: f32 = 46.;
+const LIST_W: f32 = 360.;
+const ROW_H: f32 = 52.;
 
 /// The line under the name: which address books have this person, and whether
 /// several entries were joined into this one.
@@ -75,14 +78,76 @@ pub fn recipient(name: &str, email: &str) -> String {
     }
 }
 
+/// A row of the list: round initials, the name (and "Yours" for a contact made
+/// in Rustle) and the first address with how many more there are.
+fn person_row(p: &Person, ix: usize, selected: bool) -> gpui::Stateful<gpui::Div> {
+    let more = p.emails.len().saturating_sub(1);
+    let address = match (p.emails.first(), more) {
+        (Some(first), 0) => first.clone(),
+        (Some(first), n) => format!("{first}  +{n}"),
+        (None, _) => String::new(),
+    };
+    let named = !p.name.trim().is_empty();
+    div()
+        .id(("contact", ix))
+        .debug_selector(move || format!("contact-{ix}"))
+        .flex()
+        .items_center()
+        .gap_3()
+        .h(scaled(ROW_H))
+        .px(px(14.))
+        .border_b_1()
+        .border_color(Theme::row_border())
+        .cursor_pointer()
+        .when(selected, |d| d.bg(Theme::selected()))
+        .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
+        .child(avatar(p.label(), 32.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .text_color(if selected { Theme::bright() } else { Theme::text() })
+                                .child(p.label().to_string()),
+                        )
+                        .when(p.own.is_some(), |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(Theme::input_border())
+                                    .text_xs()
+                                    .text_color(Theme::muted())
+                                    .child("Yours"),
+                            )
+                        }),
+                )
+                .when(named, |d| d.child(div().truncate().text_xs().text_color(Theme::muted()).child(address))),
+        )
+}
+
 pub struct ContactsView {
     pub state: ContactsState,
     pub(crate) search: Entity<TextInput>,
     pub(crate) own: crate::contacts_edit::OwnContacts,
     _search_sub: Subscription,
     scroll: UniformListScrollHandle,
-    /// Account id → its mail address, for "in the address book of …".
-    accounts: Vec<(AccountId, String)>,
+    /// Account id → its mail address, for "in the address book of …" and the list on the left.
+    pub(crate) accounts: Vec<(AccountId, String)>,
     /// The address that was copied last, to say so next to it.
     copied: Option<String>,
 }
@@ -91,11 +156,14 @@ impl EventEmitter<ContactsEvent> for ContactsView {}
 
 impl ContactsView {
     pub fn new(store: Store, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::new("Search by name or address", 0, cx));
+        let search = cx.new(|cx| TextInput::new("Search by name or address", 0, cx).bare());
         let search_sub = cx.subscribe(&search, |this: &mut Self, input, _: &Changed, cx| {
             let query = input.read(cx).text().to_string();
             this.state.set_query(&query);
-            this.own.snap_group(&query);
+            // The search box finds people: typing while a group is open goes back to the address books.
+            if this.is_groups() && this.state.has_query() {
+                this.state.set_show(Show::Book);
+            }
             this.copied = None;
             this.scroll.scroll_to_item(0, ScrollStrategy::Top);
             cx.notify();
@@ -127,7 +195,6 @@ impl ContactsView {
         self.accounts = Self::read_accounts(store);
         self.state.reload();
         self.own.reload_groups();
-        self.own.snap_group(self.state.query());
         cx.notify();
     }
 
@@ -173,15 +240,15 @@ impl ContactsView {
         window.focus(&self.search.focus_handle(cx), cx);
     }
 
-    fn set_show(&mut self, show: Show, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn set_show(&mut self, show: Show, window: &mut Window, cx: &mut Context<Self>) {
         self.keep_typing(window, cx);
         self.state.set_show(show);
         self.own.form = None;
         self.own.confirm = None;
         self.own.error = None;
+        self.own.naming_group = false;
         if show == Show::Groups {
             self.own.reload_groups();
-            self.own.snap_group(self.state.query());
         }
         self.copied = None;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -195,32 +262,93 @@ impl ContactsView {
         cx.notify();
     }
 
-    #[expect(clippy::too_many_lines, reason = "one GPUI builder; split when it next grows")]
-    fn render_list(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let (book, mail) = self.state.counts();
-        let chip = |name: &'static str, label: String, show: Show, now: Show| {
-            let chosen = show == now;
-            div()
-                .id(name)
-                .debug_selector(move || name.to_string())
-                .flex()
-                .flex_none()
-                .items_center()
-                .h(scaled(26.))
-                .px_2()
-                .rounded(px(4.))
-                .border_1()
-                .text_xs()
-                .cursor_pointer()
-                .when(chosen, |d| d.border_color(Theme::accent()).bg(Theme::accent_soft()).text_color(Theme::bright()))
-                .when(!chosen, |d| {
-                    d.border_color(Theme::input_border()).text_color(Theme::muted()).hover(|s| s.bg(Theme::hover()))
-                })
-                .child(label)
-        };
+    /// Esc empties the search box (and does nothing else when it is empty already).
+    fn search_key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if ev.keystroke.key == "escape" && !self.search.read(cx).text().is_empty() {
+            self.search.update(cx, |s, cx| s.set_text("", cx));
+            cx.stop_propagation();
+        }
+    }
+
+    /// One box: a magnifier, the text, and while typing how many were found and a button that empties it.
+    fn render_search(&self, focused: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let typed = !self.search.read(cx).text().is_empty();
+        div()
+            .debug_selector(|| "contacts-search".into())
+            .on_key_down(cx.listener(Self::search_key))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .h(scaled(34.))
+            .pl(px(10.))
+            .pr(px(6.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if focused { Theme::accent() } else { Theme::input_border() })
+            .bg(Theme::bg())
+            .text_color(Theme::muted())
+            .child(icon(Icon::Search, 15., Theme::muted()))
+            .child(
+                div()
+                    .debug_selector(|| "contacts-search-text".into())
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .items_center()
+                    .child(self.search.clone()),
+            )
+            .when(typed && !self.is_groups(), |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "contacts-found".into())
+                        .flex_none()
+                        .text_xs()
+                        .child(format!("{} found", self.state.len())),
+                )
+            })
+            .when(typed, |d| {
+                d.child(
+                    div()
+                        .id("contacts-search-clear")
+                        .debug_selector(|| "contacts-search-clear".into())
+                        .role(gpui::Role::Button)
+                        .aria_label("Empty the search box")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(scaled(22.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(Theme::hover()))
+                        .child(icon(Icon::WinClose, 12., Theme::muted()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.search.update(cx, |s, cx| s.set_text("", cx));
+                            this.keep_typing(window, cx);
+                        })),
+                )
+            })
+            .when(!typed, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(Theme::input_border())
+                        .font_family(Theme::mono_family())
+                        .text_xs()
+                        .child("Ctrl E"),
+                )
+            })
+    }
+
+    fn render_list(&self, focused: bool, cx: &mut Context<Self>) -> gpui::Div {
         let now = self.state.show;
         let rows = self.state.len();
-        let mut col = div()
+        let col = div()
             .flex()
             .flex_col()
             .flex_none()
@@ -230,57 +358,23 @@ impl ContactsView {
             .border_color(Theme::border())
             .child(
                 div()
-                    .debug_selector(|| "contacts-search".into())
-                    .flex_none()
-                    .mx(px(10.))
-                    .mt(px(10.))
-                    .px_2()
-                    .h(scaled(30.))
                     .flex()
-                    .items_center()
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(Theme::input_border())
-                    .bg(Theme::bg())
-                    .text_sm()
-                    .child(self.search.clone()),
-            )
-            .child(
-                div()
-                    .flex()
+                    .flex_col()
                     .flex_none()
-                    .flex_wrap()
-                    .gap_1()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .child(
-                        chip("contacts-show-book", format!("Address book ({book})"), Show::Book, now)
-                            .on_click(cx.listener(|this, _, window, cx| this.set_show(Show::Book, window, cx))),
-                    )
-                    .child(
-                        chip("contacts-show-mail", format!("From mail ({mail})"), Show::Mail, now)
-                            .on_click(cx.listener(|this, _, window, cx| this.set_show(Show::Mail, window, cx))),
-                    )
-                    .child(
-                        chip("contacts-show-all", "Everybody".to_string(), Show::All, now)
-                            .on_click(cx.listener(|this, _, window, cx| this.set_show(Show::All, window, cx))),
-                    )
-                    .child(
-                        chip("contacts-show-groups", format!("Groups ({})", self.groups_count()), Show::Groups, now)
-                            .on_click(cx.listener(|this, _, window, cx| this.set_show(Show::Groups, window, cx))),
-                    )
-                    .child(
-                        chip("contacts-new", "+ New contact".to_string(), Show::Groups, Show::All)
-                            .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx))),
-                    ),
+                    .p(px(12.))
+                    .border_b_1()
+                    .border_color(Theme::border())
+                    .child(self.render_search(focused, cx)),
             );
         if now == Show::Groups {
-            return col.child(self.render_group_list(cx));
+            return col.child(self.render_group_members(cx));
         }
         if rows == 0 {
             let text = if self.state.has_query() {
                 "Nobody fits what you typed."
-            } else if now == Show::Book {
+            } else if now == Show::Own {
+                "No contacts made in Rustle yet. New contact, top left, makes one."
+            } else if matches!(now, Show::Book | Show::Account(_)) {
                 "No address book yet. Gmail, Outlook and CardDAV address books come in by themselves after a sync."
             } else {
                 "Nobody here yet."
@@ -289,13 +383,13 @@ impl ContactsView {
                 div()
                     .debug_selector(|| "contacts-empty".into())
                     .px(px(14.))
-                    .py(px(10.))
+                    .py(px(12.))
                     .text_sm()
                     .text_color(Theme::muted())
                     .child(text),
             );
         }
-        col = col.child(
+        col.child(
             uniform_list(
                 "contacts",
                 rows,
@@ -304,45 +398,13 @@ impl ContactsView {
                         .filter_map(|ix| {
                             let p = this.state.row(ix)?;
                             let selected = this.state.selected == Some(ix);
-                            let more = p.emails.len().saturating_sub(1);
-                            let address = match (p.emails.first(), more) {
-                                (Some(first), 0) => first.clone(),
-                                (Some(first), n) => format!("{first}  +{n}"),
-                                (None, _) => String::new(),
-                            };
-                            let named = !p.name.trim().is_empty();
-                            Some(
-                                div()
-                                    .id(("contact", ix))
-                                    .debug_selector(move || format!("contact-{ix}"))
-                                    .flex()
-                                    .flex_col()
-                                    .justify_center()
-                                    .h(scaled(ROW_H))
-                                    .px(px(14.))
-                                    .border_b_1()
-                                    .border_color(Theme::row_border())
-                                    .cursor_pointer()
-                                    .when(selected, |d| d.bg(Theme::selected()))
-                                    .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.keep_typing(window, cx);
-                                        this.state.select(ix);
-                                        this.copied = None;
-                                        this.own.error = None;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_sm()
-                                            .text_color(Theme::bright())
-                                            .child(p.label().to_string()),
-                                    )
-                                    .when(named, |d| {
-                                        d.child(div().truncate().text_xs().text_color(Theme::muted()).child(address))
-                                    }),
-                            )
+                            Some(person_row(p, ix, selected).on_click(cx.listener(move |this, _, window, cx| {
+                                this.keep_typing(window, cx);
+                                this.state.select(ix);
+                                this.copied = None;
+                                this.own.error = None;
+                                cx.notify();
+                            })))
                         })
                         .collect()
                 }),
@@ -350,101 +412,149 @@ impl ContactsView {
             .track_scroll(&self.scroll)
             .flex_1()
             .min_h_0(),
-        );
-        col
+        )
     }
 
-    fn render_person(&self, p: &Person, cx: &mut Context<Self>) -> gpui::Div {
-        let link = |name: String, label: &'static str| {
-            div()
-                .id(SharedString::from(name.clone()))
-                .debug_selector(move || name.clone())
-                .flex_none()
-                .px_2()
-                .h(scaled(26.))
-                .flex()
-                .items_center()
-                .rounded(px(3.))
-                .border_1()
-                .border_color(Theme::input_border())
-                .text_xs()
-                .cursor_pointer()
-                .hover(|s| s.bg(Theme::hover()))
-                .child(label)
-        };
+    fn render_person(&self, p: &Person, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let source = source_line(p, &self.accounts);
-        let mut pane = div()
-            .debug_selector(|| "contact-pane".into())
+        let many = p.emails.len() > 1;
+        let mut addresses = div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_w_0()
-            .gap_2()
-            .px(px(24.))
-            .py(px(18.))
-            .text_sm()
+            .max_w(scaled(760.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(Theme::border())
+            .overflow_hidden()
             .child(
                 div()
-                    .debug_selector(|| "contact-name".into())
-                    .text_xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(Theme::bright())
-                    .child(p.label().to_string()),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "contact-source".into())
-                    .pb_2()
+                    .px(px(14.))
+                    .py(px(7.))
+                    .bg(Theme::sidebar())
                     .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(Theme::muted())
-                    .child(source),
+                    .child(if many { "Addresses" } else { "Address" }),
             );
         for (n, email) in p.emails.iter().enumerate() {
             let to = recipient(&p.name, email);
             let (for_copy, for_mail) = (email.clone(), email.clone());
             let copied = self.copied.as_deref() == Some(email.as_str());
-            pane = pane.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .debug_selector(move || format!("contact-address-{n}"))
-                            .min_w(scaled(220.))
-                            .text_color(Theme::text())
-                            .child(email.clone()),
-                    )
-                    .child(
-                        link(format!("contact-write-{n}"), "Write mail")
-                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(ContactsEvent::Write(to.clone())))),
-                    )
-                    .child(
-                        link(format!("contact-mail-{n}"), "Show mail").on_click(
+            addresses =
+                addresses.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .px(px(14.))
+                        .py(px(9.))
+                        .border_t_1()
+                        .border_color(Theme::row_border())
+                        .child(icon(Icon::Envelope, 15., Theme::muted()))
+                        .child(
+                            div()
+                                .debug_selector(move || format!("contact-address-{n}"))
+                                .flex_1()
+                                .min_w(scaled(200.))
+                                .text_color(Theme::text())
+                                .child(email.clone()),
+                        )
+                        .child(
+                            card_button(format!("contact-write-{n}"), Icon::Drafts, "Write mail", n == 0)
+                                .on_click(cx.listener(move |_, _, _, cx| cx.emit(ContactsEvent::Write(to.clone())))),
+                        )
+                        .child(card_button(format!("contact-mail-{n}"), Icon::Inbox, "Show mail", false).on_click(
                             cx.listener(move |_, _, _, cx| cx.emit(ContactsEvent::ShowMail(for_mail.clone()))),
-                        ),
-                    )
-                    .child(
-                        link(format!("contact-copy-{n}"), if copied { "Copied" } else { "Copy address" })
+                        ))
+                        .child(
+                            card_button(
+                                format!("contact-copy-{n}"),
+                                Icon::Copy,
+                                if copied { "Copied" } else { "Copy" },
+                                false,
+                            )
                             .on_click(cx.listener(move |this, _, window, cx| this.copy(for_copy.clone(), window, cx))),
-                    ),
-            );
+                        ),
+                );
         }
         let help = if p.books.is_empty() {
-            "↑ ↓ move through the list, Enter writes a mail."
+            "↑ ↓ move through the list, Enter writes a mail, Esc empties the search box."
         } else {
-            "↑ ↓ move through the list, Enter writes a mail. Names and addresses from an account's address book are \
-             changed in the address book itself (Google, Outlook or your CardDAV server); Rustle shows them."
+            "↑ ↓ move through the list, Enter writes a mail, Esc empties the search box. Names and addresses from \
+             an account's address book are changed in the address book itself (Google, Outlook or your CardDAV \
+             server); Rustle shows them."
         };
-        pane.child(self.render_person_extras(p, cx))
-            .child(div().pt_3().text_xs().text_color(Theme::muted()).child(help))
+        div()
+            .id("contact-pane")
+            .debug_selector(|| "contact-pane".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .overflow_y_scroll()
+            .gap(px(18.))
+            .px(px(32.))
+            .py(px(26.))
+            .text_sm()
+            .child(
+                div().flex().items_center().gap(px(18.)).child(avatar(p.label(), 64.)).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .debug_selector(|| "contact-name".into())
+                                .text_size(scaled(22.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Theme::bright())
+                                .child(p.label().to_string()),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "contact-source".into())
+                                .text_xs()
+                                .text_color(Theme::muted())
+                                .child(source),
+                        ),
+                ),
+            )
+            .child(addresses)
+            .child(self.render_person_extras(p, cx))
+            .child(div().mt_auto().pt_3().text_xs().text_color(Theme::muted()).child(help))
     }
 }
 
+/// A button on the card: an icon and a word; the first Write mail is orange.
+fn card_button(name: String, glyph: Icon, label: &'static str, main: bool) -> gpui::Stateful<gpui::Div> {
+    let color = if main { Theme::bg() } else { Theme::text() };
+    div()
+        .id(SharedString::from(name.clone()))
+        .debug_selector(move || name.clone())
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .h(scaled(28.))
+        .px(px(10.))
+        .rounded(px(6.))
+        .border_1()
+        .text_xs()
+        .cursor_pointer()
+        .when(main, |d| d.bg(Theme::accent()).border_color(Theme::accent()).font_weight(FontWeight::SEMIBOLD))
+        .when(!main, |d| d.border_color(Theme::input_border()).hover(|s| s.bg(Theme::hover())))
+        .text_color(color)
+        .child(icon(glyph, 14., color))
+        .child(label)
+}
+
 impl Render for ContactsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let person = self.state.selected().cloned();
+        let focused = self.search.focus_handle(cx).is_focused(window);
         div()
             .id("contacts-view")
             .key_context("ContactsView")
@@ -463,12 +573,13 @@ impl Render for ContactsView {
             .flex()
             .flex_1()
             .min_h_0()
-            .child(self.render_list(cx))
+            .child(self.render_sources(cx))
+            .child(self.render_list(focused, cx))
             .child(match (&self.own.form, person) {
-                (Some(form), _) => self.render_form(form, cx),
-                (None, _) if self.is_groups() => self.render_group(cx),
-                (None, Some(p)) => self.render_person(&p, cx),
-                (None, None) => div().flex_1(),
+                (Some(form), _) => self.render_form(form, cx).into_any_element(),
+                (None, _) if self.is_groups() => self.render_group(cx).into_any_element(),
+                (None, Some(p)) => self.render_person(&p, cx).into_any_element(),
+                (None, None) => div().flex_1().into_any_element(),
             })
     }
 }
