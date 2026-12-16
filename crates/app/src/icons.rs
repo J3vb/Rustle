@@ -46,6 +46,10 @@ pub enum Icon {
     PopOut,
     Check,
     Template,
+    Search,
+    Book,
+    Group,
+    Globe,
 }
 
 macro_rules! drawing {
@@ -165,6 +169,19 @@ impl Icon {
                 "1.7",
                 r#"<rect x="4.5" y="3" width="15" height="18" rx="2"/><path d="M8.5 8h7M8.5 12h7M8.5 16h4.5"/>"#
             ),
+            Icon::Search => drawing!("1.8", r#"<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5l5 5"/>"#),
+            Icon::Book => drawing!(
+                "1.7",
+                r#"<path d="M5 4h12.5a1.5 1.5 0 0 1 1.5 1.5V20H6.5A1.5 1.5 0 0 1 5 18.5z"/><path d="M5 18.5A1.5 1.5 0 0 1 6.5 17H19"/>"#
+            ),
+            Icon::Group => drawing!(
+                "1.7",
+                r#"<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.7-3.6 3.3-5.4 6.5-5.4s5.8 1.8 6.5 5.4"/><path d="M15.5 4.8a3.5 3.5 0 0 1 0 6.4M18 14.9c1.8.6 3 2.3 3.5 5.1"/>"#
+            ),
+            Icon::Globe => drawing!(
+                "1.7",
+                r#"<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.3 2.3 3.4 5.2 3.4 8.5s-1.1 6.2-3.4 8.5M12 3.5C9.7 5.8 8.6 8.7 8.6 12s1.1 6.2 3.4 8.5"/>"#
+            ),
         }
     }
 
@@ -212,7 +229,7 @@ pub fn chevron(open: bool, color: Hsla) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 37] = [
+    const ALL: [Icon; 41] = [
         Icon::Chevron,
         Icon::Envelope,
         Icon::Inbox,
@@ -250,6 +267,10 @@ mod tests {
         Icon::PopOut,
         Icon::Check,
         Icon::Template,
+        Icon::Search,
+        Icon::Book,
+        Icon::Group,
+        Icon::Globe,
     ];
 
     #[test]
