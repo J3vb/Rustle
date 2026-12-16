@@ -86,6 +86,8 @@ pub struct TextInput {
     /// What a screen reader calls the field, when the placeholder is not a name.
     name: Option<SharedString>,
     masked: bool,
+    /// No border or background of its own: the box around it draws them.
+    bare: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -106,6 +108,7 @@ impl TextInput {
             placeholder: placeholder.into(),
             name: None,
             masked: false,
+            bare: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -125,6 +128,13 @@ impl TextInput {
     /// Show dots instead of the text, and refuse to copy it.
     pub fn password(mut self) -> Self {
         self.masked = true;
+        self
+    }
+
+    /// Only the text: the caller draws the box (with an icon or a button inside it).
+    /// The field fills the space left in that box.
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
         self
     }
 
@@ -814,13 +824,16 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .h(scaled(30.))
-            .px(px(10.))
             .overflow_hidden()
-            .bg(Theme::bg())
-            .border_1()
-            .border_color(if focused { Theme::accent() } else { Theme::input_border() })
-            .rounded(px(4.))
+            .when(self.bare, |d| d.flex_1().min_w_0().h_full())
+            .when(!self.bare, |d| {
+                d.h(scaled(30.))
+                    .px(px(10.))
+                    .bg(Theme::bg())
+                    .border_1()
+                    .border_color(if focused { Theme::accent() } else { Theme::input_border() })
+                    .rounded(px(4.))
+            })
             .text_size(scaled(13.))
             .line_height(scaled(18.))
             .text_color(Theme::text())
