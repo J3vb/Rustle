@@ -148,7 +148,8 @@ mod windows_impl {
     use super::{Checker, MAX_SUGGESTIONS};
 
     fn factory() -> Option<ISpellCheckerFactory> {
-        // SAFETY: makes a fresh COM object on the UI thread, where GPUI has set up COM.
+        crate::com::ensure();
+        // SAFETY: makes a fresh COM object; this thread has COM (`com::ensure`).
         match unsafe { CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER) } {
             Ok(f) => Some(f),
             Err(e) => {
@@ -283,5 +284,35 @@ mod tests {
         assert_eq!(wrong, vec![5..13], "{wrong:?}");
         assert!(checker.suggest("sentense").iter().any(|s| s == "sentence"));
         assert!(languages().iter().any(|l| l.starts_with("en")));
+    }
+
+    /// CI crash (PR 126): a checker made on a thread without COM of its own lived in
+    /// the shared apartment that another thread (the virus check's) held open. When
+    /// that thread left COM, the checker died and the next use crashed the tests.
+    #[cfg(windows)]
+    #[test]
+    #[expect(unsafe_code, reason = "plays the other thread that joins and leaves COM")]
+    fn a_checker_outlives_another_thread_leaving_com() {
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+        let (joined_tx, joined_rx) = std::sync::mpsc::channel();
+        let (leave_tx, leave_rx) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            // SAFETY: plain call; undone below on this same thread.
+            let ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+            joined_tx.send(()).unwrap();
+            leave_rx.recv().unwrap();
+            if ok {
+                // SAFETY: matches the successful CoInitializeEx on this thread.
+                unsafe { CoUninitialize() };
+            }
+        });
+        joined_rx.recv().unwrap();
+        let checker = std::thread::spawn(move || {
+            let checker = Checker::new("en-US").expect("an en-US spell checker");
+            leave_tx.send(()).unwrap();
+            other.join().unwrap();
+            checker.check("This sentense is fine.")
+        });
+        assert_eq!(checker.join().unwrap(), vec![5..13]);
     }
 }
