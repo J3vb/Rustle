@@ -87,36 +87,44 @@ impl TextArea {
         }
         spell.menu = None;
         if spell.checked.is_some() && !spell.due {
-            if !spell.planned {
-                spell.planned = true;
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(PAUSE).await;
-                    let _ = this.update(cx, |t, cx| {
-                        if let Some(spell) = &mut t.spell {
-                            spell.planned = false;
-                            spell.due = true;
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
-            }
+            Self::plan_spell_check(spell, cx);
             return;
         }
         spell.due = false;
         let text = &self.content;
+        let Some(wrong) = spell.checker.check(text) else {
+            // Not checked this time (Windows' checker is busy): try again after a pause.
+            // The old marks stay until then.
+            Self::plan_spell_check(spell, cx);
+            return;
+        };
         // Quoted lines (the mail being answered) are not the user's to fix.
         let quoted = crate::textarea::line_ranges(text)
             .into_iter()
             .filter(|r| text[r.clone()].trim_start().starts_with('>'))
             .collect::<Vec<_>>();
-        spell.wrong = spell
-            .checker
-            .check(text)
-            .into_iter()
-            .filter(|w| !quoted.iter().any(|q| q.start <= w.start && w.end <= q.end))
-            .collect();
+        spell.wrong =
+            wrong.into_iter().filter(|w| !quoted.iter().any(|q| q.start <= w.start && w.end <= q.end)).collect();
         spell.checked = Some(self.content.clone());
+    }
+
+    /// A check after a short pause, unless one is planned already.
+    fn plan_spell_check(spell: &mut Spell, cx: &mut Context<Self>) {
+        if spell.planned {
+            return;
+        }
+        spell.planned = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PAUSE).await;
+            let _ = this.update(cx, |t, cx| {
+                if let Some(spell) = &mut t.spell {
+                    spell.planned = false;
+                    spell.due = true;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The misspelled words to draw. The word being typed right now is left alone.
@@ -252,14 +260,20 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         added: RefCell<Vec<String>>,
+        /// This many checks get no answer first (the checker is busy).
+        busy: std::cell::Cell<usize>,
     }
 
     impl SpellCheck for Fake {
-        fn check(&self, text: &str) -> Vec<Range<usize>> {
-            if self.added.borrow().iter().any(|w| w == "helo") {
-                return Vec::new();
+        fn check(&self, text: &str) -> Option<Vec<Range<usize>>> {
+            if self.busy.get() > 0 {
+                self.busy.set(self.busy.get() - 1);
+                return None;
             }
-            text.match_indices("helo").map(|(i, w)| i..i + w.len()).collect()
+            if self.added.borrow().iter().any(|w| w == "helo") {
+                return Some(Vec::new());
+            }
+            Some(text.match_indices("helo").map(|(i, w)| i..i + w.len()).collect())
         }
         fn suggest(&self, _: &str) -> Vec<String> {
             vec!["hello".into(), "help".into()]
@@ -359,6 +373,21 @@ mod tests {
         assert!(cx.debug_bounds("spell-menu").is_none());
         cx.simulate_keystrokes("ctrl-z");
         area.read_with(cx, |a, _| assert_eq!(a.text(), "helo there", "undo brings the word back"));
+    }
+
+    /// Review of PR 129: a check Windows did not answer in time counted as "no mistakes",
+    /// and the text was not checked again until the user typed.
+    #[gpui::test]
+    fn a_check_without_an_answer_is_tried_again(cx: &mut TestAppContext) {
+        let fake = Rc::new(Fake::default());
+        fake.busy.set(2);
+        let (area, cx) = open(cx, fake.clone());
+        cx.simulate_input("helo there");
+        pause(cx);
+        pause(cx);
+        pause(cx);
+        assert_eq!(fake.busy.get(), 0, "both unanswered checks were asked");
+        assert_eq!(area.read_with(cx, |a, _| a.misspelled()), vec![0..4], "then checked without typing");
     }
 
     #[gpui::test]

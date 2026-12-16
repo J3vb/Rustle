@@ -84,6 +84,9 @@ pub struct Badge {
     /// thread must not wait for it inside a COM call.
     #[cfg(windows)]
     inner: crate::worker::Worker<windows_impl::Overlay>,
+    /// Set by the worker when showing a count failed: the next `show` tries again.
+    #[cfg(windows)]
+    missed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     shown: Option<u32>,
     /// The last count asked for, also when showing it failed.
     wanted: Option<u32>,
@@ -97,7 +100,7 @@ impl Badge {
             let RawWindowHandle::Win32(handle) = window else { return None };
             let hwnd = handle.hwnd.get();
             let inner = crate::worker::Worker::start("taskbar-count", move || windows_impl::Overlay::new(hwnd))?;
-            Some(Self { inner, shown: None, wanted: None })
+            Some(Self { inner, missed: Default::default(), shown: None, wanted: None })
         }
         #[cfg(not(windows))]
         {
@@ -107,9 +110,14 @@ impl Badge {
     }
 
     /// Show this count. The same count again does nothing; a failure (the taskbar
-    /// button is not made yet, Explorer restarted) is tried again next time.
+    /// button is not made yet, Explorer restarted) is tried again at the next `show`
+    /// or `refresh` (the worker reports it after the fact).
     pub fn show(&mut self, unread: u32) {
         self.wanted = Some(unread);
+        #[cfg(windows)]
+        if self.missed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.shown = None;
+        }
         if self.shown != Some(unread) && self.apply(unread) {
             self.shown = Some(unread);
         }
@@ -129,8 +137,11 @@ impl Badge {
         // Not waited for: Explorer may want something from Rustle's window first, which
         // the window's thread can't give while it waits. A count that did not show is
         // shown again by `refresh`.
+        let missed = self.missed.clone();
         self.inner.tell(move |overlay| {
-            overlay.set(unread);
+            if !overlay.set(unread) {
+                missed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         });
         true
     }

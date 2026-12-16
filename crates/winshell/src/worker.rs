@@ -124,6 +124,11 @@ impl<T: 'static> Worker<T> {
 impl<T> Drop for Worker<T> {
     fn drop(&mut self) {
         self.jobs = None;
+        if self.late.load(Ordering::SeqCst) > 0 {
+            // Stuck already: waiting would only hold the window once more.
+            tracing::warn!(name = %self.name, "a stuck Windows part is left to stop on its own");
+            return;
+        }
         if let Err(mpsc::RecvTimeoutError::Timeout) = self.ended.recv_timeout(END_WITHIN) {
             tracing::warn!(name = %self.name, "a Windows part did not stop in time");
         }

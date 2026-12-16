@@ -82,6 +82,9 @@ pub fn hide(window: &Window, tell: bool, cx: &mut App) -> bool {
 pub fn bring_back(window: &mut Window) {
     if let Some(raw) = HasWindowHandle::window_handle(&*window).ok().map(|h| h.as_raw()) {
         show_window(raw);
+        // The show is posted (see `show_window`): activate once it has happened.
+        window.on_next_frame(|window, _| window.activate_window());
+        return;
     }
     window.activate_window();
 }

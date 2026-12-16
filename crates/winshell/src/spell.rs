@@ -45,18 +45,19 @@ impl Checker {
         &self.language
     }
 
-    /// The misspelled words of `text`, as byte ranges, in order.
-    pub fn check(&self, text: &str) -> Vec<Range<usize>> {
+    /// The misspelled words of `text`, as byte ranges, in order. `None` when the checker
+    /// did not answer in time: not checked, which is not the same as no mistakes.
+    pub fn check(&self, text: &str) -> Option<Vec<Range<usize>>> {
         #[cfg(windows)]
         {
             let owned = text.to_string();
-            let units = self.inner.ask(move |checker| windows_impl::check(checker, &owned)).unwrap_or_default();
-            utf16_ranges_to_bytes(text, &units)
+            let units = self.inner.ask(move |checker| windows_impl::check(checker, &owned))?;
+            Some(utf16_ranges_to_bytes(text, &units))
         }
         #[cfg(not(windows))]
         {
             let _ = text;
-            Vec::new()
+            Some(Vec::new())
         }
     }
 
@@ -298,7 +299,7 @@ mod tests {
         let Some(checker) = Checker::new("en-US") else { panic!("no en-US spell checker") };
         let text = "This sentense is fine.";
         let wrong = checker.check(text);
-        assert_eq!(wrong, vec![5..13], "{wrong:?}");
+        assert_eq!(wrong.as_deref(), Some(std::slice::from_ref(&(5..13))), "{wrong:?}");
         assert!(checker.suggest("sentense").iter().any(|s| s == "sentence"));
         assert!(languages().iter().any(|l| l.starts_with("en")));
     }
@@ -330,6 +331,6 @@ mod tests {
             other.join().unwrap();
             checker.check("This sentense is fine.")
         });
-        assert_eq!(checker.join().unwrap(), vec![5..13]);
+        assert_eq!(checker.join().unwrap().as_deref(), Some(std::slice::from_ref(&(5..13))));
     }
 }
