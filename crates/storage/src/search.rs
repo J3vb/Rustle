@@ -31,6 +31,8 @@ pub struct SearchQuery {
     pub before: Option<i64>,
     /// Colour tags the mail must all have (bit `i` is `TAGS[i]`).
     pub tags: u16,
+    /// `in:name`: folder names (lower case, `_` read as a space); the mail must be in one of them.
+    pub folders: Vec<String>,
 }
 
 impl SearchQuery {
@@ -78,6 +80,7 @@ impl SearchQuery {
             ("is", "unread") => self.unread = Some(true),
             ("is", "read") => self.unread = Some(false),
             ("is", "flagged" | "starred") => self.flagged = true,
+            ("in", v) if !v.is_empty() => self.folders.push(v.replace('_', " ")),
             ("tag", v) => match TAGS.iter().position(|t| t.name.eq_ignore_ascii_case(v)) {
                 Some(i) => self.tags |= 1 << i,
                 None => return false,
@@ -127,6 +130,28 @@ fn local_midnight(date: NaiveDate) -> Option<i64> {
     let midnight = date.and_hms_opt(0, 0, 0)?;
     // A day that starts in a clock change still has a first moment.
     Local.from_local_datetime(&midnight).earliest().map(|t| t.timestamp())
+}
+
+/// How a folder is written after `in:`: its name, with `_` for a space.
+pub fn folder_word(name: &str) -> String {
+    name.trim().replace(' ', "_")
+}
+
+/// The SQL condition for `in:` folder names: the folder's whole path, or its last
+/// part (after `/` or `.`), in any case. Values go in `args`.
+pub(crate) fn folders_condition(names: &[String], args: &mut Vec<rusqlite::types::Value>) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let mut ors = Vec::new();
+    for name in names {
+        let plain = name.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        args.push(name.clone().into());
+        args.push(format!("%/{plain}").into());
+        args.push(format!("%.{plain}").into());
+        ors.push("lower(f.path) = ? OR lower(f.path) LIKE ? ESCAPE '\\' OR lower(f.path) LIKE ? ESCAPE '\\'");
+    }
+    Some(format!("({})", ors.join(" OR ")))
 }
 
 /// The SQL condition (on `m` for messages, `f` for folders) for `scope`; its values go in `args`.
@@ -207,6 +232,15 @@ mod tests {
     }
 
     #[test]
+    fn folders_by_name_with_underscores_for_spaces() {
+        let q = SearchQuery::parse("in:Anna_projects in:INBOX offerte").unwrap();
+        assert_eq!(q.folders, ["anna projects", "inbox"]);
+        assert_eq!(q.words.as_deref(), Some(r#""offerte"*"#));
+        assert_eq!(folder_word("Anna projects"), "Anna_projects");
+        assert_eq!(search_query("in:"), Some(r#""in"*"#.into()), "an empty in: is a word");
+    }
+
+    #[test]
     fn tags_by_name_any_case() {
         let q = SearchQuery::parse("tag:work TAG:Urgent").unwrap();
         assert_eq!(q.tags, 0b11);
@@ -259,5 +293,9 @@ mod tests {
         assert_eq!(found("tag:work", SearchScope::All), ["Offerte 3", "Offerte 1"]);
         assert_eq!(found("tag:work tag:urgent", SearchScope::All), ["Offerte 3"]);
         assert_eq!(found("tag:work offerte", SearchScope::Account(me)), ["Offerte 1"]);
+        assert_eq!(found("in:jobs", SearchScope::All), ["Offerte 2"]);
+        assert_eq!(found("in:inbox offerte", SearchScope::All), ["Offerte 3", "Offerte 1"]);
+        assert_eq!(found("in:inbox in:jobs", SearchScope::Account(me)), ["Offerte 2", "Offerte 1"]);
+        assert!(found("in:nowhere", SearchScope::All).is_empty());
     }
 }

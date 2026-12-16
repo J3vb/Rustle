@@ -183,3 +183,16 @@ fn the_web_page_hides_under_the_panel(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(view.read_with(cx, |v, _| v.page_is_covered(id)));
 }
+
+/// A click on a mail while the panel is open closes the panel and opens the mail:
+/// one click, not two.
+#[gpui::test]
+fn a_click_on_a_mail_closes_the_panel_and_opens_it(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-e");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("search-panel").is_some());
+    click(cx, "message-2");
+    assert!(cx.debug_bounds("search-panel").is_none());
+    assert_eq!(view.read_with(cx, |v, _| v.state.selected_message), Some(2));
+}

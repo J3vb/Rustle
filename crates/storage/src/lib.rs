@@ -48,7 +48,7 @@ pub use outbox::INTERRUPTED as OUTBOX_INTERRUPTED;
 pub use own_contacts::{Group, clean_email, clean_name};
 pub use recent_searches::RECENT_SEARCHES_KEPT;
 pub use saved_searches::{SAVED_SEARCH_MAX, SavedSearch, saved_search_text};
-pub use search::{SearchQuery, SearchScope, search_query};
+pub use search::{SearchQuery, SearchScope, folder_word, search_query};
 pub use tasks::{Task, clean_task_title};
 pub use templates::{TEMPLATE_BODY_MAX, TEMPLATE_NAME_MAX, Template};
 pub use ui_state::UI_STATE_MAX;
@@ -733,6 +733,8 @@ impl Store {
             conds.push("((m.flags >> 8) & ?) = ?");
             args.extend([i64::from(q.tags).into(), i64::from(q.tags).into()]);
         }
+        let folders_sql = search::folders_condition(&q.folders, &mut args);
+        conds.extend(folders_sql.as_deref());
         let scope_sql = search::scope_condition(scope, &mut args);
         conds.extend(scope_sql.as_deref());
         // Copies are dropped below, so ask for more rows than we show.

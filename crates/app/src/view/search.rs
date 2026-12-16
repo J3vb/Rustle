@@ -16,6 +16,7 @@ impl MailView {
     pub(super) fn clear_search(&mut self, _: &ClearSearch, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |input, cx| input.set_text("", cx));
         self.close_search_panel(cx);
+        self.close_suggestions(cx);
         window.focus(&self.focus, cx);
     }
 
@@ -32,6 +33,11 @@ impl MailView {
             // ends a search) must not bring it back by itself.
             self.search_panel.open = false;
         }
+        let typed = super::search_suggest::typed_word(&query);
+        if typed.is_none() {
+            self.search_panel.suggestions.clear();
+            self.close_suggestions(cx);
+        }
         if wanted.is_empty() {
             // Back to the folder: nothing to wait for.
             self.state.set_search("");
@@ -46,10 +52,15 @@ impl MailView {
             if !this.read_with(cx, |view, _| view.search_round == round).unwrap_or(false) {
                 return;
             }
-            let found = cx
+            let (found, people) = cx
                 .background_spawn({
                     let query = wanted.clone();
-                    async move { store.search_in(&query, &scope, crate::state::MESSAGE_PAGE + 1) }
+                    let needle = typed.as_ref().map(|(_, needle)| needle.clone());
+                    async move {
+                        let found = store.search_in(&query, &scope, crate::state::MESSAGE_PAGE + 1);
+                        let people = needle.map(|n| store.suggest_addresses(&n).unwrap_or_default());
+                        (found, people)
+                    }
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -62,6 +73,10 @@ impl MailView {
                     Vec::new()
                 });
                 view.state.show_search(&wanted, found);
+                if let (Some((key, needle)), Some(people)) = (typed, people) {
+                    let list = super::search_suggest::suggestions(key, &needle, people, view.folder_names());
+                    view.show_suggestions(list, cx);
+                }
                 view.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
             });
@@ -77,6 +92,10 @@ impl MailView {
     }
 
     pub(super) fn search_to_list(&mut self, _: &SearchToList, window: &mut Window, cx: &mut Context<Self>) {
+        if self.use_picked_suggestion(cx) {
+            return;
+        }
+        self.close_suggestions(cx);
         self.search_now(cx);
         self.close_search_panel(cx);
         self.remember_search(cx);

@@ -52,7 +52,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | A or E | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
 | B | snooze the selected messages: they come back later (see Snooze). Also the **Snooze** button. |
-| Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Filters: `has:attachment`, `is:unread`, `is:read`, `is:flagged` (or `is:starred`), `tag:work` (a colour tag), `after:2026-12-01` and `before:2026-12-31` (also `1-12-2026`, or counted back: `after:today`, `after:yesterday`, `after:7d` for the last 7 days). A filter works on its own too: `has:attachment is:unread`. Results come a moment after you stop typing. Enter or ↓ goes to the results at once, Esc clears. |
+| Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Filters: `has:attachment`, `is:unread`, `is:read`, `is:flagged` (or `is:starred`), `tag:work` (a colour tag), `in:Jobs` (mail in a folder of that name), `after:2026-12-01` and `before:2026-12-31` (also `1-12-2026`, or counted back: `after:today`, `after:yesterday`, `after:7d` for the last 7 days). A filter works on its own too: `has:attachment is:unread`. Results come a moment after you stop typing. Enter or ↓ goes to the results at once, Esc clears. |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 | the Mail, Calendar and Contacts screen |
 | Ctrl+, | settings |
 | Ctrl+` | show or hide the activity log |
@@ -71,6 +71,8 @@ The bar above the mail list narrows the open folder, or **All inboxes**. **Unrea
 ## The search panel
 
 Click in the search box (or press Ctrl+E) and a panel opens under it while the box is empty. **Look in** picks where to search: **All accounts**, **This account** (the account of the open folder) or **This folder** (over All inboxes: every Inbox). The choice stays until you change it. **Add a filter** puts filter words in the box for you: **From…**, **To…** and **Subject…** wait for you to type the name or word, **Has file**, **Unread** and **Flagged** search right away, **Date** and **Tag** open a row to pick from. **Recent** lists the last 8 searches you used (by Enter, ↓, or opening a result): click one to run it again, × forgets it, **Clear** forgets all. Recent searches are kept in the encrypted store on this PC. Esc or a click elsewhere closes the panel; once you type, the results show instead.
+
+While you type, a list under the box suggests what the word could be: people from your address book and your mail (pick one for `from:` and the address; after `to:` it gives `to:`), folders whose name has the word (`in:Jobs`, a space in a name is written `_`), and the word in the subject only. ↓ and ↑ pick one, Enter or a click puts it in the box in place of the word; Enter with nothing picked searches as you typed. ↓ past the last one goes to the results.
 
 ## Saved searches
 

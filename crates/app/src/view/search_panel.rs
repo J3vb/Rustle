@@ -25,6 +25,10 @@ pub(super) struct SearchPanel {
     pub(super) more: Option<More>,
     /// The recent searches, last used first, read when the panel opens.
     pub(super) recent: Vec<String>,
+    /// While typing: suggestions for the word being typed (see `search_suggest.rs`).
+    pub(super) suggestions: Vec<super::search_suggest::Suggestion>,
+    pub(super) pick: Option<usize>,
+    pub(super) suggest_open: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,7 +176,8 @@ impl MailView {
         self.back_to_box(cx);
     }
 
-    /// A click anywhere under the top row closes the panel.
+    /// A click anywhere under the top row closes the panel, and still does what it
+    /// does there (a click on a mail opens it): the backdrop lets it through.
     pub(super) fn render_search_backdrop(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         div()
             .id("search-backdrop")
@@ -182,8 +187,13 @@ impl MailView {
             .right_0()
             .bottom_0()
             .top(scaled(TITLE_BAR_H))
-            .occlude()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_search_panel(cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_search_panel(cx);
+                    this.close_suggestions(cx);
+                }),
+            )
     }
 
     #[expect(clippy::too_many_lines, reason = "one GPUI builder, section by section")]

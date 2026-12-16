@@ -1,0 +1,81 @@
+//! Suggestions under the search box while typing.
+
+use super::*;
+
+fn search_settles(cx: &mut VisualTestContext) {
+    cx.executor().advance_clock(SEARCH_DELAY);
+    cx.run_until_parked();
+}
+
+fn box_text(view: &Entity<MailView>, cx: &mut VisualTestContext) -> String {
+    view.read_with(cx, |v, cx| v.search.read(cx).text().to_string())
+}
+
+/// Typing a name shows the person; ↓ picks, Enter puts `from:` and the address in the box.
+#[gpui::test]
+fn a_typed_name_suggests_the_person(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-e");
+    cx.simulate_input("an");
+    search_settles(cx);
+    assert!(cx.debug_bounds("search-suggestions").is_some());
+    assert!(cx.debug_bounds("search-suggestion-0").is_some(), "Anna");
+    assert!(cx.debug_bounds("search-suggestion-1").is_some(), "the subject only");
+    let id = view.update(cx, |v, _| {
+        v.state.select_message(0);
+        v.state.selected().unwrap().id
+    });
+    assert!(view.read_with(cx, |v, _| v.page_is_covered(id)), "the mail's page hides under the list");
+
+    cx.simulate_keystrokes("down enter");
+    search_settles(cx);
+    assert_eq!(box_text(&view, cx), "from:anna@example.be ");
+    assert!(cx.debug_bounds("search-suggestions").is_none(), "used: the list goes");
+    assert_eq!(view.read_with(cx, |v, _| v.state.messages.len()), 30, "all mail is from Anna");
+}
+
+/// A click works the same; `to:` stays `to:`; Up goes back to nothing picked.
+#[gpui::test]
+fn a_click_and_to_and_up(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-e");
+    cx.simulate_input("factuur to:me");
+    search_settles(cx);
+    // Only other people are suggested: me@telenet.be is the account itself.
+    assert!(cx.debug_bounds("search-suggestions").is_none());
+
+    view.update(cx, |v, cx| v.search.update(cx, |input, cx| input.set_text("to:an", cx)));
+    search_settles(cx);
+    cx.simulate_keystrokes("down up enter");
+    cx.run_until_parked();
+    assert_eq!(box_text(&view, cx), "to:an", "nothing picked: Enter searches");
+    assert!(cx.debug_bounds("search-suggestions").is_none());
+
+    view.update(cx, |v, cx| v.search.update(cx, |input, cx| input.set_text("to:ann", cx)));
+    search_settles(cx);
+    click(cx, "search-suggestion-0");
+    assert_eq!(box_text(&view, cx), "to:anna@example.be ");
+}
+
+/// A folder name suggests `in:` with that folder; ↓ past the last one goes to the results.
+#[gpui::test]
+fn a_folder_name_suggests_in_and_down_goes_on_to_the_list(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_folder_tree());
+    cx.simulate_keystrokes("ctrl-e");
+    cx.simulate_input("deleted jo");
+    search_settles(cx);
+    assert!(cx.debug_bounds("search-suggestion-0").is_some(), "Jobs");
+    cx.simulate_keystrokes("down down down");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("search-suggestions").is_none(), "past the last: the results");
+    let list = view.read_with(cx, |v, _| v.focus.clone());
+    assert!(cx.update(|window, _| list.is_focused(window)), "the list has the keyboard");
+
+    cx.simulate_keystrokes("ctrl-e");
+    view.update(cx, |v, cx| v.search.update(cx, |input, cx| input.set_text("deleted jo", cx)));
+    search_settles(cx);
+    cx.simulate_keystrokes("down enter");
+    search_settles(cx);
+    assert_eq!(box_text(&view, cx), "deleted in:Jobs ");
+    assert_eq!(view.read_with(cx, |v, _| v.state.messages.len()), 2, "the mail in Jobs");
+}

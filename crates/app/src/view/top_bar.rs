@@ -160,11 +160,18 @@ impl MailView {
             .w(scaled(400.))
             .on_action(cx.listener(Self::clear_search))
             .on_action(cx.listener(Self::search_to_list))
+            .on_action(cx.listener(Self::suggest_up))
+            .on_action(cx.listener(Self::suggest_down))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| this.open_search_panel(cx)))
             .child(self.search.clone())
             .when(self.search_panel_shown(), |d| {
                 d.child(div().absolute().left_0().top_full().child(gpui::deferred(
                     gpui::anchored().snap_to_window_with_margin(px(8.)).child(self.render_search_panel(cx)),
+                )))
+            })
+            .when(self.suggestions_shown(), |d| {
+                d.child(div().absolute().left_0().top_full().child(gpui::deferred(
+                    gpui::anchored().snap_to_window_with_margin(px(8.)).child(self.render_suggestions(cx)),
                 )))
             })
             .child(

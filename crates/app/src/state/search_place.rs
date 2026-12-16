@@ -70,7 +70,7 @@ impl MailState {
         match place {
             SearchPlace::All => "All accounts".into(),
             SearchPlace::Account => {
-                let account = self.selected_folder.and_then(|f| self.labels_for(f));
+                let account = self.selected_folder.and_then(|f| self.account_label(f));
                 account.map_or_else(|| "This account".into(), |a| format!("This account · {a}"))
             }
             SearchPlace::Folder if self.all_inboxes => "All inboxes".into(),
@@ -82,7 +82,7 @@ impl MailState {
     }
 
     /// The short account name of a folder (see `account_labels`).
-    fn labels_for(&self, folder: rustle_domain::FolderId) -> Option<String> {
+    pub fn account_label(&self, folder: rustle_domain::FolderId) -> Option<String> {
         self.labels.get(&folder).cloned().or_else(|| self.account_labels().remove(&folder))
     }
 }
