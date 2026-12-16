@@ -120,6 +120,10 @@ When you press Send the message goes into the Outbox and the screen is free agai
 
 **Calendars on another server than your mail** (for example iCloud): open the account (the gear next to its name), type the address in **Calendar address** and press **Save calendar address**. For iCloud that is `caldav.icloud.com`, with an app-specific password from appleid.apple.com as the account password. The address must use https, because your password goes there. Rustle looks for your calendars there at once. Empty the field and save to let Rustle find the server itself again. Gmail and Outlook calendars always come from Google and Microsoft, so those accounts have no such field.
 
+## Tasks
+
+Under the calendars on the Calendar screen is a short task list. Type a task in the box and press Enter. **Today** or **Tomorrow** before Enter gives it a day; a task past its day says **late**. The box in front ticks it off, a second click opens it again, and ✕ removes it. Tasks stay on this PC only; they are not sent to Outlook, Google or your mail server. Rustle keeps the 20 most recent done tasks; older ones are removed when it starts.
+
 ## Reminders
 
 An event that has a reminder (set in Google Calendar, Outlook, your phone or any CalDAV program) shows a Windows notification and a line at the top of the Rustle window, at the moment the event asks for, for example 15 minutes before. **Snooze 10 min** hides it for ten minutes, **Dismiss** takes it away for good, **Show in calendar** opens that day. A click on the notification opens the day too; its buttons snooze or dismiss without opening Rustle. A reminder you did not dismiss leaves by itself when the event is over. Rustle must be running to remind you. Settings has a switch to turn reminders off. When you make or change an event, the **Reminder** row sets it: none, at the start, 5, 15 or 30 minutes, 1 hour or 1 day before. A new event starts with none.

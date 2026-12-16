@@ -347,7 +347,17 @@ pub const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX rules_account ON rules(account_id, position);
     "#,
-    // 27: saved searches, search texts kept in the folder list.
+    // 27: the task list (to-dos), kept on this computer only.
+    r#"
+    CREATE TABLE tasks (
+        id          INTEGER PRIMARY KEY,
+        title       TEXT NOT NULL,
+        due         TEXT,
+        done_at     INTEGER,
+        created_at  INTEGER NOT NULL
+    );
+    "#,
+    // 28: saved searches, search texts kept in the folder list.
     r#"
     CREATE TABLE saved_searches (
         id    INTEGER PRIMARY KEY,
