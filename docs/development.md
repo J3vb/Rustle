@@ -69,3 +69,15 @@ Where code goes when a file gets big:
 | Parts of a big module | `foo.rs` plus `foo/<part>.rs`. Never `mod.rs` |
 
 A split moves code and changes nothing else, so the review only has to check that nothing changed.
+
+## Lints
+
+The root `Cargo.toml` sets the lints for every crate (`[workspace.lints]`, thresholds in `clippy.toml`), and CI fails on any warning:
+
+- No `unwrap()` outside tests. A lock uses `.lock().unwrap_or_else(PoisonError::into_inner)`; `expect("why this cannot fail")` is only for a real invariant.
+- No `dbg!`, `todo!` or `unimplemented!`, and no `mod.rs`.
+- To switch a lint off, write `#[expect(lint, reason = "...")]`, never `#[allow]`. It warns once it is not needed any more.
+- `unsafe` only for Windows calls, in a module that says `#![expect(unsafe_code, reason = "...")]`, and every block has a `// SAFETY:` comment.
+- A function stays under 150 lines. A long GPUI builder gets `#[expect(clippy::too_many_lines, reason = "...")]` until it is split.
+- Output goes through `tracing`; only the command-line tools print.
+- A test module behind `#[cfg(all(test, windows))]` counts as real code for clippy: write `#[cfg(test)]` and `#[cfg(windows)]` as two lines.

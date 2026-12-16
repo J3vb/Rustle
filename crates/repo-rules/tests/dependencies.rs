@@ -1,6 +1,8 @@
 //! Every dependency version lives in the root `Cargo.toml` (`[workspace.dependencies]`), so one
 //! version of each is used everywhere and a bump is one line.
 
+#![expect(clippy::unwrap_used, reason = "test helpers: a panic is the failure message")]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

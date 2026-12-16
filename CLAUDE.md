@@ -9,6 +9,7 @@ Personal Outlook-style email client for Windows. Rust + GPUI. Owner is a self-ta
 - Ask before big rewrites or changing the approach.
 - Full working code, no TODO placeholders.
 - Files stay under 1000 lines and start with a `//!` line (`crates/repo-rules` checks both; see `docs/development.md`, "File size and code layout").
+- Workspace lints are on (see `docs/development.md`, "Lints"): no `unwrap()` outside tests, `#[expect(.., reason = "..")]` instead of `#[allow]`, `// SAFETY:` on every `unsafe` block. Dependency versions live only in the root `Cargo.toml`.
 
 ## Layout
 

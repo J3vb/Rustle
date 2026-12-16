@@ -1,6 +1,8 @@
 //! `rustle-cli`: the engine without the UI. Useful for setting up accounts,
 //! testing a server connection and watching sync logs in a terminal.
 
+#![expect(clippy::print_stdout, reason = "a command-line tool prints its answers")]
+
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};

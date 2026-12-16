@@ -9,6 +9,8 @@
 //! looked". Windows Security is on by default, so this only matters on PCs where
 //! it was turned off without another scanner taking its place.
 
+#![cfg_attr(windows, expect(unsafe_code, reason = "AMSI and COM calls; each block says why it is safe"))]
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
@@ -19,7 +21,7 @@ use tracing::{info, warn};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
     /// The scanner looked and found nothing.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(windows), expect(dead_code, reason = "only a Windows scanner says clean"))]
     Clean,
     /// The scanner says it is dangerous. `by` names who said so.
     Flagged { by: &'static str },

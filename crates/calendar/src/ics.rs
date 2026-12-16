@@ -297,10 +297,10 @@ pub(crate) fn unfold(text: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for raw in text.split('\n') {
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
-        match raw.strip_prefix([' ', '\t']) {
-            Some(rest) if !lines.is_empty() => lines.last_mut().unwrap().push_str(rest),
-            _ if raw.is_empty() => {}
-            _ => lines.push(raw.to_string()),
+        if let (Some(rest), Some(last)) = (raw.strip_prefix([' ', '\t']), lines.last_mut()) {
+            last.push_str(rest);
+        } else if !raw.is_empty() {
+            lines.push(raw.to_string());
         }
     }
     lines

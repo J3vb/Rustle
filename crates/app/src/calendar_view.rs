@@ -356,6 +356,7 @@ impl CalendarView {
     }
 
     /// Seven days side by side: all-day events on top, the hours below.
+    #[expect(clippy::too_many_lines, reason = "one GPUI builder; split when it next grows")]
     fn render_week(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let week = self.state.week();
         let key = |day: &NaiveDate| day.format("%Y-%m-%d").to_string();

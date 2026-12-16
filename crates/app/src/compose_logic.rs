@@ -272,6 +272,20 @@ pub fn swap_signature(body: &str, tail: &str, old: &str, new: &str) -> String {
     }
 }
 
+/// The part of `old` that differs from `new`, and what stands there in `new`.
+pub fn changed_part<'a>(old: &str, new: &'a str) -> (std::ops::Range<usize>, &'a str) {
+    let mut front = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+    while !(old.is_char_boundary(front) && new.is_char_boundary(front)) {
+        front -= 1;
+    }
+    let most = old.len().min(new.len()) - front;
+    let mut back = old.bytes().rev().zip(new.bytes().rev()).take_while(|(a, b)| a == b).count().min(most);
+    while !(old.is_char_boundary(old.len() - back) && new.is_char_boundary(new.len() - back)) {
+        back -= 1;
+    }
+    (front..old.len() - back, &new[front..new.len() - back])
+}
+
 /// The fields of the compose screen as the user filled them in.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Typed {
@@ -784,5 +798,19 @@ mod tests {
         assert_eq!(parse_aliases("", "me@x.be").unwrap(), vec![]);
         assert!(parse_aliases("not an address", "me@x.be").unwrap_err().contains("not an email address"));
         assert!(parse_aliases("a@localhost", "me@x.be").is_err());
+    }
+
+    #[test]
+    fn only_the_part_that_differs_is_replaced() {
+        let old = "Hi\n\n-- \nJeroen\n\n> quote";
+        let new = "Hi\n\n-- \nWork name\n\n> quote";
+        let (range, put) = changed_part(old, new);
+        assert_eq!((&old[range.clone()], put), ("Jeroen", "Work name"));
+        // Nothing in common, one empty, and letters of more than one byte.
+        assert_eq!(changed_part("abc", "xyz"), (0..3, "xyz"));
+        assert_eq!(changed_part("", "new"), (0..0, "new"));
+        assert_eq!(changed_part("aa", "aaa"), (2..2, "a"));
+        let (range, put) = changed_part("één", "eén");
+        assert_eq!((&"één"[range], put), ("é", "e"));
     }
 }

@@ -126,15 +126,7 @@ pub fn new_event_ics(uid: &str, fields: &EventFields, now: DateTime<Utc>) -> Str
 /// from the server) stay. Everything else is kept.
 pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool, now: DateTime<Utc>) -> String {
     // Work on unfolded lines, write folded ones.
-    let mut lines: Vec<String> = Vec::new();
-    for raw in existing.split('\n') {
-        let raw = raw.strip_suffix('\r').unwrap_or(raw);
-        match raw.strip_prefix([' ', '\t']) {
-            Some(rest) if !lines.is_empty() => lines.last_mut().unwrap().push_str(rest),
-            _ if raw.is_empty() => {}
-            _ => lines.push(raw.to_string()),
-        }
-    }
+    let lines = crate::ics::unfold(existing);
     let name_of = |l: &str| l.split([':', ';']).next().unwrap_or("").trim().to_ascii_uppercase();
 
     // Find the main VEVENT block.

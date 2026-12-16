@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 description = "Signs a Rustle release with the release key. Kept apart so the key never meets the app's dependencies."
 
+[lints]
+workspace = true
+
 [dependencies]
 minisign.workspace = true
 

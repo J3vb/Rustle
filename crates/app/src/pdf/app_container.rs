@@ -5,6 +5,8 @@
 //! folder (Downloads, AppData), so Rustle first lets the container read and run
 //! that one file; nothing else is opened up.
 
+#![expect(unsafe_code, reason = "Win32 calls for the AppContainer; each block says why it is safe")]
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

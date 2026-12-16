@@ -437,6 +437,7 @@ impl MailView {
         Self::build(store, engine, logs, layout_file, None, cx)
     }
 
+    #[expect(clippy::too_many_lines, reason = "sets up every part of the window once; split when it next grows")]
     fn build(
         store: Store,
         engine: EngineLink,
@@ -711,6 +712,7 @@ impl Focusable for MailView {
 }
 
 impl Render for MailView {
+    #[expect(clippy::too_many_lines, reason = "one GPUI builder; split when it next grows")]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_pdf_big();
         self.state.settle_delete_question();

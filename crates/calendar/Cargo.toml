@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 description = "iCalendar parsing and recurring-event expansion. No I/O."
 
+[lints]
+workspace = true
+
 [dependencies]
 chrono.workspace = true
 chrono-tz.workspace = true

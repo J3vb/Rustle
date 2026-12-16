@@ -2,6 +2,8 @@
 //! computer also goes to the server's Drafts folder; a newer version replaces the
 //! old copy, and sending or discarding removes it.
 
+#![expect(clippy::unwrap_used, reason = "test helpers: a panic is the failure message")]
+
 use std::sync::Arc;
 
 use rustle_accounts::{MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials, preset};
