@@ -32,6 +32,7 @@ mod link;
 mod lock;
 mod notices;
 mod notify;
+mod office;
 mod pdf;
 mod reminders;
 mod rich;

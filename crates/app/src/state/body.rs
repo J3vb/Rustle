@@ -144,7 +144,7 @@ impl MailState {
         self.load_pictures(false)
     }
 
-    pub(super) fn in_junk(&self, m: &MessageSummary) -> bool {
+    pub(crate) fn in_junk(&self, m: &MessageSummary) -> bool {
         self.folder(m.folder_id).is_some_and(|f| f.role == Some(FolderRole::Junk))
     }
 
