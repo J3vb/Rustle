@@ -48,7 +48,7 @@ async fn a_server_that_cannot_say_what_changed_gets_the_full_look_as_before() {
 /// First real test: Outlook has no change counter. 25 folders took 5.5 seconds with nothing
 /// changed: three questions a folder, also for the ten empty ones.
 #[tokio::test]
-async fn without_a_change_counter_a_big_folder_gets_two_searches_and_an_empty_one_nothing() {
+async fn without_a_change_counter_a_big_folder_gets_three_searches_and_an_empty_one_nothing() {
     let s = setup();
     s.server.without_modseq(true);
     for i in 0..501 {
@@ -60,7 +60,7 @@ async fn without_a_change_counter_a_big_folder_gets_two_searches_and_an_empty_on
     s.server.set_flags("INBOX", first, Flags { seen: true, ..Default::default() });
     let r = s.sync().await;
     assert_eq!((r.unchanged_folders, r.flag_changes), (2, 1));
-    assert_eq!(s.server.take_sync_work(), (0, 0, 2), "above 500 mails: unread and flagged searches only");
+    assert_eq!(s.server.take_sync_work(), (0, 0, 3), "above 500 mails: unread, flagged and tag searches only");
 }
 
 /// First real test: 12 deletes made 12 extra logins, because the look at Trash after each

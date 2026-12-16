@@ -44,6 +44,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Esc | close the message you are writing. What you typed is kept as a draft. |
 | U | mark read / unread (all selected messages) |
 | Shift+U | mark every message in the folder as read (also the **Mark all read** button above the list) |
+| 1 … 9 | put a colour tag on the selected messages, or take it off again (see Colour tags) |
 | F | flag / unflag (all selected messages) |
 | Ctrl+C | copy text from the open message: drag with the mouse to mark text first (double-click marks a word, triple-click a line, Shift+click extends). With nothing marked it copies the whole message. |
 | Ctrl and + / - (or Ctrl + mouse wheel over the text) | make the open mail bigger or smaller. It stays for the next mail until you close Rustle. Ctrl+0 sets it back. |
@@ -56,6 +57,12 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | Ctrl+, | settings |
 | Ctrl+` | show or hide the activity log |
 | Ctrl+Q | quit |
+
+## Colour tags
+
+Keys 1 to 9 put a colour tag on the selected mail; the same key takes it off again. A mail can have several tags; each shows as a small dot in the list. The tags are 1 Urgent (red), 2 Work (orange), 3 Personal (yellow), 4 ToDo (green), 5 Later (blue), 6 Waiting (purple), 7 Family (pink), 8 Money (teal), 9 Travel (brown).
+
+Tags are kept on the mail server, so they are the same on every PC. On Gmail a tag is a label with the same name: tag a mail "Work" here and Gmail on the web shows the label "Work" (and the other way round). Other mail programs that use keywords (like Thunderbird with its own tag names) see them as keywords.
 
 ## Quick filter and sort
 
@@ -102,6 +109,8 @@ When you press Send the message goes into the Outbox and the screen is free agai
 ## Calendar
 
 **Month** and **Week** at the top (or the keys M and W) switch the view; Rustle remembers your choice. The week view shows Monday to Sunday with the hours down the side, opens on 07:00, and puts all-day events in a row above the hours. Events at the same time stand side by side. A red line marks now. Click a day's name to see its events on the right, click an event to open it, double-click an empty hour to make a new event there. ← → move a day, PageUp / PageDown go back or on (a month in the month view, a week in the week view), T goes to today, N makes a new event. In the month view a click on a grey day of the month before or after selects that day and shows its events; the month stays where it is until you use the arrows. Week numbers stand in front of each week in the month view and in the title of the week view (counted the European way: weeks start on Monday, week 1 holds the first Thursday of the year). Settings has a switch to hide them.
+
+**Today's agenda**: under the folder list on the mail screen, **TODAY** lists today's events from the calendars you show (all-day ones first, finished ones dimmed, six at most and then "+N more"). A click opens that day in the calendar. Settings → Calendar → **Today's agenda** hides it.
 
 **Web calendars** (public holidays, a club's matches): click **+ Subscribe to a web calendar…** under the calendar list and paste the link (`https://…` or `webcal://…`, usually ending in `.ics`). Rustle downloads it once to check it is a calendar, then again every six hours. It is read-only: its events can be looked at but not changed, and new events never go there. Plain `http://` links are refused, because anyone on the way could change them. The **✕** next to a web calendar removes it. A web calendar is kept with a mail account; with more than one account the dialog asks which. No password is ever sent to a web calendar link.
 

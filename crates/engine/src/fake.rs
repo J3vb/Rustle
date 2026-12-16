@@ -828,6 +828,7 @@ impl MailSession for FakeSession {
         let wanted: fn(&Flags) -> bool = match key {
             "UNSEEN" => |f| !f.seen,
             "FLAGGED" => |f| f.flagged,
+            other if other == rustle_domain::any_tag_search() => |f| f.tags != 0,
             other => return Err(EngineError::Server(format!("fake server: unknown search {other}"))),
         };
         self.with_selected(|f| f.messages.iter().filter(|(_, m)| wanted(&m.flags)).map(|(u, _)| *u).collect())
@@ -893,13 +894,17 @@ impl MailSession for FakeSession {
             if let Some(m) = f.messages.get_mut(uid) {
                 let mut names: Vec<&str> = Vec::new();
                 let cur = m.flags;
+                let tags = cur.tag_list().map(|(_, tag)| (true, tag.name));
                 for (on, name) in [
                     (cur.seen, "\\Seen"),
                     (cur.flagged, "\\Flagged"),
                     (cur.answered, "\\Answered"),
                     (cur.deleted, "\\Deleted"),
                     (cur.draft, "\\Draft"),
-                ] {
+                ]
+                .into_iter()
+                .chain(tags)
+                {
                     if on && !remove.contains(&name) {
                         names.push(name);
                     }

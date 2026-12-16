@@ -20,14 +20,14 @@ impl MailState {
             info!(count = ids.len(), seen, "bulk read change requested");
             return vec![Command::SetFlagsMany {
                 messages: ids,
-                change: FlagChange { seen: Some(seen), flagged: None, answered: None },
+                change: FlagChange { seen: Some(seen), ..Default::default() },
             }];
         }
         let Some(ix) = self.selected_message else { return Vec::new() };
         let (id, seen) = (self.messages[ix].id, self.messages[ix].flags.seen);
         self.set_seen_locally(id, !seen);
         self.keep_unread(&[id], !seen);
-        vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(!seen), flagged: None, answered: None } }]
+        vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(!seen), ..Default::default() } }]
     }
 
     /// Flag or unflag. With several selected: flag all if any is unflagged, otherwise unflag all.
@@ -41,7 +41,7 @@ impl MailState {
             info!(count = ids.len(), flagged, "bulk flag change requested");
             return vec![Command::SetFlagsMany {
                 messages: ids,
-                change: FlagChange { seen: None, flagged: Some(flagged), answered: None },
+                change: FlagChange { flagged: Some(flagged), ..Default::default() },
             }];
         }
         let Some(ix) = self.selected_message else { return Vec::new() };
@@ -49,7 +49,7 @@ impl MailState {
         m.flags.flagged = !m.flags.flagged;
         vec![Command::SetFlags {
             message: m.id,
-            change: FlagChange { seen: None, flagged: Some(m.flags.flagged), answered: None },
+            change: FlagChange { flagged: Some(m.flags.flagged), ..Default::default() },
         }]
     }
 
@@ -78,7 +78,7 @@ impl MailState {
             m.flags.flagged = flagged;
         }
         info!(count = ids.len(), flagged, "flag changed from the list column");
-        Self::flags_command(ids, FlagChange { seen: None, flagged: Some(flagged), answered: None })
+        Self::flags_command(ids, FlagChange { flagged: Some(flagged), ..Default::default() })
     }
 
     /// Mark the mail of this row read when the row shows unread (any of its mail is),
@@ -94,7 +94,7 @@ impl MailState {
         }
         self.keep_unread(&ids, seen);
         info!(count = ids.len(), seen, "read state changed from the list column");
-        Self::flags_command(ids, FlagChange { seen: Some(seen), flagged: None, answered: None })
+        Self::flags_command(ids, FlagChange { seen: Some(seen), ..Default::default() })
     }
 
     /// The mail of this row that a click on its Junk mark moves: what lives in the folder

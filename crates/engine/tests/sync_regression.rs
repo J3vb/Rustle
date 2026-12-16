@@ -928,7 +928,7 @@ async fn mark_read_reaches_server() {
     let m = s.first_inbox_message();
     let flags = s
         .pool()
-        .set_flags(m.id, rustle_engine::FlagChange { seen: Some(true), flagged: Some(true), answered: None })
+        .set_flags(m.id, rustle_engine::FlagChange { seen: Some(true), flagged: Some(true), answered: None, tag: None })
         .await
         .unwrap();
     assert!(flags.seen && flags.flagged);
@@ -2334,6 +2334,8 @@ mod search;
 
 // ---- Pictures in mail ----
 
+#[path = "sync_regression/colour_tags.rs"]
+mod colour_tags;
 #[path = "sync_regression/leaving.rs"]
 mod leaving;
 #[path = "sync_regression/mail_rules.rs"]
