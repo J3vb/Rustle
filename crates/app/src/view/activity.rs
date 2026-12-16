@@ -37,16 +37,20 @@ impl MailView {
         if !self.settings.notify_new_mail {
             return;
         }
-        let notice = if self.hide_notice_details() {
+        let hidden = self.hide_notice_details();
+        let notice = if hidden {
             crate::notify::private_notice(*account, mail.len())
         } else {
             let label = (self.state.accounts.len() > 1).then(|| self.state.account_email(*account));
             crate::notify::notice(*account, label.as_deref(), mail)
         };
         let Some(notice) = notice else { return };
+        let serial = self.next_notice_serial();
+        let notice = crate::notify::with_buttons(notice, serial, !hidden && mail.len() == 1);
         if let Some(newest) = mail.last() {
             self.noticed.insert(notice.tag.to_string(), newest.clone());
         }
+        self.notice_mail.insert(notice.tag.to_string(), (serial, mail.iter().map(|m| m.message).collect()));
         tracing::info!(account = account.0, count = mail.len(), "new mail notice shown");
         cx.show_system_notification(notice);
     }
@@ -59,9 +63,10 @@ impl MailView {
 
     /// The user clicked a "new mail" notice: show that mail.
     pub fn open_from_notice(&mut self, tag: &str, action: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reminder_notice_clicked(tag, action, cx) {
+        if self.reminder_notice_clicked(tag, action, cx) || self.mail_notice_button(tag, action, cx) {
             return;
         }
+        self.notice_mail.remove(tag);
         let Some(mail) = self.noticed.remove(tag) else { return };
         self.show_screen(Screen::Mail, cx);
         self.move_menu = false;

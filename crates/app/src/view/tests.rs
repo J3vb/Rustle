@@ -457,6 +457,7 @@ mod look;
 mod mail_file;
 mod menus;
 mod more_columns;
+mod notice_buttons;
 mod notice_privacy;
 mod notices;
 mod own_contacts;
