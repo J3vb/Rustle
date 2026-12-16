@@ -1,11 +1,13 @@
 //! Calendar events: read iCalendar (`.ics`) text and work out when each event
 //! happens inside a date range, repeats included. No I/O lives here.
 
+mod answer;
 mod ics;
 mod invite;
 mod recur;
 mod write;
 
+pub use answer::{invite_to_store, organizer_of, with_my_answer};
 pub use ics::{Alarm, Attendee, EventTime, PartStat, Person, VEvent, name_and_value, parse, unfold_lines};
 pub use invite::{Answer, Invite, Method, read_invite, reply_ics};
 pub use recur::{DisplayZone, Occurrence, expand};

@@ -115,7 +115,10 @@ impl MailView {
         use rustle_engine::Event;
         if matches!(
             event,
-            Event::CalendarSynced { changed: true, .. } | Event::EventSaved { .. } | Event::AccountRemoved { .. }
+            Event::CalendarSynced { changed: true, .. }
+                | Event::EventSaved { .. }
+                | Event::InviteAnswerWritten { .. }
+                | Event::AccountRemoved { .. }
         ) {
             self.invite_shown.take();
         }
@@ -155,6 +158,8 @@ impl MailView {
         let organizer = draft.to.first().cloned().unwrap_or_default();
         tracing::info!(account = account.id.0, answer = answer.as_str(), "invitation answered");
         self.engine.send(Command::Send { account: account.id, draft, source: None });
+        // The same answer in the user's own calendar (the engine decides what fits the server).
+        self.engine.send(Command::WriteInviteAnswer { account: account.id, invite: invite.ics.clone(), answer });
         let now = chrono::Utc::now().timestamp();
         let store = self.state.store();
         if let Err(e) =

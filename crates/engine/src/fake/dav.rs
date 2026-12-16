@@ -120,6 +120,33 @@ impl DavSession for FakeBackend {
         })
     }
 
+    async fn put_ics(&self, url: &str, ics: &str, etag: Option<&str>) -> Result<DavObject, EngineError> {
+        self.dav_state(|d| {
+            if d.fail_writes {
+                return Err(EngineError::Server("fake calendar server said 500".into()));
+            }
+            let current =
+                d.calendars.iter().find_map(|(c, cal)| cal.events.get(url).map(|(e, _)| (c.clone(), e.clone())));
+            let calendar = match (current, etag) {
+                (Some((c, now)), Some(tag)) if now == tag => c,
+                (None, None) => d
+                    .calendars
+                    .keys()
+                    .find(|c| url.starts_with(c.as_str()))
+                    .cloned()
+                    .ok_or_else(|| EngineError::Server("404".into()))?,
+                _ => return Err(EngineError::Server("412: the event file changed or is there already".into())),
+            };
+            d.next_etag += 1;
+            d.writes += 1;
+            let etag = format!("\"{}\"", d.next_etag);
+            let cal = d.calendars.get_mut(&calendar).expect("found above");
+            cal.ctag += 1;
+            cal.events.insert(url.into(), (etag.clone(), ics.into()));
+            Ok(DavObject { url: url.into(), etag, ics: Some(ics.into()) })
+        })
+    }
+
     async fn remove_event(&self, url: &str, _etag: &str) -> Result<(), EngineError> {
         self.dav_state(|d| {
             if d.fail_writes {
