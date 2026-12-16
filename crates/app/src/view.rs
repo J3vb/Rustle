@@ -46,6 +46,7 @@ use crate::theme::{Theme, scaled};
 
 mod account_edits;
 mod actions;
+mod agenda;
 mod away;
 mod columns_row;
 mod compose_window;
@@ -71,9 +72,11 @@ pub use reader::{quit_from_anywhere, set_main_window};
 mod reminders;
 mod rules_host;
 mod safe_link;
+mod saved_searches;
 mod sidebar;
 mod snooze;
 mod subject_line;
+mod tags;
 mod taskbar;
 mod top_bar;
 mod undo_send;
@@ -272,6 +275,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     ]
     .into_iter()
     .chain(pdf_big::key_bindings())
+    .chain(tags::key_bindings(mail))
     .collect()
 }
 
@@ -488,6 +492,8 @@ pub struct MailView {
     /// The app was told to stop from here (tests look at this).
     #[cfg(test)]
     pub(crate) has_quit: bool,
+    /// Searches kept in the folder list.
+    saved_searches: Vec<rustle_storage::SavedSearch>,
     /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
     search_round: u64,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
@@ -688,6 +694,7 @@ impl MailView {
             pdfs: HashMap::new(),
             pdf_big: None,
             pdf_big_focus: cx.focus_handle(),
+            saved_searches: Self::load_saved_searches(&store),
             search,
             _search_sub: search_sub,
             quick_text,
@@ -3265,7 +3272,7 @@ impl Render for MailView {
             self.title_unread = Some(unread);
             window.set_window_title(&window_title(unread));
         }
-        let main = div()
+        let main = Self::tag_actions(div(), cx)
             .id("mail-view")
             .role(gpui::Role::Application)
             .aria_label("Rustle")
@@ -3329,7 +3336,7 @@ impl Render for MailView {
                         .flex()
                         .flex_1()
                         .min_h_0()
-                        .child(self.render_sidebar(cx))
+                        .child(self.render_side_column(cx))
                         .child(resize_handle("sidebar-handle", ResizeHandle::Sidebar))
                         .child(self.render_message_list(cx))
                         .child(resize_handle("list-handle", ResizeHandle::List))
@@ -6010,7 +6017,7 @@ mod tests {
         });
     }
 
-    fn search_text(view: &Entity<MailView>, cx: &mut VisualTestContext) -> String {
+    pub(super) fn search_text(view: &Entity<MailView>, cx: &mut VisualTestContext) -> String {
         view.read_with(cx, |v, cx| v.search.read(cx).text().to_string())
     }
 
@@ -7840,6 +7847,7 @@ mod tests {
     mod a11y;
     mod accounts;
     mod actions;
+    mod agenda;
     mod autostart;
     mod away;
     mod calendar_address;
@@ -7858,10 +7866,13 @@ mod tests {
     mod quick_keys;
     mod rules;
     mod safe_link;
+    mod saved_searches;
     mod server_drafts;
     mod settings;
     mod sidebar;
     mod snooze;
+    mod tags;
+    mod tasks;
     mod templates;
     mod top_bar;
     mod unsubscribe;

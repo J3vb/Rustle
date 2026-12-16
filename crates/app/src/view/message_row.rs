@@ -230,6 +230,7 @@ pub(super) fn message_row(view: &MailView, ix: usize, cx: &mut Context<MailView>
                     .child("📎"),
             )
         })
+        .children(tags::tag_dots(m.flags, ix))
         .when(flagged && columns.flag.is_none(), |d| {
             d.child(div().flex_none().text_xs().text_color(Theme::accent()).child("⚑"))
         });

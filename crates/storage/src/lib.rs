@@ -16,8 +16,10 @@ mod outbox;
 pub mod paths;
 mod reminders;
 mod rules;
+mod saved_searches;
 mod search;
 mod snooze;
+mod tasks;
 mod templates;
 mod threads;
 mod ui_state;
@@ -41,7 +43,9 @@ pub use flags::LOCAL_FLAGS_WIN;
 pub use invites::InviteAnswer;
 pub use migrations::MIGRATIONS;
 pub use outbox::INTERRUPTED as OUTBOX_INTERRUPTED;
+pub use saved_searches::{SAVED_SEARCH_MAX, SavedSearch, saved_search_text};
 pub use search::{SearchQuery, search_query};
+pub use tasks::{Task, clean_task_title};
 pub use templates::{TEMPLATE_BODY_MAX, TEMPLATE_NAME_MAX, Template};
 pub use ui_state::UI_STATE_MAX;
 pub use vault::{DbKey, KeySlot, Lock, MemorySlot, Vault, VaultError};
@@ -477,6 +481,15 @@ impl Store {
         }
         tx.commit()?;
         Ok(n)
+    }
+
+    /// UIDs of the folder's mail that has a colour tag here.
+    pub fn tagged_uids(&self, folder: FolderId) -> Result<Vec<u32>> {
+        let conn = self.conn();
+        let mut stmt =
+            conn.prepare("SELECT uid FROM messages WHERE folder_id = ?1 AND ((flags >> 8) & 511) != 0 ORDER BY uid")?;
+        let rows = stmt.query_map([folder.0], |r| r.get::<_, i64>(0).map(|v| v as u32))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn list_uids(&self, folder: FolderId) -> Result<Vec<u32>> {

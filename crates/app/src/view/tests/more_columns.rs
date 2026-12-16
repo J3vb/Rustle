@@ -133,7 +133,7 @@ fn a_click_on_the_flag_flags_that_row_and_leaves_the_selection(cx: &mut TestAppC
     let (open, third) = view.read_with(cx, |v, _| (v.state.selected().unwrap().id, v.state.messages[2].id));
 
     click(cx, "flag-2");
-    let flag = |flagged| FlagChange { seen: None, flagged: Some(flagged), answered: None };
+    let flag = |flagged| FlagChange { flagged: Some(flagged), ..Default::default() };
     assert_eq!(flag_commands(&rec), vec![Command::SetFlags { message: third, change: flag(true) }]);
     view.read_with(cx, |v, _| {
         assert!(v.state.messages[2].flags.flagged);
@@ -158,7 +158,7 @@ fn a_click_on_the_dot_marks_read_or_unread(cx: &mut TestAppContext) {
     view.read_with(cx, |v, _| assert!(v.state.messages[0].flags.seen && !v.state.messages[1].flags.seen));
 
     click(cx, "read-0");
-    let seen = |seen| FlagChange { seen: Some(seen), flagged: None, answered: None };
+    let seen = |seen| FlagChange { seen: Some(seen), ..Default::default() };
     assert_eq!(flag_commands(&rec), vec![Command::SetFlags { message: first, change: seen(false) }]);
     click(cx, "read-1");
     assert_eq!(flag_commands(&rec), vec![Command::SetFlags { message: second, change: seen(true) }]);
@@ -225,16 +225,16 @@ fn the_marks_of_a_closed_conversation_are_for_all_its_mail(cx: &mut TestAppConte
     assert_eq!(ids.len(), 3);
 
     click(cx, "flag-0");
-    let change = FlagChange { seen: None, flagged: Some(true), answered: None };
+    let change = FlagChange { flagged: Some(true), ..Default::default() };
     assert_eq!(flag_commands(&rec), vec![Command::SetFlagsMany { messages: ids.clone(), change }]);
     assert!(matches!(view.read_with(cx, |v, _| v.state.thread_row(0)), ThreadRow::Lead { flagged: true, .. }));
 
     // One of the three is unread: the dot marks all read, the next click all unread.
     click(cx, "read-0");
-    let change = FlagChange { seen: Some(true), flagged: None, answered: None };
+    let change = FlagChange { seen: Some(true), ..Default::default() };
     assert_eq!(flag_commands(&rec), vec![Command::SetFlagsMany { messages: ids.clone(), change }]);
     click(cx, "read-0");
-    let change = FlagChange { seen: Some(false), flagged: None, answered: None };
+    let change = FlagChange { seen: Some(false), ..Default::default() };
     assert_eq!(flag_commands(&rec), vec![Command::SetFlagsMany { messages: ids, change }]);
     assert!(matches!(view.read_with(cx, |v, _| v.state.thread_row(0)), ThreadRow::Lead { unread: 3, open: false, .. }));
 }
@@ -257,7 +257,7 @@ fn a_click_on_a_shown_flag_takes_it_off_the_whole_conversation(cx: &mut TestAppC
     ));
 
     click(cx, "flag-0");
-    let change = FlagChange { seen: None, flagged: Some(false), answered: None };
+    let change = FlagChange { flagged: Some(false), ..Default::default() };
     assert_eq!(flag_commands(&rec), vec![Command::SetFlagsMany { messages: ids, change }]);
     assert!(matches!(view.read_with(cx, |v, _| v.state.thread_row(0)), ThreadRow::Lead { flagged: false, .. }));
 }

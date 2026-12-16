@@ -83,7 +83,7 @@ impl MailView {
         let back: Vec<_> = self.snoozed.iter().filter(|(m, _)| ids.contains(&m.id)).map(|(m, _)| m.clone()).collect();
         self.send_all(vec![Command::SetFlagsMany {
             messages: ids,
-            change: FlagChange { seen: Some(false), flagged: None, answered: None },
+            change: FlagChange { seen: Some(false), flagged: None, answered: None, tag: None },
         }]);
         self.state.reload();
         self.refresh_snoozed();

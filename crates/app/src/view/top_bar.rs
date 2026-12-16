@@ -201,7 +201,11 @@ impl MailView {
             )
             .child(switch)
             .child(div().flex_1())
-            .when(self.screen == Screen::Mail, |d| d.child(search))
+            .when(self.screen == Screen::Mail, |d| {
+                d.child(search).children(
+                    self.render_save_search(cx).map(|save| div().id("save-search-place").occlude().child(save)),
+                )
+            })
             .child(div().flex_1())
             // On the mail screen the orange New mail button of the folder list does this.
             .when(self.screen != Screen::Mail, |d| {

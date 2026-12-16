@@ -19,6 +19,7 @@ mod own_replies;
 mod quick;
 mod rules;
 mod snooze;
+mod tags;
 mod unsubscribe;
 
 /// How many messages the list loads at first, and how many more each time the
@@ -1080,7 +1081,7 @@ impl MailState {
             return Vec::new();
         }
         self.set_seen_locally(id, true);
-        vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(true), flagged: None, answered: None } }]
+        vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(true), ..Default::default() } }]
     }
 
     /// Try again after a failed download.
@@ -2098,7 +2099,7 @@ mod tests {
             s.toggle_read(),
             vec![Command::SetFlagsMany {
                 messages: chosen.clone(),
-                change: FlagChange { seen: Some(true), flagged: None, answered: None }
+                change: FlagChange { seen: Some(true), ..Default::default() }
             }]
         );
         assert_eq!(s.total_unread(), 2);
@@ -2112,7 +2113,7 @@ mod tests {
             s.toggle_flag(),
             vec![Command::SetFlagsMany {
                 messages: chosen,
-                change: FlagChange { seen: None, flagged: Some(true), answered: None }
+                change: FlagChange { flagged: Some(true), ..Default::default() }
             }]
         );
         assert!(s.messages[..3].iter().all(|m| m.flags.flagged) && !s.messages[3].flags.flagged);
@@ -3284,7 +3285,7 @@ Content-Transfer-Encoding: base64\r\n\r\nanBlZw==\r\n--M--\r\n";
             s.toggle_read(),
             vec![Command::SetFlagsMany {
                 messages: plan.clone(),
-                change: FlagChange { seen: Some(true), flagged: None, answered: None }
+                change: FlagChange { seen: Some(true), ..Default::default() }
             }]
         );
         assert_eq!(unread(&s), 2);
