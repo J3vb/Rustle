@@ -1,0 +1,152 @@
+//! The contacts screen: the list, search, writing to a contact.
+
+use super::*;
+
+fn contact_names(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Vec<String> {
+    view.read_with(cx, |v, cx| {
+        let state = &v.contacts.read(cx).state;
+        (0..state.len()).map(|ix| state.row(ix).unwrap().label().to_string()).collect()
+    })
+}
+
+/// Review: "Contacts screen: contacts are only used for suggestions."
+#[gpui::test]
+fn the_contacts_screen_lists_people_and_typing_searches(cx: &mut TestAppContext) {
+    let (view, _store, _rec, cx) = open_contacts(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.screen), Screen::Contacts);
+    assert_eq!(contact_names(&view, cx), ["Ann Janssens", "Bob Peeters"], "the address book first");
+    assert!(cx.debug_bounds("contact-0").is_some() && cx.debug_bounds("contact-1").is_some());
+    assert!(cx.debug_bounds("contact-2").is_none());
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Ann Janssens"));
+    assert!(cx.debug_bounds("contact-address-1").is_some(), "both of Ann's addresses are shown");
+    assert!(cx.debug_bounds("sidebar").is_none(), "the mail screen is gone");
+
+    // The other lists.
+    let mail = center(cx, "contacts-show-mail");
+    cx.simulate_click(mail, Modifiers::none());
+    assert_eq!(contact_names(&view, cx), ["Zoe Maes", "Shop News", "Carl"]);
+    let all = center(cx, "contacts-show-all");
+    cx.simulate_click(all, Modifiers::none());
+    assert_eq!(contact_names(&view, cx).len(), 5);
+
+    // Typing goes straight to the search box; the arrows move through what is left.
+    cx.simulate_input("example.org");
+    assert_eq!(contact_names(&view, cx), ["Bob Peeters", "Carl", "Zoe Maes"]);
+    cx.simulate_keystrokes("down down down");
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Zoe Maes"), "stops at the last one");
+    cx.simulate_keystrokes("up");
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Carl"));
+    let row = center(cx, "contact-0");
+    cx.simulate_click(row, Modifiers::none());
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Bob Peeters"));
+
+    // A click on plain text does not take the keyboard away from the search box.
+    let name = center(cx, "contact-name");
+    cx.simulate_click(name, Modifiers::none());
+    cx.simulate_input(" nobody");
+    assert!(cx.debug_bounds("contacts-empty").is_some());
+    assert!(cx.debug_bounds("contact-pane").is_none(), "nobody selected, nothing on the right");
+
+    // Ctrl+1 and Ctrl+3 switch screens from the keyboard.
+    cx.simulate_keystrokes("ctrl-1");
+    assert_eq!(view.read_with(cx, |v, _| v.screen), Screen::Mail);
+    cx.simulate_keystrokes("ctrl-3");
+    assert_eq!(view.read_with(cx, |v, _| v.screen), Screen::Contacts);
+}
+
+#[gpui::test]
+fn from_a_contact_you_can_write_mail_see_your_mail_and_copy_the_address(cx: &mut TestAppContext) {
+    let (view, _store, _rec, cx) = open_contacts(cx);
+    // Copy the second address of Ann.
+    let copy = center(cx, "contact-copy-1");
+    cx.simulate_click(copy, Modifiers::none());
+    assert_eq!(clipboard(cx).as_deref(), Some("ann@home.example"));
+
+    // Write mail: the mail screen with a new message to her, name and all.
+    let write = center(cx, "contact-write-1");
+    cx.simulate_click(write, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.screen), Screen::Mail);
+    let compose = compose_of(&view, cx).expect("a new message is open");
+    assert_eq!(compose.read_with(cx, |c, cx| c.to_text(cx)), "Ann Janssens <ann@home.example>");
+    cx.simulate_keystrokes("escape");
+
+    // Enter on the selected person writes to the first address.
+    cx.simulate_keystrokes("ctrl-3");
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    let compose = compose_of(&view, cx).expect("a new message is open");
+    assert_eq!(compose.read_with(cx, |c, cx| c.to_text(cx)), "Bob Peeters <bob@example.org>");
+    cx.simulate_keystrokes("escape");
+
+    // Show mail: the mail screen, searching for the address.
+    cx.simulate_keystrokes("ctrl-3");
+    let all = center(cx, "contacts-show-mail");
+    cx.simulate_click(all, Modifiers::none());
+    cx.simulate_input("carl");
+    let show = center(cx, "contact-mail-0");
+    cx.simulate_click(show, Modifiers::none());
+    cx.executor().advance_clock(SEARCH_DELAY + Duration::from_millis(50));
+    cx.run_until_parked();
+    view.read_with(cx, |v, cx| {
+        assert_eq!(v.screen, Screen::Mail);
+        assert_eq!(v.search.read(cx).text(), "carl@example.org");
+        let subjects: Vec<&str> = v.state.messages.iter().map(|m| m.subject.as_str()).collect();
+        assert_eq!(subjects, ["Subject 3"], "the one mail Carl sent");
+    });
+}
+
+#[gpui::test]
+fn the_contacts_screen_follows_the_address_book_and_new_mail(cx: &mut TestAppContext) {
+    let (view, store, rec, cx) = open_contacts(cx);
+    let account = store.list_accounts().unwrap()[0].id;
+    cx.simulate_keystrokes("down");
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Bob Peeters"));
+
+    // A contact sync brings somebody new: the list shows it, the selection stays on Bob.
+    store.upsert_contact(account, "c0", "e", "Aaron Smet", &["aaron@example.org".into()]).unwrap();
+    rec.events.try_send(Event::ContactsSynced { account, changed: true }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(contact_names(&view, cx), ["Aaron Smet", "Ann Janssens", "Bob Peeters"]);
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Bob Peeters"));
+
+    // Mail from somebody new arrives while on the mail screen: coming back, they are there.
+    cx.simulate_keystrokes("ctrl-1");
+    let inbox = store.list_folders(account).unwrap().into_iter().find(|f| f.path == "INBOX").unwrap().id;
+    let mut headers = store_headers(1).remove(0);
+    headers.uid = 50;
+    headers.from = Some(Address { name: Some("Dirk".into()), email: "dirk@example.org".into() });
+    store.upsert_messages(inbox, &[headers]).unwrap();
+    cx.simulate_keystrokes("ctrl-3");
+    let mail = center(cx, "contacts-show-mail");
+    cx.simulate_click(mail, Modifiers::none());
+    assert!(contact_names(&view, cx).contains(&"Dirk".to_string()));
+}
+
+/// Jeroen, Dec 2026: "I see that they are syncing, but I think most of them are duplicates."
+#[gpui::test]
+fn a_second_entry_for_the_same_person_does_not_show_up_twice(cx: &mut TestAppContext) {
+    let (view, store, rec, cx) = open_contacts(cx);
+    let account = store.list_accounts().unwrap()[0].id;
+    assert!(cx.debug_bounds("contact-address-2").is_none(), "Ann starts with two addresses");
+
+    // The same Ann again, written the other way round and with one more address.
+    store
+        .upsert_contact(account, "c9", "e", "Janssens, Ann", &["ANN@home.example".into(), "ann@work.example".into()])
+        .unwrap();
+    // And Bob once more with only his first name on the same address.
+    store.upsert_contact(account, "c8", "e", "Bob", &["bob@example.org".into()]).unwrap();
+    rec.events.try_send(Event::ContactsSynced { account, changed: true }).unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(contact_names(&view, cx), ["Ann Janssens", "Bob Peeters"], "still one row each");
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Ann Janssens"));
+    assert!(cx.debug_bounds("contact-address-2").is_some(), "her card has the new address too");
+    assert!(cx.debug_bounds("contact-source").is_some());
+    let (entries, emails) = view.read_with(cx, |v, cx| {
+        let p = v.contacts.read(cx).state.selected().unwrap().clone();
+        (p.entries, p.emails)
+    });
+    assert_eq!(entries, 2);
+    assert_eq!(emails, ["ann.j@example.net", "ann@home.example", "ann@work.example"]);
+}
