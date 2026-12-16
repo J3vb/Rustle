@@ -38,6 +38,8 @@ serde_json.workspace = true
 tracing.workspace = true
 unicode-segmentation.workspace = true
 hayro.workspace = true
+roxmltree.workspace = true
+zip = { workspace = true, features = ["deflate"] }
 self-replace.workspace = true
 
 zeroize.workspace = true

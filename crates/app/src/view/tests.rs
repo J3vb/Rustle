@@ -460,6 +460,7 @@ mod more_columns;
 mod notice_buttons;
 mod notice_privacy;
 mod notices;
+mod office;
 mod own_contacts;
 mod own_window;
 mod pdf;

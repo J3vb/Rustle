@@ -193,6 +193,8 @@ pub struct Settings {
     pub dark_mail: bool,
     /// Closing the main window keeps Rustle running in the tray (Windows).
     pub close_to_tray: bool,
+    /// Spell check while writing: "" is Windows' own language, "off", or a language like "nl-BE".
+    pub spell_language: String,
 }
 
 impl Default for Settings {
@@ -218,6 +220,7 @@ impl Default for Settings {
             appearance: Appearance::default(),
             dark_mail: false,
             close_to_tray: true,
+            spell_language: String::new(),
         }
     }
 }
@@ -367,6 +370,7 @@ mod tests {
             appearance: Appearance::FollowWindows,
             dark_mail: true,
             close_to_tray: false,
+            spell_language: "nl-BE".into(),
         };
         file.save(&s);
         assert_eq!(file.load(), s);

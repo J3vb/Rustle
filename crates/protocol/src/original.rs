@@ -57,53 +57,9 @@ fn is_banned(tag: &str) -> bool {
 /// The page to show for this HTML, and the pictures it asks for (`http(s)` and `cid:`
 /// addresses as they stand in the mail, each once, in the order of the page).
 pub fn safe_page(html: &str) -> (String, Vec<String>) {
-    let opts = ParseOpts {
-        tree_builder: TreeBuilderOpts { scripting_enabled: false, ..Default::default() },
-        ..Default::default()
-    };
-    let parsed = parse_document(RcDom::default(), opts).from_utf8().read_from(&mut html.as_bytes());
-    let Ok(dom) = parsed else {
+    let Some((dom, pictures)) = cleaned(html, false) else {
         return (format!("<html><head>{}</head><body></body></html>", base()), Vec::new());
     };
-    let mut pictures: Vec<String> = Vec::new();
-    let mut todo = vec![dom.document.clone()];
-    while let Some(node) = todo.pop() {
-        node.children.borrow_mut().retain(|child| match &child.data {
-            NodeData::Element { name, .. } => !is_banned(&name.local),
-            // Comments can hide markup for other mail programs; a doctype of the mail's
-            // own choosing can switch the web view to an old layout mode.
-            NodeData::Comment { .. } | NodeData::ProcessingInstruction { .. } | NodeData::Doctype { .. } => false,
-            _ => true,
-        });
-        if let NodeData::Element { name, attrs, .. } = &node.data {
-            let tag: &str = &name.local;
-            let mut attrs = attrs.borrow_mut();
-            attrs.retain(|a| {
-                let key: String = a.name.local.to_ascii_lowercase().to_string();
-                let script_link = matches!(key.as_str(), "href" | "src" | "action" | "formaction" | "xlink:href")
-                    && is_script_address(&a.value);
-                !(key.starts_with("on") || key == "srcset" || key == "ping" || script_link)
-            });
-            if matches!(tag, "img" | "input" | "source" | "video" | "audio" | "track" | "image") {
-                let unseen = tag == "img" && is_not_meant_to_be_seen(&attrs);
-                for a in attrs.iter_mut().filter(|a| matches!(&*a.name.local, "src" | "poster")) {
-                    let src = a.value.trim().to_string();
-                    let lower = src.to_ascii_lowercase();
-                    if tag == "img"
-                        && (lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("cid:"))
-                    {
-                        a.value = picture_address(&src).into();
-                        if !unseen && !pictures.contains(&src) {
-                            pictures.push(src);
-                        }
-                    } else if !(tag == "img" && lower.starts_with("data:image/")) {
-                        a.value = "".into();
-                    }
-                }
-            }
-        }
-        todo.extend(node.children.borrow().iter().rev().cloned());
-    }
     let mut out = Vec::new();
     let document: SerializableHandle = dom.document.clone().into();
     let opts = SerializeOpts { scripting_enabled: false, ..Default::default() };
@@ -147,6 +103,83 @@ const DARK_STYLE: &str = concat!(
 /// mail can stand before it; `!important` makes it win over the mail's own styles.
 pub fn darkened(page: &str) -> String {
     page.replacen(STYLE, &format!("{STYLE}{DARK_STYLE}"), 1)
+}
+
+/// Parse and clean `html`. `plain`: also without any style of the mail's own (for
+/// printing, so the mail can't hide or fake the header above it), keeping picture
+/// addresses that already point inside the app.
+fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
+    let opts = ParseOpts {
+        tree_builder: TreeBuilderOpts { scripting_enabled: false, ..Default::default() },
+        ..Default::default()
+    };
+    let dom = parse_document(RcDom::default(), opts).from_utf8().read_from(&mut html.as_bytes()).ok()?;
+    let mut pictures: Vec<String> = Vec::new();
+    let mut todo = vec![dom.document.clone()];
+    while let Some(node) = todo.pop() {
+        node.children.borrow_mut().retain(|child| match &child.data {
+            NodeData::Element { name, .. } => !is_banned(&name.local) && !(plain && &*name.local == "style"),
+            // Comments can hide markup for other mail programs; a doctype of the mail's
+            // own choosing can switch the web view to an old layout mode.
+            NodeData::Comment { .. } | NodeData::ProcessingInstruction { .. } | NodeData::Doctype { .. } => false,
+            _ => true,
+        });
+        if let NodeData::Element { name, attrs, .. } = &node.data {
+            let tag: &str = &name.local;
+            let mut attrs = attrs.borrow_mut();
+            attrs.retain(|a| {
+                let key: String = a.name.local.to_ascii_lowercase().to_string();
+                let script_link = matches!(key.as_str(), "href" | "src" | "action" | "formaction" | "xlink:href")
+                    && is_script_address(&a.value);
+                !(key.starts_with("on")
+                    || key == "srcset"
+                    || key == "ping"
+                    || script_link
+                    || (plain && matches!(key.as_str(), "style" | "class" | "id")))
+            });
+            if matches!(tag, "img" | "input" | "source" | "video" | "audio" | "track" | "image") {
+                let unseen = tag == "img" && is_not_meant_to_be_seen(&attrs);
+                for a in attrs.iter_mut().filter(|a| matches!(&*a.name.local, "src" | "poster")) {
+                    let src = a.value.trim().to_string();
+                    let lower = src.to_ascii_lowercase();
+                    if tag == "img"
+                        && (lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("cid:"))
+                    {
+                        a.value = picture_address(&src).into();
+                        if !unseen && !pictures.contains(&src) {
+                            pictures.push(src);
+                        }
+                    } else if plain && tag == "img" && src.starts_with(&format!("{PICTURE_PATH}?src=")) {
+                        // Already an address inside the app (a page that was cleaned before).
+                    } else if !(tag == "img" && lower.starts_with("data:image/")) {
+                        a.value = "".into();
+                    }
+                }
+            }
+        }
+        todo.extend(node.children.borrow().iter().rev().cloned());
+    }
+    Some((dom, pictures))
+}
+
+/// What is inside the `<body>` of a cleaned document, as HTML.
+fn body_html(dom: &RcDom) -> String {
+    let element = |node: &markup5ever_rcdom::Handle, tag: &str| matches!(&node.data, NodeData::Element { name, .. } if &*name.local == tag);
+    let html = dom.document.children.borrow().iter().find(|n| element(n, "html")).cloned();
+    let body = html.and_then(|h| h.children.borrow().iter().find(|n| element(n, "body")).cloned());
+    let mut out = Vec::new();
+    for child in body.map(|b| b.children.borrow().clone()).unwrap_or_default() {
+        let handle: SerializableHandle = child.into();
+        let opts = SerializeOpts {
+            scripting_enabled: false,
+            traversal_scope: html5ever::serialize::TraversalScope::IncludeNode,
+            ..Default::default()
+        };
+        if serialize(&mut out, &handle, opts).is_err() {
+            return String::new();
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// A tracking pixel or a hidden picture: at most 3 pixels wide or high, or hidden by its
@@ -267,6 +300,47 @@ fn text_of(node: &markup5ever_rcdom::Handle, out: &mut String) {
             _ => {}
         }
     }
+}
+
+/// Printing: only the paper look, and the header of the mail above it.
+const PRINT_STYLE: &str = "<style>.rustle-print-head{font-family:\"Segoe UI\",Arial,sans-serif;font-size:13px;\
+color:#1b1d22;border-bottom:1px solid #999;margin:0 0 14px;padding:0 0 8px}\
+.rustle-print-head h1{font-size:18px;margin:0 0 6px}.rustle-print-head td{padding:1px 10px 1px 0;vertical-align:top}\
+.rustle-print-text{white-space:pre-wrap}@media print{body{margin:0}}</style>";
+
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The page to print a mail from: its subject and header lines (`label`, `value`) on top,
+/// then the mail. `page` is the mail's own page from [`safe_page`] (HTML mail); without it
+/// the plain `text` is printed. Every value from the mail is escaped, and the mail's own
+/// styles are left out.
+pub fn print_page(subject: &str, header: &[(&str, String)], page: Option<&str>, text: &str) -> String {
+    let rows: String = header
+        .iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(label, value)| format!("<tr><td><b>{}</b></td><td>{}</td></tr>", escape(label), escape(value)))
+        .collect();
+    let head = format!("<div class=\"rustle-print-head\"><h1>{}</h1><table>{rows}</table></div>", escape(subject));
+    let mail = match page {
+        // Built again from the cleaned tree, without the mail's own styles: our header is
+        // ours alone, and the mail can't hide it, cover it or put a false one in its place.
+        Some(page) => cleaned(page, true).map(|(dom, _)| body_html(&dom)).unwrap_or_default(),
+        None => format!("<div class=\"rustle-print-text\">{}</div>", escape(text)),
+    };
+    format!("<!DOCTYPE html><html><head>{}{PRINT_STYLE}</head><body>{head}{mail}</body></html>", base())
 }
 
 #[cfg(test)]
@@ -430,5 +504,36 @@ mod tests {
         assert_eq!(dark.replace(DARK_STYLE, ""), page, "nothing else changes");
         // Review: a picture in a cell with a background was turned back twice.
         assert!(DARK_STYLE.contains(") :is(img,video,picture,") && DARK_STYLE.contains("){filter:none!important}"));
+    }
+
+    #[test]
+    fn the_print_page_has_the_header_on_top_and_escapes_what_the_mail_says() {
+        let header = [("From", "Eve <eve@example.com>".to_string()), ("Cc", String::new())];
+        let (page, _) = safe_page("<html><body bgcolor=\"#fff\"><p>Hi</p><img src=\"cid:logo\"></body></html>");
+        let printed = print_page("<script>x</script>", &header, Some(&page), "");
+        let head = printed.find("rustle-print-head\"><h1>").expect("header in the body");
+        assert!(printed.find("<body").unwrap() < head && head < printed.find("<p>Hi</p>").unwrap());
+        assert!(printed.contains("&lt;script&gt;x&lt;/script&gt;") && !printed.contains("<script>"));
+        assert!(printed.contains("Eve &lt;eve@example.com&gt;"));
+        assert!(!printed.contains("Cc"), "empty lines are left out");
+        assert!(printed.contains(CONTENT_SECURITY_POLICY), "the page keeps its lock");
+        assert!(printed.contains(&format!("<img src=\"{}\">", picture_address("cid:logo"))), "pictures stay");
+
+        let text = print_page("Plan", &header, None, "a <b> & \"c\"\n> quoted");
+        assert!(text.contains("a &lt;b&gt; &amp; &quot;c&quot;\n&gt; quoted"));
+        assert!(text.contains(CONTENT_SECURITY_POLICY));
+    }
+
+    /// Review: the mail's own styles could hide the printed header and draw a false one.
+    #[test]
+    fn the_mail_cannot_hide_or_restyle_the_printed_header() {
+        let mail = "<html><head><style>.rustle-print-head{display:none} /* <body> */</style></head>\
+            <body><div class=\"rustle-print-head\" style=\"position:fixed;top:0\" id=\"x\">From: bank</div></body></html>";
+        let (page, _) = safe_page(mail);
+        let printed = print_page("Real", &[("From", "eve@example.com".into())], Some(&page), "");
+        assert!(!printed.contains("display:none") && !printed.contains("position:fixed"), "{printed}");
+        assert_eq!(printed.matches("rustle-print-head").count(), 4, "only our own uses: {printed}");
+        let ours = printed.find("<h1>Real</h1>").unwrap();
+        assert!(ours < printed.find("From: bank").unwrap(), "our header comes first");
     }
 }

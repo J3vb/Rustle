@@ -219,7 +219,7 @@ impl MailView {
 }
 
 /// The red box shown in place of a flagged PDF.
-fn flagged_warning(ix: usize, filename: &str, by: &str) -> gpui::AnyElement {
+pub(super) fn flagged_warning(ix: usize, filename: &str, by: &str) -> gpui::AnyElement {
     div()
         .id(("pdf-flagged", ix))
         .debug_selector(move || format!("pdf-flagged-{ix}"))
@@ -250,6 +250,9 @@ impl MailView {
     /// open mail, its picture preview.
     pub(super) fn flagged_by(&self, message: MessageId, index: usize) -> Option<&'static str> {
         if let Some(PdfView::Flagged(by)) = self.pdfs.get(&(message, index)) {
+            return Some(by);
+        }
+        if let Some(office::OfficeView::Flagged(by)) = self.office.get(&(message, index)) {
             return Some(by);
         }
         let open = matches!(&self.state.body, crate::state::BodyView::Ready(id, _) if *id == message);
