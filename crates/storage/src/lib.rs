@@ -479,6 +479,15 @@ impl Store {
         Ok(n)
     }
 
+    /// UIDs of the folder's mail that has a colour tag here.
+    pub fn tagged_uids(&self, folder: FolderId) -> Result<Vec<u32>> {
+        let conn = self.conn();
+        let mut stmt =
+            conn.prepare("SELECT uid FROM messages WHERE folder_id = ?1 AND ((flags >> 8) & 511) != 0 ORDER BY uid")?;
+        let rows = stmt.query_map([folder.0], |r| r.get::<_, i64>(0).map(|v| v as u32))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn list_uids(&self, folder: FolderId) -> Result<Vec<u32>> {
         let conn = self.conn();
         let mut stmt = conn.prepare("SELECT uid FROM messages WHERE folder_id = ?1 ORDER BY uid")?;

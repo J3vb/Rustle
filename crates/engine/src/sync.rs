@@ -466,7 +466,18 @@ pub(crate) async fn sync_folder(
                 // A big folder: ask only which mail is unread and which is flagged.
                 let unseen = session.search_uids("UNSEEN").await?;
                 let flagged = session.search_uids("FLAGGED").await?;
-                store.apply_unseen_and_flagged(folder, &unseen, &flagged, keep_after)?
+                let mut changes = store.apply_unseen_and_flagged(folder, &unseen, &flagged, keep_after)?;
+                // Colour tags: one more short search finds mail tagged on the server; with the
+                // mail tagged here, those are the only rows whose tags can have changed.
+                let mut look = session.search_uids(&rustle_domain::any_tag_search()).await?;
+                look.extend(store.tagged_uids(folder)?);
+                look.sort_unstable();
+                look.dedup();
+                if !look.is_empty() {
+                    let fresh = session.fetch_flags(&look).await?;
+                    changes += store.update_flags(folder, &fresh, keep_after)?;
+                }
+                changes
             };
             if store.flags_changed_here_after(folder, keep_after)? {
                 // A flag kept from a change made here: the next sync must look again.

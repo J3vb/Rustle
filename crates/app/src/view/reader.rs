@@ -310,7 +310,7 @@ impl MailView {
             Some(subject) if !subject.is_empty() => subject.to_string().into(),
             _ => "Mail".into(),
         };
-        let main = div()
+        let main = Self::tag_actions(div(), cx)
             .id("reader")
             .role(gpui::Role::Document)
             .aria_label(name)

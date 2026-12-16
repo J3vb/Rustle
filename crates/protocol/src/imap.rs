@@ -92,8 +92,8 @@ const FETCH_SLACK: u64 = 1_048_576;
 pub struct ImapConnection {
     session: async_imap::Session<IdleTimeout<MaybeTls>>,
     host: String,
-    /// (MOVE, UIDPLUS, IDLE) support, asked once per connection.
-    caps: Option<(bool, bool, bool)>,
+    /// MOVE, UIDPLUS, IDLE, and Gmail's own commands (X-GM-EXT-1), asked once per connection.
+    caps: Option<(bool, bool, bool, bool)>,
     /// The server said no to "which flags changed since": not asked again on this connection.
     changed_since_refused: bool,
     /// The folder this connection has open, so opening it again can be skipped.
@@ -351,11 +351,12 @@ impl ImapConnection {
     /// Header data for the given UIDs in the selected folder.
     #[instrument(skip(self, uids), fields(host = %self.host, count = uids.len()))]
     pub async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<MessageHeaders>, ProtocolError> {
+        let labels = self.label_item().await?;
         let mut out = Vec::with_capacity(uids.len());
         for batch in uidset::chunks(uids, FETCH_BATCH) {
             // Through `ask`, so a refused fetch is an error and not "these mails are gone".
             let command = format!(
-                "UID FETCH {} (UID FLAGS INTERNALDATE RFC822.SIZE {LIST_HEADER_FIELDS})",
+                "UID FETCH {} (UID FLAGS{labels} INTERNALDATE RFC822.SIZE {LIST_HEADER_FIELDS})",
                 uidset::format(batch)
             );
             // A server may also tell about other mail meanwhile (a flag set elsewhere), or
@@ -382,9 +383,10 @@ impl ImapConnection {
     /// Current flags for the given UIDs in the selected folder.
     #[instrument(skip(self, uids), fields(host = %self.host, count = uids.len()))]
     pub async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, ProtocolError> {
+        let labels = self.label_item().await?;
         let mut out = Vec::with_capacity(uids.len());
         for batch in uidset::chunks(uids, 1000) {
-            let command = format!("UID FETCH {} (UID FLAGS)", uidset::format(batch));
+            let command = format!("UID FETCH {} (UID FLAGS{labels})", uidset::format(batch));
             self.ask(&command, |line| out.extend(uid_and_flags(line))).await?;
         }
         Ok(out)
@@ -398,8 +400,9 @@ impl ImapConnection {
         if self.changed_since_refused {
             return Err(ProtocolError::Unsupported("flags changed since"));
         }
+        let labels = self.label_item().await?;
         let mut out: Vec<(u32, Flags)> = Vec::new();
-        let command = format!("UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE {modseq})");
+        let command = format!("UID FETCH 1:* (UID FLAGS{labels}) (CHANGEDSINCE {modseq})");
         let asked = self.ask(&command, |line| out.extend(uid_and_flags(line)));
         match asked.await {
             Ok(()) => {}
@@ -450,28 +453,46 @@ impl ImapConnection {
         Ok(raw)
     }
 
-    /// Add and remove flags on messages in the selected folder.
+    /// Add and remove flags on messages in the selected folder. Tags (names without a
+    /// `\\`) are keywords, or labels on Gmail.
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), ProtocolError> {
         let set = uidset::format(uids);
-        // Through `ask`, so a server that refuses the change is heard.
-        if !add.is_empty() {
-            self.ask(&format!("UID STORE {set} +FLAGS.SILENT ({})", add.join(" ")), |_| {}).await?;
+        let gmail = self.caps().await?.3;
+        let is_tag = |n: &&str| gmail && !n.starts_with('\\');
+        // Gmail: a tag goes on as a label. It comes off as a label and as a keyword,
+        // which another program may have set; a keyword left behind would bring it back.
+        let add_labels: Vec<&str> = add.iter().copied().filter(is_tag).collect();
+        let add: Vec<&str> = add.iter().copied().filter(|n| !is_tag(n)).collect();
+        let remove_labels: Vec<&str> = remove.iter().copied().filter(is_tag).collect();
+        let remove = remove.to_vec();
+        for (sign, item, names) in [
+            ('+', "FLAGS.SILENT", &add),
+            ('-', "FLAGS.SILENT", &remove),
+            ('+', "X-GM-LABELS", &add_labels),
+            ('-', "X-GM-LABELS", &remove_labels),
+        ] {
+            if !names.is_empty() {
+                // Through `ask`, so a server that refuses the change is heard.
+                self.ask(&format!("UID STORE {set} {sign}{item} ({})", names.join(" ")), |_| {}).await?;
+            }
         }
-        if !remove.is_empty() {
-            self.ask(&format!("UID STORE {set} -FLAGS.SILENT ({})", remove.join(" ")), |_| {}).await?;
-        }
-        debug!(?add, ?remove, "flags stored");
+        debug!(?add, ?remove, labels_added = add_labels.len(), labels_removed = remove_labels.len(), "flags stored");
         Ok(())
     }
 
-    async fn caps(&mut self) -> Result<(bool, bool, bool), ProtocolError> {
+    /// " X-GM-LABELS" on Gmail, so a fetch also brings the labels (tags live there).
+    async fn label_item(&mut self) -> Result<&'static str, ProtocolError> {
+        Ok(if self.caps().await?.3 { " X-GM-LABELS" } else { "" })
+    }
+
+    async fn caps(&mut self) -> Result<(bool, bool, bool, bool), ProtocolError> {
         if let Some(c) = self.caps {
             return Ok(c);
         }
         let caps = self.session.capabilities().await?;
-        let c = (caps.has_str("MOVE"), caps.has_str("UIDPLUS"), caps.has_str("IDLE"));
-        debug!(r#move = c.0, uidplus = c.1, idle = c.2, "server capabilities");
+        let c = (caps.has_str("MOVE"), caps.has_str("UIDPLUS"), caps.has_str("IDLE"), caps.has_str("X-GM-EXT-1"));
+        debug!(r#move = c.0, uidplus = c.1, idle = c.2, gmail = c.3, "server capabilities");
         self.caps = Some(c);
         Ok(c)
     }
@@ -534,7 +555,7 @@ impl ImapConnection {
         if uids.is_empty() {
             return Ok(());
         }
-        let (has_move, _, _) = self.caps().await?;
+        let (has_move, ..) = self.caps().await?;
         for chunk in uids.chunks(500) {
             let set = uidset::format(chunk);
             if has_move {
@@ -554,7 +575,7 @@ impl ImapConnection {
         if uids.is_empty() {
             return Ok(());
         }
-        let (_, uidplus, _) = self.caps().await?;
+        let (_, uidplus, ..) = self.caps().await?;
         let set = uidset::format(uids);
         // Through `ask`: after a refused mark, the expunge below would delete nothing and say so.
         self.ask(&format!("UID STORE {set} +FLAGS.SILENT (\\Deleted)"), |_| {}).await?;
@@ -588,10 +609,18 @@ fn uid_and_flags(line: &async_imap::imap_proto::Response<'_>) -> Option<(u32, Fl
         AttributeValue::Uid(uid) => Some(*uid),
         _ => None,
     })?;
-    let flags = attributes.iter().find_map(|a| match a {
+    let mut flags = attributes.iter().find_map(|a| match a {
         AttributeValue::Flags(flags) => Some(Flags::from_imap(flags.iter().map(|f| f.as_ref()))),
         _ => None,
     })?;
+    // Gmail's labels (asked for only there): a label with a tag's name is that tag.
+    for a in attributes {
+        if let AttributeValue::GmailLabels(labels) = a {
+            for label in labels {
+                flags = flags.with_tag_named(label);
+            }
+        }
+    }
     Some((uid, flags))
 }
 
@@ -601,6 +630,8 @@ struct HeaderPart {
     uid: u32,
     size: Option<u32>,
     flags: Option<Flags>,
+    /// Colour tags from Gmail's labels (asked for only there).
+    labels: Option<Flags>,
     arrived: Option<i64>,
     head: Option<Vec<u8>>,
 }
@@ -609,13 +640,16 @@ impl HeaderPart {
     fn of(line: &async_imap::imap_proto::Response<'_>) -> Option<Self> {
         use async_imap::imap_proto::{AttributeValue, MessageSection, Response, SectionPath};
         let Response::Fetch(_, attributes) = line else { return None };
-        let mut part = HeaderPart { uid: 0, size: None, flags: None, arrived: None, head: None };
+        let mut part = HeaderPart { uid: 0, size: None, flags: None, labels: None, arrived: None, head: None };
         let mut uid = None;
         for a in attributes {
             match a {
                 AttributeValue::Uid(u) => uid = Some(*u),
                 AttributeValue::Rfc822Size(s) => part.size = Some(*s),
                 AttributeValue::Flags(f) => part.flags = Some(Flags::from_imap(f.iter().map(|f| f.as_ref()))),
+                AttributeValue::GmailLabels(l) => {
+                    part.labels = Some(l.iter().fold(Flags::default(), |f, label| f.with_tag_named(label)))
+                }
                 AttributeValue::InternalDate(d) => {
                     part.arrived = chrono::DateTime::parse_from_str(d, INTERNAL_DATE).ok().map(|d| d.timestamp())
                 }
@@ -635,6 +669,7 @@ impl HeaderPart {
     fn add(&mut self, more: HeaderPart) {
         self.size = self.size.or(more.size);
         self.flags = more.flags.or(self.flags);
+        self.labels = more.labels.or(self.labels);
         self.arrived = self.arrived.or(more.arrived);
         self.head = self.head.take().or(more.head);
     }
@@ -653,7 +688,11 @@ impl HeaderPart {
             from: parsed.from,
             to: parsed.to,
             date: parsed.date.or(self.arrived).unwrap_or(0),
-            flags: self.flags.unwrap_or_default(),
+            flags: {
+                let mut flags = self.flags.unwrap_or_default();
+                flags.tags |= self.labels.map_or(0, |l| l.tags);
+                flags
+            },
             size: self.size.unwrap_or(0),
             message_id_header: parsed.message_id,
             has_attachments: parsed.has_attachments,
