@@ -42,6 +42,8 @@ sudo apt-get install libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb
 
 `cargo deny check` (rules in `deny.toml`, workflow `.github/workflows/deny.yml`) fails on a known security hole, a licence that is not on the list, or a crate from outside crates.io. It runs when a `Cargo.toml` or `Cargo.lock` changes, on main, and every day. Add a crate only when it saves real work, and say why in the PR.
 
+Every version lives once, in `[workspace.dependencies]` of the root `Cargo.toml`. A crate writes `name.workspace = true`, or `name = { workspace = true, features = [...] }` when it needs more features. A `crates/repo-rules` test fails on any version written in a crate's own `Cargo.toml`.
+
 ### Database migrations
 
 A migration that has shipped never changes, because people's databases already ran it. `crates/storage/shipped-migrations.txt` holds a fingerprint of each one, and a test compares them. When you add a migration, the test fails and prints the line to add. When it says a migration changed, put the old text back and add a new migration instead.
@@ -67,3 +69,15 @@ Where code goes when a file gets big:
 | Parts of a big module | `foo.rs` plus `foo/<part>.rs`. Never `mod.rs` |
 
 A split moves code and changes nothing else, so the review only has to check that nothing changed.
+
+## Lints
+
+The root `Cargo.toml` sets the lints for every crate (`[workspace.lints]`, thresholds in `clippy.toml`), and CI fails on any warning:
+
+- No `unwrap()` outside tests. A lock uses `.lock().unwrap_or_else(PoisonError::into_inner)`; `expect("why this cannot fail")` is only for a real invariant.
+- No `dbg!`, `todo!` or `unimplemented!`, and no `mod.rs`.
+- To switch a lint off, write `#[expect(lint, reason = "...")]`, never `#[allow]`. It warns once it is not needed any more.
+- `unsafe` only for Windows calls, in a module that says `#![expect(unsafe_code, reason = "...")]`, and every block has a `// SAFETY:` comment.
+- A function stays under 150 lines. A long GPUI builder gets `#[expect(clippy::too_many_lines, reason = "...")]` until it is split.
+- Output goes through `tracing`; only the command-line tools print.
+- A test module behind `#[cfg(all(test, windows))]` counts as real code for clippy: write `#[cfg(test)]` and `#[cfg(windows)]` as two lines.

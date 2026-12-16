@@ -1,5 +1,7 @@
 //! WebView2, through the `wry` crate.
 
+#![expect(unsafe_code, reason = "Win32 and WebView2 calls; each block says why it is safe")]
+
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -183,6 +185,11 @@ impl WebPane for SystemPane {
                 tracing::warn!(error = %e, "could not set the zoom of the web view");
             }
         }
+    }
+
+    fn print(&mut self) -> Result<(), String> {
+        // Runs from the app (ExecuteScript), not from the page: page scripts stay off.
+        self.view.print().map_err(|e| e.to_string())
     }
 }
 

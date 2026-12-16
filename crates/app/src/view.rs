@@ -58,6 +58,9 @@ mod invite;
 mod keys;
 mod mail_file;
 mod message_row;
+mod notice_buttons;
+mod office;
+mod open_view;
 mod outbox;
 mod pdf_big;
 mod pdf_preview;
@@ -65,7 +68,9 @@ use pdf_preview::PdfView;
 #[cfg(test)]
 use pdf_preview::{PDF_PAGE_W, PDF_THUMB_W, PdfShown};
 mod picture_check;
+mod print;
 mod quick_filter;
+mod read_aloud;
 mod reader;
 mod save_as;
 pub use reader::{quit_from_anywhere, set_main_window};
@@ -85,12 +90,16 @@ mod safe_link;
 mod saved_searches;
 mod screens;
 mod search;
+mod search_bar;
+mod search_panel;
+mod search_suggest;
 mod settings_host;
 mod sidebar;
 mod snooze;
 mod subject_line;
 mod tags;
 mod taskbar;
+mod top_bar;
 mod undo_send;
 mod unsubscribe;
 mod web;
@@ -101,17 +110,19 @@ mod zoom;
 use body::BodyLayouts;
 use drag::DragGhost;
 pub use drag::DraggedMessage;
-pub(crate) use format::human_size;
-use format::{format_date, format_date_long, image_format, initials, is_pdf};
+use format::{format_date, format_date_long, image_format, is_pdf};
+pub(crate) use format::{human_size, initials};
 pub use frame::ResizeHandle;
 pub use frame::window_title;
 use frame::{STATUS_BAR_H, hint_button, resize_handle};
 use menu::{ContextMenu, MenuAbout, MenuItem};
-use screens::screen_tab;
+use open_view::Open;
 
 pub use away::Locked;
 use message_row::{message_row, one_line, shown_subject};
+pub use read_aloud::{let_go_of_voice, stop_reading};
 pub use taskbar::show_unread_on_taskbar;
+pub use top_bar::OWN_TITLE_BAR;
 pub use web::WebMaker;
 
 actions!(
@@ -227,7 +238,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("/", FocusSearch, letters),
         KeyBinding::new("escape", ClearSearch, Some("SearchBox")),
         KeyBinding::new("enter", SearchToList, Some("SearchBox")),
-        KeyBinding::new("down", SearchToList, Some("SearchBox")),
+        KeyBinding::new("down", search_suggest::SuggestDown, Some("SearchBox")),
+        KeyBinding::new("up", search_suggest::SuggestUp, Some("SearchBox")),
         KeyBinding::new("ctrl-1", ShowMail, ctx),
         KeyBinding::new("ctrl-2", ShowCalendar, ctx),
         KeyBinding::new("ctrl-3", ShowContacts, ctx),
@@ -266,10 +278,8 @@ pub struct MailView {
     folder_list_save: sidebar::FolderListSave,
     list_scroll: UniformListScrollHandle,
     focus: FocusHandle,
-    form: Option<Entity<AccountForm>>,
-    _form_sub: Option<Subscription>,
-    compose: Option<Entity<ComposeView>>,
-    _compose_sub: Option<Subscription>,
+    form: Option<Open<AccountForm>>,
+    compose: Option<Open<ComposeView>>,
     /// Messages written in windows of their own.
     popped: Vec<compose_window::Popped>,
     move_menu: bool,
@@ -300,6 +310,8 @@ pub struct MailView {
     outbox: Vec<rustle_domain::OutboxItem>,
     /// The reading pane shows the outbox.
     show_outbox: bool,
+    /// Rustle draws the title bar and the window buttons itself (Windows).
+    own_title_bar: bool,
     undo_send: Option<undo_send::UndoSend>,
     confirm_outbox_delete: Option<rustle_domain::OutboxId>,
     /// Text marked with the mouse in the open message.
@@ -326,6 +338,8 @@ pub struct MailView {
     web_pictures: Vec<String>,
     /// PDF previews of the open message, by attachment index.
     pdfs: HashMap<(MessageId, usize), PdfView>,
+    /// Previews of Word and Excel attachments of the open message.
+    office: HashMap<(MessageId, usize), office::OfficeView>,
     /// The PDF page that is shown big, over the window.
     pdf_big: Option<pdf_big::PdfBig>,
     /// Holds the keyboard while a PDF page is shown big.
@@ -345,6 +359,7 @@ pub struct MailView {
     pub(crate) has_quit: bool,
     /// Searches kept in the folder list.
     saved_searches: Vec<rustle_storage::SavedSearch>,
+    search_panel: search_panel::SearchPanel,
     /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
     search_round: u64,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
@@ -356,15 +371,12 @@ pub struct MailView {
     _calendar_sub: Subscription,
     _calendar_mode_sub: Subscription,
     /// The dialog to subscribe to a web calendar.
-    web_form: Option<Entity<crate::web_calendar_form::WebCalendarForm>>,
-    _web_form_sub: Option<Subscription>,
+    web_form: Option<Open<crate::web_calendar_form::WebCalendarForm>>,
     _web_request_sub: Subscription,
-    event_form: Option<Entity<EventForm>>,
-    _event_form_sub: Option<Subscription>,
+    event_form: Option<Open<EventForm>>,
     pub settings: Settings,
     settings_file: SettingsFile,
-    settings_view: Option<Entity<SettingsView>>,
-    _settings_sub: Option<Subscription>,
+    settings_view: Option<Open<SettingsView>>,
     /// Redraws when Windows switches between light and dark mode.
     _appearance_sub: Option<Subscription>,
     /// The right-click menu that is open.
@@ -375,7 +387,7 @@ pub struct MailView {
     keys_open: bool,
     /// How big the open mail is drawn (Ctrl and + / -).
     zoom: zoom::MailZoom,
-    folder_dialog: Option<Entity<FolderDialog>>,
+    folder_dialog: Option<Open<FolderDialog>>,
     /// A web link held back by the safe-links check, waiting for the user's choice.
     link_warning: Option<safe_link::LinkWarning>,
     /// Tests: web links land here instead of in the browser.
@@ -383,16 +395,16 @@ pub struct MailView {
     opened_links: Option<Vec<String>>,
     /// The Unsubscribe card: for which mail, and how.
     unsubscribe_ask: Option<(MessageId, unsubscribe::Way)>,
-    _folder_dialog_sub: Option<Subscription>,
-    rules_dialog: Option<(Entity<crate::rules_dialog::RulesDialog>, Subscription)>,
+    rules_dialog: Option<Open<crate::rules_dialog::RulesDialog>>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
     /// Lock when away (main window only).
     away: away::AwayWatch,
-    password_dialog: Option<Entity<PasswordDialog>>,
-    _password_dialog_sub: Option<Subscription>,
+    password_dialog: Option<Open<PasswordDialog>>,
     /// The newest mail of each "new mail" notice still worth a click, by the notice's tag.
     noticed: HashMap<String, rustle_domain::NewMail>,
+    /// Every mail a new-mail notice is about, for its buttons.
+    notice_mail: HashMap<String, (u64, Vec<MessageId>)>,
     /// The unread count the window title shows now.
     title_unread: Option<u32>,
     /// Calendar reminders: planned, on screen, snoozed and dismissed.
@@ -437,6 +449,7 @@ impl MailView {
         Self::build(store, engine, logs, layout_file, None, cx)
     }
 
+    #[expect(clippy::too_many_lines, reason = "sets up every part of the window once; split when it next grows")]
     fn build(
         store: Store,
         engine: EngineLink,
@@ -451,7 +464,7 @@ impl MailView {
             Self::follow_main_lock(cx);
         }
         let layout = layout_file.0.as_deref().map(Layout::load).unwrap_or_default();
-        let search = cx.new(|cx| TextInput::new("Search all mail   Ctrl E", 0, cx).named("Search all mail"));
+        let search = cx.new(|cx| TextInput::new("Search all mail", 0, cx).named("Search all mail"));
         let (quick_text, quick_sub) = quick_filter::text_box(cx);
         let search_sub = cx.subscribe(&search, |this: &mut Self, input, _: &Changed, cx| {
             let query = input.read(cx).text().to_string();
@@ -508,9 +521,7 @@ impl MailView {
             list_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             form: None,
-            _form_sub: None,
             compose: None,
-            _compose_sub: None,
             popped: Vec::new(),
             move_menu: false,
             action_shape: actions::Shape::default(),
@@ -527,6 +538,7 @@ impl MailView {
             confirm_draft_delete: None,
             outbox: store.outbox_list().unwrap_or_default(),
             show_outbox: false,
+            own_title_bar: top_bar::OWN_TITLE_BAR,
             undo_send: None,
             confirm_outbox_delete: None,
             text_sel: None,
@@ -542,9 +554,11 @@ impl MailView {
             forward_checks: HashMap::new(),
             web_pictures: Vec::new(),
             pdfs: HashMap::new(),
+            office: HashMap::new(),
             pdf_big: None,
             pdf_big_focus: cx.focus_handle(),
             saved_searches: Self::load_saved_searches(&store),
+            search_panel: search_panel::SearchPanel { empty: true, ..Default::default() },
             search,
             _search_sub: search_sub,
             quick_text,
@@ -563,14 +577,11 @@ impl MailView {
             _calendar_sub: calendar_sub,
             _calendar_mode_sub: calendar_mode_sub,
             web_form: None,
-            _web_form_sub: None,
             _web_request_sub: web_request_sub,
             event_form: None,
-            _event_form_sub: None,
             settings: Settings::default(),
             settings_file: SettingsFile::default(),
             settings_view: None,
-            _settings_sub: None,
             _appearance_sub: None,
             menu: None,
             notices_open: false,
@@ -581,13 +592,12 @@ impl MailView {
             #[cfg(test)]
             opened_links: Some(Vec::new()),
             unsubscribe_ask: None,
-            _folder_dialog_sub: None,
             rules_dialog: None,
             security: None,
             away: Default::default(),
             password_dialog: None,
-            _password_dialog_sub: None,
             noticed: HashMap::new(),
+            notice_mail: HashMap::new(),
             title_unread: None,
             reminders: Self::stored_reminders(&store),
             reminder_checks: 0,
@@ -711,6 +721,7 @@ impl Focusable for MailView {
 }
 
 impl Render for MailView {
+    #[expect(clippy::too_many_lines, reason = "one GPUI builder; split when it next grows")]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_pdf_big();
         self.state.settle_delete_question();
@@ -736,6 +747,7 @@ impl Render for MailView {
         self.sync_pictures(cx);
         self.sync_web(window, cx);
         self.sync_pdfs(cx);
+        self.sync_office(cx);
         self.fitted = self.layout.fit(f32::from(window.viewport_size().width));
         let base = px(self.settings.text_size.base_px());
         if window.rem_size() != base {
@@ -837,6 +849,13 @@ impl Render for MailView {
             .children(self.render_undo_send(cx))
             .child(self.render_status_bar(cx));
 
+        let pdf_big = self.render_pdf_big(f32::from(window.viewport_size().width), cx);
+        let link_warning = self.render_link_warning(cx);
+        let delete_question = self.render_delete_question(cx);
+        let unsubscribe = self.render_unsubscribe_card(cx);
+        let covered = self.dims_window(
+            pdf_big.is_some() || link_warning.is_some() || delete_question.is_some() || unsubscribe.is_some(),
+        );
         div()
             .relative()
             .size_full()
@@ -849,87 +868,93 @@ impl Render for MailView {
                     this.open_mail_files(paths.paths().to_vec(), cx);
                 }
             }))
-            .children(self.render_pdf_big(f32::from(window.viewport_size().width), cx))
+            .child(self.overlay_layer().children(pdf_big))
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
-            .children(self.render_rules_dialog())
-            .when(self.keys_open, |d| d.child(self.render_key_list(cx)))
-            .when_some(self.folder_dialog.clone(), |d, dialog| {
-                d.child(
-                    div()
-                        .id("folder-dialog-overlay")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_4()
-                        .bg(gpui::hsla(0., 0., 0., 0.55))
-                        .child(dialog),
-                )
-            })
-            .when_some(self.password_dialog.clone(), |d, dialog| {
-                d.child(
-                    div()
-                        .id("password-dialog-overlay")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_4()
-                        .bg(gpui::hsla(0., 0., 0., 0.55))
-                        .child(dialog),
-                )
-            })
-            .when_some(self.settings_view.clone(), |d, view| {
-                d.child(
-                    div()
-                        .id("settings-overlay")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_4()
-                        .bg(gpui::hsla(0., 0., 0., 0.55))
-                        .child(view),
-                )
-            })
-            .when_some(self.web_form.clone(), |d, form| d.child(web_calendars::overlay(form)))
-            .when_some(self.event_form.clone(), |d, form| {
-                d.child(
-                    div()
-                        .id("event-form-overlay")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(gpui::hsla(0., 0., 0., 0.55))
-                        .child(form),
-                )
-            })
-            .when_some(self.form.clone(), |d, form| {
-                d.child(
-                    div()
-                        .id("form-overlay")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(gpui::hsla(0., 0., 0., 0.55))
-                        .child(form),
-                )
-            })
-            .children(self.render_link_warning(cx))
-            .children(self.render_delete_question(cx))
-            .children(self.render_unsubscribe_card(cx))
+            .when(self.search_panel_shown() || self.suggestions_shown(), |d| d.child(self.render_search_backdrop(cx)))
+            .child(
+                self.overlay_layer()
+                    .children(self.render_rules_dialog())
+                    .when(self.keys_open, |d| d.child(self.render_key_list(cx)))
+                    .when_some(self.folder_dialog.as_deref().cloned(), |d, dialog| {
+                        d.child(
+                            div()
+                                .id("folder-dialog-overlay")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .p_4()
+                                .bg(gpui::hsla(0., 0., 0., 0.55))
+                                .child(dialog),
+                        )
+                    })
+                    .when_some(self.password_dialog.as_deref().cloned(), |d, dialog| {
+                        d.child(
+                            div()
+                                .id("password-dialog-overlay")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .p_4()
+                                .bg(gpui::hsla(0., 0., 0., 0.55))
+                                .child(dialog),
+                        )
+                    })
+                    .when_some(self.settings_view.as_deref().cloned(), |d, view| {
+                        d.child(
+                            div()
+                                .id("settings-overlay")
+                                .debug_selector(|| "settings-overlay".into())
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .p_4()
+                                .bg(gpui::hsla(0., 0., 0., 0.55))
+                                .child(view),
+                        )
+                    })
+                    .when_some(self.web_form.as_deref().cloned(), |d, form| d.child(web_calendars::overlay(form)))
+                    .when_some(self.event_form.as_deref().cloned(), |d, form| {
+                        d.child(
+                            div()
+                                .id("event-form-overlay")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(gpui::hsla(0., 0., 0., 0.55))
+                                .child(form),
+                        )
+                    })
+                    .when_some(self.form.as_deref().cloned(), |d, form| {
+                        d.child(
+                            div()
+                                .id("form-overlay")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(gpui::hsla(0., 0., 0., 0.55))
+                                .child(form),
+                        )
+                    })
+                    .children(link_warning)
+                    .children(delete_question)
+                    .children(unsubscribe),
+            )
+            .when(self.own_title_bar, |d| d.child(self.render_window_buttons(covered, window)))
             .into_any_element()
     }
 }

@@ -6,6 +6,8 @@
 //! cargo test -p rustle-protocol --test radicale -- --ignored
 //! ```
 
+#![expect(clippy::unwrap_used, reason = "test helpers: a panic is the failure message")]
+
 use rustle_accounts::Credentials;
 use rustle_protocol::caldav::DavClient;
 

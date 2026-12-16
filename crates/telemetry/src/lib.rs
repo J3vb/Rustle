@@ -322,6 +322,7 @@ fn filter_spec(wanted: Option<&str>) -> String {
 }
 
 /// Install the global subscriber. Call once at startup.
+#[expect(clippy::print_stderr, reason = "when logging cannot start, stderr is the only place left to say so")]
 pub fn init(opts: TelemetryOptions) -> Telemetry {
     let buffer = LogBuffer::new(opts.buffer_capacity);
 

@@ -34,7 +34,19 @@ pub enum Icon {
     Clock,
     More,
     Columns,
+    Sync,
+    Activity,
+    WinMinimize,
+    WinMaximize,
+    WinRestore,
+    WinClose,
     Clip,
+    Speaker,
+    Printer,
+    Search,
+    Book,
+    Group,
+    Globe,
 }
 
 macro_rules! drawing {
@@ -118,9 +130,45 @@ impl Icon {
             Icon::Columns => {
                 drawing!("1.8", r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 4v16"/>"#)
             }
+            Icon::Sync => drawing!(
+                "1.7",
+                r#"<path d="M20 12a8 8 0 0 1-14 5.3M4 12a8 8 0 0 1 14-5.3"/><path d="M18.5 3v4h-4M5.5 21v-4h4"/>"#
+            ),
+            Icon::Activity => drawing!("1.7", r#"<path d="M2.5 12h4.5l3-7 4.5 14 3-7h4"/>"#),
+            // The window buttons: thin lines like the ones Windows draws itself.
+            Icon::WinMinimize => drawing!("1.6", r#"<path d="M4 12h16"/>"#),
+            Icon::WinMaximize => drawing!("1.6", r#"<rect x="4" y="4" width="16" height="16" rx="1"/>"#),
+            Icon::WinRestore => {
+                drawing!(
+                    "1.6",
+                    r#"<rect x="4" y="8" width="12" height="12" rx="1"/><path d="M8 8V5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-3"/>"#
+                )
+            }
+            Icon::WinClose => drawing!("1.6", r#"<path d="M4.5 4.5l15 15M19.5 4.5l-15 15"/>"#),
             Icon::Clip => drawing!(
                 "1.8",
                 r#"<path d="M21.4 11.1l-9.2 9.1a6 6 0 0 1-8.5-8.5l9.2-9.1a4 4 0 0 1 5.7 5.6l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/>"#
+            ),
+            Icon::Speaker => drawing!(
+                "1.7",
+                r#"<path d="M4 9.5h3.5L12 5v14l-4.5-4.5H4z"/><path d="M15.5 9a4 4 0 0 1 0 6"/><path d="M18 6.5a7.5 7.5 0 0 1 0 11"/>"#
+            ),
+            Icon::Printer => drawing!(
+                "1.7",
+                r#"<path d="M7 9V3.5h10V9"/><rect x="3.5" y="9" width="17" height="8" rx="1.5"/><path d="M7 14h10v6.5H7z"/>"#
+            ),
+            Icon::Search => drawing!("1.8", r#"<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5l5 5"/>"#),
+            Icon::Book => drawing!(
+                "1.7",
+                r#"<path d="M5 4h12.5a1.5 1.5 0 0 1 1.5 1.5V20H6.5A1.5 1.5 0 0 1 5 18.5z"/><path d="M5 18.5A1.5 1.5 0 0 1 6.5 17H19"/>"#
+            ),
+            Icon::Group => drawing!(
+                "1.7",
+                r#"<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.7-3.6 3.3-5.4 6.5-5.4s5.8 1.8 6.5 5.4"/><path d="M15.5 4.8a3.5 3.5 0 0 1 0 6.4M18 14.9c1.8.6 3 2.3 3.5 5.1"/>"#
+            ),
+            Icon::Globe => drawing!(
+                "1.7",
+                r#"<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.3 2.3 3.4 5.2 3.4 8.5s-1.1 6.2-3.4 8.5M12 3.5C9.7 5.8 8.6 8.7 8.6 12s1.1 6.2 3.4 8.5"/>"#
             ),
         }
     }
@@ -169,7 +217,7 @@ pub fn chevron(open: bool, color: Hsla) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 26] = [
+    const ALL: [Icon; 38] = [
         Icon::Chevron,
         Icon::Envelope,
         Icon::Inbox,
@@ -195,7 +243,19 @@ mod tests {
         Icon::Clock,
         Icon::More,
         Icon::Columns,
+        Icon::Sync,
+        Icon::Activity,
+        Icon::WinMinimize,
+        Icon::WinMaximize,
+        Icon::WinRestore,
+        Icon::WinClose,
         Icon::Clip,
+        Icon::Speaker,
+        Icon::Printer,
+        Icon::Search,
+        Icon::Book,
+        Icon::Group,
+        Icon::Globe,
     ];
 
     #[test]

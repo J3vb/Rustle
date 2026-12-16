@@ -1,5 +1,5 @@
 //! The quick filter above the list and the order of the list. Both change only the
-//! folder view, not search results. They stay when another folder opens (the bar
+//! folder view and "All inboxes", not search results. They stay when another folder opens (the bar
 //! shows them), until the user clears them.
 
 use rustle_domain::{FolderId, MessageSummary};
@@ -62,9 +62,12 @@ impl MailState {
     /// Put loaded rows in the list's order, the same as the store's `ORDER BY`.
     pub(super) fn sort_rows(&self, rows: &mut [MessageSummary]) {
         // ASCII only, like SQLite's lower(), so this matches a fresh load.
-        // Search results and "All inboxes" come newest first, whatever the folder view's order.
-        let plain = self.search.is_some() || self.all_inboxes;
-        let order = if plain { ListOrder::default() } else { self.list_order };
+        // Best match first: the store's order is the only one there is.
+        if self.search.is_some() && self.search_order() == rustle_storage::SearchOrder::BestMatch {
+            return;
+        }
+        // Search results come newest first, whatever the folder view's order.
+        let order = if self.search.is_some() { ListOrder::default() } else { self.list_order };
         let sender = |m: &MessageSummary| {
             m.from
                 .as_ref()
@@ -99,14 +102,18 @@ impl MailState {
         });
     }
 
-    /// One page of the open folder, filtered and in the list's order.
-    pub(super) fn load_folder(&self, folder: FolderId, ask: u32) -> Vec<MessageSummary> {
-        let mut found =
-            self.store.list_messages_filtered(folder, &self.quick, self.list_order, ask, 0).unwrap_or_else(|e| {
-                error!(error = %e, "could not load messages");
-                Vec::new()
-            });
-        self.keep_open_mail(folder, ask, &mut found);
+    /// One page of the open folder, or of every Inbox for "All inboxes", filtered and
+    /// in the list's order.
+    pub(super) fn load_folders(&self, folders: &[FolderId], ask: u32) -> Vec<MessageSummary> {
+        let found = match folders {
+            [folder] => self.store.list_messages_filtered(*folder, &self.quick, self.list_order, ask, 0),
+            _ => self.store.list_messages_in(folders, &self.quick, self.list_order, ask),
+        };
+        let mut found = found.unwrap_or_else(|e| {
+            error!(error = %e, folders = folders.len(), "could not load messages");
+            Vec::new()
+        });
+        self.keep_open_mail(folders, ask, &mut found);
         found
     }
 
@@ -114,7 +121,7 @@ impl MailState {
     /// open it is not unread any more. When its new place lies past the loaded page it
     /// would leave the list and the reading pane would go empty. It stays instead, as
     /// the last row of the page, until more is loaded.
-    fn keep_open_mail(&self, folder: FolderId, ask: u32, found: &mut [MessageSummary]) {
+    fn keep_open_mail(&self, folders: &[FolderId], ask: u32, found: &mut [MessageSummary]) {
         let page = ask.saturating_sub(1) as usize;
         let moves = matches!(self.list_order.by, SortBy::Flag | SortBy::Read) && self.quick.is_empty();
         let Some(open) = self.selected().map(|m| m.id).filter(|_| moves && page > 0) else { return };
@@ -124,7 +131,7 @@ impl MailState {
         }
         let hidden = self.store.snoozed().is_ok_and(|all| all.iter().any(|(m, _)| m.id == open));
         if let Ok(Some(mail)) = self.store.message_summary(open)
-            && mail.folder_id == folder
+            && folders.contains(&mail.folder_id)
             && !hidden
         {
             debug!("the open mail moved past the loaded page: kept as its last row");

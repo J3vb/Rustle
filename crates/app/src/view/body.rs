@@ -152,6 +152,7 @@ impl MailView {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one GPUI builder; split when it next grows")]
     pub(super) fn render_body_text(
         &self,
         id: MessageId,
@@ -222,6 +223,11 @@ impl MailView {
             col = col.child(chips);
             for att in body.attachments.iter().filter(|a| is_pdf(a)) {
                 if let Some(preview) = self.render_pdf_preview(id, att, cx) {
+                    col = col.child(preview);
+                }
+            }
+            for att in body.attachments.iter().filter(|a| office::is_office(a)) {
+                if let Some(preview) = self.render_office_preview(id, att, cx) {
                     col = col.child(preview);
                 }
             }

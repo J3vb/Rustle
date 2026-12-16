@@ -10,7 +10,7 @@ fn settings_with_autostart(
     let (view, _rec, cx) = open_with(cx, store_with_mail());
     open_settings_dialog(&view, cx);
     view.update(cx, |v, cx| {
-        let settings = v.settings_view.clone().unwrap();
+        let settings = v.settings_view.as_deref().cloned().unwrap();
         settings.update(cx, |s, cx| {
             s.autostart = Some(on);
             s.autostart_switch = switch;

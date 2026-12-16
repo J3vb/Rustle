@@ -1,5 +1,7 @@
 //! Contact sync against the in-memory fake server.
 
+#![expect(clippy::unwrap_used, reason = "test helpers: a panic is the failure message")]
+
 use std::sync::Arc;
 
 use rustle_accounts::{MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials, preset};

@@ -3,7 +3,7 @@
 //! Microsoft Graph for Outlook. Synced at most every half hour.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use async_trait::async_trait;
 use rustle_accounts::CredentialSource;
@@ -77,14 +77,14 @@ impl ContactSession for CardDavSession {
                 out.push((card.url, card.etag));
             }
         }
-        *self.books.lock().unwrap() = books;
+        *self.books.lock().unwrap_or_else(PoisonError::into_inner) = books;
         Ok(out)
     }
 
     async fn fetch_contacts(&self, sources: &[String]) -> Result<Vec<RemoteContact>, EngineError> {
         let mut by_book: HashMap<String, Vec<String>> = HashMap::new();
         {
-            let books = self.books.lock().unwrap();
+            let books = self.books.lock().unwrap_or_else(PoisonError::into_inner);
             for s in sources {
                 if let Some(book) = books.get(s) {
                     by_book.entry(book.clone()).or_default().push(s.clone());
@@ -143,12 +143,13 @@ impl ContactSession for ListedContacts {
     async fn contact_versions(&self, _home: &str) -> Result<Vec<(String, String)>, EngineError> {
         let all = (self.list)().await?;
         let versions = all.iter().map(|c| (c.source.clone(), c.etag.clone())).collect();
-        *self.cache.lock().unwrap() = all.into_iter().map(|c| (c.source.clone(), c)).collect();
+        *self.cache.lock().unwrap_or_else(PoisonError::into_inner) =
+            all.into_iter().map(|c| (c.source.clone(), c)).collect();
         Ok(versions)
     }
 
     async fn fetch_contacts(&self, sources: &[String]) -> Result<Vec<RemoteContact>, EngineError> {
-        let cache = self.cache.lock().unwrap();
+        let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(sources.iter().filter_map(|s| cache.get(s).cloned()).collect())
     }
 }

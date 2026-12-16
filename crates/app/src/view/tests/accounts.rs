@@ -31,7 +31,7 @@ fn the_name_of_an_account_can_be_changed(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail());
     open_account_dialog(cx);
     assert!(cx.debug_bounds("form-servers").is_none(), "a provider's servers are not shown to change");
-    let form = view.read_with(cx, |v, _| v.form.clone()).expect("dialog open");
+    let form = view.read_with(cx, |v, _| v.form.as_deref().cloned()).expect("dialog open");
     form.update(cx, |f, cx| f.set_name_for_test("Jeroen V.", cx));
     let save = center(cx, "form-save-name");
     cx.simulate_click(save, Modifiers::none());
@@ -45,7 +45,7 @@ fn changed_servers_go_along_with_the_sign_in(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_own_servers());
     open_account_dialog(cx);
     assert!(cx.debug_bounds("form-servers").is_some());
-    let form = view.read_with(cx, |v, _| v.form.clone()).expect("dialog open");
+    let form = view.read_with(cx, |v, _| v.form.as_deref().cloned()).expect("dialog open");
     assert_eq!(form.read_with(cx, |f, cx| f.values(cx).imap_host), "imap.example.org", "filled in");
 
     // Unchanged: a plain sign-in.
@@ -56,7 +56,7 @@ fn changed_servers_go_along_with_the_sign_in(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     open_account_dialog(cx);
-    let form = view.read_with(cx, |v, _| v.form.clone()).expect("dialog open");
+    let form = view.read_with(cx, |v, _| v.form.as_deref().cloned()).expect("dialog open");
     form.update(cx, |f, cx| {
         f.set_password_for_test("pw", cx);
         f.set_servers_for_test("mail.example.org", "993", "mail.example.org", "465", cx);

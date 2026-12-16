@@ -1,5 +1,7 @@
 //! The Graph client against a tiny local stand-in for Microsoft Graph.
 
+#![expect(clippy::unwrap_used, reason = "test helpers: a panic is the failure message")]
+
 use std::sync::{Arc, Mutex};
 
 use chrono::{TimeZone, Utc};

@@ -150,3 +150,58 @@ fn a_second_entry_for_the_same_person_does_not_show_up_twice(cx: &mut TestAppCon
     assert_eq!(entries, 2);
     assert_eq!(emails, ["ann.j@example.net", "ann@home.example", "ann@work.example"]);
 }
+
+/// Jeroen, Dec 2026: the search box was a box inside a box, cut to "Se" with a stray orange edge.
+#[gpui::test]
+fn the_search_box_is_one_box_that_can_be_emptied(cx: &mut TestAppContext) {
+    let (view, _store, _rec, cx) = open_contacts(cx);
+    let outer = cx.debug_bounds("contacts-search").unwrap();
+    let text = cx.debug_bounds("contacts-search-text").unwrap();
+    assert!(text.size.width > outer.size.width * 0.6, "the text gets the room of the box: {text:?} in {outer:?}");
+    assert!(text.size.height <= outer.size.height, "and is not taller than it");
+    assert!(cx.debug_bounds("contacts-found").is_none());
+
+    cx.simulate_input("bob");
+    assert_eq!(contact_names(&view, cx), ["Bob Peeters"]);
+    assert!(cx.debug_bounds("contacts-found").is_some(), "how many were found shows while typing");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(contact_names(&view, cx).len(), 2, "Esc empties the search box");
+    assert_eq!(view.read_with(cx, |v, _| v.screen), Screen::Contacts, "and stays on this screen");
+
+    cx.simulate_input("ann");
+    let clear = center(cx, "contacts-search-clear");
+    cx.simulate_click(clear, Modifiers::none());
+    assert_eq!(contact_names(&view, cx).len(), 2, "the x empties it too");
+    cx.simulate_input("bob");
+    assert_eq!(contact_names(&view, cx), ["Bob Peeters"], "and the keys stay in it");
+
+    // Ctrl+E on this screen goes to this search box, with the text selected.
+    let card = center(cx, "contact-name");
+    cx.simulate_click(card, Modifiers::none());
+    cx.simulate_keystrokes("ctrl-e");
+    cx.simulate_input("ann");
+    assert_eq!(contact_names(&view, cx), ["Ann Janssens"], "typing replaced the text");
+    view.read_with(cx, |v, cx| assert_eq!(v.search.read(cx).text(), "", "the mail search is untouched"));
+}
+
+#[gpui::test]
+fn the_left_column_splits_the_address_books_when_there_is_more_than_one(cx: &mut TestAppContext) {
+    let (view, store, rec, cx) = open_contacts(cx);
+    assert!(cx.debug_bounds("contacts-show-book").is_some());
+    assert!(cx.debug_bounds("contacts-show-account-0").is_none(), "one address book: no split");
+    assert!(cx.debug_bounds("contacts-show-own").is_none());
+
+    store.save_own_contact(None, "Dirk", &["dirk@example.org".into()], 1).unwrap();
+    let account = store.list_accounts().unwrap()[0].id;
+    rec.events.try_send(Event::ContactsSynced { account, changed: true }).unwrap();
+    cx.run_until_parked();
+    let own = center(cx, "contacts-show-own");
+    cx.simulate_click(own, Modifiers::none());
+    assert_eq!(contact_names(&view, cx), ["Dirk"]);
+    let account_row = center(cx, "contacts-show-account-0");
+    cx.simulate_click(account_row, Modifiers::none());
+    assert_eq!(contact_names(&view, cx), ["Ann Janssens", "Bob Peeters"]);
+    let all_books = center(cx, "contacts-show-book");
+    cx.simulate_click(all_books, Modifiers::none());
+    assert_eq!(contact_names(&view, cx), ["Ann Janssens", "Bob Peeters", "Dirk"]);
+}

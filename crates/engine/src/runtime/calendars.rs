@@ -1,6 +1,7 @@
 //! The engine's calendar and contact work: event writes, sync rounds and web calendars.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rustle_domain::{AccountId, CalendarId};
 use tracing::{info, warn};
@@ -160,5 +161,33 @@ impl Engine {
                 let _ = self.events.send(Event::InviteAnswerNotWritten { error: e.to_string(), needs_sign_in }).await;
             }
         }
+    }
+}
+
+/// Outlook calendars have no cheap "anything changed?" mark, so each look downloads
+/// every event of 545 days. The timed sync does that at most this often; a change
+/// made in Rustle still reads the calendar at once.
+const OUTLOOK_CALENDAR_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// Should this mail sync also read the account's calendars? CalDAV servers say
+/// cheaply whether anything changed, so they are always asked.
+pub(super) fn outlook_calendar_due(outlook: bool, last: Option<Instant>, now: Instant) -> bool {
+    !outlook || last.is_none_or(|t| now.saturating_duration_since(t) >= OUTLOOK_CALENDAR_EVERY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Speed: Outlook calendars were downloaded in full (545 days) every 5 minutes.
+    #[test]
+    fn outlook_calendars_are_read_at_most_every_half_hour() {
+        let start = Instant::now();
+        let minutes = |m: u64| start + Duration::from_secs(m * 60);
+        assert!(outlook_calendar_due(true, None, start), "the first sync reads them");
+        assert!(!outlook_calendar_due(true, Some(start), minutes(5)));
+        assert!(!outlook_calendar_due(true, Some(start), minutes(29)));
+        assert!(outlook_calendar_due(true, Some(start), minutes(30)));
+        assert!(outlook_calendar_due(false, Some(start), minutes(5)), "CalDAV is cheap to ask");
     }
 }

@@ -16,6 +16,7 @@ mod columns;
 mod compose;
 mod compose_logic;
 mod contacts_edit;
+mod contacts_sources;
 mod contacts_state;
 mod contacts_view;
 mod editing;
@@ -32,6 +33,7 @@ mod link;
 mod lock;
 mod notices;
 mod notify;
+mod office;
 mod pdf;
 mod reminders;
 mod rich;
@@ -43,10 +45,12 @@ mod settings_view;
 mod sidebar;
 mod snooze;
 mod spawn;
+mod spellcheck;
 mod state;
 mod tasks_view;
 mod textarea;
 mod theme;
+mod tray;
 mod view;
 mod web_calendar_form;
 mod window_place;
@@ -59,7 +63,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use gpui::prelude::*;
-use gpui::{App, Bounds, Entity, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{AnyWindowHandle, App, Bounds, Entity, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use rustle_accounts::{
     BrowserAuthorizer, FakeAuthorizer, KeyringKeySlot, KeyringSecrets, MemorySecrets, OAuthClients, SecretKind,
     SecretStore, StoredCredentials, preset,
@@ -76,6 +80,19 @@ use crate::lock::{Security, UnlockEvent, UnlockMode, UnlockView};
 use crate::settings::SettingsFile;
 use crate::view::{Locked, MailView, Quit, key_bindings};
 use crate::window_place::WindowPlace;
+
+thread_local! {
+    /// The window a second start brings to the front: the unlock window, then the mail window.
+    static FRONT: std::cell::Cell<Option<AnyWindowHandle>> = const { std::cell::Cell::new(None) };
+}
+
+/// Bring Rustle's window to the front, also when it is minimized.
+fn show_front_window(cx: &mut App) {
+    cx.activate(true);
+    if let Some(handle) = FRONT.get() {
+        let _ = handle.update(cx, |_, window, _| tray::bring_back(window));
+    }
+}
 
 /// Started by Windows at sign-in: the first window opens minimized and does not take the focus.
 /// Cleared once the user has typed the unlock password, because then they are here.
@@ -102,6 +119,18 @@ fn main() -> Result<()> {
     tracing::info!(demo, db = %paths.db_path().display(), "starting Rustle");
 
     let slot: Arc<dyn KeySlot> = Arc::new(KeyringKeySlot);
+    // Two copies would fight over the database: a second start shows the first copy and stops.
+    let second_starts = if demo {
+        None
+    } else {
+        match rustle_winshell::single::claim(!autostart::started_in_background()) {
+            rustle_winshell::single::Claim::Second => {
+                tracing::info!("Rustle already runs: asked it to show itself");
+                return Ok(());
+            }
+            rustle_winshell::single::Claim::First { asks } => Some(asks),
+        }
+    };
     let start = if demo { Start::Ready(Box::new(demo_setup()?), None) } else { first_start(&paths, &slot)? };
     let logs = telemetry.buffer.clone();
 
@@ -120,6 +149,17 @@ fn main() -> Result<()> {
         cx.bind_keys(lock::key_bindings());
         cx.on_action(|_: &Quit, cx| view::quit_from_anywhere(cx));
         theme::add_bundled_fonts(cx);
+        if let Some(asks) = second_starts {
+            cx.spawn(async move |cx| {
+                while asks.recv().await.is_ok() {
+                    cx.update(|cx| {
+                        START_HIDDEN.store(false, Ordering::Relaxed);
+                        show_front_window(cx);
+                    });
+                }
+            })
+            .detach();
+        }
         notify::identify(cx);
 
         match start {
@@ -137,8 +177,15 @@ fn main() -> Result<()> {
             cx.activate(true);
         }
     });
+    tracing::info!("windows closed; Rustle is stopping");
+    // Windows' parts go now, while Windows still answers: at the very end of the program
+    // letting go of them can hang it (the process then never ends).
+    tray::remove();
+    spellcheck::let_go();
+    view::let_go_of_voice();
     // An engine stopped by a lock may still be finishing a send: let it.
     link::wait_for_stopping_engines();
+    tracing::info!("Rustle stopped");
     drop(telemetry);
     Ok(())
 }
@@ -224,6 +271,7 @@ fn open_unlock(
         let view = cx
             .new(|cx| UnlockView::new(mode, slot.clone(), Arc::new(KeyringSecrets), db, cx).with_note(after.not_kept));
         let handle = window.window_handle();
+        FRONT.set(Some(handle));
         let stopping = Rc::new(RefCell::new(after.stopping));
         let back = after.back;
         cx.subscribe(&view, move |view, ev: &UnlockEvent, cx| {
@@ -316,7 +364,11 @@ fn open_main(
     let paths = paths.clone();
     let reminders = back.map(|b| b.reminders);
     let place = layout_file.0.as_deref().map(Layout::load).and_then(|l| l.window);
-    cx.open_window(placed_window_options("Rustle", 1280., 800., place, cx), move |window, cx| {
+    let mut options = placed_window_options("Rustle", 1280., 800., place, cx);
+    if let Some(bar) = options.titlebar.as_mut() {
+        bar.appears_transparent = view::OWN_TITLE_BAR;
+    }
+    cx.open_window(options, move |window, cx| {
         let view = cx.new(|cx| {
             let mut view = MailView::new(store, link::EngineLink::new(engine), logs.clone(), layout_file, cx);
             view.use_settings(settings_file, cx);
@@ -331,16 +383,23 @@ fn open_main(
             view.remember_window_place(window, cx);
             view
         });
-        if start_hidden() {
+        tray::start(&view, show_front_window, cx);
+        if start_hidden() && !tray::hide(window, false, cx) {
             window.minimize_window();
         }
         window.focus(&view.read(cx).focus_handle_clone(), cx);
+        FRONT.set(Some(window.window_handle()));
         notify::open_on_click(window, &view, cx);
         view::set_main_window(&view, cx);
         view::show_unread_on_taskbar(window, &view, cx);
         // The windows that show one mail close together with the main window.
         let main = view.downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
+            let to_tray = main.upgrade().is_some_and(|view| view.read(cx).close_to_tray());
+            if to_tray && tray::hide(window, true, cx) {
+                let _ = main.update(cx, |view, _| view.save_before_closing());
+                return false;
+            }
             // Not while a web view is being made: then the window closes right after.
             main.update(cx, |view, cx| {
                 view.save_before_closing();

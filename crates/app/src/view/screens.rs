@@ -2,36 +2,10 @@
 
 use super::*;
 
-/// A small text button with its keyboard shortcut shown in mono.
-pub(super) fn screen_tab(
-    id: &'static str,
-    picture: Icon,
-    label: &'static str,
-    chosen: bool,
-) -> gpui::Stateful<gpui::Div> {
-    let color = if chosen { Theme::text() } else { Theme::muted() };
-    div()
-        .id(id)
-        .debug_selector(move || id.to_string())
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .h_full()
-        .px(px(12.))
-        .cursor_pointer()
-        .text_color(color)
-        // The chosen screen has an orange line under it.
-        .border_b_2()
-        .border_color(if chosen { Theme::accent() } else { gpui::transparent_black() })
-        .when(!chosen, |d| d.hover(|s| s.text_color(Theme::text())))
-        .child(icon(picture, 14., color))
-        .child(label)
-}
-
 impl MailView {
     pub fn open_form(&mut self, mode: Mode, cx: &mut Context<Self>) {
         let form = cx.new(|cx| AccountForm::new(mode, cx));
-        self._form_sub = Some(cx.subscribe(&form, |this: &mut Self, _, ev: &FormEvent, cx| match ev {
+        let events = cx.subscribe(&form, |this: &mut Self, _, ev: &FormEvent, cx| match ev {
             FormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
             FormEvent::SaveSignature { account, text } => this.save_signature(*account, text, cx),
             FormEvent::SaveAliases { account, aliases } => this.save_aliases(*account, aliases, cx),
@@ -46,15 +20,14 @@ impl MailView {
                 }
             }
             FormEvent::Close => this.close_form(cx),
-        }));
+        });
         self.pending_focus = Some(form.read(cx).first_field(cx));
-        self.form = Some(form);
+        self.form = Some(Open::new(form, events));
         cx.notify();
     }
 
     pub(super) fn close_form(&mut self, cx: &mut Context<Self>) {
         self.form = None;
-        self._form_sub = None;
         self.pending_focus = Some(self.focus.clone());
         cx.notify();
     }
@@ -68,6 +41,8 @@ impl MailView {
         }
         self.screen = screen;
         self.move_menu = false;
+        self.search_panel.open = false;
+        self.search_panel.suggest_open = false;
         self.pending_focus = Some(self.screen_focus(cx));
         cx.notify();
     }
@@ -105,7 +80,7 @@ impl MailView {
 
     pub(super) fn form_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
         use rustle_engine::Event;
-        let Some(form) = self.form.clone() else { return };
+        let Some(form) = self.form.as_deref().cloned() else { return };
         match event {
             Event::AccountAdded { .. } | Event::SignedIn { .. } | Event::AccountRemoved { .. } => self.close_form(cx),
             Event::AccountSetupFailed { error, .. } => form.update(cx, |f, cx| f.set_failure(error.clone(), cx)),

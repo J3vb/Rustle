@@ -78,25 +78,63 @@ impl MailState {
             .map(|t| t.account.id)
     }
 
-    /// The name of the account a folder belongs to, as the folder list shows it. When
-    /// another account has the same name (it is the sender name), the mail address tells them apart.
+    /// The short name of the account a folder belongs to, as All inboxes shows it.
     #[cfg(test)]
     pub(super) fn account_name_of(&self, folder: FolderId) -> Option<String> {
         self.account_labels().remove(&folder)
     }
 
     /// The account name of every folder, worked out once (the list asks for each row).
+    /// It must be short (the row has little room) and tell the accounts apart: the
+    /// account's name; when another account has the same name (it is the sender name,
+    /// often the same person) the mail provider ("Gmail", "Telenet"); when that is the
+    /// same too, the part of the address before the @.
     pub(super) fn account_labels(&self) -> HashMap<FolderId, String> {
-        let mut labels = HashMap::new();
-        for tree in &self.accounts {
-            let name = &tree.account.config.display_name;
-            let same = |other: &str| other.trim().to_lowercase() == name.trim().to_lowercase();
-            let shared =
-                self.accounts.iter().any(|t| t.account.id != tree.account.id && same(&t.account.config.display_name));
-            let label = if shared || name.trim().is_empty() { tree.account.config.email.trim() } else { name.trim() };
-            labels.extend(tree.folders.iter().map(|f| (f.id, label.to_string())));
+        let names: Vec<(AccountId, String, String)> = self
+            .accounts
+            .iter()
+            .map(|t| {
+                let email = t.account.config.email.trim();
+                (t.account.id, t.account.config.display_name.trim().to_string(), provider_word(email))
+            })
+            .collect();
+        let mut picked: Vec<(AccountId, String)> = Vec::new();
+        for (id, name, provider) in &names {
+            let email = self.accounts.iter().find(|t| t.account.id == *id).map(|t| t.account.config.email.trim());
+            let email = email.unwrap_or_default();
+            let others = || names.iter().filter(|(other, ..)| other != id);
+            let clash =
+                |word: &str| others().any(|(_, n, p)| n.eq_ignore_ascii_case(word) || p.eq_ignore_ascii_case(word));
+            let label = if !name.is_empty() && !others().any(|(_, n, _)| n.eq_ignore_ascii_case(name)) {
+                name.clone()
+            } else if !provider.is_empty() && !clash(provider) {
+                provider.clone()
+            } else {
+                email.split('@').next().filter(|local| !local.is_empty()).unwrap_or(email).to_string()
+            };
+            picked.push((*id, label));
         }
-        labels
+        // Short names that still meet (jeroen@outlook.com and jeroen@outlook.be) say the whole address.
+        let labels: Vec<(AccountId, String)> = picked
+            .iter()
+            .map(|(id, label)| {
+                let twice = picked.iter().any(|(other, l)| other != id && l.eq_ignore_ascii_case(label));
+                let email = || {
+                    self.accounts
+                        .iter()
+                        .find(|t| t.account.id == *id)
+                        .map(|t| t.account.config.email.trim().to_string())
+                };
+                (*id, if twice { email().unwrap_or_else(|| label.clone()) } else { label.clone() })
+            })
+            .collect();
+        let mut by_folder = HashMap::new();
+        for tree in &self.accounts {
+            if let Some((_, label)) = labels.iter().find(|(id, _)| *id == tree.account.id) {
+                by_folder.extend(tree.folders.iter().map(|f| (f.id, label.clone())));
+            }
+        }
+        by_folder
     }
 
     /// A search on top of All inboxes ends: All inboxes shows again from its first page.
@@ -222,4 +260,23 @@ impl MailState {
             self.reload_messages();
         }
     }
+}
+
+/// The word of the mail provider in an address, with a capital: "Gmail" for
+/// a@gmail.com, "Telenet" for b@mail.telenet.be. Empty when there is no domain.
+pub(super) fn provider_word(email: &str) -> String {
+    let domain = email.rsplit_once('@').map(|(_, d)| d).unwrap_or_default();
+    let parts: Vec<&str> = domain.split('.').filter(|p| !p.is_empty()).collect();
+    // A country domain with a second level, such as yahoo.co.uk or bigpond.com.au.
+    let second_level = |p: &str| {
+        matches!(p.to_ascii_lowercase().as_str(), "co" | "com" | "net" | "org" | "ac" | "gov" | "edu" | "ne" | "or")
+    };
+    let word = match parts.as_slice() {
+        [] => "",
+        [one] => one,
+        [.., word, second, top] if second_level(second) && top.chars().count() == 2 => word,
+        [.., word, _top] => word,
+    };
+    let mut chars = word.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }

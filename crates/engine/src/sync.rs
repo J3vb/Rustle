@@ -413,6 +413,7 @@ async fn sync_folders(
 /// flags in one go; above it, for the unread and the flagged ones only.
 const FLAGS_IN_ONE_QUESTION: usize = 500;
 
+#[expect(clippy::too_many_lines, reason = "the steps of one folder sync in order; split when it next grows")]
 pub(crate) async fn sync_folder(
     store: &Store,
     session: &mut dyn MailSession,

@@ -2,7 +2,7 @@
 //! (Windows Credential Manager), never in the database.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use rustle_domain::AccountId;
 use tracing::debug;
@@ -108,16 +108,16 @@ pub struct MemorySecrets {
 
 impl SecretStore for MemorySecrets {
     fn get(&self, account: AccountId, kind: SecretKind) -> Result<Option<String>, AccountsError> {
-        Ok(self.map.lock().unwrap().get(&(account, kind)).cloned())
+        Ok(self.map.lock().unwrap_or_else(PoisonError::into_inner).get(&(account, kind)).cloned())
     }
 
     fn set(&self, account: AccountId, kind: SecretKind, value: &str) -> Result<(), AccountsError> {
-        self.map.lock().unwrap().insert((account, kind), value.to_string());
+        self.map.lock().unwrap_or_else(PoisonError::into_inner).insert((account, kind), value.to_string());
         Ok(())
     }
 
     fn delete(&self, account: AccountId, kind: SecretKind) -> Result<(), AccountsError> {
-        self.map.lock().unwrap().remove(&(account, kind));
+        self.map.lock().unwrap_or_else(PoisonError::into_inner).remove(&(account, kind));
         Ok(())
     }
 }

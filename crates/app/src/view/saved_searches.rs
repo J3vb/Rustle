@@ -37,10 +37,12 @@ impl MailView {
             Err(e) => tracing::error!(error = %e, "could not save the search"),
         }
         self.saved_searches = Self::load_saved_searches(&store);
+        // Save sits over the results now: the keyboard stays with the search (Esc ends it).
+        self.pending_focus = Some(gpui::Focusable::focus_handle(self.search.read(cx), cx));
         cx.notify();
     }
 
-    fn run_saved_search(&mut self, query: String, cx: &mut Context<Self>) {
+    pub(super) fn run_saved_search(&mut self, query: String, cx: &mut Context<Self>) {
         tracing::info!("saved search run");
         self.search.update(cx, |input, cx| input.set_text(query, cx));
         self.search_now(cx);

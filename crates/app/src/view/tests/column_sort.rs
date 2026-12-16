@@ -149,22 +149,24 @@ fn search_results_are_not_sorted_by_a_click(cx: &mut TestAppContext) {
     assert_eq!(order(&view, cx), (SortBy::Subject, true), "the folder keeps its order for later");
 }
 
-/// "All inboxes" also comes newest first, whatever the order of the folders: a click
-/// on a name changes nothing there and no column shows an arrow.
+/// Jeroen, 16 Dec: "All inboxes" sorts like a folder, by a click on a column name or
+/// a sort chip, and the order is the same one the folders use.
 #[gpui::test]
-fn all_inboxes_is_not_sorted_by_a_click(cx: &mut TestAppContext) {
+fn all_inboxes_is_sorted_like_a_folder(cx: &mut TestAppContext) {
     let (view, cx) = open_wide(cx, store_with_folder_tree());
+    click(cx, "all-inboxes");
+    assert_eq!(subjects(&view, cx, 4), ["Deleted 3", "Deleted 2", "Deleted 1", "Deleted 1"]);
+    assert_eq!(drawn(cx, &["column-sorted-down"]), ["column-sorted-down"], "newest first, shown on Date");
     click(cx, "column-subject");
     assert_eq!(drawn(cx, &["column-sorted-up"]), ["column-sorted-up"]);
-    click(cx, "all-inboxes");
-    assert_eq!(drawn(cx, &["column-sorted-up", "column-sorted-down"]), [] as [&str; 0]);
-    let found = subjects(&view, cx, 3);
-    click(cx, "column-date");
-    assert_eq!(drawn(cx, &["column-sorted-up", "column-sorted-down"]), [] as [&str; 0]);
-    assert_eq!(subjects(&view, cx, 3), found);
-    assert_eq!(order(&view, cx), (SortBy::Subject, true), "the folders keep their order for later");
+    assert_eq!(subjects(&view, cx, 4), ["Deleted 1", "Deleted 1", "Deleted 2", "Deleted 3"]);
+    assert_eq!(order(&view, cx), (SortBy::Subject, true));
+    assert!(view.read_with(cx, |v, _| v.state.all_inboxes), "still All inboxes");
+    click(cx, "sort-date");
+    assert_eq!(subjects(&view, cx, 1), ["Deleted 3"]);
+    click(cx, "column-subject");
     click(cx, "folder-INBOX");
-    assert_eq!(drawn(cx, &["column-sorted-up"]), ["column-sorted-up"], "back in a folder, the arrow is back");
+    assert_eq!(drawn(cx, &["column-sorted-up"]), ["column-sorted-up"], "a folder keeps the same order");
 }
 
 /// The choice of columns and the order are two things: "Restore default columns"

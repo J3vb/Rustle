@@ -68,6 +68,10 @@ pub struct SettingsView {
     picture_senders: usize,
     /// `Some(password set?)` when the mail is encrypted (not in the demo).
     lock: Option<bool>,
+    /// There is a tray icon, so closing the window can keep Rustle running.
+    pub tray: bool,
+    /// Languages Windows can spell check; empty where there is no spell checker.
+    pub spell_languages: Vec<String>,
     /// `Some(on?)` where Rustle can start with Windows.
     pub autostart: Option<bool>,
     /// Switches starting with Windows; tests put a stand-in here.
@@ -123,6 +127,8 @@ impl SettingsView {
             fonts,
             picture_senders,
             lock: None,
+            tray: false,
+            spell_languages: crate::spellcheck::languages(),
             autostart: None,
             autostart_switch: crate::autostart::switch,
             autostart_problem: None,
@@ -340,6 +346,7 @@ fn card(group: &'static str, rows: Vec<gpui::Div>) -> gpui::Stateful<gpui::Div> 
 }
 
 impl Render for SettingsView {
+    #[expect(clippy::too_many_lines, reason = "one GPUI builder; split when it next grows")]
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.settings.clone();
 
@@ -454,6 +461,28 @@ impl Render for SettingsView {
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.dark_mail = true, cx))),
             chip("dark-mail-off".into(), "As the sender made it", !s.dark_mail)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.dark_mail = false, cx))),
+        ];
+        let mut spelling = vec![
+            chip("spell-windows".into(), "Windows' language", s.spell_language.is_empty())
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.spell_language.clear(), cx))),
+        ];
+        for lang in &self.spell_languages {
+            let l = lang.clone();
+            spelling.push(
+                chip(format!("spell-{lang}"), lang.clone(), s.spell_language == *lang)
+                    .on_click(cx.listener(move |t, _, _, cx| t.change(|s| s.spell_language = l.clone(), cx))),
+            );
+        }
+        spelling.push(
+            chip("spell-off".into(), "Off", s.spell_language == crate::spellcheck::OFF).on_click(
+                cx.listener(|t, _, _, cx| t.change(|s| s.spell_language = crate::spellcheck::OFF.into(), cx)),
+            ),
+        );
+        let closing = vec![
+            chip("close-to-tray".into(), "Keep running in the tray", s.close_to_tray)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.close_to_tray = true, cx))),
+            chip("close-quits".into(), "Quit Rustle", !s.close_to_tray)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.close_to_tray = false, cx))),
         ];
         let autostart = self.autostart.map(|on| {
             let mut chips = vec![
@@ -646,6 +675,23 @@ impl Render for SettingsView {
                 notice_details,
             ),
         ];
+        if !self.spell_languages.is_empty() {
+            entries.push(entry(
+                GROUPS[1],
+                "Spell check",
+                "Words Windows doesn't know get a red wavy line while you write. Right-click one for suggestions. \
+                 A new choice counts for the next mail you start.",
+                spelling,
+            ));
+        }
+        if self.tray {
+            entries.push(entry(
+                GROUPS[1],
+                "Closing the window",
+                "In the tray (by the clock) Rustle keeps getting new mail and reminders. Right-click its icon to quit.",
+                closing,
+            ));
+        }
         entries.extend(autostart);
         entries.extend(lock);
         entries.extend(away);

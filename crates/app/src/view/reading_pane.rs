@@ -5,7 +5,7 @@ use super::*;
 impl MailView {
     pub(super) fn render_reading_pane(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let pane = match &self.compose {
-            Some(c) => div().flex().flex_col().flex_1().min_w_0().h_full().child(c.clone()).into_any_element(),
+            Some(c) => div().flex().flex_col().flex_1().min_w_0().h_full().child(Entity::clone(c)).into_any_element(),
             None if self.show_drafts => self.render_drafts(cx).into_any_element(),
             None if self.show_outbox => self.render_outbox(cx).into_any_element(),
             None if self.show_snoozed => self.render_snoozed(cx).into_any_element(),

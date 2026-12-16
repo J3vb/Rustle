@@ -3,7 +3,7 @@
 //! `<token@rustle.invalid>` (and `X-Rustle-Draft: <token>`); a newer copy replaces
 //! the old one, and sending or discarding removes it.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use rustle_domain::{AccountId, FolderRole, OutgoingDraft};
 use tracing::{Instrument, debug, info, info_span, warn};
@@ -192,7 +192,7 @@ impl DraftLine {
     /// Take the next place in the line. Called in command order, before spawning.
     pub(crate) fn next(&self) -> DraftTurn {
         let (done, next) = tokio::sync::oneshot::channel();
-        let before = self.0.lock().unwrap().replace(next);
+        let before = self.0.lock().unwrap_or_else(PoisonError::into_inner).replace(next);
         DraftTurn { before, done }
     }
 }

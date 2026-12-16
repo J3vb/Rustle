@@ -177,6 +177,18 @@ impl MailState {
         per_account.into_iter().map(|(_, list)| Command::Delete(list)).collect()
     }
 
+    /// Move one message to Trash without opening it (a button on a new-mail notice).
+    /// Mail in Trash, or in an account without a Trash, is left alone: that would delete it for good.
+    pub fn delete_one(&mut self, id: MessageId) -> Vec<Command> {
+        let Ok(Some(m)) = self.store.message_summary(id) else { return Vec::new() };
+        if self.folder(m.folder_id).is_none() || self.deletes_for_good(m.folder_id) {
+            return Vec::new();
+        }
+        self.take_out(&[id]);
+        info!("deleted from a notice");
+        vec![Command::Delete(vec![id])]
+    }
+
     /// True when Delete in this folder can't be undone: it is the Trash, or the
     /// account has no Trash at all.
     fn deletes_for_good(&self, folder: FolderId) -> bool {

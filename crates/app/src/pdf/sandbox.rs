@@ -4,6 +4,8 @@
 //! clipboard or desktop, killed with Rustle), and at low integrity, so it cannot
 //! write to the user's files or send input to other windows either.
 
+#![expect(unsafe_code, reason = "Win32 calls that lock the helper process down; each block says why it is safe")]
+
 use std::fs::File;
 use std::os::windows::io::FromRawHandle;
 use std::path::Path;

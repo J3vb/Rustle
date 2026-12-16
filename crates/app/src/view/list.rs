@@ -78,6 +78,11 @@ impl MailView {
     ) {
         window.focus(&self.focus, cx);
         self.move_menu = false;
+        self.quiet_suggestions(cx);
+        if self.state.search.is_some() {
+            // A result was worth opening: the search goes in the recent ones.
+            self.remember_search(cx);
+        }
         if modifiers.shift {
             self.state.select_range_to(ix);
         } else if modifiers.secondary(cx) {
@@ -238,6 +243,7 @@ impl MailView {
             .h_full()
             .child(header)
             .children(self.render_quick_filter(cx))
+            .children(self.render_search_bar(cx))
             .child(self.render_columns_row(cx))
             .children((rows == 0).then(|| self.render_empty_list()))
             .when(rows > 0, |d| {

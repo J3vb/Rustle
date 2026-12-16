@@ -6,6 +6,7 @@ impl MailView {
     /// Use the settings stored in this file, and save later changes there.
     pub fn use_settings(&mut self, file: SettingsFile, cx: &mut Context<Self>) {
         self.settings = file.load();
+        crate::spellcheck::use_language(&self.settings.spell_language);
         self.settings_file = file;
         let cmds = self.state.set_ask_before_web_pictures(self.settings.ask_before_web_pictures);
         self.send_all(cmds);
@@ -41,9 +42,10 @@ impl MailView {
             view.own_folder_order = own_folder_order;
             view.own_account_order = own_account_order;
             view.autostart = autostart;
+            view.tray = crate::tray::active();
             view
         });
-        self._settings_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &SettingsEvent, cx| match ev {
+        let events = cx.subscribe(&view, |this: &mut Self, _, ev: &SettingsEvent, cx| match ev {
             SettingsEvent::Changed(new) => this.apply_settings(new.clone(), cx),
             SettingsEvent::StandardFolderOrder => this.reset_folder_order(cx),
             SettingsEvent::StandardAccountOrder => this.reset_account_order(cx),
@@ -63,15 +65,14 @@ impl MailView {
                 this.lock_now(crate::away::Why::Asked, cx);
             }
             SettingsEvent::Close => this.close_settings(cx),
-        }));
+        });
         self.pending_focus = Some(view.read(cx).focus_handle(cx));
-        self.settings_view = Some(view);
+        self.settings_view = Some(Open::new(view, events));
         cx.notify();
     }
 
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_view = None;
-        self._settings_sub = None;
         self.pending_focus = Some(match &self.compose {
             Some(compose) => compose.read(cx).first_field(cx),
             None => self.screen_focus(cx),
@@ -98,6 +99,7 @@ impl MailView {
         self.state.set_conversations(new.conversations);
         self.state.set_list_order(new.list_order);
         self.settings_file.save(&new);
+        crate::spellcheck::use_language(&new.spell_language);
         let reminders_on = new.calendar_reminders && !self.settings.calendar_reminders;
         let week_numbers = new.calendar_week_numbers;
         self.calendar.update(cx, |c, cx| c.set_week_numbers(week_numbers, cx));

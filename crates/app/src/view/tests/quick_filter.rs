@@ -110,13 +110,23 @@ fn a_new_mail_notice_opens_its_mail_through_a_filter(cx: &mut TestAppContext) {
     });
 }
 
-/// Merge with "All inboxes": the quick filter reads one folder, so its bar is not
-/// shown over "All inboxes", where it would do nothing.
+/// Jeroen, 16 Dec: "All inboxes" needs the same options as a normal Inbox. The bar
+/// is there and filters the mail of every Inbox together.
 #[gpui::test]
-fn the_bar_is_not_shown_over_all_inboxes(cx: &mut TestAppContext) {
-    let (_view, _rec, cx) = open_with(cx, store_with_folder_tree());
+fn the_bar_filters_all_inboxes_too(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_folder_tree());
     click(cx, "all-inboxes");
-    assert!(cx.debug_bounds("quick-unread").is_none(), "no bar over All inboxes");
-    click(cx, "folder-INBOX");
-    assert!(cx.debug_bounds("quick-unread").is_some(), "the bar is back in a folder");
+    assert!(cx.debug_bounds("quick-unread").is_some(), "the bar over All inboxes");
+    assert_eq!(subjects(&view, cx).len(), 4);
+    click(cx, "quick-unread");
+    let (all_unread, folders) = view.read_with(cx, |v, _| {
+        let rows = &v.state.messages;
+        let folders: std::collections::HashSet<_> = rows.iter().map(|m| m.folder_id).collect();
+        (rows.len() == 3 && rows.iter().all(|m| !m.flags.seen), folders.len())
+    });
+    assert!(all_unread, "{:?}", subjects(&view, cx));
+    assert_eq!(folders, 2, "unread mail of both accounts");
+    assert!(view.read_with(cx, |v, _| v.state.all_inboxes), "still All inboxes");
+    click(cx, "quick-clear");
+    assert_eq!(subjects(&view, cx).len(), 4);
 }

@@ -80,8 +80,13 @@ pub fn pixels(unread: u32) -> Option<Vec<u8>> {
 
 /// Shows the unread count on one window's taskbar button.
 pub struct Badge {
+    /// On a thread of its own (see `worker`): the taskbar is Explorer's, and the window's
+    /// thread must not wait for it inside a COM call.
     #[cfg(windows)]
-    inner: windows_impl::Overlay,
+    inner: crate::worker::Worker<windows_impl::Overlay>,
+    /// Set by the worker when showing a count failed: the next `show` tries again.
+    #[cfg(windows)]
+    missed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     shown: Option<u32>,
     /// The last count asked for, also when showing it failed.
     wanted: Option<u32>,
@@ -93,8 +98,11 @@ impl Badge {
         #[cfg(windows)]
         {
             let RawWindowHandle::Win32(handle) = window else { return None };
-            let inner = windows_impl::Overlay::new(handle.hwnd.get())?;
-            Some(Self { inner, shown: None, wanted: None })
+            let hwnd = handle.hwnd.get();
+            let inner = crate::worker::Worker::start_single_threaded("taskbar-count", move || {
+                windows_impl::Overlay::new(hwnd)
+            })?;
+            Some(Self { inner, missed: Default::default(), shown: None, wanted: None })
         }
         #[cfg(not(windows))]
         {
@@ -104,9 +112,14 @@ impl Badge {
     }
 
     /// Show this count. The same count again does nothing; a failure (the taskbar
-    /// button is not made yet, Explorer restarted) is tried again next time.
+    /// button is not made yet, Explorer restarted) is tried again at the next `show`
+    /// or `refresh` (the worker reports it after the fact).
     pub fn show(&mut self, unread: u32) {
         self.wanted = Some(unread);
+        #[cfg(windows)]
+        if self.missed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.shown = None;
+        }
         if self.shown != Some(unread) && self.apply(unread) {
             self.shown = Some(unread);
         }
@@ -123,7 +136,16 @@ impl Badge {
 
     #[cfg(windows)]
     fn apply(&self, unread: u32) -> bool {
-        self.inner.set(unread)
+        // Not waited for: Explorer may want something from Rustle's window first, which
+        // the window's thread can't give while it waits. A count that did not show is
+        // shown again by `refresh`.
+        let missed = self.missed.clone();
+        self.inner.tell(move |overlay| {
+            if !overlay.set(unread) {
+                missed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        true
     }
 
     #[cfg(not(windows))]
@@ -133,6 +155,7 @@ impl Badge {
 }
 
 #[cfg(windows)]
+#[expect(unsafe_code, reason = "taskbar and icon calls into Win32; each block says why it is safe")]
 mod windows_impl {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HGDIOBJ};
@@ -148,6 +171,7 @@ mod windows_impl {
 
     impl Overlay {
         pub fn new(hwnd: isize) -> Option<Self> {
+            // SAFETY: a plain COM object request; the worker's thread has COM (`com::ensure`).
             let list: ITaskbarList3 = match unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) } {
                 Ok(list) => list,
                 Err(e) => {
@@ -155,6 +179,7 @@ mod windows_impl {
                     return None;
                 }
             };
+            // SAFETY: `list` is a live ITaskbarList3; HrInit takes no arguments.
             if let Err(e) = unsafe { list.HrInit() } {
                 tracing::warn!(error = %e, "the taskbar did not start");
                 return None;
@@ -170,6 +195,7 @@ mod windows_impl {
             let text = format!("{unread} unread");
             let done = self.apply(icon, &text);
             // The taskbar keeps its own copy.
+            // SAFETY: `icon` was made by `icon()` above and is not used after this.
             unsafe {
                 let _ = DestroyIcon(icon);
             }
@@ -178,6 +204,7 @@ mod windows_impl {
 
         fn apply(&self, icon: HICON, text: &str) -> bool {
             let text = HSTRING::from(text);
+            // SAFETY: `text` lives until the call returns; `icon` may be empty, which clears the badge.
             match unsafe { self.list.SetOverlayIcon(self.hwnd, icon, PCWSTR(text.as_ptr())) } {
                 Ok(()) => true,
                 Err(e) => {
@@ -190,6 +217,8 @@ mod windows_impl {
 
     pub(super) fn icon(pixels: &[u8]) -> Option<HICON> {
         let size = super::SIZE as i32;
+        // SAFETY: both pixel buffers hold SIZE × SIZE pixels at the bit depth given and outlive
+        // the calls; the bitmaps are deleted after CreateIconIndirect copied them.
         unsafe {
             let color = CreateBitmap(size, size, 1, 32, Some(pixels.as_ptr().cast()));
             let mask_bits = [0u8; (super::SIZE * super::SIZE) / 8];
@@ -242,9 +271,11 @@ mod tests {
     /// Windows itself turns the pixels into an icon (runs in the Windows CI job).
     #[cfg(windows)]
     #[test]
+    #[expect(unsafe_code, reason = "frees the icon Windows made")]
     fn windows_makes_an_icon_of_the_badge() {
         for n in [1, 42, 1000] {
             let icon = windows_impl::icon(&pixels(n).unwrap()).expect("an icon");
+            // SAFETY: the icon was just made and is not used again.
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(icon);
             }

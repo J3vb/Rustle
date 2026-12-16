@@ -64,15 +64,12 @@ impl MailState {
             return;
         }
         let found = match (&self.search, self.selected_folder) {
-            (Some(q), _) => self.store.search(q, ask).unwrap_or_else(|e| {
+            (Some(q), _) => self.store.search_in(q, &self.search_scope(), self.search_order, ask).unwrap_or_else(|e| {
                 error!(error = %e, "search failed");
                 Vec::new()
             }),
-            (None, _) if self.all_inboxes => self.store.list_messages_in(&self.inbox_ids(), ask).unwrap_or_else(|e| {
-                error!(error = %e, "could not load all inboxes");
-                Vec::new()
-            }),
-            (None, Some(f)) => self.load_folder(f, ask),
+            (None, _) if self.all_inboxes => self.load_folders(&self.inbox_ids(), ask),
+            (None, Some(f)) => self.load_folders(&[f], ask),
             (None, None) => Vec::new(),
         };
         self.show_messages(found);

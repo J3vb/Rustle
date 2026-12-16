@@ -14,7 +14,7 @@ gpui::actions!(quick_filter, [FocusQuickFilter]);
 
 /// The text box of the bar, made once per window.
 pub(super) fn text_box(cx: &mut Context<MailView>) -> (Entity<TextInput>, Subscription) {
-    let input = cx.new(|cx| TextInput::new("Filter this folder   Ctrl Shift K", 0, cx).named("Filter this folder"));
+    let input = cx.new(|cx| TextInput::new("Filter this list   Ctrl Shift K", 0, cx).named("Filter this list"));
     let sub = cx.subscribe(&input, |this: &mut MailView, input, _: &Changed, cx| {
         let text = input.read(cx).text().to_string();
         let filter = QuickFilter { text, ..this.state.quick_filter().clone() };
@@ -100,7 +100,6 @@ impl MailView {
         self.quick_text.update(cx, |input, cx| input.select_everything(cx));
     }
 
-    /// The bar under the list header. Not shown for search results.
     /// What the mail list shows when it is empty.
     pub(super) fn render_empty_list(&self) -> gpui::Div {
         let text = if self.state.search.is_some() {
@@ -120,8 +119,9 @@ impl MailView {
         }
     }
 
+    /// The bar under the list header. Not shown for search results.
     pub(super) fn render_quick_filter(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        if self.state.search.is_some() || self.state.all_inboxes {
+        if self.state.search.is_some() {
             return None;
         }
         let filter = self.state.quick_filter().clone();

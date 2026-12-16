@@ -278,6 +278,7 @@ impl MailView {
             .child(counts("all-inboxes-unread".into(), unread, total))
     }
 
+    #[expect(clippy::too_many_lines, reason = "one GPUI builder; split when it next grows")]
     pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut col = div()
             .id("sidebar")
