@@ -248,15 +248,29 @@ fn a_notice_follows_mail_that_moved() {
     assert_eq!(s.status, Status::Ok("That mail was moved or deleted".into()));
 }
 
-/// Two accounts with the same sender name: All inboxes tells them apart by address.
+/// Two accounts with the same sender name: All inboxes tells them apart by the mail
+/// provider, and by the start of the address when that is the same too. Jeroen's
+/// screenshot showed whole addresses cut off ("jeroen.vanbies…").
 #[test]
-fn accounts_with_the_same_name_are_told_apart_by_address() {
+fn accounts_with_the_same_name_are_told_apart_by_a_short_name() {
     let (store, _, inbox, _) = store_with_mail();
     let other = store.insert_account(&preset(Provider::Telenet, "work@telenet.be", "Me")).unwrap();
     let work = store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    let gmail = store.insert_account(&preset(Provider::Gmail, "someone.long.name@gmail.com", "Me")).unwrap();
+    let google = store.upsert_folder(gmail, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
     let s = MailState::new(store);
-    assert_eq!(s.account_name_of(inbox).as_deref(), Some("me@telenet.be"));
-    assert_eq!(s.account_name_of(work).as_deref(), Some("work@telenet.be"));
+    assert_eq!(s.account_name_of(inbox).as_deref(), Some("me"), "two Telenet accounts");
+    assert_eq!(s.account_name_of(work).as_deref(), Some("work"));
+    assert_eq!(s.account_name_of(google).as_deref(), Some("Gmail"));
+}
+
+#[test]
+fn the_provider_is_the_word_before_the_top_domain() {
+    assert_eq!(super::super::all_inboxes::provider_word("a@gmail.com"), "Gmail");
+    assert_eq!(super::super::all_inboxes::provider_word("b@mail.telenet.be"), "Telenet");
+    assert_eq!(super::super::all_inboxes::provider_word("c@localhost"), "Localhost");
+    assert_eq!(super::super::all_inboxes::provider_word("no-domain"), "");
+    assert_eq!(super::super::all_inboxes::provider_word("d@é.be"), "É");
 }
 
 /// Own replies in All inboxes: every account's answers show in its own conversations,

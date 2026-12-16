@@ -3,9 +3,9 @@
 //! folders and needs no search index.
 
 use rusqlite::types::Value;
-use rustle_domain::{Address, Flags, FolderId, MessageId, MessageSummary};
+use rustle_domain::{FolderId, MessageSummary};
 
-use crate::{Result, Store};
+use crate::{Result, SUMMARY_COLUMNS, Store, summary_row};
 
 /// What the quick filter above the list asks for. All parts must hold.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -114,6 +114,35 @@ fn like_pattern(word: &str) -> String {
     out
 }
 
+/// The part of a list query after `FROM messages`: one folder, snoozed mail left out,
+/// and every part of `filter`. Its values are added to `args`.
+fn folder_where(folder: FolderId, filter: &QuickFilter, args: &mut Vec<Value>) -> String {
+    let mut sql = String::from(" WHERE folder_id = ? AND id NOT IN (SELECT message_id FROM snoozed)");
+    args.push(Value::Integer(folder.0));
+    if filter.unread {
+        sql.push_str(" AND (flags & 1) = 0");
+    }
+    if filter.flagged {
+        sql.push_str(" AND (flags & 2) != 0");
+    }
+    if filter.attachments {
+        sql.push_str(" AND has_attachments = 1");
+    }
+    if filter.contacts {
+        sql.push_str(" AND lower(from_email) IN (SELECT lower(email) FROM contact_emails)");
+    }
+    for word in filter.text.split_whitespace().take(8) {
+        sql.push_str(
+            " AND (subject LIKE ? ESCAPE '\\' OR from_name LIKE ? ESCAPE '\\' OR from_email LIKE ? ESCAPE '\\')",
+        );
+        let pattern = like_pattern(word);
+        for _ in 0..3 {
+            args.push(Value::Text(pattern.clone()));
+        }
+    }
+    sql
+}
+
 impl Store {
     /// The messages of a folder that pass `filter`, in `order`.
     pub fn list_messages_filtered(
@@ -124,56 +153,54 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<MessageSummary>> {
-        let mut sql = String::from(
-            "SELECT id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header,
-                    has_attachments, thread
-             FROM messages WHERE folder_id = ? AND id NOT IN (SELECT message_id FROM snoozed)",
-        );
-        let mut args: Vec<Value> = vec![Value::Integer(folder.0)];
-        if filter.unread {
-            sql.push_str(" AND (flags & 1) = 0");
-        }
-        if filter.flagged {
-            sql.push_str(" AND (flags & 2) != 0");
-        }
-        if filter.attachments {
-            sql.push_str(" AND has_attachments = 1");
-        }
-        if filter.contacts {
-            sql.push_str(" AND lower(from_email) IN (SELECT lower(email) FROM contact_emails)");
-        }
-        for word in filter.text.split_whitespace().take(8) {
-            sql.push_str(
-                " AND (subject LIKE ? ESCAPE '\\' OR from_name LIKE ? ESCAPE '\\' OR from_email LIKE ? ESCAPE '\\')",
-            );
-            let pattern = like_pattern(word);
-            for _ in 0..3 {
-                args.push(Value::Text(pattern.clone()));
-            }
-        }
+        let mut args = Vec::new();
+        let mut sql = format!("SELECT {SUMMARY_COLUMNS} FROM messages");
+        sql.push_str(&folder_where(folder, filter, &mut args));
         sql.push_str(&format!(" ORDER BY {} LIMIT ? OFFSET ?", order.sql()));
         args.push(Value::Integer(limit.into()));
         args.push(Value::Integer(offset.into()));
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
-            let from_email: Option<String> = r.get(4)?;
-            let to_json: String = r.get(5)?;
-            Ok(MessageSummary {
-                id: MessageId(r.get(0)?),
-                folder_id: folder,
-                uid: r.get::<_, i64>(1)? as u32,
-                subject: r.get(2)?,
-                from: from_email.map(|email| Address { name: r.get(3).ok().flatten(), email }),
-                to: serde_json::from_str(&to_json).unwrap_or_default(),
-                date: r.get(6)?,
-                flags: Flags::from_bits(r.get(7)?),
-                size: r.get::<_, i64>(8)? as u32,
-                message_id_header: r.get(9)?,
-                has_attachments: r.get(10)?,
-                thread: r.get(11)?,
+        self.list_rows(&sql, args)
+    }
+
+    /// The mail of several folders together that passes `filter`, in `order`: what
+    /// "All inboxes" shows. Each folder gives its first `limit` rows on its own (fast on
+    /// the folder index), and only those are put in order together.
+    pub fn list_messages_in(
+        &self,
+        folders: &[FolderId],
+        filter: &QuickFilter,
+        order: ListOrder,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>> {
+        if folders.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args = Vec::new();
+        let arms: Vec<String> = folders
+            .iter()
+            .map(|folder| {
+                let filtered = folder_where(*folder, filter, &mut args);
+                args.push(Value::Integer(limit.into()));
+                format!(
+                    "SELECT * FROM (SELECT {SUMMARY_COLUMNS} FROM messages{filtered} ORDER BY {} LIMIT ?)",
+                    order.sql()
+                )
             })
-        })?;
+            .collect();
+        // Named `messages` again, so the order (which can look up the folder) reads the same.
+        let sql = format!(
+            "SELECT {SUMMARY_COLUMNS} FROM ({}) AS messages ORDER BY {} LIMIT ?",
+            arms.join(" UNION ALL "),
+            order.sql()
+        );
+        args.push(Value::Integer(limit.into()));
+        self.list_rows(&sql, args)
+    }
+
+    fn list_rows(&self, sql: &str, args: Vec<Value>) -> Result<Vec<MessageSummary>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), summary_row)?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 }
@@ -218,6 +245,51 @@ mod tests {
 
     fn subjects(store: &Store, folder: FolderId, f: &QuickFilter, order: ListOrder) -> Vec<String> {
         store.list_messages_filtered(folder, f, order, 50, 0).unwrap().into_iter().map(|m| m.subject).collect()
+    }
+
+    /// "All inboxes" gets the quick filter and the order of a folder: rows of both
+    /// folders together, filtered, sorted, and no more than asked.
+    #[test]
+    fn several_folders_are_filtered_and_sorted_together() {
+        let (store, inbox) = folder_with_mail();
+        let other = store.insert_account(&sample_config("you@example.be")).unwrap();
+        let other_inbox =
+            store.upsert_folder(other, "INBOX", Some("/"), Some(rustle_domain::FolderRole::Inbox)).unwrap();
+        let mail = |uid: u32, subject: &str, seen: bool, size: u32| rustle_domain::MessageHeaders {
+            uid,
+            subject: subject.into(),
+            from: Some(rustle_domain::Address { name: Some("Carl".into()), email: "carl@example.be".into() }),
+            to: vec![],
+            date: 2_000 + uid as i64,
+            flags: rustle_domain::Flags { seen, ..Default::default() },
+            size,
+            message_id_header: None,
+            has_attachments: false,
+            references: Vec::new(),
+        };
+        store.upsert_messages(other_inbox, &[mail(1, "Agenda", false, 150), mail(2, "Zoo trip", true, 50)]).unwrap();
+        let both = [inbox, other_inbox];
+        let list = |f: &QuickFilter, order: ListOrder, limit: u32| -> Vec<String> {
+            store.list_messages_in(&both, f, order, limit).unwrap().into_iter().map(|m| m.subject).collect()
+        };
+        let none = QuickFilter::default();
+        assert_eq!(
+            list(&none, ListOrder::default(), 50),
+            ["Zoo trip", "Agenda", "beta_test results", "Lunch?", "Invoice 100%"]
+        );
+        let by_size = ListOrder { by: SortBy::Size, ascending: true };
+        assert_eq!(list(&none, by_size, 50), ["Zoo trip", "Lunch?", "Agenda", "beta_test results", "Invoice 100%"]);
+        assert_eq!(list(&none, by_size, 3), ["Zoo trip", "Lunch?", "Agenda"], "the smallest of both, not of one");
+        let by_subject = ListOrder { by: SortBy::Subject, ascending: true };
+        assert_eq!(list(&none, by_subject, 2), ["Agenda", "beta_test results"]);
+        let unread = QuickFilter { unread: true, ..Default::default() };
+        assert_eq!(list(&unread, ListOrder::default(), 50), ["Agenda", "beta_test results", "Lunch?"]);
+        let words = QuickFilter { text: "carl".into(), ..Default::default() };
+        assert_eq!(list(&words, ListOrder::default(), 50), ["Zoo trip", "Agenda"]);
+        let who = ListOrder { by: SortBy::Who, ascending: true };
+        assert_eq!(list(&none, who, 50)[0], "Lunch?", "Anna first: the Correspondents order works on the mix");
+        let rows = store.list_messages_in(&both, &none, ListOrder::default(), 1).unwrap();
+        assert_eq!(rows[0].folder_id, other_inbox, "each row knows its own folder");
     }
 
     #[test]
