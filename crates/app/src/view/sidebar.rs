@@ -539,7 +539,7 @@ impl MailView {
                 );
             }
         }
-        col.child(
+        col.children(self.render_saved_searches(cx)).child(
             div()
                 .id("add-account")
                 .debug_selector(|| "add-account".into())

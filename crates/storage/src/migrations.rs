@@ -357,7 +357,14 @@ pub const MIGRATIONS: &[&str] = &[
         created_at  INTEGER NOT NULL
     );
     "#,
-    // 28: contacts and groups made in Rustle, kept on this PC only.
+    // 28: saved searches, search texts kept in the folder list.
+    r#"
+    CREATE TABLE saved_searches (
+        id    INTEGER PRIMARY KEY,
+        query TEXT NOT NULL UNIQUE COLLATE NOCASE
+    );
+    "#,
+    // 29: contacts and groups made in Rustle, kept on this PC only.
     r#"
     CREATE TABLE own_contacts (
         id          INTEGER PRIMARY KEY,

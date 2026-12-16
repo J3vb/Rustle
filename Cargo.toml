@@ -59,7 +59,7 @@ open = "5"
 rpassword = "7.5"
 rusqlite = { version = "0.44", features = ["bundled-sqlcipher"] }
 aws-lc-sqlcipher = { version = "=0.1.3", features = ["prebuilt-nasm"] }
-argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 aws-lc-rs = "1.17"
 zeroize = "1"
 hex = "0.4"

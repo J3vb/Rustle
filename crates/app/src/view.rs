@@ -72,6 +72,7 @@ pub use reader::{quit_from_anywhere, set_main_window};
 mod reminders;
 mod rules_host;
 mod safe_link;
+mod saved_searches;
 mod sidebar;
 mod snooze;
 mod subject_line;
@@ -488,6 +489,8 @@ pub struct MailView {
     /// The app was told to stop from here (tests look at this).
     #[cfg(test)]
     pub(crate) has_quit: bool,
+    /// Searches kept in the folder list.
+    saved_searches: Vec<rustle_storage::SavedSearch>,
     /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
     search_round: u64,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
@@ -687,6 +690,7 @@ impl MailView {
             pdfs: HashMap::new(),
             pdf_big: None,
             pdf_big_focus: cx.focus_handle(),
+            saved_searches: Self::load_saved_searches(&store),
             search,
             _search_sub: search_sub,
             quick_text,
@@ -2130,6 +2134,7 @@ impl MailView {
                         .w(scaled(280.))
                         .child(self.search.clone()),
                 )
+                .children(self.render_save_search(cx))
             })
             // On the mail screen the orange New mail button of the folder list does this.
             .when(self.screen != Screen::Mail, |d| {
@@ -7987,6 +7992,7 @@ mod tests {
     mod quick_keys;
     mod rules;
     mod safe_link;
+    mod saved_searches;
     mod server_drafts;
     mod settings;
     mod sidebar;
