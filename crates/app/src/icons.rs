@@ -43,6 +43,9 @@ pub enum Icon {
     Clip,
     Speaker,
     Printer,
+    PopOut,
+    Check,
+    Template,
 }
 
 macro_rules! drawing {
@@ -153,6 +156,15 @@ impl Icon {
                 "1.7",
                 r#"<path d="M7 9V3.5h10V9"/><rect x="3.5" y="9" width="17" height="8" rx="1.5"/><path d="M7 14h10v6.5H7z"/>"#
             ),
+            Icon::PopOut => drawing!(
+                "1.7",
+                r#"<path d="M14 3.5h6.5V10"/><path d="M20.5 3.5L12 12"/><path d="M18 14v5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 19V7.5A1.5 1.5 0 0 1 5.5 6H10"/>"#
+            ),
+            Icon::Check => drawing!("2.2", r#"<path d="M4.5 12.5l4.5 4.5 10.5-10.5"/>"#),
+            Icon::Template => drawing!(
+                "1.7",
+                r#"<rect x="4.5" y="3" width="15" height="18" rx="2"/><path d="M8.5 8h7M8.5 12h7M8.5 16h4.5"/>"#
+            ),
         }
     }
 
@@ -200,7 +212,7 @@ pub fn chevron(open: bool, color: Hsla) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 34] = [
+    const ALL: [Icon; 37] = [
         Icon::Chevron,
         Icon::Envelope,
         Icon::Inbox,
@@ -235,6 +247,9 @@ mod tests {
         Icon::Clip,
         Icon::Speaker,
         Icon::Printer,
+        Icon::PopOut,
+        Icon::Check,
+        Icon::Template,
     ];
 
     #[test]
