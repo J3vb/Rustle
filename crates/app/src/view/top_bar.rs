@@ -160,7 +160,20 @@ impl MailView {
             .w(scaled(400.))
             .on_action(cx.listener(Self::clear_search))
             .on_action(cx.listener(Self::search_to_list))
+            .on_action(cx.listener(Self::suggest_up))
+            .on_action(cx.listener(Self::suggest_down))
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| this.open_search_panel(cx)))
             .child(self.search.clone())
+            .when(self.search_panel_shown(), |d| {
+                d.child(div().absolute().left_0().top_full().child(gpui::deferred(
+                    gpui::anchored().snap_to_window_with_margin(px(8.)).child(self.render_search_panel(cx)),
+                )))
+            })
+            .when(self.suggestions_shown(), |d| {
+                d.child(div().absolute().left_0().top_full().child(gpui::deferred(
+                    gpui::anchored().snap_to_window_with_margin(px(8.)).child(self.render_suggestions(cx)),
+                )))
+            })
             .child(
                 div().absolute().top_0().bottom_0().right(px(8.)).flex().items_center().child(
                     div()
@@ -201,11 +214,7 @@ impl MailView {
             )
             .child(switch)
             .child(div().flex_1())
-            .when(self.screen == Screen::Mail, |d| {
-                d.child(search).children(
-                    self.render_save_search(cx).map(|save| div().id("save-search-place").occlude().child(save)),
-                )
-            })
+            .when(self.screen == Screen::Mail, |d| d.child(search))
             .child(div().flex_1())
             // On the mail screen the orange New mail button of the folder list does this.
             .when(self.screen != Screen::Mail, |d| {

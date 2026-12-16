@@ -292,15 +292,32 @@ mod tests {
         assert_eq!(utf16_ranges_to_bytes(text, &[(0, 2), (4, 1), (6, 4), (9, 5)]), vec![0..3, 9..13]);
     }
 
+    /// Ask until Windows answers. A slow machine (CI) may answer later than the
+    /// worker waits; that is "no answer this time", which these tests are not about.
+    #[cfg(windows)]
+    fn answered<R>(mut ask: impl FnMut() -> Option<R>) -> R {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if let Some(answer) = ask() {
+                return answer;
+            }
+            assert!(std::time::Instant::now() < deadline, "Windows' spell checker never answered");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+
     /// The real spell checker of the Windows CI machine (English is always there).
+    /// Flaky on CI (PR 132): a slow first Suggest gave no answer in time, which looked
+    /// like no suggestions.
     #[cfg(windows)]
     #[test]
     fn windows_finds_a_misspelled_word_and_suggests_one() {
         let Some(checker) = Checker::new("en-US") else { panic!("no en-US spell checker") };
         let text = "This sentense is fine.";
-        let wrong = checker.check(text);
-        assert_eq!(wrong.as_deref(), Some(std::slice::from_ref(&(5..13))), "{wrong:?}");
-        assert!(checker.suggest("sentense").iter().any(|s| s == "sentence"));
+        let wrong = answered(|| checker.check(text));
+        assert_eq!(wrong, vec![5..13]);
+        let suggested = answered(|| Some(checker.suggest("sentense")).filter(|s| !s.is_empty()));
+        assert!(suggested.iter().any(|s| s == "sentence"), "{suggested:?}");
         assert!(languages().iter().any(|l| l.starts_with("en")));
     }
 
@@ -329,8 +346,8 @@ mod tests {
             let checker = Checker::new("en-US").expect("an en-US spell checker");
             leave_tx.send(()).unwrap();
             other.join().unwrap();
-            checker.check("This sentense is fine.")
+            answered(|| checker.check("This sentense is fine."))
         });
-        assert_eq!(checker.join().unwrap().as_deref(), Some(std::slice::from_ref(&(5..13))));
+        assert_eq!(checker.join().unwrap(), vec![5..13]);
     }
 }

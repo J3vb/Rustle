@@ -15,6 +15,7 @@ mod migrations;
 mod outbox;
 mod own_contacts;
 pub mod paths;
+mod recent_searches;
 mod reminders;
 mod rules;
 mod saved_searches;
@@ -45,8 +46,9 @@ pub use invites::InviteAnswer;
 pub use migrations::MIGRATIONS;
 pub use outbox::INTERRUPTED as OUTBOX_INTERRUPTED;
 pub use own_contacts::{Group, clean_email, clean_name};
+pub use recent_searches::RECENT_SEARCHES_KEPT;
 pub use saved_searches::{SAVED_SEARCH_MAX, SavedSearch, saved_search_text};
-pub use search::{SearchQuery, search_query};
+pub use search::{SearchOrder, SearchQuery, SearchScope, folder_word, search_query};
 pub use tasks::{Task, clean_task_title};
 pub use templates::{TEMPLATE_BODY_MAX, TEMPLATE_NAME_MAX, Template};
 pub use ui_state::UI_STATE_MAX;
@@ -506,19 +508,6 @@ impl Store {
         self.list_messages_filtered(folder, &QuickFilter::default(), ListOrder::default(), limit, offset)
     }
 
-    /// The newest mail of several folders together, newest first: what "All inboxes" shows.
-    /// Each folder is read on its own (fast on the folder/date index) and the lists are merged.
-    pub fn list_messages_in(&self, folders: &[FolderId], limit: u32) -> Result<Vec<MessageSummary>> {
-        let mut all = Vec::new();
-        for folder in folders {
-            all.extend(self.list_messages(*folder, limit, 0)?);
-        }
-        // Same order as one folder (date, then uid); the row id keeps it the same every time.
-        all.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid, m.id.0)));
-        all.truncate(limit as usize);
-        Ok(all)
-    }
-
     /// One message as a list row shows it, or `None` when it is gone (deleted or moved away).
     pub fn message_summary(&self, id: MessageId) -> Result<Option<MessageSummary>> {
         let found = self
@@ -705,9 +694,27 @@ impl Store {
     }
 
     /// Search all accounts and folders, newest first. See [`SearchQuery`] for the syntax.
-    #[instrument(skip(self, query), fields(len = query.len()))]
     pub fn search(&self, query: &str, limit: u32) -> Result<Vec<MessageSummary>> {
+        self.search_in(query, &SearchScope::All, SearchOrder::Newest, limit)
+    }
+
+    /// Search where `scope` says, newest first.
+    #[instrument(skip(self, query), fields(len = query.len()))]
+    pub fn search_in(
+        &self,
+        query: &str,
+        scope: &SearchScope,
+        order: SearchOrder,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>> {
         let Some(q) = SearchQuery::parse(query) else { return Ok(Vec::new()) };
+        // bm25: a lower score is a better match. Columns: subject, sender, recipients, body.
+        let order_sql = match order {
+            SearchOrder::BestMatch if q.words.is_some() => {
+                "bm25(message_search, 4.0, 2.0, 1.0, 1.0), m.date DESC, m.id DESC"
+            }
+            _ => "m.date DESC, m.id DESC",
+        };
         let mut from = String::from("messages m JOIN folders f ON f.id = m.folder_id");
         let mut conds: Vec<&str> = Vec::new();
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
@@ -735,12 +742,20 @@ impl Store {
             conds.push("m.date < ?");
             args.push(t.into());
         }
+        if q.tags != 0 {
+            conds.push("((m.flags >> 8) & ?) = ?");
+            args.extend([i64::from(q.tags).into(), i64::from(q.tags).into()]);
+        }
+        let folders_sql = self.folders_condition(&q.folders, &mut args)?;
+        conds.extend(folders_sql.as_deref());
+        let scope_sql = search::scope_condition(scope, &mut args);
+        conds.extend(scope_sql.as_deref());
         // Copies are dropped below, so ask for more rows than we show.
         args.push(i64::from(limit.saturating_mul(4)).into());
         let sql = format!(
             "SELECT m.id, m.uid, m.subject, m.from_name, m.from_email, m.to_json, m.date, m.flags, m.size,
                     m.message_id_header, m.folder_id, f.account_id, f.role, m.has_attachments, m.thread
-             FROM {from} WHERE {} ORDER BY m.date DESC, m.id DESC LIMIT ?",
+             FROM {from} WHERE {} ORDER BY {order_sql} LIMIT ?",
             conds.join(" AND ")
         );
         let conn = self.conn();

@@ -52,7 +52,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | A or E | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
 | B | snooze the selected messages: they come back later (see Snooze). Also the **Snooze** button. |
-| Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Filters: `has:attachment`, `is:unread`, `is:read`, `is:flagged` (or `is:starred`), `after:2026-12-01` and `before:2026-12-31` (also `1-12-2026`). A filter works on its own too: `has:attachment is:unread`. Results come a moment after you stop typing. Enter or ↓ goes to the results at once, Esc clears. |
+| Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Filters: `has:attachment`, `is:unread`, `is:read`, `is:flagged` (or `is:starred`), `tag:work` (a colour tag), `in:Jobs` (mail in a folder of that name), `after:2026-12-01` and `before:2026-12-31` (also `1-12-2026`, or counted back: `after:today`, `after:yesterday`, `after:7d` for the last 7 days). A filter works on its own too: `has:attachment is:unread`. Results come a moment after you stop typing. Enter or ↓ goes to the results at once, Esc clears. |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 | the Mail, Calendar and Contacts screen |
 | Ctrl+, | settings |
 | Ctrl+` | show or hide the activity log |
@@ -66,11 +66,19 @@ Tags are kept on the mail server, so they are the same on every PC. On Gmail a t
 
 ## Quick filter and sort
 
-The bar above the mail list narrows the open folder. **Unread**, **Flagged**, **Attachment** and **Contacts** (mail from people in your address book) can be combined. Type words in the box (Ctrl+Shift+K jumps there) to keep mail whose subject or sender has all of them. The filter stays when you open another folder; **Clear** takes it away. **Sort** puts the list in order of Date, From, Subject or Size; click the same one again to turn the order around. Rustle remembers the order. Conversations are grouped only in the normal view (newest first, no filter).
+The bar above the mail list narrows the open folder, or **All inboxes**. **Unread**, **Flagged**, **Attachment** and **Contacts** (mail from people in your address book) can be combined. Type words in the box (Ctrl+Shift+K jumps there) to keep mail whose subject or sender has all of them. The filter stays when you open another folder; **Clear** takes it away. **Sort** puts the list in order of Date, From, Subject or Size; click the same one again to turn the order around. Rustle remembers the order. Conversations are grouped only in the normal view (newest first, no filter).
+
+## The search panel
+
+Click in the search box (or press Ctrl+E) and a panel opens under it while the box is empty. **Look in** picks where to search: **All accounts**, **This account** (the account of the open folder) or **This folder** (over All inboxes: every Inbox). The choice stays until you change it. **Add a filter** puts filter words in the box for you: **From…**, **To…** and **Subject…** wait for you to type the name or word, **Has file**, **Unread** and **Flagged** search right away, **Date** and **Tag** open a row to pick from. **Recent** lists the last 8 searches you used (by Enter, ↓, or opening a result): click one to run it again, × forgets it, **Clear** forgets all. Recent searches are kept in the encrypted store on this PC. Esc or a click elsewhere closes the panel; once you type, the results show instead.
+
+While you type, a list under the box suggests what the word could be: people from your address book and your mail (pick one for `from:` and the address; after `to:` it gives `to:`), folders whose name has the word (`in:Jobs`, a space in a name is written `_`), and the word in the subject only. ↓ and ↑ pick one, Enter or a click puts it in the box in place of the word; Enter with nothing picked searches as you typed. ↓ past the last one goes to the results.
+
+Above the results a bar says where the search looked, with a link to look in all accounts or only the open folder instead. **Save search** sits there too. **Narrow down** has **Unread**, **Flagged** and **Has file**: a click adds those words to the search, another click takes them out. **Sort** puts the results newest first (**Date**) or best match first (**Best match**: the words in the subject count most).
 
 ## Saved searches
 
-Type a search you use often (for example `from:bank has:attachment`), then click **Save search** beside the search box. It shows under **Saved searches** in the folder list; one click runs it again. The × removes it. Saved searches are kept in the encrypted store on this PC.
+Type a search you use often (for example `from:bank has:attachment`), then click **Save search** in the bar above the results. It shows under **Saved searches** in the folder list; one click runs it again. The × removes it. Saved searches are kept in the encrypted store on this PC.
 
 ## The buttons above a mail
 
@@ -145,7 +153,7 @@ Right-click: a message (or a selection of several) gives a menu with reply, forw
 
 The folder list on the left starts with the orange **New mail** button. Under it every account has a line with an arrow, an envelope and its name in the account's own colour. A click on that line closes the account: its folders are hidden and the line shows the unread mail (orange) and all mail (grey) of the account, without Spam, Trash, Drafts and Sent. Click again to open it.
 
-When two or more accounts have an Inbox, **All inboxes** sits right under New mail: it shows the Inbox of every account in one list, newest first, with the unread mail of all of them in its pill. Each row says which account it came from. Archive, Spam and Move work on mail of one account at a time; Delete works on any mix. To load older mail that is only on the server, open that account's own Inbox. Click any folder to leave it.
+When two or more accounts have an Inbox, **All inboxes** sits right under New mail: it shows the Inbox of every account in one list, newest first, with the unread mail of all of them in its pill. Each row says which account it came from, in a short name (the account's name, else its mail provider such as "Gmail" or "Telenet", else the part of the address before the @) in the colour of that account in the folder list. The quick filter bar and sorting work here as in any folder. Archive, Spam and Move work on mail of one account at a time; Delete works on any mix. To load older mail that is only on the server, open that account's own Inbox. Click any folder to leave it.
 
 To hide a folder you don't want to see, right-click it and pick **Hide folder**. Its subfolders go with it, and its mail no longer counts in the numbers of a closed account (a hidden Inbox still counts in All inboxes and the unread number). The mail itself stays where it is. "All Mail" folders (Gmail's and others that hold every mail a second time), Gmail's "Important" and Outlook's "Sync Issues" are hidden from the start. The last folder you can open can't be hidden. To see hidden folders again, right-click the account and pick **Show hidden folders**. They show dimmed, and **Show in folder list** on one of them brings it back for good.
 
@@ -247,7 +255,7 @@ A click on the flag, the dot or the Junk mark is for that row only: it does not 
 
 Every row is one line high. A subject or a name that is too long is cut with "…"; make the list or the column wider to read more. The subject above an open mail is one line too: click it to read it whole, click again to fold it.
 
-**Sorting.** Click the name of a column to sort the folder on it; click again to turn the order around. An arrow behind the name (↑ or ↓) shows the column and the direction; a column with a picture for a name lights up instead. The first click shows what matters first: the newest mail for Date, flagged mail for the flag, mail with files for the paperclip, unread mail for the dot, A to Z for the names and the subject, small to big for Size. Junk has nothing to sort on. Rustle remembers the order. Conversations are grouped only when the list is sorted newest first; search results and **All inboxes** always come newest first.
+**Sorting.** Click the name of a column to sort the folder on it; click again to turn the order around. An arrow behind the name (↑ or ↓) shows the column and the direction; a column with a picture for a name lights up instead. The first click shows what matters first: the newest mail for Date, flagged mail for the flag, mail with files for the paperclip, unread mail for the dot, A to Z for the names and the subject, small to big for Size. Junk has nothing to sort on. Rustle remembers the order. Conversations are grouped only when the list is sorted newest first; search results always come newest first. **All inboxes** uses the same order as the folders.
 
 Drag the line behind **From**, **To** or **Correspondents** to make that column wider or narrower. A column stops growing where the list runs out of room; make the list wider first if you want more. When the list is too narrow for everything, the name columns shrink first; after that columns are left out one by one until there is room again: Size, Junk, the read dot, the paperclip, the flag, then To and Correspondents (one name column always stays). While the names are shrunk like that, their edges cannot be dragged. Your choice and the widths are remembered.
 
