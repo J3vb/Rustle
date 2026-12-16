@@ -17,7 +17,8 @@ impl Voice {
         {
             use windows::Win32::Media::Speech::{ISpVoice, SpVoice};
             use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
-            // SAFETY: makes a fresh COM object on the UI thread, where GPUI has set up COM.
+            crate::com::ensure();
+            // SAFETY: makes a fresh COM object; this thread has COM (`com::ensure`).
             match unsafe { CoCreateInstance::<_, ISpVoice>(&SpVoice, None, CLSCTX_ALL) } {
                 Ok(voice) => Some(Self { voice }),
                 Err(e) => {

@@ -24,6 +24,8 @@ use crate::input::{
 use crate::rich::{BULLET, Mark, Marks, Spans, list_start};
 use crate::theme::{Theme, scaled};
 
+mod spell;
+
 actions!(
     text_area,
     [
@@ -140,6 +142,8 @@ pub struct TextArea {
     last_lh: Pixels,
     /// Ctrl+Z and Ctrl+Y.
     history: History<Snapshot>,
+    /// Misspelled words, when a spell checker is given (see `textarea/spell.rs`).
+    spell: Option<spell::Spell>,
 }
 
 /// (font size, line height) in real pixels: both grow with the window's text size.
@@ -169,6 +173,7 @@ impl TextArea {
             line_px: LINE_HEIGHT,
             last_lh: px(LINE_HEIGHT),
             history: History::default(),
+            spell: None,
         }
     }
 
@@ -599,6 +604,7 @@ impl TextArea {
 
     /// A double-click selects a word, a triple-click the line.
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_spell_menu();
         self.is_selecting = true;
         let ix = self.index_for_position(event.position);
         match event.click_count {
@@ -893,15 +899,16 @@ struct AreaPrepaint {
 fn shape(
     text: &SharedString,
     pieces: &[(usize, Marks)],
+    misspelled: &[Range<usize>],
     width: Pixels,
     color: gpui::Hsla,
     font_size: Pixels,
     window: &mut Window,
 ) -> Vec<WrappedLine> {
     let base = window.text_style().font();
-    let runs: Vec<TextRun> = pieces
+    let runs: Vec<TextRun> = spell::split(pieces, misspelled)
         .iter()
-        .map(|(len, marks)| TextRun {
+        .map(|(len, marks, wrong)| TextRun {
             len: *len,
             font: gpui::Font {
                 weight: if marks.bold { FontWeight::BOLD } else { base.weight },
@@ -910,7 +917,11 @@ fn shape(
             },
             color,
             background_color: None,
-            underline: marks.underline.then_some(UnderlineStyle { thickness: px(1.), color: Some(color), wavy: false }),
+            underline: if *wrong {
+                Some(UnderlineStyle { thickness: px(1.), color: Some(Theme::error()), wavy: true })
+            } else {
+                marks.underline.then_some(UnderlineStyle { thickness: px(1.), color: Some(color), wavy: false })
+            },
             strikethrough: None,
         })
         .collect();
@@ -951,7 +962,7 @@ impl Element for AreaElement {
                 _ => px(600.),
             });
             let (font_size, lh) = metrics(line_px, window);
-            let lines = shape(&text, &pieces, width, Theme::text(), font_size, window);
+            let lines = shape(&text, &pieces, &[], width, Theme::text(), font_size, window);
             let rows: f32 = lines.iter().map(|l| (l.size(lh).height / lh).max(1.)).sum();
             Size { width, height: lh * rows.max(1.) }
         });
@@ -973,11 +984,12 @@ impl Element for AreaElement {
         let (text, color) =
             if empty { (input.placeholder.clone(), Theme::muted()) } else { (input.content.clone(), Theme::text()) };
         let pieces = if empty { vec![(text.len(), Marks::default())] } else { input.spans.runs(text.len()) };
+        let misspelled = if empty { Vec::new() } else { input.misspelled() };
         let selected = input.selected_range.clone();
         let cursor_at = input.cursor_offset();
         let content = input.content.clone();
 
-        let shaped = shape(&text, &pieces, bounds.size.width, color, font_size, window);
+        let shaped = shape(&text, &pieces, &misspelled, bounds.size.width, color, font_size, window);
         let mut lines = Vec::with_capacity(shaped.len());
         let mut y = px(0.);
         for l in shaped {
@@ -1074,6 +1086,8 @@ impl Element for AreaElement {
 impl Render for TextArea {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let value = if window.is_a11y_active() { self.reader_text() } else { SharedString::default() };
+        self.refresh_spelling(cx);
+        let spell_menu = self.render_spell_menu(cx);
         div()
             .id("text-area")
             .role(gpui::Role::MultilineTextInput)
@@ -1119,6 +1133,7 @@ impl Render for TextArea {
             .on_action(cx.listener(Self::toggle_underline))
             .on_action(cx.listener(Self::toggle_list_action))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_click))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -1127,7 +1142,9 @@ impl Render for TextArea {
             .text_size(scaled(FONT_SIZE))
             .line_height(scaled(self.line_px))
             .text_color(Theme::text())
+            .relative()
             .child(AreaElement { input: cx.entity() })
+            .children(spell_menu)
     }
 }
 
