@@ -85,7 +85,7 @@ hayro = "0.10"
 minisign = { version = "0.11", default-features = false }
 raw-window-handle = "0.6"
 # The same version GPUI draws icons with: the app's icon test reads every drawing with it.
-usvg = "0.49"
+usvg = "0.51"
 windows = "0.62"
 windows-registry = "0.6"
 windows-sys = "0.61"
