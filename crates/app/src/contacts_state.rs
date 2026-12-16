@@ -14,6 +14,8 @@ pub enum Show {
     Book,
     /// People you only know from mail, the ones you mail with most first.
     Mail,
+    /// The groups made in Rustle instead of people.
+    Groups,
 }
 
 pub struct ContactsState {
@@ -76,6 +78,7 @@ impl ContactsState {
                     Show::All => true,
                     Show::Book => p.in_book(),
                     Show::Mail => !p.in_book(),
+                    Show::Groups => false,
                 };
                 kind && matches(p, &words)
             })
@@ -134,6 +137,23 @@ impl ContactsState {
     pub fn counts(&self) -> (usize, usize) {
         let book = self.all.iter().filter(|p| p.in_book()).count();
         (book, self.all.len() - book)
+    }
+
+    /// Select the person with this address, showing the address book if they are not on screen.
+    pub fn select_email(&mut self, email: &str) {
+        let find = |s: &Self| s.shown.iter().position(|ix| s.all[*ix].emails.iter().any(|e| e == email));
+        if find(self).is_none() {
+            self.query.clear();
+            self.show = Show::Book;
+            self.refresh();
+        }
+        if let Some(ix) = find(self) {
+            self.selected = Some(ix);
+        }
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
     }
 
     pub fn has_query(&self) -> bool {

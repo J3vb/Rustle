@@ -357,4 +357,31 @@ pub const MIGRATIONS: &[&str] = &[
         created_at  INTEGER NOT NULL
     );
     "#,
+    // 28: contacts and groups made in Rustle, kept on this PC only.
+    r#"
+    CREATE TABLE own_contacts (
+        id          INTEGER PRIMARY KEY,
+        name        TEXT NOT NULL,
+        created_at  INTEGER NOT NULL
+    );
+
+    CREATE TABLE own_contact_emails (
+        contact_id  INTEGER NOT NULL REFERENCES own_contacts(id) ON DELETE CASCADE,
+        email       TEXT NOT NULL
+    );
+
+    CREATE INDEX own_contact_emails_contact ON own_contact_emails(contact_id);
+
+    CREATE TABLE contact_groups (
+        id          INTEGER PRIMARY KEY,
+        name        TEXT NOT NULL UNIQUE COLLATE NOCASE
+    );
+
+    CREATE TABLE contact_group_members (
+        group_id    INTEGER NOT NULL REFERENCES contact_groups(id) ON DELETE CASCADE,
+        email       TEXT NOT NULL,
+        name        TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (group_id, email)
+    ) WITHOUT ROWID;
+    "#,
 ];

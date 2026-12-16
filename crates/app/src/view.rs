@@ -7980,6 +7980,7 @@ mod tests {
     mod mail_file;
     mod more_columns;
     mod notice_privacy;
+    mod own_contacts;
     mod pdf;
     mod picture_check;
     mod quick_filter;
