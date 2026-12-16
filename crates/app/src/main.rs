@@ -15,6 +15,7 @@ mod calendar_view;
 mod columns;
 mod compose;
 mod compose_logic;
+mod contacts_edit;
 mod contacts_state;
 mod contacts_view;
 mod editing;
