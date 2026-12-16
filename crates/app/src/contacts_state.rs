@@ -1,6 +1,7 @@
 //! The contacts screen without the drawing: who is listed, in which order,
 //! and who is selected.
 
+use rustle_domain::AccountId;
 use rustle_storage::{Person, Store};
 use tracing::warn;
 
@@ -10,8 +11,12 @@ pub enum Show {
     /// Address books and people from mail, by name.
     #[default]
     All,
-    /// Only the address books of your accounts.
+    /// Every address book: those of your accounts and the contacts made in Rustle.
     Book,
+    /// The address book of one account.
+    Account(AccountId),
+    /// The contacts made in Rustle.
+    Own,
     /// People you only know from mail, the ones you mail with most first.
     Mail,
     /// The groups made in Rustle instead of people.
@@ -27,6 +32,18 @@ pub struct ContactsState {
     query: String,
     /// The selected row of the list.
     pub selected: Option<usize>,
+}
+
+/// Whether a person belongs in a list (Groups lists groups, not people).
+fn fits(p: &Person, show: Show) -> bool {
+    match show {
+        Show::All => true,
+        Show::Book => p.in_book(),
+        Show::Account(id) => p.books.contains(&id),
+        Show::Own => p.own.is_some(),
+        Show::Mail => !p.in_book(),
+        Show::Groups => false,
+    }
 }
 
 /// Every word typed must be part of the name or of an address.
@@ -74,13 +91,7 @@ impl ContactsState {
         self.shown = (0..self.all.len())
             .filter(|ix| {
                 let p = &self.all[*ix];
-                let kind = match self.show {
-                    Show::All => true,
-                    Show::Book => p.in_book(),
-                    Show::Mail => !p.in_book(),
-                    Show::Groups => false,
-                };
-                kind && matches(p, &words)
+                fits(p, self.show) && matches(p, &words)
             })
             .collect();
         if self.show == Show::Mail {
@@ -137,6 +148,11 @@ impl ContactsState {
     pub fn counts(&self) -> (usize, usize) {
         let book = self.all.iter().filter(|p| p.in_book()).count();
         (book, self.all.len() - book)
+    }
+
+    /// How many people a list holds, without what is typed in the search box.
+    pub fn count(&self, show: Show) -> usize {
+        self.all.iter().filter(|p| fits(p, show)).count()
     }
 
     /// Select the person with this address, showing the address book if they are not on screen.
@@ -231,6 +247,29 @@ pub(crate) mod tests {
         // Without an address book the screen starts on everybody.
         let empty = ContactsState::new(Store::open_in_memory().unwrap());
         assert_eq!((empty.show, empty.len(), empty.selected), (Show::All, 0, None));
+    }
+
+    #[test]
+    fn the_list_can_show_one_account_or_the_contacts_made_in_rustle() {
+        let store = store_with_people();
+        let acc = store.list_accounts().unwrap()[0].id;
+        store.save_own_contact(None, "Dirk", &["dirk@example.org".into()], 1).unwrap();
+        let mut s = ContactsState::new(store);
+        assert_eq!(names(&s), vec!["Ann Janssens", "Bob Peeters", "Dirk"], "all address books, Rustle's too");
+        s.set_show(Show::Account(acc));
+        assert_eq!(names(&s), vec!["Ann Janssens", "Bob Peeters"]);
+        s.set_show(Show::Own);
+        assert_eq!(names(&s), vec!["Dirk"]);
+        s.set_show(Show::Account(AccountId(99)));
+        assert_eq!((s.len(), s.selected), (0, None), "an account that is gone has nobody");
+        assert_eq!(
+            [s.count(Show::Book), s.count(Show::Account(acc)), s.count(Show::Own), s.count(Show::Mail)],
+            [3, 2, 1, 3]
+        );
+        assert_eq!(s.count(Show::All), 6);
+        assert_eq!(s.count(Show::Groups), 0);
+        s.set_query("ann");
+        assert_eq!(s.count(Show::Book), 3, "the count ignores the search box");
     }
 
     #[test]

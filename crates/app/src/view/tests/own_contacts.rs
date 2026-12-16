@@ -67,16 +67,16 @@ fn address_book_people_cannot_be_changed_here(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_group_is_made_filled_and_written_to(cx: &mut TestAppContext) {
     let (view, store, _rec, cx) = open_contacts(cx);
-    let groups = center(cx, "contacts-show-groups");
-    cx.simulate_click(groups, Modifiers::none());
-    assert!(cx.debug_bounds("groups-empty").is_some());
-
-    let name = center(cx, "group-new");
-    cx.simulate_click(name, Modifiers::none());
+    assert!(cx.debug_bounds("contacts-group-0").is_none(), "no groups yet");
+    let new = center(cx, "contacts-new-group");
+    cx.simulate_click(new, Modifiers::none());
+    assert!(cx.debug_bounds("group-new").is_some(), "the name box opens, with the keys in it");
     cx.simulate_input("Family");
     cx.simulate_keystrokes("enter");
     assert_eq!(store.groups().unwrap().len(), 1);
     assert!(cx.debug_bounds("group-pane").is_some());
+    assert!(cx.debug_bounds("group-new").is_none(), "the name box closes again");
+    assert!(cx.debug_bounds("contacts-group-0").is_some(), "the group is listed on the left");
 
     // The keys go to the add box next: type addresses, Enter after each.
     cx.simulate_input("Ann Janssens <ann@home.example>");
@@ -91,13 +91,14 @@ fn a_group_is_made_filled_and_written_to(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("group-member-1").is_some());
 
     // A second group with the same name is refused.
-    let name = center(cx, "group-new");
-    cx.simulate_click(name, Modifiers::none());
+    let new = center(cx, "contacts-new-group");
+    cx.simulate_click(new, Modifiers::none());
     cx.simulate_input("family");
     cx.simulate_keystrokes("enter");
     assert_eq!(store.groups().unwrap().len(), 1);
     assert!(cx.debug_bounds("groups-error").is_some());
     cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("group-new").is_none(), "Esc closes the name box");
 
     let write = center(cx, "group-write");
     cx.simulate_click(write, Modifiers::none());
@@ -120,8 +121,8 @@ fn a_group_is_made_filled_and_written_to(cx: &mut TestAppContext) {
     assert_eq!(store.groups().unwrap()[0].members.len(), 2, "and out again");
 
     // Remove a member and delete the group (a second click).
-    let groups = center(cx, "contacts-show-groups");
-    cx.simulate_click(groups, Modifiers::none());
+    let family = center(cx, "contacts-group-0");
+    cx.simulate_click(family, Modifiers::none());
     let remove = center(cx, "group-remove-0");
     cx.simulate_click(remove, Modifiers::none());
     assert_eq!(store.groups().unwrap()[0].members, [(String::new(), "carl@example.org".to_string())]);
@@ -130,28 +131,37 @@ fn a_group_is_made_filled_and_written_to(cx: &mut TestAppContext) {
     let delete = center(cx, "group-delete");
     cx.simulate_click(delete, Modifiers::none());
     assert!(store.groups().unwrap().is_empty());
+    assert!(cx.debug_bounds("groups-empty").is_some());
 }
 
-/// Review: the search box hid the selected group, and Enter still mailed it.
+/// Groups are listed on the left: a click opens one, Enter writes to it, typing searches people again.
 #[gpui::test]
-fn the_search_box_moves_the_selection_to_a_group_it_shows(cx: &mut TestAppContext) {
+fn a_group_on_the_left_opens_and_typing_goes_back_to_people(cx: &mut TestAppContext) {
     let (view, store, _rec, cx) = open_contacts(cx);
     let family = store.add_group("Family").unwrap().unwrap();
     store.add_to_group(family, "", "ann@home.example").unwrap();
     let work = store.add_group("Work").unwrap().unwrap();
     store.add_to_group(work, "", "bob@example.org").unwrap();
-    let groups = center(cx, "contacts-show-groups");
-    cx.simulate_click(groups, Modifiers::none());
+    view.update(cx, |v, cx| v.contacts.update(cx, |c, cx| c.reload(&store, cx)));
     let selected = |cx: &mut VisualTestContext| {
         view.read_with(cx, |v, cx| v.contacts.read(cx).own.group().map(|g| g.name.clone()))
     };
-    assert_eq!(selected(cx).as_deref(), Some("Family"));
-    cx.simulate_input("work");
+    let work_row = center(cx, "contacts-group-1");
+    cx.simulate_click(work_row, Modifiers::none());
     assert_eq!(selected(cx).as_deref(), Some("Work"));
-    cx.simulate_keystrokes("enter");
+    assert!(cx.debug_bounds("group-member-0").is_some(), "the middle shows who is in it");
+    cx.simulate_keystrokes("up");
+    assert_eq!(selected(cx).as_deref(), Some("Family"));
+    cx.simulate_keystrokes("down enter");
     cx.run_until_parked();
     let compose = compose_of(&view, cx).expect("a new message is open");
     assert_eq!(compose.read_with(cx, |c, cx| c.to_text(cx)), "bob@example.org");
+    cx.simulate_keystrokes("escape");
+
+    cx.simulate_keystrokes("ctrl-3");
+    cx.simulate_input("bob");
+    assert!(cx.debug_bounds("group-pane").is_none());
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Bob Peeters"), "the address books, searched");
 }
 
 /// Review: a click on a label of the form sent Enter to the list.
@@ -174,14 +184,12 @@ fn a_click_on_the_form_keeps_enter_in_the_form(cx: &mut TestAppContext) {
 
 /// Review: a group made while the search box filtered the list got none of the addresses typed next.
 #[gpui::test]
-fn a_new_group_is_selected_even_when_the_search_box_hides_it(cx: &mut TestAppContext) {
+fn a_new_group_gets_the_addresses_typed_next_even_while_searching(cx: &mut TestAppContext) {
     let (_view, store, _rec, cx) = open_contacts(cx);
     store.add_group("Work").unwrap().unwrap();
-    let groups = center(cx, "contacts-show-groups");
-    cx.simulate_click(groups, Modifiers::none());
     cx.simulate_input("work");
-    let name = center(cx, "group-new");
-    cx.simulate_click(name, Modifiers::none());
+    let new = center(cx, "contacts-new-group");
+    cx.simulate_click(new, Modifiers::none());
     cx.simulate_input("Family");
     cx.simulate_keystrokes("enter");
     cx.simulate_input("ann@home.example");
