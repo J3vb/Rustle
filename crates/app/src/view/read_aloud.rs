@@ -34,6 +34,11 @@ pub fn let_go_of_voice() {
 }
 
 impl MailView {
+    /// Can there be a Read aloud button, once a mail's text is there?
+    pub(super) fn read_aloud_can_show(&self) -> bool {
+        AVAILABLE
+    }
+
     /// The Read aloud / Stop reading button for the open mail, once its text is there.
     pub(super) fn read_aloud_button(&self) -> Option<Button> {
         if !AVAILABLE {
