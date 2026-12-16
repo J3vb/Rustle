@@ -38,6 +38,7 @@ pub(super) const WHAT_KEYS_DO: &[(&str, &str)] = &[
     ("OpenSnoozeMenu", "snooze: hide until later"),
     ("CloseMenu", "close a list or menu"),
     ("CopyText", "copy text from the open message"),
+    ("ReadAloud", "read the open mail aloud, or stop reading"),
     ("OpenMailFile", "open a saved mail file (.eml)"),
     ("ViewSource", "show the raw text of the open mail"),
     ("ZoomIn", "make the open mail bigger (also Ctrl + mouse wheel)"),
