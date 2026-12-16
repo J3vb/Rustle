@@ -57,6 +57,7 @@ pub fn hide(window: &Window, tell: bool, cx: &mut App) -> bool {
         return false;
     }
     tracing::info!("main window hidden to the tray");
+    crate::view::stop_reading();
     if tell && !TOLD.replace(true) {
         cx.show_system_notification(SystemNotification {
             tag: "rustle-in-tray".into(),
