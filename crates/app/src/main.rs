@@ -43,6 +43,7 @@ mod sidebar;
 mod snooze;
 mod spawn;
 mod state;
+mod tasks_view;
 mod textarea;
 mod theme;
 mod view;
