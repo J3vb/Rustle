@@ -76,7 +76,7 @@ impl MailView {
                     Err(refusal) => {
                         if let Refusal::Flagged(why) = &refusal {
                             // Say it at once in every open forward of this mail.
-                            for c in view.compose.iter().chain(view.popped.iter().map(|p| &p.compose)) {
+                            for c in view.compose.as_deref().into_iter().chain(view.popped.iter().map(|p| &p.compose)) {
                                 if c.read(cx).forwards_from() == Some(original) {
                                     c.update(cx, |c, cx| c.set_error(why.clone(), cx));
                                 }

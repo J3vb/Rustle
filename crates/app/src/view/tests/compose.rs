@@ -462,7 +462,7 @@ fn a_forward_with_a_flagged_attachment_is_not_sent(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-enter");
     assert!(rec.take().is_empty(), "nothing goes to the engine");
     assert!(cx.debug_bounds("compose-error").is_some(), "the reason is shown");
-    let error = view.read_with(cx, |v, cx| v.compose.as_ref().and_then(|c| c.read(cx).error.clone()));
+    let error = view.read_with(cx, |v, cx| v.compose.as_deref().and_then(|c| c.read(cx).error.clone()));
     assert!(error.as_deref().is_some_and(|e| e.contains("\"invoice.zip\" is dangerous")), "{error:?}");
     cx.update(|_, cx| assert!(!super::super::compose_window::sending_now(cx), "a new send may start"));
 }
@@ -485,7 +485,7 @@ fn a_forward_still_being_checked_waits(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes("ctrl-enter");
     assert!(rec.take().is_empty(), "nothing goes out while the check runs");
-    let error = view.read_with(cx, |v, cx| v.compose.as_ref().and_then(|c| c.read(cx).error.clone()));
+    let error = view.read_with(cx, |v, cx| v.compose.as_deref().and_then(|c| c.read(cx).error.clone()));
     assert!(error.as_deref().is_some_and(|e| e.contains("still checking")), "{error:?}");
     cx.update(|_, cx| assert!(!super::super::compose_window::sending_now(cx)));
     view.update(cx, |v, _| {

@@ -131,7 +131,7 @@ fn an_event_shows_its_reminder_and_only_a_changed_one_is_sent(cx: &mut TestAppCo
         });
         view.update(cx, |v, cx| v.open_event_form(crate::event_form::Target::Existing(event), cx));
         cx.run_until_parked();
-        view.read_with(cx, |v, _| v.event_form.clone()).expect("form open")
+        view.read_with(cx, |v, _| v.event_form.as_deref().cloned()).expect("form open")
     };
     let saved = |cx: &mut VisualTestContext| {
         rec.events.try_send(Event::EventSaved { account, deleted: false }).unwrap();

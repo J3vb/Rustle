@@ -63,7 +63,7 @@ fn rules_can_be_turned_off_and_deleted_and_escape_closes(cx: &mut TestAppContext
     pick(cx, "menu-rules");
     click(cx, "rule-toggle-0");
     assert!(!stored_rules(&view, cx)[0].enabled);
-    let dialog_sees = view.read_with(cx, |v, cx| v.rules_dialog.as_ref().unwrap().0.read(cx).rules().len());
+    let dialog_sees = view.read_with(cx, |v, cx| v.rules_dialog.as_deref().unwrap().read(cx).rules().len());
     assert_eq!(dialog_sees, 1);
     click(cx, "rule-delete-0");
     assert!(stored_rules(&view, cx).is_empty());
