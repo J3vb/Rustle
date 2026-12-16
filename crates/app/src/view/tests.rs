@@ -480,6 +480,7 @@ mod snooze;
 mod tags;
 mod tasks;
 mod templates;
+mod top_bar;
 mod tray;
 mod unsubscribe;
 mod web;

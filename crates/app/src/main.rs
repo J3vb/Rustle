@@ -356,7 +356,11 @@ fn open_main(
     let paths = paths.clone();
     let reminders = back.map(|b| b.reminders);
     let place = layout_file.0.as_deref().map(Layout::load).and_then(|l| l.window);
-    cx.open_window(placed_window_options("Rustle", 1280., 800., place, cx), move |window, cx| {
+    let mut options = placed_window_options("Rustle", 1280., 800., place, cx);
+    if let Some(bar) = options.titlebar.as_mut() {
+        bar.appears_transparent = view::OWN_TITLE_BAR;
+    }
+    cx.open_window(options, move |window, cx| {
         let view = cx.new(|cx| {
             let mut view = MailView::new(store, link::EngineLink::new(engine), logs.clone(), layout_file, cx);
             view.use_settings(settings_file, cx);

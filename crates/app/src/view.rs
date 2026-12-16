@@ -96,6 +96,7 @@ mod snooze;
 mod subject_line;
 mod tags;
 mod taskbar;
+mod top_bar;
 mod undo_send;
 mod unsubscribe;
 mod web;
@@ -113,12 +114,12 @@ pub use frame::window_title;
 use frame::{STATUS_BAR_H, hint_button, resize_handle};
 use menu::{ContextMenu, MenuAbout, MenuItem};
 use open_view::Open;
-use screens::screen_tab;
 
 pub use away::Locked;
 use message_row::{message_row, one_line, shown_subject};
 pub use read_aloud::stop_reading;
 pub use taskbar::show_unread_on_taskbar;
+pub use top_bar::OWN_TITLE_BAR;
 pub use web::WebMaker;
 
 actions!(
@@ -305,6 +306,8 @@ pub struct MailView {
     outbox: Vec<rustle_domain::OutboxItem>,
     /// The reading pane shows the outbox.
     show_outbox: bool,
+    /// Rustle draws the title bar and the window buttons itself (Windows).
+    own_title_bar: bool,
     undo_send: Option<undo_send::UndoSend>,
     confirm_outbox_delete: Option<rustle_domain::OutboxId>,
     /// Text marked with the mouse in the open message.
@@ -456,7 +459,7 @@ impl MailView {
             Self::follow_main_lock(cx);
         }
         let layout = layout_file.0.as_deref().map(Layout::load).unwrap_or_default();
-        let search = cx.new(|cx| TextInput::new("Search all mail   Ctrl E", 0, cx).named("Search all mail"));
+        let search = cx.new(|cx| TextInput::new("Search all mail", 0, cx).named("Search all mail"));
         let (quick_text, quick_sub) = quick_filter::text_box(cx);
         let search_sub = cx.subscribe(&search, |this: &mut Self, input, _: &Changed, cx| {
             let query = input.read(cx).text().to_string();
@@ -530,6 +533,7 @@ impl MailView {
             confirm_draft_delete: None,
             outbox: store.outbox_list().unwrap_or_default(),
             show_outbox: false,
+            own_title_bar: top_bar::OWN_TITLE_BAR,
             undo_send: None,
             confirm_outbox_delete: None,
             text_sel: None,
@@ -839,6 +843,13 @@ impl Render for MailView {
             .children(self.render_undo_send(cx))
             .child(self.render_status_bar(cx));
 
+        let pdf_big = self.render_pdf_big(f32::from(window.viewport_size().width), cx);
+        let link_warning = self.render_link_warning(cx);
+        let delete_question = self.render_delete_question(cx);
+        let unsubscribe = self.render_unsubscribe_card(cx);
+        let covered = self.dims_window(
+            pdf_big.is_some() || link_warning.is_some() || delete_question.is_some() || unsubscribe.is_some(),
+        );
         div()
             .relative()
             .size_full()
@@ -851,87 +862,92 @@ impl Render for MailView {
                     this.open_mail_files(paths.paths().to_vec(), cx);
                 }
             }))
-            .children(self.render_pdf_big(f32::from(window.viewport_size().width), cx))
+            .child(self.overlay_layer().children(pdf_big))
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
-            .children(self.render_rules_dialog())
-            .when(self.keys_open, |d| d.child(self.render_key_list(cx)))
-            .when_some(self.folder_dialog.as_deref().cloned(), |d, dialog| {
-                d.child(
-                    div()
-                        .id("folder-dialog-overlay")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_4()
-                        .bg(gpui::hsla(0., 0., 0., 0.55))
-                        .child(dialog),
-                )
-            })
-            .when_some(self.password_dialog.as_deref().cloned(), |d, dialog| {
-                d.child(
-                    div()
-                        .id("password-dialog-overlay")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_4()
-                        .bg(gpui::hsla(0., 0., 0., 0.55))
-                        .child(dialog),
-                )
-            })
-            .when_some(self.settings_view.as_deref().cloned(), |d, view| {
-                d.child(
-                    div()
-                        .id("settings-overlay")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_4()
-                        .bg(gpui::hsla(0., 0., 0., 0.55))
-                        .child(view),
-                )
-            })
-            .when_some(self.web_form.as_deref().cloned(), |d, form| d.child(web_calendars::overlay(form)))
-            .when_some(self.event_form.as_deref().cloned(), |d, form| {
-                d.child(
-                    div()
-                        .id("event-form-overlay")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(gpui::hsla(0., 0., 0., 0.55))
-                        .child(form),
-                )
-            })
-            .when_some(self.form.as_deref().cloned(), |d, form| {
-                d.child(
-                    div()
-                        .id("form-overlay")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(gpui::hsla(0., 0., 0., 0.55))
-                        .child(form),
-                )
-            })
-            .children(self.render_link_warning(cx))
-            .children(self.render_delete_question(cx))
-            .children(self.render_unsubscribe_card(cx))
+            .child(
+                self.overlay_layer()
+                    .children(self.render_rules_dialog())
+                    .when(self.keys_open, |d| d.child(self.render_key_list(cx)))
+                    .when_some(self.folder_dialog.as_deref().cloned(), |d, dialog| {
+                        d.child(
+                            div()
+                                .id("folder-dialog-overlay")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .p_4()
+                                .bg(gpui::hsla(0., 0., 0., 0.55))
+                                .child(dialog),
+                        )
+                    })
+                    .when_some(self.password_dialog.as_deref().cloned(), |d, dialog| {
+                        d.child(
+                            div()
+                                .id("password-dialog-overlay")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .p_4()
+                                .bg(gpui::hsla(0., 0., 0., 0.55))
+                                .child(dialog),
+                        )
+                    })
+                    .when_some(self.settings_view.as_deref().cloned(), |d, view| {
+                        d.child(
+                            div()
+                                .id("settings-overlay")
+                                .debug_selector(|| "settings-overlay".into())
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .p_4()
+                                .bg(gpui::hsla(0., 0., 0., 0.55))
+                                .child(view),
+                        )
+                    })
+                    .when_some(self.web_form.as_deref().cloned(), |d, form| d.child(web_calendars::overlay(form)))
+                    .when_some(self.event_form.as_deref().cloned(), |d, form| {
+                        d.child(
+                            div()
+                                .id("event-form-overlay")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(gpui::hsla(0., 0., 0., 0.55))
+                                .child(form),
+                        )
+                    })
+                    .when_some(self.form.as_deref().cloned(), |d, form| {
+                        d.child(
+                            div()
+                                .id("form-overlay")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(gpui::hsla(0., 0., 0., 0.55))
+                                .child(form),
+                        )
+                    })
+                    .children(link_warning)
+                    .children(delete_question)
+                    .children(unsubscribe),
+            )
+            .when(self.own_title_bar, |d| d.child(self.render_window_buttons(covered, window)))
             .into_any_element()
     }
 }
