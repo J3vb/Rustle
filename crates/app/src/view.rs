@@ -247,6 +247,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     ]
     .into_iter()
     .chain(pdf_big::key_bindings())
+    .chain(read_aloud::key_bindings())
     .chain(tags::key_bindings(mail))
     .collect()
 }
@@ -734,6 +735,7 @@ impl Render for MailView {
             BodyView::Ready(id, _) | BodyView::Loading(id) | BodyView::Failed(id, _) => Some(*id),
             BodyView::Nothing => None,
         };
+        self.sync_reading(shown, cx);
         if shown != self.reading_shown {
             self.reading_shown = shown;
             self.reading_scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -814,6 +816,7 @@ impl Render for MailView {
             .on_action(cx.listener(Self::open_snooze_menu))
             .on_action(cx.listener(Self::close_menu))
             .on_action(cx.listener(Self::copy_text))
+            .on_action(cx.listener(Self::read_aloud_key))
             .on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(Self::focus_quick_filter))
             .on_action(cx.listener(Self::show_mail))

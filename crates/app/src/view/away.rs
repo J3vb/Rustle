@@ -177,6 +177,7 @@ impl MailView {
         self.away.waiting = None;
         self.away.away.locking = true;
         tracing::info!(?why, "locking Rustle");
+        super::stop_reading();
         // A mail still being sent after the wait is kept as a draft too: a copy in Drafts is
         // better than a mail that is lost. The unlock screen says so.
         let mut composes: Vec<_> = self.compose.as_deref().cloned().into_iter().collect();
