@@ -1,0 +1,264 @@
+//! What engine events do to the state: sync status, new mail, problems, sign-in.
+
+use super::*;
+
+impl MailState {
+    pub fn is_syncing(&self, account: AccountId) -> bool {
+        self.syncing.contains(&account)
+    }
+
+    pub fn apply_event(&mut self, event: &Event) {
+        match event {
+            Event::SyncStarted { account } => {
+                self.syncing.insert(*account);
+            }
+            Event::SyncFinished { account, report } => {
+                self.syncing.remove(account);
+                self.set_sign_in(*account, false);
+                self.last_sync = Some(chrono::Local::now());
+                self.status = if report.folder_errors.is_empty() {
+                    Status::Ok(format!("Synced: {} new", report.new_messages))
+                } else {
+                    Status::Error(format!("Synced with {} folder errors", report.folder_errors.len()))
+                };
+                self.reload();
+            }
+            Event::FoldersRefreshed { .. } => self.reload(),
+            Event::NewMail { mail, .. } => {
+                self.status = Status::Ok(match mail.as_slice() {
+                    [one] if !one.from.is_empty() => format!("New mail from {}", one.from),
+                    [_] => "1 new message".into(),
+                    many => format!("{} new messages", many.len()),
+                });
+                self.reload();
+            }
+            Event::UpdateAvailable { version } => {
+                // A newer check never undoes a download in progress or done.
+                if matches!(self.update, Update::None | Update::Available(_)) {
+                    self.update = Update::Available(version.clone());
+                }
+            }
+            Event::UpdateReady { version, path } => {
+                self.update = Update::Ready { version: version.clone(), path: path.clone() };
+                self.status = Status::Ok(format!("Rustle {version} is downloaded. Restart to update."));
+            }
+            Event::UpdateFailed { error } => {
+                if let Update::Downloading(v) = &self.update {
+                    self.update = Update::Available(v.clone());
+                }
+                self.status = Status::Error(format!("Update: {error}"));
+            }
+            Event::CalendarSynced { .. }
+            | Event::ContactsSynced { .. }
+            | Event::WebCalendarAdded { .. }
+            | Event::WebCalendarFailed { .. } => {}
+            Event::ContactsFailed { account, error, needs_sign_in } => {
+                let email = self
+                    .accounts
+                    .iter()
+                    .find(|t| t.account.id == *account)
+                    .map(|t| t.account.config.email.clone())
+                    .unwrap_or_default();
+                self.status = Status::Error(if let Some(advice) = self.permission_advice(*account, error) {
+                    format!("{email} contacts: {advice}")
+                } else if *needs_sign_in {
+                    format!("{email}: contacts need you to sign in again (click the account)")
+                } else {
+                    format!("{email} contacts: {error}")
+                });
+            }
+            Event::CalendarFailed { account, error, needs_sign_in } => {
+                let email = self
+                    .accounts
+                    .iter()
+                    .find(|t| t.account.id == *account)
+                    .map(|t| t.account.config.email.clone())
+                    .unwrap_or_default();
+                self.status = Status::Error(if *needs_sign_in {
+                    format!("{email}: calendar needs you to sign in again (click the account)")
+                } else {
+                    format!("{email} calendar: {error}")
+                });
+            }
+            Event::SyncFailed { account, error, needs_sign_in } => {
+                self.syncing.remove(account);
+                self.set_sign_in(*account, *needs_sign_in);
+                let email = self
+                    .accounts
+                    .iter()
+                    .find(|t| t.account.id == *account)
+                    .map(|t| t.account.config.email.clone())
+                    .unwrap_or_default();
+                self.status = Status::Error(format!("{email}: {error}"));
+            }
+            Event::OlderLoaded { folder, loaded, .. } => {
+                if self.loading_older == Some(*folder) {
+                    self.loading_older = None;
+                }
+                self.status = Status::Ok(match *loaded {
+                    0 => "No older messages on the server".into(),
+                    1 => "Loaded 1 older message".into(),
+                    n => format!("Loaded {n} older messages"),
+                });
+                if self.selected_folder == Some(*folder) && self.search.is_none() && !self.all_inboxes {
+                    // Make room so the new rows show up right under the ones already there.
+                    self.limit = self.limit.max(self.loaded_len() as u32).saturating_add(*loaded as u32);
+                }
+                self.reload();
+            }
+            Event::OlderFailed { folder, error } => {
+                if self.loading_older == Some(*folder) {
+                    self.loading_older = None;
+                }
+                self.status = Status::Error(format!("Could not load older mail: {error}"));
+            }
+            Event::BodyReady { message } => {
+                if self.body == BodyView::Loading(*message) {
+                    if !self.show_cached(*message) {
+                        self.body = BodyView::Failed(*message, "downloaded message could not be read".into());
+                    }
+                    let cmds = self.load_pictures(false);
+                    self.pending.extend(cmds);
+                }
+            }
+            Event::BodyFailed { message, error } => {
+                if self.body == BodyView::Loading(*message) {
+                    self.body = BodyView::Failed(*message, error.clone());
+                }
+            }
+            Event::FlagsUpdated { message, flags } => {
+                if let Some(m) = self.loaded_mut().find(|m| m.id == *message) {
+                    m.flags = *flags;
+                }
+                self.refresh_counts();
+            }
+            Event::ActionFailed { error, .. } => {
+                self.status = Status::Error(error.clone());
+            }
+            Event::FlagsChanged { changed, error } => {
+                self.status = match error {
+                    Some(e) => Status::Error(format!("Some messages were not changed: {e}")),
+                    None if *changed == 1 => Status::Ok("Changed 1 message".into()),
+                    None => Status::Ok(format!("Changed {changed} messages")),
+                };
+                // The store has the truth now, also for rows the server refused.
+                self.reload();
+            }
+            Event::AccountAdded { .. } => {
+                self.status = Status::Ok("Account added".into());
+                self.reload();
+            }
+            Event::SignedIn { account } => {
+                self.set_sign_in(*account, false);
+                self.status = Status::Ok("Signed in".into());
+                // Its name or servers may have changed with it.
+                self.reload();
+            }
+            Event::AccountRemoved { .. } => {
+                self.status = Status::Ok("Account removed".into());
+                self.reload();
+            }
+            Event::AccountSetupFailed { error, .. } => {
+                self.status = Status::Error(error.clone());
+            }
+            Event::EventSaved { deleted, .. } => {
+                self.status = Status::Ok(if *deleted { "Event deleted".into() } else { "Event saved".into() });
+            }
+            Event::EventFailed { error, .. } => {
+                self.status = Status::Error(format!("Event not saved: {error}"));
+            }
+            Event::MessageSent { saved_copy, .. } => {
+                self.status = Status::Ok(if *saved_copy { "Sent, copy saved in Sent".into() } else { "Sent".into() });
+            }
+            Event::SendQueued { id, .. } => self.status = Status::Ok(self.queued_text(*id)),
+            Event::OutboxChanged => {}
+            Event::SendFailed { error, kept, .. } => {
+                use rustle_engine::Kept;
+                self.status = Status::Error(match kept {
+                    Kept::No => format!("Not sent: {error}"),
+                    Kept::WillRetry => {
+                        format!("Not sent yet: {error}. It waits in the Outbox and Rustle tries again by itself.")
+                    }
+                    Kept::Stopped => format!("Not sent: {error}. It is in the Outbox, at the top of the window."),
+                });
+            }
+            Event::FolderEmptied { count, .. } => {
+                let noun = if *count == 1 { "message" } else { "messages" };
+                self.status = Status::Ok(format!("Deleted {count} {noun} for good"));
+                self.reload();
+            }
+            Event::Relocated { count, .. } => {
+                let noun = if *count == 1 { "message" } else { "messages" };
+                self.status = Status::Ok(format!("Moved {count} {noun}"));
+                self.refresh_counts();
+            }
+            Event::RulesRan { acted, error, .. } => self.rules_ran(*acted, error.as_deref()),
+            Event::Unsubscribed { error, .. } => self.status = unsubscribe::status(error.as_deref()),
+            Event::ImagesReady { message } => {
+                if matches!(&self.body, BodyView::Ready(id, _) if id == message) {
+                    self.load_pictures(false);
+                }
+            }
+            Event::RelocateFailed { error, .. } => {
+                self.status = Status::Error(format!("Could not move or delete: {error}"));
+                self.reload();
+            }
+            Event::FolderEdited { edit, .. } => {
+                self.status = Status::Ok(match edit {
+                    FolderEdit::Created { name, .. } => format!("Folder \"{name}\" created"),
+                    FolderEdit::Renamed { name, .. } => format!("Folder renamed to \"{name}\""),
+                    FolderEdit::Deleted { name, messages: 0, .. } => format!("Folder \"{name}\" deleted"),
+                    FolderEdit::Deleted { name, messages: 1, to_trash: true } => {
+                        format!("Folder \"{name}\" deleted. Its message is in Trash.")
+                    }
+                    FolderEdit::Deleted { name, messages, to_trash: true } => {
+                        format!("Folder \"{name}\" deleted. Its {messages} messages are in Trash.")
+                    }
+                    FolderEdit::Deleted { name, messages, to_trash: false } => {
+                        let noun = if *messages == 1 { "message" } else { "messages" };
+                        format!("Folder \"{name}\" and its {messages} {noun} deleted for good")
+                    }
+                });
+                // If the open folder was the deleted one, this goes back to the Inbox.
+                self.reload();
+                self.settle_folder_edits(match edit {
+                    FolderEdit::Renamed { folder, .. } => Some(*folder),
+                    _ => None,
+                });
+                // A new name can be one that is hidden by default (Sync Issues).
+                self.leave_hidden_folder();
+            }
+            Event::FolderEditFailed { folder, error } => {
+                self.status = Status::Error(format!("Folder not changed: {error}"));
+                if let Some(folder) = folder {
+                    self.settle_failed_edit(*folder);
+                }
+                self.reload();
+            }
+        }
+        self.note_problem();
+        // A sync that is still running must not hide a problem: the status bar
+        // shows that it is syncing next to the message (`syncing_accounts`).
+        if !self.syncing.is_empty() && !matches!(self.status, Status::Error(_)) {
+            self.status = Status::Syncing(self.syncing.len());
+        }
+    }
+
+    /// Put the problem on the status line, if there is one, in the notice list.
+    pub fn note_problem(&mut self) {
+        if let Status::Error(text) = &self.status {
+            self.notices.note(text, chrono::Local::now());
+        }
+    }
+
+    /// How many accounts are syncing right now.
+    pub fn syncing_accounts(&self) -> usize {
+        self.syncing.len()
+    }
+
+    pub(super) fn set_sign_in(&mut self, account: AccountId, value: bool) {
+        if let Some(t) = self.accounts.iter_mut().find(|t| t.account.id == account) {
+            t.needs_sign_in = value;
+        }
+    }
+}
