@@ -35,20 +35,25 @@ impl Voice {
         None
     }
 
-    /// Start reading `text`; whatever was being read stops. Returns at once.
+    /// Start reading `text`; whatever was being read stops. Returns at once; only a
+    /// voice that is gone is an error here.
     pub fn speak(&self, text: &str) -> Result<(), String> {
         #[cfg(windows)]
         {
             use windows::Win32::Media::Speech::{SPF_ASYNC, SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK};
             let text = text.to_string();
             let flags = (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0 | SPF_IS_NOT_XML.0) as u32;
-            let started = self.voice.ask(move |voice| {
+            // Not waited for: the first time, the voice takes a while to load, and it then
+            // speaks anyway. A failure is logged there.
+            self.voice.tell(move |voice| {
                 let text = windows::core::HSTRING::from(text);
                 // SAFETY: `text` is a valid wide string for the call; SAPI copies it before it
                 // returns, also with SPF_ASYNC.
-                unsafe { voice.Speak(&text, flags, None) }.map(|_| ()).map_err(|e| e.to_string())
+                if let Err(e) = unsafe { voice.Speak(&text, flags, None) } {
+                    tracing::warn!(error = %e, "the voice could not read the mail");
+                }
             });
-            started.unwrap_or_else(|| Err("the voice did not answer".into()))
+            Ok(())
         }
         #[cfg(not(windows))]
         {
@@ -81,7 +86,9 @@ impl Voice {
                 // "Not done" counts: the first time, the voice takes a moment before it speaks.
                 ok && status.dwRunningState & SPRS_DONE.0 as u32 == 0
             });
-            speaking.unwrap_or(false)
+            // No answer (the voice is still loading or busy) counts as speaking: the Stop
+            // button stays.
+            speaking.unwrap_or(true)
         }
         #[cfg(not(windows))]
         false

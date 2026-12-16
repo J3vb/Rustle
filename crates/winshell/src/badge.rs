@@ -126,7 +126,13 @@ impl Badge {
 
     #[cfg(windows)]
     fn apply(&self, unread: u32) -> bool {
-        self.inner.ask(move |overlay| overlay.set(unread)).unwrap_or(false)
+        // Not waited for: Explorer may want something from Rustle's window first, which
+        // the window's thread can't give while it waits. A count that did not show is
+        // shown again by `refresh`.
+        self.inner.tell(move |overlay| {
+            overlay.set(unread);
+        });
+        true
     }
 
     #[cfg(not(windows))]

@@ -9,6 +9,8 @@
 //! thread, and that is waited for: never at the very end of the program, where letting go
 //! of a COM object can hang it.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -31,8 +33,16 @@ pub(crate) struct Worker<T> {
     jobs: Option<mpsc::Sender<Job<T>>>,
     /// Closes when the thread has let go of the object.
     ended: mpsc::Receiver<()>,
+    /// Asked jobs that ran out of time and still run: later questions get no answer at
+    /// once instead of waiting behind them.
+    late: Arc<AtomicUsize>,
     name: String,
 }
+
+/// Where one asked job is: running, answered in time, or given up on.
+const RUNNING: u8 = 0;
+const DONE: u8 = 1;
+const GIVEN_UP: u8 = 2;
 
 impl<T: 'static> Worker<T> {
     /// Start a thread named `name` and make the object there. `None` when there is no
@@ -60,7 +70,7 @@ impl<T: 'static> Worker<T> {
             return None;
         }
         match is_made.recv_timeout(START_WITHIN) {
-            Ok(true) => Some(Self { jobs: Some(jobs), ended, name: name.into() }),
+            Ok(true) => Some(Self { jobs: Some(jobs), ended, late: Arc::default(), name: name.into() }),
             Ok(false) => None,
             Err(_) => {
                 tracing::warn!(name, "a Windows part took too long to start; going on without it");
@@ -69,21 +79,38 @@ impl<T: 'static> Worker<T> {
         }
     }
 
-    /// Run `job` on the object and wait for its answer. `None` when the thread is gone
-    /// or the answer did not come in time.
+    /// Run `job` on the object and wait for its answer. `None` when the thread is gone,
+    /// the answer did not come in time, or an earlier question still has not been
+    /// answered (then at once: a stuck Windows part never holds the window twice).
     pub(crate) fn ask<R: Send + 'static>(&self, job: impl FnOnce(&T) -> R + Send + 'static) -> Option<R> {
+        if self.late.load(Ordering::SeqCst) > 0 {
+            return None;
+        }
         let (answer, answered) = mpsc::sync_channel(1);
+        let state = Arc::new(AtomicU8::new(RUNNING));
+        let (job_state, late) = (state.clone(), self.late.clone());
         self.jobs
             .as_ref()?
             .send(Box::new(move |object| {
                 let _ = answer.send(job(object));
+                if job_state.compare_exchange(RUNNING, DONE, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                    late.fetch_sub(1, Ordering::SeqCst);
+                }
             }))
             .ok()?;
-        let got = answered.recv_timeout(ANSWER_WITHIN).ok();
-        if got.is_none() {
-            tracing::warn!(name = %self.name, "a Windows part did not answer in time");
+        match answered.recv_timeout(ANSWER_WITHIN) {
+            Ok(got) => Some(got),
+            Err(_) => {
+                if state.compare_exchange(RUNNING, GIVEN_UP, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                    self.late.fetch_add(1, Ordering::SeqCst);
+                    tracing::warn!(name = %self.name, "a Windows part did not answer in time");
+                    None
+                } else {
+                    // Answered just now, after all.
+                    answered.try_recv().ok()
+                }
+            }
         }
-        got
     }
 
     /// Run `job` on the object without waiting for it.
@@ -131,6 +158,22 @@ mod tests {
         worker.tell(|n| n.set(n.get() + 1));
         worker.tell(|n| n.set(n.get() * 10));
         assert_eq!(worker.ask(|n| n.get()), Some(10), "told jobs ran first, in order");
+    }
+
+    #[test]
+    fn after_a_late_answer_later_questions_do_not_wait_until_it_is_done() {
+        let worker = Worker::start("test-worker", || Some(())).unwrap();
+        let (go, wait) = mpsc::channel::<()>();
+        assert_eq!(worker.ask(move |_| wait.recv().is_ok()), None, "first question runs late");
+        let started = std::time::Instant::now();
+        assert_eq!(worker.ask(|_| 1), None);
+        assert!(started.elapsed() < Duration::from_millis(500), "no second wait");
+        go.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while worker.late.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(worker.ask(|_| 2), Some(2), "answers again once the late one is done");
     }
 
     #[test]
