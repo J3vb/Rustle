@@ -7991,6 +7991,7 @@ mod tests {
     mod sidebar;
     mod snooze;
     mod tags;
+    mod tasks;
     mod templates;
     mod unsubscribe;
     mod web;

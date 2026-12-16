@@ -347,4 +347,14 @@ pub const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX rules_account ON rules(account_id, position);
     "#,
+    // 27: the task list (to-dos), kept on this computer only.
+    r#"
+    CREATE TABLE tasks (
+        id          INTEGER PRIMARY KEY,
+        title       TEXT NOT NULL,
+        due         TEXT,
+        done_at     INTEGER,
+        created_at  INTEGER NOT NULL
+    );
+    "#,
 ];
