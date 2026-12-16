@@ -98,11 +98,11 @@ impl MailState {
                 (t.account.id, t.account.config.display_name.trim().to_string(), provider_word(email))
             })
             .collect();
-        let mut labels = HashMap::new();
-        for tree in &self.accounts {
-            let email = tree.account.config.email.trim();
-            let Some((_, name, provider)) = names.iter().find(|(id, ..)| *id == tree.account.id) else { continue };
-            let others = || names.iter().filter(|(id, ..)| *id != tree.account.id);
+        let mut picked: Vec<(AccountId, String)> = Vec::new();
+        for (id, name, provider) in &names {
+            let email = self.accounts.iter().find(|t| t.account.id == *id).map(|t| t.account.config.email.trim());
+            let email = email.unwrap_or_default();
+            let others = || names.iter().filter(|(other, ..)| other != id);
             let clash =
                 |word: &str| others().any(|(_, n, p)| n.eq_ignore_ascii_case(word) || p.eq_ignore_ascii_case(word));
             let label = if !name.is_empty() && !others().any(|(_, n, _)| n.eq_ignore_ascii_case(name)) {
@@ -112,9 +112,29 @@ impl MailState {
             } else {
                 email.split('@').next().filter(|local| !local.is_empty()).unwrap_or(email).to_string()
             };
-            labels.extend(tree.folders.iter().map(|f| (f.id, label.clone())));
+            picked.push((*id, label));
         }
-        labels
+        // Short names that still meet (jeroen@outlook.com and jeroen@outlook.be) say the whole address.
+        let labels: Vec<(AccountId, String)> = picked
+            .iter()
+            .map(|(id, label)| {
+                let twice = picked.iter().any(|(other, l)| other != id && l.eq_ignore_ascii_case(label));
+                let email = || {
+                    self.accounts
+                        .iter()
+                        .find(|t| t.account.id == *id)
+                        .map(|t| t.account.config.email.trim().to_string())
+                };
+                (*id, if twice { email().unwrap_or_else(|| label.clone()) } else { label.clone() })
+            })
+            .collect();
+        let mut by_folder = HashMap::new();
+        for tree in &self.accounts {
+            if let Some((_, label)) = labels.iter().find(|(id, _)| *id == tree.account.id) {
+                by_folder.extend(tree.folders.iter().map(|f| (f.id, label.clone())));
+            }
+        }
+        by_folder
     }
 
     /// A search on top of All inboxes ends: All inboxes shows again from its first page.
@@ -247,9 +267,14 @@ impl MailState {
 pub(super) fn provider_word(email: &str) -> String {
     let domain = email.rsplit_once('@').map(|(_, d)| d).unwrap_or_default();
     let parts: Vec<&str> = domain.split('.').filter(|p| !p.is_empty()).collect();
+    // A country domain with a second level, such as yahoo.co.uk or bigpond.com.au.
+    let second_level = |p: &str| {
+        matches!(p.to_ascii_lowercase().as_str(), "co" | "com" | "net" | "org" | "ac" | "gov" | "edu" | "ne" | "or")
+    };
     let word = match parts.as_slice() {
         [] => "",
         [one] => one,
+        [.., word, second, top] if second_level(second) && top.chars().count() == 2 => word,
         [.., word, _top] => word,
     };
     let mut chars = word.chars();

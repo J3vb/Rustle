@@ -264,6 +264,25 @@ fn accounts_with_the_same_name_are_told_apart_by_a_short_name() {
     assert_eq!(s.account_name_of(google).as_deref(), Some("Gmail"));
 }
 
+/// Review: two short names that still meet (same name, same provider, same start of
+/// the address) told nothing apart. Those rows say the whole address.
+#[test]
+fn short_names_that_still_meet_fall_back_to_the_address() {
+    let (store, _, inbox, _) = store_with_mail();
+    let com = store.insert_account(&preset(Provider::Custom, "me@outlook.com", "Me")).unwrap();
+    let be = store.insert_account(&preset(Provider::Custom, "me@outlook.be", "Me")).unwrap();
+    let work = store.insert_account(&preset(Provider::Telenet, "work@example.org", "work")).unwrap();
+    let folders: Vec<_> = [com, be, work]
+        .into_iter()
+        .map(|acc| store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap())
+        .collect();
+    let s = MailState::new(store);
+    assert_eq!(s.account_name_of(folders[0]).as_deref(), Some("me@outlook.com"));
+    assert_eq!(s.account_name_of(folders[1]).as_deref(), Some("me@outlook.be"));
+    assert_eq!(s.account_name_of(inbox).as_deref(), Some("Telenet"), "its provider is its own");
+    assert_eq!(s.account_name_of(folders[2]).as_deref(), Some("work"), "a unique name stays");
+}
+
 #[test]
 fn the_provider_is_the_word_before_the_top_domain() {
     assert_eq!(super::super::all_inboxes::provider_word("a@gmail.com"), "Gmail");
@@ -271,6 +290,9 @@ fn the_provider_is_the_word_before_the_top_domain() {
     assert_eq!(super::super::all_inboxes::provider_word("c@localhost"), "Localhost");
     assert_eq!(super::super::all_inboxes::provider_word("no-domain"), "");
     assert_eq!(super::super::all_inboxes::provider_word("d@é.be"), "É");
+    assert_eq!(super::super::all_inboxes::provider_word("e@yahoo.co.uk"), "Yahoo", "review: not \"Co\"");
+    assert_eq!(super::super::all_inboxes::provider_word("f@bigpond.com.au"), "Bigpond");
+    assert_eq!(super::super::all_inboxes::provider_word("g@co.uk"), "Co");
 }
 
 /// Own replies in All inboxes: every account's answers show in its own conversations,
