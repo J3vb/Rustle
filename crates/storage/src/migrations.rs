@@ -391,4 +391,11 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (group_id, email)
     ) WITHOUT ROWID;
     "#,
+    // 30: recent searches, shown under the search box. Text only, on this PC.
+    r#"
+    CREATE TABLE recent_searches (
+        query    TEXT PRIMARY KEY COLLATE NOCASE,
+        used_at  INTEGER NOT NULL
+    );
+    "#,
 ];

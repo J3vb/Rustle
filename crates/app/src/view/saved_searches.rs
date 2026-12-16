@@ -40,7 +40,7 @@ impl MailView {
         cx.notify();
     }
 
-    fn run_saved_search(&mut self, query: String, cx: &mut Context<Self>) {
+    pub(super) fn run_saved_search(&mut self, query: String, cx: &mut Context<Self>) {
         tracing::info!("saved search run");
         self.search.update(cx, |input, cx| input.set_text(query, cx));
         self.search_now(cx);

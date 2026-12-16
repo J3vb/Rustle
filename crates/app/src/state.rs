@@ -7,6 +7,8 @@ use rustle_engine::{Command, Event, FlagChange, FolderEdit};
 use rustle_storage::Store;
 use tracing::{debug, error, info};
 
+pub use search_place::SearchPlace;
+
 use crate::sidebar::{Collapsed, Hidden, Order, arrange};
 
 mod all_inboxes;
@@ -23,6 +25,7 @@ mod outbox;
 mod own_replies;
 mod quick;
 mod rules;
+mod search_place;
 mod selection;
 mod snooze;
 mod tags;
@@ -142,6 +145,7 @@ pub struct MailState {
     /// While set, the list shows search results from all folders instead of one folder.
     pub search: Option<String>,
     quick: rustle_storage::QuickFilter, // see state/quick.rs
+    search_place: search_place::SearchPlace,
     list_order: rustle_storage::ListOrder,
     /// Pictures of the open message by their `src` (cid: or web address).
     pub pictures: std::collections::HashMap<String, Picture>,
@@ -275,6 +279,7 @@ impl MailState {
             body: BodyView::Nothing,
             search: None,
             quick: Default::default(),
+            search_place: Default::default(),
             list_order: Default::default(),
             pictures: std::collections::HashMap::new(),
             sent_pictures: std::collections::HashMap::new(),

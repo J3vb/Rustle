@@ -78,6 +78,10 @@ impl MailView {
     ) {
         window.focus(&self.focus, cx);
         self.move_menu = false;
+        if self.state.search.is_some() {
+            // A result was worth opening: the search goes in the recent ones.
+            self.remember_search(cx);
+        }
         if modifiers.shift {
             self.state.select_range_to(ix);
         } else if modifiers.secondary(cx) {

@@ -1,7 +1,19 @@
 //! What the search box understands: words, and filters such as `from:anna`,
-//! `has:attachment`, `is:unread`, `is:flagged`, `after:2026-12-01`, `before:2026-12-31`.
+//! `has:attachment`, `is:unread`, `is:flagged`, `tag:work`, `after:2026-12-01`,
+//! `before:2026-12-31`, `after:today`, `after:7d`. And where a search looks.
 
-use chrono::{Local, NaiveDate, TimeZone};
+use chrono::{Duration, Local, NaiveDate, TimeZone};
+use rustle_domain::{AccountId, FolderId, TAGS};
+
+/// Where a search looks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SearchScope {
+    #[default]
+    All,
+    Account(AccountId),
+    /// These folders only (one folder, or every Inbox for "All inboxes").
+    Folders(Vec<FolderId>),
+}
 
 /// A parsed search. Words become an FTS5 query; filters become plain SQL
 /// conditions with bound values, so nothing the user types ends up in SQL text.
@@ -17,6 +29,8 @@ pub struct SearchQuery {
     pub after: Option<i64>,
     /// Unix seconds: mail before this moment (start of the day, local time).
     pub before: Option<i64>,
+    /// Colour tags the mail must all have (bit `i` is `TAGS[i]`).
+    pub tags: u16,
 }
 
 impl SearchQuery {
@@ -64,6 +78,10 @@ impl SearchQuery {
             ("is", "unread") => self.unread = Some(true),
             ("is", "read") => self.unread = Some(false),
             ("is", "flagged" | "starred") => self.flagged = true,
+            ("tag", v) => match TAGS.iter().position(|t| t.name.eq_ignore_ascii_case(v)) {
+                Some(i) => self.tags |= 1 << i,
+                None => return false,
+            },
             ("after" | "since", v) => match day_start(v) {
                 Some(t) => self.after = Some(self.after.map_or(t, |a| a.max(t))),
                 None => return false,
@@ -79,8 +97,20 @@ impl SearchQuery {
 }
 
 /// The start of a day in local time, as Unix seconds. Takes `2026-12-01`,
-/// `2026/12/01`, and the day-first `1-12-2026` / `1/12/2026`.
+/// `2026/12/01`, the day-first `1-12-2026` / `1/12/2026`, and counted back from
+/// today: `today`, `yesterday`, `7d` (the last 7 days, today too).
 fn day_start(text: &str) -> Option<i64> {
+    let today = Local::now().date_naive();
+    let back = match text {
+        "today" => Some(0),
+        "yesterday" => Some(1),
+        _ => {
+            text.strip_suffix('d').and_then(|n| n.parse::<i64>().ok()).filter(|n| (1..=3660).contains(n)).map(|n| n - 1)
+        }
+    };
+    if let Some(days) = back {
+        return local_midnight(today - Duration::days(days));
+    }
     let nums: Vec<&str> = text.split(['-', '/', '.']).collect();
     let [a, b, c] = nums[..] else { return None };
     let (y, m, d) = if a.len() == 4 {
@@ -90,10 +120,30 @@ fn day_start(text: &str) -> Option<i64> {
     } else {
         return None;
     };
-    let date = NaiveDate::from_ymd_opt(y.parse().ok()?, m.parse().ok()?, d.parse().ok()?)?;
+    local_midnight(NaiveDate::from_ymd_opt(y.parse().ok()?, m.parse().ok()?, d.parse().ok()?)?)
+}
+
+fn local_midnight(date: NaiveDate) -> Option<i64> {
     let midnight = date.and_hms_opt(0, 0, 0)?;
     // A day that starts in a clock change still has a first moment.
     Local.from_local_datetime(&midnight).earliest().map(|t| t.timestamp())
+}
+
+/// The SQL condition (on `m` for messages, `f` for folders) for `scope`; its values go in `args`.
+pub(crate) fn scope_condition(scope: &SearchScope, args: &mut Vec<rusqlite::types::Value>) -> Option<String> {
+    match scope {
+        SearchScope::All => None,
+        SearchScope::Account(account) => {
+            args.push(account.0.into());
+            Some("f.account_id = ?".into())
+        }
+        SearchScope::Folders(folders) => {
+            args.extend(folders.iter().map(|f| rusqlite::types::Value::from(f.0)));
+            // No folder: nothing found, not everything.
+            let marks = vec!["?"; folders.len()].join(", ");
+            Some(if folders.is_empty() { "0".into() } else { format!("m.folder_id IN ({marks})") })
+        }
+    }
 }
 
 /// The FTS5 query for the words of `input` (filters left out).
@@ -143,9 +193,71 @@ mod tests {
     }
 
     #[test]
+    fn days_counted_back_from_today() {
+        let today = local_midnight(Local::now().date_naive()).unwrap();
+        assert_eq!(day_start("today"), Some(today));
+        let yesterday = day_start("yesterday").unwrap();
+        assert!((today - yesterday - 86_400).abs() <= 3_600);
+        assert_eq!(day_start("1d"), Some(today), "the last 1 day is today");
+        let week = day_start("7d").unwrap();
+        assert!((today - week - 6 * 86_400).abs() <= 3_600, "the last 7 days, today too");
+        assert_eq!(day_start("0d"), None);
+        assert_eq!(day_start("xd"), None);
+        assert_eq!(SearchQuery::parse("after:7d").unwrap().after, Some(week));
+    }
+
+    #[test]
+    fn tags_by_name_any_case() {
+        let q = SearchQuery::parse("tag:work TAG:Urgent").unwrap();
+        assert_eq!(q.tags, 0b11);
+        assert_eq!(q.words, None);
+        assert_eq!(SearchQuery::parse("tag:nope").unwrap().tags, 0, "an unknown tag is a word");
+    }
+
+    #[test]
     fn two_after_filters_keep_the_later_day() {
         let q = SearchQuery::parse("after:2026-01-01 since:2026-06-01 before:2026-12-01 before:2026-09-01").unwrap();
         assert_eq!(q.after, day_start("2026-06-01"));
         assert_eq!(q.before, day_start("2026-09-01"));
+    }
+
+    /// Jeroen, 16 Dec: "Look in" all accounts, this account or this folder.
+    #[test]
+    fn a_search_looks_only_where_it_is_told() {
+        use crate::Store;
+        use crate::tests::sample_config;
+        use rustle_domain::{Address, Flags, FolderRole, MessageHeaders};
+        let store = Store::open_in_memory().unwrap();
+        let mail = |uid: u32, tags: u16| MessageHeaders {
+            uid,
+            subject: format!("Offerte {uid}"),
+            from: Some(Address { name: Some("Anna".into()), email: "anna@example.be".into() }),
+            to: vec![],
+            date: 1_000 + uid as i64,
+            flags: Flags { tags, ..Default::default() },
+            size: 10,
+            message_id_header: Some(format!("<m{uid}@x>")),
+            has_attachments: false,
+            references: Vec::new(),
+        };
+        let me = store.insert_account(&sample_config("me@telenet.be")).unwrap();
+        let you = store.insert_account(&sample_config("you@example.com")).unwrap();
+        let inbox = store.upsert_folder(me, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let jobs = store.upsert_folder(me, "Jobs", Some("/"), None).unwrap();
+        let other = store.upsert_folder(you, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        store.upsert_messages(inbox, &[mail(1, 0b10)]).unwrap();
+        store.upsert_messages(jobs, &[mail(2, 0)]).unwrap();
+        store.upsert_messages(other, &[mail(3, 0b11)]).unwrap();
+        let found = |query: &str, scope: SearchScope| -> Vec<String> {
+            store.search_in(query, &scope, 50).unwrap().into_iter().map(|m| m.subject).collect()
+        };
+        assert_eq!(found("offerte", SearchScope::All), ["Offerte 3", "Offerte 2", "Offerte 1"]);
+        assert_eq!(found("offerte", SearchScope::Account(me)), ["Offerte 2", "Offerte 1"]);
+        assert_eq!(found("offerte", SearchScope::Folders(vec![jobs])), ["Offerte 2"]);
+        assert_eq!(found("anna", SearchScope::Folders(vec![inbox, other])), ["Offerte 3", "Offerte 1"]);
+        assert!(found("offerte", SearchScope::Folders(vec![])).is_empty());
+        assert_eq!(found("tag:work", SearchScope::All), ["Offerte 3", "Offerte 1"]);
+        assert_eq!(found("tag:work tag:urgent", SearchScope::All), ["Offerte 3"]);
+        assert_eq!(found("tag:work offerte", SearchScope::Account(me)), ["Offerte 1"]);
     }
 }

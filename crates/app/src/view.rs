@@ -90,6 +90,7 @@ mod safe_link;
 mod saved_searches;
 mod screens;
 mod search;
+mod search_panel;
 mod settings_host;
 mod sidebar;
 mod snooze;
@@ -355,6 +356,7 @@ pub struct MailView {
     pub(crate) has_quit: bool,
     /// Searches kept in the folder list.
     saved_searches: Vec<rustle_storage::SavedSearch>,
+    search_panel: search_panel::SearchPanel,
     /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
     search_round: u64,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
@@ -553,6 +555,7 @@ impl MailView {
             pdf_big: None,
             pdf_big_focus: cx.focus_handle(),
             saved_searches: Self::load_saved_searches(&store),
+            search_panel: search_panel::SearchPanel { empty: true, ..Default::default() },
             search,
             _search_sub: search_sub,
             quick_text,
@@ -864,6 +867,7 @@ impl Render for MailView {
             }))
             .child(self.overlay_layer().children(pdf_big))
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
+            .when(self.search_panel_shown(), |d| d.child(self.render_search_backdrop(cx)))
             .child(
                 self.overlay_layer()
                     .children(self.render_rules_dialog())

@@ -15,6 +15,7 @@ mod migrations;
 mod outbox;
 mod own_contacts;
 pub mod paths;
+mod recent_searches;
 mod reminders;
 mod rules;
 mod saved_searches;
@@ -45,8 +46,9 @@ pub use invites::InviteAnswer;
 pub use migrations::MIGRATIONS;
 pub use outbox::INTERRUPTED as OUTBOX_INTERRUPTED;
 pub use own_contacts::{Group, clean_email, clean_name};
+pub use recent_searches::RECENT_SEARCHES_KEPT;
 pub use saved_searches::{SAVED_SEARCH_MAX, SavedSearch, saved_search_text};
-pub use search::{SearchQuery, search_query};
+pub use search::{SearchQuery, SearchScope, search_query};
 pub use tasks::{Task, clean_task_title};
 pub use templates::{TEMPLATE_BODY_MAX, TEMPLATE_NAME_MAX, Template};
 pub use ui_state::UI_STATE_MAX;
@@ -692,8 +694,13 @@ impl Store {
     }
 
     /// Search all accounts and folders, newest first. See [`SearchQuery`] for the syntax.
-    #[instrument(skip(self, query), fields(len = query.len()))]
     pub fn search(&self, query: &str, limit: u32) -> Result<Vec<MessageSummary>> {
+        self.search_in(query, &SearchScope::All, limit)
+    }
+
+    /// Search where `scope` says, newest first.
+    #[instrument(skip(self, query), fields(len = query.len()))]
+    pub fn search_in(&self, query: &str, scope: &SearchScope, limit: u32) -> Result<Vec<MessageSummary>> {
         let Some(q) = SearchQuery::parse(query) else { return Ok(Vec::new()) };
         let mut from = String::from("messages m JOIN folders f ON f.id = m.folder_id");
         let mut conds: Vec<&str> = Vec::new();
@@ -722,6 +729,12 @@ impl Store {
             conds.push("m.date < ?");
             args.push(t.into());
         }
+        if q.tags != 0 {
+            conds.push("((m.flags >> 8) & ?) = ?");
+            args.extend([i64::from(q.tags).into(), i64::from(q.tags).into()]);
+        }
+        let scope_sql = search::scope_condition(scope, &mut args);
+        conds.extend(scope_sql.as_deref());
         // Copies are dropped below, so ask for more rows than we show.
         args.push(i64::from(limit.saturating_mul(4)).into());
         let sql = format!(
