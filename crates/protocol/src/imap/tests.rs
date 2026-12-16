@@ -337,6 +337,14 @@ async fn a_dead_line_while_waiting_is_an_error_not_a_hang() {
 /// A fake server that logs in, opens any folder and answers a header fetch.
 /// Every command it gets is written to the returned list.
 async fn recording_server() -> (ServerConfig, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    recording_server_with("IMAP4rev1", "").await
+}
+
+/// Like [`recording_server`], with these capabilities and these extra items in every fetch answer.
+async fn recording_server_with(
+    caps: &'static str,
+    extra: &'static str,
+) -> (ServerConfig, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = seen.clone();
@@ -354,12 +362,13 @@ async fn recording_server() -> (ServerConfig, std::sync::Arc<std::sync::Mutex<Ve
             let opened = "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 2] ok\r\n";
             let reply = match verb.as_str() {
                 "LOGIN" => format!("{tag} OK logged in\r\n"),
+                "CAPABILITY" => format!("* CAPABILITY {caps}\r\n{tag} OK done\r\n"),
                 "EXAMINE" => format!("{opened}{tag} OK [READ-ONLY] done\r\n"),
                 "SELECT" => format!("{opened}{tag} OK [READ-WRITE] done\r\n"),
                 "UID" => {
                     let head = "Subject: Hello\r\nFrom: Ann <ann@example.org>\r\n\r\n";
                     format!(
-                        "* 1 FETCH (UID 1 FLAGS (\\Seen) RFC822.SIZE 900 BODY[HEADER.FIELDS (DATE FROM TO SUBJECT MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)] {{{}}}\r\n{head})\r\n{tag} OK done\r\n",
+                        "* 1 FETCH (UID 1 FLAGS (\\Seen Money){extra} RFC822.SIZE 900 BODY[HEADER.FIELDS (DATE FROM TO SUBJECT MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)] {{{}}}\r\n{head})\r\n{tag} OK done\r\n",
                         head.len()
                     )
                 }
@@ -373,6 +382,43 @@ async fn recording_server() -> (ServerConfig, std::sync::Arc<std::sync::Mutex<Ve
 
 async fn recorded(seen: &std::sync::Mutex<Vec<String>>, verb: &str) -> usize {
     seen.lock().unwrap().iter().filter(|c| c.to_ascii_uppercase().starts_with(verb)).count()
+}
+
+/// Tags: a keyword on the server is a tag; on Gmail a label is too, and a tag is
+/// written as a label (so Gmail on the web shows it), never as a keyword.
+#[tokio::test]
+async fn tags_are_keywords_and_on_gmail_labels() {
+    let creds = Credentials::Password("pw".into());
+    let (server, seen) = recording_server().await;
+    let mut conn =
+        ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5)).await.unwrap();
+    conn.select("INBOX").await.unwrap();
+    let h = conn.fetch_headers(&[1]).await.unwrap();
+    assert!(h[0].flags.has_tag(7), "the Money keyword");
+    assert!(conn.fetch_flags(&[1]).await.unwrap()[0].1.has_tag(7), "also in a flags-only fetch");
+    conn.store_flags(&[1], &["\\Seen", "Work"], &["Money"]).await.unwrap();
+    let cmds = seen.lock().unwrap().clone();
+    assert!(cmds.iter().any(|c| c.contains("+FLAGS.SILENT (\\Seen Work)")), "{cmds:?}");
+    assert!(cmds.iter().any(|c| c.contains("-FLAGS.SILENT (Money)")), "{cmds:?}");
+    assert!(!cmds.iter().any(|c| c.contains("X-GM-LABELS")), "{cmds:?}");
+
+    let (server, seen) =
+        recording_server_with("IMAP4rev1 X-GM-EXT-1", " X-GM-LABELS (\"\\\\Important\" Travel \"Old stuff\")").await;
+    let mut conn =
+        ImapConnection::connect_with_timeout(&server, "me@gmail.com", &creds, Duration::from_secs(5)).await.unwrap();
+    conn.select("INBOX").await.unwrap();
+    let h = conn.fetch_headers(&[1]).await.unwrap();
+    assert!(h[0].flags.has_tag(8) && h[0].flags.has_tag(7), "the Travel label and the Money keyword");
+    let f = conn.fetch_flags(&[1]).await.unwrap()[0].1;
+    assert!(f.has_tag(8) && f.has_tag(7), "a flags-only fetch reads the labels too");
+    conn.store_flags(&[1], &["\\Seen", "Work"], &["Money"]).await.unwrap();
+    let cmds = seen.lock().unwrap().clone();
+    assert!(cmds.iter().any(|c| c.contains("X-GM-LABELS") && c.contains("FETCH")), "labels are fetched: {cmds:?}");
+    assert!(cmds.iter().any(|c| c.contains("+FLAGS.SILENT (\\Seen)")), "{cmds:?}");
+    assert!(cmds.iter().any(|c| c.contains("+X-GM-LABELS (Work)")), "{cmds:?}");
+    assert!(cmds.iter().any(|c| c.contains("-X-GM-LABELS (Money)")), "{cmds:?}");
+    assert!(cmds.iter().any(|c| c.contains("-FLAGS.SILENT (Money)")), "an old keyword comes off too: {cmds:?}");
+    assert!(!cmds.iter().any(|c| c.contains("(\\Seen Work)")), "a new tag is a label, not a keyword: {cmds:?}");
 }
 
 /// Speed: opening a mail asked EXAMINE every time, also when the folder was open already.

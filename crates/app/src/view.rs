@@ -75,6 +75,7 @@ mod safe_link;
 mod sidebar;
 mod snooze;
 mod subject_line;
+mod tags;
 mod taskbar;
 mod undo_send;
 mod unsubscribe;
@@ -272,6 +273,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     ]
     .into_iter()
     .chain(pdf_big::key_bindings())
+    .chain(tags::key_bindings(mail))
     .collect()
 }
 
@@ -3394,7 +3396,7 @@ impl Render for MailView {
             self.title_unread = Some(unread);
             window.set_window_title(&window_title(unread));
         }
-        let main = div()
+        let main = Self::tag_actions(div(), cx)
             .id("mail-view")
             .role(gpui::Role::Application)
             .aria_label("Rustle")
@@ -6136,7 +6138,7 @@ mod tests {
         });
     }
 
-    fn search_text(view: &Entity<MailView>, cx: &mut VisualTestContext) -> String {
+    pub(super) fn search_text(view: &Entity<MailView>, cx: &mut VisualTestContext) -> String {
         view.read_with(cx, |v, cx| v.search.read(cx).text().to_string())
     }
 
@@ -7988,6 +7990,7 @@ mod tests {
     mod settings;
     mod sidebar;
     mod snooze;
+    mod tags;
     mod templates;
     mod unsubscribe;
     mod web;

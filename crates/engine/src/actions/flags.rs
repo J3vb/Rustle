@@ -216,6 +216,14 @@ impl OnItsWay {
         flag!(seen);
         flag!(flagged);
         flag!(answered);
+        if let Some((ix, _)) = self.change.tag {
+            let (ix, was) = (ix as usize, before.has_tag(ix as usize));
+            let same_tag = |c: &InFlight| c.change.tag.is_some_and(|(t, _)| t as usize == ix);
+            match list.iter_mut().find(|c| c.number > self.number && same_tag(c)) {
+                Some(newer) => newer.before = newer.before.with_tag(ix, was),
+                None => now = now.with_tag(ix, was),
+            }
+        }
         now
     }
 
@@ -250,6 +258,8 @@ pub struct FlagChange {
     pub seen: Option<bool>,
     pub flagged: Option<bool>,
     pub answered: Option<bool>,
+    /// Set (`true`) or take off a colour tag, by its place in `TAGS`.
+    pub tag: Option<(u8, bool)>,
 }
 
 impl FlagChange {
@@ -262,6 +272,9 @@ impl FlagChange {
         }
         if let Some(v) = self.answered {
             f.answered = v;
+        }
+        if let Some((ix, on)) = self.tag {
+            f = f.with_tag(ix as usize, on);
         }
         f
     }
@@ -277,6 +290,11 @@ impl FlagChange {
         if other.answered.is_some() {
             self.answered = None;
         }
+        if let (Some((mine, _)), Some((theirs, _))) = (self.tag, other.tag)
+            && mine == theirs
+        {
+            self.tag = None;
+        }
         self
     }
 
@@ -288,6 +306,11 @@ impl FlagChange {
                 Some(false) => remove.push(name),
                 None => {}
             }
+        }
+        if let Some((ix, on)) = self.tag
+            && let Some(tag) = rustle_domain::TAGS.get(ix as usize)
+        {
+            if on { add.push(tag.name) } else { remove.push(tag.name) }
         }
         (add, remove)
     }
@@ -638,7 +661,7 @@ mod tests {
 
     #[test]
     fn flag_change_lists() {
-        let c = FlagChange { seen: Some(true), flagged: Some(false), answered: None };
+        let c = FlagChange { seen: Some(true), flagged: Some(false), answered: None, tag: None };
         assert_eq!(c.imap_lists(), (vec!["\\Seen"], vec!["\\Flagged"]));
         let f = c.apply(Flags { flagged: true, ..Default::default() });
         assert!(f.seen && !f.flagged);
