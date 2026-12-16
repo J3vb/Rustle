@@ -122,4 +122,43 @@ impl Engine {
         };
         let _ = self.events.send(ev).await;
     }
+
+    /// After answering an invitation by mail: put the answer in the account's own
+    /// calendar (`Command::WriteInviteAnswer`; runs in the background).
+    pub(super) async fn write_invite_answer(
+        self: Arc<Self>,
+        account: AccountId,
+        invite: String,
+        answer: rustle_calendar::Answer,
+    ) {
+        let cfg = &self.cfg;
+        let result = crate::calendar::write_invite_answer(
+            &cfg.store,
+            cfg.backend.as_ref(),
+            cfg.credentials.as_ref(),
+            account,
+            &invite,
+            answer,
+        )
+        .await;
+        match result {
+            Ok(written) => {
+                let _ = self.events.send(Event::InviteAnswerWritten { account, written }).await;
+                // Closing: the answer is saved; reading the calendar again waits for the next start.
+                if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                if matches!(written, crate::calendar::AnswerWritten::Updated | crate::calendar::AnswerWritten::Added)
+                    && let Some(ev) = self.sync_calendars(account).await
+                {
+                    let _ = self.events.send(ev).await;
+                }
+            }
+            Err(e) => {
+                let needs_sign_in = e.needs_sign_in();
+                warn!(%account, error = %e, needs_sign_in, "invitation answer not written into the calendar");
+                let _ = self.events.send(Event::InviteAnswerNotWritten { error: e.to_string(), needs_sign_in }).await;
+            }
+        }
+    }
 }

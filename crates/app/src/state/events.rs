@@ -164,6 +164,28 @@ impl MailState {
             Event::EventSaved { deleted, .. } => {
                 self.status = Status::Ok(if *deleted { "Event deleted".into() } else { "Event saved".into() });
             }
+            Event::InviteAnswerWritten { written, .. } => {
+                use rustle_engine::calendar::AnswerWritten;
+                match written {
+                    AnswerWritten::Updated => self.status = Status::Ok("Your answer is in your calendar too".into()),
+                    AnswerWritten::Added => self.status = Status::Ok("The meeting is in your calendar now".into()),
+                    AnswerWritten::NotMatching => {
+                        self.status = Status::Ok(
+                            "Your answer is in the Outbox. Your calendar has another version of this meeting, so it was not changed."
+                                .into(),
+                        )
+                    }
+                    AnswerWritten::Skipped => {}
+                }
+            }
+            Event::InviteAnswerNotWritten { error, needs_sign_in } => {
+                self.status = Status::Error(if *needs_sign_in {
+                    "Your answer is in the Outbox, but the calendar server refused the login. Sign in to this account again."
+                        .into()
+                } else {
+                    format!("Your answer is in the Outbox, but your calendar was not changed: {error}")
+                });
+            }
             Event::EventFailed { error, .. } => {
                 self.status = Status::Error(format!("Event not saved: {error}"));
             }

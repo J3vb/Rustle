@@ -22,8 +22,13 @@ fn an_invitation_in_a_mail_shows_a_card_and_accept_sends_the_answer(cx: &mut Tes
     let accept = center(cx, "invite-accept");
     cx.simulate_click(accept, Modifiers::none());
     match &rec.take()[..] {
-        [Command::Send { account: from, draft, source: None }] => {
+        [
+            Command::Send { account: from, draft, source: None },
+            Command::WriteInviteAnswer { account: in_calendar, invite, answer: Answer::Accept },
+        ] => {
             assert_eq!(*from, account);
+            assert_eq!(*in_calendar, account, "and the answer goes into the own calendar");
+            assert!(invite.contains("METHOD:REQUEST") && invite.contains("UID:meet-1@example.org"));
             assert_eq!(draft.to, vec!["ann@example.org".to_string()]);
             assert_eq!(draft.subject, "Accepted: Budget, round 2");
             assert_eq!(draft.replying_to, Some(id));
@@ -31,7 +36,7 @@ fn an_invitation_in_a_mail_shows_a_card_and_accept_sends_the_answer(cx: &mut Tes
             assert_eq!(part.method, "REPLY");
             assert!(part.ics.contains("ATTENDEE;PARTSTAT=ACCEPTED;CN=\"Me\":mailto:me@telenet.be"), "{}", part.ics);
         }
-        other => panic!("expected one Send, got {other:?}"),
+        other => panic!("expected a Send and a calendar write, got {other:?}"),
     }
     view.read_with(cx, |v, _| {
         assert_eq!(v.state.status, Status::Ok("You accepted. Your answer goes to ann@example.org.".into()))
@@ -43,7 +48,7 @@ fn an_invitation_in_a_mail_shows_a_card_and_accept_sends_the_answer(cx: &mut Tes
     let decline = center(cx, "invite-decline");
     cx.simulate_click(decline, Modifiers::none());
     match &rec.take()[..] {
-        [Command::Send { draft, .. }] => {
+        [Command::Send { draft, .. }, Command::WriteInviteAnswer { answer: Answer::Decline, .. }] => {
             assert_eq!(draft.subject, "Declined: Budget, round 2");
             assert!(draft.calendar.as_ref().unwrap().ics.contains("PARTSTAT=DECLINED"));
         }
@@ -51,6 +56,18 @@ fn an_invitation_in_a_mail_shows_a_card_and_accept_sends_the_answer(cx: &mut Tes
     }
     assert!(cx.debug_bounds("invite-accept-chosen").is_none());
     assert!(cx.debug_bounds("invite-decline-chosen").is_some());
+
+    // The calendar part failed: the user hears the mail went, the calendar did not change.
+    rec.events
+        .try_send(Event::InviteAnswerNotWritten { error: "server said 500".into(), needs_sign_in: false })
+        .unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.state.status,
+            Status::Error("Your answer is in the Outbox, but your calendar was not changed: server said 500".into())
+        )
+    });
 
     // In the outbox an answer can be sent now or deleted, but not opened in the writing
     // window: that would lose the calendar part. It is changed with the buttons on the card.
