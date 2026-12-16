@@ -16,8 +16,10 @@ pub enum SearchPlace {
 }
 
 impl MailState {
+    /// Where a search looks now: the chosen place, or all accounts when that place
+    /// can't be used here (no folder open).
     pub fn search_place(&self) -> SearchPlace {
-        self.search_place
+        if self.search_places().contains(&self.search_place) { self.search_place } else { SearchPlace::All }
     }
 
     pub fn search_order(&self) -> SearchOrder {
@@ -39,7 +41,7 @@ impl MailState {
 
     /// Look somewhere else. A search that is on is run again there.
     pub fn set_search_place(&mut self, place: SearchPlace) {
-        if place == self.search_place {
+        if place == self.search_place() && place == self.search_place {
             return;
         }
         debug!(?place, "search place changed");
@@ -68,10 +70,7 @@ impl MailState {
     /// What the store is asked to search. A place that can't be used now (the
     /// folder went away) searches everything, so a search never quietly finds nothing.
     pub fn search_scope(&self) -> SearchScope {
-        if !self.search_places().contains(&self.search_place) {
-            return SearchScope::All;
-        }
-        match self.search_place {
+        match self.search_place() {
             SearchPlace::All => SearchScope::All,
             SearchPlace::Account => self
                 .selected_folder
@@ -141,5 +140,20 @@ mod tests {
         assert_eq!(s.messages[0].subject, "Keuken offerte");
         s.rearrange(None);
         assert_eq!(s.messages[0].subject, "Keuken offerte", "arranged again, same order");
+    }
+
+    /// Review: the bar said "This folder" while the search looked everywhere (no folder open).
+    #[test]
+    fn a_place_that_cant_be_used_now_is_said_as_all() {
+        let store = Store::open_in_memory().unwrap();
+        let acc =
+            store.insert_account(&rustle_accounts::presets::preset(Provider::Telenet, "me@telenet.be", "Me")).unwrap();
+        store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let mut s = MailState::new(store);
+        s.set_search_place(SearchPlace::Folder);
+        assert_eq!(s.search_place(), SearchPlace::Folder);
+        s.selected_folder = None;
+        assert_eq!(s.search_place(), SearchPlace::All);
+        assert_eq!(s.search_scope(), SearchScope::All);
     }
 }

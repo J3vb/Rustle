@@ -61,3 +61,16 @@ fn best_match_and_back_to_newest(cx: &mut TestAppContext) {
     click(cx, "results-newest");
     assert_eq!(view.read_with(cx, |v, _| v.state.messages[0].subject.clone()), "Subject 30");
 }
+
+/// Review: a Sort or Looked-in click right after typing used the words from before the last key.
+#[gpui::test]
+fn a_click_in_the_bar_right_after_typing_uses_the_new_words(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-e");
+    cx.simulate_input("subject");
+    search_settles(cx);
+    cx.simulate_input(" 29");
+    click(cx, "results-best");
+    assert_eq!(view.read_with(cx, |v, _| v.state.search.clone()), Some("subject 29".into()));
+    assert_eq!(view.read_with(cx, |v, _| v.state.messages.len()), 1);
+}

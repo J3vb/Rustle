@@ -73,14 +73,15 @@ impl MailView {
     }
 
     fn look_elsewhere(&mut self, place: SearchPlace, cx: &mut Context<Self>) {
-        self.search_round += 1;
+        // What is in the box now, not what was searched before the last key.
+        self.search_now(cx);
         self.state.set_search_place(place);
         self.list_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
         cx.notify();
     }
 
     fn order_results(&mut self, order: SearchOrder, cx: &mut Context<Self>) {
-        self.search_round += 1;
+        self.search_now(cx);
         self.state.set_search_order(order);
         self.list_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
         cx.notify();
