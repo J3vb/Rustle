@@ -18,6 +18,8 @@ pub struct Person {
     pub books: Vec<AccountId>,
     /// How many address book entries were joined into this person (0: only seen in mail).
     pub entries: usize,
+    /// The contact made in Rustle that is part of this person, if any: that one can be changed.
+    pub own: Option<i64>,
     /// How much mail went back and forth: 3 per mail you sent them, 1 per mail they sent.
     pub score: i64,
 }
@@ -30,13 +32,15 @@ impl Person {
     }
 
     pub fn in_book(&self) -> bool {
-        !self.books.is_empty()
+        !self.books.is_empty() || self.own.is_some()
     }
 }
 
 /// One entry of an address book, as stored.
 struct Card {
-    account: AccountId,
+    /// The account whose address book has it; `None` for a contact made in Rustle.
+    account: Option<AccountId>,
+    own: Option<i64>,
     name: String,
     emails: Vec<String>,
 }
@@ -134,9 +138,12 @@ fn join_duplicates(cards: Vec<Card>) -> Vec<Person> {
                         p.emails.push(email);
                     }
                 }
-                if !p.books.contains(&card.account) {
-                    p.books.push(card.account);
+                if let Some(account) = card.account
+                    && !p.books.contains(&account)
+                {
+                    p.books.push(account);
                 }
+                p.own = p.own.or(card.own);
                 p.entries += 1;
                 if rank > best[*at] {
                     best[*at] = rank;
@@ -149,9 +156,10 @@ fn join_duplicates(cards: Vec<Card>) -> Vec<Person> {
                 people.push(Person {
                     name: card.name,
                     emails: card.emails,
-                    books: vec![card.account],
+                    books: card.account.into_iter().collect(),
                     entries: 1,
                     score: 0,
+                    own: card.own,
                 });
             }
         }
@@ -219,24 +227,34 @@ impl Store {
         let conn = self.conn();
         let mut cards: Vec<Card> = Vec::new();
         {
+            // Address books first, then the contacts made in Rustle (account NULL).
             let mut stmt = conn.prepare(
-                "SELECT c.id, c.account_id, c.name, lower(e.email) FROM contacts c
-                 JOIN contact_emails e ON e.contact_id = c.id ORDER BY c.id, e.rowid",
+                "SELECT 0, c.id, c.account_id, c.name, lower(e.email), e.rowid FROM contacts c
+                   JOIN contact_emails e ON e.contact_id = c.id
+                 UNION ALL
+                 SELECT 1, o.id, NULL, o.name, lower(e.email), e.rowid FROM own_contacts o
+                   JOIN own_contact_emails e ON e.contact_id = o.id
+                 ORDER BY 1, 2, 6",
             )?;
             let mut rows = stmt.query([])?;
-            let mut last: Option<i64> = None;
+            let mut last: Option<(i64, i64)> = None;
             while let Some(r) = rows.next()? {
-                let (id, account, name, email): (i64, i64, String, String) =
-                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+                let (kind, id, account, name, email): (i64, i64, Option<i64>, String, String) =
+                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
                 match cards.last_mut() {
-                    Some(card) if last == Some(id) => {
+                    Some(card) if last == Some((kind, id)) => {
                         if !card.emails.contains(&email) {
                             card.emails.push(email);
                         }
                     }
-                    _ => cards.push(Card { account: AccountId(account), name, emails: vec![email] }),
+                    _ => cards.push(Card {
+                        account: account.map(AccountId),
+                        own: (kind == 1).then_some(id),
+                        name,
+                        emails: vec![email],
+                    }),
                 }
-                last = Some(id);
+                last = Some((kind, id));
             }
         }
         let entries = cards.len();
@@ -260,7 +278,9 @@ impl Store {
         for (email, name, score) in known {
             match by_email.get(&email) {
                 Some(ix) => people[*ix].score += score,
-                None => people.push(Person { name, emails: vec![email], books: Vec::new(), entries: 0, score }),
+                None => {
+                    people.push(Person { name, emails: vec![email], books: Vec::new(), entries: 0, score, own: None })
+                }
             }
         }
         people.sort_by_cached_key(|p| (p.label().to_lowercase(), p.emails.first().cloned().unwrap_or_default()));
@@ -290,6 +310,9 @@ impl Store {
             "WITH seen(name, email, weight, book) AS (
                  SELECT c.name, lower(e.email), 1000000, 1
                    FROM contacts c JOIN contact_emails e ON e.contact_id = c.id
+                 UNION ALL
+                 SELECT o.name, lower(e.email), 1000000, 1
+                   FROM own_contacts o JOIN own_contact_emails e ON e.contact_id = o.id
                  UNION ALL
                  SELECT name, email, score, 0 FROM known_addresses
              )
