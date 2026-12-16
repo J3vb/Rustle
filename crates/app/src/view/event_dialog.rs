@@ -4,7 +4,7 @@
 use gpui::prelude::*;
 use gpui::{Context, Focusable};
 
-use super::MailView;
+use super::{MailView, Open};
 use crate::event_form::{EventForm, EventFormEvent};
 
 impl MailView {
@@ -14,18 +14,17 @@ impl MailView {
             (c.state.calendars.iter().filter(|cal| !cal.web).cloned().collect(), c.state.zone(), c.state.today)
         };
         let form = cx.new(|cx| EventForm::new(target, calendars, zone, today, cx));
-        self._event_form_sub = Some(cx.subscribe(&form, |this: &mut Self, _, ev: &EventFormEvent, cx| match ev {
+        let events = cx.subscribe(&form, |this: &mut Self, _, ev: &EventFormEvent, cx| match ev {
             EventFormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
             EventFormEvent::Close => this.close_event_form(cx),
-        }));
+        });
         self.pending_focus = Some(form.read(cx).first_field(cx));
-        self.event_form = Some(form);
+        self.event_form = Some(Open::new(form, events));
         cx.notify();
     }
 
     pub(super) fn close_event_form(&mut self, cx: &mut Context<Self>) {
         self.event_form = None;
-        self._event_form_sub = None;
         self.pending_focus = Some(self.calendar.read(cx).focus_handle(cx));
         cx.notify();
     }

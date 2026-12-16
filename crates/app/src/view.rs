@@ -59,6 +59,7 @@ mod keys;
 mod mail_file;
 mod message_row;
 mod notice_buttons;
+mod open_view;
 mod outbox;
 mod pdf_big;
 mod pdf_preview;
@@ -108,6 +109,7 @@ pub use frame::ResizeHandle;
 pub use frame::window_title;
 use frame::{STATUS_BAR_H, hint_button, resize_handle};
 use menu::{ContextMenu, MenuAbout, MenuItem};
+use open_view::Open;
 use screens::screen_tab;
 
 pub use away::Locked;
@@ -267,10 +269,8 @@ pub struct MailView {
     folder_list_save: sidebar::FolderListSave,
     list_scroll: UniformListScrollHandle,
     focus: FocusHandle,
-    form: Option<Entity<AccountForm>>,
-    _form_sub: Option<Subscription>,
-    compose: Option<Entity<ComposeView>>,
-    _compose_sub: Option<Subscription>,
+    form: Option<Open<AccountForm>>,
+    compose: Option<Open<ComposeView>>,
     /// Messages written in windows of their own.
     popped: Vec<compose_window::Popped>,
     move_menu: bool,
@@ -357,15 +357,12 @@ pub struct MailView {
     _calendar_sub: Subscription,
     _calendar_mode_sub: Subscription,
     /// The dialog to subscribe to a web calendar.
-    web_form: Option<Entity<crate::web_calendar_form::WebCalendarForm>>,
-    _web_form_sub: Option<Subscription>,
+    web_form: Option<Open<crate::web_calendar_form::WebCalendarForm>>,
     _web_request_sub: Subscription,
-    event_form: Option<Entity<EventForm>>,
-    _event_form_sub: Option<Subscription>,
+    event_form: Option<Open<EventForm>>,
     pub settings: Settings,
     settings_file: SettingsFile,
-    settings_view: Option<Entity<SettingsView>>,
-    _settings_sub: Option<Subscription>,
+    settings_view: Option<Open<SettingsView>>,
     /// Redraws when Windows switches between light and dark mode.
     _appearance_sub: Option<Subscription>,
     /// The right-click menu that is open.
@@ -376,7 +373,7 @@ pub struct MailView {
     keys_open: bool,
     /// How big the open mail is drawn (Ctrl and + / -).
     zoom: zoom::MailZoom,
-    folder_dialog: Option<Entity<FolderDialog>>,
+    folder_dialog: Option<Open<FolderDialog>>,
     /// A web link held back by the safe-links check, waiting for the user's choice.
     link_warning: Option<safe_link::LinkWarning>,
     /// Tests: web links land here instead of in the browser.
@@ -384,14 +381,12 @@ pub struct MailView {
     opened_links: Option<Vec<String>>,
     /// The Unsubscribe card: for which mail, and how.
     unsubscribe_ask: Option<(MessageId, unsubscribe::Way)>,
-    _folder_dialog_sub: Option<Subscription>,
-    rules_dialog: Option<(Entity<crate::rules_dialog::RulesDialog>, Subscription)>,
+    rules_dialog: Option<Open<crate::rules_dialog::RulesDialog>>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
     /// Lock when away (main window only).
     away: away::AwayWatch,
-    password_dialog: Option<Entity<PasswordDialog>>,
-    _password_dialog_sub: Option<Subscription>,
+    password_dialog: Option<Open<PasswordDialog>>,
     /// The newest mail of each "new mail" notice still worth a click, by the notice's tag.
     noticed: HashMap<String, rustle_domain::NewMail>,
     /// Every mail a new-mail notice is about, for its buttons.
@@ -440,6 +435,7 @@ impl MailView {
         Self::build(store, engine, logs, layout_file, None, cx)
     }
 
+    #[expect(clippy::too_many_lines, reason = "sets up every part of the window once; split when it next grows")]
     fn build(
         store: Store,
         engine: EngineLink,
@@ -511,9 +507,7 @@ impl MailView {
             list_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             form: None,
-            _form_sub: None,
             compose: None,
-            _compose_sub: None,
             popped: Vec::new(),
             move_menu: false,
             action_shape: actions::Shape::default(),
@@ -566,14 +560,11 @@ impl MailView {
             _calendar_sub: calendar_sub,
             _calendar_mode_sub: calendar_mode_sub,
             web_form: None,
-            _web_form_sub: None,
             _web_request_sub: web_request_sub,
             event_form: None,
-            _event_form_sub: None,
             settings: Settings::default(),
             settings_file: SettingsFile::default(),
             settings_view: None,
-            _settings_sub: None,
             _appearance_sub: None,
             menu: None,
             notices_open: false,
@@ -584,12 +575,10 @@ impl MailView {
             #[cfg(test)]
             opened_links: Some(Vec::new()),
             unsubscribe_ask: None,
-            _folder_dialog_sub: None,
             rules_dialog: None,
             security: None,
             away: Default::default(),
             password_dialog: None,
-            _password_dialog_sub: None,
             noticed: HashMap::new(),
             notice_mail: HashMap::new(),
             title_unread: None,
@@ -715,6 +704,7 @@ impl Focusable for MailView {
 }
 
 impl Render for MailView {
+    #[expect(clippy::too_many_lines, reason = "one GPUI builder; split when it next grows")]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_pdf_big();
         self.state.settle_delete_question();
@@ -857,7 +847,7 @@ impl Render for MailView {
             .when_some(self.menu, |d, menu| d.child(self.render_menu(menu, cx)))
             .children(self.render_rules_dialog())
             .when(self.keys_open, |d| d.child(self.render_key_list(cx)))
-            .when_some(self.folder_dialog.clone(), |d, dialog| {
+            .when_some(self.folder_dialog.as_deref().cloned(), |d, dialog| {
                 d.child(
                     div()
                         .id("folder-dialog-overlay")
@@ -872,7 +862,7 @@ impl Render for MailView {
                         .child(dialog),
                 )
             })
-            .when_some(self.password_dialog.clone(), |d, dialog| {
+            .when_some(self.password_dialog.as_deref().cloned(), |d, dialog| {
                 d.child(
                     div()
                         .id("password-dialog-overlay")
@@ -887,7 +877,7 @@ impl Render for MailView {
                         .child(dialog),
                 )
             })
-            .when_some(self.settings_view.clone(), |d, view| {
+            .when_some(self.settings_view.as_deref().cloned(), |d, view| {
                 d.child(
                     div()
                         .id("settings-overlay")
@@ -902,8 +892,8 @@ impl Render for MailView {
                         .child(view),
                 )
             })
-            .when_some(self.web_form.clone(), |d, form| d.child(web_calendars::overlay(form)))
-            .when_some(self.event_form.clone(), |d, form| {
+            .when_some(self.web_form.as_deref().cloned(), |d, form| d.child(web_calendars::overlay(form)))
+            .when_some(self.event_form.as_deref().cloned(), |d, form| {
                 d.child(
                     div()
                         .id("event-form-overlay")
@@ -917,7 +907,7 @@ impl Render for MailView {
                         .child(form),
                 )
             })
-            .when_some(self.form.clone(), |d, form| {
+            .when_some(self.form.as_deref().cloned(), |d, form| {
                 d.child(
                     div()
                         .id("form-overlay")

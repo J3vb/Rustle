@@ -14,18 +14,17 @@ impl MailView {
             return;
         }
         let dialog = cx.new(|cx| PasswordDialog::new(ask, security, cx));
-        self._password_dialog_sub = Some(cx.subscribe(&dialog, |this: &mut Self, _, ev: &PasswordDialogEvent, cx| {
+        let events = cx.subscribe(&dialog, |this: &mut Self, _, ev: &PasswordDialogEvent, cx| {
             if let PasswordDialogEvent::Done(line) = ev {
                 this.state.status = Status::Ok((*line).into());
                 this.password_changed();
             }
             this.password_dialog = None;
-            this._password_dialog_sub = None;
             this.pending_focus = Some(this.focus.clone());
             cx.notify();
-        }));
+        });
         self.pending_focus = Some(dialog.read(cx).first_field(cx));
-        self.password_dialog = Some(dialog);
+        self.password_dialog = Some(Open::new(dialog, events));
         cx.notify();
     }
 
@@ -34,7 +33,7 @@ impl MailView {
             return;
         }
         let dialog = cx.new(|cx| FolderDialog::new(ask, cx));
-        self._folder_dialog_sub = Some(cx.subscribe(&dialog, |this: &mut Self, _, ev: &FolderDialogEvent, cx| {
+        let events = cx.subscribe(&dialog, |this: &mut Self, _, ev: &FolderDialogEvent, cx| {
             if let FolderDialogEvent::Do(command) = ev {
                 if let Command::RenameFolder { folder, .. } | Command::DeleteFolder(folder) = command.as_ref() {
                     this.state.note_folder_edit(*folder);
@@ -42,15 +41,14 @@ impl MailView {
                 this.engine.send(command.as_ref().clone());
             }
             this.close_folder_dialog(cx);
-        }));
+        });
         self.pending_focus = Some(dialog.read(cx).first_field(cx));
-        self.folder_dialog = Some(dialog);
+        self.folder_dialog = Some(Open::new(dialog, events));
         cx.notify();
     }
 
     pub(super) fn close_folder_dialog(&mut self, cx: &mut Context<Self>) {
         self.folder_dialog = None;
-        self._folder_dialog_sub = None;
         self.pending_focus = Some(self.focus.clone());
         cx.notify();
     }

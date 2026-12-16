@@ -50,7 +50,7 @@ fn close_window_of(view: &gpui::WeakEntity<MailView>, cx: &mut gpui::App) {
 impl MailView {
     /// Keep what is being written in this window as a draft, also a mail still being sent.
     fn keep_draft_now(&mut self, cx: &mut Context<Self>) {
-        if let Some(compose) = self.compose.clone() {
+        if let Some(compose) = self.compose.as_deref().cloned() {
             compose.update(cx, |c, cx| {
                 c.save_draft(cx);
             });
@@ -161,11 +161,11 @@ impl MailView {
         // A mail that is being handed to the engine right now would be lost: an idle lock waits
         // for it (the checks every 2 seconds try again), but not for ever. Lock now, Windows
         // lock and sleep lock at once (security first); the mail is then kept in Drafts too.
-        let sending = self.compose.as_ref().is_some_and(|c| c.read(cx).busy)
+        let sending = self.compose.as_deref().is_some_and(|c| c.read(cx).busy)
             || self
                 .readers
                 .iter()
-                .any(|(_, w)| w.read(cx).is_ok_and(|r| r.compose.as_ref().is_some_and(|c| c.read(cx).busy)));
+                .any(|(_, w)| w.read(cx).is_ok_and(|r| r.compose.as_deref().is_some_and(|c| c.read(cx).busy)));
         if sending && why == Why::Idle {
             let since = *self.away.waiting.get_or_insert((why, std::time::Instant::now()));
             if since.1.elapsed() < SEND_WAIT {
@@ -179,9 +179,9 @@ impl MailView {
         tracing::info!(?why, "locking Rustle");
         // A mail still being sent after the wait is kept as a draft too: a copy in Drafts is
         // better than a mail that is lost. The unlock screen says so.
-        let mut composes: Vec<_> = self.compose.clone().into_iter().collect();
+        let mut composes: Vec<_> = self.compose.as_deref().cloned().into_iter().collect();
         for (_, w) in &self.readers {
-            if let Ok(Some(c)) = w.read(cx).map(|r| r.compose.clone()) {
+            if let Ok(Some(c)) = w.read(cx).map(|r| r.compose.as_deref().cloned()) {
                 composes.push(c);
             }
         }

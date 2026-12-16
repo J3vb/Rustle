@@ -145,7 +145,7 @@ impl MailView {
                 self.send_all(cmds);
             }
             crate::state::Update::Ready { path, .. } => {
-                if self.compose.iter().chain(self.popped.iter().map(|p| &p.compose)).any(|c| {
+                if self.compose.as_deref().into_iter().chain(self.popped.iter().map(|p| &p.compose)).any(|c| {
                     let c = c.read(cx);
                     c.busy || c.is_edited(cx)
                 }) {

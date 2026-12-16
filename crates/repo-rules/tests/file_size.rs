@@ -1,5 +1,7 @@
 //! Rules for the repository itself that `cargo test` checks: no `.rs` file grows past the limit.
 
+#![expect(clippy::unwrap_used, reason = "test helpers: a panic is the failure message")]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

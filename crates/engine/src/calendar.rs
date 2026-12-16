@@ -1,6 +1,7 @@
 //! Keep each account's calendars in step with its server (CalDAV or
 //! Microsoft Graph), and send event changes made in Rustle.
 
+use std::sync::PoisonError;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -293,7 +294,7 @@ impl DavSession for GraphSession {
         let from = now - chrono::Duration::days(GRAPH_DAYS_BACK);
         let to = now + chrono::Duration::days(GRAPH_DAYS_AHEAD);
         let events = self.client.list_events(calendar, from, to).await?;
-        let mut cache = self.fetched.lock().unwrap();
+        let mut cache = self.fetched.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(events
             .into_iter()
             .map(|e| {
@@ -304,7 +305,7 @@ impl DavSession for GraphSession {
             .collect())
     }
     async fn fetch_events(&self, _calendar: &str, urls: &[String]) -> Result<Vec<DavObject>, EngineError> {
-        let cache = self.fetched.lock().unwrap();
+        let cache = self.fetched.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(urls.iter().filter_map(|u| cache.get(u).cloned()).collect())
     }
     async fn save_event(
