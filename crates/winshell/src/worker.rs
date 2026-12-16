@@ -4,8 +4,10 @@
 //! window messages while it waits. GPUI is busy with the call at that moment, so it drops
 //! those messages ("RefCell already borrowed": a frame or a click is lost). On a thread of
 //! its own the object can wait as long as it likes: the window's thread waits on a plain
-//! channel, which hands it nothing. The object is also let go on its own thread, never
-//! at the very end of the program, where letting go of a COM object can hang it.
+//! channel, which hands it nothing. The thread is in COM's free-threaded apartment, so
+//! it never has to handle window messages itself. The object is also let go on its own
+//! thread, and that is waited for: never at the very end of the program, where letting go
+//! of a COM object can hang it.
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -18,10 +20,18 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(2);
 /// Longest wait for the object to be made (the first spell checker takes a moment).
 const START_WITHIN: Duration = Duration::from_secs(10);
 
+/// Longest wait, when the worker goes, for its thread to let go of the object.
+const END_WITHIN: Duration = Duration::from_secs(2);
+
 /// Runs jobs on the object, one at a time, on the object's own thread. Dropping this
-/// ends the thread, after the jobs already sent; the object goes with it.
+/// ends the thread, after the jobs already sent, and waits (a little) until the object
+/// is let go there.
 pub(crate) struct Worker<T> {
-    jobs: mpsc::Sender<Job<T>>,
+    /// `None` only while dropping.
+    jobs: Option<mpsc::Sender<Job<T>>>,
+    /// Closes when the thread has let go of the object.
+    ended: mpsc::Receiver<()>,
+    name: String,
 }
 
 impl<T: 'static> Worker<T> {
@@ -30,22 +40,33 @@ impl<T: 'static> Worker<T> {
     pub(crate) fn start(name: &str, make: impl FnOnce() -> Option<T> + Send + 'static) -> Option<Self> {
         let (jobs, inbox) = mpsc::channel::<Job<T>>();
         let (made, is_made) = mpsc::sync_channel::<bool>(1);
-        std::thread::Builder::new()
-            .name(name.into())
-            .spawn(move || {
-                #[cfg(windows)]
-                crate::com::ensure();
-                let Some(object) = make() else {
-                    let _ = made.send(false);
-                    return;
-                };
-                let _ = made.send(true);
-                while let Ok(job) = inbox.recv() {
-                    job(&object);
-                }
-            })
-            .ok()?;
-        is_made.recv_timeout(START_WITHIN).ok()?.then_some(Self { jobs })
+        let (end, ended) = mpsc::sync_channel::<()>(0);
+        let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+            // Dropped last: after the object.
+            let _end = end;
+            #[cfg(windows)]
+            crate::com::join_free_threaded();
+            let Some(object) = make() else {
+                let _ = made.send(false);
+                return;
+            };
+            let _ = made.send(true);
+            while let Ok(job) = inbox.recv() {
+                job(&object);
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, name, "could not start a worker thread");
+            return None;
+        }
+        match is_made.recv_timeout(START_WITHIN) {
+            Ok(true) => Some(Self { jobs: Some(jobs), ended, name: name.into() }),
+            Ok(false) => None,
+            Err(_) => {
+                tracing::warn!(name, "a Windows part took too long to start; going on without it");
+                None
+            }
+        }
     }
 
     /// Run `job` on the object and wait for its answer. `None` when the thread is gone
@@ -53,22 +74,45 @@ impl<T: 'static> Worker<T> {
     pub(crate) fn ask<R: Send + 'static>(&self, job: impl FnOnce(&T) -> R + Send + 'static) -> Option<R> {
         let (answer, answered) = mpsc::sync_channel(1);
         self.jobs
+            .as_ref()?
             .send(Box::new(move |object| {
                 let _ = answer.send(job(object));
             }))
             .ok()?;
-        answered.recv_timeout(ANSWER_WITHIN).ok()
+        let got = answered.recv_timeout(ANSWER_WITHIN).ok();
+        if got.is_none() {
+            tracing::warn!(name = %self.name, "a Windows part did not answer in time");
+        }
+        got
     }
 
     /// Run `job` on the object without waiting for it.
     pub(crate) fn tell(&self, job: impl FnOnce(&T) + Send + 'static) {
-        let _ = self.jobs.send(Box::new(job));
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Box::new(job));
+        }
     }
 }
 
-/// Run one job on a thread of its own and wait for its answer, as [`Worker::ask`].
+impl<T> Drop for Worker<T> {
+    fn drop(&mut self) {
+        self.jobs = None;
+        if let Err(mpsc::RecvTimeoutError::Timeout) = self.ended.recv_timeout(END_WITHIN) {
+            tracing::warn!(name = %self.name, "a Windows part did not stop in time");
+        }
+    }
+}
+
+/// Run one job on a thread of its own and wait for its answer: as long as making a
+/// worker's object may take, as the job may be the first use of a Windows part.
 pub(crate) fn once<R: Send + 'static>(name: &str, job: impl FnOnce() -> R + Send + 'static) -> Option<R> {
-    Worker::start(name, || Some(()))?.ask(move |()| job())
+    let (answer, answered) = mpsc::sync_channel(1);
+    let worker = Worker::start(name, move || {
+        let _ = answer.send(job());
+        Some(())
+    })?;
+    drop(worker);
+    answered.try_recv().ok()
 }
 
 #[cfg(test)]
@@ -114,15 +158,20 @@ mod tests {
         let (noted, here) = (dropped_elsewhere.clone(), std::thread::current().id());
         let worker = Worker::start("test-worker", move || Some(Noted(noted, here))).unwrap();
         drop(worker);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !dropped_elsewhere.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(dropped_elsewhere.load(Ordering::SeqCst));
+        assert!(dropped_elsewhere.load(Ordering::SeqCst), "let go before the drop returned");
     }
 
     #[test]
     fn once_gives_the_answer() {
         assert_eq!(once("test-once", || 6 * 7), Some(42));
+    }
+
+    #[test]
+    fn once_waits_longer_than_an_ordinary_answer() {
+        let slow = || {
+            std::thread::sleep(ANSWER_WITHIN + Duration::from_millis(300));
+            "slow first start"
+        };
+        assert_eq!(once("test-once", slow), Some("slow first start"));
     }
 }
