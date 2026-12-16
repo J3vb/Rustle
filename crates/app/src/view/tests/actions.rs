@@ -374,3 +374,31 @@ fn coming_back_to_a_button_starts_the_wait_again(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(view.read_with(cx, |v, _| v.action_tip), Some("toggle-flag"));
 }
+
+/// Jeroen: the buttons showed their words and then went to icons only, with no change
+/// of window width. Mark read becomes Mark unread (and Flag becomes Unflag) when the
+/// mail changes, and that wider word must not cost the row its words.
+#[gpui::test]
+fn a_word_that_changes_does_not_change_the_row(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_at(cx, 2000.);
+    let shape_at = |cx: &mut VisualTestContext, width: i32| {
+        cx.simulate_resize(gpui::size(px(width as f32), px(700.)));
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| v.action_shape)
+    };
+    // The narrowest window where all the words still show.
+    let mut width = 2000;
+    while shape_at(cx, width - 20) == Shape::Words(3) {
+        width -= 20;
+    }
+    while shape_at(cx, width - 1) == Shape::Words(3) {
+        width -= 1;
+    }
+    assert_eq!(shape_at(cx, width), Shape::Words(3));
+    for key in ["u", "u", "f", "f"] {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert_eq!(v.action_shape, Shape::Words(3), "after {key}"));
+        assert_one_line(cx, "message-actions", &ALL);
+    }
+}

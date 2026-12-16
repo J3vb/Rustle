@@ -8,6 +8,8 @@ use gpui::{App, Context, Focusable, FontWeight, PathPromptOptions, Window, div, 
 use tracing::{debug, warn};
 
 use super::ComposeView;
+use super::bars::{divider, tool};
+use crate::icons::Icon;
 use crate::rich::Mark;
 use crate::theme::{Theme, scaled};
 
@@ -27,26 +29,15 @@ impl ComposeView {
         cx.notify();
     }
 
+    /// The row above the text: B, I, U and List, then Attach and Template.
     pub(super) fn render_format_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let now = self.body.read(cx).marks_now();
-        let key = |label: &'static str, name: &'static str, on: bool| {
-            div()
-                .id(name)
-                .debug_selector(move || name.to_string())
-                .h(scaled(24.))
-                .min_w(scaled(26.))
-                .px_2()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(3.))
-                .border_1()
-                .border_color(if on { Theme::accent() } else { Theme::border() })
+        let mark = |id: &'static str, letter: &'static str, tip: &'static str, key: &'static str, on: bool| {
+            tool(id, None, "", tip, key)
+                .role(gpui::Role::Button)
+                .aria_label(tip)
                 .when(on, |d| d.bg(Theme::accent_soft()).text_color(Theme::bright()))
-                .text_xs()
-                .cursor_pointer()
-                .hover(|s| s.bg(Theme::hover()))
-                .child(label)
+                .child(letter)
         };
         div()
             .debug_selector(|| "format-bar".into())
@@ -54,34 +45,42 @@ impl ComposeView {
             .flex_none()
             .items_center()
             .gap_1()
-            .px(px(20.))
-            .py(px(6.))
+            .h(scaled(42.))
+            .px(px(14.))
             .border_b_1()
             .border_color(Theme::border())
             .child(
-                key("B", "format-bold", now.bold)
+                mark("format-bold", "B", "Bold", "Ctrl+B", now.bold)
                     .font_weight(FontWeight::BOLD)
                     .on_click(cx.listener(|t, _, w, cx| t.format(Mark::Bold, w, cx))),
             )
             .child(
-                key("I", "format-italic", now.italic)
+                mark("format-italic", "I", "Italic", "Ctrl+I", now.italic)
                     .italic()
                     .on_click(cx.listener(|t, _, w, cx| t.format(Mark::Italic, w, cx))),
             )
             .child(
-                key("U", "format-underline", now.underline)
+                mark("format-underline", "U", "Underline", "Ctrl+U", now.underline)
                     .underline()
                     .on_click(cx.listener(|t, _, w, cx| t.format(Mark::Underline, w, cx))),
             )
-            .child(key("• List", "format-list", false).on_click(cx.listener(|t, _, w, cx| t.format_list(w, cx))))
             .child(
-                div()
-                    .ml_2()
-                    .font_family(Theme::mono_family())
-                    .text_xs()
-                    .text_color(Theme::muted())
-                    .child("Ctrl+B  Ctrl+I  Ctrl+U"),
+                mark("format-list", "•", "List", "", false)
+                    .text_lg()
+                    .on_click(cx.listener(|t, _, w, cx| t.format_list(w, cx))),
             )
+            .child(divider())
+            .child(
+                tool("compose-attach", Some(Icon::Clip), "Attach", "Attach files (or drop them here)", "")
+                    .on_click(cx.listener(|t, _, _, cx| t.pick_files(cx))),
+            )
+            .when(self.store.is_some(), |d| {
+                d.child(
+                    tool("compose-templates", Some(Icon::Template), "Template", "Put in a saved text", "")
+                        .when(self.templates_open(), |d| d.bg(Theme::selected()))
+                        .on_click(cx.listener(|t, _, _, cx| t.toggle_templates(cx))),
+                )
+            })
     }
 
     /// Show the Bcc line and put the cursor in it.
