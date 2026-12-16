@@ -81,7 +81,8 @@ fn a_menu_closes_with_esc_or_a_click_next_to_it_and_stays_inside_the_window(cx: 
         .rev()
         .find_map(|ix| {
             let row = cx.debug_bounds(Box::leak(format!("message-{ix}").into_boxed_str()))?;
-            (row.bottom() <= window.height).then_some(row)
+            // Clear of the status bar under the list.
+            (row.bottom() <= window.height - px(40.)).then_some(row)
         })
         .expect("some row is on screen");
     let at = gpui::point(lowest.center().x, lowest.bottom() - px(2.));

@@ -233,6 +233,26 @@ fn in_a_narrow_window_the_big_page_is_made_to_fit(cx: &mut TestAppContext) {
     }
 }
 
+/// Found by CI on Windows, where Rustle draws its own title bar: the strip that
+/// moves the window lay over the Previous and Close buttons of the big page.
+#[gpui::test]
+fn the_big_page_buttons_work_under_rustles_own_title_bar(cx: &mut TestAppContext) {
+    let (view, cx, id) = open_pdf_mail(cx);
+    view.update(cx, |v, cx| {
+        v.own_title_bar = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "pdf-0-page-1");
+    let bar = cx.debug_bounds("title-bar").unwrap();
+    let all = cx.debug_bounds("pdf-big").unwrap();
+    assert!(all.top() >= bar.bottom(), "the big page starts under the top row: {all:?}");
+    click(cx, "pdf-big-previous");
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), Some(pdf_big::PdfBig { message: id, attachment: 0, page: 0 }));
+    click(cx, "pdf-big-close");
+    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), None);
+}
+
 /// Jeroen: "need to also make sure the .pdf are not virusses". A PDF the virus
 /// check flags is not drawn and has no open button: only a red warning.
 #[gpui::test]

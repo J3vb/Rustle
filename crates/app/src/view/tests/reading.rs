@@ -58,15 +58,6 @@ fn pdf_attachments_preview_with_an_open_button(cx: &mut TestAppContext) {
     });
 }
 
-#[gpui::test]
-fn title_bar_shows_the_app_icon(cx: &mut TestAppContext) {
-    let (_view, cx) = open(cx);
-    let icon = cx.debug_bounds("app-icon").expect("icon drawn");
-    assert_eq!(f32::from(icon.size.width), 18.0);
-    let size = imagesize::blob_size(include_bytes!("../../../../../assets/icons/rustle-icon-32.png")).unwrap();
-    assert_eq!((size.width, size.height), (32, 32));
-}
-
 /// Asked for: auto-update that asks before downloading.
 #[gpui::test]
 fn update_downloads_only_when_clicked_then_offers_restart(cx: &mut TestAppContext) {

@@ -2,32 +2,6 @@
 
 use super::*;
 
-/// A small text button with its keyboard shortcut shown in mono.
-pub(super) fn screen_tab(
-    id: &'static str,
-    picture: Icon,
-    label: &'static str,
-    chosen: bool,
-) -> gpui::Stateful<gpui::Div> {
-    let color = if chosen { Theme::text() } else { Theme::muted() };
-    div()
-        .id(id)
-        .debug_selector(move || id.to_string())
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .h_full()
-        .px(px(12.))
-        .cursor_pointer()
-        .text_color(color)
-        // The chosen screen has an orange line under it.
-        .border_b_2()
-        .border_color(if chosen { Theme::accent() } else { gpui::transparent_black() })
-        .when(!chosen, |d| d.hover(|s| s.text_color(Theme::text())))
-        .child(icon(picture, 14., color))
-        .child(label)
-}
-
 impl MailView {
     pub fn open_form(&mut self, mode: Mode, cx: &mut Context<Self>) {
         let form = cx.new(|cx| AccountForm::new(mode, cx));

@@ -1,0 +1,97 @@
+//! The one-row top bar (see `view/top_bar.rs`): icon, switch, search, buttons and,
+//! where Rustle draws its own title bar, the window buttons.
+
+use super::*;
+
+fn width(cx: &mut VisualTestContext, selector: &'static str) -> f32 {
+    f32::from(cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} not drawn")).size.width)
+}
+
+fn own_title_bar(view: &Entity<MailView>, cx: &mut VisualTestContext) {
+    view.update(cx, |v, cx| {
+        v.own_title_bar = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// Jeroen's pick (AC1): one row, the icon alone and bigger, no "rustle" word.
+#[gpui::test]
+fn one_row_with_a_bigger_icon_and_the_screen_switch(cx: &mut TestAppContext) {
+    let (_view, cx) = open(cx);
+    let bar = cx.debug_bounds("title-bar").expect("the top row");
+    assert_eq!(f32::from(bar.size.height), crate::view::top_bar::TITLE_BAR_H);
+    assert_eq!(width(cx, "app-icon"), 26.0);
+    let size = imagesize::blob_size(include_bytes!("../../../../../assets/icons/rustle-icon-256.png")).unwrap();
+    assert_eq!((size.width, size.height), (256, 256), "drawn from the big picture, so it stays sharp");
+    let icon = cx.debug_bounds("app-icon").unwrap();
+    let mail = cx.debug_bounds("screen-mail").unwrap();
+    assert!(icon.right() < mail.left(), "the icon, then the switch");
+    for part in ["screen-mail", "screen-calendar", "screen-contacts", "search", "sync", "settings-button", "activity"] {
+        let b = cx.debug_bounds(part).unwrap_or_else(|| panic!("{part} not drawn"));
+        assert!(b.top() >= bar.top() && b.bottom() <= bar.bottom(), "{part} sits in the one row");
+    }
+}
+
+#[gpui::test]
+fn the_switch_changes_screen_and_search_shows_only_with_mail(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    assert!(cx.debug_bounds("new-message").is_some(), "New mail in the folder list");
+    click(cx, "screen-calendar");
+    view.read_with(cx, |v, _| assert_eq!(v.screen, Screen::Calendar));
+    assert!(cx.debug_bounds("search").is_none(), "search is for mail");
+    let new = cx.debug_bounds("new-message").expect("New mail moves to the top row");
+    assert!(f32::from(new.bottom()) <= crate::view::top_bar::TITLE_BAR_H);
+    click(cx, "screen-contacts");
+    view.read_with(cx, |v, _| assert_eq!(v.screen, Screen::Contacts));
+    click(cx, "screen-mail");
+    view.read_with(cx, |v, _| assert_eq!(v.screen, Screen::Mail));
+    assert!(cx.debug_bounds("search").is_some());
+}
+
+#[gpui::test]
+fn a_button_shows_its_key_on_hover(cx: &mut TestAppContext) {
+    let (_view, cx) = open(cx);
+    assert!(cx.debug_bounds("bar-tip").is_none());
+    let sync = center(cx, "sync");
+    cx.simulate_mouse_move(sync, None, Modifiers::none());
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("bar-tip").is_some(), "Sync and F5 show under the button");
+}
+
+#[gpui::test]
+fn window_buttons_only_where_rustle_draws_the_title_bar(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    view.read_with(cx, |v, _| assert_eq!(v.own_title_bar, cfg!(target_os = "windows")));
+    if !cfg!(target_os = "windows") {
+        assert!(cx.debug_bounds("window-close").is_none(), "the system draws them");
+    }
+    own_title_bar(&view, cx);
+    let bar = cx.debug_bounds("title-bar").unwrap();
+    let (min, max, close) = (
+        cx.debug_bounds("window-minimise").expect("minimise"),
+        cx.debug_bounds("window-maximise").expect("maximise"),
+        cx.debug_bounds("window-close").expect("close"),
+    );
+    assert!(min.right() <= max.left() && max.right() <= close.left(), "minimise, maximise, close");
+    assert!((f32::from(close.right()) - f32::from(bar.right())).abs() < 1., "close at the right edge");
+    assert_eq!(close.size.height, bar.size.height);
+    let activity = cx.debug_bounds("activity").unwrap();
+    assert!(activity.right() < min.left(), "the buttons of the bar stay clear of them");
+}
+
+/// A dialog dims the whole window, but the window can still be moved, made small or closed.
+#[gpui::test]
+fn window_buttons_stay_on_top_of_a_dialog(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    own_title_bar(&view, cx);
+    assert!(cx.debug_bounds("window-drag-strip").is_none(), "nothing covers the bar: its own buttons work");
+    click(cx, "settings-button");
+    view.read_with(cx, |v, _| assert!(v.settings_view.is_some()));
+    assert!(cx.debug_bounds("window-drag-strip").is_some(), "a strip to move the window");
+    assert!(cx.debug_bounds("window-close").is_some());
+    let bar = cx.debug_bounds("title-bar").unwrap();
+    let dialog = cx.debug_bounds("settings-overlay").expect("settings drawn");
+    assert!(dialog.top() >= bar.bottom(), "the dialog lies under the top row, clear of the strip");
+}
