@@ -62,6 +62,10 @@ impl MailState {
     /// Put loaded rows in the list's order, the same as the store's `ORDER BY`.
     pub(super) fn sort_rows(&self, rows: &mut [MessageSummary]) {
         // ASCII only, like SQLite's lower(), so this matches a fresh load.
+        // Best match first: the store's order is the only one there is.
+        if self.search.is_some() && self.search_order() == rustle_storage::SearchOrder::BestMatch {
+            return;
+        }
         // Search results come newest first, whatever the folder view's order.
         let order = if self.search.is_some() { ListOrder::default() } else { self.list_order };
         let sender = |m: &MessageSummary| {
