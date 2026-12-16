@@ -329,6 +329,7 @@ impl MailView {
             .on_action(cx.listener(Self::open_move_menu))
             .on_action(cx.listener(Self::reader_escape))
             .on_action(cx.listener(Self::copy_text))
+            .on_action(cx.listener(Self::read_aloud_key))
             .flex()
             .flex_col()
             .size_full()
