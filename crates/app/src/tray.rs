@@ -86,7 +86,8 @@ pub fn bring_back(window: &mut Window) {
         // it has happened and the window draws again.
         window.on_next_frame(|window, _| window.activate_window());
     } else {
-        // Shown already, maybe minimized (which draws nothing): activate now, as before.
+        // Shown already, or minimized (which draws nothing): activate now, as before.
+        // GPUI's activate restores a minimized window.
         window.activate_window();
     }
 }

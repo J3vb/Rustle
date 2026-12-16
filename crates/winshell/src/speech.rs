@@ -9,6 +9,9 @@ pub const AVAILABLE: bool = cfg!(windows);
 pub struct Voice {
     #[cfg(windows)]
     voice: crate::worker::Worker<windows::Win32::Media::Speech::ISpVoice>,
+    /// Why the last reading could not start, once known (see [`Voice::take_error`]).
+    #[cfg(windows)]
+    error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 #[cfg_attr(windows, expect(unsafe_code, reason = "SAPI calls into Windows; each block says why it is safe"))]
@@ -29,7 +32,7 @@ impl Voice {
                     }
                 }
             })?;
-            Some(Self { voice })
+            Some(Self { voice, error: Default::default() })
         }
         #[cfg(not(windows))]
         None
@@ -44,13 +47,15 @@ impl Voice {
             let text = text.to_string();
             let flags = (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0 | SPF_IS_NOT_XML.0) as u32;
             // Not waited for: the first time, the voice takes a while to load, and it then
-            // speaks anyway. A failure is logged there.
+            // speaks anyway. A failure comes back through `take_error`.
+            let error = self.error.clone();
             self.voice.tell(move |voice| {
                 let text = windows::core::HSTRING::from(text);
                 // SAFETY: `text` is a valid wide string for the call; SAPI copies it before it
                 // returns, also with SPF_ASYNC.
                 if let Err(e) = unsafe { voice.Speak(&text, flags, None) } {
                     tracing::warn!(error = %e, "the voice could not read the mail");
+                    *error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
                 }
             });
             Ok(())
@@ -72,6 +77,17 @@ impl Voice {
                 let _ = unsafe { voice.Speak(windows::core::PCWSTR::null(), flags, None) };
             });
         }
+    }
+
+    /// Why the last [`Voice::speak`] could not start reading, once (it does not wait for
+    /// the voice, so a failure is known only later).
+    pub fn take_error(&self) -> Option<String> {
+        #[cfg(windows)]
+        {
+            self.error.lock().unwrap_or_else(|e| e.into_inner()).take()
+        }
+        #[cfg(not(windows))]
+        None
     }
 
     /// Still reading (or about to start) what [`Voice::speak`] was given.

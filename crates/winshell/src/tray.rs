@@ -64,12 +64,12 @@ pub fn hide_window(window: RawWindowHandle) -> bool {
 }
 
 /// Show a window that [`hide_window`] hid (and make it the active one). The show is
-/// posted, not done at once. True when the window was hidden: then it is shown (and
-/// draws) only after this.
+/// posted, not done at once. True when the window was hidden and not minimized: then
+/// it is shown, and draws again, only after this.
 pub fn show_window(window: RawWindowHandle) -> bool {
     #[cfg(windows)]
     {
-        windows_impl::show(window, true) == Some(false)
+        windows_impl::show(window, true) == Some((false, false))
     }
     #[cfg(not(windows))]
     {
@@ -92,7 +92,7 @@ mod windows_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, GetCursorPos, HICON,
-        IDI_APPLICATION, IsWindowVisible, LoadIconW, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW,
+        IDI_APPLICATION, IsIconic, IsWindowVisible, LoadIconW, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW,
         RegisterWindowMessageW, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindowAsync, TPM_RETURNCMD, TPM_RIGHTBUTTON,
         TrackPopupMenu, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WNDCLASSW, WS_OVERLAPPED,
     };
@@ -286,8 +286,9 @@ mod windows_impl {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    /// Whether the window was visible before; `None` when it is not a Windows window.
-    pub fn show(window: RawWindowHandle, visible: bool) -> Option<bool> {
+    /// Whether the window was visible before, and whether it is minimized; `None` when
+    /// it is not a Windows window.
+    pub fn show(window: RawWindowHandle, visible: bool) -> Option<(bool, bool)> {
         let RawWindowHandle::Win32(handle) = window else { return None };
         let hwnd = HWND(handle.hwnd.get() as *mut _);
         // Async: the window's own messages (shown, moved, active) come once GPUI is free for
@@ -298,9 +299,9 @@ mod windows_impl {
         // harmless.
         // SAFETY: GPUI gives the handle of its own live window; showing or hiding it frees nothing.
         unsafe {
-            let was_visible = IsWindowVisible(hwnd).as_bool();
+            let (was_visible, minimized) = (IsWindowVisible(hwnd).as_bool(), IsIconic(hwnd).as_bool());
             let _ = ShowWindowAsync(hwnd, if visible { SW_SHOW } else { SW_HIDE });
-            Some(was_visible)
+            Some((was_visible, minimized))
         }
     }
 }
