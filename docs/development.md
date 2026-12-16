@@ -42,6 +42,8 @@ sudo apt-get install libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb
 
 `cargo deny check` (rules in `deny.toml`, workflow `.github/workflows/deny.yml`) fails on a known security hole, a licence that is not on the list, or a crate from outside crates.io. It runs when a `Cargo.toml` or `Cargo.lock` changes, on main, and every day. Add a crate only when it saves real work, and say why in the PR.
 
+Every version lives once, in `[workspace.dependencies]` of the root `Cargo.toml`. A crate writes `name.workspace = true`, or `name = { workspace = true, features = [...] }` when it needs more features. A `crates/repo-rules` test fails on any version written in a crate's own `Cargo.toml`.
+
 ### Database migrations
 
 A migration that has shipped never changes, because people's databases already ran it. `crates/storage/shipped-migrations.txt` holds a fingerprint of each one, and a test compares them. When you add a migration, the test fails and prints the line to add. When it says a migration changed, put the old text back and add a new migration instead.

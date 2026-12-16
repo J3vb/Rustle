@@ -8,13 +8,13 @@ publish = false
 
 [dependencies]
 async-channel.workspace = true
-raw-window-handle = "0.6"
+raw-window-handle.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 tracing.workspace = true
-windows = { version = "0.62", features = ["Win32_System_LibraryLoader"] }
-wry = { version = "0.58", default-features = false }
+windows = { workspace = true, features = ["Win32_System_LibraryLoader"] }
+wry.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 tempfile.workspace = true
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
