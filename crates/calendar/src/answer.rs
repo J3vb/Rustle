@@ -1,0 +1,263 @@
+//! Put the user's answer to an invitation into a calendar file: the event in
+//! their own calendar, or the invitation itself when the server did not add it.
+
+use crate::ics::unfold;
+use crate::invite::Answer;
+use crate::write::fold;
+
+/// Split at `sep`, but not inside double quotes.
+fn split_outside_quotes(text: &str, sep: char) -> Vec<&str> {
+    let (mut parts, mut start, mut quoted) = (Vec::new(), 0, false);
+    for (i, c) in text.char_indices() {
+        if c == '"' {
+            quoted = !quoted;
+        } else if c == sep && !quoted {
+            parts.push(&text[start..i]);
+            start = i + c.len_utf8();
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// `ATTENDEE;...:mailto:me@example.org` with the answer as PARTSTAT, when it is one
+/// of `emails`. `RSVP` goes: the question is answered.
+fn answered_line(line: &str, emails: &[String], answer: Answer) -> Option<String> {
+    let mut halves = split_outside_quotes(line, ':');
+    if halves.len() < 2 {
+        return None;
+    }
+    let head = halves.remove(0);
+    let value = halves.join(":");
+    let params = split_outside_quotes(head, ';');
+    if !params[0].trim().eq_ignore_ascii_case("ATTENDEE") {
+        return None;
+    }
+    let who = value.trim();
+    let who = who.get(..7).filter(|p| p.eq_ignore_ascii_case("mailto:")).map_or(who, |_| &who[7..]);
+    if !emails.iter().any(|e| e.eq_ignore_ascii_case(who.trim())) {
+        return None;
+    }
+    let mut out = String::from("ATTENDEE");
+    for p in &params[1..] {
+        let key = p.split('=').next().unwrap_or("").trim();
+        if !key.eq_ignore_ascii_case("PARTSTAT") && !key.eq_ignore_ascii_case("RSVP") {
+            out.push(';');
+            out.push_str(p);
+        }
+    }
+    out.push_str(";PARTSTAT=");
+    out.push_str(answer.status().as_ics());
+    out.push(':');
+    out.push_str(&value);
+    Some(out)
+}
+
+/// The event file with the user's answer on their own guest line(s). `None` when
+/// none of `emails` is a guest: then there is nothing to answer in this file.
+pub fn with_my_answer(ics: &str, emails: &[String], answer: Answer) -> Option<String> {
+    let mut found = false;
+    let mut out = String::new();
+    for line in unfold(ics) {
+        if let Some(changed) = answered_line(&line, emails, answer) {
+            found = true;
+            out.push_str(&fold(&changed));
+        } else {
+            out.push_str(&fold(&line));
+        }
+    }
+    found.then_some(out)
+}
+
+/// The organizer's address (lower case) of the event in a calendar file: the
+/// series itself when it repeats.
+pub fn organizer_of(ics: &str) -> Option<String> {
+    let events = crate::ics::parse(ics);
+    let event = events.iter().find(|e| e.recurrence_id.is_none()).or(events.first())?;
+    event.organizer.as_ref().map(|o| o.email.trim().to_lowercase())
+}
+
+/// Repeats this often are not added from a mail: they would flood the calendar.
+fn too_often(rule: &str) -> bool {
+    let rule = rule.to_ascii_uppercase();
+    ["FREQ=SECONDLY", "FREQ=MINUTELY", "FREQ=HOURLY", "BYHOUR=", "BYMINUTE=", "BYSECOND="]
+        .iter()
+        .any(|p| rule.contains(p))
+}
+
+/// Most extra dates (`RDATE`) an invitation may bring.
+const MAX_RDATES: usize = 100;
+
+/// The invitation from a mail as a file for the user's own calendar. Only time zones
+/// and the meeting itself are kept: no METHOD line (it is an event now, not a message),
+/// no reminders the sender put in (the calendar server could act on them), no other
+/// parts (tasks and the like). Every event in it must be the same meeting (one UID)
+/// from the same organizer, who is not the user. `None` when that does not hold, the
+/// user is not a guest, or it repeats too often.
+pub fn invite_to_store(invite: &str, emails: &[String], answer: Answer) -> Option<String> {
+    let mut kept: Vec<String> = Vec::new();
+    // The components we are inside of, outermost first.
+    let mut stack: Vec<String> = Vec::new();
+    let mut skipping: Option<usize> = None;
+    let (mut uids, mut organizers): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let (mut events, mut rdates) = (0, 0);
+    for line in unfold(invite) {
+        let name = line.split([';', ':']).next().unwrap_or("").trim().to_ascii_uppercase();
+        let value = line.split_once(':').map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+        let upper = value.to_ascii_uppercase();
+        if name == "BEGIN" {
+            stack.push(upper.clone());
+            let wanted = match stack.len() {
+                1 => upper == "VCALENDAR",
+                2 => upper == "VEVENT" || upper == "VTIMEZONE",
+                // A time zone holds only its STANDARD and DAYLIGHT parts.
+                3 if stack[1] == "VTIMEZONE" => upper == "STANDARD" || upper == "DAYLIGHT",
+                _ => stack[1] == "VEVENT" && !stack[2..].iter().any(|c| c == "VALARM" || c == "VEVENT"),
+            };
+            if skipping.is_none() && !wanted {
+                skipping = Some(stack.len());
+            }
+            if upper == "VEVENT" && stack.len() == 2 {
+                events += 1;
+            }
+        }
+        if skipping.is_none() {
+            let in_event = stack.len() == 2 && stack[1] == "VEVENT";
+            match name.as_str() {
+                "METHOD" if stack.len() == 1 => {}
+                "RRULE" | "EXRULE" if in_event && too_often(&upper) => return None,
+                "RDATE" if in_event => {
+                    rdates += value.split(',').count();
+                    if rdates > MAX_RDATES {
+                        return None;
+                    }
+                    kept.push(line.clone());
+                }
+                "UID" if in_event => {
+                    uids.push(value.clone());
+                    kept.push(line.clone());
+                }
+                _ => kept.push(line.clone()),
+            }
+        }
+        if name == "END" {
+            if skipping == Some(stack.len()) {
+                skipping = None;
+            }
+            stack.pop();
+        }
+    }
+    let text: String = kept.iter().map(|l| fold(l)).collect();
+    // The same checks again on what the calendar reader makes of it, so the two cannot disagree.
+    let parsed = crate::ics::parse(&text);
+    if parsed.len() != events
+        || parsed.iter().any(|e| {
+            !e.alarms.is_empty()
+                || e.uid != uids.first().map(String::as_str).unwrap_or_default()
+                || e.rrule.as_deref().is_some_and(too_often)
+                || e.rdates.len() > MAX_RDATES
+        })
+    {
+        return None;
+    }
+    for e in parsed {
+        organizers.push(e.organizer.map(|o| o.email.trim().to_lowercase()).unwrap_or_default());
+    }
+    let one_meeting = events > 0 && uids.len() == events && uids.iter().all(|u| *u == uids[0]);
+    let one_organizer = organizers.len() == events
+        && organizers
+            .iter()
+            .all(|o| !o.is_empty() && *o == organizers[0] && !emails.iter().any(|e| e.eq_ignore_ascii_case(o)));
+    if !one_meeting || !one_organizer {
+        return None;
+    }
+    with_my_answer(&text, emails, answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INVITE: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:m-1@example.org\r\n\
+        DTSTART:20261216T090000Z\r\nDTEND:20261216T100000Z\r\nSUMMARY:Planning\r\n\
+        ORGANIZER;CN=Ann:mailto:ann@example.org\r\n\
+        ATTENDEE;CN=\"Jo: the boss\";ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mai\r\n lto:Jo@Example.org\r\n\
+        ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:bob@example.org\r\n\
+        BEGIN:VALARM\r\nACTION:EMAIL\r\nATTENDEE:mailto:everyone@example.org\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n\
+        END:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    fn me() -> Vec<String> {
+        vec!["jo@example.org".into()]
+    }
+
+    #[test]
+    fn only_my_guest_line_gets_the_answer() {
+        let out = with_my_answer(INVITE, &me(), Answer::Accept).unwrap();
+        let lines = unfold(&out);
+        assert!(lines.contains(
+            &"ATTENDEE;CN=\"Jo: the boss\";ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED:mailto:Jo@Example.org".to_string()
+        ));
+        assert!(lines.contains(&"ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:bob@example.org".to_string()), "others stay");
+        assert!(out.lines().all(|l| l.len() <= 76), "folded again");
+        assert!(with_my_answer(INVITE, &["nobody@example.org".into()], Answer::Accept).is_none());
+        let declined = with_my_answer(&out, &me(), Answer::Decline).unwrap();
+        assert!(declined.contains("PARTSTAT=DECLINED") && !declined.contains("PARTSTAT=ACCEPTED"));
+    }
+
+    #[test]
+    fn an_invitation_becomes_an_event_without_method_or_alarms() {
+        let out = invite_to_store(INVITE, &me(), Answer::Maybe).unwrap();
+        assert!(!out.contains("METHOD"));
+        assert!(!out.contains("VALARM") && !out.contains("everyone@"), "the sender's reminders are not kept");
+        assert!(out.contains("PARTSTAT=TENTATIVE"));
+        assert_eq!(crate::parse(&out).len(), 1);
+        assert!(invite_to_store(INVITE, &["x@example.org".into()], Answer::Accept).is_none(), "not my invitation");
+        let flood = INVITE.replace("SUMMARY:Planning", "RRULE:FREQ=MINUTELY\r\nSUMMARY:Planning");
+        assert!(invite_to_store(&flood, &me(), Answer::Accept).is_none());
+        let dates: Vec<String> = (0..101).map(|i| format!("20261216T{:02}{:02}00Z", i / 60, i % 60)).collect();
+        let many = INVITE.replace("SUMMARY:Planning", &format!("RDATE:{}\r\nSUMMARY:Planning", dates.join(",")));
+        assert!(invite_to_store(&many, &me(), Answer::Accept).is_none(), "a flood of extra dates");
+        assert!(out.contains("ORGANIZER;CN=Ann:mailto:ann@example.org"), "{out}");
+        assert!(invite_to_store("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", &me(), Answer::Accept).is_none());
+    }
+
+    #[test]
+    fn a_second_meeting_or_other_parts_in_an_invitation_are_refused_or_dropped() {
+        let tail = "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let second = |uid: &str, organizer: &str| {
+            INVITE.replace(
+                tail,
+                &format!(
+                    "END:VEVENT\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTART:20261217T090000Z\r\n\
+                     ORGANIZER:mailto:{organizer}\r\nATTENDEE:mailto:victim@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+                ),
+            )
+        };
+        assert!(invite_to_store(&second("other@example.org", "ann@example.org"), &me(), Answer::Accept).is_none());
+        assert!(
+            invite_to_store(&second("m-1@example.org", "jo@example.org"), &me(), Answer::Accept).is_none(),
+            "an event in my name"
+        );
+        let todo =
+            INVITE.replace(tail, "END:VEVENT\r\nBEGIN:VTODO\r\nUID:t\r\nSUMMARY:x\r\nEND:VTODO\r\nEND:VCALENDAR\r\n");
+        let out = invite_to_store(&todo, &me(), Answer::Accept).unwrap();
+        assert!(!out.contains("VTODO"));
+        let mine = INVITE.replace("ORGANIZER;CN=Ann:mailto:ann@example.org", "ORGANIZER:mailto:jo@example.org");
+        assert!(invite_to_store(&mine, &me(), Answer::Accept).is_none(), "my own meeting is not answered");
+        assert_eq!(organizer_of(INVITE).as_deref(), Some("ann@example.org"));
+
+        // Review: a meeting hidden inside a time zone, with its own alarm and a repeat every minute.
+        let hidden = INVITE.replace(
+            tail,
+            "END:VEVENT\r\nBEGIN:VTIMEZONE\r\nTZID:X\r\nBEGIN:VEVENT\r\nUID:m-1@example.org\r\n\
+             DTSTART:20261216T090000Z\r\nRRULE:FREQ=MINUTELY\r\nORGANIZER:mailto:ann@example.org\r\n\
+             BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT1M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n",
+        );
+        let out = invite_to_store(&hidden, &me(), Answer::Accept).unwrap();
+        assert!(!out.contains("MINUTELY") && !out.contains("VALARM"), "the hidden meeting is dropped: {out}");
+        assert!(out.contains("TZID:X"), "the time zone itself stays");
+        // An event without a start that the reader would skip, next to one it reads: refused.
+        let no_start = INVITE.replace("DTSTART:20261216T090000Z\r\n", "");
+        assert!(invite_to_store(&no_start, &me(), Answer::Accept).is_none());
+    }
+}

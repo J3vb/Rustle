@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use rustle_accounts::CredentialSource;
-use rustle_calendar::{EventFields, new_event_ics, update_event_ics};
+use rustle_calendar::{Answer, EventFields, new_event_ics, update_event_ics};
 use rustle_domain::{Account, AccountId, AuthKind, CalendarId, Provider};
 use rustle_protocol::caldav::{DavClient, DavObject, RemoteCalendar};
 use rustle_protocol::graph::{GRAPH_BASE, GraphClient};
@@ -41,6 +41,12 @@ pub trait DavSession: Send + Sync {
     ) -> Result<DavObject, EngineError>;
     /// Delete an event file. One that is gone already counts as deleted.
     async fn remove_event(&self, url: &str, etag: &str) -> Result<(), EngineError>;
+    /// Write a whole event file: a change (`etag` of the stored copy) or a new
+    /// file (`None`, refused when one is there already). CalDAV only.
+    async fn put_ics(&self, url: &str, ics: &str, etag: Option<&str>) -> Result<DavObject, EngineError> {
+        let _ = (url, ics, etag);
+        Err(EngineError::Server("this calendar takes no event files".into()))
+    }
 }
 
 /// A new, unique event id.
@@ -96,6 +102,10 @@ impl DavSession for DavClient {
     }
     async fn remove_event(&self, url: &str, etag: &str) -> Result<(), EngineError> {
         Ok(self.delete_event(url, Some(etag).filter(|e| !e.is_empty())).await?)
+    }
+    async fn put_ics(&self, url: &str, ics: &str, etag: Option<&str>) -> Result<DavObject, EngineError> {
+        let etag = self.put_event(url, ics, etag).await?;
+        Ok(DavObject { url: url.into(), etag: etag.unwrap_or_default(), ics: Some(ics.into()) })
     }
 }
 
@@ -561,6 +571,103 @@ pub async fn save_event(
     store.set_calendar_ctag(cal.id, None)?;
     info!("event saved");
     Ok(cal.account_id)
+}
+
+/// What writing an invitation answer into the user's calendar did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerWritten {
+    /// The meeting was in the calendar: it now carries the answer.
+    Updated,
+    /// The meeting was not there: it was added with the answer.
+    Added,
+    /// Nothing to do: declined and not there, or the server adds it by itself.
+    Skipped,
+    /// The calendar has a meeting with this id that does not fit the invitation
+    /// (another organizer or start, or a newer version): it was left alone.
+    NotMatching,
+}
+
+/// After an invitation answer went out by mail: put the same answer in the user's
+/// own calendar. Only for CalDAV servers other than Google's: Gmail and Outlook
+/// keep invitations in their own calendar and would send a second answer.
+/// The meeting already there gets the answer on the user's guest line, but only when
+/// the invitation has the same organizer and start and is not older (another mail
+/// cannot simply reuse the id of a real meeting); one that is not there is added to
+/// the account's first calendar for an accept or maybe. An answer to one day of a
+/// repeating meeting is left to the mail alone.
+#[instrument(skip_all, fields(account = account.0, answer = answer.as_str()))]
+pub async fn write_invite_answer(
+    store: &Store,
+    backend: &dyn MailBackend,
+    credentials: &dyn CredentialSource,
+    account: AccountId,
+    invite: &str,
+    answer: Answer,
+) -> Result<AnswerWritten, EngineError> {
+    let Some(inv) = rustle_calendar::read_invite(invite).filter(|i| i.method == rustle_calendar::Method::Request)
+    else {
+        return Err(EngineError::Server("not a meeting invitation".into()));
+    };
+    let acc = store.get_account(account)?;
+    if matches!(acc.config.provider, Provider::Microsoft | Provider::Gmail) {
+        debug!("this server keeps invitations itself; calendar left alone");
+        return Ok(AnswerWritten::Skipped);
+    }
+    if inv.event.recurrence_id.is_some() {
+        debug!("answer to one day of a repeating meeting; calendar left alone");
+        return Ok(AnswerWritten::Skipped);
+    }
+    let me = vec![acc.config.email.trim().to_lowercase()];
+    let Some(organizer) = inv.event.organizer.as_ref().map(|o| o.email.trim().to_lowercase()) else {
+        debug!("invitation without an organizer; calendar left alone");
+        return Ok(AnswerWritten::Skipped);
+    };
+    if me.contains(&organizer) {
+        return Ok(AnswerWritten::Skipped);
+    }
+    let uid = inv.event.uid.clone();
+    if let Some((calendar, url, etag, ics)) = store.event_by_uid(account, &uid)? {
+        // Another mail could reuse the id of a real meeting: only the same organizer's
+        // invitation for the same start, not older than what is stored, may change it.
+        let stored = rustle_calendar::parse(&ics).into_iter().find(|e| e.recurrence_id.is_none());
+        let same = stored.is_some_and(|e| {
+            e.organizer.as_ref().map(|o| o.email.trim().to_lowercase()).as_deref() == Some(organizer.as_str())
+                && e.start == inv.event.start
+                && inv.event.sequence >= e.sequence
+        });
+        if !same {
+            info!("the stored meeting with this id does not fit the invitation; calendar left alone");
+            return Ok(AnswerWritten::NotMatching);
+        }
+        let Some(changed) = rustle_calendar::with_my_answer(&ics, &me, answer) else {
+            info!("you are not a guest of this event; calendar left alone");
+            return Ok(AnswerWritten::Skipped);
+        };
+        let (cal, dav) = open_calendar(store, backend, credentials, calendar).await?;
+        let saved = dav.put_ics(&url, &changed, Some(&etag)).await?;
+        store.upsert_calendar_object(cal.id, &saved.url, &saved.etag, &changed)?;
+        store.set_calendar_ctag(cal.id, None)?;
+        info!("answer written into the calendar");
+        return Ok(AnswerWritten::Updated);
+    }
+    if answer == Answer::Decline {
+        debug!("declined and not in the calendar; nothing to add");
+        return Ok(AnswerWritten::Skipped);
+    }
+    let Some(first) = store.list_calendars(account)?.into_iter().find(|c| !c.web) else {
+        debug!("no calendar to add the meeting to");
+        return Ok(AnswerWritten::Skipped);
+    };
+    let Some(ics) = rustle_calendar::invite_to_store(invite, &me, answer) else {
+        info!("invitation not added: not a plain invitation for you, or it repeats too often");
+        return Ok(AnswerWritten::Skipped);
+    };
+    let (cal, dav) = open_calendar(store, backend, credentials, first.id).await?;
+    let saved = dav.put_ics(&event_url(&cal.url, &uid), &ics, None).await?;
+    store.upsert_calendar_object(cal.id, &saved.url, &saved.etag, &ics)?;
+    store.set_calendar_ctag(cal.id, None)?;
+    info!("meeting added to the calendar");
+    Ok(AnswerWritten::Added)
 }
 
 /// Delete an event on the server, then locally. Returns the account.

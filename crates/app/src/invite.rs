@@ -25,6 +25,8 @@ pub struct InviteCard {
     /// like another address): "ann@example.org (Ann Peeters)".
     pub organizer: Option<String>,
     pub event: VEvent,
+    /// The calendar text it was read from, to put the answer in the user's calendar.
+    pub ics: String,
 }
 
 fn person_name(p: &Person) -> String {
@@ -118,6 +120,7 @@ pub fn card(ics: &str, zone: &DisplayZone, my_email: &str) -> Option<InviteCard>
             }
         }),
         event,
+        ics: ics.to_string(),
     })
 }
 
