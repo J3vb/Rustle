@@ -5,7 +5,7 @@
 use gpui::prelude::*;
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, ScrollHandle, SharedString,
-    Subscription, Window, actions, div, px,
+    Subscription, Window, actions, div, px, relative,
 };
 
 use crate::input::{Changed, TextInput};
@@ -402,6 +402,12 @@ impl Render for SettingsView {
             chip("week-numbers-off".into(), "No week numbers", !s.calendar_week_numbers)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.calendar_week_numbers = false, cx))),
         ];
+        let agenda = vec![
+            chip("agenda-on".into(), "Show today", s.show_agenda)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.show_agenda = true, cx))),
+            chip("agenda-off".into(), "Hide it", !s.show_agenda)
+                .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.show_agenda = false, cx))),
+        ];
         let folder_order = vec![if self.own_folder_order {
             chip("folder-order-standard".into(), "Back to the standard order", false)
                 .on_click(cx.listener(|t, _, _, cx| t.standard_folder_order(cx)))
@@ -620,6 +626,12 @@ impl Render for SettingsView {
                 week_numbers,
             ),
             entry(
+                calendar,
+                "Today's agenda",
+                "Under the folder list: today's events, so a quick look needs no calendar screen.",
+                agenda,
+            ),
+            entry(
                 privacy,
                 "Pictures from the web",
                 "A sender can see that you opened a message when it loads pictures from the web. \
@@ -702,9 +714,11 @@ impl Render for SettingsView {
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::prev_tab))
             .on_action(cx.listener(Self::open_first_hit))
-            .w(scaled(980.))
-            .h(scaled(660.))
-            .max_w_full()
+            // Most of the main window, so a whole tab fits without much scrolling; not wider
+            // than reads well on a big screen.
+            .w(relative(0.9))
+            .h(relative(0.95))
+            .max_w(scaled(1280.))
             .max_h_full()
             .flex()
             .flex_col()

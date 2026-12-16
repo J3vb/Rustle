@@ -174,6 +174,8 @@ pub struct Settings {
     pub calendar_week_numbers: bool,
     /// How HTML mail is shown. Each mail also has a switch.
     pub mail_look: MailLook,
+    /// Today's events under the folder list.
+    pub show_agenda: bool,
     /// With an unlock password: lock after this many minutes without keyboard or mouse. 0: never.
     pub lock_after_minutes: u32,
     /// With an unlock password: lock when Windows locks or the PC goes to sleep.
@@ -205,6 +207,7 @@ impl Default for Settings {
             calendar_reminders: true,
             calendar_week_numbers: true,
             mail_look: MailLook::default(),
+            show_agenda: true,
             lock_after_minutes: 15,
             lock_with_windows: true,
             list_order: Default::default(),
@@ -352,6 +355,7 @@ mod tests {
             calendar_reminders: false,
             calendar_week_numbers: false,
             mail_look: MailLook::Clean,
+            show_agenda: false,
             lock_after_minutes: 60,
             lock_with_windows: false,
             list_order: rustle_storage::ListOrder { by: rustle_storage::SortBy::Subject, ascending: true },
