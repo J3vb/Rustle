@@ -62,8 +62,13 @@ impl Button {
         Self { act, name, icon, label, key, lit: false, main: false }
     }
 
-    fn main(mut self) -> Self {
+    pub(super) fn main(mut self) -> Self {
         self.main = true;
+        self
+    }
+
+    pub(super) fn lit(mut self) -> Self {
+        self.lit = true;
         self
     }
 }
