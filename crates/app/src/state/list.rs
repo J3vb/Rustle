@@ -64,7 +64,7 @@ impl MailState {
             return;
         }
         let found = match (&self.search, self.selected_folder) {
-            (Some(q), _) => self.store.search_in(q, &self.search_scope(), ask).unwrap_or_else(|e| {
+            (Some(q), _) => self.store.search_in(q, &self.search_scope(), self.search_order, ask).unwrap_or_else(|e| {
                 error!(error = %e, "search failed");
                 Vec::new()
             }),

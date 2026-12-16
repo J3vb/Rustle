@@ -7,9 +7,11 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
     cx.simulate_click(at, Modifiers::none());
 }
 
+/// Type a search and let it run: Save sits in the bar over the results.
 fn type_search(cx: &mut VisualTestContext, text: &str) {
     cx.simulate_keystrokes("ctrl-e");
     cx.simulate_input(text);
+    cx.executor().advance_clock(SEARCH_DELAY);
     cx.run_until_parked();
 }
 

@@ -2,7 +2,7 @@
 //! folder (for "All inboxes": every Inbox). Chosen under the search box; it stays
 //! until it is changed, and holds for the next search too.
 
-use rustle_storage::SearchScope;
+use rustle_storage::{SearchOrder, SearchScope};
 use tracing::debug;
 
 use super::{MESSAGE_PAGE, MailState};
@@ -18,6 +18,23 @@ pub enum SearchPlace {
 impl MailState {
     pub fn search_place(&self) -> SearchPlace {
         self.search_place
+    }
+
+    pub fn search_order(&self) -> SearchOrder {
+        self.search_order
+    }
+
+    /// Sort the results newest first or best match first. A search that is on is read again.
+    pub fn set_search_order(&mut self, order: SearchOrder) {
+        if order == self.search_order {
+            return;
+        }
+        debug!(?order, "search order changed");
+        self.search_order = order;
+        if self.search.is_some() {
+            self.limit = MESSAGE_PAGE;
+            self.reload_messages();
+        }
     }
 
     /// Look somewhere else. A search that is on is run again there.
@@ -84,5 +101,45 @@ impl MailState {
     /// The short account name of a folder (see `account_labels`).
     pub fn account_label(&self, folder: rustle_domain::FolderId) -> Option<String> {
         self.labels.get(&folder).cloned().or_else(|| self.account_labels().remove(&folder))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustle_domain::{Address, Flags, FolderRole, MessageHeaders, Provider};
+    use rustle_storage::{SearchOrder, Store};
+
+    use super::*;
+
+    /// Best match first stays the store's order when rows are arranged again
+    /// (a conversation opened, a mail moved away): it is not put back to newest first.
+    #[test]
+    fn best_match_keeps_its_order_when_rows_are_arranged_again() {
+        let store = Store::open_in_memory().unwrap();
+        let acc =
+            store.insert_account(&rustle_accounts::presets::preset(Provider::Telenet, "me@telenet.be", "Me")).unwrap();
+        let inbox = store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let mail = |uid: u32, subject: &str| MessageHeaders {
+            uid,
+            subject: subject.into(),
+            from: Some(Address { name: None, email: "a@b.example".into() }),
+            to: vec![],
+            date: 1_000 + uid as i64,
+            flags: Flags::default(),
+            size: 10,
+            message_id_header: None,
+            has_attachments: false,
+            references: Vec::new(),
+        };
+        store.upsert_messages(inbox, &[mail(1, "Keuken offerte"), mail(2, "Lunch")]).unwrap();
+        let lunch = store.list_messages(inbox, 10, 0).unwrap()[0].id;
+        store.index_body_text(lunch, "keuken").unwrap();
+        let mut s = MailState::new(store);
+        s.set_search("keuken");
+        assert_eq!(s.messages[0].subject, "Lunch", "newest first");
+        s.set_search_order(SearchOrder::BestMatch);
+        assert_eq!(s.messages[0].subject, "Keuken offerte");
+        s.rearrange(None);
+        assert_eq!(s.messages[0].subject, "Keuken offerte", "arranged again, same order");
     }
 }

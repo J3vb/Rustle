@@ -74,9 +74,11 @@ Click in the search box (or press Ctrl+E) and a panel opens under it while the b
 
 While you type, a list under the box suggests what the word could be: people from your address book and your mail (pick one for `from:` and the address; after `to:` it gives `to:`), folders whose name has the word (`in:Jobs`, a space in a name is written `_`), and the word in the subject only. ↓ and ↑ pick one, Enter or a click puts it in the box in place of the word; Enter with nothing picked searches as you typed. ↓ past the last one goes to the results.
 
+Above the results a bar says where the search looked, with a link to look in all accounts or only the open folder instead. **Save search** sits there too. **Narrow down** has **Unread**, **Flagged** and **Has file**: a click adds those words to the search, another click takes them out. **Sort** puts the results newest first (**Date**) or best match first (**Best match**: the words in the subject count most).
+
 ## Saved searches
 
-Type a search you use often (for example `from:bank has:attachment`), then click **Save search** beside the search box. It shows under **Saved searches** in the folder list; one click runs it again. The × removes it. Saved searches are kept in the encrypted store on this PC.
+Type a search you use often (for example `from:bank has:attachment`), then click **Save search** in the bar above the results. It shows under **Saved searches** in the folder list; one click runs it again. The × removes it. Saved searches are kept in the encrypted store on this PC.
 
 ## The buttons above a mail
 

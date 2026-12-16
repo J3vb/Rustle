@@ -146,6 +146,7 @@ pub struct MailState {
     pub search: Option<String>,
     quick: rustle_storage::QuickFilter, // see state/quick.rs
     search_place: search_place::SearchPlace,
+    search_order: rustle_storage::SearchOrder,
     list_order: rustle_storage::ListOrder,
     /// Pictures of the open message by their `src` (cid: or web address).
     pub pictures: std::collections::HashMap<String, Picture>,
@@ -280,6 +281,7 @@ impl MailState {
             search: None,
             quick: Default::default(),
             search_place: Default::default(),
+            search_order: Default::default(),
             list_order: Default::default(),
             pictures: std::collections::HashMap::new(),
             sent_pictures: std::collections::HashMap::new(),

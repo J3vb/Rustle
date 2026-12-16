@@ -5,6 +5,16 @@
 use chrono::{Duration, Local, NaiveDate, TimeZone};
 use rustle_domain::{AccountId, FolderId, TAGS, decode_folder_name};
 
+/// The order of search results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SearchOrder {
+    #[default]
+    Newest,
+    /// The best matching mail first (the words in the subject count most), then newest.
+    /// Without words to match, the same as newest first.
+    BestMatch,
+}
+
 /// Where a search looks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum SearchScope {
@@ -310,7 +320,7 @@ mod tests {
         store.upsert_messages(jobs, &[mail(2, 0)]).unwrap();
         store.upsert_messages(other, &[mail(3, 0b11)]).unwrap();
         let found = |query: &str, scope: SearchScope| -> Vec<String> {
-            store.search_in(query, &scope, 50).unwrap().into_iter().map(|m| m.subject).collect()
+            store.search_in(query, &scope, SearchOrder::Newest, 50).unwrap().into_iter().map(|m| m.subject).collect()
         };
         assert_eq!(found("offerte", SearchScope::All), ["Offerte 3", "Offerte 2", "Offerte 1"]);
         assert_eq!(found("offerte", SearchScope::Account(me)), ["Offerte 2", "Offerte 1"]);
@@ -333,5 +343,42 @@ mod tests {
         assert_eq!(found("in:archief/verköft", SearchScope::All), ["Offerte 4"], "the whole path works too");
         assert_eq!(found(&format!("in:{}", folder_word("old_mail")), SearchScope::All), ["Offerte 5"]);
         assert_eq!(found("in:old mail", SearchScope::All).len(), 0, "a space ends the word: `old` alone");
+    }
+
+    /// Jeroen, 16 Dec: results sorted on "Best match": the word in the subject beats
+    /// the same word only in the body, whatever the date.
+    #[test]
+    fn best_match_puts_the_subject_first() {
+        use crate::Store;
+        use crate::tests::sample_config;
+        use rustle_domain::{Address, Flags, FolderRole, MessageHeaders};
+        let store = Store::open_in_memory().unwrap();
+        let me = store.insert_account(&sample_config("me@telenet.be")).unwrap();
+        let inbox = store.upsert_folder(me, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let mail = |uid: u32, subject: &str| MessageHeaders {
+            uid,
+            subject: subject.into(),
+            from: Some(Address { name: Some("Bert".into()), email: "bert@example.be".into() }),
+            to: vec![],
+            date: 1_000 + uid as i64,
+            flags: Flags::default(),
+            size: 10,
+            message_id_header: None,
+            has_attachments: false,
+            references: Vec::new(),
+        };
+        store.upsert_messages(inbox, &[mail(1, "Keuken offerte"), mail(2, "Lunch"), mail(3, "Weekend")]).unwrap();
+        let ids = store.list_messages(inbox, 10, 0).unwrap();
+        let lunch = ids.iter().find(|m| m.subject == "Lunch").unwrap().id;
+        let weekend = ids.iter().find(|m| m.subject == "Weekend").unwrap().id;
+        store.index_body_text(lunch, "about the keuken").unwrap();
+        store.index_body_text(weekend, "keuken keuken").unwrap();
+        let found = |order| -> Vec<String> {
+            store.search_in("keuken", &SearchScope::All, order, 50).unwrap().into_iter().map(|m| m.subject).collect()
+        };
+        assert_eq!(found(SearchOrder::Newest), ["Weekend", "Lunch", "Keuken offerte"]);
+        assert_eq!(found(SearchOrder::BestMatch)[0], "Keuken offerte");
+        let no_words = store.search_in("is:unread", &SearchScope::All, SearchOrder::BestMatch, 50).unwrap();
+        assert_eq!(no_words[0].subject, "Weekend", "without words: newest first");
     }
 }

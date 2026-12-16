@@ -473,6 +473,7 @@ mod rules;
 mod safe_link;
 mod saved_searches;
 mod search;
+mod search_bar;
 mod search_panel;
 mod search_suggest;
 mod server_drafts;

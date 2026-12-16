@@ -48,7 +48,7 @@ pub use outbox::INTERRUPTED as OUTBOX_INTERRUPTED;
 pub use own_contacts::{Group, clean_email, clean_name};
 pub use recent_searches::RECENT_SEARCHES_KEPT;
 pub use saved_searches::{SAVED_SEARCH_MAX, SavedSearch, saved_search_text};
-pub use search::{SearchQuery, SearchScope, folder_word, search_query};
+pub use search::{SearchOrder, SearchQuery, SearchScope, folder_word, search_query};
 pub use tasks::{Task, clean_task_title};
 pub use templates::{TEMPLATE_BODY_MAX, TEMPLATE_NAME_MAX, Template};
 pub use ui_state::UI_STATE_MAX;
@@ -695,13 +695,26 @@ impl Store {
 
     /// Search all accounts and folders, newest first. See [`SearchQuery`] for the syntax.
     pub fn search(&self, query: &str, limit: u32) -> Result<Vec<MessageSummary>> {
-        self.search_in(query, &SearchScope::All, limit)
+        self.search_in(query, &SearchScope::All, SearchOrder::Newest, limit)
     }
 
     /// Search where `scope` says, newest first.
     #[instrument(skip(self, query), fields(len = query.len()))]
-    pub fn search_in(&self, query: &str, scope: &SearchScope, limit: u32) -> Result<Vec<MessageSummary>> {
+    pub fn search_in(
+        &self,
+        query: &str,
+        scope: &SearchScope,
+        order: SearchOrder,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>> {
         let Some(q) = SearchQuery::parse(query) else { return Ok(Vec::new()) };
+        // bm25: a lower score is a better match. Columns: subject, sender, recipients, body.
+        let order_sql = match order {
+            SearchOrder::BestMatch if q.words.is_some() => {
+                "bm25(message_search, 4.0, 2.0, 1.0, 1.0), m.date DESC, m.id DESC"
+            }
+            _ => "m.date DESC, m.id DESC",
+        };
         let mut from = String::from("messages m JOIN folders f ON f.id = m.folder_id");
         let mut conds: Vec<&str> = Vec::new();
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
@@ -742,7 +755,7 @@ impl Store {
         let sql = format!(
             "SELECT m.id, m.uid, m.subject, m.from_name, m.from_email, m.to_json, m.date, m.flags, m.size,
                     m.message_id_header, m.folder_id, f.account_id, f.role, m.has_attachments, m.thread
-             FROM {from} WHERE {} ORDER BY m.date DESC, m.id DESC LIMIT ?",
+             FROM {from} WHERE {} ORDER BY {order_sql} LIMIT ?",
             conds.join(" AND ")
         );
         let conn = self.conn();

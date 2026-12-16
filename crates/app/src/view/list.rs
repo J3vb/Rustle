@@ -243,6 +243,7 @@ impl MailView {
             .h_full()
             .child(header)
             .children(self.render_quick_filter(cx))
+            .children(self.render_search_bar(cx))
             .child(self.render_columns_row(cx))
             .children((rows == 0).then(|| self.render_empty_list()))
             .when(rows > 0, |d| {

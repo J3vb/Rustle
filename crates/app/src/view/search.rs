@@ -49,6 +49,7 @@ impl MailView {
         }
         let store = self.state.store().clone();
         let scope = self.state.search_scope();
+        let order = self.state.search_order();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SEARCH_DELAY).await;
             if !this.read_with(cx, |view, _| view.search_round == round).unwrap_or(false) {
@@ -59,7 +60,7 @@ impl MailView {
                     let query = wanted.clone();
                     let needle = typed.as_ref().map(|(_, needle)| needle.clone());
                     async move {
-                        let found = store.search_in(&query, &scope, crate::state::MESSAGE_PAGE + 1);
+                        let found = store.search_in(&query, &scope, order, crate::state::MESSAGE_PAGE + 1);
                         let people = needle.map(|n| store.suggest_addresses(&n).unwrap_or_default());
                         (found, people)
                     }

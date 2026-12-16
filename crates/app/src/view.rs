@@ -90,6 +90,7 @@ mod safe_link;
 mod saved_searches;
 mod screens;
 mod search;
+mod search_bar;
 mod search_panel;
 mod search_suggest;
 mod settings_host;
