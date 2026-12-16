@@ -5,6 +5,11 @@
 //!
 //! This file decides *when* to lock. `view/away.rs` does the locking.
 
+#![cfg_attr(
+    windows,
+    expect(unsafe_code, reason = "Win32 calls for idle time and the lock state; each block says why it is safe")
+)]
+
 use std::time::{Duration, Instant};
 
 use crate::settings::Settings;
@@ -196,6 +201,7 @@ pub fn windows_locked() -> bool {
     let locked = if bytes as usize >= std::mem::size_of::<WTSINFOEXW>() {
         // SAFETY: Windows returned at least a whole WTSINFOEXW; level 1 is the only level there is.
         let info = unsafe { &*(buffer as *const WTSINFOEXW) };
+        // SAFETY: `Level` is 1, so the union holds `WTSInfoExLevel1`.
         info.Level == 1 && unsafe { info.Data.WTSInfoExLevel1.SessionFlags } == WTS_SESSIONSTATE_LOCK as i32
     } else {
         false

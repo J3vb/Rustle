@@ -1,7 +1,7 @@
 //! What the engine does after a move, delete or folder change ends: tell the screen, and
 //! look at the folders that changed (or sync again when the server said no).
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use rustle_domain::{AccountId, FolderId, MessageId};
 use tracing::warn;
@@ -56,7 +56,7 @@ impl Engine {
     /// A sync that starts after now: a move or delete failed, and a sync that is already
     /// running may have left its mail out. Its mail comes back with this one.
     pub(super) fn sync_after_now(self: Arc<Self>, account: AccountId) {
-        self.sync_again.lock().unwrap().insert(account);
+        self.sync_again.lock().unwrap_or_else(PoisonError::into_inner).insert(account);
         self.spawn_sync(account);
     }
 }

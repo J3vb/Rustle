@@ -340,6 +340,7 @@ fn card(group: &'static str, rows: Vec<gpui::Div>) -> gpui::Stateful<gpui::Div> 
 }
 
 impl Render for SettingsView {
+    #[expect(clippy::too_many_lines, reason = "one GPUI builder; split when it next grows")]
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.settings.clone();
 

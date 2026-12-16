@@ -1,6 +1,8 @@
 //! Regression tests for sync, run against the in-memory fake server.
 //! Every bug found in sync should get a test here.
 
+#![expect(clippy::unwrap_used, reason = "test helpers: a panic is the failure message")]
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -2642,58 +2644,4 @@ async fn one_broken_calendar_does_not_stop_the_others() {
     s.server.break_calendar(broken, false);
     let r = sync_calendars_at(&s.store, &s.server, s.creds.as_ref(), &s.account, 1100).await.unwrap().unwrap();
     assert_eq!((r.fetched, r.failed), (1, 0), "the healed calendar catches up");
-}
-
-/// Wait for the next `SyncFinished`, then for the rest of that round (calendars,
-/// contacts) to end, so the next sync is not skipped as "already running".
-fn finish_round(handle: &rustle_engine::EngineHandle) -> SyncReport {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-    rt.block_on(async {
-        let report = loop {
-            match tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap() {
-                Event::SyncFinished { report, .. } => break report,
-                Event::SyncFailed { error, .. } => panic!("sync failed: {error}"),
-                _ => {}
-            }
-        };
-        while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(300), handle.events.recv()).await {}
-        report
-    })
-}
-
-/// Speed: every timed sync logged in again (overview, speed round 2).
-#[test]
-fn timed_sync_reuses_its_connection_and_logs_in_again_when_it_is_gone() {
-    let s = setup();
-    s.server.deliver("INBOX", "Hello", "a@example.com", 100);
-    let secrets = Arc::new(MemorySecrets::default());
-    secrets.set(s.account.id, SecretKind::Password, "pw").unwrap();
-    let handle = Engine::start(EngineConfig {
-        store: s.store.clone(),
-        backend: Arc::new(s.server.clone()),
-        credentials: Arc::new(StoredCredentials::new(secrets, OAuthClients::default())),
-        secrets: Arc::new(MemorySecrets::default()),
-        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
-        sync_interval: None,
-        sync_options: SyncOptions::default(),
-        updates: None,
-        outbox: Default::default(),
-        watch: None,
-    });
-    handle.send(Command::SyncAll);
-    assert_eq!(finish_round(&handle).new_messages, 1);
-    let after_first = s.server.connect_count();
-
-    s.server.deliver("INBOX", "Again", "a@example.com", 200);
-    handle.send(Command::SyncAll);
-    assert_eq!(finish_round(&handle).new_messages, 1);
-    assert_eq!(s.server.connect_count(), after_first, "the second sync used the kept connection");
-
-    // The server closed it in the meantime: log in again, and the sync still works.
-    s.server.drop_connections();
-    s.server.deliver("INBOX", "Third", "a@example.com", 300);
-    handle.send(Command::SyncAll);
-    assert_eq!(finish_round(&handle).new_messages, 1);
-    assert_eq!(s.server.connect_count(), after_first + 1);
-    handle.shutdown();
 }

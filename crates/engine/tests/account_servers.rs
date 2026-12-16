@@ -2,6 +2,8 @@
 //! settings"): new servers are kept only when signing in there works, and a
 //! password never goes unencrypted to another computer.
 
+#![expect(clippy::unwrap_used, reason = "test helpers: a panic is the failure message")]
+
 use std::sync::Arc;
 
 use rustle_accounts::{FakeAuthorizer, MemorySecrets, OAuthClients, StoredCredentials, preset};

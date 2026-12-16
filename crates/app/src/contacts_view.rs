@@ -195,6 +195,7 @@ impl ContactsView {
         cx.notify();
     }
 
+    #[expect(clippy::too_many_lines, reason = "one GPUI builder; split when it next grows")]
     fn render_list(&self, cx: &mut Context<Self>) -> gpui::Div {
         let (book, mail) = self.state.counts();
         let chip = |name: &'static str, label: String, show: Show, now: Show| {

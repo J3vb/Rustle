@@ -7,6 +7,7 @@ impl MailState {
         self.syncing.contains(&account)
     }
 
+    #[expect(clippy::too_many_lines, reason = "one match over every engine event; each arm is short")]
     pub fn apply_event(&mut self, event: &Event) {
         match event {
             Event::SyncStarted { account } => {

@@ -2,7 +2,7 @@
 //! refreshing OAuth tokens when they run out.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use rustle_domain::{Account, AccountId, AuthKind};
@@ -55,7 +55,7 @@ impl StoredCredentials {
     /// A fresh access token for `scopes`, from the stored refresh token.
     async fn oauth_token(&self, account: &Account, calendar: bool) -> Result<String, AccountsError> {
         let cache = if calendar { &self.calendar_cache } else { &self.cache };
-        if let Some(t) = cache.lock().unwrap().get(&account.id)
+        if let Some(t) = cache.lock().unwrap_or_else(PoisonError::into_inner).get(&account.id)
             && !t.is_expired()
         {
             return Ok(t.access_token.clone());
@@ -75,7 +75,7 @@ impl StoredCredentials {
             debug!("refresh token rotated");
         }
         let access_token = tokens.access_token.clone();
-        cache.lock().unwrap().insert(account.id, tokens);
+        cache.lock().unwrap_or_else(PoisonError::into_inner).insert(account.id, tokens);
         Ok(access_token)
     }
 }
@@ -110,8 +110,8 @@ impl CredentialSource for StoredCredentials {
     }
 
     fn invalidate(&self, account: AccountId) {
-        self.cache.lock().unwrap().remove(&account);
-        self.calendar_cache.lock().unwrap().remove(&account);
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner).remove(&account);
+        self.calendar_cache.lock().unwrap_or_else(PoisonError::into_inner).remove(&account);
     }
 }
 

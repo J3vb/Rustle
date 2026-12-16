@@ -1,6 +1,8 @@
 //! The real PDF helper: `rustle --pdf-worker` reads a PDF on stdin and answers on
 //! stdout. On Windows it must also have dropped to low integrity.
 
+#![expect(clippy::unwrap_used, reason = "test helpers: a panic is the failure message")]
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};

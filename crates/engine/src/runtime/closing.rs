@@ -5,7 +5,7 @@
 //! server) run in the `busy` set: cut off, a change would quietly come undone at the next
 //! sync. Reading (bodies, pictures, older mail), sign-ins and updates are simply cut off.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use tracing::{debug, info, warn};
 
@@ -61,7 +61,7 @@ impl Engine {
             }
         }
         outbox.abort();
-        for (_, watch) in self.watchers.lock().unwrap().drain() {
+        for (_, watch) in self.watchers.lock().unwrap_or_else(PoisonError::into_inner).drain() {
             watch.abort();
         }
         // Indexing sees `stopping` between two mails.

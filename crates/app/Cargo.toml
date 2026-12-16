@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "rustle"
 path = "src/main.rs"
@@ -34,14 +37,14 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 unicode-segmentation.workspace = true
-hayro = "0.10"
+hayro.workspace = true
 self-replace.workspace = true
 
 zeroize.workspace = true
 
 # Lock when away: time since the last key press, and whether Windows is locked.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
@@ -49,7 +52,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
 # Virus scan (AMSI) and the locked-down PDF helper process.
-windows = { version = "0.62", features = [
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -69,8 +72,8 @@ tempfile.workspace = true
 tokio.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 # The same version GPUI draws icons with: the icon test reads every drawing with it.
-usvg = "0.49"
+usvg.workspace = true
 
 # Puts assets/icons/rustle.ico into rustle.exe (Explorer, taskbar and window icon).
 [target.'cfg(windows)'.build-dependencies]
-winresource = "0.1"
+winresource.workspace = true

@@ -4,7 +4,7 @@
 //! through messages doesn't log in every time.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use rustle_accounts::CredentialSource;
 use rustle_domain::folder_label;
@@ -219,7 +219,7 @@ impl SessionPool {
         let turns = self
             .turns
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .entry(account)
             .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(CONNECTIONS_PER_ACCOUNT as usize)))
             .clone();
