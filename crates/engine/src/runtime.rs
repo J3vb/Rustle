@@ -126,6 +126,13 @@ pub enum Command {
         calendar: CalendarId,
         url: String,
     },
+    /// After answering an invitation by mail: put the answer in the account's own calendar.
+    WriteInviteAnswer {
+        account: AccountId,
+        /// The calendar text of the invitation (METHOD:REQUEST).
+        invite: String,
+        answer: rustle_calendar::Answer,
+    },
     /// Subscribe the account to a web calendar (an `.ics` or `webcal://` link).
     SubscribeCalendar {
         account: AccountId,
@@ -178,6 +185,9 @@ impl Command {
             Command::Unsubscribe { message, .. } => format!("Unsubscribe message={}", message.0),
             Command::SaveEvent(d) => format!("SaveEvent calendar={} new={}", d.calendar.0, d.url.is_none()),
             Command::DeleteEvent { calendar, .. } => format!("DeleteEvent calendar={}", calendar.0),
+            Command::WriteInviteAnswer { account, answer, .. } => {
+                format!("WriteInviteAnswer account={} answer={}", account.0, answer.as_str())
+            }
             Command::SubscribeCalendar { account, .. } => format!("SubscribeCalendar {account}"),
             Command::RemoveWebCalendar(c) => format!("RemoveWebCalendar calendar={}", c.0),
             Command::Shutdown => "Shutdown".into(),
@@ -354,6 +364,16 @@ pub enum Event {
     /// Contact sync failed. Mail and calendars are not affected.
     ContactsFailed {
         account: AccountId,
+        error: String,
+        needs_sign_in: bool,
+    },
+    /// An invitation answer was put in the user's calendar, or there was nothing to do.
+    InviteAnswerWritten {
+        account: AccountId,
+        written: crate::calendar::AnswerWritten,
+    },
+    /// The answer went out by mail, but the calendar could not be changed. `error` is for the user.
+    InviteAnswerNotWritten {
         error: String,
         needs_sign_in: bool,
     },
@@ -740,6 +760,9 @@ impl Engine {
                         .await;
                         me.after_event_write(result, true).await;
                     });
+                }
+                Command::WriteInviteAnswer { account, invite, answer } => {
+                    _ = busy.spawn(self.clone().write_invite_answer(account, invite, answer))
                 }
                 Command::SubscribeCalendar { account, url } => {
                     _ = busy.spawn(self.clone().subscribe_web_calendar(account, url))

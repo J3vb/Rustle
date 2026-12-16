@@ -293,7 +293,7 @@ pub fn name_and_value(line: &str) -> Option<(String, &str)> {
 }
 
 /// Join folded lines (a line that starts with a space or tab continues the one before).
-fn unfold(text: &str) -> Vec<String> {
+pub(crate) fn unfold(text: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for raw in text.split('\n') {
         let raw = raw.strip_suffix('\r').unwrap_or(raw);

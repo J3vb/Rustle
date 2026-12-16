@@ -1,6 +1,7 @@
 //! The contacts screen: a list of people on the left, the selected person on
-//! the right. Read-only: address books are changed where they live (Google,
-//! Outlook, a CardDAV server).
+//! the right. Address books of accounts are read-only (they are changed where
+//! they live: Google, Outlook, a CardDAV server); contacts and groups made in
+//! Rustle are changed here (`contacts_edit.rs`).
 
 use gpui::prelude::*;
 use gpui::{
@@ -17,7 +18,8 @@ use crate::theme::{Theme, scaled};
 actions!(contacts, [PersonUp, PersonDown, WriteToPerson]);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
-    let ctx = Some("ContactsView");
+    // Not while typing in the contact form or a group box: there Enter saves.
+    let ctx = Some("ContactsView && !ContactForm");
     vec![
         KeyBinding::new("up", PersonUp, ctx),
         KeyBinding::new("down", PersonDown, ctx),
@@ -46,10 +48,14 @@ pub(crate) fn source_line(p: &Person, accounts: &[(AccountId, String)]) -> Strin
         .collect();
     let mut line = match (p.in_book(), books.as_slice()) {
         (false, _) => "Not in an address book. Rustle knows this address from your mail.".to_string(),
+        (true, []) if p.books.is_empty() => "Made in Rustle, kept on this PC.".to_string(),
         (true, []) => "In an address book.".to_string(),
         (true, [one]) => format!("In the address book of {one}."),
         (true, many) => format!("In the address books of {}.", many.join(" and ")),
     };
+    if p.own.is_some() && !p.books.is_empty() {
+        line.push_str(" You also made it in Rustle: that part can be changed here.");
+    }
     if p.entries > 1 {
         line.push_str(&format!(" Shown once: {} entries of the same person are joined here.", p.entries));
     }
@@ -58,7 +64,7 @@ pub(crate) fn source_line(p: &Person, accounts: &[(AccountId, String)]) -> Strin
 
 /// A recipient as the To field takes it.
 pub fn recipient(name: &str, email: &str) -> String {
-    let name: String = name.chars().filter(|c| !matches!(c, '"' | '<' | '>' | '\r' | '\n')).collect();
+    let name: String = name.chars().filter(|c| !matches!(c, '"' | '<' | '>' | '\\' | '\r' | '\n')).collect();
     let name = name.trim();
     if name.is_empty() || name.eq_ignore_ascii_case(email) {
         email.to_string()
@@ -71,7 +77,8 @@ pub fn recipient(name: &str, email: &str) -> String {
 
 pub struct ContactsView {
     pub state: ContactsState,
-    search: Entity<TextInput>,
+    pub(crate) search: Entity<TextInput>,
+    pub(crate) own: crate::contacts_edit::OwnContacts,
     _search_sub: Subscription,
     scroll: UniformListScrollHandle,
     /// Account id → its mail address, for "in the address book of …".
@@ -88,12 +95,15 @@ impl ContactsView {
         let search_sub = cx.subscribe(&search, |this: &mut Self, input, _: &Changed, cx| {
             let query = input.read(cx).text().to_string();
             this.state.set_query(&query);
+            this.own.snap_group(&query);
             this.copied = None;
             this.scroll.scroll_to_item(0, ScrollStrategy::Top);
             cx.notify();
         });
         let accounts = Self::read_accounts(&store);
+        let own = crate::contacts_edit::OwnContacts::new(store.clone(), cx);
         Self {
+            own,
             state: ContactsState::new(store),
             search,
             _search_sub: search_sub,
@@ -116,11 +126,14 @@ impl ContactsView {
     pub fn reload(&mut self, store: &Store, cx: &mut Context<Self>) {
         self.accounts = Self::read_accounts(store);
         self.state.reload();
+        self.own.reload_groups();
+        self.own.snap_group(self.state.query());
         cx.notify();
     }
 
     fn moved(&mut self, cx: &mut Context<Self>) {
         self.copied = None;
+        self.own.error = None;
         if let Some(ix) = self.state.selected {
             self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
         }
@@ -128,16 +141,25 @@ impl ContactsView {
     }
 
     fn person_up(&mut self, _: &PersonUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_groups() {
+            return self.move_group(-1, cx);
+        }
         self.state.move_selection(-1);
         self.moved(cx);
     }
 
     fn person_down(&mut self, _: &PersonDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_groups() {
+            return self.move_group(1, cx);
+        }
         self.state.move_selection(1);
         self.moved(cx);
     }
 
     fn write_to_person(&mut self, _: &WriteToPerson, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_groups() {
+            return self.write_to_group(cx);
+        }
         if let Some(p) = self.state.selected()
             && let Some(email) = p.emails.first()
         {
@@ -154,6 +176,13 @@ impl ContactsView {
     fn set_show(&mut self, show: Show, window: &mut Window, cx: &mut Context<Self>) {
         self.keep_typing(window, cx);
         self.state.set_show(show);
+        self.own.form = None;
+        self.own.confirm = None;
+        self.own.error = None;
+        if show == Show::Groups {
+            self.own.reload_groups();
+            self.own.snap_group(self.state.query());
+        }
         self.copied = None;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
@@ -234,8 +263,19 @@ impl ContactsView {
                     .child(
                         chip("contacts-show-all", "Everybody".to_string(), Show::All, now)
                             .on_click(cx.listener(|this, _, window, cx| this.set_show(Show::All, window, cx))),
+                    )
+                    .child(
+                        chip("contacts-show-groups", format!("Groups ({})", self.groups_count()), Show::Groups, now)
+                            .on_click(cx.listener(|this, _, window, cx| this.set_show(Show::Groups, window, cx))),
+                    )
+                    .child(
+                        chip("contacts-new", "+ New contact".to_string(), Show::Groups, Show::All)
+                            .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx))),
                     ),
             );
+        if now == Show::Groups {
+            return col.child(self.render_group_list(cx));
+        }
         if rows == 0 {
             let text = if self.state.has_query() {
                 "Nobody fits what you typed."
@@ -288,6 +328,7 @@ impl ContactsView {
                                         this.keep_typing(window, cx);
                                         this.state.select(ix);
                                         this.copied = None;
+                                        this.own.error = None;
                                         cx.notify();
                                     }))
                                     .child(
@@ -389,10 +430,14 @@ impl ContactsView {
                     ),
             );
         }
-        pane.child(div().pt_3().text_xs().text_color(Theme::muted()).child(
-            "↑ ↓ move through the list, Enter writes a mail. Names and addresses are changed in the address book itself \
-             (Google, Outlook or your CardDAV server); Rustle shows them.",
-        ))
+        let help = if p.books.is_empty() {
+            "↑ ↓ move through the list, Enter writes a mail."
+        } else {
+            "↑ ↓ move through the list, Enter writes a mail. Names and addresses from an account's address book are \
+             changed in the address book itself (Google, Outlook or your CardDAV server); Rustle shows them."
+        };
+        pane.child(self.render_person_extras(p, cx))
+            .child(div().pt_3().text_xs().text_color(Theme::muted()).child(help))
     }
 }
 
@@ -418,9 +463,11 @@ impl Render for ContactsView {
             .flex_1()
             .min_h_0()
             .child(self.render_list(cx))
-            .child(match person {
-                Some(p) => self.render_person(&p, cx),
-                None => div().flex_1(),
+            .child(match (&self.own.form, person) {
+                (Some(form), _) => self.render_form(form, cx),
+                (None, _) if self.is_groups() => self.render_group(cx),
+                (None, Some(p)) => self.render_person(&p, cx),
+                (None, None) => div().flex_1(),
             })
     }
 }
@@ -439,6 +486,7 @@ mod tests {
             books: books.iter().map(|b| AccountId(*b)).collect(),
             entries,
             score: 0,
+            own: None,
         };
         assert_eq!(source_line(&person(&[1], 1), &accounts), "In the address book of me@example.com.");
         assert_eq!(
@@ -448,6 +496,8 @@ mod tests {
         );
         assert_eq!(source_line(&person(&[9], 1), &accounts), "In an address book.", "an account that is gone");
         assert!(source_line(&person(&[], 0), &accounts).starts_with("Not in an address book."));
+        let own = Person { own: Some(4), ..person(&[], 1) };
+        assert_eq!(source_line(&own, &accounts), "Made in Rustle, kept on this PC.");
     }
 
     #[test]
@@ -457,6 +507,11 @@ mod tests {
         assert_eq!(recipient("BOB@example.org", "bob@example.org"), "bob@example.org", "a name that is the address");
         assert_eq!(recipient("Peeters, Bob", "bob@example.org"), "\"Peeters, Bob\" <bob@example.org>");
         assert_eq!(recipient("Bob \"the <b>\" Peeters", "bob@example.org"), "Bob the b Peeters <bob@example.org>");
+        assert_eq!(
+            recipient("Smith, J\\", "j@example.org"),
+            "\"Smith, J\" <j@example.org>",
+            "a backslash cannot open the quote"
+        );
         for (name, email) in
             [("Ann Janssens", "ann@example.net"), ("Peeters, Bob", "bob@example.org"), ("", "c@example.org")]
         {

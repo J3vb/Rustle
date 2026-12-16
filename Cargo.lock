@@ -5919,7 +5919,7 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "usvg",
- "windows 0.61.3",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
  "winresource",
  "zeroize",
@@ -6068,7 +6068,7 @@ dependencies = [
  "raw-window-handle",
  "tempfile",
  "tracing",
- "windows 0.61.3",
+ "windows 0.62.2",
  "wry",
 ]
 
@@ -6078,7 +6078,7 @@ version = "0.1.0"
 dependencies = [
  "raw-window-handle",
  "tracing",
- "windows 0.61.3",
+ "windows 0.62.2",
  "windows-registry",
 ]
 

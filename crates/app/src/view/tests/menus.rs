@@ -1,0 +1,190 @@
+//! Right-click menus on mail, folders and accounts.
+
+use super::*;
+
+/// Review finding: there were no right-click menus.
+#[gpui::test]
+fn right_click_on_a_message_selects_it_and_offers_what_can_be_done(cx: &mut TestAppContext) {
+    let (store, _, archive, _) = store_with_archive_and_junk();
+    let (view, rec, cx) = open_with(cx, store);
+    assert!(cx.debug_bounds("context-menu").is_none());
+    right_click(cx, "message-2");
+    view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(2)));
+    let all = [
+        "menu-reply",
+        "menu-reply-all",
+        "menu-forward",
+        "menu-read",
+        "menu-flag",
+        "menu-archive",
+        "menu-spam",
+        "menu-move",
+        "menu-delete",
+    ];
+    assert_eq!(drawn(cx, &all), all);
+    rec.take();
+
+    let id = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
+    pick(cx, "menu-archive");
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Move { messages: vec![id], to: archive }]);
+    assert!(cx.debug_bounds("context-menu").is_none(), "the menu closes after a choice");
+
+    // "Move to…" opens the folder list.
+    right_click(cx, "message-0");
+    pick(cx, "menu-move");
+    view.read_with(cx, |v, _| assert!(v.move_menu && v.menu.is_none()));
+}
+
+#[gpui::test]
+fn right_click_inside_a_selection_keeps_it_and_acts_on_all_of_it(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let first = center(cx, "message-0");
+    cx.simulate_click(first, Modifiers::none());
+    let third = center(cx, "message-2");
+    cx.simulate_click(third, Modifiers::shift());
+    right_click(cx, "message-1");
+    let ids = view.read_with(cx, |v, _| v.state.selection());
+    assert_eq!(ids.len(), 3);
+    assert_eq!(
+        drawn(
+            cx,
+            &["menu-reply", "menu-forward", "menu-read", "menu-flag", "menu-archive", "menu-spam", "menu-delete"]
+        ),
+        ["menu-read", "menu-flag", "menu-delete"],
+        "no reply for several messages, and this account has no Archive or Junk folder"
+    );
+    rec.take();
+    pick(cx, "menu-flag");
+    let sent = rec.take();
+    assert!(sent.iter().any(|c| matches!(c, Command::SetFlagsMany { messages, .. } if *messages == ids)), "{sent:?}");
+}
+
+#[gpui::test]
+fn a_menu_closes_with_esc_or_a_click_next_to_it_and_stays_inside_the_window(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    right_click(cx, "message-0");
+    rec.take();
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("context-menu").is_none());
+
+    right_click(cx, "message-0");
+    let menu = cx.debug_bounds("context-menu").unwrap();
+    let beside = gpui::point(menu.right() + px(40.), menu.bottom() + px(40.));
+    cx.simulate_click(beside, Modifiers::none());
+    assert!(cx.debug_bounds("context-menu").is_none());
+    assert!(rec.take().is_empty(), "closing a menu does nothing else");
+    view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0), "and the click went nowhere"));
+
+    // Opened at the very bottom, the menu moves up so every line can be reached.
+    let window = cx.update(|window, _| window.viewport_size());
+    let lowest = (0..30usize)
+        .rev()
+        .find_map(|ix| {
+            let row = cx.debug_bounds(Box::leak(format!("message-{ix}").into_boxed_str()))?;
+            // Clear of the status bar under the list.
+            (row.bottom() <= window.height - px(40.)).then_some(row)
+        })
+        .expect("some row is on screen");
+    let at = gpui::point(lowest.center().x, lowest.bottom() - px(2.));
+    cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    let menu = cx.debug_bounds("context-menu").expect("menu drawn");
+    assert!(menu.bottom() <= window.height && menu.right() <= window.width, "{menu:?} in {window:?}");
+}
+
+/// Review finding: folders could not be made, renamed or deleted from Rustle.
+#[gpui::test]
+fn right_click_on_a_folder_makes_renames_and_deletes_folders(cx: &mut TestAppContext) {
+    let store = store_with_mail_and_trash();
+    let acc = store.list_accounts().unwrap()[0].id;
+    let folders = store.list_folders(acc).unwrap();
+    let id = |path: &str| folders.iter().find(|f| f.path == path).unwrap().id;
+    let (inbox, old) = (id("INBOX"), id("Archive/2026"));
+    let (view, rec, cx) = open_with(cx, store);
+    rec.take();
+    let folder_items = ["menu-mark-all-read", "menu-new-folder", "menu-rename-folder", "menu-delete-folder"];
+
+    // The Inbox belongs to the mail account: no rename, no delete.
+    right_click(cx, "folder-INBOX");
+    assert_eq!(drawn(cx, &folder_items), ["menu-mark-all-read", "menu-new-folder"]);
+    pick(cx, "menu-mark-all-read");
+    assert_eq!(rec.take(), vec![Command::MarkFolderRead(inbox)]);
+
+    // New folder inside the Inbox. An empty name is not sent.
+    right_click(cx, "folder-INBOX");
+    pick(cx, "menu-new-folder");
+    assert_eq!(asked(&view, cx), Some(FolderAsk::New { account: acc, parent: Some((inbox, "INBOX".into())) }));
+    cx.simulate_keystrokes("enter");
+    assert!(cx.debug_bounds("folder-dialog-problem").is_some());
+    assert!(rec.take().is_empty());
+    cx.simulate_input("Bills");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(rec.take(), vec![Command::CreateFolder { account: acc, parent: Some(inbox), name: "Bills".into() }]);
+    assert!(cx.debug_bounds("folder-dialog").is_none());
+
+    // Rename: the old name is filled in and marked, so typing replaces it.
+    right_click(cx, "folder-Archive/2026");
+    assert_eq!(drawn(cx, &folder_items), ["menu-new-folder", "menu-rename-folder", "menu-delete-folder"]);
+    pick(cx, "menu-rename-folder");
+    let typed = view.read_with(cx, |v, cx| v.folder_dialog.as_ref().unwrap().read(cx).typed(cx));
+    assert_eq!(typed, "2026");
+    cx.simulate_input("Last year");
+    pick(cx, "folder-dialog-ok");
+    assert_eq!(rec.take(), vec![Command::RenameFolder { folder: old, name: "Last year".into() }]);
+
+    // Delete asks first and says where the mail goes.
+    right_click(cx, "folder-Archive/2026");
+    pick(cx, "menu-delete-folder");
+    assert_eq!(asked(&view, cx), Some(FolderAsk::Delete { folder: old, name: "2026".into(), to_trash: true }));
+    pick(cx, "folder-dialog-cancel");
+    assert!(rec.take().is_empty() && cx.debug_bounds("folder-dialog").is_none());
+    right_click(cx, "folder-Archive/2026");
+    pick(cx, "menu-delete-folder");
+    cx.simulate_keystrokes("escape");
+    assert!(rec.take().is_empty() && cx.debug_bounds("folder-dialog").is_none(), "Esc cancels too");
+    right_click(cx, "folder-Archive/2026");
+    pick(cx, "menu-delete-folder");
+    pick(cx, "folder-dialog-ok");
+    assert_eq!(rec.take(), vec![Command::DeleteFolder(old)]);
+
+    // What the engine answers shows in the sidebar and the status line.
+    view.read_with(cx, |v, _| v.state.store().remove_folder(old).unwrap());
+    let edit = rustle_engine::FolderEdit::Deleted { name: "2026".into(), messages: 0, to_trash: true };
+    rec.events.try_send(Event::FolderEdited { account: acc, edit }).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("folder-Archive/2026").is_none());
+    view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Folder \"2026\" deleted".into())));
+}
+
+#[gpui::test]
+fn without_a_trash_deleting_a_folder_warns_that_its_mail_is_gone_for_good(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    right_click(cx, "folder-Archive/2026");
+    pick(cx, "menu-delete-folder");
+    assert!(matches!(asked(&view, cx), Some(FolderAsk::Delete { to_trash: false, .. })));
+}
+
+#[gpui::test]
+fn right_click_on_an_account_offers_a_new_folder_and_a_sync(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let acc = store.list_accounts().unwrap()[0].id;
+    let (view, rec, cx) = open_with(cx, store);
+    rec.take();
+    let name: &'static str = Box::leak(format!("account-{}", acc.0).into_boxed_str());
+    right_click(cx, name);
+    assert_eq!(drawn(cx, &["menu-new-folder", "menu-sync", "menu-account"]).len(), 3);
+    pick(cx, "menu-sync");
+    assert_eq!(rec.take(), vec![Command::SyncAccount(acc)]);
+
+    right_click(cx, name);
+    pick(cx, "menu-new-folder");
+    assert_eq!(asked(&view, cx), Some(FolderAsk::New { account: acc, parent: None }));
+    cx.simulate_input("Projects");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(rec.take(), vec![Command::CreateFolder { account: acc, parent: None, name: "Projects".into() }]);
+
+    // After the dialog the keyboard works in the list again.
+    cx.simulate_keystrokes("down");
+    view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
+}

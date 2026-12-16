@@ -1,0 +1,117 @@
+//! Paging the mail list and asking the server for older mail.
+
+use super::*;
+
+fn store_with_many(count: u32) -> (Store, FolderId, FolderId) {
+    let (store, _, inbox, sent) = store_with_mail();
+    let many: Vec<MessageHeaders> = (1..=count).map(|uid| headers(uid, uid as i64)).collect();
+    store.upsert_messages(inbox, &many).unwrap();
+    (store, inbox, sent)
+}
+
+/// Review finding: only the newest 500 messages of a folder could be seen.
+#[test]
+fn the_list_grows_a_page_at_a_time_until_everything_is_shown() {
+    let (store, _, _) = store_with_many(MESSAGE_PAGE * 2 + 200);
+    let mut s = MailState::new(store);
+    assert_eq!(s.messages.len(), MESSAGE_PAGE as usize);
+    assert_eq!(s.footer(), ListFooter::MoreHere);
+
+    assert!(s.show_more());
+    assert_eq!(s.messages.len(), MESSAGE_PAGE as usize * 2);
+    assert_eq!(s.footer(), ListFooter::MoreHere);
+
+    assert!(s.show_more());
+    assert_eq!(s.messages.len(), MESSAGE_PAGE as usize * 2 + 200);
+    assert_eq!(s.footer(), ListFooter::None);
+    assert!(!s.show_more());
+    assert_eq!(s.messages.last().unwrap().uid, 1, "the oldest message is reachable");
+}
+
+#[test]
+fn walking_down_past_the_last_row_shows_the_next_page() {
+    let (store, _, _) = store_with_many(MESSAGE_PAGE + 10);
+    let mut s = MailState::new(store);
+    s.select_last();
+    assert_eq!(s.selected_message, Some(MESSAGE_PAGE as usize - 1));
+    assert_eq!(s.move_selection(1), Some(MESSAGE_PAGE as usize));
+    assert_eq!(s.messages.len(), MESSAGE_PAGE as usize + 10);
+}
+
+#[test]
+fn a_grown_list_survives_a_sync_and_shrinks_again_in_another_folder() {
+    let (store, inbox, sent) = store_with_many(MESSAGE_PAGE + 10);
+    let mut s = MailState::new(store);
+    s.show_more();
+    s.apply_event(&Event::FoldersRefreshed { account: s.accounts[0].account.id });
+    assert_eq!(s.messages.len(), MESSAGE_PAGE as usize + 10);
+    s.select_folder(sent);
+    s.select_folder(inbox);
+    assert_eq!(s.messages.len(), MESSAGE_PAGE as usize);
+}
+
+#[test]
+fn older_mail_on_the_server_is_offered_and_asked_for_once() {
+    let (store, _, inbox, sent) = store_with_mail();
+    store.set_older_on_server(inbox, 40).unwrap();
+    let mut s = MailState::new(store.clone());
+    assert_eq!(s.footer(), ListFooter::OlderOnServer(40));
+
+    assert_eq!(s.load_older(), vec![Command::LoadOlder(inbox)]);
+    assert_eq!(s.footer(), ListFooter::LoadingOlder);
+    assert!(s.load_older().is_empty(), "no second request while one runs");
+    s.select_folder(sent);
+    assert_eq!(s.footer(), ListFooter::None, "the other folder is not loading");
+    s.select_folder(inbox);
+    assert_eq!(s.footer(), ListFooter::LoadingOlder);
+
+    // The engine stored 2 older messages; 38 are left.
+    store.upsert_messages(inbox, &[headers(8, 1), headers(9, 2)]).unwrap();
+    store.set_older_on_server(inbox, 38).unwrap();
+    s.apply_event(&Event::OlderLoaded { folder: inbox, loaded: 2, remaining: 38 });
+    assert_eq!(s.messages.len(), 4);
+    assert_eq!(s.footer(), ListFooter::OlderOnServer(38));
+    assert_eq!(s.status, Status::Ok("Loaded 2 older messages".into()));
+}
+
+#[test]
+fn older_mail_shows_up_even_when_the_list_was_full() {
+    let (store, inbox, _) = store_with_many(MESSAGE_PAGE);
+    store.set_older_on_server(inbox, 5).unwrap();
+    let mut s = MailState::new(store.clone());
+    assert_eq!(s.footer(), ListFooter::OlderOnServer(5));
+    s.load_older();
+    let older: Vec<MessageHeaders> = (1..=5).map(|i| headers(MESSAGE_PAGE + i, -(i as i64))).collect();
+    store.upsert_messages(inbox, &older).unwrap();
+    store.set_older_on_server(inbox, 0).unwrap();
+    s.apply_event(&Event::OlderLoaded { folder: inbox, loaded: 5, remaining: 0 });
+    assert_eq!(s.messages.len(), MESSAGE_PAGE as usize + 5);
+    assert_eq!(s.footer(), ListFooter::None);
+}
+
+#[test]
+fn a_failed_older_request_can_be_tried_again() {
+    let (store, _, inbox, _) = store_with_mail();
+    store.set_older_on_server(inbox, 3).unwrap();
+    let mut s = MailState::new(store);
+    s.load_older();
+    s.apply_event(&Event::OlderFailed { folder: inbox, error: "offline".into() });
+    assert_eq!(s.status, Status::Error("Could not load older mail: offline".into()));
+    assert_eq!(s.footer(), ListFooter::OlderOnServer(3));
+    assert_eq!(s.load_older(), vec![Command::LoadOlder(inbox)]);
+}
+
+#[test]
+fn search_results_do_not_offer_older_mail_of_the_folder() {
+    let (store, _, inbox, _) = store_with_mail();
+    store.set_older_on_server(inbox, 3).unwrap();
+    let mut s = MailState::new(store);
+    s.set_search("s1");
+    assert_eq!(s.messages.len(), 1);
+    assert_eq!(s.footer(), ListFooter::None);
+    assert!(s.load_older().is_empty());
+    s.set_search("");
+    assert_eq!(s.footer(), ListFooter::OlderOnServer(3));
+}
+
+// ---- Selecting several messages ----

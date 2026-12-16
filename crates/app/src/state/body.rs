@@ -1,0 +1,261 @@
+//! The open mail: fetching its body, read marks, pictures and the paperclip.
+
+use super::*;
+
+impl MailState {
+    /// Show the selected message: from the local cache if we have it, otherwise
+    /// ask the engine to download it. An unread message is put in `read_later`.
+    /// Returns the commands to send to the engine.
+    pub fn open_selected(&mut self) -> Vec<Command> {
+        let Some(ix) = self.selected_message.filter(|_| self.marked.is_empty()) else {
+            // Nothing or several rows selected: there is no single message to show.
+            self.body = BodyView::Nothing;
+            self.read_later = None;
+            return Vec::new();
+        };
+        let (id, seen) = {
+            let m = &self.messages[ix];
+            (m.id, m.flags.seen)
+        };
+        let mut cmds = Vec::new();
+        let already_shown = matches!(&self.body, BodyView::Ready(b, _) | BodyView::Loading(b) if *b == id);
+        if !already_shown {
+            self.left_unread = None;
+            if self.show_cached(id) {
+                cmds.extend(self.load_pictures(false));
+            } else {
+                self.sent_pictures.clear();
+                self.body = BodyView::Loading(id);
+                cmds.push(Command::FetchBody(id));
+            }
+        }
+        self.read_later = (!seen).then_some(id);
+        cmds
+    }
+
+    /// The user clicked "Download" on an available update.
+    pub fn download_update(&mut self) -> Vec<Command> {
+        let Update::Available(v) = &self.update else { return Vec::new() };
+        info!(version = %v, "update download requested");
+        self.update = Update::Downloading(v.clone());
+        vec![Command::DownloadUpdate]
+    }
+
+    /// Mark the message read if it is still the open one and still unread.
+    pub fn mark_read_if_still_open(&mut self, id: MessageId) -> Vec<Command> {
+        let Some(ix) = self.selected_message.filter(|ix| self.messages.get(*ix).is_some_and(|m| m.id == id)) else {
+            return Vec::new();
+        };
+        if self.read_later == Some(id) {
+            self.read_later = None;
+        }
+        if self.messages[ix].flags.seen || self.left_unread == Some(id) {
+            return Vec::new();
+        }
+        self.set_seen_locally(id, true);
+        vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(true), ..Default::default() } }]
+    }
+
+    /// Try again after a failed download.
+    pub fn retry_body(&mut self) -> Vec<Command> {
+        if let BodyView::Failed(id, _) = self.body {
+            self.body = BodyView::Loading(id);
+            return vec![Command::FetchBody(id)];
+        }
+        Vec::new()
+    }
+
+    /// Commands produced while handling engine events, to be sent by the view.
+    pub fn take_pending(&mut self) -> Vec<Command> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// The user asked to see the web pictures of the open message.
+    pub fn show_blocked_pictures(&mut self) -> Vec<Command> {
+        self.load_pictures(true)
+    }
+
+    /// The sender of the open message, when "always show pictures from this sender"
+    /// can be offered: pictures are waiting and the mail is not in Junk.
+    pub fn blocked_pictures_sender(&self) -> Option<String> {
+        let BodyView::Ready(id, _) = &self.body else { return None };
+        let m = self.messages.iter().find(|m| m.id == *id)?;
+        if !self.pictures_blocked || self.in_junk(m) {
+            return None;
+        }
+        m.from.as_ref().map(|a| a.email.clone()).filter(|e| !e.is_empty())
+    }
+
+    /// Show the pictures of the open message, and from now on of all mail from its sender.
+    pub fn always_show_pictures_from_sender(&mut self) -> Vec<Command> {
+        if let Some(email) = self.blocked_pictures_sender() {
+            match self.store.allow_pictures_from(&email) {
+                Ok(()) => info!("sender added to the always-show-pictures list"),
+                Err(e) => error!(error = %e, "could not remember the sender"),
+            }
+        }
+        self.load_pictures(true)
+    }
+
+    /// Change the "ask before loading web pictures" setting; the open message follows.
+    pub fn set_ask_before_web_pictures(&mut self, ask: bool) -> Vec<Command> {
+        if self.ask_before_web_pictures == ask {
+            return Vec::new();
+        }
+        self.ask_before_web_pictures = ask;
+        self.load_pictures(false)
+    }
+
+    /// The open mail's own HTML as a safe page, once the mail is on screen.
+    pub fn original_page(&self) -> Option<(MessageId, &std::sync::Arc<str>)> {
+        let BodyView::Ready(id, _) = &self.body else { return None };
+        self.original.as_ref().map(|(html, _)| (*id, html))
+    }
+
+    /// The pictures the open mail's page shows, as the mail names them.
+    pub fn page_picture_names(&self) -> &[String] {
+        match (&self.body, &self.original) {
+            (BodyView::Ready(..), Some((_, names))) => names,
+            _ => &[],
+        }
+    }
+
+    /// The original look goes on or off: its page can show pictures the text view leaves out.
+    pub fn set_page_pictures(&mut self, on: bool) -> Vec<Command> {
+        if self.page_pictures == on {
+            return Vec::new();
+        }
+        self.page_pictures = on;
+        self.load_pictures(false)
+    }
+
+    pub(super) fn in_junk(&self, m: &MessageSummary) -> bool {
+        self.folder(m.folder_id).is_some_and(|f| f.role == Some(FolderRole::Junk))
+    }
+
+    /// The header-only guess can be wrong; once the mail is downloaded we know for sure.
+    pub(super) fn correct_paperclip(&mut self, id: MessageId, body: &MessageBody) {
+        let has = !body.attachments.is_empty();
+        let Some(m) = self.messages.iter_mut().find(|m| m.id == id) else { return };
+        if m.has_attachments == has {
+            return;
+        }
+        m.has_attachments = has;
+        if let Err(e) = self.store.set_has_attachments(id, has) {
+            error!(error = %e, "could not store the paperclip mark");
+        }
+    }
+
+    /// Gather the pictures of the open message: those sent with it, and web ones
+    /// already downloaded. Returns a command to download the missing web ones.
+    pub(super) fn load_pictures(&mut self, allow_web: bool) -> Vec<Command> {
+        let BodyView::Ready(id, body) = &self.body else {
+            self.pictures.clear();
+            return Vec::new();
+        };
+        let id = *id;
+        let mut srcs: Vec<String> = body.lines.iter().filter_map(|l| l.image.as_ref().map(|i| i.src.clone())).collect();
+        if self.page_pictures
+            && let Some((_, names)) = &self.original
+        {
+            srcs.extend(names.iter().filter(|n| !srcs.contains(n)).cloned().collect::<Vec<_>>());
+        }
+        if srcs.is_empty() && self.sent_pictures.is_empty() {
+            self.pictures.clear();
+            self.pictures_blocked = false;
+            return Vec::new();
+        }
+        if allow_web {
+            self.pictures_unblocked = Some(id);
+        }
+        let web_allowed = self.pictures_unblocked == Some(id) || {
+            let m = self.messages.iter().find(|m| m.id == id);
+            let in_junk = m.is_some_and(|m| self.in_junk(m));
+            let trusted = || {
+                m.and_then(|m| m.from.as_ref())
+                    .is_some_and(|a| self.store.pictures_allowed_from(&a.email).unwrap_or(false))
+            };
+            !in_junk && (!self.ask_before_web_pictures || trusted())
+        };
+        // Pictures from the mail itself (and previews of attached ones) were unpacked on opening.
+        let mut pictures = self.sent_pictures.clone();
+        let mut missing = Vec::new();
+        let mut blocked = false;
+        for src in srcs {
+            if pictures.contains_key(&src) {
+                continue;
+            }
+            let found = if src.starts_with("cid:") {
+                None
+            } else {
+                match self.store.web_image(&src) {
+                    // Already downloaded once: showing it again contacts nobody.
+                    Ok(Some((mime, data))) if !data.is_empty() => Some((mime, data)),
+                    Ok(Some(_)) => None,
+                    Ok(None) if !web_allowed => {
+                        blocked = true;
+                        None
+                    }
+                    Ok(None) => {
+                        missing.push(src.clone());
+                        None
+                    }
+                    Err(e) => {
+                        error!(error = %e, "could not read stored picture");
+                        None
+                    }
+                }
+            };
+            if let Some((mime, data)) = found {
+                // The same bytes keep their Arc: the view keeps their virus check
+                // and decoded image instead of doing both again.
+                let picture = match self.pictures.get(&src) {
+                    Some(old) if old.mime == mime && *old.data == data => old.clone(),
+                    _ => Picture { mime, data: std::sync::Arc::new(data) },
+                };
+                pictures.insert(src, picture);
+            }
+        }
+        self.pictures = pictures;
+        self.pictures_blocked = blocked;
+        missing.dedup();
+        if missing.is_empty() {
+            Vec::new()
+        } else {
+            debug!(count = missing.len(), "asking for web pictures");
+            vec![Command::FetchImages { message: id, urls: missing }]
+        }
+    }
+
+    /// Show message `id` from the local cache. The stored mail is read and unpacked
+    /// once: its text, and the pictures inside it. False when it is not downloaded.
+    pub(super) fn show_cached(&mut self, id: MessageId) -> bool {
+        let raw = match self.store.get_body(id) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return false,
+            Err(e) => {
+                error!(error = %e, "could not read cached body");
+                return false;
+            }
+        };
+        let started = std::time::Instant::now();
+        let opened = rustle_protocol::mime::open_mail(&raw, MAX_PREVIEW_BYTES);
+        debug!(
+            bytes = raw.len(),
+            lines = opened.body.lines.len(),
+            ms = started.elapsed().as_millis() as u64,
+            "message unpacked"
+        );
+        let picture = |mime: String, data: Vec<u8>| Picture { mime, data: std::sync::Arc::new(data) };
+        self.sent_pictures = opened
+            .inline
+            .into_iter()
+            .map(|(src, mime, data)| (src, picture(mime, data)))
+            .chain(opened.attached.into_iter().map(|(index, mime, data)| (attachment_key(index), picture(mime, data))))
+            .collect();
+        self.original = opened.original.map(|page| (page.html.into(), page.pictures));
+        self.correct_paperclip(id, &opened.body);
+        self.body = BodyView::Ready(id, opened.body);
+        true
+    }
+}

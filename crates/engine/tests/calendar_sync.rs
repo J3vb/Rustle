@@ -382,6 +382,113 @@ fn engine_saves_an_event_then_syncs_the_calendar() {
     handle.shutdown();
 }
 
+fn invite(uid: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:Planning\r\n\
+         DTSTART:20261216T090000Z\r\nDTEND:20261216T100000Z\r\nORGANIZER:mailto:ann@example.org\r\n\
+         ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:me@example.org\r\n\
+         BEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+}
+
+#[tokio::test]
+async fn an_invitation_answer_changes_the_meeting_already_in_the_calendar() {
+    use rustle_calendar::Answer;
+    use rustle_engine::calendar::{AnswerWritten, write_invite_answer};
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let file = "https://dav.example.org/cal/me/work/m1.ics";
+    let stored = invite("m-1@example.org").replace("METHOD:REQUEST\r\n", "");
+    s.server.put_event(WORK, file, &stored);
+    s.sync_at(1000).await.unwrap();
+
+    let done = write_invite_answer(
+        &s.store,
+        &s.server,
+        s.creds.as_ref(),
+        s.account.id,
+        &invite("m-1@example.org"),
+        Answer::Accept,
+    )
+    .await
+    .unwrap();
+    assert_eq!(done, AnswerWritten::Updated);
+    let on_server = s.server.event_file(WORK, file).unwrap();
+    assert!(on_server.contains("PARTSTAT=ACCEPTED:mailto:me@example.org"), "{on_server}");
+    assert!(!on_server.contains("RSVP"));
+    assert!(s.store.event_by_uid(s.account.id, "m-1@example.org").unwrap().unwrap().3.contains("PARTSTAT=ACCEPTED"));
+
+    // Changed again: the stored etag is the new one, so the write is allowed.
+    write_invite_answer(
+        &s.store,
+        &s.server,
+        s.creds.as_ref(),
+        s.account.id,
+        &invite("m-1@example.org"),
+        Answer::Decline,
+    )
+    .await
+    .unwrap();
+    assert!(s.server.event_file(WORK, file).unwrap().contains("PARTSTAT=DECLINED"));
+}
+
+#[tokio::test]
+async fn an_accepted_invitation_that_is_not_in_the_calendar_is_added_without_its_alarms() {
+    use rustle_calendar::Answer;
+    use rustle_engine::calendar::{AnswerWritten, event_url, write_invite_answer};
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.sync_at(1000).await.unwrap();
+
+    let declined = write_invite_answer(
+        &s.store,
+        &s.server,
+        s.creds.as_ref(),
+        s.account.id,
+        &invite("m-2@example.org"),
+        Answer::Decline,
+    )
+    .await
+    .unwrap();
+    assert_eq!(declined, AnswerWritten::Skipped, "a declined meeting is not added");
+    assert!(s.server.event_files(WORK).is_empty());
+
+    let done = write_invite_answer(
+        &s.store,
+        &s.server,
+        s.creds.as_ref(),
+        s.account.id,
+        &invite("m-2@example.org"),
+        Answer::Maybe,
+    )
+    .await
+    .unwrap();
+    assert_eq!(done, AnswerWritten::Added);
+    let on_server = s.server.event_file(WORK, &event_url(WORK, "m-2@example.org")).unwrap();
+    assert!(on_server.contains("PARTSTAT=TENTATIVE") && !on_server.contains("METHOD") && !on_server.contains("VALARM"));
+    assert!(s.store.calendar_has_uid(s.account.id, "m-2@example.org").unwrap());
+
+    // An invitation for somebody else is left alone.
+    let other = invite("m-3@example.org").replace("mailto:me@example.org", "mailto:bob@example.org");
+    let skipped =
+        write_invite_answer(&s.store, &s.server, s.creds.as_ref(), s.account.id, &other, Answer::Accept).await.unwrap();
+    assert_eq!(skipped, AnswerWritten::Skipped);
+}
+
+#[tokio::test]
+async fn gmail_adds_invitations_itself_so_rustle_does_not() {
+    use rustle_calendar::Answer;
+    use rustle_engine::calendar::{AnswerWritten, write_invite_answer};
+    let mut s = setup();
+    let id = s.store.insert_account(&preset(Provider::Gmail, "me@gmail.com", "Me")).unwrap();
+    s.account = s.store.get_account(id).unwrap();
+    let text = invite("m-4@example.org").replace("me@example.org", "me@gmail.com");
+    let done = write_invite_answer(&s.store, &s.server, s.creds.as_ref(), id, &text, Answer::Accept).await.unwrap();
+    assert_eq!(done, AnswerWritten::Skipped);
+}
+
 const FEED: &str = "https://holidays.example.org/be.ics";
 
 fn feed(summary: &str) -> Vec<u8> {
@@ -455,6 +562,68 @@ async fn web_calendars_never_get_changes_or_the_login() {
 }
 
 #[tokio::test]
+async fn a_failed_calendar_write_is_reported_and_changes_nothing() {
+    use rustle_calendar::Answer;
+    use rustle_engine::calendar::write_invite_answer;
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let file = "https://dav.example.org/cal/me/work/m5.ics";
+    s.server.put_event(WORK, file, &invite("m-5@example.org").replace("METHOD:REQUEST\r\n", ""));
+    s.sync_at(1000).await.unwrap();
+    s.server.fail_calendar_writes(true);
+    let err = write_invite_answer(
+        &s.store,
+        &s.server,
+        s.creds.as_ref(),
+        s.account.id,
+        &invite("m-5@example.org"),
+        Answer::Accept,
+    )
+    .await;
+    assert!(err.is_err());
+    assert!(s.store.event_by_uid(s.account.id, "m-5@example.org").unwrap().unwrap().3.contains("NEEDS-ACTION"));
+}
+
+/// Review: a mail from someone else must not change a real meeting by reusing its id.
+#[tokio::test]
+async fn an_invitation_that_reuses_the_id_of_another_organizers_meeting_changes_nothing() {
+    use rustle_calendar::Answer;
+    use rustle_engine::calendar::{AnswerWritten, write_invite_answer};
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let file = "https://dav.example.org/cal/me/work/board.ics";
+    let real = invite("board@example.org").replace("METHOD:REQUEST\r\n", "");
+    s.server.put_event(WORK, file, &real);
+    s.sync_at(1000).await.unwrap();
+
+    let fake =
+        invite("board@example.org").replace("ORGANIZER:mailto:ann@example.org", "ORGANIZER:mailto:mallory@example.net");
+    let done =
+        write_invite_answer(&s.store, &s.server, s.creds.as_ref(), s.account.id, &fake, Answer::Decline).await.unwrap();
+    assert_eq!(done, AnswerWritten::NotMatching);
+    assert_eq!(s.server.event_file(WORK, file).unwrap(), real);
+    assert_eq!(s.server.calendar_writes(), 0);
+
+    // The same organizer, but another start: not the stored meeting either.
+    let moved = invite("board@example.org").replace("DTSTART:20261216T090000Z", "DTSTART:20261218T090000Z");
+    let done = write_invite_answer(&s.store, &s.server, s.creds.as_ref(), s.account.id, &moved, Answer::Decline)
+        .await
+        .unwrap();
+    assert_eq!(done, AnswerWritten::NotMatching);
+    assert_eq!(s.server.calendar_writes(), 0);
+
+    // One day of a repeating meeting is left to the answer mail.
+    let one_day = invite("board@example.org").replace("SUMMARY:", "RECURRENCE-ID:20261216T090000Z\r\nSUMMARY:");
+    let done = write_invite_answer(&s.store, &s.server, s.creds.as_ref(), s.account.id, &one_day, Answer::Decline)
+        .await
+        .unwrap();
+    assert_eq!(done, AnswerWritten::Skipped);
+    assert_eq!(s.server.calendar_writes(), 0);
+}
+
+#[tokio::test]
 async fn a_typed_calendar_address_is_used_and_its_domain_trusted() {
     use rustle_engine::calendar::{calendar_address, set_calendar_address};
     let s = setup();
@@ -505,4 +674,34 @@ async fn a_calendar_address_saved_during_a_sync_wins() {
     assert_eq!(s.server.calendar_starts().last().map(String::as_str), Some("https://caldav.icloud.com/"));
     assert!(s.server.calendar_trusted().contains(&"*.icloud.com".to_string()));
     assert_eq!(s.store.list_calendars(account).unwrap().len(), 1, "the calendars of the round that counted");
+}
+
+/// Web calendars are read-only copies of someone else's feed: an invitation
+/// answer never changes one, and a meeting there does not count as "in your calendar".
+#[tokio::test]
+async fn an_invitation_answer_skips_web_calendars() {
+    use rustle_calendar::Answer;
+    use rustle_engine::calendar::{AnswerWritten, event_url, write_invite_answer};
+    let s = setup();
+    let web = s.store.add_web_calendar(s.account.id, FEED, "Feestdagen").unwrap();
+    let in_feed = invite("m-5@example.org").replace("METHOD:REQUEST\r\n", "");
+    s.store.replace_web_calendar(web, &in_feed, 1).unwrap();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.sync_at(1000).await.unwrap();
+    assert_eq!(s.store.event_by_uid(s.account.id, "m-5@example.org").unwrap(), None);
+
+    let done = write_invite_answer(
+        &s.store,
+        &s.server,
+        s.creds.as_ref(),
+        s.account.id,
+        &invite("m-5@example.org"),
+        Answer::Accept,
+    )
+    .await
+    .unwrap();
+    assert_eq!(done, AnswerWritten::Added, "added to the server calendar, not the web one");
+    assert!(s.server.event_file(WORK, &event_url(WORK, "m-5@example.org")).is_some());
+    assert_eq!(s.store.calendar_objects(web).unwrap(), vec![in_feed], "the web calendar is unchanged");
 }

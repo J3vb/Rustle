@@ -1,0 +1,165 @@
+//! Meeting invitations in a mail: the card, answers, changed and cancelled meetings.
+
+use super::*;
+
+const MEETING: &str = "meet-1@example.org";
+
+/// Review: "Meeting invites: the .ics in a mail is only an attachment."
+#[gpui::test]
+fn an_invitation_in_a_mail_shows_a_card_and_accept_sends_the_answer(cx: &mut TestAppContext) {
+    use rustle_calendar::Answer;
+    let store = store_with_invites();
+    let account = store.list_accounts().unwrap()[0].id;
+    let (view, rec, cx) = open_with(cx, store.clone());
+    let id = open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
+    for part in ["invite-card", "invite-accept", "invite-maybe", "invite-decline", "invite-answer"] {
+        assert!(cx.debug_bounds(part).is_some(), "{part} not drawn");
+    }
+    assert!(cx.debug_bounds("invite-accept-chosen").is_none(), "nothing answered yet");
+    assert!(cx.debug_bounds("invite-show").is_none(), "it is not in a calendar of this account");
+    rec.take();
+
+    let accept = center(cx, "invite-accept");
+    cx.simulate_click(accept, Modifiers::none());
+    match &rec.take()[..] {
+        [
+            Command::Send { account: from, draft, source: None },
+            Command::WriteInviteAnswer { account: in_calendar, invite, answer: Answer::Accept },
+        ] => {
+            assert_eq!(*from, account);
+            assert_eq!(*in_calendar, account, "and the answer goes into the own calendar");
+            assert!(invite.contains("METHOD:REQUEST") && invite.contains("UID:meet-1@example.org"));
+            assert_eq!(draft.to, vec!["ann@example.org".to_string()]);
+            assert_eq!(draft.subject, "Accepted: Budget, round 2");
+            assert_eq!(draft.replying_to, Some(id));
+            let part = draft.calendar.as_ref().expect("the calendar answer rides along");
+            assert_eq!(part.method, "REPLY");
+            assert!(part.ics.contains("ATTENDEE;PARTSTAT=ACCEPTED;CN=\"Me\":mailto:me@telenet.be"), "{}", part.ics);
+        }
+        other => panic!("expected a Send and a calendar write, got {other:?}"),
+    }
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.status, Status::Ok("You accepted. Your answer goes to ann@example.org.".into()))
+    });
+    assert!(cx.debug_bounds("invite-accept-chosen").is_some(), "the card shows what was answered");
+    assert_eq!(store.invite_answer(account, MEETING).unwrap().unwrap().answer, "accepted");
+
+    // Changed your mind: the new answer is sent and replaces the old one.
+    let decline = center(cx, "invite-decline");
+    cx.simulate_click(decline, Modifiers::none());
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }, Command::WriteInviteAnswer { answer: Answer::Decline, .. }] => {
+            assert_eq!(draft.subject, "Declined: Budget, round 2");
+            assert!(draft.calendar.as_ref().unwrap().ics.contains("PARTSTAT=DECLINED"));
+        }
+        other => panic!("expected one Send, got {other:?}"),
+    }
+    assert!(cx.debug_bounds("invite-accept-chosen").is_none());
+    assert!(cx.debug_bounds("invite-decline-chosen").is_some());
+
+    // The calendar part failed: the user hears the mail went, the calendar did not change.
+    rec.events
+        .try_send(Event::InviteAnswerNotWritten { error: "server said 500".into(), needs_sign_in: false })
+        .unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.state.status,
+            Status::Error("Your answer is in the Outbox, but your calendar was not changed: server said 500".into())
+        )
+    });
+
+    // In the outbox an answer can be sent now or deleted, but not opened in the writing
+    // window: that would lose the calendar part. It is changed with the buttons on the card.
+    let waiting = view.read_with(cx, |v, _| {
+        let draft = rustle_domain::OutgoingDraft {
+            to: vec!["ann@example.org".into()],
+            subject: "Accepted: Budget, round 2".into(),
+            calendar: Some(rustle_domain::CalendarPart { method: "REPLY".into(), ics: "BEGIN:VCALENDAR".into() }),
+            ..Default::default()
+        };
+        v.state.store().outbox_add(account, &draft, None).unwrap()
+    });
+    rec.events.try_send(Event::SendQueued { account, id: waiting }).unwrap();
+    cx.run_until_parked();
+    let outbox = center(cx, "outbox-button");
+    cx.simulate_click(outbox, Modifiers::none());
+    assert!(cx.debug_bounds("outbox-send-0").is_some() && cx.debug_bounds("outbox-delete-0").is_some());
+    assert!(cx.debug_bounds("outbox-edit-0").is_none());
+    cx.simulate_click(outbox, Modifiers::none());
+
+    // Another mail has no card; coming back, the answer is still shown.
+    let other = center(cx, "message-1");
+    cx.simulate_click(other, Modifiers::none());
+    assert!(cx.debug_bounds("invite-card").is_none());
+    let first = center(cx, "message-0");
+    cx.simulate_click(first, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("invite-decline-chosen").is_some());
+    let shown = view.read_with(cx, |v, _| v.invite_shown.borrow().clone().unwrap().1.unwrap());
+    assert_eq!(shown.answered, Some((Answer::Decline, 1)));
+    assert_eq!(shown.card.headline, "Invitation from Ann Peeters");
+}
+
+#[gpui::test]
+fn a_changed_meeting_asks_again_and_cancelled_or_answer_mails_have_no_buttons(cx: &mut TestAppContext) {
+    let store = store_with_invites();
+    let account = store.list_accounts().unwrap()[0].id;
+    store.set_invite_answer(account, MEETING, 1, "accepted", 100).unwrap();
+    let (view, _rec, cx) = open_with(cx, store.clone());
+
+    // The organizer moved the meeting (a higher SEQUENCE): the old yes no longer counts.
+    open_first_with_body(&view, cx, &invite_mail("REQUEST", "SEQUENCE:2\r\n"));
+    assert!(cx.debug_bounds("invite-accept").is_some());
+    assert!(cx.debug_bounds("invite-accept-chosen").is_none());
+
+    let open_other = |view: &Entity<MailView>, cx: &mut VisualTestContext, row: &'static str, raw: &[u8]| {
+        let ix: usize = row.trim_start_matches("message-").parse().unwrap();
+        let id = view.read_with(cx, |v, _| v.state.messages[ix].id);
+        view.read_with(cx, |v, _| v.state.store().save_body(id, raw).unwrap());
+        let at = center(cx, row);
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    };
+    // The same version as answered: the yes is shown.
+    open_other(&view, cx, "message-1", &invite_mail("REQUEST", ""));
+    assert!(cx.debug_bounds("invite-accept-chosen").is_some());
+
+    open_other(&view, cx, "message-2", &invite_mail("CANCEL", "STATUS:CANCELLED\r\n"));
+    assert!(cx.debug_bounds("invite-card").is_some(), "the card says it was cancelled");
+    assert!(cx.debug_bounds("invite-accept").is_none(), "nothing to answer");
+
+    // Somebody's answer to a meeting of yours: no buttons, but the day can be shown.
+    open_other(&view, cx, "message-3", &invite_mail("REPLY", ""));
+    assert!(cx.debug_bounds("invite-card").is_some());
+    assert!(cx.debug_bounds("invite-accept").is_none());
+    let headline = view.read_with(cx, |v, _| v.invite_shown.borrow().clone().unwrap().1.unwrap().card.headline);
+    assert_eq!(headline, "Jo has not decided yet");
+    let show = center(cx, "invite-show");
+    cx.simulate_click(show, Modifiers::none());
+    assert_eq!(view.read_with(cx, |v, _| v.screen), Screen::Calendar);
+}
+
+#[gpui::test]
+fn a_meeting_that_is_in_the_calendar_can_be_shown_from_the_mail(cx: &mut TestAppContext) {
+    let store = store_with_invites();
+    let account = store.list_accounts().unwrap()[0].id;
+    let (view, rec, cx) = open_with(cx, store.clone());
+    open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
+    assert!(cx.debug_bounds("invite-show").is_none());
+
+    // The mail server put the meeting in the calendar; the next sync brings it in.
+    let cal = store.upsert_calendar(account, "https://x/cal/", "Work", None).unwrap();
+    let ics = crate::invite::tests::invite_ics("REQUEST", "").replace("METHOD:REQUEST\r\n", "");
+    store.upsert_calendar_object(cal, "https://x/cal/1.ics", "e", &ics).unwrap();
+    rec.events.try_send(Event::CalendarSynced { account, changed: true }).unwrap();
+    cx.run_until_parked();
+    let show = center(cx, "invite-show");
+    cx.simulate_click(show, Modifiers::none());
+    view.read_with(cx, |v, cx| {
+        assert_eq!(v.screen, Screen::Calendar);
+        let day = v.invite_shown.borrow().clone().unwrap().1.unwrap().card.day.unwrap();
+        assert_eq!(v.calendar.read(cx).state.selected, day);
+        assert_eq!(v.calendar.read(cx).state.day(day).len(), 1, "the meeting is listed on that day");
+    });
+}

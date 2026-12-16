@@ -1,0 +1,365 @@
+//! Right-click menus and the move menu.
+
+use super::*;
+
+/// A right-click menu: where it opened and what it is about.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ContextMenu {
+    pub(super) at: gpui::Point<gpui::Pixels>,
+    pub(super) about: MenuAbout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MenuAbout {
+    /// The selected messages.
+    Messages,
+    Folder(FolderId),
+    Account(AccountId),
+    /// The columns of the mail list.
+    Columns,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MenuItem {
+    Reply,
+    ReplyAll,
+    Forward,
+    ToggleRead,
+    ToggleFlag,
+    Archive,
+    Spam,
+    Snooze,
+    Move,
+    Delete,
+    OpenWindow,
+    CopyText,
+    SaveEml,
+    ViewSource,
+    ToggleColumn(Column),
+    DefaultColumns,
+    MarkFolderRead(FolderId),
+    NewFolder(AccountId, Option<FolderId>),
+    RenameFolder(FolderId),
+    DeleteFolder(FolderId),
+    SyncAccount(AccountId),
+    AccountSettings(AccountId),
+    /// One place up (-1) or down (+1) in the folder list.
+    StepFolder(FolderId, isize),
+    /// Leave the folder out of the folder list (true) or put it back (false).
+    HideFolder(FolderId, bool),
+    /// Show the account's hidden folders for now, or leave them out again.
+    RevealHidden(AccountId),
+    StepAccount(AccountId, isize),
+    Rules(AccountId, Option<MessageId>), // the account's rules; a new one for this mail's sender
+}
+
+impl MailView {
+    pub(super) fn open_move_menu(&mut self, _: &OpenMoveMenu, _: &mut Window, cx: &mut Context<Self>) {
+        if self.state.selection_len() > 0 {
+            self.move_menu = !self.move_menu;
+            self.snooze_menu = false;
+            cx.notify();
+        }
+    }
+
+    /// Esc: close the move list; if none is open, go back from several selected rows to one.
+    pub(super) fn open_menu(&mut self, at: gpui::Point<gpui::Pixels>, about: MenuAbout, cx: &mut Context<Self>) {
+        self.move_menu = false;
+        self.menu = Some(ContextMenu { at, about });
+        cx.notify();
+    }
+
+    /// Right-click on a message: the menu is about the selection. A row outside the
+    /// selection becomes the selection first.
+    pub(super) fn row_menu(
+        &mut self,
+        ix: usize,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus, cx);
+        if !self.state.is_selected(ix) {
+            self.state.select_message(ix);
+            self.after_selection(None, cx);
+        }
+        self.open_menu(at, MenuAbout::Messages, cx);
+    }
+
+    /// The lines of a right-click menu: what each does, its test name and its text.
+    pub(super) fn menu_items(&self, about: MenuAbout) -> Vec<(MenuItem, &'static str, &'static str)> {
+        let mut items = Vec::new();
+        match about {
+            MenuAbout::Messages => {
+                if self.state.selection_len() == 1 {
+                    items.push((MenuItem::Reply, "menu-reply", "Reply"));
+                    items.push((MenuItem::ReplyAll, "menu-reply-all", "Reply all"));
+                    items.push((MenuItem::Forward, "menu-forward", "Forward"));
+                    if !self.reader {
+                        items.push((MenuItem::OpenWindow, "menu-open-window", "Open in its own window"));
+                    }
+                    items.push((MenuItem::SaveEml, "menu-save-eml", "Save as .eml…"));
+                    items.push((MenuItem::ViewSource, "menu-view-source", "View source"));
+                }
+                let all_read = self.state.selection_all(|m| m.flags.seen);
+                let all_flagged = self.state.selection_all(|m| m.flags.flagged);
+                items.push((MenuItem::ToggleRead, "menu-read", if all_read { "Mark unread" } else { "Mark read" }));
+                items.push((MenuItem::ToggleFlag, "menu-flag", if all_flagged { "Unflag" } else { "Flag" }));
+                if self.state.selection_len() == 1 && matches!(self.state.body, BodyView::Ready(..)) {
+                    items.push((MenuItem::CopyText, "menu-copy-text", "Copy text"));
+                }
+                if self.state.archive_target().is_some() {
+                    items.push((MenuItem::Archive, "menu-archive", "Archive"));
+                }
+                match self.state.spam_action() {
+                    Some(SpamAction::Spam(_)) => items.push((MenuItem::Spam, "menu-spam", "Spam")),
+                    Some(SpamAction::NotSpam(_)) => items.push((MenuItem::Spam, "menu-spam", "Not spam")),
+                    None => {}
+                }
+                items.push((MenuItem::Snooze, "menu-snooze", "Snooze…"));
+                items.push((MenuItem::Move, "menu-move", "Move to…"));
+                items.push((MenuItem::Delete, "menu-delete", "Delete"));
+                items.extend(self.make_rule_item());
+            }
+            MenuAbout::Folder(id) => {
+                let Some(f) = self.state.folder(id) else { return items };
+                if f.selectable && f.unread > 0 {
+                    items.push((MenuItem::MarkFolderRead(id), "menu-mark-all-read", "Mark all read"));
+                }
+                items.push((MenuItem::NewFolder(f.account_id, Some(id)), "menu-new-folder", "New folder inside…"));
+                // Inbox, Sent, Trash and the like belong to the mail account.
+                if f.role.is_none() {
+                    items.push((MenuItem::RenameFolder(id), "menu-rename-folder", "Rename…"));
+                    items.push((MenuItem::DeleteFolder(id), "menu-delete-folder", "Delete…"));
+                }
+                if self.state.can_step_folder(id, -1) {
+                    items.push((MenuItem::StepFolder(id, -1), "menu-folder-up", "Move up"));
+                }
+                if self.state.can_step_folder(id, 1) {
+                    items.push((MenuItem::StepFolder(id, 1), "menu-folder-down", "Move down"));
+                }
+                if self.state.in_hidden_folder(id) {
+                    // The folder it sits in is the one to show again.
+                } else if self.state.is_hidden(id) {
+                    items.push((MenuItem::HideFolder(id, false), "menu-show-folder", "Show in folder list"));
+                } else {
+                    items.push((MenuItem::HideFolder(id, true), "menu-hide-folder", "Hide folder"));
+                }
+            }
+            MenuAbout::Columns => {
+                let chosen = columns::ALL.into_iter().filter(|c| *c != Column::Subject);
+                items.extend(chosen.map(|c| (MenuItem::ToggleColumn(c), c.menu_name(), c.title())));
+                items.push((MenuItem::DefaultColumns, "menu-columns-default", "Restore default columns"));
+            }
+            MenuAbout::Account(id) => {
+                items.push((MenuItem::NewFolder(id, None), "menu-new-folder", "New folder…"));
+                items.push((MenuItem::SyncAccount(id), "menu-sync", "Sync now"));
+                items.push((MenuItem::AccountSettings(id), "menu-account", "Account and signature…"));
+                items.push((MenuItem::Rules(id, None), "menu-rules", "Mail rules…"));
+                if self.state.can_step_account(id, -1) {
+                    items.push((MenuItem::StepAccount(id, -1), "menu-account-up", "Move up"));
+                }
+                if self.state.can_step_account(id, 1) {
+                    items.push((MenuItem::StepAccount(id, 1), "menu-account-down", "Move down"));
+                }
+                if self.state.reveals_hidden(id) {
+                    items.push((MenuItem::RevealHidden(id), "menu-reveal-hidden", "Leave hidden folders out"));
+                } else if self.state.hidden_count(id) > 0 && !self.state.account_closed(id) {
+                    items.push((MenuItem::RevealHidden(id), "menu-reveal-hidden", "Show hidden folders"));
+                }
+            }
+        }
+        items
+    }
+
+    pub(super) fn run_menu_item(&mut self, item: MenuItem, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        match item {
+            MenuItem::Reply => self.start_compose(ComposeKind::Reply, cx),
+            MenuItem::ReplyAll => self.start_compose(ComposeKind::ReplyAll, cx),
+            MenuItem::Forward => self.start_compose(ComposeKind::Forward, cx),
+            MenuItem::ToggleRead => self.toggle_read(&ToggleRead, window, cx),
+            MenuItem::ToggleFlag => self.toggle_flag(&ToggleFlag, window, cx),
+            MenuItem::Archive => self.archive_message(&ArchiveMessage, window, cx),
+            MenuItem::Spam => self.toggle_spam(cx),
+            MenuItem::Snooze => self.snooze_menu = true,
+            MenuItem::Move => self.move_menu = true,
+            MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
+            MenuItem::OpenWindow => self.pop_out_selected(cx),
+            MenuItem::CopyText => self.copy_text(&CopyText, window, cx),
+            MenuItem::SaveEml | MenuItem::ViewSource => {
+                if let Some(id) = self.state.selected().map(|m| m.id).filter(|_| self.state.selection_len() == 1) {
+                    if item == MenuItem::SaveEml { self.save_eml(id, cx) } else { self.view_source_of(id, cx) }
+                }
+            }
+            MenuItem::ToggleColumn(column) => self.toggle_column(column),
+            MenuItem::DefaultColumns => self.default_columns(),
+            MenuItem::MarkFolderRead(folder) => self.engine.send(Command::MarkFolderRead(folder)),
+            MenuItem::Rules(account, sender) => self.open_rules(account, sender, cx),
+            MenuItem::StepFolder(folder, by) => self.step_folder(folder, by, cx),
+            MenuItem::StepAccount(account, by) => self.step_account(account, by, cx),
+            MenuItem::HideFolder(folder, hide) => self.hide_folder(folder, hide, cx),
+            MenuItem::RevealHidden(account) => self.reveal_hidden(account),
+            MenuItem::NewFolder(account, parent) => {
+                let parent = parent.and_then(|id| self.state.folder(id)).map(|f| (f.id, f.display_name()));
+                self.ask_folder(FolderAsk::New { account, parent }, cx);
+            }
+            MenuItem::RenameFolder(folder) => {
+                if let Some(f) = self.state.folder(folder) {
+                    self.ask_folder(FolderAsk::Rename { folder, name: f.display_name() }, cx);
+                }
+            }
+            MenuItem::DeleteFolder(folder) => {
+                if let Some(f) = self.state.folder(folder) {
+                    let ask = FolderAsk::Delete { folder, name: f.display_name(), to_trash: self.goes_to_trash(f) };
+                    self.ask_folder(ask, cx);
+                }
+            }
+            MenuItem::SyncAccount(account) => self.engine.send(Command::SyncAccount(account)),
+            MenuItem::AccountSettings(account) => self.open_account(account, cx),
+        }
+        cx.notify();
+    }
+
+    /// Does mail of this folder go to Trash when the folder is deleted? Not when the
+    /// account has no Trash, or the folder already sits inside it.
+    pub(super) fn goes_to_trash(&self, folder: &rustle_domain::Folder) -> bool {
+        let Some(tree) = self.state.accounts.iter().find(|t| t.account.id == folder.account_id) else { return false };
+        tree.folders.iter().find(|f| f.role == Some(FolderRole::Trash)).is_some_and(|trash| {
+            let delimiter = trash.delimiter.clone().unwrap_or_default();
+            delimiter.is_empty() || !folder.path.starts_with(&format!("{}{delimiter}", trash.path))
+        })
+    }
+
+    pub(super) fn render_menu(&self, menu: ContextMenu, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = div()
+            .id("context-menu")
+            .debug_selector(|| "context-menu".into())
+            .occlude()
+            .flex()
+            .flex_col()
+            .min_w(scaled(190.))
+            .p_1()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(Theme::input_border())
+            .bg(Theme::bar())
+            .shadow_lg()
+            .text_sm();
+        for (item, name, text) in self.menu_items(menu.about) {
+            // A line that switches something on and off has a check mark in front.
+            let mark = match item {
+                MenuItem::ToggleColumn(column) => Some(self.layout.columns.shows(column)),
+                _ => None,
+            };
+            list = list.child(
+                div()
+                    .id(name)
+                    .debug_selector(move || name.to_string())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(scaled(26.))
+                    .px_2()
+                    .rounded(px(3.))
+                    .cursor_pointer()
+                    .text_color(Theme::text())
+                    .hover(|s| s.bg(Theme::hover()))
+                    .when_some(mark, |d, on| {
+                        d.child(
+                            div()
+                                .debug_selector(move || format!("{name}-{}", if on { "on" } else { "off" }))
+                                .flex_none()
+                                .w(scaled(18.))
+                                .text_color(Theme::accent())
+                                .child(if on { "✓" } else { "" }),
+                        )
+                    })
+                    .child(text)
+                    .on_click(cx.listener(move |this, _, window, cx| this.run_menu_item(item, window, cx))),
+            );
+        }
+        let close = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+            this.menu = None;
+            cx.notify();
+        });
+        div()
+            .id("menu-backdrop")
+            .debug_selector(|| "menu-backdrop".into())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, close)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                    this.menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(gpui::anchored().position(menu.at).snap_to_window_with_margin(px(8.)).child(list))
+    }
+
+    pub(super) fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
+        if self.link_warning.is_some() {
+            self.close_link_warning(false, cx);
+        } else if self.unsubscribe_ask.is_some() {
+            self.close_unsubscribe(false, cx);
+        } else if self.keys_open {
+            self.keys_open = false;
+            cx.notify();
+        } else if self.menu.take().is_some() {
+            cx.notify();
+        } else if self.move_menu || self.snooze_menu {
+            self.move_menu = false;
+            self.snooze_menu = false;
+            cx.notify();
+        } else if self.text_sel.take().is_some() {
+            cx.notify();
+        } else if self.state.clear_marks() {
+            self.after_selection(None, cx);
+        }
+    }
+
+    /// The folder list under "Move to…".
+    pub(super) fn render_move_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let targets = self.state.move_targets();
+        let mut menu = div()
+            .id("move-menu")
+            .flex()
+            .flex_col()
+            .min_w(scaled(220.))
+            .max_h(scaled(420.))
+            .overflow_y_scroll()
+            .p_1()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(Theme::input_border())
+            .bg(Theme::bar())
+            .text_sm();
+        if targets.is_empty() {
+            menu = menu.child(div().px_2().py_1().text_color(Theme::muted()).child("No other folders"));
+        }
+        for f in targets {
+            let id = f.id;
+            let path = f.path.clone();
+            menu = menu.child(
+                div()
+                    .id(("move-to", id.0 as u64))
+                    .debug_selector(move || format!("move-to-{path}"))
+                    .h(scaled(26.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .pl(px(8. + f.depth() as f32 * 14.))
+                    .pr_2()
+                    .rounded(px(3.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(Theme::hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.move_selected_to(id, cx)))
+                    .child(div().truncate().child(f.display_name())),
+            );
+        }
+        menu
+    }
+}
