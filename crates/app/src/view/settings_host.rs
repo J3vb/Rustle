@@ -1,0 +1,139 @@
+//! The settings dialog in the main window, and putting its choices to work.
+
+use super::*;
+
+impl MailView {
+    /// Use the settings stored in this file, and save later changes there.
+    pub fn use_settings(&mut self, file: SettingsFile, cx: &mut Context<Self>) {
+        self.settings = file.load();
+        self.settings_file = file;
+        let cmds = self.state.set_ask_before_web_pictures(self.settings.ask_before_web_pictures);
+        self.send_all(cmds);
+        self.state.set_conversations(self.settings.conversations);
+        self.state.set_list_order(self.settings.list_order);
+        let (mode, week_numbers) = (self.settings.calendar_mode, self.settings.calendar_week_numbers);
+        self.calendar.update(cx, |c, cx| {
+            c.use_mode(mode, cx);
+            c.set_week_numbers(week_numbers, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings(cx);
+    }
+
+    pub fn show_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_view.is_some() || self.form.is_some() || self.event_form.is_some() || self.web_form.is_some() {
+            return;
+        }
+        self.move_menu = false;
+        let (settings, fonts) = (self.settings.clone(), crate::settings_view::fonts_to_offer(cx));
+        let trusted = self.state.store().picture_sender_count().unwrap_or(0);
+        // A slot that cannot be read right now: show what the lock watch last knew.
+        let lock = self.security.as_ref().map(|s| s.password_known().unwrap_or(self.away.away.password_set));
+        // Not in the demo: that would make Windows start the demo.
+        let autostart = self.security.as_ref().and_then(|_| crate::autostart::current());
+        let own_folder_order = !self.state.order.folders.is_empty();
+        let own_account_order = !self.state.order.accounts.is_empty();
+        let view = cx.new(|cx| {
+            let mut view = SettingsView::new(settings, fonts, trusted, cx).with_lock(lock);
+            view.own_folder_order = own_folder_order;
+            view.own_account_order = own_account_order;
+            view.autostart = autostart;
+            view
+        });
+        self._settings_sub = Some(cx.subscribe(&view, |this: &mut Self, _, ev: &SettingsEvent, cx| match ev {
+            SettingsEvent::Changed(new) => this.apply_settings(new.clone(), cx),
+            SettingsEvent::StandardFolderOrder => this.reset_folder_order(cx),
+            SettingsEvent::StandardAccountOrder => this.reset_account_order(cx),
+            SettingsEvent::ForgetPictureSenders => {
+                match this.state.store().forget_picture_senders() {
+                    Ok(n) => tracing::info!(senders = n, "always-show-pictures list emptied"),
+                    Err(e) => tracing::error!(error = %e, "could not empty the always-show-pictures list"),
+                }
+                cx.notify();
+            }
+            SettingsEvent::Password(ask) => {
+                this.close_settings(cx);
+                this.ask_password(*ask, cx);
+            }
+            SettingsEvent::LockNow => {
+                this.close_settings(cx);
+                this.lock_now(crate::away::Why::Asked, cx);
+            }
+            SettingsEvent::Close => this.close_settings(cx),
+        }));
+        self.pending_focus = Some(view.read(cx).focus_handle(cx));
+        self.settings_view = Some(view);
+        cx.notify();
+    }
+
+    pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_view = None;
+        self._settings_sub = None;
+        self.pending_focus = Some(match &self.compose {
+            Some(compose) => compose.read(cx).first_field(cx),
+            None => self.screen_focus(cx),
+        });
+        cx.notify();
+    }
+
+    /// Put new settings to work and save them.
+    pub fn apply_settings(&mut self, new: Settings, cx: &mut Context<Self>) {
+        if new == self.settings {
+            return;
+        }
+        tracing::info!(settings = ?new, "settings changed");
+        if new.sync_minutes != self.settings.sync_minutes {
+            self.engine.send(Command::SetSyncInterval(new.sync_interval()));
+        }
+        if let Some(compose) = &self.compose {
+            let line_px = new.line_spacing.line_px();
+            compose.update(cx, |v, cx| v.set_line_px(line_px, cx));
+        }
+        self.popped_take_settings(&new, cx);
+        let cmds = self.state.set_ask_before_web_pictures(new.ask_before_web_pictures);
+        self.send_all(cmds);
+        self.state.set_conversations(new.conversations);
+        self.state.set_list_order(new.list_order);
+        self.settings_file.save(&new);
+        let reminders_on = new.calendar_reminders && !self.settings.calendar_reminders;
+        let week_numbers = new.calendar_week_numbers;
+        self.calendar.update(cx, |c, cx| c.set_week_numbers(week_numbers, cx));
+        if new.mail_look != self.settings.mail_look {
+            // The new choice counts for the open mail too, whatever was picked on it.
+            self.look_choice = None;
+        }
+        self.settings = new;
+        if reminders_on {
+            self.plan_reminders(cx);
+            self.check_reminders(cx);
+        }
+        // Other text size, font or spacing: the measured line heights no longer fit.
+        self.line_window.borrow_mut().forget();
+        self.readers_take_settings(cx);
+        cx.notify();
+    }
+
+    /// The font for the whole window.
+    pub(super) fn font_family(&self) -> SharedString {
+        if self.settings.font.is_empty() { Theme::font_family().into() } else { self.settings.font.clone().into() }
+    }
+
+    /// Dark or light, as chosen (or as Windows is). A change redraws every window of Rustle.
+    pub(super) fn use_colours(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self._appearance_sub.is_none() {
+            self._appearance_sub = Some(cx.observe_window_appearance(window, |_, _, cx| cx.notify()));
+        }
+        if crate::theme::use_appearance(self.settings.appearance, window.appearance()) {
+            tracing::info!(light = crate::theme::is_light(), "colours changed");
+            cx.defer(|cx| cx.refresh_windows());
+        }
+    }
+
+    /// How much bigger (or smaller) than Normal everything is drawn.
+    pub(super) fn text_scale(&self) -> f32 {
+        self.settings.text_size.base_px() / 16.
+    }
+}

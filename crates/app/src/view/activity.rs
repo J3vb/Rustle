@@ -1,0 +1,247 @@
+//! The activity panel, the update offer and the notices in the status bar.
+
+use super::*;
+
+pub(super) const ACTIVITY_ROWS: usize = 400;
+
+pub(super) fn log_row(e: &LogEntry) -> impl IntoElement {
+    let color = match e.level {
+        Level::ERROR => Theme::error(),
+        Level::WARN => Theme::warn(),
+        Level::INFO => Theme::text(),
+        _ => Theme::debug(),
+    };
+    let mut line = format!("{} {:>5} {}", e.time.format("%H:%M:%S%.3f"), e.level, e.message);
+    if !e.fields.is_empty() {
+        line.push_str("  ");
+        line.push_str(&e.fields);
+    }
+    if !e.spans.is_empty() {
+        line.push_str("  [");
+        line.push_str(&e.spans);
+        line.push(']');
+    }
+    div().text_xs().text_color(color).font_family(Theme::mono_family()).child(SharedString::from(line))
+}
+
+impl MailView {
+    pub(super) fn toggle_activity(&mut self, _: &ToggleActivity, _: &mut Window, cx: &mut Context<Self>) {
+        self.layout.show_activity = !self.layout.show_activity;
+        self.layout_dirty = true;
+        cx.notify();
+    }
+
+    /// New mail: show the system's notice (on Windows a toast).
+    pub(super) fn notice_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
+        let rustle_engine::Event::NewMail { account, mail } = event else { return };
+        if !self.settings.notify_new_mail {
+            return;
+        }
+        let notice = if self.hide_notice_details() {
+            crate::notify::private_notice(*account, mail.len())
+        } else {
+            let label = (self.state.accounts.len() > 1).then(|| self.state.account_email(*account));
+            crate::notify::notice(*account, label.as_deref(), mail)
+        };
+        let Some(notice) = notice else { return };
+        if let Some(newest) = mail.last() {
+            self.noticed.insert(notice.tag.to_string(), newest.clone());
+        }
+        tracing::info!(account = account.0, count = mail.len(), "new mail notice shown");
+        cx.show_system_notification(notice);
+    }
+
+    /// Sender, subject and event titles stay out of notices (see `NoticeDetails`).
+    pub(super) fn hide_notice_details(&self) -> bool {
+        let password_set = self.security.as_ref().is_some_and(Security::may_have_password);
+        self.settings.notice_details.hide(password_set)
+    }
+
+    /// The user clicked a "new mail" notice: show that mail.
+    pub fn open_from_notice(&mut self, tag: &str, action: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reminder_notice_clicked(tag, action, cx) {
+            return;
+        }
+        let Some(mail) = self.noticed.remove(tag) else { return };
+        self.show_screen(Screen::Mail, cx);
+        self.move_menu = false;
+        if !self.search.read(cx).text().is_empty() {
+            self.search.update(cx, |input, cx| input.set_text("", cx));
+        }
+        self.clear_quick_filter_for(cx);
+        self.state.reload();
+        if self.state.show_message(mail.folder, mail.message) {
+            let ix = self.state.selected_message;
+            self.list_scroll.scroll_to_item(ix.unwrap_or(0), ScrollStrategy::Top);
+            self.after_selection(ix, cx);
+        } else {
+            // Nothing selected, and the list may be another one now: start at its top.
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        if self.compose.is_none() && self.form.is_none() {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_activity(&self) -> impl IntoElement {
+        let entries = self.logs.snapshot();
+        let start = entries.len().saturating_sub(ACTIVITY_ROWS);
+        let mut list = div().id("activity-list").flex().flex_col().flex_1().overflow_y_scroll().px_3().py_1();
+        for e in entries[start..].iter().rev() {
+            list = list.child(log_row(e));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .h(px(self.layout.activity_h))
+            .bg(Theme::sidebar())
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .text_color(Theme::muted())
+                    .child(format!("Activity · newest first · {} lines kept", entries.len())),
+            )
+            .child(list)
+    }
+
+    /// The update button in the status bar: download, progress, or restart.
+    pub(super) fn render_update(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (label, clickable) = match &self.state.update {
+            crate::state::Update::None => return None,
+            crate::state::Update::Available(v) => (format!("Rustle {v} is available · Download"), true),
+            crate::state::Update::Downloading(v) => (format!("Downloading Rustle {v}…"), false),
+            crate::state::Update::Ready { version, .. } => (format!("Restart to update to {version}"), true),
+        };
+        Some(
+            div()
+                .id("update")
+                .debug_selector(|| "update".into())
+                .px_2()
+                .rounded(px(3.))
+                .text_color(Theme::accent())
+                .when(clickable, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(Theme::hover()))
+                        .on_click(cx.listener(|this, _, _, cx| this.update_clicked(cx)))
+                })
+                .child(label)
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn update_clicked(&mut self, cx: &mut Context<Self>) {
+        match self.state.update.clone() {
+            crate::state::Update::Available(_) => {
+                let cmds = self.state.download_update();
+                self.send_all(cmds);
+            }
+            crate::state::Update::Ready { path, .. } => {
+                if self.compose.iter().chain(self.popped.iter().map(|p| &p.compose)).any(|c| {
+                    let c = c.read(cx);
+                    c.busy || c.is_edited(cx)
+                }) {
+                    self.state.status = Status::Error("Send or discard your message first, then restart.".into());
+                } else if cfg!(test) {
+                    tracing::info!("update install skipped in tests");
+                } else {
+                    match crate::installer::install_and_restart(&path) {
+                        // The new version is starting: stop at once, without waiting for
+                        // a web view that is being made (two Rustles would run side by side).
+                        Ok(()) => {
+                            self.before_quit(cx);
+                            cx.quit();
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "update install failed");
+                            self.state.status = Status::Error(format!("Update: {e}"));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// "⚠ 3" in the status bar when problems were noted; a click opens the list above it.
+    pub(super) fn render_notices_chip(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let notices = &self.state.notices;
+        if notices.is_empty() {
+            return None;
+        }
+        let unseen = notices.unseen();
+        let label = if unseen > 0 { format!("⚠ {unseen} new") } else { format!("⚠ {}", notices.len()) };
+        let chip = div()
+            .id("notices")
+            .debug_selector(|| "notices".into())
+            .relative()
+            .px_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|s| s.bg(Theme::selected()))
+            .text_color(if unseen > 0 { Theme::error() } else { Theme::muted() })
+            .child(label)
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.notices_open = !view.notices_open;
+                view.state.notices.mark_seen();
+                cx.notify();
+            }));
+        Some(chip.when(self.notices_open, |chip| chip.child(gpui::deferred(self.render_notices_list(cx)))))
+    }
+
+    pub(super) fn render_notices_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.state.notices.iter().map(|n| {
+            div()
+                .flex()
+                .gap_2()
+                .py_1()
+                .child(div().flex_none().text_color(Theme::muted()).child(n.at.format("%H:%M").to_string()))
+                .child(div().text_color(Theme::text()).child(n.text.clone()))
+        });
+        div()
+            .id("notices-list")
+            .debug_selector(|| "notices-list".into())
+            .absolute()
+            .bottom(scaled(STATUS_BAR_H))
+            .left_0()
+            .w(px(460.))
+            .max_h(px(320.))
+            .overflow_y_scroll()
+            .p_2()
+            .bg(Theme::bar())
+            .border_1()
+            .border_color(Theme::border())
+            .rounded_md()
+            .shadow_lg()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .pb_1()
+                    .child(div().flex_1().text_color(Theme::bright()).child("Recent problems"))
+                    .child(
+                        div()
+                            .id("notices-clear")
+                            .debug_selector(|| "notices-clear".into())
+                            .px_1()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Theme::selected()))
+                            .child("Clear")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.state.notices.clear();
+                                if matches!(view.state.status, Status::Error(_)) {
+                                    view.state.status = Status::Ok("Problems cleared".into());
+                                }
+                                view.notices_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .children(rows)
+    }
+}

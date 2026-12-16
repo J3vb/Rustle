@@ -8,6 +8,8 @@ use rustle_domain::{Address, Flags, FolderRole, MessageHeaders, Provider};
 use rustle_engine::fake::FakeBackend;
 use rustle_engine::{Event, SyncOptions};
 
+use super::list::READ_DELAY;
+use super::search::SEARCH_DELAY;
 use super::*;
 
 /// The usual test mail, in an account that has a Trash, so Delete doesn't ask first.

@@ -4,7 +4,6 @@
 # A file may shrink without changing this list. A PR that splits one of these files
 # lowers its number by hand, and removes the line once the file is at 1000 lines or
 # less. Never raise a number to make room: move code out instead.
-3600 crates/app/src/view.rs
 3500 crates/app/src/state.rs
 2700 crates/engine/tests/sync_regression.rs
 1800 crates/storage/src/tests.rs
