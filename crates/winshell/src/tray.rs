@@ -54,7 +54,7 @@ pub fn tooltip(unread: u32) -> String {
 pub fn hide_window(window: RawWindowHandle) -> bool {
     #[cfg(windows)]
     {
-        windows_impl::show(window, false)
+        windows_impl::show(window, false).is_some()
     }
     #[cfg(not(windows))]
     {
@@ -63,12 +63,19 @@ pub fn hide_window(window: RawWindowHandle) -> bool {
     }
 }
 
-/// Show a window that [`hide_window`] hid. Does nothing to a window that is shown.
-pub fn show_window(window: RawWindowHandle) {
+/// Show a window that [`hide_window`] hid (and make it the active one). The show is
+/// posted, not done at once. True when the window was hidden and not minimized: then
+/// it is shown, and draws again, only after this.
+pub fn show_window(window: RawWindowHandle) -> bool {
     #[cfg(windows)]
-    windows_impl::show(window, true);
+    {
+        windows_impl::show(window, true) == Some((false, false))
+    }
     #[cfg(not(windows))]
-    let _ = window;
+    {
+        let _ = window;
+        false
+    }
 }
 
 #[cfg(windows)]
@@ -85,8 +92,8 @@ mod windows_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, GetCursorPos, HICON,
-        IDI_APPLICATION, IsWindowVisible, LoadIconW, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW,
-        RegisterWindowMessageW, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        IDI_APPLICATION, IsIconic, IsWindowVisible, LoadIconW, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW,
+        RegisterWindowMessageW, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindowAsync, TPM_RETURNCMD, TPM_RIGHTBUTTON,
         TrackPopupMenu, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WNDCLASSW, WS_OVERLAPPED,
     };
     use windows::core::{PCWSTR, w};
@@ -279,16 +286,23 @@ mod windows_impl {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    pub fn show(window: RawWindowHandle, visible: bool) -> bool {
-        let RawWindowHandle::Win32(handle) = window else { return false };
+    /// Whether the window was visible before, and whether it is minimized; `None` when
+    /// it is not a Windows window.
+    pub fn show(window: RawWindowHandle, visible: bool) -> Option<(bool, bool)> {
+        let RawWindowHandle::Win32(handle) = window else { return None };
         let hwnd = HWND(handle.hwnd.get() as *mut _);
+        // Async: the window's own messages (shown, moved, active) come once GPUI is free for
+        // them. With ShowWindow they came in the middle of this call, while GPUI was busy with
+        // it, and were dropped ("RefCell already borrowed").
+        // No "is it visible already?" check: a hide still on its way would make a show
+        // right after it look needless. Showing a shown window (or hiding a hidden one) is
+        // harmless.
         // SAFETY: GPUI gives the handle of its own live window; showing or hiding it frees nothing.
         unsafe {
-            if IsWindowVisible(hwnd).as_bool() != visible {
-                let _ = ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
-            }
+            let (was_visible, minimized) = (IsWindowVisible(hwnd).as_bool(), IsIconic(hwnd).as_bool());
+            let _ = ShowWindowAsync(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+            Some((was_visible, minimized))
         }
-        true
     }
 }
 

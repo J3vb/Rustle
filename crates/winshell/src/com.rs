@@ -25,3 +25,16 @@ pub(crate) fn ensure() {
     };
     tracing::debug!(result = ?joined, "COM on this thread");
 }
+
+/// Join COM in the shared (multi-threaded) apartment, for good, on a worker thread
+/// (see `worker`). Such a thread never has to handle window messages for COM, which a
+/// worker can't: it only waits for jobs. As it never leaves, the apartment stays open
+/// for its objects whatever other threads do.
+pub(crate) fn join_free_threaded() {
+    JOINED.set(true);
+    // SAFETY: plain call with no pointers. Never undone on purpose (see above).
+    #[expect(unsafe_code, reason = "joins COM on this thread")]
+    let joined =
+        unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+    tracing::debug!(result = ?joined, "COM (free-threaded) on this worker thread");
+}
