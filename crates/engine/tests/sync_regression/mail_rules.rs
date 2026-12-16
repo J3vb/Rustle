@@ -185,7 +185,7 @@ fn run_rules_log_line_holds_no_mail_text() {
 }
 
 /// An engine without an inbox watch, so nothing but the code under test syncs.
-fn quiet_engine(s: &Setup) -> rustle_engine::EngineHandle {
+pub(super) fn quiet_engine(s: &Setup) -> rustle_engine::EngineHandle {
     Engine::start(EngineConfig {
         store: s.store.clone(),
         backend: Arc::new(s.server.clone()),
