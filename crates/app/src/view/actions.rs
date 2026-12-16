@@ -29,6 +29,8 @@ pub(super) enum Act {
     ToggleRead,
     ToggleFlag,
     CopyText,
+    /// Windows reads the open mail aloud, or stops.
+    ReadAloud,
     Archive,
     Spam,
     Snooze,
@@ -54,7 +56,7 @@ pub(super) struct Button {
 }
 
 impl Button {
-    fn new(act: Act, name: &'static str, icon: Icon, label: &'static str, key: &'static str) -> Self {
+    pub(super) fn new(act: Act, name: &'static str, icon: Icon, label: &'static str, key: &'static str) -> Self {
         Self { act, name, icon, label, key, lit: false, main: false }
     }
 
@@ -176,6 +178,7 @@ impl MailView {
         ];
         if !several {
             mark.push(Button::new(Act::CopyText, "copy-text", Icon::Copy, "Copy text", "Ctrl C"));
+            mark.extend(self.read_aloud_button());
         }
         groups.push(Group { keeps_words: 2, buttons: mark });
         let mut file = Vec::new();
@@ -293,6 +296,7 @@ impl MailView {
             Act::ToggleRead => self.toggle_read(&ToggleRead, window, cx),
             Act::ToggleFlag => self.toggle_flag(&ToggleFlag, window, cx),
             Act::CopyText => self.copy_text(&CopyText, window, cx),
+            Act::ReadAloud => self.toggle_read_aloud(cx),
             Act::Archive => self.archive_message(&ArchiveMessage, window, cx),
             Act::Spam => self.toggle_spam(cx),
             Act::Snooze => self.open_snooze_menu(&OpenSnoozeMenu, window, cx),

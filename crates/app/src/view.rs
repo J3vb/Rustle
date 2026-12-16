@@ -68,6 +68,7 @@ use pdf_preview::PdfView;
 use pdf_preview::{PDF_PAGE_W, PDF_THUMB_W, PdfShown};
 mod picture_check;
 mod quick_filter;
+mod read_aloud;
 mod reader;
 mod save_as;
 pub use reader::{quit_from_anywhere, set_main_window};
@@ -114,6 +115,7 @@ use open_view::Open;
 
 pub use away::Locked;
 use message_row::{message_row, one_line, shown_subject};
+pub use read_aloud::stop_reading;
 pub use taskbar::show_unread_on_taskbar;
 pub use top_bar::OWN_TITLE_BAR;
 pub use web::WebMaker;
