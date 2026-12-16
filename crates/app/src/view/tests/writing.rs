@@ -1,0 +1,184 @@
+//! Writing mail: send, suggestions, attachments, reply, forward, failed sends.
+
+use super::*;
+
+#[gpui::test]
+fn write_and_send_a_new_message(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let new = center(cx, "new-message");
+    cx.simulate_click(new, Modifiers::none());
+    assert!(compose_of(&view, cx).is_some());
+    cx.simulate_input("anna@example.be");
+    cx.simulate_keystrokes("tab tab");
+    cx.simulate_input("Hi");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("Hello");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("there, see you");
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => {
+            assert_eq!(draft.to, vec!["anna@example.be"]);
+            assert_eq!(draft.subject, "Hi");
+            assert_eq!(draft.body, "Hello\nthere, see you");
+            assert_eq!(draft.replying_to, None);
+        }
+        other => panic!("{other:?}"),
+    }
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    rec.events.try_send(Event::SendQueued { account, id: rustle_domain::OutboxId(1) }).unwrap();
+    cx.run_until_parked();
+    assert!(compose_of(&view, cx).is_none(), "compose closes once the mail is in the outbox");
+}
+
+#[gpui::test]
+fn recipients_are_suggested_from_contacts_and_mail(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let acc = store.list_accounts().unwrap()[0].id;
+    store.upsert_contact(acc, "card-1", "e", "Bart Peeters", &["bart@example.net".into()]).unwrap();
+    let (view, rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("ctrl-n");
+    let compose = compose_of(&view, cx).unwrap();
+    cx.simulate_input("b");
+    assert!(cx.debug_bounds("suggestions").is_none(), "one letter is not enough");
+    cx.simulate_input("ar");
+    assert!(cx.debug_bounds("suggestion-0").is_some());
+    cx.simulate_keystrokes("enter");
+    assert_eq!(compose.read_with(cx, |c, cx| c.fields(cx).0), "Bart Peeters <bart@example.net>, ");
+    assert!(cx.debug_bounds("suggestions").is_none());
+
+    cx.simulate_input("ann");
+    assert_eq!(compose.read_with(cx, |c, _| c.suggestions.len()), 1, "Anna, from received mail");
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("suggestions").is_none());
+    assert!(compose_of(&view, cx).is_some(), "escape only closed the list");
+    cx.simulate_input("a");
+    let at = center(cx, "suggestion-0");
+    cx.simulate_click(at, Modifiers::none());
+    cx.simulate_keystrokes("tab tab");
+    cx.simulate_input("Plans");
+    cx.simulate_keystrokes("ctrl-enter");
+    let state = compose.read_with(cx, |c, cx| (c.fields(cx), c.error.clone()));
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => {
+            assert_eq!(draft.to, vec!["Bart Peeters <bart@example.net>", "Anna <anna@example.be>"]);
+            assert_eq!(draft.subject, "Plans");
+        }
+        other => panic!("{other:?} {state:?}"),
+    }
+}
+
+/// Test report: compose had no way to attach a file.
+#[gpui::test]
+fn attached_files_go_out_with_the_message(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("plan.pdf"), dir.path().join("photo.jpg"));
+    std::fs::write(&a, b"%PDF").unwrap();
+    std::fs::write(&b, vec![0u8; 3000]).unwrap();
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let new = center(cx, "new-message");
+    cx.simulate_click(new, Modifiers::none());
+    cx.simulate_input("anna@example.be");
+    let compose = compose_of(&view, cx).unwrap();
+    compose.update(cx, |c, cx| c.add_files([a.clone(), b.clone(), a.clone(), dir.path().to_path_buf()], cx));
+    cx.run_until_parked();
+    assert_eq!(compose.read_with(cx, |c, _| c.files()), [a.clone(), b.clone()], "no doubles, no folders");
+    assert!(cx.debug_bounds("compose-file-1").is_some(), "chips are shown");
+    assert!(cx.debug_bounds("compose-attach").is_some(), "attach button is shown");
+    let remove = center(cx, "compose-remove-file-1");
+    cx.simulate_click(remove, Modifiers::none());
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => assert_eq!(draft.files, [a]),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[gpui::test]
+fn typing_in_compose_does_not_trigger_mail_shortcuts(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("down");
+    rec.take();
+    let before = view.read_with(cx, |v, _| (v.state.selected_message, v.state.selected().unwrap().flags));
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("ufjk");
+    cx.simulate_keystrokes("tab tab tab");
+    cx.simulate_input("ufjk");
+    let after = view.read_with(cx, |v, _| (v.state.selected_message, v.state.selected().unwrap().flags));
+    assert_eq!(before, after);
+    assert!(rec.take().is_empty());
+    let (to, _, _, body) = compose_of(&view, cx).unwrap().read_with(cx, |c, cx| c.fields(cx));
+    assert_eq!((to.as_str(), body.as_str()), ("ufjk", "ufjk"));
+}
+
+#[gpui::test]
+fn reply_quotes_and_threads(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+    view.read_with(cx, |v, _| v.state.store().save_body(id, RAW_WITH_ATTACHMENT).unwrap());
+    cx.simulate_keystrokes("down");
+    rec.take();
+    cx.simulate_keystrokes("ctrl-r");
+    let compose = compose_of(&view, cx).expect("reply opened");
+    let (to, _, subject, body) = compose.read_with(cx, |c, cx| c.fields(cx));
+    assert_eq!(to, "Anna <anna@example.be>");
+    assert_eq!(subject, "Re: Subject 30");
+    assert!(body.contains("> See attached."), "{body}");
+    cx.simulate_input("Thanks!");
+    let body = compose.read_with(cx, |c, cx| c.fields(cx).3);
+    assert!(body.starts_with("Thanks!\n\nOn "), "cursor starts above the quote: {body:?}");
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => assert_eq!(draft.replying_to, Some(id)),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[gpui::test]
+fn forward_sends_attachments_along(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+    view.read_with(cx, |v, _| v.state.store().save_body(id, RAW_WITH_ATTACHMENT).unwrap());
+    cx.simulate_keystrokes("down");
+    rec.take();
+    let fwd = center(cx, "forward");
+    cx.simulate_click(fwd, Modifiers::none());
+    cx.simulate_input("bookkeeper@example.be");
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => {
+            assert_eq!(draft.subject, "Fwd: Subject 30");
+            assert_eq!(draft.attachments_from, Some(id));
+            assert!(draft.body.contains("Forwarded message"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[gpui::test]
+fn failed_send_keeps_the_message_and_discard_asks_first(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_keystrokes("ctrl-enter");
+    assert!(cx.debug_bounds("compose-error").is_some(), "no recipient is caught locally");
+    assert!(rec.take().is_empty());
+    cx.simulate_input("anna@example.be");
+    cx.simulate_keystrokes("ctrl-enter");
+    assert_eq!(rec.take().len(), 1);
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    let kept = rustle_engine::Kept::No;
+    rec.events.try_send(Event::SendFailed { account, error: "smtp said no".into(), kept }).unwrap();
+    cx.run_until_parked();
+    let compose = compose_of(&view, cx).expect("still open");
+    compose.read_with(cx, |c, _| {
+        assert!(!c.busy);
+        assert_eq!(c.error.as_deref(), Some("smtp said no"));
+    });
+    // The Discard button asks first, because there is text to lose.
+    let discard = center(cx, "compose-discard");
+    cx.simulate_click(discard, Modifiers::none());
+    assert!(compose_of(&view, cx).is_some(), "the first click only asks");
+    cx.simulate_click(discard, Modifiers::none());
+    assert!(compose_of(&view, cx).is_none());
+    view.read_with(cx, |v, _| assert!(v.state.store().list_drafts().unwrap().is_empty(), "nothing stays behind"));
+}

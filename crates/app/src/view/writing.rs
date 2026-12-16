@@ -1,0 +1,275 @@
+//! Writing mail from the main window: new, reply, forward, and the drafts list.
+
+use super::*;
+
+impl MailView {
+    /// Open the compose screen for a new message, or a reply/forward of the selected one.
+    pub fn start_compose(&mut self, kind: ComposeKind, cx: &mut Context<Self>) {
+        self.start_compose_to(kind, None, cx);
+    }
+
+    /// Read the saved drafts again after one was added, changed or removed.
+    pub(super) fn refresh_drafts(&mut self, cx: &mut Context<Self>) {
+        self.drafts = self.state.store().list_drafts().unwrap_or_else(|e| {
+            tracing::error!(error = %e, "could not read the drafts");
+            Vec::new()
+        });
+        if self.drafts.is_empty() {
+            self.show_drafts = false;
+        }
+        self.confirm_draft_delete = None;
+        cx.notify();
+    }
+
+    /// The Drafts button: show or hide the list of drafts.
+    pub(super) fn toggle_drafts(&mut self, cx: &mut Context<Self>) {
+        self.refresh_drafts(cx);
+        self.show_drafts = !self.show_drafts && !self.drafts.is_empty();
+        self.show_outbox = false;
+        self.show_screen(Screen::Mail, cx);
+    }
+
+    /// Go on writing a saved draft.
+    pub(super) fn resume_draft(&mut self, id: DraftId, cx: &mut Context<Self>) {
+        if self.compose.is_some() || self.raise_popped(id, cx) {
+            return;
+        }
+        let Some(draft) = self.drafts.iter().find(|d| d.id == id).cloned() else { return };
+        let senders = self.senders();
+        if senders.is_empty() {
+            return;
+        }
+        tracing::info!(draft = id.0, "draft opened again");
+        let store = self.state.store().clone();
+        let view = cx.new(|cx| ComposeView::resume(&draft, senders, cx).with_store(store));
+        self.show_drafts = false;
+        self.show_outbox = false;
+        self.show_compose(view, cx);
+    }
+
+    /// The × on a draft: the first click asks, the second deletes.
+    pub(super) fn delete_draft(&mut self, id: DraftId, cx: &mut Context<Self>) {
+        if self.raise_popped(id, cx) {
+            // It is being written in its own window: Discard is there.
+            self.state.status = Status::Error("That draft is open in its own window. Discard it there.".into());
+            return;
+        }
+        if self.confirm_draft_delete != Some(id) {
+            self.confirm_draft_delete = Some(id);
+            cx.notify();
+            return;
+        }
+        // Its copy in the server's Drafts folder goes too.
+        let copy = self
+            .state
+            .store()
+            .get_draft(id)
+            .ok()
+            .flatten()
+            .and_then(|d| Some((d.content.server_account.unwrap_or(d.account), d.content.server_token?)));
+        match self.state.store().delete_draft(id) {
+            Ok(()) => {
+                if let Some((account, token)) = copy {
+                    self.engine.send(Command::DeleteDraftOnServer { account, token });
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "could not delete the draft");
+                self.state.status = Status::Error(format!("Could not delete the draft: {e}"));
+            }
+        }
+        self.refresh_drafts(cx);
+    }
+
+    pub(super) fn show_compose(&mut self, view: Entity<ComposeView>, cx: &mut Context<Self>) {
+        self._compose_sub =
+            Some(cx.subscribe(&view, |this: &mut Self, from, ev: &ComposeEvent, cx| this.compose_event(&from, ev, cx)));
+        let line_px = self.settings.line_spacing.line_px();
+        view.update(cx, |v, cx| v.set_line_px(line_px, cx));
+        if self.reader {
+            // A one-mail window is a window of its own already.
+            view.update(cx, |v, cx| v.set_popped(cx));
+        }
+        self.pending_focus = Some(view.read(cx).first_field(cx));
+        self.check_forwarded(&view, cx);
+        self.compose = Some(view);
+        cx.notify();
+    }
+
+    pub(super) fn start_compose_to(&mut self, kind: ComposeKind, to: Option<String>, cx: &mut Context<Self>) {
+        if self.compose.is_some() {
+            return;
+        }
+        let senders = self.senders();
+        // Reply and forward need exactly one message.
+        let message = self.state.selected().filter(|_| self.state.selection_len() == 1).cloned();
+        if kind != ComposeKind::New && message.is_none() {
+            return;
+        }
+        let account = self.state.sender_account(message.as_ref());
+        let Some(account) = account else {
+            self.state.status = Status::Error("Add an account first.".into());
+            cx.notify();
+            return;
+        };
+        let raw = message.as_ref().and_then(|m| self.state.store().get_body(m.id).ok().flatten());
+        let (text, names) = match &raw {
+            Some(r) => {
+                let b = rustle_protocol::mime::parse_body(r);
+                (b.text, b.attachments.into_iter().map(|a| a.filename).collect())
+            }
+            None => (String::new(), Vec::new()),
+        };
+        let thread = raw.as_deref().map(rustle_protocol::mime::thread_info).unwrap_or_default();
+        // Mail sent to one of the account's other addresses (in To or Cc) is answered from that address.
+        let to_alias = message.as_ref().and_then(|m| {
+            let got = |e: &str| {
+                m.to.iter().any(|a| a.email.eq_ignore_ascii_case(e))
+                    || thread.cc.iter().any(|c| crate::compose_logic::email_of(c).eq_ignore_ascii_case(e))
+            };
+            senders.iter().find(|s| s.account == account && s.alias && got(&s.email)).map(|s| s.email.clone())
+        });
+        // All of the account's addresses stay out of reply-all.
+        let mine: Vec<&str> = senders.iter().filter(|s| s.account == account).map(|s| s.email.as_str()).collect();
+        let mut seed = seed(kind, message.as_ref(), &text, &thread, names, &mine);
+        if let Some(to) = to {
+            seed.to = to;
+        }
+        tracing::info!(?kind, %account, "compose opened");
+        let store = self.state.store().clone();
+        let view = cx.new(|cx| {
+            ComposeView::new(kind, seed, senders, account, cx).with_store(store).prefer_sender(to_alias.as_deref())
+        });
+        self.show_drafts = false;
+        self.show_outbox = false;
+        self.show_compose(view, cx);
+    }
+
+    pub(super) fn close_compose(&mut self, cx: &mut Context<Self>) {
+        self.compose = None;
+        self._compose_sub = None;
+        self.pending_focus = Some(self.focus.clone());
+        self.refresh_drafts(cx);
+    }
+
+    pub(super) fn compose_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
+        use rustle_engine::Event;
+        if matches!(event, Event::SendQueued { .. } | Event::SendFailed { kept: rustle_engine::Kept::No, .. }) {
+            compose_window::set_sending(false, cx);
+        }
+        // The one that was sent: in the main window, or in a window of its own.
+        let Some(view) =
+            self.compose.iter().chain(self.popped.iter().map(|p| &p.compose)).find(|c| c.read(cx).busy).cloned()
+        else {
+            return;
+        };
+        match event {
+            Event::SendQueued { .. } => {
+                // It is in the outbox now and goes out from there; the draft has done its job.
+                if let Some(cmd) = view.update(cx, |v, _| v.drop_draft()) {
+                    self.engine.send(cmd);
+                }
+                self.close_compose_of(&view, cx);
+            }
+            // It did not pass the checks: the screen stays open to put it right.
+            Event::SendFailed { error, kept: rustle_engine::Kept::No, .. } => {
+                view.update(cx, |v, cx| v.set_error(error.clone(), cx))
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn new_message(&mut self, _: &NewMessage, _: &mut Window, cx: &mut Context<Self>) {
+        self.start_compose(ComposeKind::New, cx);
+    }
+
+    pub(super) fn reply(&mut self, _: &Reply, _: &mut Window, cx: &mut Context<Self>) {
+        self.start_compose(ComposeKind::Reply, cx);
+    }
+
+    pub(super) fn reply_all(&mut self, _: &ReplyAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.start_compose(ComposeKind::ReplyAll, cx);
+    }
+
+    pub(super) fn forward(&mut self, _: &Forward, _: &mut Window, cx: &mut Context<Self>) {
+        self.start_compose(ComposeKind::Forward, cx);
+    }
+
+    /// The list of messages that were started and not sent.
+    pub(super) fn render_drafts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut pane = div()
+            .id("drafts")
+            .debug_selector(|| "drafts".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .px(px(20.))
+            .py(px(14.))
+            .gap_1()
+            .text_sm()
+            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child("Drafts"))
+            .child(div().pb_2().text_xs().text_color(Theme::muted()).child(
+                "Messages you started and did not send. Click one to go on writing. They are kept on this computer only.",
+            ));
+        for (ix, draft) in self.drafts.iter().enumerate() {
+            let id = draft.id;
+            let c = &draft.content;
+            let subject = if c.subject.trim().is_empty() { "(no subject)".to_string() } else { c.subject.clone() };
+            let to = if c.to.trim().is_empty() { "(no recipient yet)".to_string() } else { format!("To: {}", c.to) };
+            let asking = self.confirm_draft_delete == Some(id);
+            pane = pane.child(
+                div()
+                    .id(("draft", id.0 as u64))
+                    .debug_selector(move || format!("draft-{ix}"))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_3()
+                    .h(scaled(46.))
+                    .px_2()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(Theme::border())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(Theme::hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.resume_draft(id, cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().text_color(Theme::bright()).child(subject))
+                            .child(div().truncate().text_xs().text_color(Theme::muted()).child(to)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(Theme::mono_family())
+                            .text_xs()
+                            .text_color(Theme::muted())
+                            .child(format_date(draft.updated_at)),
+                    )
+                    .child(
+                        div()
+                            .id(("draft-delete", id.0 as u64))
+                            .debug_selector(move || format!("draft-delete-{ix}"))
+                            .flex_none()
+                            .px_2()
+                            .text_xs()
+                            .text_color(if asking { Theme::error() } else { Theme::muted() })
+                            .hover(|s| s.text_color(Theme::error()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.delete_draft(id, cx);
+                            }))
+                            .child(if asking { "Delete? Click again" } else { "Delete" }),
+                    ),
+            );
+        }
+        pane
+    }
+}
