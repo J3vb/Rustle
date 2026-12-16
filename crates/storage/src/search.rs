@@ -3,7 +3,7 @@
 //! `before:2026-12-31`, `after:today`, `after:7d`. And where a search looks.
 
 use chrono::{Duration, Local, NaiveDate, TimeZone};
-use rustle_domain::{AccountId, FolderId, TAGS};
+use rustle_domain::{AccountId, FolderId, TAGS, decode_folder_name};
 
 /// Where a search looks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -31,7 +31,7 @@ pub struct SearchQuery {
     pub before: Option<i64>,
     /// Colour tags the mail must all have (bit `i` is `TAGS[i]`).
     pub tags: u16,
-    /// `in:name`: folder names (lower case, `_` read as a space); the mail must be in one of them.
+    /// `in:name`: folder names (lower case; `_` stands for a space); the mail must be in one of them.
     pub folders: Vec<String>,
 }
 
@@ -80,7 +80,7 @@ impl SearchQuery {
             ("is", "unread") => self.unread = Some(true),
             ("is", "read") => self.unread = Some(false),
             ("is", "flagged" | "starred") => self.flagged = true,
-            ("in", v) if !v.is_empty() => self.folders.push(v.replace('_', " ")),
+            ("in", v) if !v.is_empty() => self.folders.push(v.to_string()),
             ("tag", v) => match TAGS.iter().position(|t| t.name.eq_ignore_ascii_case(v)) {
                 Some(i) => self.tags |= 1 << i,
                 None => return false,
@@ -137,21 +137,48 @@ pub fn folder_word(name: &str) -> String {
     name.trim().replace(' ', "_")
 }
 
-/// The SQL condition for `in:` folder names: the folder's whole path, or its last
-/// part (after `/` or `.`), in any case. Values go in `args`.
-pub(crate) fn folders_condition(names: &[String], args: &mut Vec<rusqlite::types::Value>) -> Option<String> {
-    if names.is_empty() {
-        return None;
+/// A folder name as `in:` compares it: lower case, `_` and space the same.
+fn folder_key(name: &str) -> String {
+    name.trim().to_lowercase().replace('_', " ")
+}
+
+impl crate::Store {
+    /// The SQL condition for `in:` folder names: the mail is in a folder whose name
+    /// (its last part, as the folder list shows it, accents decoded) or whole path is
+    /// one of them, in any case. Values go in `args`.
+    pub(crate) fn folders_condition(
+        &self,
+        names: &[String],
+        args: &mut Vec<rusqlite::types::Value>,
+    ) -> crate::Result<Option<String>> {
+        if names.is_empty() {
+            return Ok(None);
+        }
+        let wanted: Vec<String> = names.iter().map(|n| folder_key(n)).collect();
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id, path, delimiter FROM folders")?;
+        let rows =
+            stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let (id, path, delimiter) = row?;
+            let last = match delimiter.as_deref() {
+                Some(d) if !d.is_empty() => path.rsplit(d).next().unwrap_or(&path),
+                _ => &path,
+            };
+            let names = [folder_key(&decode_folder_name(last)), folder_key(&decode_folder_name(&path))];
+            if names.iter().any(|n| wanted.contains(n)) {
+                ids.push(id);
+            }
+        }
+        // No such folder: nothing found, not everything.
+        if ids.is_empty() {
+            return Ok(Some("0".into()));
+        }
+        let marks = vec!["?"; ids.len()].join(", ");
+        args.extend(ids.into_iter().map(rusqlite::types::Value::from));
+        Ok(Some(format!("m.folder_id IN ({marks})")))
     }
-    let mut ors = Vec::new();
-    for name in names {
-        let plain = name.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-        args.push(name.clone().into());
-        args.push(format!("%/{plain}").into());
-        args.push(format!("%.{plain}").into());
-        ors.push("lower(f.path) = ? OR lower(f.path) LIKE ? ESCAPE '\\' OR lower(f.path) LIKE ? ESCAPE '\\'");
-    }
-    Some(format!("({})", ors.join(" OR ")))
 }
 
 /// The SQL condition (on `m` for messages, `f` for folders) for `scope`; its values go in `args`.
@@ -234,7 +261,7 @@ mod tests {
     #[test]
     fn folders_by_name_with_underscores_for_spaces() {
         let q = SearchQuery::parse("in:Anna_projects in:INBOX offerte").unwrap();
-        assert_eq!(q.folders, ["anna projects", "inbox"]);
+        assert_eq!(q.folders, ["anna_projects", "inbox"]);
         assert_eq!(q.words.as_deref(), Some(r#""offerte"*"#));
         assert_eq!(folder_word("Anna projects"), "Anna_projects");
         assert_eq!(search_query("in:"), Some(r#""in"*"#.into()), "an empty in: is a word");
@@ -297,5 +324,14 @@ mod tests {
         assert_eq!(found("in:inbox offerte", SearchScope::All), ["Offerte 3", "Offerte 1"]);
         assert_eq!(found("in:inbox in:jobs", SearchScope::Account(me)), ["Offerte 2", "Offerte 1"]);
         assert!(found("in:nowhere", SearchScope::All).is_empty());
+        // Review: names with accents (stored in IMAP's own spelling) and with a real `_`.
+        let sold = store.upsert_folder(me, "Archief/Verk&APY-ft", Some("/"), None).unwrap();
+        let old = store.upsert_folder(you, "old_mail", Some("/"), None).unwrap();
+        store.upsert_messages(sold, &[mail(4, 0)]).unwrap();
+        store.upsert_messages(old, &[mail(5, 0)]).unwrap();
+        assert_eq!(found("in:Verköft", SearchScope::All), ["Offerte 4"]);
+        assert_eq!(found("in:archief/verköft", SearchScope::All), ["Offerte 4"], "the whole path works too");
+        assert_eq!(found(&format!("in:{}", folder_word("old_mail")), SearchScope::All), ["Offerte 5"]);
+        assert_eq!(found("in:old mail", SearchScope::All).len(), 0, "a space ends the word: `old` alone");
     }
 }

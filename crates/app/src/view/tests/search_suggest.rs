@@ -79,3 +79,40 @@ fn a_folder_name_suggests_in_and_down_goes_on_to_the_list(cx: &mut TestAppContex
     assert_eq!(box_text(&view, cx), "deleted in:Jobs ");
     assert_eq!(view.read_with(cx, |v, _| v.state.messages.len()), 2, "the mail in Jobs");
 }
+
+/// Review: Enter right after more typing used the pick from the old list.
+#[gpui::test]
+fn enter_after_more_typing_searches_the_new_word(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-e");
+    cx.simulate_input("an");
+    search_settles(cx);
+    cx.simulate_keystrokes("down");
+    cx.simulate_input("dr");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(box_text(&view, cx), "andr");
+}
+
+/// Review: a click on a mail before the list came; the list then popped up over it.
+#[gpui::test]
+fn a_click_on_a_mail_before_the_list_comes_keeps_it_away(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-e");
+    cx.simulate_input("an");
+    click(cx, "message-1");
+    search_settles(cx);
+    assert!(cx.debug_bounds("search-suggestions").is_none());
+    assert_eq!(view.read_with(cx, |v, _| v.state.search.clone()), Some("an".into()), "the search still ran");
+}
+
+/// Review: with "Look in" on one folder, other folders were offered for `in:`.
+#[gpui::test]
+fn only_folders_where_the_search_looks_are_offered(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_folder_tree());
+    view.update(cx, |v, _| v.state.set_search_place(crate::state::SearchPlace::Folder));
+    cx.simulate_keystrokes("ctrl-e");
+    cx.simulate_input("deleted jo");
+    search_settles(cx);
+    assert!(cx.debug_bounds("search-suggestions").is_none(), "Jobs is not in the open INBOX");
+}

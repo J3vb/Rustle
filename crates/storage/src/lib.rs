@@ -733,7 +733,7 @@ impl Store {
             conds.push("((m.flags >> 8) & ?) = ?");
             args.extend([i64::from(q.tags).into(), i64::from(q.tags).into()]);
         }
-        let folders_sql = search::folders_condition(&q.folders, &mut args);
+        let folders_sql = self.folders_condition(&q.folders, &mut args)?;
         conds.extend(folders_sql.as_deref());
         let scope_sql = search::scope_condition(scope, &mut args);
         conds.extend(scope_sql.as_deref());

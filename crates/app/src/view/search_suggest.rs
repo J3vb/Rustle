@@ -101,13 +101,20 @@ impl MailView {
         p.suggest_open && !p.suggestions.is_empty() && self.screen == super::Screen::Mail && !self.search_panel_shown()
     }
 
-    /// The folders a word can be matched against, with their account's short name.
+    /// The folders a word can be matched against, with their account's short name:
+    /// only those where the search looks ("Look in"), or `in:` would find nothing.
     pub(super) fn folder_names(&self) -> Vec<(String, Option<String>)> {
+        let scope = self.state.search_scope();
         self.state
             .accounts
             .iter()
             .flat_map(|t| t.folders.iter())
             .filter(|f| f.selectable)
+            .filter(|f| match &scope {
+                rustle_storage::SearchScope::All => true,
+                rustle_storage::SearchScope::Account(a) => f.account_id == *a,
+                rustle_storage::SearchScope::Folders(ids) => ids.contains(&f.id),
+            })
             .map(|f| (f.display_name(), self.state.account_label(f.id)))
             .collect()
     }
@@ -119,6 +126,12 @@ impl MailView {
         self.search_panel.pick = None;
         self.search_panel.suggest_open = true;
         cx.notify();
+    }
+
+    /// Close the list, and keep the one on its way for the text typed so far from showing.
+    pub(super) fn quiet_suggestions(&mut self, cx: &mut Context<Self>) {
+        self.search_panel.quiet_round = self.search_round;
+        self.close_suggestions(cx);
     }
 
     pub(super) fn close_suggestions(&mut self, cx: &mut Context<Self>) {

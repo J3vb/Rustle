@@ -29,6 +29,9 @@ pub(super) struct SearchPanel {
     pub(super) suggestions: Vec<super::search_suggest::Suggestion>,
     pub(super) pick: Option<usize>,
     pub(super) suggest_open: bool,
+    /// The search round whose suggestions must not show: the keyboard left the box
+    /// (a click on a mail) before they came.
+    pub(super) quiet_round: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,7 +194,7 @@ impl MailView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.close_search_panel(cx);
-                    this.close_suggestions(cx);
+                    this.quiet_suggestions(cx);
                 }),
             )
     }

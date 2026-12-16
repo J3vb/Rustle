@@ -16,7 +16,7 @@ impl MailView {
     pub(super) fn clear_search(&mut self, _: &ClearSearch, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |input, cx| input.set_text("", cx));
         self.close_search_panel(cx);
-        self.close_suggestions(cx);
+        self.quiet_suggestions(cx);
         window.focus(&self.focus, cx);
     }
 
@@ -34,6 +34,8 @@ impl MailView {
             self.search_panel.open = false;
         }
         let typed = super::search_suggest::typed_word(&query);
+        // The word changed: a pick from the old list must not be used by Enter.
+        self.search_panel.pick = None;
         if typed.is_none() {
             self.search_panel.suggestions.clear();
             self.close_suggestions(cx);
@@ -73,7 +75,9 @@ impl MailView {
                     Vec::new()
                 });
                 view.state.show_search(&wanted, found);
-                if let (Some((key, needle)), Some(people)) = (typed, people) {
+                if let (Some((key, needle)), Some(people)) = (typed, people)
+                    && view.search_panel.quiet_round != round
+                {
                     let list = super::search_suggest::suggestions(key, &needle, people, view.folder_names());
                     view.show_suggestions(list, cx);
                 }
@@ -95,7 +99,7 @@ impl MailView {
         if self.use_picked_suggestion(cx) {
             return;
         }
-        self.close_suggestions(cx);
+        self.quiet_suggestions(cx);
         self.search_now(cx);
         self.close_search_panel(cx);
         self.remember_search(cx);
