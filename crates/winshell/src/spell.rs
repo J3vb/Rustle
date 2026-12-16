@@ -1,5 +1,7 @@
 //! Spell check with Windows' own spell checker (`ISpellChecker`), the one Word and Edge
 //! use, with the user's own dictionary. Only text goes in; nothing leaves the PC.
+//! The checker lives on a thread of its own (see `worker`): the window's thread only
+//! waits for answers.
 
 use std::ops::Range;
 
@@ -11,7 +13,7 @@ pub const MAX_SUGGESTIONS: usize = 6;
 
 pub struct Checker {
     #[cfg(windows)]
-    inner: windows::Win32::Globalization::ISpellChecker,
+    inner: crate::worker::Worker<windows::Win32::Globalization::ISpellChecker>,
     language: String,
 }
 
@@ -21,7 +23,16 @@ impl Checker {
     pub fn new(language: &str) -> Option<Self> {
         #[cfg(windows)]
         {
-            windows_impl::checker(language)
+            let wanted = language.to_string();
+            let (found, found_language) = std::sync::mpsc::sync_channel(1);
+            let inner = crate::worker::Worker::start("spell-check", move || {
+                let (checker, language) = windows_impl::checker(&wanted)?;
+                let _ = found.send(language);
+                Some(checker)
+            })?;
+            // Sent before the worker said it was ready.
+            let language = found_language.try_recv().ok()?;
+            Some(Self { inner, language })
         }
         #[cfg(not(windows))]
         {
@@ -38,7 +49,8 @@ impl Checker {
     pub fn check(&self, text: &str) -> Vec<Range<usize>> {
         #[cfg(windows)]
         {
-            let units = windows_impl::check(&self.inner, text);
+            let owned = text.to_string();
+            let units = self.inner.ask(move |checker| windows_impl::check(checker, &owned)).unwrap_or_default();
             utf16_ranges_to_bytes(text, &units)
         }
         #[cfg(not(windows))]
@@ -52,7 +64,8 @@ impl Checker {
     pub fn suggest(&self, word: &str) -> Vec<String> {
         #[cfg(windows)]
         {
-            windows_impl::suggest(&self.inner, word)
+            let word = word.to_string();
+            self.inner.ask(move |checker| windows_impl::suggest(checker, &word)).unwrap_or_default()
         }
         #[cfg(not(windows))]
         {
@@ -64,7 +77,10 @@ impl Checker {
     /// Put the word in the user's own dictionary (shared with other Windows programs).
     pub fn add(&self, word: &str) {
         #[cfg(windows)]
-        windows_impl::add(&self.inner, word);
+        {
+            let word = word.to_string();
+            self.inner.tell(move |checker| windows_impl::add(checker, &word));
+        }
         #[cfg(not(windows))]
         let _ = word;
     }
@@ -74,7 +90,7 @@ impl Checker {
 pub fn languages() -> Vec<String> {
     #[cfg(windows)]
     {
-        windows_impl::languages()
+        crate::worker::once("spell-languages", windows_impl::languages).unwrap_or_default()
     }
     #[cfg(not(windows))]
     Vec::new()
@@ -145,7 +161,7 @@ mod windows_impl {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IEnumString};
     use windows::core::{HSTRING, PWSTR};
 
-    use super::{Checker, MAX_SUGGESTIONS};
+    use super::MAX_SUGGESTIONS;
 
     fn factory() -> Option<ISpellCheckerFactory> {
         crate::com::ensure();
@@ -194,7 +210,8 @@ mod windows_impl {
         out
     }
 
-    pub fn checker(language: &str) -> Option<Checker> {
+    /// The checker and the language it checks (Windows' own when `language` is empty).
+    pub fn checker(language: &str) -> Option<(ISpellChecker, String)> {
         let factory = factory()?;
         let language = if language.is_empty() { windows_language() } else { language.to_string() };
         let tag = HSTRING::from(language.as_str());
@@ -205,7 +222,7 @@ mod windows_impl {
         }
         // SAFETY: as above.
         match unsafe { factory.CreateSpellChecker(&tag) } {
-            Ok(inner) => Some(Checker { inner, language }),
+            Ok(checker) => Some((checker, language)),
             Err(e) => {
                 tracing::warn!(error = %e, "could not start the spell checker");
                 None

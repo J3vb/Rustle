@@ -54,6 +54,12 @@ pub fn use_language(setting: &str) {
     CURRENT.with(|c| *c.borrow_mut() = Some((setting.to_string(), checker)));
 }
 
+/// Let go of the spell checker, at the end: it is let go on its own thread, not at the
+/// very end of the program, where letting go of it can hang it.
+pub fn let_go() {
+    CURRENT.with(|c| c.borrow_mut().take());
+}
+
 /// The checker for a new mail, if spell check is on and there is one.
 pub fn current() -> Option<Rc<dyn SpellCheck>> {
     CURRENT.with(|c| c.borrow().as_ref().and_then(|(_, checker)| checker.clone()))

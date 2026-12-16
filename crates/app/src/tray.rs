@@ -49,6 +49,14 @@ pub fn start(view: &Entity<MailView>, show: fn(&mut App), cx: &mut App) {
     .detach();
 }
 
+/// Take the icon out of the tray, at the end, while Windows still answers. Left to the
+/// very end of the program, this can hang it.
+pub fn remove() {
+    if TRAY.with(|t| t.borrow_mut().take()).is_some() {
+        tracing::debug!("tray icon removed");
+    }
+}
+
 /// Hide the window to the tray. False when it can't be hidden (then it should close).
 /// `tell`: say once that Rustle keeps running (not for a start by Windows at sign-in).
 pub fn hide(window: &Window, tell: bool, cx: &mut App) -> bool {

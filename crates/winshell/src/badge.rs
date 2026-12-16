@@ -80,8 +80,10 @@ pub fn pixels(unread: u32) -> Option<Vec<u8>> {
 
 /// Shows the unread count on one window's taskbar button.
 pub struct Badge {
+    /// On a thread of its own (see `worker`): the taskbar is Explorer's, and the window's
+    /// thread must not wait for it inside a COM call.
     #[cfg(windows)]
-    inner: windows_impl::Overlay,
+    inner: crate::worker::Worker<windows_impl::Overlay>,
     shown: Option<u32>,
     /// The last count asked for, also when showing it failed.
     wanted: Option<u32>,
@@ -93,7 +95,8 @@ impl Badge {
         #[cfg(windows)]
         {
             let RawWindowHandle::Win32(handle) = window else { return None };
-            let inner = windows_impl::Overlay::new(handle.hwnd.get())?;
+            let hwnd = handle.hwnd.get();
+            let inner = crate::worker::Worker::start("taskbar-count", move || windows_impl::Overlay::new(hwnd))?;
             Some(Self { inner, shown: None, wanted: None })
         }
         #[cfg(not(windows))]
@@ -123,7 +126,7 @@ impl Badge {
 
     #[cfg(windows)]
     fn apply(&self, unread: u32) -> bool {
-        self.inner.set(unread)
+        self.inner.ask(move |overlay| overlay.set(unread)).unwrap_or(false)
     }
 
     #[cfg(not(windows))]
@@ -149,7 +152,7 @@ mod windows_impl {
 
     impl Overlay {
         pub fn new(hwnd: isize) -> Option<Self> {
-            // SAFETY: a plain COM object request; the thread uses COM already (GPUI starts it).
+            // SAFETY: a plain COM object request; the worker's thread has COM (`com::ensure`).
             let list: ITaskbarList3 = match unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) } {
                 Ok(list) => list,
                 Err(e) => {

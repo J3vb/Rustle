@@ -176,8 +176,15 @@ fn main() -> Result<()> {
             cx.activate(true);
         }
     });
+    tracing::info!("windows closed; Rustle is stopping");
+    // Windows' parts go now, while Windows still answers: at the very end of the program
+    // letting go of them can hang it (the process then never ends).
+    tray::remove();
+    spellcheck::let_go();
+    view::let_go_of_voice();
     // An engine stopped by a lock may still be finishing a send: let it.
     link::wait_for_stopping_engines();
+    tracing::info!("Rustle stopped");
     drop(telemetry);
     Ok(())
 }

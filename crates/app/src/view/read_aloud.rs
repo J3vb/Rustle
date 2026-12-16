@@ -27,6 +27,12 @@ pub fn stop_reading() {
     }
 }
 
+/// Let go of the voice, at the end (see `spellcheck::let_go`).
+pub fn let_go_of_voice() {
+    READING.set(None);
+    VOICE.with(|v| v.borrow_mut().take());
+}
+
 impl MailView {
     /// The Read aloud / Stop reading button for the open mail, once its text is there.
     pub(super) fn read_aloud_button(&self) -> Option<Button> {

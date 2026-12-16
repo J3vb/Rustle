@@ -10,3 +10,5 @@ pub mod single;
 pub mod speech;
 pub mod spell;
 pub mod tray;
+#[cfg(any(windows, test))]
+mod worker;

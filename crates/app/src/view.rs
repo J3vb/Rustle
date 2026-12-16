@@ -117,7 +117,7 @@ use screens::screen_tab;
 
 pub use away::Locked;
 use message_row::{message_row, one_line, shown_subject};
-pub use read_aloud::stop_reading;
+pub use read_aloud::{let_go_of_voice, stop_reading};
 pub use taskbar::show_unread_on_taskbar;
 pub use web::WebMaker;
 

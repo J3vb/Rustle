@@ -4,9 +4,11 @@
 /// True where [`Voice::new`] can work.
 pub const AVAILABLE: bool = cfg!(windows);
 
+/// The voice lives on a thread of its own (see `worker`): the window's thread only
+/// waits for answers.
 pub struct Voice {
     #[cfg(windows)]
-    voice: windows::Win32::Media::Speech::ISpVoice,
+    voice: crate::worker::Worker<windows::Win32::Media::Speech::ISpVoice>,
 }
 
 #[cfg_attr(windows, expect(unsafe_code, reason = "SAPI calls into Windows; each block says why it is safe"))]
@@ -17,15 +19,17 @@ impl Voice {
         {
             use windows::Win32::Media::Speech::{ISpVoice, SpVoice};
             use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
-            crate::com::ensure();
-            // SAFETY: makes a fresh COM object; this thread has COM (`com::ensure`).
-            match unsafe { CoCreateInstance::<_, ISpVoice>(&SpVoice, None, CLSCTX_ALL) } {
-                Ok(voice) => Some(Self { voice }),
-                Err(e) => {
-                    tracing::warn!(error = %e, "Windows has no voice to read aloud");
-                    None
+            let voice = crate::worker::Worker::start("read-aloud", || {
+                // SAFETY: makes a fresh COM object; the worker's thread has COM (`com::ensure`).
+                match unsafe { CoCreateInstance::<_, ISpVoice>(&SpVoice, None, CLSCTX_ALL) } {
+                    Ok(voice) => Some(voice),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Windows has no voice to read aloud");
+                        None
+                    }
                 }
-            }
+            })?;
+            Some(Self { voice })
         }
         #[cfg(not(windows))]
         None
@@ -36,11 +40,15 @@ impl Voice {
         #[cfg(windows)]
         {
             use windows::Win32::Media::Speech::{SPF_ASYNC, SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK};
-            let text = windows::core::HSTRING::from(text);
+            let text = text.to_string();
             let flags = (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0 | SPF_IS_NOT_XML.0) as u32;
-            // SAFETY: `text` is a valid wide string for the call; SAPI copies it before it returns,
-            // also with SPF_ASYNC.
-            unsafe { self.voice.Speak(&text, flags, None) }.map_err(|e| e.to_string())
+            let started = self.voice.ask(move |voice| {
+                let text = windows::core::HSTRING::from(text);
+                // SAFETY: `text` is a valid wide string for the call; SAPI copies it before it
+                // returns, also with SPF_ASYNC.
+                unsafe { voice.Speak(&text, flags, None) }.map(|_| ()).map_err(|e| e.to_string())
+            });
+            started.unwrap_or_else(|| Err("the voice did not answer".into()))
         }
         #[cfg(not(windows))]
         {
@@ -54,8 +62,10 @@ impl Voice {
         {
             use windows::Win32::Media::Speech::{SPF_ASYNC, SPF_PURGEBEFORESPEAK};
             let flags = (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0) as u32;
-            // SAFETY: a null text with SPF_PURGEBEFORESPEAK is SAPI's documented way to stop.
-            let _ = unsafe { self.voice.Speak(windows::core::PCWSTR::null(), flags, None) };
+            self.voice.tell(move |voice| {
+                // SAFETY: a null text with SPF_PURGEBEFORESPEAK is SAPI's documented way to stop.
+                let _ = unsafe { voice.Speak(windows::core::PCWSTR::null(), flags, None) };
+            });
         }
     }
 
@@ -64,11 +74,14 @@ impl Voice {
         #[cfg(windows)]
         {
             use windows::Win32::Media::Speech::{SPRS_DONE, SPVOICESTATUS};
-            let mut status = SPVOICESTATUS::default();
-            // SAFETY: `status` lives on the stack for the call; a null bookmark pointer is allowed.
-            let ok = unsafe { self.voice.GetStatus(&mut status, std::ptr::null_mut()) }.is_ok();
-            // "Not done" counts: the first time, the voice takes a moment before it speaks.
-            ok && status.dwRunningState & SPRS_DONE.0 as u32 == 0
+            let speaking = self.voice.ask(|voice| {
+                let mut status = SPVOICESTATUS::default();
+                // SAFETY: `status` lives on the stack for the call; a null bookmark pointer is allowed.
+                let ok = unsafe { voice.GetStatus(&mut status, std::ptr::null_mut()) }.is_ok();
+                // "Not done" counts: the first time, the voice takes a moment before it speaks.
+                ok && status.dwRunningState & SPRS_DONE.0 as u32 == 0
+            });
+            speaking.unwrap_or(false)
         }
         #[cfg(not(windows))]
         false
