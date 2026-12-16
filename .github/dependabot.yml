@@ -10,6 +10,10 @@ updates:
     groups:
       minor-and-patch:
         update-types: ["minor", "patch"]
+    ignore:
+      # The icon test must read icons with the same usvg that GPUI draws
+      # them with. Move it only together with GPUI's resvg version.
+      - dependency-name: usvg
   - package-ecosystem: github-actions
     directory: /
     schedule:
