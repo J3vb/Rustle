@@ -68,6 +68,7 @@ use pdf_preview::PdfView;
 #[cfg(test)]
 use pdf_preview::{PDF_PAGE_W, PDF_THUMB_W, PdfShown};
 mod picture_check;
+mod print;
 mod quick_filter;
 mod read_aloud;
 mod reader;

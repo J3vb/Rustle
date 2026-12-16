@@ -186,6 +186,11 @@ impl WebPane for SystemPane {
             }
         }
     }
+
+    fn print(&mut self) -> Result<(), String> {
+        // Runs from the app (ExecuteScript), not from the page: page scripts stay off.
+        self.view.print().map_err(|e| e.to_string())
+    }
 }
 
 /// The real WebView2, in a real window. It needs the WebView2 runtime and a desktop to

@@ -146,6 +146,8 @@ pub trait WebPane {
     fn hide(&mut self);
     /// 1.0 is the page's own size.
     fn set_zoom(&mut self, factor: f64);
+    /// Open the print window for the page that is shown (the page's own scripts stay off).
+    fn print(&mut self) -> Result<(), String>;
 }
 
 /// Let Windows load DLLs only from System32, never from the folder rustle.exe runs
