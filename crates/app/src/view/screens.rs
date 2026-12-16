@@ -41,6 +41,7 @@ impl MailView {
         }
         self.screen = screen;
         self.move_menu = false;
+        self.search_panel.open = false;
         self.pending_focus = Some(self.screen_focus(cx));
         cx.notify();
     }

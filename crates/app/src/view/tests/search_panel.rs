@@ -31,7 +31,10 @@ fn the_panel_opens_with_the_box_and_steps_aside_for_results(cx: &mut TestAppCont
         cx.simulate_keystrokes("backspace");
     }
     search_settles(cx);
-    assert!(cx.debug_bounds("search-panel").is_some(), "empty again: back");
+    assert!(cx.debug_bounds("search-panel").is_none(), "empty again: it does not come back by itself");
+    cx.simulate_keystrokes("ctrl-e");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("search-panel").is_some());
 
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
@@ -42,6 +45,27 @@ fn the_panel_opens_with_the_box_and_steps_aside_for_results(cx: &mut TestAppCont
     click(cx, "search-backdrop");
     assert!(cx.debug_bounds("search-panel").is_none(), "a click elsewhere closes it");
     assert_eq!(view.read_with(cx, |v, _| v.state.search.clone()), None);
+}
+
+/// Review: after a search, a folder click empties the box; the panel and its backdrop
+/// came back over the folder, and the mail's page hid.
+#[gpui::test]
+fn a_folder_click_after_a_search_does_not_bring_the_panel_back(cx: &mut TestAppContext) {
+    let (_view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-e");
+    cx.simulate_input("Subject 2");
+    search_settles(cx);
+    click(cx, "message-0");
+    click(cx, "folder-INBOX");
+    search_settles(cx);
+    assert!(cx.debug_bounds("search-panel").is_none());
+    assert!(cx.debug_bounds("search-backdrop").is_none());
+    // Nor does coming back to the mail screen.
+    cx.simulate_keystrokes("ctrl-e");
+    cx.run_until_parked();
+    click(cx, "screen-calendar");
+    click(cx, "screen-mail");
+    assert!(cx.debug_bounds("search-panel").is_none());
 }
 
 /// "Look in": the same search in all accounts, this account, this folder.
@@ -129,6 +153,8 @@ fn recent_searches_come_back_in_the_panel(cx: &mut TestAppContext) {
 
     cx.simulate_keystrokes("ctrl-e backspace");
     search_settles(cx);
+    cx.simulate_keystrokes("ctrl-e");
+    cx.run_until_parked();
     assert!(cx.debug_bounds("search-recent-0").is_some());
     click(cx, "search-recent-0");
     search_settles(cx);
@@ -137,6 +163,8 @@ fn recent_searches_come_back_in_the_panel(cx: &mut TestAppContext) {
 
     cx.simulate_keystrokes("ctrl-e backspace");
     search_settles(cx);
+    cx.simulate_keystrokes("ctrl-e");
+    cx.run_until_parked();
     click(cx, "search-recent-forget-0");
     assert!(cx.debug_bounds("search-recent-0").is_none());
     assert!(view.read_with(cx, |v, _| v.state.store().recent_searches().unwrap().is_empty()));

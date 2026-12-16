@@ -27,6 +27,11 @@ impl MailView {
         let round = self.search_round;
         let wanted = query.trim().to_string();
         self.search_panel.empty = wanted.is_empty();
+        if !wanted.is_empty() {
+            // Text in the box: the panel is done. Emptying the box later (a folder click
+            // ends a search) must not bring it back by itself.
+            self.search_panel.open = false;
+        }
         if wanted.is_empty() {
             // Back to the folder: nothing to wait for.
             self.state.set_search("");
