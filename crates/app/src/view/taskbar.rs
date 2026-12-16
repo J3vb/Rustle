@@ -15,6 +15,11 @@ impl MailView {
     pub fn inbox_unread(&self) -> u32 {
         self.state.total_unread()
     }
+
+    /// Closing the main window keeps Rustle running in the tray.
+    pub fn close_to_tray(&self) -> bool {
+        self.settings.close_to_tray
+    }
 }
 
 /// Keep the taskbar button's count in step with the main window. Nothing happens where

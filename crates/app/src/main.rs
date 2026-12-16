@@ -47,6 +47,7 @@ mod state;
 mod tasks_view;
 mod textarea;
 mod theme;
+mod tray;
 mod view;
 mod web_calendar_form;
 mod window_place;
@@ -86,7 +87,7 @@ thread_local! {
 fn show_front_window(cx: &mut App) {
     cx.activate(true);
     if let Some(handle) = FRONT.get() {
-        let _ = handle.update(cx, |_, window, _| window.activate_window());
+        let _ = handle.update(cx, |_, window, _| tray::bring_back(window));
     }
 }
 
@@ -368,7 +369,8 @@ fn open_main(
             view.remember_window_place(window, cx);
             view
         });
-        if start_hidden() {
+        tray::start(&view, show_front_window, cx);
+        if start_hidden() && !tray::hide(window, false, cx) {
             window.minimize_window();
         }
         window.focus(&view.read(cx).focus_handle_clone(), cx);
@@ -378,7 +380,12 @@ fn open_main(
         view::show_unread_on_taskbar(window, &view, cx);
         // The windows that show one mail close together with the main window.
         let main = view.downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
+            let to_tray = main.upgrade().is_some_and(|view| view.read(cx).close_to_tray());
+            if to_tray && tray::hide(window, true, cx) {
+                let _ = main.update(cx, |view, _| view.save_before_closing());
+                return false;
+            }
             // Not while a web view is being made: then the window closes right after.
             main.update(cx, |view, cx| {
                 view.save_before_closing();

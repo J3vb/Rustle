@@ -134,7 +134,7 @@ pub fn open_on_click(window: &Window, view: &Entity<MailView>, cx: &mut App) {
         let view = view.clone();
         let result = handle.update(cx, |_, window, cx| {
             if to_front {
-                window.activate_window();
+                crate::tray::bring_back(window);
             }
             if let Some(view) = view.upgrade() {
                 view.update(cx, |v, cx| v.open_from_notice(&response.tag, action.as_deref(), window, cx));

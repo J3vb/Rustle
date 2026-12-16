@@ -191,6 +191,8 @@ pub struct Settings {
     pub appearance: Appearance,
     /// Show the original look of a mail in dark colours, like the rest of the window.
     pub dark_mail: bool,
+    /// Closing the main window keeps Rustle running in the tray (Windows).
+    pub close_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -215,6 +217,7 @@ impl Default for Settings {
             notice_details: NoticeDetails::default(),
             appearance: Appearance::default(),
             dark_mail: false,
+            close_to_tray: true,
         }
     }
 }
@@ -363,6 +366,7 @@ mod tests {
             notice_details: NoticeDetails::Show,
             appearance: Appearance::FollowWindows,
             dark_mail: true,
+            close_to_tray: false,
         };
         file.save(&s);
         assert_eq!(file.load(), s);
