@@ -68,6 +68,10 @@ Tags are kept on the mail server, so they are the same on every PC. On Gmail a t
 
 The bar above the mail list narrows the open folder. **Unread**, **Flagged**, **Attachment** and **Contacts** (mail from people in your address book) can be combined. Type words in the box (Ctrl+Shift+K jumps there) to keep mail whose subject or sender has all of them. The filter stays when you open another folder; **Clear** takes it away. **Sort** puts the list in order of Date, From, Subject or Size; click the same one again to turn the order around. Rustle remembers the order. Conversations are grouped only in the normal view (newest first, no filter).
 
+## Saved searches
+
+Type a search you use often (for example `from:bank has:attachment`), then click **Save search** beside the search box. It shows under **Saved searches** in the folder list; one click runs it again. The × removes it. Saved searches are kept in the encrypted store on this PC.
+
 ## The buttons above a mail
 
 Above an open mail sits one row of buttons, each with an icon, in three groups: answer (**Reply**, **Reply all**, **Forward**), mark (**Mark read**, **Flag**, **Copy text**) and file (**Archive**, **Spam**, **Move to…**, **Delete**). The row always stays on one line. When the reading pane gets narrow the words go and the icons stay, first in the mark group, then in the file group, then in the answer group. In a very narrow pane only Reply, Reply all, Forward and Delete stay, and **⋯** (More) opens a menu with all the rest. Hold the mouse over a button to see its name and its key. The flag is orange on a flagged mail. With several mails selected the row has the buttons that work on all of them.
