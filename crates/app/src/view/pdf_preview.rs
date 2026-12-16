@@ -11,7 +11,7 @@ pub(super) const PDF_THUMB_W: f32 = 120.;
 
 pub(super) enum PdfView {
     /// Being checked and drawn. Dropping it (the mail closed) stops the helper.
-    Loading(#[allow(dead_code, reason = "held only so that dropping it stops the helper")] crate::pdf::worker::Cancel),
+    Loading(crate::pdf::worker::Cancel),
     Ready {
         pages: Vec<PdfShown>,
         total: usize,

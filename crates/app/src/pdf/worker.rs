@@ -21,7 +21,7 @@ pub const WORKER_ARG: &str = "--pdf-worker";
 /// How long one PDF may take before its helper is stopped.
 pub const TIME_LIMIT: Duration = Duration::from_secs(20);
 /// Most memory a helper may use (Windows enforces it).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(windows), expect(dead_code, reason = "only Windows enforces it"))]
 pub const MEMORY_LIMIT: usize = 1024 * 1_048_576;
 /// Most bytes a helper may send back: every page at the pixel cap as 4 bytes a
 /// pixel (a PNG that does not compress at all), plus room for the headers.
@@ -310,7 +310,8 @@ impl Drop for Cancel {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
 
@@ -403,7 +404,8 @@ mod tests {
 }
 
 /// The same checks with Windows programs, through the job-object start.
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 mod windows_tests {
     use super::*;
     use std::process::{Command, Stdio};

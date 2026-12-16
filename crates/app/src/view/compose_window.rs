@@ -64,7 +64,8 @@ impl MailView {
                 let other_busy = sending_now(cx)
                     || self
                         .compose
-                        .iter()
+                        .as_deref()
+                        .into_iter()
                         .chain(self.popped.iter().map(|p| &p.compose))
                         .any(|c| c != from && c.read(cx).busy);
                 if other_busy {
@@ -99,7 +100,7 @@ impl MailView {
     }
 
     pub(super) fn close_compose_of(&mut self, compose: &Entity<ComposeView>, cx: &mut Context<Self>) {
-        if self.compose.as_ref() == Some(compose) {
+        if self.compose.as_deref() == Some(compose) {
             self.close_compose(cx);
         } else {
             self.close_popped(compose, cx);
@@ -108,8 +109,7 @@ impl MailView {
 
     /// Move the message being written to a window of its own.
     pub(super) fn pop_out_compose(&mut self, cx: &mut Context<Self>) {
-        let Some(compose) = self.compose.take() else { return };
-        self._compose_sub = None;
+        let Some(compose) = self.compose.take().map(Open::into_view) else { return };
         self.pending_focus = Some(self.focus.clone());
         compose.update(cx, |c, cx| c.set_popped(cx));
         let sub =

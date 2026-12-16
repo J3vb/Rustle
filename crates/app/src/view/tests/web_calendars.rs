@@ -21,7 +21,7 @@ fn a_web_calendar_link_is_checked_then_sent_and_the_dialog_closes_when_added(cx:
     let (view, rec, cx) = calendar_screen(cx, store);
     let open = center(cx, "calendar-subscribe");
     cx.simulate_click(open, Modifiers::none());
-    let form = view.read_with(cx, |v, _| v.web_form.clone()).expect("dialog open");
+    let form = view.read_with(cx, |v, _| v.web_form.as_deref().cloned()).expect("dialog open");
 
     form.update(cx, |f, cx| f.set_link("http://holidays.example.org/be.ics", cx));
     let subscribe = center(cx, "webcal-subscribe");

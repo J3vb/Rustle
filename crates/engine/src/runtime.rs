@@ -2,7 +2,7 @@
 //! thread never blocks on the network.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -28,8 +28,10 @@ mod calendars;
 #[path = "runtime/closing.rs"]
 mod closing;
 
-// A command is sent once over a channel; the size of the biggest one (Send) costs nothing.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a command is sent once over a channel; the size of the biggest one (Send) costs nothing"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     SyncAll,
@@ -479,7 +481,7 @@ pub struct Engine {
     relocating: Arc<tokio::sync::RwLock<()>>,
     /// The engine is closing: the outbox starts nothing new.
     pub(crate) stopping: std::sync::atomic::AtomicBool,
-    /// When each Outlook account's calendars were last read in full, see [`outlook_calendar_due`].
+    /// When each Outlook account's calendars were last read in full, see [`calendars::outlook_calendar_due`].
     outlook_calendar_at: Mutex<HashMap<AccountId, std::time::Instant>>,
     /// One inbox watch per account, see [`crate::watch`].
     watchers: Mutex<HashMap<AccountId, tokio::task::JoinHandle<()>>>,
@@ -540,6 +542,7 @@ impl Engine {
         EngineHandle { commands: cmd_tx, events: ev_rx, thread: Some(thread) }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one match over every command; each arm is short")]
     async fn run(self: Arc<Self>, commands: Receiver<Command>) {
         info!(interval = ?self.cfg.sync_interval, "engine started");
         let indexing = self.start_indexing();
@@ -593,7 +596,7 @@ impl Engine {
                 },
                 Command::SyncAccount(id) => {
                     // Asked for by the user: Outlook calendars are read too, however recent.
-                    self.outlook_calendar_at.lock().unwrap().remove(&id);
+                    self.outlook_calendar_at.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
                     self.clone().spawn_sync(id)
                 }
                 Command::SetSyncInterval(every) => {
@@ -914,7 +917,7 @@ impl Engine {
         }
         // A folder that already waits for its look will show this change too.
         let folders: Vec<FolderId> = {
-            let mut waiting = self.refresh_waiting.lock().unwrap();
+            let mut waiting = self.refresh_waiting.lock().unwrap_or_else(PoisonError::into_inner);
             folders.into_iter().filter(|f| waiting.insert((account, *f))).collect()
         };
         if folders.is_empty() {
@@ -924,11 +927,12 @@ impl Engine {
             if !first_try {
                 tokio::time::sleep(REFRESH_AGAIN_AFTER).await;
             }
-            let turn = self.refresh_turn.lock().unwrap().entry(account).or_default().clone();
+            let turn =
+                self.refresh_turn.lock().unwrap_or_else(PoisonError::into_inner).entry(account).or_default().clone();
             let turn = turn.lock().await;
             // From here on a new change to these folders needs a look of its own.
             {
-                let mut waiting = self.refresh_waiting.lock().unwrap();
+                let mut waiting = self.refresh_waiting.lock().unwrap_or_else(PoisonError::into_inner);
                 for folder in &folders {
                     waiting.remove(&(account, *folder));
                 }
@@ -964,7 +968,7 @@ impl Engine {
     /// Start the account's inbox watch unless one is running.
     fn ensure_watching(&self, account: AccountId) {
         let Some(options) = self.cfg.watch.clone() else { return };
-        let mut watchers = self.watchers.lock().unwrap();
+        let mut watchers = self.watchers.lock().unwrap_or_else(PoisonError::into_inner);
         // Closing: no new watch. Checked under the lock: closing sets the flag before it empties this list.
         if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             return;
@@ -985,7 +989,7 @@ impl Engine {
     }
 
     fn stop_watching(&self, account: AccountId) {
-        if let Some(watch) = self.watchers.lock().unwrap().remove(&account) {
+        if let Some(watch) = self.watchers.lock().unwrap_or_else(PoisonError::into_inner).remove(&account) {
             watch.abort();
             debug!(%account, "inbox watch ended");
         }
@@ -1013,7 +1017,7 @@ impl Engine {
     /// last sign-in (after a new sign-in or removal).
     async fn forget_connections(&self, account: AccountId) {
         self.pool.forget(account).await;
-        self.outlook_calendar_at.lock().unwrap().remove(&account);
+        self.outlook_calendar_at.lock().unwrap_or_else(PoisonError::into_inner).remove(&account);
     }
 
     pub(crate) fn spawn_sync(self: Arc<Self>, account: AccountId) {
@@ -1022,7 +1026,7 @@ impl Engine {
             debug!(%account, "closing; no new sync");
             return;
         }
-        if !self.running.lock().unwrap().insert(account) {
+        if !self.running.lock().unwrap_or_else(PoisonError::into_inner).insert(account) {
             debug!(%account, "sync already running, skipped");
             return;
         }
@@ -1030,7 +1034,7 @@ impl Engine {
             // Frees the account's slot however this task ends, so one bad sync
             // can never block all later syncs of the account.
             let slot = SyncSlot { running: &self.running, account };
-            self.sync_again.lock().unwrap().remove(&account);
+            self.sync_again.lock().unwrap_or_else(PoisonError::into_inner).remove(&account);
             let _ = self.events.send(Event::SyncStarted { account }).await;
             let crashed = std::panic::AssertUnwindSafe(self.sync_once(account)).catch_unwind().await.is_err();
             // Free the slot before telling anyone, so "try again" right after the report is not skipped.
@@ -1041,7 +1045,7 @@ impl Engine {
                 let _ = self.events.send(Event::SyncFailed { account, error, needs_sign_in: false }).await;
             }
             // After this sync's last word, so the screen never sees the next one end first.
-            if self.sync_again.lock().unwrap().contains(&account) {
+            if self.sync_again.lock().unwrap_or_else(PoisonError::into_inner).contains(&account) {
                 self.clone().spawn_sync(account);
             }
         });
@@ -1095,11 +1099,14 @@ impl Engine {
                 .store
                 .get_account(account)
                 .is_ok_and(|a| a.config.provider == rustle_domain::Provider::Microsoft);
-            let last = self.outlook_calendar_at.lock().unwrap().get(&account).copied();
-            if outlook_calendar_due(outlook, last, std::time::Instant::now()) {
+            let last = self.outlook_calendar_at.lock().unwrap_or_else(PoisonError::into_inner).get(&account).copied();
+            if calendars::outlook_calendar_due(outlook, last, std::time::Instant::now()) {
                 if let Some(ev) = self.sync_calendars(account).await {
                     if outlook && matches!(ev, Event::CalendarSynced { .. }) {
-                        self.outlook_calendar_at.lock().unwrap().insert(account, std::time::Instant::now());
+                        self.outlook_calendar_at
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(account, std::time::Instant::now());
                     }
                     let _ = self.events.send(ev).await;
                 }
@@ -1113,17 +1120,6 @@ impl Engine {
     }
 }
 
-/// Outlook calendars have no cheap "anything changed?" mark, so each look downloads
-/// every event of 545 days. The timed sync does that at most this often; a change
-/// made in Rustle still reads the calendar at once.
-const OUTLOOK_CALENDAR_EVERY: Duration = Duration::from_secs(30 * 60);
-
-/// Should this mail sync also read the account's calendars? CalDAV servers say
-/// cheaply whether anything changed, so they are always asked.
-fn outlook_calendar_due(outlook: bool, last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
-    !outlook || last.is_none_or(|t| now.saturating_duration_since(t) >= OUTLOOK_CALENDAR_EVERY)
-}
-
 /// Marks an account as "sync running" until dropped.
 struct SyncSlot<'a> {
     running: &'a Mutex<HashSet<AccountId>>,
@@ -1133,22 +1129,5 @@ struct SyncSlot<'a> {
 impl Drop for SyncSlot<'_> {
     fn drop(&mut self) {
         self.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.account);
-    }
-}
-
-#[cfg(test)]
-mod calendar_pace_tests {
-    use super::*;
-
-    /// Speed: Outlook calendars were downloaded in full (545 days) every 5 minutes.
-    #[test]
-    fn outlook_calendars_are_read_at_most_every_half_hour() {
-        let start = std::time::Instant::now();
-        let minutes = |m: u64| start + Duration::from_secs(m * 60);
-        assert!(outlook_calendar_due(true, None, start), "the first sync reads them");
-        assert!(!outlook_calendar_due(true, Some(start), minutes(5)));
-        assert!(!outlook_calendar_due(true, Some(start), minutes(29)));
-        assert!(outlook_calendar_due(true, Some(start), minutes(30)));
-        assert!(outlook_calendar_due(false, Some(start), minutes(5)), "CalDAV is cheap to ask");
     }
 }

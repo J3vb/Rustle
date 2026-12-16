@@ -74,7 +74,7 @@ fn line_spacing_widens_message_text_and_the_text_being_written(cx: &mut TestAppC
     // A message being written uses the same spacing, also when it changes while writing.
     cx.simulate_keystrokes("ctrl-n");
     let writing = |view: &gpui::Entity<MailView>, cx: &mut VisualTestContext| {
-        view.read_with(cx, |v, cx| v.compose.as_ref().expect("compose open").read(cx).body_line_px(cx))
+        view.read_with(cx, |v, cx| v.compose.as_deref().expect("compose open").read(cx).body_line_px(cx))
     };
     assert_eq!(writing(&view, cx), 25.);
     view.update(cx, |v, cx| {

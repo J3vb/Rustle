@@ -236,7 +236,7 @@ impl MailView {
     }
 
     pub(super) fn keep_draft(&mut self, cx: &mut Context<Self>) {
-        if let Some(compose) = self.compose.clone() {
+        if let Some(compose) = self.compose.as_deref().cloned() {
             compose.update(cx, |c, cx| {
                 if !c.busy {
                     c.save_draft(cx);

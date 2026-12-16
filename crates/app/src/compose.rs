@@ -14,7 +14,8 @@ use tracing::{debug, warn};
 
 use crate::account_form::button;
 use crate::compose_logic::{
-    ComposeKind, Seed, Typed, complete, mentions_attachment, swap_signature, to_draft, with_signature, worth_suggesting,
+    ComposeKind, Seed, Typed, changed_part, complete, mentions_attachment, swap_signature, to_draft, with_signature,
+    worth_suggesting,
 };
 use crate::input::{Changed, TextInput};
 use crate::rich::Spans;
@@ -720,20 +721,6 @@ impl ComposeView {
     }
 }
 
-/// The part of `old` that differs from `new`, and what stands there in `new`.
-fn changed_part<'a>(old: &str, new: &'a str) -> (std::ops::Range<usize>, &'a str) {
-    let mut front = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
-    while !(old.is_char_boundary(front) && new.is_char_boundary(front)) {
-        front -= 1;
-    }
-    let most = old.len().min(new.len()) - front;
-    let mut back = old.bytes().rev().zip(new.bytes().rev()).take_while(|(a, b)| a == b).count().min(most);
-    while !(old.is_char_boundary(old.len() - back) && new.is_char_boundary(new.len() - back)) {
-        back -= 1;
-    }
-    (front..old.len() - back, &new[front..new.len() - back])
-}
-
 fn row(label: &'static str, field: impl IntoElement) -> impl IntoElement {
     div()
         .flex()
@@ -744,6 +731,7 @@ fn row(label: &'static str, field: impl IntoElement) -> impl IntoElement {
 }
 
 impl Render for ComposeView {
+    #[expect(clippy::too_many_lines, reason = "one GPUI builder; split when it next grows")]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let from = self
             .sender()
@@ -977,24 +965,5 @@ impl Render for ComposeView {
 impl Focusable for ComposeView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::changed_part;
-
-    #[test]
-    fn only_the_part_that_differs_is_replaced() {
-        let old = "Hi\n\n-- \nJeroen\n\n> quote";
-        let new = "Hi\n\n-- \nWork name\n\n> quote";
-        let (range, put) = changed_part(old, new);
-        assert_eq!((&old[range.clone()], put), ("Jeroen", "Work name"));
-        // Nothing in common, one empty, and letters of more than one byte.
-        assert_eq!(changed_part("abc", "xyz"), (0..3, "xyz"));
-        assert_eq!(changed_part("", "new"), (0..0, "new"));
-        assert_eq!(changed_part("aa", "aaa"), (2..2, "a"));
-        let (range, put) = changed_part("één", "eén");
-        assert_eq!((&"één"[range], put), ("é", "e"));
     }
 }

@@ -5,6 +5,8 @@
 //! This walks a message through sync, opening, search, and sending, with every
 //! log level switched on, and then reads every log line.
 
+#![expect(clippy::unwrap_used, reason = "test helpers: a panic is the failure message")]
+
 use std::sync::Arc;
 use std::time::Duration;
 

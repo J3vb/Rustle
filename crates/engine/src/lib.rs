@@ -7,6 +7,7 @@ pub mod actions;
 pub mod backend;
 pub mod calendar;
 pub mod contacts;
+#[expect(clippy::unwrap_used, reason = "test double and offline demo: a panic is the failure message")]
 pub mod fake;
 pub mod images;
 pub mod leaving;

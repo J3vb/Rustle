@@ -6,13 +6,13 @@ use gpui::{Modifiers, TestAppContext};
 use super::*;
 
 fn settings_search(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext, text: &str) {
-    let dialog = view.read_with(cx, |v, _| v.settings_view.clone().expect("settings open"));
+    let dialog = view.read_with(cx, |v, _| v.settings_view.as_deref().cloned().expect("settings open"));
     dialog.update(cx, |d, cx| d.search_for(text, cx));
     cx.run_until_parked();
 }
 
 fn open_tab(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext) -> usize {
-    let dialog = view.read_with(cx, |v, _| v.settings_view.clone().expect("settings open"));
+    let dialog = view.read_with(cx, |v, _| v.settings_view.as_deref().cloned().expect("settings open"));
     dialog.read_with(cx, |d, _| d.tab)
 }
 

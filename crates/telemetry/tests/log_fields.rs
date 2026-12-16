@@ -1,6 +1,8 @@
 //! Test report: log lines had two "message" keys because a field was named `message`,
 //! which clashes with the log text itself. Use `message_id` instead.
 
+#![expect(clippy::unwrap_used, reason = "test helpers: a panic is the failure message")]
+
 use std::path::Path;
 
 fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {

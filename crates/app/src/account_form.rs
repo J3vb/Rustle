@@ -636,6 +636,7 @@ impl AccountForm {
 }
 
 impl Render for AccountForm {
+    #[expect(clippy::too_many_lines, reason = "one GPUI builder; split when it next grows")]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let email = self.email.read(cx).text().to_string();
         let mut body = div().flex().flex_col().flex_1().gap_3().px(px(20.)).py(px(18.)).text_sm();

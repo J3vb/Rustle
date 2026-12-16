@@ -5,6 +5,7 @@
 
 use rustle_release_sign::{SHIPPED_KEY, sign_release};
 
+#[expect(clippy::print_stdout, reason = "the release job shows what was signed")]
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [file, version] = args.as_slice() else {

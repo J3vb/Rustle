@@ -18,7 +18,7 @@ fn client_config() -> Result<Arc<rustls::ClientConfig>, ProtocolError> {
     if let Some(c) = CONFIG.get() {
         return Ok(c.clone());
     }
-    #[allow(deprecated)]
+    #[expect(deprecated, reason = "ring is the provider Rustle builds with; installing it twice is harmless")]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cfg = rustls::ClientConfig::with_platform_verifier().map_err(|e| ProtocolError::Tls(e.to_string()))?;
     Ok(CONFIG.get_or_init(|| Arc::new(cfg)).clone())

@@ -1,5 +1,7 @@
 //! WebView2, through the `wry` crate.
 
+#![expect(unsafe_code, reason = "Win32 and WebView2 calls; each block says why it is safe")]
+
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

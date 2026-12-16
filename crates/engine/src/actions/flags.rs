@@ -2,7 +2,7 @@
 //! order they were asked for, and taken back when the server says no.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rustle_domain::folder_label;
 use rustle_domain::{AccountId, Flags, FolderRole, MessageId, MessageLocation};
@@ -66,7 +66,7 @@ struct OnItsWay {
 
 impl OnItsWay {
     fn all(&self) -> std::sync::MutexGuard<'_, FlagChanges> {
-        self.queue.changes.lock().unwrap()
+        self.queue.changes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The accounts this change is for are known now.
@@ -229,7 +229,7 @@ impl OnItsWay {
 
     /// These mails are done: their change is no longer on its way.
     fn done(&mut self, messages: &[MessageId]) {
-        let mut all = self.queue.changes.lock().unwrap();
+        let mut all = self.queue.changes.lock().unwrap_or_else(PoisonError::into_inner);
         for message in messages {
             if let Some(list) = all.per_mail.get_mut(message) {
                 list.retain(|c| c.number != self.number);
@@ -320,7 +320,7 @@ impl SessionPool {
     /// A new flag change, numbered in the order they were asked for. Its mails are added
     /// one by one ([`OnItsWay::add`]).
     fn flag_change_on_its_way(&self, change: FlagChange) -> OnItsWay {
-        let mut all = self.flags.changes.lock().unwrap();
+        let mut all = self.flags.changes.lock().unwrap_or_else(PoisonError::into_inner);
         all.next += 1;
         let number = all.next;
         // In line from this moment on, so no later change can get ahead of it.
@@ -332,7 +332,7 @@ impl SessionPool {
     /// The server of this account could not be reached or would not let us in: the flag
     /// changes waiting for it now are taken back without trying (after a new sign-in).
     pub(super) fn forget_unreachable(&self, account: AccountId) {
-        let mut all = self.flags.changes.lock().unwrap();
+        let mut all = self.flags.changes.lock().unwrap_or_else(PoisonError::into_inner);
         all.unreachable.remove(&account);
         *all.sign_ins.entry(account).or_default() += 1;
     }
@@ -340,7 +340,7 @@ impl SessionPool {
     /// How many flag changes for this mail are on their way to the server (for tests).
     #[doc(hidden)]
     pub fn flag_changes_on_their_way(&self, message: MessageId) -> usize {
-        self.flags.changes.lock().unwrap().per_mail.get(&message).map_or(0, Vec::len)
+        self.flags.changes.lock().unwrap_or_else(PoisonError::into_inner).per_mail.get(&message).map_or(0, Vec::len)
     }
 
     /// Change flags locally right away, then on the server. If the server

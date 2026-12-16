@@ -200,7 +200,7 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 }
 
 fn event_form_of(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Option<Entity<EventForm>> {
-    view.read_with(cx, |v, _| v.event_form.clone())
+    view.read_with(cx, |v, _| v.event_form.as_deref().cloned())
 }
 
 const RAW_WITH_ATTACHMENT: &[u8] = b"From: Anna <anna@example.be>\r\nSubject: Subject 30\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nHello Jeroen,\r\n\r\nSee attached.\r\n--b\r\nContent-Type: application/pdf; name=\"factuur.pdf\"\r\nContent-Disposition: attachment; filename=\"factuur.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b--\r\n";
@@ -215,11 +215,11 @@ fn raw_with_pdf() -> Vec<u8> {
 }
 
 fn form_of(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Option<Entity<AccountForm>> {
-    view.read_with(cx, |v, _| v.form.clone())
+    view.read_with(cx, |v, _| v.form.as_deref().cloned())
 }
 
 fn compose_of(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Option<Entity<ComposeView>> {
-    view.read_with(cx, |v, _| v.compose.clone())
+    view.read_with(cx, |v, _| v.compose.as_deref().cloned())
 }
 
 fn double_click(cx: &mut VisualTestContext, selector: &'static str) {

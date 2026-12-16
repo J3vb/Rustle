@@ -82,8 +82,8 @@ impl MailView {
     }
 
     pub(super) fn show_compose(&mut self, view: Entity<ComposeView>, cx: &mut Context<Self>) {
-        self._compose_sub =
-            Some(cx.subscribe(&view, |this: &mut Self, from, ev: &ComposeEvent, cx| this.compose_event(&from, ev, cx)));
+        let events =
+            cx.subscribe(&view, |this: &mut Self, from, ev: &ComposeEvent, cx| this.compose_event(&from, ev, cx));
         let line_px = self.settings.line_spacing.line_px();
         view.update(cx, |v, cx| v.set_line_px(line_px, cx));
         if self.reader {
@@ -92,7 +92,7 @@ impl MailView {
         }
         self.pending_focus = Some(view.read(cx).first_field(cx));
         self.check_forwarded(&view, cx);
-        self.compose = Some(view);
+        self.compose = Some(Open::new(view, events));
         cx.notify();
     }
 
@@ -147,7 +147,6 @@ impl MailView {
 
     pub(super) fn close_compose(&mut self, cx: &mut Context<Self>) {
         self.compose = None;
-        self._compose_sub = None;
         self.pending_focus = Some(self.focus.clone());
         self.refresh_drafts(cx);
     }
@@ -158,8 +157,13 @@ impl MailView {
             compose_window::set_sending(false, cx);
         }
         // The one that was sent: in the main window, or in a window of its own.
-        let Some(view) =
-            self.compose.iter().chain(self.popped.iter().map(|p| &p.compose)).find(|c| c.read(cx).busy).cloned()
+        let Some(view) = self
+            .compose
+            .as_deref()
+            .into_iter()
+            .chain(self.popped.iter().map(|p| &p.compose))
+            .find(|c| c.read(cx).busy)
+            .cloned()
         else {
             return;
         };

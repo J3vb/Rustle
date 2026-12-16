@@ -75,6 +75,7 @@ fn mark_cell(column: Column, ix: usize, width: f32, cx: &mut Context<MailView>) 
         }))
 }
 
+#[expect(clippy::too_many_lines, reason = "one GPUI builder; split when it next grows")]
 pub(super) fn message_row(view: &MailView, ix: usize, cx: &mut Context<MailView>) -> gpui::Stateful<gpui::Div> {
     let state = &view.state;
     let m = &state.messages[ix];

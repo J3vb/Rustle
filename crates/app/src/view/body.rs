@@ -152,6 +152,7 @@ impl MailView {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one GPUI builder; split when it next grows")]
     pub(super) fn render_body_text(
         &self,
         id: MessageId,

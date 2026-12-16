@@ -5,6 +5,8 @@
 //! Reads `rustle.exe` and `rustle.exe.minisig` and runs the app's own check with the key it ships
 //! (`update-key.pub`). Needs no secret: the release is signed elsewhere (`crates/release-sign`).
 
+#![expect(clippy::print_stdout, reason = "the release job shows what was checked")]
+
 use rustle_engine::update::{SIGNING_KEY, check_signature};
 
 fn main() -> Result<(), String> {
