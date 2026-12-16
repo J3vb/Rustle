@@ -79,7 +79,8 @@ impl Voice {
         #[cfg(windows)]
         {
             use windows::Win32::Media::Speech::{SPRS_DONE, SPVOICESTATUS};
-            let speaking = self.voice.ask(|voice| {
+            // Asked twice a second by the window: a short wait, never behind a slow start.
+            let speaking = self.voice.ask_within(std::time::Duration::from_millis(100), |voice| {
                 let mut status = SPVOICESTATUS::default();
                 // SAFETY: `status` lives on the stack for the call; a null bookmark pointer is allowed.
                 let ok = unsafe { voice.GetStatus(&mut status, std::ptr::null_mut()) }.is_ok();

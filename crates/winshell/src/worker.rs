@@ -48,6 +48,18 @@ impl<T: 'static> Worker<T> {
     /// Start a thread named `name` and make the object there. `None` when there is no
     /// object (or no thread, or making it took too long).
     pub(crate) fn start(name: &str, make: impl FnOnce() -> Option<T> + Send + 'static) -> Option<Self> {
+        Self::spawn(name, false, make)
+    }
+
+    /// As [`Worker::start`], for an object Windows only makes in a single-threaded
+    /// apartment (the taskbar's). Its jobs are only calls out of the thread; nothing
+    /// calls into it, so it needs no window messages.
+    #[cfg(windows)]
+    pub(crate) fn start_single_threaded(name: &str, make: impl FnOnce() -> Option<T> + Send + 'static) -> Option<Self> {
+        Self::spawn(name, true, make)
+    }
+
+    fn spawn(name: &str, single_threaded: bool, make: impl FnOnce() -> Option<T> + Send + 'static) -> Option<Self> {
         let (jobs, inbox) = mpsc::channel::<Job<T>>();
         let (made, is_made) = mpsc::sync_channel::<bool>(1);
         let (end, ended) = mpsc::sync_channel::<()>(0);
@@ -55,7 +67,13 @@ impl<T: 'static> Worker<T> {
             // Dropped last: after the object.
             let _end = end;
             #[cfg(windows)]
-            crate::com::join_free_threaded();
+            if single_threaded {
+                crate::com::ensure();
+            } else {
+                crate::com::join_free_threaded();
+            }
+            #[cfg(not(windows))]
+            let _ = single_threaded;
             let Some(object) = make() else {
                 let _ = made.send(false);
                 return;
@@ -83,22 +101,32 @@ impl<T: 'static> Worker<T> {
     /// the answer did not come in time, or an earlier question still has not been
     /// answered (then at once: a stuck Windows part never holds the window twice).
     pub(crate) fn ask<R: Send + 'static>(&self, job: impl FnOnce(&T) -> R + Send + 'static) -> Option<R> {
+        self.ask_within(ANSWER_WITHIN, job)
+    }
+
+    /// As [`Worker::ask`], with a wait of `within` (for a question asked often, where no
+    /// answer has a sensible meaning).
+    pub(crate) fn ask_within<R: Send + 'static>(
+        &self,
+        within: Duration,
+        job: impl FnOnce(&T) -> R + Send + 'static,
+    ) -> Option<R> {
         if self.late.load(Ordering::SeqCst) > 0 {
             return None;
         }
         let (answer, answered) = mpsc::sync_channel(1);
         let state = Arc::new(AtomicU8::new(RUNNING));
         let (job_state, late) = (state.clone(), self.late.clone());
-        self.jobs
-            .as_ref()?
-            .send(Box::new(move |object| {
-                let _ = answer.send(job(object));
-                if job_state.compare_exchange(RUNNING, DONE, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-                    late.fetch_sub(1, Ordering::SeqCst);
-                }
-            }))
-            .ok()?;
-        match answered.recv_timeout(ANSWER_WITHIN) {
+        let sent = self.send(Box::new(move |object| {
+            let _ = answer.send(job(object));
+            if job_state.compare_exchange(RUNNING, DONE, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                late.fetch_sub(1, Ordering::SeqCst);
+            }
+        }));
+        if !sent {
+            return None;
+        }
+        match answered.recv_timeout(within) {
             Ok(got) => Some(got),
             Err(_) => {
                 if state.compare_exchange(RUNNING, GIVEN_UP, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
@@ -115,9 +143,12 @@ impl<T: 'static> Worker<T> {
 
     /// Run `job` on the object without waiting for it.
     pub(crate) fn tell(&self, job: impl FnOnce(&T) + Send + 'static) {
-        if let Some(jobs) = &self.jobs {
-            let _ = jobs.send(Box::new(job));
-        }
+        self.send(Box::new(job));
+    }
+
+    /// Hand a job to the thread. False when the thread is gone.
+    fn send(&self, job: Job<T>) -> bool {
+        self.jobs.as_ref().is_some_and(|jobs| jobs.send(job).is_ok())
     }
 }
 
@@ -125,7 +156,8 @@ impl<T> Drop for Worker<T> {
     fn drop(&mut self) {
         self.jobs = None;
         if self.late.load(Ordering::SeqCst) > 0 {
-            // Stuck already: waiting would only hold the window once more.
+            // Stuck: waiting would only hold the window once more. The thread lets go of
+            // the object on its own once its jobs are done.
             tracing::warn!(name = %self.name, "a stuck Windows part is left to stop on its own");
             return;
         }

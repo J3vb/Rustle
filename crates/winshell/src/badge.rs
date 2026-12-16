@@ -99,7 +99,9 @@ impl Badge {
         {
             let RawWindowHandle::Win32(handle) = window else { return None };
             let hwnd = handle.hwnd.get();
-            let inner = crate::worker::Worker::start("taskbar-count", move || windows_impl::Overlay::new(hwnd))?;
+            let inner = crate::worker::Worker::start_single_threaded("taskbar-count", move || {
+                windows_impl::Overlay::new(hwnd)
+            })?;
             Some(Self { inner, missed: Default::default(), shown: None, wanted: None })
         }
         #[cfg(not(windows))]

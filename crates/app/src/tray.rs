@@ -80,11 +80,13 @@ pub fn hide(window: &Window, tell: bool, cx: &mut App) -> bool {
 
 /// Show the window again when it was hidden to the tray, and bring it to the front.
 pub fn bring_back(window: &mut Window) {
-    if let Some(raw) = HasWindowHandle::window_handle(&*window).ok().map(|h| h.as_raw()) {
-        show_window(raw);
-        // The show is posted (see `show_window`): activate once it has happened.
+    let raw = HasWindowHandle::window_handle(&*window).ok().map(|h| h.as_raw());
+    if raw.is_some_and(show_window) {
+        // Back from the tray: the show is posted (see `show_window`), so activate once
+        // it has happened and the window draws again.
         window.on_next_frame(|window, _| window.activate_window());
-        return;
+    } else {
+        // Shown already, maybe minimized (which draws nothing): activate now, as before.
+        window.activate_window();
     }
-    window.activate_window();
 }

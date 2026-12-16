@@ -86,7 +86,8 @@ impl TextArea {
             return;
         }
         spell.menu = None;
-        if spell.checked.is_some() && !spell.due {
+        // A first check that got no answer waits for its pause too (`planned`).
+        if (spell.checked.is_some() || spell.planned) && !spell.due {
             Self::plan_spell_check(spell, cx);
             return;
         }
