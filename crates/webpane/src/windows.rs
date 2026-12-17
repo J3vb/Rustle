@@ -253,10 +253,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use raw_window_handle::Win32WindowHandle;
-    use windows::Win32::Foundation::{HWND, POINT};
-    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SetCursorPos, TranslateMessage,
+        CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
         WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
     use windows::core::w;
@@ -308,6 +307,24 @@ mod tests {
         .expect("a window to put the web view in");
         let raw = RawWindowHandle::Win32(Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).unwrap()));
         (hwnd, raw)
+    }
+
+    /// A mouse move at (`x`, `y`) of the page, through the browser's own input path.
+    fn move_mouse_in_page(pane: &SystemPane, x: i32, y: i32) {
+        use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+        use windows_core_wv::HSTRING;
+        use wry::WebViewExtWindows;
+
+        // A failed move shows as no link under the mouse; panicking here would cross into WebView2.
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let params = format!(r#"{{"type":"mouseMoved","x":{x},"y":{y}}}"#);
+        // SAFETY: the strings and the handler live for the call; WebView2 keeps its own reference.
+        unsafe {
+            pane.view
+                .webview()
+                .CallDevToolsProtocolMethod(&HSTRING::from("Input.dispatchMouseEvent"), &HSTRING::from(params), &done)
+                .expect("the mouse move is sent");
+        }
     }
 
     fn pump_for(time: Duration, pane: &SystemPane) {
@@ -393,6 +410,7 @@ mod tests {
             let _ = DestroyWindow(hwnd);
         }
     }
+
     /// Jeroen, Dec 2026: hovering a link, button or picture in a mail shows where it goes.
     #[test]
     #[ignore = "needs the WebView2 runtime and a desktop session"]
@@ -415,13 +433,10 @@ mod tests {
         pump_until("the page", &pane, |asked| asked.iter().any(|a| a.starts_with("/mail?v=1")));
         pump_for(Duration::from_millis(500), &pane);
 
-        let mut inside = POINT { x: 300, y: 200 };
-        // SAFETY: plain calls on our own window; the point lives for the call.
-        unsafe {
-            let _ = ClientToScreen(hwnd, &mut inside);
-            let _ = SetCursorPos(inside.x - 5, inside.y - 5);
-            let _ = SetCursorPos(inside.x, inside.y);
-        }
+        // The real mouse did not reach the page on the CI machine (no input desktop), so the
+        // move is made inside the browser's own input path: the web view then reports its
+        // status text as it does for the real mouse.
+        move_mouse_in_page(&pane, 300, 200);
         let mut hovered = None;
         pump_until("the link under the mouse", &pane, |_| {
             while let Ok(m) = from_page.try_recv() {
