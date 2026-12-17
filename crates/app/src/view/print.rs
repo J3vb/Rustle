@@ -27,7 +27,6 @@ impl MailView {
     /// The Print button for the open mail.
     pub(super) fn print_button(&self) -> Option<Button> {
         self.web_maker()?;
-        let BodyView::Ready(..) = &self.state.body else { return None };
         Some(Button::new(Act::Print, "print", Icon::Printer, "Print", ""))
     }
 

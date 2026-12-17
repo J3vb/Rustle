@@ -135,22 +135,6 @@ fn labels(b: &Button) -> &[&'static str] {
     }
 }
 
-/// The row as it is fitted: buttons that come once the mail's text is there (Read
-/// aloud, Print) are counted already, so the row keeps its shape when the text loads.
-pub(super) fn row_to_fit(mut row: Vec<Group>, read_aloud: bool, print: bool) -> Vec<Group> {
-    let Some(mark) = row.iter_mut().find(|g| g.buttons.iter().any(|b| b.act == Act::CopyText)) else {
-        return row;
-    };
-    let has = |mark: &Group, act| mark.buttons.iter().any(|b| b.act == act);
-    if read_aloud && !has(mark, Act::ReadAloud) {
-        mark.buttons.push(Button::new(Act::ReadAloud, "read-aloud", Icon::Speaker, "Read aloud", ""));
-    }
-    if print && !has(mark, Act::Print) {
-        mark.buttons.push(Button::new(Act::Print, "print", Icon::Printer, "Print", ""));
-    }
-    row
-}
-
 /// The name of the button that opens the menu with everything.
 const MORE: &str = "more-actions";
 
@@ -264,8 +248,8 @@ impl MailView {
             // One pixel more per word: a width that is rounded up when drawn still fits.
             f32::from(window.text_system().shape_line(label.into(), size, &[run], None).width) + 1.
         };
-        let to_fit = row_to_fit(self.action_row.clone(), self.read_aloud_can_show(), self.web_maker().is_some());
-        let groups: Vec<(usize, Vec<f32>)> = to_fit
+        let groups: Vec<(usize, Vec<f32>)> = self
+            .action_row
             .iter()
             .map(|group| {
                 let words = group
@@ -466,32 +450,6 @@ mod tests {
         assert_eq!(shape_for(&groups(), icons_only + one_group_of_words, 1.), Shape::Words(1));
         assert_eq!(shape_for(&groups(), icons_only, 1.), Shape::Words(0));
         assert_eq!(shape_for(&groups(), icons_only - 1., 1.), Shape::Folded);
-    }
-
-    fn mark_group() -> Vec<Group> {
-        vec![Group {
-            keeps_words: 2,
-            buttons: vec![
-                Button::new(Act::ToggleRead, "toggle-read", Icon::MailOpen, "Mark read", "U"),
-                Button::new(Act::CopyText, "copy-text", Icon::Copy, "Copy text", "Ctrl C"),
-            ],
-        }]
-    }
-
-    fn acts(row: &[Group]) -> Vec<Act> {
-        row.iter().flat_map(|g| g.buttons.iter().map(|b| b.act)).collect()
-    }
-
-    /// Jeroen: the buttons showed their words, then went to icons only. Read aloud and
-    /// Print came once the mail's text loaded and made the row wider.
-    #[test]
-    fn buttons_that_come_with_the_text_are_counted_before_it_loads() {
-        let row = row_to_fit(mark_group(), true, true);
-        assert_eq!(acts(&row), [Act::ToggleRead, Act::CopyText, Act::ReadAloud, Act::Print]);
-        assert_eq!(row_to_fit(row.clone(), true, true), row, "not counted twice once they are there");
-        assert_eq!(acts(&row_to_fit(mark_group(), false, false)), [Act::ToggleRead, Act::CopyText]);
-        let several = vec![Group { keeps_words: 2, buttons: vec![mark_group()[0].buttons[0]] }];
-        assert_eq!(row_to_fit(several.clone(), true, true), several, "several mails: no Read aloud, no Print");
     }
 
     #[test]
