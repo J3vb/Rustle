@@ -164,19 +164,17 @@ pub fn let_go_of_voice() {
 }
 
 impl MailView {
-    /// Can there be a Read aloud button, once a mail's text is there?
-    pub(super) fn read_aloud_can_show(&self) -> bool {
-        AVAILABLE
-    }
-
-    /// The Read aloud / Stop reading button for the open mail, once its text is there.
+    /// The Read aloud / Stop reading button for the open mail. It is there while the
+    /// text still loads too (a click then does nothing), so the row does not jump.
     /// While it reads, the button is lit and stays in the row when the row folds.
     pub(super) fn read_aloud_button(&self) -> Option<Button> {
         if !AVAILABLE {
             return None;
         }
-        let BodyView::Ready(id, _) = &self.state.body else { return None };
-        let reading = READING.with_borrow(|r| r.reads(*id));
+        let reading = match &self.state.body {
+            BodyView::Ready(id, _) => READING.with_borrow(|r| r.reads(*id)),
+            _ => false,
+        };
         Some(if reading {
             Button::new(Act::ReadAloud, "read-aloud", Icon::StopReading, "Stop reading", "Ctrl Shift U").lit().main()
         } else {
