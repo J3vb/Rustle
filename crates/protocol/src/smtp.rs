@@ -478,17 +478,17 @@ ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\
     fn names_with_at_sign_comma_or_quotes_are_sent() {
         let d = OutgoingDraft {
             to: vec![
-                "dragon@gmail.com <dragon@gmail.com>".into(),
-                "\"Anthropic Ireland, Limited\" <invoice+x@stripe.com>".into(),
+                "sam@gmail.com <sam@gmail.com>".into(),
+                "\"Shop Ireland, Limited\" <invoice+x@shop.example>".into(),
                 "Bart (work) <bart@x.be>".into(),
             ],
             subject: "Re: hi".into(),
             body: "ok".into(),
             ..Default::default()
         };
-        let m = compose("dragon@gmail.com", "dragon@gmail.com", &d, &[]).unwrap().message;
+        let m = compose("sam@gmail.com", "sam@gmail.com", &d, &[]).unwrap().message;
         let raw = String::from_utf8(m.formatted()).unwrap();
-        assert!(raw.contains("From: dragon@gmail.com\r\n"), "a name equal to the address is dropped: {raw}");
+        assert!(raw.contains("From: sam@gmail.com\r\n"), "a name equal to the address is dropped: {raw}");
         let parsed = mail_parser::MessageParser::default().parse(raw.as_bytes()).unwrap();
         let to: Vec<(Option<String>, String)> = parsed
             .to()
@@ -499,8 +499,8 @@ ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\
         assert_eq!(
             to,
             vec![
-                (None, "dragon@gmail.com".into()),
-                (Some("Anthropic Ireland, Limited".into()), "invoice+x@stripe.com".into()),
+                (None, "sam@gmail.com".into()),
+                (Some("Shop Ireland, Limited".into()), "invoice+x@shop.example".into()),
                 (Some("Bart (work)".into()), "bart@x.be".into()),
             ]
         );

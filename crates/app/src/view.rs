@@ -382,6 +382,8 @@ pub struct MailView {
     settings_file: SettingsFile,
     /// Where the log files are, for a support bundle. `None` in tests.
     log_dir: Option<std::path::PathBuf>,
+    /// `oauth_clients.toml`, for the sign-in boxes in Settings (not in the demo).
+    oauth_file: Option<std::path::PathBuf>,
     settings_view: Option<Open<SettingsView>>,
     /// Redraws when Windows switches between light and dark mode.
     _appearance_sub: Option<Subscription>,
@@ -588,6 +590,7 @@ impl MailView {
             settings: Settings::default(),
             settings_file: SettingsFile::default(),
             log_dir: None,
+            oauth_file: None,
             settings_view: None,
             _appearance_sub: None,
             menu: None,

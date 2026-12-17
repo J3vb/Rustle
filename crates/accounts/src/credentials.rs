@@ -9,7 +9,7 @@ use rustle_domain::{Account, AccountId, AuthKind};
 use tracing::{debug, instrument};
 
 use crate::AccountsError;
-use crate::oauth::{self, OAuthClients, TokenSet};
+use crate::oauth::{self, OAuthSource, TokenSet};
 use crate::secrets::{SecretKind, SecretStore};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -42,14 +42,19 @@ pub trait CredentialSource: Send + Sync {
 /// Reads secrets from a [`SecretStore`] and keeps access tokens in memory.
 pub struct StoredCredentials {
     secrets: Arc<dyn SecretStore>,
-    oauth: OAuthClients,
+    oauth: OAuthSource,
     cache: Mutex<HashMap<AccountId, TokenSet>>,
     calendar_cache: Mutex<HashMap<AccountId, TokenSet>>,
 }
 
 impl StoredCredentials {
-    pub fn new(secrets: Arc<dyn SecretStore>, oauth: OAuthClients) -> Self {
-        Self { secrets, oauth, cache: Mutex::new(HashMap::new()), calendar_cache: Mutex::new(HashMap::new()) }
+    pub fn new(secrets: Arc<dyn SecretStore>, oauth: impl Into<OAuthSource>) -> Self {
+        Self {
+            secrets,
+            oauth: oauth.into(),
+            cache: Mutex::new(HashMap::new()),
+            calendar_cache: Mutex::new(HashMap::new()),
+        }
     }
 
     /// A fresh access token for `scopes`, from the stored refresh token.
@@ -64,7 +69,7 @@ impl StoredCredentials {
             .secrets
             .get(account.id, SecretKind::RefreshToken)?
             .ok_or(AccountsError::MissingSecret { account: account.id.0, kind: SecretKind::RefreshToken })?;
-        let provider = self.oauth.provider(account.config.provider)?;
+        let provider = self.oauth.clients()?.provider(account.config.provider)?;
         let scopes = if calendar { &provider.calendar_scopes } else { &provider.mail_scopes };
         let tokens = oauth::refresh_with(&provider, &refresh_token, scopes).await?;
         // Microsoft rotates refresh tokens; keep the newest one.
@@ -118,6 +123,7 @@ impl CredentialSource for StoredCredentials {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oauth::OAuthClients;
     use crate::presets::preset;
     use crate::secrets::MemorySecrets;
     use rustle_domain::Provider;

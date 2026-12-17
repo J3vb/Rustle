@@ -249,8 +249,8 @@ fn a_notice_follows_mail_that_moved() {
 }
 
 /// Two accounts with the same sender name: All inboxes tells them apart by the mail
-/// provider, and by the start of the address when that is the same too. Jeroen's
-/// screenshot showed whole addresses cut off ("jeroen.vanbies…").
+/// provider, and by the start of the address when that is the same too. The
+/// screenshot showed whole addresses cut off ("someone.long.na…").
 #[test]
 fn accounts_with_the_same_name_are_told_apart_by_a_short_name() {
     let (store, _, inbox, _) = store_with_mail();

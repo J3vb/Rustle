@@ -671,14 +671,14 @@ mod tests {
         Address { name: name.map(str::to_string), email: email.into() }
     }
 
-    /// Test report: replying to "Anthropic Ireland, Limited <...>" would split into two recipients,
+    /// Test report: replying to "Shop Ireland, Limited <...>" would split into two recipients,
     /// and a name equal to the address made sending fail.
     #[test]
     fn names_with_commas_stay_one_recipient() {
         let mut m = original();
-        m.from = Some(addr(Some("Anthropic Ireland, Limited"), "invoice@stripe.com"));
+        m.from = Some(addr(Some("Shop Ireland, Limited"), "invoice@shop.example"));
         let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], &["me@telenet.be"]);
-        assert_eq!(s.to, "\"Anthropic Ireland, Limited\" <invoice@stripe.com>");
+        assert_eq!(s.to, "\"Shop Ireland, Limited\" <invoice@shop.example>");
         assert_eq!(split_recipients(&s.to).len(), 1);
         let d = to_draft(&s, &Typed { to: s.to.clone(), body: "ok".into(), ..Default::default() }).unwrap();
         assert_eq!(d.to.len(), 1);
