@@ -20,6 +20,11 @@ impl MailView {
         cx.notify();
     }
 
+    /// Where the user's own Gmail and Outlook sign-in ids are kept, for Settings to show and save.
+    pub fn use_oauth_file(&mut self, file: std::path::PathBuf) {
+        self.oauth_file = Some(file);
+    }
+
     pub(super) fn open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
         self.show_settings(cx);
     }
@@ -38,6 +43,7 @@ impl MailView {
         let own_folder_order = !self.state.order.folders.is_empty();
         let own_account_order = !self.state.order.accounts.is_empty();
         let log_dir = self.log_dir.clone();
+        let oauth_file = self.oauth_file.clone();
         let view = cx.new(|cx| {
             let mut view = SettingsView::new(settings, fonts, trusted, cx).with_lock(lock);
             view.own_folder_order = own_folder_order;
@@ -45,6 +51,9 @@ impl MailView {
             view.autostart = autostart;
             view.tray = crate::tray::active();
             view.log_dir = log_dir;
+            if let Some(file) = oauth_file {
+                view.use_oauth_file(file, cx);
+            }
             view
         });
         let events = cx.subscribe(&view, |this: &mut Self, _, ev: &SettingsEvent, cx| match ev {

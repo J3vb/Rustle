@@ -133,7 +133,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let store = open_store(&paths)?;
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecrets);
-    let oauth_clients = OAuthClients::load_with_built_in(&paths.oauth_clients())?;
+    let oauth_clients = OAuthClients::load(&paths.oauth_clients())?;
 
     match cli.command {
         Cmd::Paths => {
