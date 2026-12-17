@@ -16,7 +16,7 @@ fn values(email: &str, password: &str) -> Values {
 
 #[test]
 fn telenet_uses_known_settings() {
-    let c = build_config(Kind::Imap, &values("sam@telenet.be", "pw")).unwrap();
+    let c = build_config(Kind::Imap, &values("sam@telenet.be", &sample_app_password())).unwrap();
     assert_eq!(c.provider, Provider::Telenet);
     assert_eq!(c.imap.host, "imap.telenet.be");
     assert_eq!(c.display_name, "sam@telenet.be", "name falls back to the address");
