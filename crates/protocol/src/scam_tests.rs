@@ -126,3 +126,15 @@ fn unreadable_and_plain_mail_has_no_signs() {
     let raw = b"From: <a@bank.example>\r\nContent-Type: text/plain\r\n\r\nSee https://www.bank.example/x\r\n";
     assert!(parse_body(raw).scam.is_empty());
 }
+
+#[test]
+fn a_link_text_split_by_styling_is_read_whole() {
+    let raw = mail("From: <a@bank.example>", r#"<p><a href="https://evil.example/">www.bank.<b>example</b></a></p>"#);
+    assert_eq!(
+        parse_body(&raw).scam,
+        vec![ScamSign::LinkMismatch { shown: "www.bank.example".into(), site: "evil.example".into() }]
+    );
+    let raw =
+        mail("From: <a@bank.example>", r#"<p><a href="https://www.bank.example/">www.bank.<b>example</b></a></p>"#);
+    assert!(parse_body(&raw).scam.is_empty(), "no mismatch against a part of the name");
+}

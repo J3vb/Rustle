@@ -133,11 +133,24 @@ fn link_signs(body: &MessageBody) -> Vec<ScamSign> {
     let mut links: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut order: Vec<&str> = Vec::new();
     for line in &body.lines {
-        let pairs = line
-            .spans
-            .iter()
-            .filter_map(|s| Some((s.link.as_deref()?, s.text.clone())))
-            .chain(line.image.as_ref().and_then(|i| Some((i.link.as_deref()?, i.alt.clone()))));
+        // A link's text can be split over styled spans ("bank." + bold "com"): spans next
+        // to each other with the same link are one text. Two links apart stay two texts.
+        let mut pairs: Vec<(&str, String)> = Vec::new();
+        let mut previous: Option<&str> = None;
+        for span in &line.spans {
+            let url = span.link.as_deref();
+            match (url, pairs.last_mut()) {
+                (Some(url), Some((last, text))) if previous == Some(url) && *last == url => text.push_str(&span.text),
+                (Some(url), _) => pairs.push((url, span.text.clone())),
+                (None, _) => {}
+            }
+            previous = url;
+        }
+        if let Some(image) = &line.image
+            && let Some(url) = image.link.as_deref()
+        {
+            pairs.push((url, image.alt.clone()));
+        }
         for (url, text) in pairs {
             if !links.contains_key(url) {
                 if order.len() >= MAX_LINKS {
