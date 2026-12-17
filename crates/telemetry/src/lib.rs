@@ -7,6 +7,8 @@
 //!
 //! Mail addresses never go out in full: every output shows `j***@example.com` (see [`mask_addresses`]).
 //!
+//! [`bundle`] packs the recent logs into a zip for a bug report, scrubbed by [`scrub`].
+//!
 //! Filter with `RUSTLE_LOG`, same syntax as `RUST_LOG`, e.g.
 //! `RUSTLE_LOG=debug` or `RUSTLE_LOG=info,rustle_protocol=trace`.
 
@@ -23,6 +25,9 @@ use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer, fmt};
+
+pub mod bundle;
+pub mod scrub;
 
 pub const ENV_VAR: &str = "RUSTLE_LOG";
 pub const DEFAULT_FILTER: &str = "info,rustle_engine=debug,rustle_protocol=debug,rustle_accounts=debug,rustle_storage=debug,rustle_app=debug,rustle_cli=debug";

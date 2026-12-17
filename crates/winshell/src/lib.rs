@@ -2,6 +2,7 @@
 //! the taskbar and the system's spell checker and voice. Windows only: elsewhere
 //! every part says it is not there and does nothing.
 
+pub mod about;
 pub mod autostart;
 pub mod badge;
 #[cfg(windows)]

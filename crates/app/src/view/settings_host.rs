@@ -37,18 +37,21 @@ impl MailView {
         let autostart = self.security.as_ref().and_then(|_| crate::autostart::current());
         let own_folder_order = !self.state.order.folders.is_empty();
         let own_account_order = !self.state.order.accounts.is_empty();
+        let log_dir = self.log_dir.clone();
         let view = cx.new(|cx| {
             let mut view = SettingsView::new(settings, fonts, trusted, cx).with_lock(lock);
             view.own_folder_order = own_folder_order;
             view.own_account_order = own_account_order;
             view.autostart = autostart;
             view.tray = crate::tray::active();
+            view.log_dir = log_dir;
             view
         });
         let events = cx.subscribe(&view, |this: &mut Self, _, ev: &SettingsEvent, cx| match ev {
             SettingsEvent::Changed(new) => this.apply_settings(new.clone(), cx),
             SettingsEvent::StandardFolderOrder => this.reset_folder_order(cx),
             SettingsEvent::StandardAccountOrder => this.reset_account_order(cx),
+            SettingsEvent::ExportSupportBundle => this.export_support_bundle(cx),
             SettingsEvent::ForgetPictureSenders => {
                 match this.state.store().forget_picture_senders() {
                     Ok(n) => tracing::info!(senders = n, "always-show-pictures list emptied"),
