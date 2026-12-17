@@ -472,6 +472,7 @@ mod reminders;
 mod rules;
 mod safe_link;
 mod saved_searches;
+mod scam;
 mod search;
 mod search_bar;
 mod search_panel;

@@ -37,30 +37,9 @@ pub fn from_raw(raw: &[u8]) -> Option<Unsubscribe> {
 
 /// The values of `List-Unsubscribe` and `List-Unsubscribe-Post` in the top headers.
 fn list_headers(raw: &[u8]) -> (Option<String>, Option<String>) {
-    let end = find(raw, b"\r\n\r\n").or_else(|| find(raw, b"\n\n")).unwrap_or(raw.len());
-    let head = String::from_utf8_lossy(&raw[..end]);
-    let mut fields: Vec<String> = Vec::new();
-    for line in head.lines() {
-        if line.starts_with([' ', '\t']) {
-            if let Some(last) = fields.last_mut() {
-                last.push(' ');
-                last.push_str(line.trim());
-            }
-        } else {
-            fields.push(line.trim_end().to_string());
-        }
-    }
-    let value = |name: &str| {
-        fields.iter().find_map(|f| {
-            let (key, value) = f.split_once(':')?;
-            key.trim().eq_ignore_ascii_case(name).then(|| value.trim().to_string())
-        })
-    };
+    let fields = crate::headers::top_fields(raw);
+    let value = |name: &str| crate::headers::field(&fields, name);
     (value("List-Unsubscribe"), value("List-Unsubscribe-Post"))
-}
-
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// The addresses between `<` and `>`, in order.

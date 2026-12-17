@@ -17,7 +17,7 @@ const NO_WRAP: usize = 4000;
 /// Parse a full message. Never fails: unreadable input gives the raw bytes as text.
 pub fn parse_body(raw: &[u8]) -> MessageBody {
     match MessageParser::default().parse(raw) {
-        Some(msg) => MessageBody { unsubscribe: crate::unsubscribe::from_raw(raw), ..body_of(&msg) },
+        Some(msg) => with_header_checks(raw, body_of(&msg)),
         None => unreadable(raw),
     }
 }
@@ -50,7 +50,7 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
     let Some(msg) = MessageParser::default().parse(raw) else {
         return OpenedMail { body: unreadable(raw), ..OpenedMail::default() };
     };
-    let body = MessageBody { unsubscribe: crate::unsubscribe::from_raw(raw), ..body_of(&msg) };
+    let body = with_header_checks(raw, body_of(&msg));
     let mut inline: Vec<(String, String, Vec<u8>)> = Vec::new();
     for src in body.lines.iter().filter_map(|l| l.image.as_ref()).map(|i| &i.src) {
         if !src.starts_with("cid:") || inline.iter().any(|(s, ..)| s == src) {
@@ -89,6 +89,14 @@ fn html_part(msg: &Message<'_>) -> Option<String> {
         msg.text_body().next().filter(|p| matches!(p.kind(), PartKind::Html))
     })?;
     Some(part.text().unwrap_or_default().into_owned())
+}
+
+/// Adds what the top headers say: how to unsubscribe, and the scam checks (which also
+/// look at the links of the finished body).
+fn with_header_checks(raw: &[u8], body: MessageBody) -> MessageBody {
+    let mut body = MessageBody { unsubscribe: crate::unsubscribe::from_raw(raw), ..body };
+    body.scam = crate::scam::signs(raw, &body);
+    body
 }
 
 fn unreadable(raw: &[u8]) -> MessageBody {
@@ -139,7 +147,7 @@ fn from_lines(lines: Vec<BodyLine>, from_html: bool, attachments: Vec<Attachment
         })
         .collect::<Vec<_>>()
         .join("\n");
-    MessageBody { text, lines, from_html, attachments, invite: None, unsubscribe: None }
+    MessageBody { text, lines, from_html, attachments, invite: None, unsubscribe: None, scam: Vec::new() }
 }
 
 /// Parts shown as attachment chips, with their position in `msg.attachments()`.

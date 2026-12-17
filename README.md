@@ -30,6 +30,7 @@ A fast email client for Windows. Built in Rust with [GPUI](https://www.gpui.rs/)
 - ⌨️ **Quick keys**: J/K to move, R reply, E archive, C new mail. Press ? for the whole list.
 - 📎 **Attachments**: open or save them with one click.
 - 🛡️ **Privacy**: pictures from the web only load when you allow it.
+- 🎣 **Scam warning**: a red banner on mail that looks like phishing, with the reasons. Checked on your PC, nothing is sent anywhere.
 - 📅 **Calendar**: Gmail, Outlook and CalDAV. Month and week view. Add, change and delete events.
 - ⏰ **Reminders**: a Windows notification before an event.
 - ✉️ **Invitations**: answer meeting invites with Accept, Maybe or Decline.

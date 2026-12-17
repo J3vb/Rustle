@@ -11,6 +11,7 @@ pub mod original;
 pub mod people;
 mod rows;
 pub mod safelink;
+pub mod scam;
 pub mod smtp;
 mod timeout;
 mod tls;
