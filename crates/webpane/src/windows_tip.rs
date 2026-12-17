@@ -113,7 +113,6 @@ impl LinkTipWindow {
         }
     }
 
-    #[cfg_attr(test, expect(clippy::print_stderr, reason = "steps for a crash on the Windows CI run"))]
     pub(crate) fn show(&mut self, tip: &Tip) {
         // A box always needs a text under its title: a title alone becomes the text.
         let (title, text) = if tip.text.trim().is_empty() {
@@ -138,26 +137,16 @@ impl LinkTipWindow {
                 d => d as i32,
             };
             let hwnd = self.hwnd;
-            #[cfg(test)]
-            eprintln!("link box: SETMAXTIPWIDTH");
             SendMessageW(hwnd, TTM_SETMAXTIPWIDTH, None, Some(LPARAM((MAX_WIDTH * dpi / 96) as isize)));
             SendMessageW(hwnd, TTM_SETTIPBKCOLOR, Some(WPARAM(colorref(tip.background))), None);
             SendMessageW(hwnd, TTM_SETTIPTEXTCOLOR, Some(WPARAM(colorref(tip.color))), None);
             let icon = if tip.warning { TTI_WARNING } else { TTI_NONE };
-            #[cfg(test)]
-            eprintln!("link box: SETTITLEW");
             SendMessageW(hwnd, TTM_SETTITLEW, Some(WPARAM(icon.0 as usize)), Some(LPARAM(title.as_mut_ptr() as isize)));
-            #[cfg(test)]
-            eprintln!("link box: UPDATETIPTEXTW");
             SendMessageW(hwnd, TTM_UPDATETIPTEXTW, None, Some(LPARAM(&raw mut info as isize)));
             // Show it under the mouse first, then read its size and move it where it fits.
             // (Asking the size beforehand, crashes Windows' version 5 tooltips.)
             let below = BELOW_MOUSE * dpi / 96;
-            #[cfg(test)]
-            eprintln!("link box: TRACKPOSITION");
             SendMessageW(hwnd, TTM_TRACKPOSITION, None, Some(LPARAM(packed(mouse.x, mouse.y + below))));
-            #[cfg(test)]
-            eprintln!("link box: TRACKACTIVATE");
             SendMessageW(hwnd, TTM_TRACKACTIVATE, Some(WPARAM(1)), Some(LPARAM(&raw mut info as isize)));
             let mut shown = RECT::default();
             if GetWindowRect(hwnd, &mut shown).is_ok() {
