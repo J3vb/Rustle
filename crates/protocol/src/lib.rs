@@ -8,6 +8,7 @@ pub mod headers;
 pub mod imap;
 pub mod linktip;
 pub mod mime;
+pub mod net;
 pub mod original;
 pub mod people;
 mod rows;

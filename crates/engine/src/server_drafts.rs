@@ -131,7 +131,7 @@ impl SessionPool {
 }
 
 impl Engine {
-    /// [`crate::Command::SaveDraftOnServer`], then a sync shows the copy. Runs as a change
+    /// [`crate::Command::SaveDraftOnServer`], then refresh Drafts to show the copy. Runs as a change
     /// that closing lets finish. Its place in the line is taken now, in command order.
     pub(crate) fn keep_draft(
         self: Arc<Self>,
@@ -143,13 +143,17 @@ impl Engine {
         async move {
             let _done = turn.wait().await;
             match self.pool.save_draft_on_server(account, draft, token).await {
-                Ok(()) => self.spawn_sync(account),
+                Ok(()) => {
+                    if let Some(drafts) = self.folder_with_role(account, FolderRole::Drafts) {
+                        self.spawn_refresh(account, vec![drafts]);
+                    }
+                }
                 Err(e) => warn!(%account, error = %e, "could not keep the draft on the server"),
             }
         }
     }
 
-    /// [`crate::Command::DeleteDraftOnServer`], then a sync. Same line as [`Self::keep_draft`].
+    /// [`crate::Command::DeleteDraftOnServer`], then refresh Drafts. Same line as [`Self::keep_draft`].
     pub(crate) fn drop_draft(
         self: Arc<Self>,
         account: AccountId,
@@ -159,7 +163,11 @@ impl Engine {
         async move {
             let _done = turn.wait().await;
             match self.pool.delete_draft_on_server(account, token).await {
-                Ok(()) => self.spawn_sync(account),
+                Ok(()) => {
+                    if let Some(drafts) = self.folder_with_role(account, FolderRole::Drafts) {
+                        self.spawn_refresh(account, vec![drafts]);
+                    }
+                }
                 Err(e) => warn!(%account, error = %e, "could not remove the draft from the server"),
             }
         }

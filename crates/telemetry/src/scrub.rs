@@ -152,7 +152,9 @@ impl Scrubber {
             rest = tail;
         }
         out.push_str(rest);
-        blank_after_word(&out, "Bearer ", &mut self.blanked.secrets)
+        let out = blank_after_word(&out, "Bearer ", &mut self.blanked.secrets);
+        let out = blank_after_word(&out, "Basic ", &mut self.blanked.secrets);
+        blank_query_secrets(&out, &mut self.blanked.secrets)
     }
 
     fn addresses(&mut self, text: &str) -> String {
@@ -391,6 +393,44 @@ fn blank_after_word(text: &str, word: &str, count: &mut usize) -> String {
     out
 }
 
+/// Blank values of secret URL query parameters (`?code=...&state=...`).
+fn blank_query_secrets(text: &str, count: &mut usize) -> String {
+    const PARAMS: &[&str] = &[
+        "access_token=",
+        "refresh_token=",
+        "client_secret=",
+        "id_token=",
+        "signature=",
+        "password=",
+        "secret=",
+        "token=",
+        "state=",
+        "code=",
+        "sig=",
+        "key=",
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(['?', '&']) {
+        out.push_str(&rest[..=at]);
+        rest = &rest[at + 1..];
+        let lower = rest.get(..20).map(str::to_ascii_lowercase).unwrap_or_else(|| rest.to_ascii_lowercase());
+        let Some(param) = PARAMS.iter().find(|p| lower.starts_with(**p)) else {
+            continue;
+        };
+        out.push_str(&rest[..param.len()]);
+        rest = &rest[param.len()..];
+        let end = rest.find(['&', ' ', '"', '\'', '>', '\\', ',', ')', '\r', '\n', '#']).unwrap_or(rest.len());
+        if end > 0 && !rest.starts_with("[removed]") {
+            out.push_str("[removed]");
+            *count += 1;
+            rest = &rest[end..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Hand each run of `fits` characters that stands alone (no letter, digit or `_` right
 /// before or after it) to `change`, and put in what it gives back.
 fn replace_runs(text: &str, fits: impl Fn(char) -> bool, mut change: impl FnMut(&str) -> Option<String>) -> String {
@@ -517,6 +557,20 @@ mod tests {
         );
         assert_eq!(s.scrub("signed in as JEROEN on PC"), "signed in as [user] on PC", "short names are left alone");
         assert_eq!(s.scrub("Jeroens"), "Jeroens", "only whole words");
+    }
+
+    #[test]
+    fn oauth_urls_basic_auth_and_extended_windows_paths_are_scrubbed() {
+        let mut s = Scrubber::new().with_names(["Jeroen".to_string()]);
+        assert_eq!(
+            s.scrub("GET http://localhost:1234/?code=secret_code&state=csrf_tok HTTP/1.1"),
+            "GET http://localhost:1234/?code=[removed]&state=[removed] HTTP/1.1"
+        );
+        assert_eq!(s.scrub("header Basic dXNlcjpwYXNz done"), "header Basic [removed] done");
+        assert_eq!(
+            s.scrub(r"\\?\C:\Users\Jeroen\AppData\Local\Rustle\rustle.db"),
+            r"\\?\C:\Users\[user]\AppData\Local\Rustle\rustle.db"
+        );
     }
 
     #[test]

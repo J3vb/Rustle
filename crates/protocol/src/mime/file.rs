@@ -10,7 +10,11 @@ use super::body_of;
 pub fn shown_name(name: &str) -> String {
     name.chars()
         .filter(|c| {
-            !c.is_control() && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+                )
         })
         .collect()
 }
@@ -76,4 +80,15 @@ pub fn every_file_part(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
             (name, p.decoded().into_owned())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shown_name;
+
+    #[test]
+    fn shown_name_strips_bidi_and_zero_width_characters() {
+        assert_eq!(shown_name("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
+        assert_eq!(shown_name("a\u{200B}b\u{061C}c\u{FEFF}.pdf\n"), "abc.pdf");
+    }
 }

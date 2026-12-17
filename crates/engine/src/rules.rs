@@ -177,7 +177,7 @@ impl crate::runtime::Engine {
     /// `Command::RunRules`: run the rules on a stored folder and say how it went.
     pub(crate) fn spawn_run_rules(self: &std::sync::Arc<Self>, folder: FolderId) {
         let me = self.clone();
-        tokio::spawn(async move {
+        self.spawn_reading(async move {
             let ev = match on_folder(&me.cfg.store, &me.pool, folder).await {
                 Ok(r) => {
                     if let Ok(f) = me.cfg.store.folder(folder) {

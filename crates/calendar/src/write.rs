@@ -106,8 +106,9 @@ fn alarm_lines(f: &EventFields) -> Vec<String> {
 
 /// A complete new calendar file with one event.
 pub fn new_event_ics(uid: &str, fields: &EventFields, now: DateTime<Utc>) -> String {
+    let clean_uid: String = uid.chars().filter(|c| !c.is_control()).collect();
     let mut out = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Rustle//Rustle//EN\r\nBEGIN:VEVENT\r\n");
-    out.push_str(&fold(&format!("UID:{uid}")));
+    out.push_str(&fold(&format!("UID:{clean_uid}")));
     out.push_str(&format!("DTSTAMP:{}\r\n", now.format("%Y%m%dT%H%M%SZ")));
     for l in time_lines(&fields.when) {
         out.push_str(&fold(&l));
@@ -356,5 +357,14 @@ BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Its own\r\nTRIGGER:-PT45M\r\nEND:V
         let again = update_event_ics(&hour, &with(ReminderChoice::Before(60)), true, now());
         assert_eq!(parse(&again)[0].alarms, vec![Alarm::FromStart(-Duration::minutes(60))]);
         assert_eq!(again.matches("BEGIN:VALARM").count(), 3);
+    }
+
+    #[test]
+    fn uid_control_characters_are_stripped() {
+        let ics = new_event_ics("abc\r\nATTENDEE:mailto:evil@example.org", &fields("Safe"), now());
+        assert!(!ics.contains("\nATTENDEE:") && !ics.contains("\rATTENDEE:"));
+        let ev = &parse(&ics)[0];
+        assert!(ev.attendees.is_empty());
+        assert_eq!(ev.uid, "abcATTENDEE:mailto:evil@example.org");
     }
 }

@@ -427,6 +427,7 @@ fn open_main(
             let handle = window.window_handle();
             cx.subscribe(&view, move |view, locked: &Locked, cx| {
                 tracing::info!(why = ?locked.why, "locked; asking for the unlock password again");
+                tray::remove();
                 let stopping = view.update(cx, |v, _| v.take_engine_stopper());
                 view.update(cx, |v, _| v.save_layout_now());
                 let back = Some(Back { reminders: locked.reminders.clone() });

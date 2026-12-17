@@ -9,7 +9,9 @@ use mail_parser::{Message, MessageParser, MessagePart, PartKind};
 use rustle_domain::{AttachmentInfo, BodyImage, BodyLine, MessageBody, OutgoingAttachment, Span};
 
 mod file;
+mod text;
 pub use file::{eml_as_text, every_file_part, shown_name};
+use text::{clean, plain_lines, push_span, strip_prefixes, tidy};
 
 /// Wide enough that html2text never wraps: the reading pane wraps to its own width.
 const NO_WRAP: usize = 4000;
@@ -245,27 +247,6 @@ fn attachment_list(msg: &Message<'_>) -> Vec<AttachmentInfo> {
         .collect()
 }
 
-/// Characters some senders use to pad or hide text; they draw as nothing or as gaps.
-fn is_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{034F}' | '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{180E}'
-    )
-}
-
-fn clean(text: &str) -> String {
-    text.chars()
-        .filter(|c| !is_invisible(*c))
-        .map(|c| if c == '\u{00A0}' || c == '\u{2007}' || c == '\t' { ' ' } else { c })
-        .collect()
-}
-
-/// Lines that are only drawing: rules, borders, rows of dashes.
-fn is_decoration(text: &str) -> bool {
-    let t = text.trim();
-    t.chars().count() >= 3 && t.chars().all(|c| matches!(c, '─'..='╿' | '-' | '_' | '=' | '*' | '~' | '|' | '+' | ' '))
-}
-
 /// Stands in for a picture without alt text, so it still reaches us.
 const NO_ALT: &str = "\u{FFFC}";
 
@@ -421,135 +402,6 @@ fn inline_image_in(msg: &Message<'_>, cid: &str) -> Option<(String, Vec<u8>)> {
 fn is_web_link(url: &str) -> bool {
     let u = url.trim().to_ascii_lowercase();
     u.starts_with("http://") || u.starts_with("https://") || u.starts_with("mailto:")
-}
-
-/// Join with the previous span when the style is the same.
-fn push_span(spans: &mut Vec<Span>, span: Span) {
-    if let Some(last) = spans.last_mut()
-        && last.bold == span.bold
-        && last.italic == span.italic
-        && last.link == span.link
-    {
-        last.text.push_str(&span.text);
-        return;
-    }
-    spans.push(span);
-}
-
-/// html2text marks quotes, headings and bullets with text prefixes; turn them into line properties.
-fn strip_prefixes(mut spans: Vec<Span>) -> BodyLine {
-    let mut line = BodyLine::default();
-    if let Some(first) = spans.first_mut() {
-        let mut t = first.text.as_str();
-        while let Some(rest) = t.strip_prefix("> ") {
-            line.quote += 1;
-            t = rest;
-        }
-        let hashes = t.chars().take_while(|c| *c == '#').count();
-        if (1..=6).contains(&hashes) && t[hashes..].starts_with(' ') {
-            line.heading = true;
-            t = &t[hashes + 1..];
-        }
-        let t = match t.strip_prefix("* ") {
-            Some(rest) => format!("• {rest}"),
-            None => t.to_string(),
-        };
-        first.text = t;
-    }
-    spans.retain(|s| !s.text.is_empty());
-    line.spans = spans;
-    line
-}
-
-/// Plain text: quote depth from leading ">", and web addresses made clickable.
-fn plain_lines(text: &str) -> Vec<BodyLine> {
-    text.replace("\r\n", "\n")
-        .lines()
-        .map(|raw| {
-            let mut rest = raw;
-            let mut quote = 0u8;
-            loop {
-                let t = rest.trim_start_matches(' ');
-                match t.strip_prefix('>') {
-                    Some(r) => {
-                        quote = quote.saturating_add(1);
-                        rest = r;
-                    }
-                    None => break,
-                }
-            }
-            let rest = if quote > 0 { rest.strip_prefix(' ').unwrap_or(rest) } else { rest };
-            BodyLine { spans: linkify(&clean(rest)), quote, ..Default::default() }
-        })
-        .collect()
-}
-
-fn linkify(text: &str) -> Vec<Span> {
-    let mut spans = Vec::new();
-    let mut plain = String::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        let lower = rest.to_ascii_lowercase();
-        let found = ["https://", "http://", "www."]
-            .iter()
-            .filter_map(|p| lower.find(p))
-            .filter(|&i| i == 0 || !rest[..i].ends_with(|c: char| c.is_alphanumeric()))
-            .min();
-        let Some(start) = found else {
-            plain.push_str(rest);
-            break;
-        };
-        plain.push_str(&rest[..start]);
-        let tail = &rest[start..];
-        let mut end = tail.find(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '"').unwrap_or(tail.len());
-        while end > 0 && tail[..end].ends_with(['.', ',', ')', ';', ':', '!', '?', ']']) {
-            end -= 1;
-        }
-        let url = &tail[..end];
-        if url.len() <= 4 {
-            plain.push_str(&tail[..end.max(1)]);
-            rest = &tail[end.max(1)..];
-            continue;
-        }
-        if !plain.is_empty() {
-            spans.push(Span { text: std::mem::take(&mut plain), ..Default::default() });
-        }
-        let target =
-            if url.to_ascii_lowercase().starts_with("www.") { format!("https://{url}") } else { url.to_string() };
-        spans.push(Span { text: url.to_string(), link: Some(target), ..Default::default() });
-        rest = &tail[end..];
-    }
-    if !plain.is_empty() {
-        spans.push(Span { text: plain, ..Default::default() });
-    }
-    spans
-}
-
-/// Trim line ends, drop drawing-only lines, squeeze blank runs (also inside quotes)
-/// and remove blank lines at the start and end.
-fn tidy(lines: Vec<BodyLine>) -> Vec<BodyLine> {
-    let mut out: Vec<BodyLine> = Vec::with_capacity(lines.len());
-    for mut line in lines {
-        if let Some(last) = line.spans.last_mut() {
-            let trimmed = last.text.trim_end().len();
-            last.text.truncate(trimmed);
-        }
-        line.spans.retain(|s| !s.text.is_empty());
-        if is_decoration(&line.text()) {
-            line.spans.clear();
-        }
-        if line.is_blank() {
-            line.spans.clear();
-            if out.last().is_none_or(|l| l.is_blank()) {
-                continue;
-            }
-        }
-        out.push(line);
-    }
-    while out.last().is_some_and(|l| l.is_blank()) {
-        out.pop();
-    }
-    out
 }
 
 /// The decoded bytes of attachment number `index`.

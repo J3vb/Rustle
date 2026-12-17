@@ -104,7 +104,7 @@ pub fn utf16_ranges_to_bytes(text: &str, places: &[(u32, u32)]) -> Vec<Range<usi
     let mut wanted: Vec<(usize, usize, bool)> = Vec::with_capacity(places.len() * 2);
     for (i, (start, len)) in places.iter().enumerate() {
         wanted.push((*start as usize, i, false));
-        wanted.push((*start as usize + *len as usize, i, true));
+        wanted.push(((*start as usize).saturating_add(*len as usize), i, true));
     }
     wanted.sort_unstable();
     let mut found: Vec<(Option<usize>, Option<usize>)> = vec![(None, None); places.len()];
@@ -130,7 +130,7 @@ pub fn utf16_ranges_to_bytes(text: &str, places: &[(u32, u32)]) -> Vec<Range<usi
 /// Turn a place in UTF-16 units (what Windows counts in) into a byte range of `text`.
 /// `None` when it does not fall on whole characters inside the text.
 pub fn utf16_to_bytes(text: &str, start: u32, len: u32) -> Option<Range<usize>> {
-    let (start, end) = (start as usize, start as usize + len as usize);
+    let (start, end) = (start as usize, (start as usize).saturating_add(len as usize));
     let mut units = 0usize;
     let (mut from, mut to) = (None, None);
     for (byte, c) in text.char_indices() {

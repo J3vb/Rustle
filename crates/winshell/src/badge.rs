@@ -223,6 +223,16 @@ mod windows_impl {
             let color = CreateBitmap(size, size, 1, 32, Some(pixels.as_ptr().cast()));
             let mask_bits = [0u8; (super::SIZE * super::SIZE) / 8];
             let mask = CreateBitmap(size, size, 1, 1, Some(mask_bits.as_ptr().cast()));
+            if color.is_invalid() || mask.is_invalid() {
+                if !color.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(color.0));
+                }
+                if !mask.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(mask.0));
+                }
+                tracing::warn!("could not create badge icon bitmaps");
+                return None;
+            }
             let info = ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
             let icon = CreateIconIndirect(&info);
             let _ = DeleteObject(HGDIOBJ(color.0));

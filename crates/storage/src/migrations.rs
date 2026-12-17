@@ -398,4 +398,12 @@ pub const MIGRATIONS: &[&str] = &[
         used_at  INTEGER NOT NULL
     );
     "#,
+    // 31: secondary indexes for background cleanups, indexing, contacts, outbox, and drafts.
+    r#"
+    CREATE INDEX message_bodies_unindexed ON message_bodies(message_id) WHERE indexed = 0;
+    CREATE INDEX web_images_fetched_at ON web_images(fetched_at);
+    CREATE INDEX contact_emails_lower_email ON contact_emails(lower(email));
+    CREATE INDEX outbox_state ON outbox(state);
+    CREATE INDEX drafts_account ON drafts(account_id);
+    "#,
 ];

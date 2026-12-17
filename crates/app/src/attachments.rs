@@ -47,7 +47,7 @@ pub fn safe_file_name(name: &str) -> String {
     let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
         || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && matches!(&stem[3..], "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
+            && matches!(&stem[3..], "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
     if out.is_empty() || out.chars().all(|c| c == '.') {
         "attachment".into()
     } else if reserved {
@@ -78,7 +78,7 @@ pub fn safe_to_open(path: &Path) -> bool {
 
 /// Tell Windows the file came from outside, like a browser download does. Windows
 /// and Office then warn or open it in protected view. Does nothing on other systems.
-fn mark_as_downloaded(path: &Path) {
+pub fn mark_as_downloaded(path: &Path) {
     if cfg!(windows) {
         let mut stream = path.as_os_str().to_owned();
         stream.push(":Zone.Identifier");
@@ -152,7 +152,9 @@ mod tests {
         assert_eq!(safe_file_name("a:b?.txt"), "a_b_.txt");
         assert_eq!(safe_file_name("report.pdf. "), "report.pdf");
         assert_eq!(safe_file_name("con.txt"), "_con.txt");
+        assert_eq!(safe_file_name("COM0"), "_COM0");
         assert_eq!(safe_file_name("COM1"), "_COM1");
+        assert_eq!(safe_file_name("LPT0.txt"), "_LPT0.txt");
         assert_eq!(safe_file_name("COMPANY.txt"), "COMPANY.txt");
         assert_eq!(safe_file_name("Factuur maart.pdf"), "Factuur maart.pdf");
         assert_eq!(safe_file_name("CONOUT$.txt"), "_CONOUT$.txt");

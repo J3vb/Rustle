@@ -457,7 +457,9 @@ impl ImapConnection {
     /// `\\`) are keywords, or labels on Gmail.
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), ProtocolError> {
-        let set = uidset::format(uids);
+        if uids.is_empty() {
+            return Ok(());
+        }
         let gmail = self.caps().await?.3;
         let is_tag = |n: &&str| gmail && !n.starts_with('\\');
         // Gmail: a tag goes on as a label. It comes off as a label and as a keyword,
@@ -466,15 +468,18 @@ impl ImapConnection {
         let add: Vec<&str> = add.iter().copied().filter(|n| !is_tag(n)).collect();
         let remove_labels: Vec<&str> = remove.iter().copied().filter(is_tag).collect();
         let remove = remove.to_vec();
-        for (sign, item, names) in [
-            ('+', "FLAGS.SILENT", &add),
-            ('-', "FLAGS.SILENT", &remove),
-            ('+', "X-GM-LABELS", &add_labels),
-            ('-', "X-GM-LABELS", &remove_labels),
-        ] {
-            if !names.is_empty() {
-                // Through `ask`, so a server that refuses the change is heard.
-                self.ask(&format!("UID STORE {set} {sign}{item} ({})", names.join(" ")), |_| {}).await?;
+        for chunk in uidset::chunks(uids, 500) {
+            let set = uidset::format(chunk);
+            for (sign, item, names) in [
+                ('+', "FLAGS.SILENT", &add),
+                ('-', "FLAGS.SILENT", &remove),
+                ('+', "X-GM-LABELS", &add_labels),
+                ('-', "X-GM-LABELS", &remove_labels),
+            ] {
+                if !names.is_empty() {
+                    // Through `ask`, so a server that refuses the change is heard.
+                    self.ask(&format!("UID STORE {set} {sign}{item} ({})", names.join(" ")), |_| {}).await?;
+                }
             }
         }
         debug!(?add, ?remove, labels_added = add_labels.len(), labels_removed = remove_labels.len(), "flags stored");
@@ -556,7 +561,7 @@ impl ImapConnection {
             return Ok(());
         }
         let (has_move, ..) = self.caps().await?;
-        for chunk in uids.chunks(500) {
+        for chunk in uidset::chunks(uids, 500) {
             let set = uidset::format(chunk);
             if has_move {
                 self.session.uid_mv(&set, dest).await?;
@@ -576,11 +581,17 @@ impl ImapConnection {
             return Ok(());
         }
         let (_, uidplus, ..) = self.caps().await?;
-        let set = uidset::format(uids);
-        // Through `ask`: after a refused mark, the expunge below would delete nothing and say so.
-        self.ask(&format!("UID STORE {set} +FLAGS.SILENT (\\Deleted)"), |_| {}).await?;
-        let expunge = if uidplus { format!("UID EXPUNGE {set}") } else { "EXPUNGE".to_string() };
-        self.ask(&expunge, |_| {}).await?;
+        for chunk in uidset::chunks(uids, 500) {
+            let set = uidset::format(chunk);
+            // Through `ask`: after a refused mark, the expunge below would delete nothing and say so.
+            self.ask(&format!("UID STORE {set} +FLAGS.SILENT (\\Deleted)"), |_| {}).await?;
+            if uidplus {
+                self.ask(&format!("UID EXPUNGE {set}"), |_| {}).await?;
+            }
+        }
+        if !uidplus {
+            self.ask("EXPUNGE", |_| {}).await?;
+        }
         debug!(uidplus, "messages expunged");
         Ok(())
     }

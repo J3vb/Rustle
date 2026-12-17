@@ -40,6 +40,9 @@ pub fn check_feed_url(text: &str) -> Result<String, String> {
         Some(h) if h.contains('.') => {}
         _ => return Err("The link needs a server name, like calendar.google.com.".into()),
     }
+    if !rustle_protocol::net::is_public_url(&url, true) {
+        return Err("The calendar link cannot point to this computer or the local network.".into());
+    }
     Ok(url.to_string())
 }
 
@@ -141,18 +144,26 @@ fn runs_too_often(rule: &str) -> bool {
 /// Download a feed with a plain GET: no login, no cookies, https only (also
 /// after a redirect), at most `MAX_BYTES`.
 pub async fn download(url: &str) -> Result<Vec<u8>, EngineError> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| EngineError::Server(e.to_string()))?;
+    if !rustle_protocol::net::is_public_url(&parsed, true) {
+        return Err(EngineError::Server("the calendar link cannot point to this computer or the local network".into()));
+    }
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     let client = match CLIENT.get() {
         Some(c) => c,
         None => {
             let built = reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
+                .no_proxy()
+                .dns_resolver(std::sync::Arc::new(rustle_protocol::net::PublicOnly))
                 .user_agent("Rustle calendar")
                 .redirect(reqwest::redirect::Policy::custom(|attempt| {
                     if attempt.previous().len() >= 5 {
                         attempt.error("too many redirects")
                     } else if attempt.url().scheme() != "https" {
                         attempt.error("redirect to an insecure address")
+                    } else if !rustle_protocol::net::is_public_url(attempt.url(), true) {
+                        attempt.error("redirect to a local address")
                     } else {
                         attempt.follow()
                     }
@@ -162,7 +173,7 @@ pub async fn download(url: &str) -> Result<Vec<u8>, EngineError> {
             CLIENT.get_or_init(|| built)
         }
     };
-    let mut resp = client.get(url).send().await.map_err(|e| EngineError::Server(e.without_url().to_string()))?;
+    let mut resp = client.get(parsed).send().await.map_err(|e| EngineError::Server(e.without_url().to_string()))?;
     if !resp.status().is_success() {
         return Err(EngineError::Server(format!("the calendar link answered HTTP {}", resp.status().as_u16())));
     }
@@ -254,6 +265,9 @@ mod tests {
         assert!(check_feed_url("https://me:pw@example.org/h.ics").is_err());
         assert!(check_feed_url("file:///C:/x.ics").is_err());
         assert!(check_feed_url("https://intranet/h.ics").is_err());
+        assert!(check_feed_url("https://127.0.0.1/h.ics").is_err());
+        assert!(check_feed_url("https://169.254.169.254/latest/meta-data/").is_err());
+        assert!(check_feed_url("https://router.local/h.ics").is_err());
         assert!(check_feed_url("").is_err());
     }
 

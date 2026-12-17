@@ -87,6 +87,7 @@ impl DavClient {
     pub fn new(username: &str, creds: Credentials, trusted: Vec<String>) -> Result<Self, ProtocolError> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("Rustle")
             .build()
@@ -127,6 +128,9 @@ impl DavClient {
                 // Never send the password over plain HTTP because a server said so.
                 if next.scheme() != "https" && url.scheme() == "https" {
                     return Err(ProtocolError::Http("server redirected to an insecure address".into()));
+                }
+                if !is_loopback(&url) && (is_loopback(&next) || !crate::net::is_public_url(&next, false)) {
+                    return Err(ProtocolError::Http("server redirected to a local address".into()));
                 }
                 url = next;
                 continue;

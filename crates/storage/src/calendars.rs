@@ -154,6 +154,14 @@ impl Store {
         Ok(row)
     }
 
+    /// (URL, etag) of every event file in the calendar.
+    pub fn calendar_file_etags(&self, id: CalendarId) -> Result<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT url, etag FROM calendar_objects WHERE calendar_id = ?1 ORDER BY id")?;
+        let rows = stmt.query_map([id.0], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     /// (URL, `.ics` text) of every event file in the calendar.
     pub fn calendar_files(&self, id: CalendarId) -> Result<Vec<(String, String)>> {
         let conn = self.conn();

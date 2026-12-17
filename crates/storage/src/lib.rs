@@ -4,6 +4,7 @@
 //! WAL mode lets readers and one writer work at the same time.
 
 mod account_edits;
+mod bodies;
 mod calendars;
 mod contacts;
 mod drafts;
@@ -155,8 +156,14 @@ impl Store {
         let before: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         let result = f(&conn);
-        conn.pragma_update(None, "synchronous", before)?;
-        result
+        let restore = conn.pragma_update(None, "synchronous", before);
+        match result {
+            Ok(v) => {
+                restore?;
+                Ok(v)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn schema_version(&self) -> Result<u32> {
@@ -284,35 +291,30 @@ impl Store {
 
     /// Delete local folders that no longer exist on the server.
     pub fn remove_folders_except(&self, account: AccountId, keep: &[&str]) -> Result<usize> {
+        let keep: std::collections::HashSet<&str> = keep.iter().copied().collect();
         let existing = self.list_folders(account)?;
-        let conn = self.conn();
-        let mut removed = 0;
-        for f in existing.iter().filter(|f| !keep.contains(&f.path.as_str())) {
-            conn.execute("DELETE FROM folders WHERE id = ?1", [f.id.0])?;
-            debug!(path = %rustle_domain::folder_label(&f.path), "folder removed locally (gone on server)");
-            removed += 1;
+        let gone: Vec<_> = existing.into_iter().filter(|f| !keep.contains(f.path.as_str())).collect();
+        if gone.is_empty() {
+            return Ok(0);
         }
-        Ok(removed)
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM folders WHERE id = ?1")?;
+            for f in &gone {
+                stmt.execute([f.id.0])?;
+                debug!(path = %rustle_domain::folder_label(&f.path), "folder removed locally (gone on server)");
+            }
+        }
+        tx.commit()?;
+        Ok(gone.len())
     }
 
     /// Folders for one account, Inbox first, with unread/total counts.
     pub fn list_folders(&self, account: AccountId) -> Result<Vec<Folder>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(LIST_FOLDERS_SQL)?;
-        let rows = stmt.query_map([account.0], |r| {
-            let role: Option<String> = r.get(3)?;
-            Ok(Folder {
-                id: FolderId(r.get(0)?),
-                account_id: account,
-                path: r.get(1)?,
-                delimiter: r.get(2)?,
-                role: role.as_deref().and_then(FolderRole::parse),
-                uid_validity: r.get::<_, Option<i64>>(4)?.map(|v| v as u32),
-                unread: r.get::<_, i64>(5)? as u32,
-                total: r.get::<_, i64>(6)? as u32,
-                selectable: r.get::<_, i64>(7)? != 0,
-            })
-        })?;
+        let rows = stmt.query_map([account.0], read_folder_row)?;
         let mut folders = rows.collect::<std::result::Result<Vec<_>, _>>()?;
         sort_as_tree(&mut folders);
         Ok(folders)
@@ -320,14 +322,9 @@ impl Store {
 
     /// One folder by id, with its counts.
     pub fn folder(&self, id: FolderId) -> Result<Folder> {
-        let account: i64 = self
-            .conn()
-            .query_row("SELECT account_id FROM folders WHERE id = ?1", [id.0], |r| r.get(0))
+        self.conn()
+            .query_row(FOLDER_SQL, [id.0], read_folder_row)
             .optional()?
-            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
-        self.list_folders(AccountId(account))?
-            .into_iter()
-            .find(|f| f.id == id)
             .ok_or_else(|| StoreError::NotFound(id.to_string()))
     }
 
@@ -636,63 +633,6 @@ impl Store {
         Ok(n > 0)
     }
 
-    pub fn save_body(&self, id: MessageId, raw: &[u8]) -> Result<()> {
-        self.conn().execute(
-            "INSERT INTO message_bodies (message_id, raw) VALUES (?1, ?2)
-             ON CONFLICT (message_id) DO UPDATE SET raw = excluded.raw, fetched_at = unixepoch(), indexed = 0",
-            params![id.0, raw],
-        )?;
-        Ok(())
-    }
-
-    pub fn get_body(&self, id: MessageId) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .conn()
-            .query_row("SELECT raw FROM message_bodies WHERE message_id = ?1", [id.0], |r| r.get(0))
-            .optional()?)
-    }
-
-    /// Remember a downloaded picture. An empty `data` marks one that should not be
-    /// shown (failed, too big, or a tracking pixel), so it is not downloaded again.
-    pub fn save_web_image(&self, url: &str, mime: &str, data: &[u8]) -> Result<()> {
-        self.conn().execute(
-            "INSERT INTO web_images (url, mime, data) VALUES (?1, ?2, ?3)
-             ON CONFLICT (url) DO UPDATE SET mime = excluded.mime, data = excluded.data, fetched_at = unixepoch()",
-            params![url, mime, data],
-        )?;
-        Ok(())
-    }
-
-    /// Forget pictures downloaded before `before` (Unix seconds), so the cache does not
-    /// grow forever. A mail opened later downloads its pictures again. Returns how many.
-    pub fn web_images_forget_before(&self, before: i64) -> Result<usize> {
-        Ok(self.conn().execute("DELETE FROM web_images WHERE fetched_at < ?1", params![before])?)
-    }
-
-    /// A stored picture as (mime type, bytes). Bytes are empty for one that is not shown.
-    pub fn web_image(&self, url: &str) -> Result<Option<(String, Vec<u8>)>> {
-        Ok(self
-            .conn()
-            .query_row("SELECT mime, data FROM web_images WHERE url = ?1", [url], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?)
-    }
-
-    /// Make the readable text of a downloaded message searchable.
-    pub fn index_body_text(&self, id: MessageId, text: &str) -> Result<()> {
-        let conn = self.conn();
-        conn.execute("UPDATE message_search SET body = ?2 WHERE rowid = ?1", params![id.0, text])?;
-        conn.execute("UPDATE message_bodies SET indexed = 1 WHERE message_id = ?1", [id.0])?;
-        Ok(())
-    }
-
-    /// Downloaded messages whose text is not searchable yet.
-    pub fn unindexed_bodies(&self, limit: u32) -> Result<Vec<(MessageId, Vec<u8>)>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT message_id, raw FROM message_bodies WHERE indexed = 0 LIMIT ?1")?;
-        let rows = stmt.query_map([limit], |r| Ok((MessageId(r.get(0)?), r.get(1)?)))?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
-    }
-
     /// Search all accounts and folders, newest first. See [`SearchQuery`] for the syntax.
     pub fn search(&self, query: &str, limit: u32) -> Result<Vec<MessageSummary>> {
         self.search_in(query, &SearchScope::All, SearchOrder::Newest, limit)
@@ -799,15 +739,23 @@ impl Store {
     /// The unread messages of a folder (all of them, not just the ones a list shows).
     pub fn unread_messages(&self, folder: FolderId) -> Result<Vec<MessageId>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT id FROM messages WHERE folder_id = ?1 AND (flags & 1) = 0")?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM messages
+             WHERE folder_id = ?1 AND (flags & 1) = 0
+               AND NOT EXISTS (SELECT 1 FROM snoozed s WHERE s.message_id = messages.id)",
+        )?;
         let rows = stmt.query_map([folder.0], |r| r.get(0).map(MessageId))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn count_messages(&self, folder: FolderId) -> Result<u32> {
-        Ok(self.conn().query_row("SELECT COUNT(*) FROM messages WHERE folder_id = ?1", [folder.0], |r| {
-            r.get::<_, i64>(0).map(|v| v as u32)
-        })?)
+        Ok(self.conn().query_row(
+            "SELECT COUNT(*) FROM messages
+             WHERE folder_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM snoozed s WHERE s.message_id = messages.id)",
+            [folder.0],
+            |r| r.get::<_, i64>(0).map(|v| v as u32),
+        )?)
     }
 }
 
@@ -895,17 +843,44 @@ pub(crate) fn summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSumm
     })
 }
 
-/// Folders with their unread and total counts. Answered from the
-/// `messages_folder_flags` index alone, without reading the mail rows.
-const LIST_FOLDERS_SQL: &str = "SELECT f.id, f.path, f.delimiter, f.role, f.uid_validity,
-        COALESCE(SUM(CASE WHEN (m.flags & 1) = 0 THEN 1 ELSE 0 END), 0),
-        COUNT(m.id), f.selectable
-     FROM folders f LEFT JOIN messages m ON m.folder_id = f.id
+fn read_folder_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Folder> {
+    let role: Option<String> = r.get(4)?;
+    Ok(Folder {
+        id: FolderId(r.get(0)?),
+        account_id: AccountId(r.get(1)?),
+        path: r.get(2)?,
+        delimiter: r.get(3)?,
+        role: role.as_deref().and_then(FolderRole::parse),
+        uid_validity: r.get::<_, Option<i64>>(5)?.map(|v| v as u32),
+        unread: r.get::<_, i64>(6)? as u32,
+        total: r.get::<_, i64>(7)? as u32,
+        selectable: r.get::<_, i64>(8)? != 0,
+    })
+}
+
+/// Folders with their unread and total counts (excluding snoozed mail).
+const LIST_FOLDERS_SQL: &str = "SELECT f.id, f.account_id, f.path, f.delimiter, f.role, f.uid_validity,
+        COALESCE(SUM(CASE WHEN sn.message_id IS NULL AND (m.flags & 1) = 0 THEN 1 ELSE 0 END), 0),
+        COUNT(CASE WHEN sn.message_id IS NULL THEN m.id END),
+        f.selectable
+     FROM folders f
+     LEFT JOIN messages m ON m.folder_id = f.id
+     LEFT JOIN snoozed sn ON sn.message_id = m.id
      WHERE f.account_id = ?1
      GROUP BY f.id";
 
+const FOLDER_SQL: &str = "SELECT f.id, f.account_id, f.path, f.delimiter, f.role, f.uid_validity,
+        COALESCE(SUM(CASE WHEN sn.message_id IS NULL AND (m.flags & 1) = 0 THEN 1 ELSE 0 END), 0),
+        COUNT(CASE WHEN sn.message_id IS NULL THEN m.id END),
+        f.selectable
+     FROM folders f
+     LEFT JOIN messages m ON m.folder_id = f.id
+     LEFT JOIN snoozed sn ON sn.message_id = m.id
+     WHERE f.id = ?1
+     GROUP BY f.id";
+
 /// Finds the other copies through the `messages_message_id` index.
-const COPY_FLAGS_SQL: &str = "UPDATE messages SET flags = (SELECT flags FROM messages WHERE id = ?1),
+pub(crate) const COPY_FLAGS_SQL: &str = "UPDATE messages SET flags = (SELECT flags FROM messages WHERE id = ?1),
          flags_changed_at = unixepoch()
      WHERE id != ?1
        AND message_id_header IS NOT NULL

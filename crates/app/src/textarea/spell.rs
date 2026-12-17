@@ -34,22 +34,39 @@ pub(super) struct Menu {
 /// Split `pieces` (length, marks) where misspelled ranges start and end, and say for
 /// each part whether it is misspelled.
 pub(super) fn split<M: Copy>(pieces: &[(usize, M)], wrong: &[Range<usize>]) -> Vec<(usize, M, bool)> {
-    let mut cuts: Vec<usize> = wrong.iter().flat_map(|r| [r.start, r.end]).collect();
-    let mut out = Vec::new();
-    let mut at = 0;
+    let ordered = wrong.windows(2).all(|w| w[0].end <= w[1].start) && wrong.iter().all(|r| r.start <= r.end);
+    let wrong: std::borrow::Cow<'_, [Range<usize>]> = if ordered {
+        std::borrow::Cow::Borrowed(wrong)
+    } else {
+        let mut sorted = wrong.to_vec();
+        sorted.sort_by_key(|r| (r.start, r.end));
+        std::borrow::Cow::Owned(sorted)
+    };
+    let mut out = Vec::with_capacity(pieces.len() + wrong.len());
+    let (mut at, mut wi) = (0usize, 0usize);
     for &(len, marks) in pieces {
         let end = at + len;
-        let mut start = at;
-        cuts.retain(|c| *c > at);
-        let mut inner: Vec<usize> = cuts.iter().copied().filter(|c| *c < end).collect();
-        inner.sort_unstable();
-        inner.dedup();
-        inner.push(end);
-        for cut in inner {
-            if cut > start {
-                let bad = wrong.iter().any(|r| r.start <= start && cut <= r.end);
-                out.push((cut - start, marks, bad));
-                start = cut;
+        let mut pos = at;
+        while pos < end {
+            while wi < wrong.len() && wrong[wi].end <= pos {
+                wi += 1;
+            }
+            match wrong.get(wi) {
+                Some(w) if w.start < end => {
+                    if w.start > pos {
+                        out.push((w.start - pos, marks, false));
+                        pos = w.start;
+                    }
+                    let stop = w.end.min(end);
+                    if stop > pos {
+                        out.push((stop - pos, marks, true));
+                        pos = stop;
+                    }
+                }
+                _ => {
+                    out.push((end - pos, marks, false));
+                    pos = end;
+                }
             }
         }
         at = end;
@@ -93,19 +110,33 @@ impl TextArea {
         }
         spell.due = false;
         let text = &self.content;
-        let Some(wrong) = spell.checker.check(text) else {
+        // Quoted lines (the mail being answered) are blanked with spaces of identical byte
+        // length so the checker skips them while keeping later UTF-8 byte offsets exact.
+        let lines = crate::textarea::line_ranges(text);
+        let has_quotes = lines.iter().any(|r| text[r.clone()].trim_start().starts_with('>'));
+        let checked = if has_quotes {
+            let mut masked = String::with_capacity(text.len());
+            for (i, r) in lines.into_iter().enumerate() {
+                if i > 0 {
+                    masked.push('\n');
+                }
+                if text[r.clone()].trim_start().starts_with('>') {
+                    masked.extend(std::iter::repeat_n(' ', r.len()));
+                } else {
+                    masked.push_str(&text[r]);
+                }
+            }
+            spell.checker.check(&masked)
+        } else {
+            spell.checker.check(text)
+        };
+        let Some(wrong) = checked else {
             // Not checked this time (Windows' checker is busy): try again after a pause.
             // The old marks stay until then.
             Self::plan_spell_check(spell, cx);
             return;
         };
-        // Quoted lines (the mail being answered) are not the user's to fix.
-        let quoted = crate::textarea::line_ranges(text)
-            .into_iter()
-            .filter(|r| text[r.clone()].trim_start().starts_with('>'))
-            .collect::<Vec<_>>();
-        spell.wrong =
-            wrong.into_iter().filter(|w| !quoted.iter().any(|q| q.start <= w.start && w.end <= q.end)).collect();
+        spell.wrong = wrong;
         spell.checked = Some(self.content.clone());
     }
 
@@ -324,6 +355,20 @@ mod tests {
         cx.simulate_input("> helo from you");
         pause(cx);
         assert!(area.read_with(cx, |a, _| a.misspelled().is_empty()));
+    }
+
+    #[gpui::test]
+    fn quoted_utf8_lines_preserve_later_misspelled_offsets(cx: &mut TestAppContext) {
+        let (area, cx) = open(cx, Rc::new(Fake::default()));
+        cx.simulate_input("> Café helo résumé");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("helo ok");
+        pause(cx);
+        let wrong = area.read_with(cx, |a, _| a.misspelled());
+        let text = area.read_with(cx, |a, _| a.text().to_string());
+        assert_eq!(wrong.len(), 1);
+        assert_eq!(&text[wrong[0].clone()], "helo");
+        assert!(wrong[0].start > "> Café helo résumé".len());
     }
 
     /// Review: an edit before a mark, then the cursor moved past it, left the old mark

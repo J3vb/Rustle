@@ -162,6 +162,7 @@ impl MailView {
         // for it (the checks every 2 seconds try again), but not for ever. Lock now, Windows
         // lock and sleep lock at once (security first); the mail is then kept in Drafts too.
         let sending = self.compose.as_deref().is_some_and(|c| c.read(cx).busy)
+            || self.popped.iter().any(|p| p.compose.read(cx).busy)
             || self
                 .readers
                 .iter()
@@ -181,6 +182,7 @@ impl MailView {
         // A mail still being sent after the wait is kept as a draft too: a copy in Drafts is
         // better than a mail that is lost. The unlock screen says so.
         let mut composes: Vec<_> = self.compose.as_deref().cloned().into_iter().collect();
+        composes.extend(self.popped.iter().map(|p| p.compose.clone()));
         for (_, w) in &self.readers {
             if let Ok(Some(c)) = w.read(cx).map(|r| r.compose.as_deref().cloned()) {
                 composes.push(c);
@@ -192,15 +194,20 @@ impl MailView {
             });
         }
         self.close_readers(cx);
-        // A one-mail window that opened but is not in the list yet closes too.
+        // Any mail, text, or compose window that opened but is not in the list yet closes too.
         let me = cx.entity();
         for window in cx.windows() {
-            let Some(handle) = window.downcast::<MailView>() else { continue };
-            if handle.entity(cx).is_ok_and(|e| e != me) {
-                let _ = handle.update(cx, |reader, window, cx| {
-                    reader.keep_draft_now(cx);
-                    window.remove_window();
-                });
+            if let Some(handle) = window.downcast::<MailView>() {
+                if handle.entity(cx).is_ok_and(|e| e != me) {
+                    let _ = handle.update(cx, |reader, window, cx| {
+                        reader.keep_draft_now(cx);
+                        window.remove_window();
+                    });
+                }
+            } else if let Some(handle) = window.downcast::<super::mail_file::TextWindow>() {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            } else if let Some(handle) = window.downcast::<super::compose_window::ComposeWindow>() {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
         }
         let mut not_kept = self.not_kept();

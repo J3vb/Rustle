@@ -36,20 +36,55 @@ fn claim_named(name: &str, wake: bool) -> Claim {
     }
 }
 
+/// Release the held single-instance mutex before spawning a restarted copy after an update.
+pub fn release() {
+    #[cfg(windows)]
+    windows_impl::release();
+}
+
 #[cfg(windows)]
 #[expect(unsafe_code, reason = "mutex and event calls into Win32; each block says why it is safe")]
 mod windows_impl {
-    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0};
+    use std::sync::Mutex;
+
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0, WIN32_ERROR,
+    };
     use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForSingleObject};
     use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
     use windows::core::HSTRING;
 
     use super::Claim;
 
-    /// A handle that is only waited on or signalled; safe to move to the waiting thread.
+    const ERROR_ACCESS_DENIED_CODE: u32 = 5;
+
+    static HELD_MUTEXES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    /// A handle closed when dropped; safe to move across threads (only used to wait/signal/close).
     struct Handle(HANDLE);
-    // SAFETY: a Win32 event handle may be used from any thread; it is only waited on there.
+    // SAFETY: a Win32 mutex/event handle may be used from any thread; it is only waited on or closed.
     unsafe impl Send for Handle {}
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` is an owned Win32 handle not closed elsewhere.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub fn release() {
+        let handles: Vec<usize> = HELD_MUTEXES.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
+        for raw in handles {
+            // SAFETY: each stored raw value came from an owned open mutex handle.
+            unsafe {
+                let _ = CloseHandle(HANDLE(raw as *mut _));
+            }
+        }
+    }
 
     pub fn claim(name: &str, wake: bool) -> Claim {
         let mutex_name = HSTRING::from(format!("Local\\{name}.Instance"));
@@ -59,6 +94,10 @@ mod windows_impl {
         // SAFETY: no security attributes, and the name is a valid HSTRING that outlives the call.
         let event = match unsafe { CreateEventW(None, false, false, &event_name) } {
             Ok(e) => Handle(e),
+            Err(e) if e.code() == WIN32_ERROR(ERROR_ACCESS_DENIED_CODE).to_hresult() => {
+                tracing::warn!(error = %e, "single-copy event access denied; treating as second copy");
+                return Claim::Second;
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "a second start can't bring this window back");
                 return super::claim_unguarded();
@@ -69,7 +108,11 @@ mod windows_impl {
         // SAFETY: only reads this thread's last error, right after CreateMutexW set it.
         let taken = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         let mutex = match mutex {
-            Ok(m) => m,
+            Ok(m) => Handle(m),
+            Err(e) if e.code() == WIN32_ERROR(ERROR_ACCESS_DENIED_CODE).to_hresult() => {
+                tracing::warn!(error = %e, "single-copy mutex access denied; treating as second copy");
+                return Claim::Second;
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "no single-copy guard; going on without it");
                 return super::claim_unguarded();
@@ -79,15 +122,12 @@ mod windows_impl {
             if wake {
                 wake_first(event.0);
             }
-            // SAFETY: both handles were made above, are open, and are not used after this.
-            unsafe {
-                let _ = CloseHandle(mutex);
-                let _ = CloseHandle(event.0);
-            }
             return Claim::Second;
         }
-        // The mutex handle is never closed: Windows frees it when this copy ends.
-        let _ = mutex;
+        // Keep the mutex handle alive for the session; `release()` closes it before restart.
+        let raw = mutex.0.0 as usize;
+        std::mem::forget(mutex);
+        HELD_MUTEXES.lock().unwrap_or_else(|e| e.into_inner()).push(raw);
         let (tx, asks) = async_channel::unbounded();
         let spawned = std::thread::Builder::new().name("single-copy".into()).spawn(move || {
             let event = event;

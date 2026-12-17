@@ -230,11 +230,18 @@ impl TokenSet {
     }
 }
 
-fn http_client() -> Result<oauth2::reqwest::Client, OAuthError> {
-    oauth2::reqwest::ClientBuilder::new()
+fn http_client() -> Result<&'static oauth2::reqwest::Client, OAuthError> {
+    static CLIENT: std::sync::OnceLock<oauth2::reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let built = oauth2::reqwest::ClientBuilder::new()
+        .timeout(Duration::from_secs(30))
+        .no_proxy()
         .redirect(oauth2::reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| OAuthError::Token(e.to_string()))
+        .map_err(|e| OAuthError::Token(e.to_string()))?;
+    Ok(CLIENT.get_or_init(|| built))
 }
 
 fn to_token_set<T: TokenResponse>(t: &T) -> TokenSet {
@@ -276,7 +283,7 @@ pub async fn authorize_interactive(p: &OAuthProvider, login_hint: &str) -> Resul
     // Not `open::that`: on Windows it starts powershell.exe by name, and Windows looks
     // for that next to rustle.exe first (often Downloads, where attachments land).
     if let Err(e) = open::that_detached(url.as_str()) {
-        warn!(error = %e, "could not open browser; open this URL yourself: {url}");
+        warn!(error = %e, provider = p.name, "could not open browser for sign-in");
     }
 
     let (code, _) = tokio::time::timeout(Duration::from_secs(300), wait_for_redirect(&listener, csrf.secret()))
@@ -289,7 +296,7 @@ pub async fn authorize_interactive(p: &OAuthProvider, login_hint: &str) -> Resul
         exchange = exchange.add_extra_param("scope", p.mail_scopes.join(" "));
     }
     let token =
-        exchange.request_async(&http_client()?).await.map_err(|e| OAuthError::Token(describe_token_error(&e)))?;
+        exchange.request_async(http_client()?).await.map_err(|e| OAuthError::Token(describe_token_error(&e)))?;
     info!(has_refresh = token.refresh_token().is_some(), "signed in");
     Ok(to_token_set(&token))
 }
@@ -310,7 +317,7 @@ pub async fn refresh_with(p: &OAuthProvider, refresh_token: &str, scopes: &[Stri
     let token = client
         .exchange_refresh_token(&RefreshToken::new(refresh_token.to_string()))
         .add_scopes(scopes.iter().cloned().map(Scope::new))
-        .request_async(&http_client()?)
+        .request_async(http_client()?)
         .await
         .map_err(|e| {
             let text = describe_token_error(&e);
@@ -373,6 +380,21 @@ async fn wait_for_redirect_with(
                 continue;
             }
         }
+        let mut header_bytes = 0usize;
+        for _ in 0..64 {
+            let mut hdr = String::new();
+            let mut hdr_reader = tokio::io::AsyncReadExt::take(&mut reader, 4096);
+            match tokio::time::timeout(per_connection, hdr_reader.read_line(&mut hdr)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    header_bytes += n;
+                    if hdr == "\r\n" || hdr == "\n" || header_bytes >= 16 * 1024 {
+                        break;
+                    }
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
 
         let result = match parse_redirect(&line) {
             Err(OAuthError::BadRedirect(why)) => Err(OAuthError::BadRedirect(why)),
@@ -388,11 +410,13 @@ async fn wait_for_redirect_with(
             Err(_) => "Sign-in did not work. Go back to Rustle: it says what went wrong and what to change.",
         };
         let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncache-control: no-store\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
             body.len(),
             body
         );
         let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
         match result {
             Err(OAuthError::BadRedirect(_)) => continue,
             other => return other,

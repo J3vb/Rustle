@@ -9,398 +9,22 @@ use std::time::Duration;
 use async_channel::{Receiver, Sender};
 use futures::FutureExt;
 use rustle_accounts::{Authorizer, CredentialSource, SecretStore};
-use rustle_domain::{
-    AccountConfig, AccountId, CalendarId, DraftContent, Flags, FolderId, FolderRole, MessageId, NewMail, OutboxId,
-    OutgoingDraft, Secret, ServerConfig,
-};
+use rustle_domain::{AccountId, FolderId, FolderRole};
 use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
 
 mod after;
 
-use crate::actions::{FlagChange, FolderEdit, SessionPool};
+use crate::actions::SessionPool;
 use crate::backend::MailBackend;
 use crate::setup::AccountSetup;
-use crate::sync::{SyncOptions, SyncReport, sync_account_kept};
+use crate::sync::{SyncOptions, sync_account_kept};
 
-#[path = "runtime/calendars.rs"]
 mod calendars;
-#[path = "runtime/closing.rs"]
 mod closing;
+mod messages;
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a command is sent once over a channel; the size of the biggest one (Send) costs nothing"
-)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Command {
-    SyncAll,
-    /// Download the newer version that `UpdateAvailable` announced.
-    DownloadUpdate,
-    SyncAccount(AccountId),
-    /// Change how often every account is synced by itself. `None`: only when asked.
-    SetSyncInterval(Option<Duration>),
-    /// Download the next batch of mail that is older than what the folder holds.
-    LoadOlder(FolderId),
-    /// Download a message's full content so it can be shown.
-    FetchBody(MessageId),
-    SetFlags {
-        message: MessageId,
-        change: FlagChange,
-    },
-    /// The same flag change on many messages at once.
-    SetFlagsMany {
-        messages: Vec<MessageId>,
-        change: FlagChange,
-    },
-    /// Mark every unread message of the folder as read.
-    MarkFolderRead(FolderId),
-    /// Delete everything in a Trash or Junk folder for good.
-    EmptyFolder(FolderId),
-    /// Make a new folder, inside `parent` or at the top of the account.
-    CreateFolder {
-        account: AccountId,
-        parent: Option<FolderId>,
-        name: String,
-    },
-    RenameFolder {
-        folder: FolderId,
-        name: String,
-    },
-    /// Delete a folder; its mail goes to Trash first when the account has one.
-    DeleteFolder(FolderId),
-    /// Sign in, check the login, save the account, then sync it.
-    AddAccount {
-        config: AccountConfig,
-        password: Option<Secret>,
-    },
-    /// New password or OAuth sign-in for an existing account.
-    SignIn {
-        account: AccountId,
-        password: Option<Secret>,
-        /// New incoming and outgoing server, for an account with its own servers.
-        servers: Option<(ServerConfig, ServerConfig)>,
-    },
-    RemoveAccount(AccountId),
-    /// Check a written message and put it in the outbox; it is sent from there.
-    /// `source`: the compose screen as it was, to change the message again later.
-    Send {
-        account: AccountId,
-        draft: OutgoingDraft,
-        source: Option<Box<DraftContent>>,
-    },
-    /// Look at the outbox now: "Send now" was pressed on something in it.
-    SendOutbox,
-    /// Keep this version of a draft in the server's Drafts folder, in place of the last one.
-    SaveDraftOnServer {
-        account: AccountId,
-        draft: Box<OutgoingDraft>,
-        token: String,
-    },
-    /// Remove a draft's copy from the server's Drafts folder.
-    DeleteDraftOnServer {
-        account: AccountId,
-        token: String,
-    },
-    /// Move messages to another folder of the same account.
-    Move {
-        messages: Vec<MessageId>,
-        to: FolderId,
-    },
-    /// Move to Trash, or delete for good when already in Trash.
-    Delete(Vec<MessageId>),
-    /// Download the web pictures an open message shows.
-    FetchImages {
-        message: MessageId,
-        urls: Vec<String>,
-    },
-    /// Run the account's mail rules on everything in this folder.
-    RunRules(FolderId),
-    /// Leave the mailing list of this message with a one-click POST to `url`
-    /// (the mail's `List-Unsubscribe` address).
-    Unsubscribe {
-        message: MessageId,
-        url: String,
-    },
-    /// Create or change a calendar event.
-    SaveEvent(crate::calendar::EventDraft),
-    DeleteEvent {
-        calendar: CalendarId,
-        url: String,
-    },
-    /// After answering an invitation by mail: put the answer in the account's own calendar.
-    WriteInviteAnswer {
-        account: AccountId,
-        /// The calendar text of the invitation (METHOD:REQUEST).
-        invite: String,
-        answer: rustle_calendar::Answer,
-    },
-    /// Subscribe the account to a web calendar (an `.ics` or `webcal://` link).
-    SubscribeCalendar {
-        account: AccountId,
-        url: String,
-    },
-    /// Remove a web calendar (only those; server calendars stay).
-    RemoveWebCalendar(CalendarId),
-    Shutdown,
-}
-
-impl Command {
-    /// A short description for logs. Never holds mail content or web addresses.
-    pub fn summary(&self) -> String {
-        match self {
-            Command::SyncAll => "SyncAll".into(),
-            Command::DownloadUpdate => "DownloadUpdate".into(),
-            Command::SyncAccount(a) => format!("SyncAccount {a}"),
-            Command::SetSyncInterval(d) => format!("SetSyncInterval {:?}", d.map(|d| d.as_secs())),
-            Command::LoadOlder(f) => format!("LoadOlder folder={f}"),
-            Command::FetchBody(m) => format!("FetchBody message={}", m.0),
-            Command::SetFlags { message, change } => format!("SetFlags message={} {change:?}", message.0),
-            Command::SetFlagsMany { messages, change } => format!("SetFlagsMany count={} {change:?}", messages.len()),
-            Command::MarkFolderRead(f) => format!("MarkFolderRead folder={f}"),
-            Command::EmptyFolder(f) => format!("EmptyFolder folder={f}"),
-            Command::CreateFolder { account, parent, .. } => {
-                format!("CreateFolder account={account} inside={}", parent.map_or("-".to_string(), |p| p.to_string()))
-            }
-            Command::RenameFolder { folder, .. } => format!("RenameFolder folder={folder}"),
-            Command::DeleteFolder(f) => format!("DeleteFolder folder={f}"),
-            Command::AddAccount { .. } => "AddAccount".into(),
-            Command::SignIn { account, servers, .. } => format!("SignIn {account} new_servers={}", servers.is_some()),
-            Command::RemoveAccount(a) => format!("RemoveAccount {a}"),
-            Command::SendOutbox => "SendOutbox".into(),
-            Command::SaveDraftOnServer { account, draft, .. } => {
-                format!("SaveDraftOnServer {account} files={}", draft.files.len())
-            }
-            Command::DeleteDraftOnServer { account, .. } => format!("DeleteDraftOnServer {account}"),
-            Command::Send { account, draft, .. } => {
-                format!(
-                    "Send {account} recipients={} attachments_from={:?} files={}",
-                    draft.to.len() + draft.cc.len() + draft.bcc.len(),
-                    draft.attachments_from.map(|m| m.0),
-                    draft.files.len()
-                )
-            }
-            Command::Move { messages, to } => format!("Move count={} to={to}", messages.len()),
-            Command::Delete(messages) => format!("Delete count={}", messages.len()),
-            Command::FetchImages { message, urls } => format!("FetchImages message={} count={}", message.0, urls.len()),
-            Command::RunRules(folder) => format!("RunRules folder={}", folder.0),
-            Command::Unsubscribe { message, .. } => format!("Unsubscribe message={}", message.0),
-            Command::SaveEvent(d) => format!("SaveEvent calendar={} new={}", d.calendar.0, d.url.is_none()),
-            Command::DeleteEvent { calendar, .. } => format!("DeleteEvent calendar={}", calendar.0),
-            Command::WriteInviteAnswer { account, answer, .. } => {
-                format!("WriteInviteAnswer account={} answer={}", account.0, answer.as_str())
-            }
-            Command::SubscribeCalendar { account, .. } => format!("SubscribeCalendar {account}"),
-            Command::RemoveWebCalendar(c) => format!("RemoveWebCalendar calendar={}", c.0),
-            Command::Shutdown => "Shutdown".into(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Event {
-    SyncStarted {
-        account: AccountId,
-    },
-    SyncFinished {
-        account: AccountId,
-        report: SyncReport,
-    },
-    SyncFailed {
-        account: AccountId,
-        error: String,
-        needs_sign_in: bool,
-    },
-    /// A newer Rustle is published. Nothing is downloaded until `DownloadUpdate`.
-    UpdateAvailable {
-        version: String,
-    },
-    /// The newer Rustle is downloaded and checked; it installs on restart.
-    UpdateReady {
-        version: String,
-        path: std::path::PathBuf,
-    },
-    UpdateFailed {
-        error: String,
-    },
-    /// Some folders of the account were synced: after a move, delete or send,
-    /// or because the server reported a change in the Inbox.
-    FoldersRefreshed {
-        account: AccountId,
-    },
-    /// Unread mail just arrived in the account's Inbox.
-    NewMail {
-        account: AccountId,
-        mail: Vec<NewMail>,
-    },
-    /// A batch of older mail was downloaded. `remaining` is still only on the server.
-    OlderLoaded {
-        folder: FolderId,
-        loaded: usize,
-        remaining: usize,
-    },
-    OlderFailed {
-        folder: FolderId,
-        error: String,
-    },
-    BodyReady {
-        message: MessageId,
-    },
-    BodyFailed {
-        message: MessageId,
-        error: String,
-    },
-    /// Flags now in effect. Sent after success, and after a failed change was undone.
-    FlagsUpdated {
-        message: MessageId,
-        flags: Flags,
-    },
-    ActionFailed {
-        message: MessageId,
-        error: String,
-    },
-    /// A flag change on many messages is done. `error`: some of them kept their old flags.
-    FlagsChanged {
-        changed: usize,
-        error: Option<String>,
-    },
-    AccountAdded {
-        account: AccountId,
-    },
-    SignedIn {
-        account: AccountId,
-    },
-    AccountRemoved {
-        account: AccountId,
-    },
-    /// Adding an account or signing in did not work. `error` is meant for the user.
-    AccountSetupFailed {
-        account: Option<AccountId>,
-        error: String,
-    },
-    /// The message passed the checks and is in the outbox. It is sent in the background.
-    SendQueued {
-        account: AccountId,
-        id: OutboxId,
-    },
-    /// Something in the outbox changed state (a try started, or a message
-    /// turned out to be cut off by closing the program).
-    OutboxChanged,
-    /// The mail server took a message; it left the outbox.
-    MessageSent {
-        account: AccountId,
-        saved_copy: bool,
-    },
-    /// Sending did not work. `error` is for the user, `kept` says where the message is now.
-    SendFailed {
-        account: AccountId,
-        error: String,
-        kept: Kept,
-    },
-    /// Messages were moved or deleted on the server.
-    Relocated {
-        account: AccountId,
-        count: usize,
-    },
-    /// A Trash or Junk folder was emptied on the server.
-    FolderEmptied {
-        account: AccountId,
-        count: usize,
-    },
-    /// A move or delete failed; the account is resynced so the messages come back.
-    /// `messages`: the mail it was about (none when emptying a folder failed).
-    RelocateFailed {
-        error: String,
-        messages: Vec<MessageId>,
-    },
-    /// A folder was made, renamed or deleted on the server and in the store.
-    FolderEdited {
-        account: AccountId,
-        edit: FolderEdit,
-    },
-    /// The server (or a check before it) said no; nothing changed. `folder`: the one to rename or delete.
-    FolderEditFailed {
-        folder: Option<FolderId>,
-        error: String,
-    },
-    /// `RunRules` is done: how many mails a rule did something with.
-    RulesRan {
-        folder: FolderId,
-        acted: usize,
-        error: Option<String>,
-    },
-    /// The pictures asked for with `FetchImages` are stored (or known not to load).
-    ImagesReady {
-        message: MessageId,
-    },
-    /// The answer to `Command::Unsubscribe`. `error`: why it did not work.
-    Unsubscribed {
-        message: MessageId,
-        error: Option<String>,
-    },
-    /// The account's calendars were synced. `changed`: events were added, changed or removed.
-    CalendarSynced {
-        account: AccountId,
-        changed: bool,
-    },
-    /// A web calendar was added (`SubscribeCalendar`).
-    WebCalendarAdded {
-        account: AccountId,
-        name: String,
-    },
-    /// Adding or removing a web calendar failed. `error` is for the user.
-    WebCalendarFailed {
-        error: String,
-    },
-    /// Calendar sync failed. Mail is not affected.
-    CalendarFailed {
-        account: AccountId,
-        error: String,
-        needs_sign_in: bool,
-    },
-    /// The account's address book was synced.
-    ContactsSynced {
-        account: AccountId,
-        changed: bool,
-    },
-    /// Contact sync failed. Mail and calendars are not affected.
-    ContactsFailed {
-        account: AccountId,
-        error: String,
-        needs_sign_in: bool,
-    },
-    /// An invitation answer was put in the user's calendar, or there was nothing to do.
-    InviteAnswerWritten {
-        account: AccountId,
-        written: crate::calendar::AnswerWritten,
-    },
-    /// The answer went out by mail, but the calendar could not be changed. `error` is for the user.
-    InviteAnswerNotWritten {
-        error: String,
-        needs_sign_in: bool,
-    },
-    /// An event was saved or deleted (on the server and in the store).
-    EventSaved {
-        account: AccountId,
-        deleted: bool,
-    },
-    /// Saving or deleting an event failed; nothing changed. `error` is for the user.
-    EventFailed {
-        error: String,
-        needs_sign_in: bool,
-    },
-}
-
-/// Where a message is after sending failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kept {
-    /// It did not pass the checks and never got into the outbox: the compose screen still has it.
-    No,
-    /// In the outbox. It is tried again by itself.
-    WillRetry,
-    /// In the outbox. It waits for the user: change it, delete it, or sign in again.
-    Stopped,
-}
+pub use messages::{Command, Event, Kept};
 
 /// Pictures from the web in mail are kept this long, then downloaded again when needed.
 const WEB_IMAGE_KEEP_DAYS: i64 = 30;
@@ -493,6 +117,9 @@ pub struct Engine {
     /// Counts sign-in attempts. A browser sign-in can wait five minutes; when
     /// the user has started a newer attempt, the old one's failure is not news.
     setup_attempt: std::sync::atomic::AtomicU64,
+    /// Background tasks whose progress need not delay shutdown (reading, syncs, setup, updates).
+    /// Closing aborts and drains them so no task retains a database handle past shutdown.
+    pub(super) reading: Mutex<tokio::task::JoinSet<()>>,
 }
 
 impl Engine {
@@ -533,6 +160,7 @@ impl Engine {
                     refresh_waiting: Mutex::new(HashSet::new()),
                     refresh_turn: Mutex::new(HashMap::new()),
                     setup_attempt: std::sync::atomic::AtomicU64::new(0),
+                    reading: Mutex::new(tokio::task::JoinSet::new()),
                 });
                 rt.block_on(engine.run(cmd_rx));
                 rt.shutdown_timeout(Duration::from_secs(5));
@@ -542,13 +170,28 @@ impl Engine {
         EngineHandle { commands: cmd_tx, events: ev_rx, thread: Some(thread) }
     }
 
+    pub(crate) fn spawn_reading<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let mut set = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        while set.try_join_next().is_some() {}
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        set.spawn(fut);
+    }
+
     #[expect(clippy::too_many_lines, reason = "one match over every command; each arm is short")]
     async fn run(self: Arc<Self>, commands: Receiver<Command>) {
         info!(interval = ?self.cfg.sync_interval, "engine started");
         let indexing = self.start_indexing();
         if let Some(updates) = self.cfg.updates.clone() {
             let events = self.events.clone();
-            tokio::spawn(async move {
+            self.spawn_reading(async move {
                 loop {
                     match crate::update::find(&crate::update::WebGet, &updates).await {
                         Ok(Some(offer)) => {
@@ -605,7 +248,7 @@ impl Engine {
                 }
                 Command::DownloadUpdate => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    self.spawn_reading(async move {
                         let ev = match &me.cfg.updates {
                             None => Event::UpdateFailed { error: "updates are off in this build".into() },
                             Some(cfg) => match crate::update::download(&crate::update::WebGet, cfg).await {
@@ -622,7 +265,7 @@ impl Engine {
                 Command::AddAccount { config, password } => {
                     let me = self.clone();
                     let attempt = self.next_setup_attempt();
-                    tokio::spawn(async move {
+                    self.spawn_reading(async move {
                         let result = me.setup().add(config, password).await;
                         match result {
                             Ok(account) => {
@@ -645,7 +288,7 @@ impl Engine {
                 Command::SignIn { account, password, servers } => {
                     let me = self.clone();
                     let attempt = self.next_setup_attempt();
-                    tokio::spawn(async move {
+                    self.spawn_reading(async move {
                         let result = me.setup().sign_in(account, password, servers).await;
                         match result {
                             Ok(()) => {
@@ -721,18 +364,55 @@ impl Engine {
                     });
                 }
                 Command::Delete(messages) => {
-                    let from = messages.first().and_then(|m| self.cfg.store.message_location(*m).ok());
-                    let account = from.as_ref().map(|l| l.account);
-                    // Mail lands in Trash, unless it was deleted from Trash itself.
-                    let trash = account
-                        .and_then(|a| self.folder_with_role(a, FolderRole::Trash))
-                        .filter(|t| from.as_ref().is_none_or(|l| l.folder != *t));
+                    let mut by_account: Vec<(Option<AccountId>, Vec<rustle_domain::MessageId>, Vec<FolderId>)> =
+                        Vec::new();
+                    for id in &messages {
+                        let loc = self.cfg.store.message_location(*id).ok();
+                        let account = loc.as_ref().map(|l| l.account);
+                        match by_account.iter_mut().find(|(a, _, _)| *a == account) {
+                            Some((_, ids, landed)) => {
+                                ids.push(*id);
+                                if landed.is_empty()
+                                    && let Some(a) = account
+                                    && let Some(trash) = self.folder_with_role(a, FolderRole::Trash)
+                                    && loc.as_ref().is_none_or(|l| l.folder != trash)
+                                {
+                                    landed.push(trash);
+                                }
+                            }
+                            None => {
+                                let trash = account
+                                    .and_then(|a| self.folder_with_role(a, FolderRole::Trash))
+                                    .filter(|t| loc.as_ref().is_none_or(|l| l.folder != *t));
+                                by_account.push((account, vec![*id], trash.into_iter().collect()));
+                            }
+                        }
+                    }
                     let me = self.clone();
                     let moving = self.relocating.clone().read_owned().await;
                     busy.spawn(async move {
-                        let result = me.pool.delete_messages(&messages).await;
+                        if by_account.is_empty() {
+                            let result = me.pool.delete_messages(&messages).await;
+                            drop(moving);
+                            me.after_relocate(None, messages, Vec::new(), result).await;
+                            return;
+                        }
+                        if by_account.len() == 1 {
+                            let (account, group, landed) = by_account.remove(0);
+                            let result = me.pool.delete_messages(&group).await;
+                            drop(moving);
+                            me.after_relocate(account, group, landed, result).await;
+                            return;
+                        }
+                        let mut outcomes = Vec::with_capacity(by_account.len());
+                        for (account, group, landed) in by_account {
+                            let result = me.pool.delete_messages(&group).await;
+                            outcomes.push((account, group, landed, result));
+                        }
                         drop(moving);
-                        me.after_relocate(account, messages, trash.into_iter().collect(), result).await;
+                        for (account, group, landed, result) in outcomes {
+                            me.clone().after_relocate(account, group, landed, result).await;
+                        }
                     });
                 }
                 Command::SaveEvent(draft) => {
@@ -775,14 +455,14 @@ impl Engine {
                 Command::Unsubscribe { message, url } => self.spawn_unsubscribe(message, url),
                 Command::FetchImages { message, urls } => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    self.spawn_reading(async move {
                         crate::images::fetch_all(&me.cfg.store, me.cfg.backend.as_ref(), &urls).await;
                         let _ = me.events.send(Event::ImagesReady { message }).await;
                     });
                 }
                 Command::LoadOlder(folder) => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    self.spawn_reading(async move {
                         let cfg = &me.cfg;
                         let result = match cfg.store.folder(folder).and_then(|f| cfg.store.get_account(f.account_id)) {
                             Ok(acc) => {
@@ -810,7 +490,7 @@ impl Engine {
                 }
                 Command::FetchBody(message) => {
                     let me = self.clone();
-                    tokio::spawn(async move {
+                    self.spawn_reading(async move {
                         let ev = match me.pool.fetch_body(message).await {
                             Ok(()) => Event::BodyReady { message },
                             Err(e) => {
@@ -901,7 +581,13 @@ impl Engine {
     }
 
     pub(crate) fn folder_with_role(&self, account: AccountId, role: FolderRole) -> Option<FolderId> {
-        self.cfg.store.list_folders(account).ok()?.into_iter().find(|f| f.role == Some(role)).map(|f| f.id)
+        self.cfg
+            .store
+            .list_folders(account)
+            .ok()?
+            .into_iter()
+            .find(|f| f.role == Some(role) && f.selectable)
+            .map(|f| f.id)
     }
 
     /// Sync just these folders in the background, then tell the UI to reload.
@@ -923,24 +609,25 @@ impl Engine {
         if folders.is_empty() {
             return;
         }
-        tokio::spawn(async move {
+        let me = self.clone();
+        self.spawn_reading(async move {
             if !first_try {
                 tokio::time::sleep(REFRESH_AGAIN_AFTER).await;
             }
             let turn =
-                self.refresh_turn.lock().unwrap_or_else(PoisonError::into_inner).entry(account).or_default().clone();
+                me.refresh_turn.lock().unwrap_or_else(PoisonError::into_inner).entry(account).or_default().clone();
             let turn = turn.lock().await;
             // From here on a new change to these folders needs a look of its own.
             {
-                let mut waiting = self.refresh_waiting.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut waiting = me.refresh_waiting.lock().unwrap_or_else(PoisonError::into_inner);
                 for folder in &folders {
                     waiting.remove(&(account, *folder));
                 }
             }
             // A single folder that failed is logged where it happened.
-            let looked = self.pool.refresh_folders(account, &folders, &self.cfg.sync_options).await;
+            let looked = me.pool.refresh_folders(account, &folders, &me.cfg.sync_options).await;
             drop(turn);
-            let _ = self.events.send(Event::FoldersRefreshed { account }).await;
+            let _ = me.events.send(Event::FoldersRefreshed { account }).await;
             // Several deletes may count on this one look: the folders that lost their
             // connection are tried once more a little later. Quietly; the next sync shows
             // them anyway.
@@ -960,7 +647,7 @@ impl Engine {
             };
             if first_try && !again.is_empty() {
                 debug!(%account, count = again.len(), "trying the look at these folders once more");
-                self.spawn_refresh_try(account, again, false);
+                me.spawn_refresh_try(account, again, false);
             }
         });
     }
@@ -1030,23 +717,24 @@ impl Engine {
             debug!(%account, "sync already running, skipped");
             return;
         }
-        tokio::spawn(async move {
+        let me = self.clone();
+        self.spawn_reading(async move {
             // Frees the account's slot however this task ends, so one bad sync
             // can never block all later syncs of the account.
-            let slot = SyncSlot { running: &self.running, account };
-            self.sync_again.lock().unwrap_or_else(PoisonError::into_inner).remove(&account);
-            let _ = self.events.send(Event::SyncStarted { account }).await;
-            let crashed = std::panic::AssertUnwindSafe(self.sync_once(account)).catch_unwind().await.is_err();
+            let slot = SyncSlot { running: &me.running, account };
+            me.sync_again.lock().unwrap_or_else(PoisonError::into_inner).remove(&account);
+            let _ = me.events.send(Event::SyncStarted { account }).await;
+            let crashed = std::panic::AssertUnwindSafe(me.sync_once(account)).catch_unwind().await.is_err();
             // Free the slot before telling anyone, so "try again" right after the report is not skipped.
             drop(slot);
             if crashed {
                 error!(%account, "sync crashed");
                 let error = "sync stopped unexpectedly; the log has the details".to_string();
-                let _ = self.events.send(Event::SyncFailed { account, error, needs_sign_in: false }).await;
+                let _ = me.events.send(Event::SyncFailed { account, error, needs_sign_in: false }).await;
             }
             // After this sync's last word, so the screen never sees the next one end first.
-            if self.sync_again.lock().unwrap_or_else(PoisonError::into_inner).contains(&account) {
-                self.clone().spawn_sync(account);
+            if me.sync_again.lock().unwrap_or_else(PoisonError::into_inner).contains(&account) {
+                me.clone().spawn_sync(account);
             }
         });
     }

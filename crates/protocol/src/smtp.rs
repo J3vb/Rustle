@@ -34,14 +34,36 @@ pub fn build(d: &Draft<'_>) -> Result<Message, ProtocolError> {
 pub fn parse_recipient(entry: &str) -> Result<Mailbox, ProtocolError> {
     let bad = |e: &dyn std::fmt::Display| ProtocolError::Smtp(format!("bad address {entry}: {e}"));
     let e = entry.trim();
-    let (name, addr) = match (e.rfind('<'), e.rfind('>')) {
-        (Some(a), Some(b)) if a < b => (e[..a].trim(), e[a + 1..b].trim()),
-        _ => ("", e),
+    let (name, addr) = match split_angle_recipient(e) {
+        Some((n, a)) => (n, a),
+        None => ("", e),
     };
     let name = name.trim_matches('"').replace("\\\"", "\"").trim().to_string();
     let address = addr.parse().map_err(|err| bad(&err))?;
     let name = (!name.is_empty() && !name.eq_ignore_ascii_case(addr)).then_some(name);
     Ok(Mailbox::new(name, address))
+}
+
+fn split_angle_recipient(entry: &str) -> Option<(&str, &str)> {
+    let b = entry.len().checked_sub(1)?;
+    if entry.as_bytes()[b] != b'>' {
+        return None;
+    }
+    let (mut in_quotes, mut escaped, mut last_lt) = (false, false, None);
+    for (i, byte) in entry[..b].bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match byte {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b'<' if !in_quotes => last_lt = Some(i),
+            _ => {}
+        }
+    }
+    let a = last_lt?;
+    Some((entry[..a].trim(), entry[a + 1..b].trim()))
 }
 
 /// A Message-ID on the sender's own domain; spam filters distrust `@localhost`.
@@ -506,6 +528,10 @@ ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\
         );
         assert!(parse_recipient("not an address").is_err());
         assert!(parse_recipient("Name <>").is_err());
+        assert!(parse_recipient("\"Foo <Bar>\"").is_err());
+        let quoted = parse_recipient("\"Foo <Bar>\" <foo@example.com>").unwrap();
+        assert_eq!(quoted.name.as_deref(), Some("Foo <Bar>"));
+        assert_eq!(quoted.email.to_string(), "foo@example.com");
     }
 
     /// Test report: Message-IDs ended in @localhost.

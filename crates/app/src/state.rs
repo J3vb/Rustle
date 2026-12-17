@@ -246,7 +246,8 @@ impl MailState {
     /// Another window deleted or moved these: they leave the list as after a delete here.
     /// False when none of them is on the list.
     pub fn removed_elsewhere(&mut self, ids: &[MessageId]) -> bool {
-        if !self.loaded().any(|m| ids.contains(&m.id)) {
+        let set: HashSet<MessageId> = ids.iter().copied().collect();
+        if !self.loaded().any(|m| set.contains(&m.id)) {
             return false;
         }
         self.take_out(ids);

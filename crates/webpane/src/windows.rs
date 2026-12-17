@@ -22,8 +22,12 @@ pub(crate) fn load_system_dlls_only() {
     };
     // SAFETY: process-wide settings with no pointers kept; called before other threads load DLLs.
     unsafe {
-        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
-        let _ = SetDllDirectoryW(::windows::core::w!(""));
+        if let Err(e) = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) {
+            tracing::warn!(error = %e, "SetDefaultDllDirectories failed");
+        }
+        if let Err(e) = SetDllDirectoryW(::windows::core::w!("")) {
+            tracing::warn!(error = %e, "SetDllDirectoryW failed");
+        }
     }
     tracing::debug!("DLLs load from System32 only");
 }
@@ -162,6 +166,9 @@ impl WebPane for SystemPane {
     }
 
     fn place(&mut self, x: f32, y: f32, width: f32, height: f32) {
+        if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+            return;
+        }
         let bounds = (x, y, width.max(0.), height.max(0.));
         if bounds != self.bounds {
             self.bounds = bounds;

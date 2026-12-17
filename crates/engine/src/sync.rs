@@ -17,7 +17,7 @@
 //! Mail older than the first window stays on the server until the user asks for
 //! it ([`load_older`]). Each folder remembers how many such messages there are.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use rustle_accounts::CredentialSource;
@@ -221,6 +221,9 @@ pub async fn sync_folders_on(
                 continue;
             }
         };
+        if !folder.selectable {
+            continue;
+        }
         let span = info_span!("folder", path = %folder_label(&folder.path));
         match sync_folder(store, session, folder.id, &folder.path, opts).instrument(span).await {
             Ok(r) => report.add_folder(&folder, r),
@@ -340,12 +343,14 @@ async fn sync_folders(
     }
 
     let local_folders = store.list_folders(account.id)?;
+    let by_path: HashMap<&str, &rustle_domain::Folder> = local_folders.iter().map(|f| (f.path.as_str(), f)).collect();
+    let selectable_total = remote.iter().filter(|f| f.selectable).count();
     // New connections this round, and whether the round ended before every folder was tried.
     let (mut connected_again, mut gave_up) = (0, false);
     let mut reached = 0;
     for rf in remote.iter().filter(|f| f.selectable) {
         reached += 1;
-        let Some(local) = local_folders.iter().find(|f| f.path == rf.path) else { continue };
+        let Some(local) = by_path.get(rf.path.as_str()).copied() else { continue };
         let span = info_span!("folder", path = %folder_label(&rf.path));
         let error = match sync_folder(store, session.as_mut(), local.id, &rf.path, opts).instrument(span).await {
             Ok(r) => {
@@ -364,7 +369,7 @@ async fn sync_folders(
         if !error.connection_lost() && session.is_alive().await {
             continue;
         }
-        if reached == remote.iter().filter(|f| f.selectable).count() {
+        if reached == selectable_total {
             // That was the last folder: no new connection for nothing.
             break;
         }
@@ -583,13 +588,14 @@ pub(crate) async fn sync_folder(
         if synced_before && !renumbered {
             // Only mail above everything we had: a gap filled in later is old mail.
             let newest_before = local_uids.last().copied().unwrap_or(0);
+            let added_by_uid: HashMap<u32, rustle_domain::MessageId> = added.into_iter().collect();
             report.new_mail = headers
                 .iter()
                 .filter(|h| h.uid > newest_before && !h.flags.seen && !h.flags.deleted)
                 .filter_map(|h| {
-                    let (_, message) = added.iter().find(|(uid, _)| *uid == h.uid)?;
+                    let message = *added_by_uid.get(&h.uid)?;
                     Some(NewMail {
-                        message: *message,
+                        message,
                         folder,
                         from: h.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default(),
                         subject: h.subject.clone(),

@@ -16,7 +16,7 @@ impl crate::runtime::Engine {
     /// `Command::Unsubscribe`: the one-click request, then `Event::Unsubscribed`.
     pub(crate) fn spawn_unsubscribe(self: &std::sync::Arc<Self>, message: rustle_domain::MessageId, url: String) {
         let me = self.clone();
-        tokio::spawn(async move {
+        self.spawn_reading(async move {
             let error = match me.cfg.backend.unsubscribe_one_click(&url).await {
                 Ok(()) => {
                     tracing::info!(message_id = message.0, "one-click unsubscribe sent");
@@ -48,7 +48,7 @@ pub async fn post_one_click(url: &str) -> Result<(), EngineError> {
         // A proxy would look the name up again itself, past the check above.
         .no_proxy()
         .user_agent("Mozilla/5.0 (compatible; Rustle mail client)")
-        .resolve(&host, found[0])
+        .resolve_to_addrs(&host, &found)
         .build()
         .map_err(|e| EngineError::Server(e.to_string()))?;
     let resp = client
@@ -84,43 +84,7 @@ fn answer(status: u16) -> Result<(), EngineError> {
 /// An address on the public internet: not this computer, not the home or office
 /// network, not link-local, multicast or reserved.
 pub fn is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            !(v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || a == 0
-                || a >= 240
-                || (a == 100 && (64..128).contains(&b))
-                || (a == 198 && (18..20).contains(&b)))
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_public(IpAddr::V4(v4));
-            }
-            let seg = v6.segments();
-            if seg[..6].iter().all(|s| *s == 0) && (seg[6] != 0 || seg[7] > 1) {
-                // "::a.b.c.d", the old IPv4-compatible form.
-                let [a, b] = seg[6].to_be_bytes();
-                let [c, d] = seg[7].to_be_bytes();
-                return is_public(IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d)));
-            }
-            let first = seg[0];
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80
-                || (first & 0xffc0) == 0xfec0
-                || first == 0x2001 && v6.segments()[1] == 0x0db8
-                || first == 0x0064 && v6.segments()[1] == 0xff9b)
-        }
-    }
+    rustle_protocol::net::is_public_ip(ip)
 }
 
 #[cfg(test)]

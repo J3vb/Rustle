@@ -1,0 +1,240 @@
+//! Regression tests for the IMAP IDLE inbox watch and new mail notifications.
+
+use super::*;
+
+/// An engine that watches inboxes, with short waits so the tests are quick.
+pub(super) fn watching_engine(s: &Setup) -> rustle_engine::EngineHandle {
+    Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+        outbox: Default::default(),
+        watch: Some(rustle_engine::WatchOptions {
+            idle_for: Duration::from_millis(200),
+            retry: Duration::from_millis(20),
+            max_retry: Duration::from_millis(40),
+        }),
+    })
+}
+
+pub(super) fn new_mail_subjects(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::NewMail { mail, .. } => Some(mail.iter().map(|m| m.subject.clone())),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// Review finding: new mail only showed up at the next timed sync, up to five minutes late.
+#[test]
+fn new_mail_shows_up_by_itself_without_a_sync() {
+    let s = setup();
+    s.server.deliver("INBOX", "Already there", "a@example.com", 100);
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    let events = events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    assert!(new_mail_subjects(&events).is_empty(), "mail from before the first sync is not news: {events:?}");
+    wait_until("the inbox is being watched", || s.server.idle_counts().1 == 1);
+
+    let uid = s.server.deliver("INBOX", "Just in", "Anna <anna@example.com>", 200);
+    let events = events_until(&handle, |e| matches!(e, Event::NewMail { .. }));
+    assert_eq!(events[0], Event::FoldersRefreshed { account: s.account.id }, "{events:?}");
+    let Some(Event::NewMail { account, mail }) = events.last() else { unreachable!() };
+    assert_eq!(*account, s.account.id);
+    assert_eq!(mail.len(), 1);
+    assert_eq!((mail[0].subject.as_str(), mail[0].from.as_str()), ("Just in", "Anna <anna@example.com>"));
+    let stored = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+    assert_eq!(stored[0].id, mail[0].message, "the notice points at the stored message");
+    assert_eq!(stored.len(), 2);
+
+    // Read on the phone: the list follows, but that is not new mail.
+    s.server.set_flags("INBOX", uid, Flags { seen: true, ..Default::default() });
+    let events = events_until(&handle, |e| matches!(e, Event::FoldersRefreshed { .. }));
+    assert!(new_mail_subjects(&events).is_empty(), "{events:?}");
+    assert_eq!(s.inbox().unread, 1);
+    assert_quiet(&handle);
+    handle.shutdown();
+}
+
+/// A quiet wait is ended and started again all the time (routers drop silent connections).
+/// That must not cost a new login each time, and must not miss mail.
+#[test]
+fn the_watch_keeps_one_connection_through_many_quiet_waits() {
+    let s = setup();
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    wait_until("several waits have passed", || s.server.idle_counts().0 >= 3);
+    assert_eq!(s.server.connect_count(), 2, "one login for the sync, one for the watch");
+
+    s.server.deliver("INBOX", "After a long quiet time", "a@example.com", 300);
+    let events = events_until(&handle, |e| matches!(e, Event::NewMail { .. }));
+    assert_eq!(new_mail_subjects(&events), vec!["After a long quiet time"]);
+    handle.shutdown();
+}
+
+#[test]
+fn the_watch_comes_back_after_its_connection_is_lost() {
+    let s = setup();
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    wait_until("the inbox is being watched", || s.server.idle_counts().1 == 1);
+
+    let waits = s.server.idle_counts().0;
+    s.server.drop_connections();
+    // Mail that arrives while the watch is reconnecting is found when it is back.
+    s.server.deliver("INBOX", "While you were away", "a@example.com", 300);
+    let events = events_until(&handle, |e| matches!(e, Event::NewMail { .. }));
+    assert_eq!(new_mail_subjects(&events), vec!["While you were away"]);
+    wait_until("the inbox is being watched again", || {
+        let (started, now) = s.server.idle_counts();
+        started > waits && now == 1
+    });
+    handle.shutdown();
+}
+
+/// Not every server has IDLE. There the timed sync still brings (and announces) new mail,
+/// and nothing keeps knocking on the server's door.
+#[test]
+fn a_server_without_idle_is_left_alone_and_the_sync_announces_new_mail() {
+    let s = setup();
+    s.server.without_idle(true);
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    wait_until("the watch has asked the server once", || s.server.connect_count() == 2);
+
+    s.server.deliver("INBOX", "Found by the timed sync", "a@example.com", 300);
+    assert_quiet(&handle);
+    assert_eq!(s.server.idle_counts(), (0, 0));
+
+    handle.send(Command::SyncAccount(s.account.id));
+    let events = events_until(&handle, |e| matches!(e, Event::NewMail { .. }));
+    assert!(matches!(&events[events.len() - 2], Event::SyncFinished { report, .. } if report.new_messages == 1));
+    assert_eq!(new_mail_subjects(&events), vec!["Found by the timed sync"]);
+    assert_quiet(&handle);
+    // 2: the second sync reuses the first one's connection and starts no other watch.
+    assert_eq!(s.server.connect_count(), 2, "the second sync must not start another watch");
+    handle.shutdown();
+}
+
+/// A changed password must not make the watch try to log in over and over
+/// (servers lock accounts for that). The next sync that works starts it again.
+#[test]
+fn a_refused_login_stops_the_watch_until_a_sync_works_again() {
+    let s = setup();
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    wait_until("the inbox is being watched", || s.server.idle_counts().1 == 1);
+
+    s.server.reject_login(true);
+    s.server.drop_connections();
+    wait_until("the watch has given up", || s.server.connect_count() == 4);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(s.server.connect_count(), 4, "two refused logins, then no more tries");
+    assert_eq!(s.server.idle_counts().1, 0);
+
+    s.server.reject_login(false);
+    handle.send(Command::SyncAccount(s.account.id));
+    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    wait_until("the inbox is being watched again", || s.server.idle_counts().1 == 1);
+    s.server.deliver("INBOX", "Back in business", "a@example.com", 300);
+    let events = events_until(&handle, |e| matches!(e, Event::NewMail { .. }));
+    assert_eq!(new_mail_subjects(&events), vec!["Back in business"]);
+    handle.shutdown();
+}
+
+#[test]
+fn removing_an_account_ends_its_watch() {
+    let s = setup();
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    wait_until("the inbox is being watched", || s.server.idle_counts().1 == 1);
+
+    handle.send(Command::RemoveAccount(s.account.id));
+    events_until(&handle, |e| matches!(e, Event::AccountRemoved { .. }));
+    wait_until("the watch has ended", || s.server.idle_counts().1 == 0);
+    let connects = s.server.connect_count();
+    s.server.deliver("INBOX", "Nobody home", "a@example.com", 300);
+    assert_quiet(&handle);
+    assert_eq!(s.server.connect_count(), connects);
+    handle.shutdown();
+}
+
+/// What counts as "new mail" worth a notice: unread, in the Inbox, arrived since the last sync.
+#[tokio::test]
+async fn only_unread_mail_that_just_arrived_in_the_inbox_is_announced() {
+    let s = setup();
+    s.server.deliver("INBOX", "Old one", "a@example.com", 100);
+    assert!(s.sync().await.new_mail.is_empty(), "a first sync announces nothing");
+
+    s.server.deliver("INBOX", "Fresh", "Bart <bart@example.com>", 200);
+    let read = s.server.deliver("INBOX", "Read on the phone already", "a@example.com", 210);
+    s.server.set_flags("INBOX", read, Flags { seen: true, ..Default::default() });
+    s.server.deliver("Sent", "My own mail", "me@example.com", 220);
+    let report = s.sync().await;
+    assert_eq!(report.new_messages, 3);
+    let subjects: Vec<&str> = report.new_mail.iter().map(|m| m.subject.as_str()).collect();
+    assert_eq!(subjects, vec!["Fresh"]);
+    assert_eq!(report.new_mail[0].folder, s.inbox().id);
+
+    assert!(s.sync().await.new_mail.is_empty(), "announced once, not again");
+
+    // The server renumbers the folder: everything is fetched again, nothing of it is news.
+    s.server.reset_uid_validity("INBOX");
+    let report = s.sync().await;
+    assert_eq!(report.new_messages, 3);
+    assert!(report.new_mail.is_empty(), "mail fetched again after a renumbering is not news");
+}
+
+/// A folder that was synced and is empty (inbox zero) still announces its next mail.
+#[tokio::test]
+async fn the_first_mail_in_an_empty_inbox_is_announced() {
+    let s = setup();
+    s.sync().await;
+    s.server.deliver("INBOX", "First ever", "a@example.com", 100);
+    let report = s.sync().await;
+    assert_eq!(report.new_mail.len(), 1);
+    assert_eq!(report.new_mail[0].subject, "First ever");
+}
+
+#[test]
+fn idle_watches_inbox_again_after_a_rule_refreshes_another_folder() {
+    use rustle_domain::{Rule, RuleAction, RuleField};
+    let s = setup();
+    s.server.add_folder("News", None);
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    let news = s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == "News").unwrap().id;
+    s.store
+        .save_rule(&Rule {
+            id: None,
+            account: s.account.id,
+            field: RuleField::From,
+            contains: "shop.example".into(),
+            action: RuleAction::Move(news),
+            enabled: true,
+        })
+        .unwrap();
+    wait_until("the inbox is being watched", || s.server.idle_counts().1 == 1);
+
+    s.server.deliver("INBOX", "Moved by rule", "news@shop.example", 200);
+    wait_until("News refreshed from the rule move", || s.store.list_messages(news, 10, 0).unwrap().len() == 1);
+
+    s.server.deliver("INBOX", "Still watched", "friend@example.com", 300);
+    let events = events_until(&handle, |e| matches!(e, Event::NewMail { .. }));
+    assert_eq!(new_mail_subjects(&events), vec!["Still watched"]);
+    handle.shutdown();
+}

@@ -54,7 +54,7 @@ impl MailState {
         self.folded.clear();
         self.selected_message = None;
         self.clear_marks();
-        self.body = BodyView::Nothing;
+        self.clear_body();
         self.older_on_server = 0;
         if let Some(f) = self.accounts.iter_mut().flat_map(|t| t.folders.iter_mut()).find(|f| f.id == folder) {
             f.unread = 0;
@@ -197,7 +197,7 @@ impl MailState {
             BodyView::Nothing => None,
         };
         if showing.is_some_and(|id| ids.contains(&id)) {
-            self.body = BodyView::Nothing;
+            self.clear_body();
         }
         // The open message stays open if it is still there. If it was removed,
         // the row that took its place is selected.

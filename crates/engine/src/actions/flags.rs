@@ -238,7 +238,12 @@ impl OnItsWay {
                 }
             }
         }
-        self.messages.retain(|m| !messages.contains(m));
+        if messages.len() > 8 {
+            let done_set: std::collections::HashSet<MessageId> = messages.iter().copied().collect();
+            self.messages.retain(|m| !done_set.contains(m));
+        } else {
+            self.messages.retain(|m| !messages.contains(m));
+        }
     }
 }
 
@@ -509,7 +514,10 @@ impl SessionPool {
     ) -> Vec<(MessageLocation, Vec<Changed>)> {
         let took = std::time::Instant::now();
         let change = on_its_way.change;
-        // Each mail is listed just before it is written here, and taken off when its folder is done.
+        // Each mail is listed before it is written here in one transaction, and taken off
+        // if that write fails or when its folder is done.
+        let mut to_write: Vec<(MessageId, Flags)> = Vec::new();
+        let mut added_ids: Vec<MessageId> = Vec::new();
         let mut groups: Vec<(MessageLocation, Vec<Changed>)> = Vec::new();
         for id in messages {
             let (before, loc) = match (self.store.message_flags(*id), self.store.message_location(*id)) {
@@ -522,17 +530,18 @@ impl SessionPool {
                 continue;
             }
             on_its_way.add(*id, loc.folder, before);
-            let after = change.apply(before);
-            if let Err(e) = self.store.set_message_flags(*id, after) {
-                error.get_or_insert(e.into());
-                on_its_way.done(&[*id]);
-                continue;
-            }
+            added_ids.push(*id);
+            to_write.push((*id, change.apply(before)));
             let entry = (*id, loc.uid, differs);
             match groups.iter_mut().find(|(l, _)| l.folder == loc.folder) {
                 Some((_, list)) => list.push(entry),
                 None => groups.push((loc, vec![entry])),
             }
+        }
+        if let Err(e) = self.store.set_messages_flags(&to_write) {
+            error.get_or_insert(e.into());
+            on_its_way.done(&added_ids);
+            groups.clear();
         }
         debug!(count = messages.len(), took_ms = took.elapsed().as_millis() as u64, "bulk flag change shown");
         groups
@@ -618,30 +627,32 @@ impl SessionPool {
                     Ok(()) => {
                         report.changed += list.iter().filter(|c| c.2).count();
                         // As for one mail: the change goes on what is stored now.
+                        let mut updates = Vec::with_capacity(list.len());
                         for (id, ..) in &list {
                             if let Ok(now) = self.store.message_flags(*id) {
                                 let mine = on_its_way.mine_alone(*id, change);
-                                let _ = self.store.set_message_flags(*id, mine.apply(now));
+                                updates.push((*id, mine.apply(now)));
                             }
                         }
+                        let _ = self.store.set_messages_flags(&updates);
                         let gmail_like = self
                             .store
                             .list_folders(loc.account)
                             .is_ok_and(|fs| fs.iter().any(|f| f.role == Some(FolderRole::All)));
                         if gmail_like {
-                            for (id, ..) in &list {
-                                let _ = self.store.copy_flags_to_label_copies(*id);
-                            }
+                            let _ = self.store.copy_flags_to_label_copies_many(&ids);
                         }
                         debug!(folder = %folder_label(&loc.folder_path), count = list.len(), "flags updated");
                     }
                     Err(e) => {
                         warn!(folder = %folder_label(&loc.folder_path), error = %e, "flag change failed, undone locally");
+                        let mut rollbacks = Vec::with_capacity(list.len());
                         for (id, ..) in &list {
                             if let Ok(now) = self.store.message_flags(*id) {
-                                let _ = self.store.set_message_flags(*id, on_its_way.take_back(*id, now));
+                                rollbacks.push((*id, on_its_way.take_back(*id, now)));
                             }
                         }
+                        let _ = self.store.set_messages_flags(&rollbacks);
                         report.error.get_or_insert(e);
                     }
                 }

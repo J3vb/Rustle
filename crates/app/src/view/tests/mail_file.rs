@@ -61,3 +61,26 @@ fn a_mail_file_opens_as_text_and_other_files_are_left_alone(cx: &mut TestAppCont
     cx.run_until_parked();
     view.read_with(cx, |v, _| assert!(matches!(&v.state.status, Status::Error(m) if m.contains("gone.eml"))));
 }
+
+#[gpui::test]
+fn locking_while_save_as_eml_dialog_is_open_writes_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
+    right_click(cx, "message-0");
+    pick(cx, "menu-save-eml");
+    assert!(cx.did_prompt_for_new_path());
+
+    // Lock before the user finishes choosing the path.
+    view.update(cx, |v, cx| {
+        v.away.away.locking = true;
+        cx.notify();
+    });
+    let target = dir.path().join("after_lock.eml");
+    cx.simulate_new_path_selection({
+        let target = target.clone();
+        move |_| Some(target)
+    });
+    cx.run_until_parked();
+    assert!(!target.exists(), "must not read or write mail body after lock started");
+}

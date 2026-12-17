@@ -117,6 +117,15 @@ enum Saved {
     Password { salt: String, memory_kib: u32, passes: u32, lanes: u32, nonce: String, sealed: String },
 }
 
+impl Drop for Saved {
+    fn drop(&mut self) {
+        if let Saved::Device { key } = self {
+            use zeroize::Zeroize;
+            key.zeroize();
+        }
+    }
+}
+
 /// How the key is kept right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lock {
@@ -160,11 +169,12 @@ impl<'a> Vault<'a> {
     /// `Ok(None)` means a password is needed.
     pub fn open_without_password(&self) -> Result<Option<DbKey>, VaultError> {
         match self.read()? {
-            Some(Saved::Device { key }) => Ok(Some(DbKey::from_hex(&key)?)),
+            Some(Saved::Device { ref key }) => Ok(Some(DbKey::from_hex(key)?)),
             Some(Saved::Password { .. }) => Ok(None),
             None => {
                 let key = DbKey::generate()?;
-                self.write(&Saved::Device { key: key.to_hex().to_string() })?;
+                let mut hex_str = key.to_hex();
+                self.write(&Saved::Device { key: std::mem::take(&mut *hex_str) })?;
                 info!("new database key made and saved");
                 Ok(Some(key))
             }
@@ -174,23 +184,27 @@ impl<'a> Vault<'a> {
     /// The key, unlocked with the user's password.
     pub fn unlock(&self, password: &str) -> Result<DbKey, VaultError> {
         match self.read()? {
-            Some(Saved::Password { salt, memory_kib, passes, lanes, nonce, sealed }) => {
-                let salt = hex::decode(&salt).map_err(|e| VaultError::Damaged(e.to_string()))?;
+            Some(Saved::Password { ref salt, memory_kib, passes, lanes, ref nonce, ref sealed }) => {
+                let salt = hex::decode(salt).map_err(|e| VaultError::Damaged(e.to_string()))?;
                 let wrap = password_key(password, &salt, memory_kib, passes, lanes)?;
                 let mut nonce_bytes = [0u8; NONCE_LEN];
-                hex::decode_to_slice(&nonce, &mut nonce_bytes).map_err(|e| VaultError::Damaged(e.to_string()))?;
-                let mut data = Zeroizing::new(hex::decode(&sealed).map_err(|e| VaultError::Damaged(e.to_string()))?);
+                hex::decode_to_slice(nonce, &mut nonce_bytes).map_err(|e| VaultError::Damaged(e.to_string()))?;
+                let mut data = Zeroizing::new(hex::decode(sealed).map_err(|e| VaultError::Damaged(e.to_string()))?);
                 let opened = sealing_key(&wrap)?
                     .open_in_place(Nonce::assume_unique_for_key(nonce_bytes), Aad::from(b"rustle-db-key"), &mut data)
                     .map_err(|_| {
                         warn!("unlock refused: wrong password");
                         VaultError::WrongPassword
                     })?;
-                let bytes: [u8; KEY_LEN] = opened.try_into().map_err(|_| VaultError::Damaged("key length".into()))?;
+                if opened.len() != KEY_LEN {
+                    return Err(VaultError::Damaged("key length".into()));
+                }
+                let mut bytes = Zeroizing::new([0u8; KEY_LEN]);
+                bytes.copy_from_slice(opened);
                 info!("database key unlocked with the password");
-                Ok(DbKey::from_bytes(bytes))
+                Ok(DbKey(bytes))
             }
-            Some(Saved::Device { key }) => Ok(DbKey::from_hex(&key)?),
+            Some(Saved::Device { ref key }) => Ok(DbKey::from_hex(key)?),
             None => Err(VaultError::Damaged("no key saved".into())),
         }
     }
@@ -221,7 +235,8 @@ impl<'a> Vault<'a> {
 
     /// Back to opening without a password.
     pub fn remove_password(&self, key: &DbKey) -> Result<(), VaultError> {
-        self.write(&Saved::Device { key: key.to_hex().to_string() })?;
+        let mut hex_str = key.to_hex();
+        self.write(&Saved::Device { key: std::mem::take(&mut *hex_str) })?;
         info!("unlock password removed");
         Ok(())
     }
@@ -229,7 +244,8 @@ impl<'a> Vault<'a> {
     /// Forget the key (used by "start fresh" after a lost key or password).
     pub fn reset(&self) -> Result<DbKey, VaultError> {
         let key = DbKey::generate()?;
-        self.write(&Saved::Device { key: key.to_hex().to_string() })?;
+        let mut hex_str = key.to_hex();
+        self.write(&Saved::Device { key: std::mem::take(&mut *hex_str) })?;
         warn!("database key replaced; the old database cannot be read anymore");
         Ok(key)
     }

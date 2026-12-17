@@ -68,7 +68,8 @@ impl Spans {
 
     /// The marks of the byte at `offset`.
     pub fn at(&self, offset: usize) -> Marks {
-        self.0.iter().find(|(r, _)| r.contains(&offset)).map(|(_, m)| *m).unwrap_or_default()
+        let ix = self.0.partition_point(|(r, _)| r.end <= offset);
+        self.0.get(ix).filter(|(r, _)| r.start <= offset).map(|(_, m)| *m).unwrap_or_default()
     }
 
     /// The text in `range` was replaced by `new_len` bytes that carry `marks`.
@@ -94,9 +95,10 @@ impl Spans {
     fn pieces(&self, range: Range<usize>) -> Vec<(Range<usize>, Marks)> {
         let mut out = Vec::new();
         let mut at = range.start;
-        for (r, m) in &self.0 {
-            if r.end <= range.start || r.start >= range.end {
-                continue;
+        let start_ix = self.0.partition_point(|(r, _)| r.end <= range.start);
+        for (r, m) in &self.0[start_ix..] {
+            if r.start >= range.end {
+                break;
             }
             let (start, end) = (r.start.max(range.start), r.end.min(range.end));
             if start > at {

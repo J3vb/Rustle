@@ -29,3 +29,16 @@ async fn a_sync_connection_is_not_kept_across_sign_in_or_closing() {
     pool.keep_for_sync(account, ticket, fresh().await).await;
     assert!(pool.take_for_sync(account).await.session.is_none(), "closing meanwhile");
 }
+
+#[tokio::test]
+async fn closed_pool_refuses_checkout() {
+    use rustle_accounts::{MemorySecrets, OAuthClients, StoredCredentials, preset};
+    let store = Store::open_in_memory().unwrap();
+    let account = store.insert_account(&preset(Provider::Telenet, "me@telenet.be", "Me")).unwrap();
+    let server = crate::fake::FakeBackend::new();
+    let creds = Arc::new(StoredCredentials::new(Arc::new(MemorySecrets::default()), OAuthClients::default()));
+    let pool = SessionPool::new(store, Arc::new(server), creds);
+    pool.close_all().await;
+    let err = pool.checkout(account).await.err().expect("closed pool must reject checkout");
+    assert!(err.to_string().contains("closing"));
+}

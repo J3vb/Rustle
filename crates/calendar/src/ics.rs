@@ -32,12 +32,14 @@ impl EventTime {
         }
     }
 
-    fn plus(&self, d: Duration) -> EventTime {
+    fn plus(&self, d: Duration) -> Option<EventTime> {
         match self {
-            EventTime::Date(x) => EventTime::Date(*x + d),
-            EventTime::Floating(x) => EventTime::Floating(*x + d),
-            EventTime::Utc(x) => EventTime::Utc(*x + d),
-            EventTime::Zoned { local, tzid } => EventTime::Zoned { local: *local + d, tzid: tzid.clone() },
+            EventTime::Date(x) => x.checked_add_signed(d).map(EventTime::Date),
+            EventTime::Floating(x) => x.checked_add_signed(d).map(EventTime::Floating),
+            EventTime::Utc(x) => x.checked_add_signed(d).map(EventTime::Utc),
+            EventTime::Zoned { local, tzid } => {
+                local.checked_add_signed(d).map(|local| EventTime::Zoned { local, tzid: tzid.clone() })
+            }
         }
     }
 }
@@ -128,7 +130,7 @@ impl VEvent {
         let start = self.start.as_ref()?;
         Some(match &self.end {
             Some(e) => e.clone(),
-            None if start.is_date() => start.plus(Duration::days(1)),
+            None if start.is_date() => start.plus(Duration::days(1)).unwrap_or_else(|| start.clone()),
             None => start.clone(),
         })
     }
@@ -156,7 +158,7 @@ pub fn parse(text: &str) -> Vec<VEvent> {
                     if ev.end.is_none()
                         && let (Some(start), Some(d)) = (&ev.start, duration)
                     {
-                        ev.end = Some(start.plus(d));
+                        ev.end = start.plus(d);
                     }
                     if ev.start.is_some() {
                         events.push(ev);
@@ -366,34 +368,59 @@ fn parse_time(value: &str, params: &Params) -> Option<EventTime> {
 
 /// `P1D`, `PT1H30M`, `P2W`, `-PT15M`.
 fn parse_duration(value: &str) -> Option<Duration> {
+    const MAX_SECONDS: i64 = 10_000 * 366 * 86_400;
     let value = value.trim();
     let (negative, rest) = match value.strip_prefix('-') {
         Some(r) => (true, r),
         None => (false, value.strip_prefix('+').unwrap_or(value)),
     };
     let rest = rest.strip_prefix('P')?;
-    let mut total = Duration::zero();
+    let mut total_secs = 0i64;
     let mut number = String::new();
     let mut in_time = false;
+    let mut parts = 0usize;
     for c in rest.chars() {
         match c {
-            'T' => in_time = true,
-            '0'..='9' => number.push(c),
+            'T' => {
+                if in_time || !number.is_empty() {
+                    return None;
+                }
+                in_time = true;
+            }
+            '0'..='9' => {
+                if number.len() >= 15 {
+                    return None;
+                }
+                number.push(c);
+            }
             unit => {
+                if number.is_empty() {
+                    return None;
+                }
                 let n: i64 = number.parse().ok()?;
                 number.clear();
-                total += match (unit, in_time) {
-                    ('W', false) => Duration::weeks(n),
-                    ('D', false) => Duration::days(n),
-                    ('H', true) => Duration::hours(n),
-                    ('M', true) => Duration::minutes(n),
-                    ('S', true) => Duration::seconds(n),
+                let mult = match (unit, in_time) {
+                    ('W', false) => 7 * 86_400,
+                    ('D', false) => 86_400,
+                    ('H', true) => 3600,
+                    ('M', true) => 60,
+                    ('S', true) => 1,
                     _ => return None,
                 };
+                let secs = n.checked_mul(mult)?;
+                total_secs = total_secs.checked_add(secs)?;
+                if total_secs > MAX_SECONDS {
+                    return None;
+                }
+                parts += 1;
             }
         }
     }
-    Some(if negative { -total } else { total })
+    if !number.is_empty() || parts == 0 {
+        return None;
+    }
+    let signed = if negative { total_secs.checked_neg()? } else { total_secs };
+    Some(Duration::seconds(signed))
 }
 
 #[cfg(test)]
@@ -481,6 +508,10 @@ BEGIN:VEVENT\nUID:2\nDTSTART:20261201T080000Z\nDURATION:PT1H30M\nEND:VEVENT\n";
         assert_eq!(parse_duration("-PT15M"), Some(-Duration::minutes(15)));
         assert_eq!(parse_duration("P1W2D"), Some(Duration::days(9)));
         assert_eq!(parse_duration("nonsense"), None);
+        assert_eq!(parse_duration("P"), None);
+        assert_eq!(parse_duration("PT"), None);
+        assert_eq!(parse_duration("P99999999999999999999W"), None);
+        assert_eq!(parse_duration("-P9999999999999D"), None);
     }
 
     #[test]

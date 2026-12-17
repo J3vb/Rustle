@@ -38,15 +38,32 @@ pub fn index_pending(store: &Store, stop: &std::sync::atomic::AtomicBool) -> Res
         if batch.is_empty() {
             break;
         }
+        let mut prepared = Vec::with_capacity(batch.len());
+        let mut stopped = false;
         for (id, raw) in &batch {
             if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                stopped = true;
                 break;
             }
-            if let Err(e) = index_one(store, *id, raw) {
-                warn!(message_id = id.0, error = %e, "could not index message");
-                return Err(e);
+            prepared.push((*id, searchable_text(raw)));
+        }
+        if prepared.is_empty() {
+            break;
+        }
+        if let Err(e) = store.index_body_texts(&prepared) {
+            warn!(error = %e, "batch search indexing failed, falling back per message");
+            for (id, text) in prepared {
+                if let Err(err) = store.index_body_text(id, &text) {
+                    warn!(message_id = id.0, error = %err, "could not index message");
+                    store.mark_body_indexed(id)?;
+                }
+                total += 1;
             }
-            total += 1;
+        } else {
+            total += prepared.len();
+        }
+        if stopped {
+            break;
         }
     }
     if total > 0 {

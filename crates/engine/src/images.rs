@@ -1,11 +1,10 @@
 //! Pictures from the web that messages show. Downloaded once, kept in the database.
 //! Also decides which pictures are safe to decode and draw at all.
 
-use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use futures::StreamExt;
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use rustle_protocol::net::{PublicOnly, is_public_url};
 use rustle_storage::Store;
 use tracing::{debug, info, warn};
 
@@ -42,83 +41,18 @@ fn build_client(local_ok: bool) -> Result<reqwest::Client, EngineError> {
             }
         }));
     if !local_ok {
-        builder = builder.dns_resolver(std::sync::Arc::new(PublicOnly));
+        builder = builder.no_proxy().dns_resolver(std::sync::Arc::new(PublicOnly));
     }
     builder.build().map_err(|e| EngineError::Server(e.to_string()))
 }
 
-/// Looks up host names like the system does, but drops addresses on this computer or
-/// the local network. A mail must not make Rustle send requests to the router,
-/// a printer or a local web server.
-struct PublicOnly;
-
-impl Resolve for PublicOnly {
-    fn resolve(&self, name: Name) -> Resolving {
-        Box::pin(async move {
-            let found: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
-            let public: Vec<SocketAddr> = found.into_iter().filter(|a| public_ip(a.ip())).collect();
-            if public.is_empty() {
-                return Err("the picture's server is on this computer or the local network".into());
-            }
-            Ok(Box::new(public.into_iter()) as Addrs)
-        })
-    }
-}
-
-/// An http(s) address whose host is not a local IP address. Host names are checked
-/// when they are looked up (see [`PublicOnly`]).
 fn public_url(url: &reqwest::Url) -> bool {
-    if !matches!(url.scheme(), "http" | "https") {
-        return false;
-    }
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) => public_ip(IpAddr::V4(ip)),
-        Some(url::Host::Ipv6(ip)) => public_ip(IpAddr::V6(ip)),
-        Some(url::Host::Domain(_)) => true,
-        None => false,
-    }
+    is_public_url(url, false)
 }
 
-/// False for loopback, private, shared (CGNAT), link-local, multicast and other
-/// addresses that are not on the public internet.
-fn public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            !(v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || a == 0
-                || (a == 100 && (64..128).contains(&b))
-                || (a == 192 && b == 0 && v4.octets()[2] == 0)
-                || a >= 240)
-        }
-        IpAddr::V6(v6) => {
-            let seg = v6.segments();
-            let embedded =
-                |hi: u16, lo: u16| IpAddr::V4(std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)));
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return public_ip(IpAddr::V4(v4));
-            }
-            // NAT64 (64:ff9b::/96) and 6to4 (2002::/16) carry an IPv4 address inside.
-            if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-                return public_ip(embedded(seg[6], seg[7]));
-            }
-            if seg[0] == 0x2002 {
-                return public_ip(embedded(seg[1], seg[2]));
-            }
-            !(seg[..6] == [0; 6]
-                || (seg[0] == 0x2001 && seg[1] == 0)
-                || v6.is_multicast()
-                || (seg[0] & 0xfe00) == 0xfc00
-                || (seg[0] & 0xffc0) == 0xfe80
-                || (seg[0] == 0x2001 && seg[1] == 0x0db8))
-        }
-    }
+#[cfg(test)]
+fn public_ip(ip: std::net::IpAddr) -> bool {
+    rustle_protocol::net::is_public_ip(ip)
 }
 
 /// Download with a plain HTTP GET. No cookies, no referrer, a generic name.

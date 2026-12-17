@@ -89,6 +89,9 @@ pub fn check(url: &str, shown: &[String]) -> LinkCheck {
             }
         }
     }
+    if url.chars().any(is_bidi_control) && !concerns.contains(&Concern::LookAlike) {
+        concerns.push(Concern::LookAlike);
+    }
     LinkCheck { site, open, concerns }
 }
 
@@ -97,16 +100,21 @@ pub fn check(url: &str, shown: &[String]) -> LinkCheck {
 /// `www.google.com/url?q=…`. `None` for every other link.
 fn unwrapped(url: &Url) -> Option<Url> {
     let host = url.host_str()?.to_ascii_lowercase();
-    let key = if host.ends_with(".safelinks.protection.outlook.com") {
-        "url"
-    } else if matches!(host.as_str(), "www.google.com" | "google.com") && url.path() == "/url" {
-        "q"
-    } else {
-        return None;
-    };
-    let inner = url.query_pairs().find(|(k, _)| k == key)?.1.into_owned();
+    let keys: &[&str] =
+        if host == "safelinks.protection.outlook.com" || host.ends_with(".safelinks.protection.outlook.com") {
+            &["url"]
+        } else if matches!(host.as_str(), "www.google.com" | "google.com") && url.path() == "/url" {
+            &["q", "url"]
+        } else {
+            return None;
+        };
+    let inner = url.query_pairs().find(|(k, _)| keys.contains(&k.as_ref()))?.1.into_owned();
     let inner = Url::parse(&inner).ok()?;
     matches!(inner.scheme(), "http" | "https").then_some(inner)
+}
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// The address to hand to the system's browser: read as a browser reads it and written
@@ -320,6 +328,13 @@ mod tests {
         assert!(!c.is_fine());
         let c = check("https://eur01.safelinks.protection.outlook.com/?url=javascript%3Aalert(1)", &[]);
         assert_eq!(c.site, "eur01.safelinks.protection.outlook.com", "a wrapped non-web address is not unwrapped");
+        let bare = "https://safelinks.protection.outlook.com/?url=https%3A%2F%2Fwww.bank.be%2Fx";
+        assert_eq!(check(bare, &shown(&["www.bank.be"])).site, "www.bank.be");
+        let g = check("https://www.google.com/url?url=https%3A%2F%2Fevil.net%2F&sa=D", &shown(&["www.bank.be"]));
+        assert_eq!(g.site, "evil.net");
+        assert!(!g.is_fine());
+        let bidi = check("https://example.com/\u{202E}fdp.exe", &[]);
+        assert!(bidi.concerns.contains(&Concern::LookAlike));
     }
 
     #[test]
