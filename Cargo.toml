@@ -89,6 +89,9 @@ usvg = "0.49"
 windows = "0.101"
 windows-registry = "0.101"
 windows-sys = "0.101"
+# The versions wry 0.58 talks to WebView2 with (the link hover box listens to WebView2 itself).
+webview2-com = "0.39"
+windows-core-wv = { package = "windows-core", version = "0.62" }
 winresource = "0.1"
 wry = { version = "0.58", default-features = false }
 

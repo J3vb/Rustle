@@ -112,7 +112,7 @@ impl PrintView {
             // Making the web view lets window messages through; step out of this update first.
             cx.background_executor().spawn(async {}).await;
             // Links are not followed in the print window: nobody listens.
-            let (links, _) = async_channel::bounded::<String>(1);
+            let (links, _) = async_channel::bounded::<rustle_webpane::FromPage>(1);
             let made = maker(parent, links);
             let ready = this.update(cx, |view, cx| {
                 match made {

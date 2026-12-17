@@ -44,7 +44,7 @@ impl MailView {
     }
 
     /// The texts the open mail shows for links to `url`: in the clean view and in its own page.
-    fn shown_texts(&self, url: &str) -> Vec<String> {
+    pub(super) fn shown_texts(&self, url: &str) -> Vec<String> {
         let mut texts: Vec<String> = Vec::new();
         if let BodyView::Ready(_, body) = &self.state.body {
             for line in &body.lines {

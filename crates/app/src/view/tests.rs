@@ -452,6 +452,7 @@ mod filing;
 mod folder_buttons;
 mod invite_sender;
 mod invites;
+mod link_hover;
 mod list;
 mod look;
 mod mail_file;

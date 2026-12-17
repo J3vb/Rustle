@@ -80,6 +80,7 @@ mod dialogs;
 mod drag;
 mod format;
 mod frame;
+mod link_hover;
 mod list;
 mod mail_actions;
 mod menu;

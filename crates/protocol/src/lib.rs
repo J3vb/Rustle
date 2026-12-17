@@ -6,6 +6,7 @@ pub mod contacts;
 pub mod graph;
 pub mod headers;
 pub mod imap;
+pub mod linktip;
 pub mod mime;
 pub mod original;
 pub mod people;
