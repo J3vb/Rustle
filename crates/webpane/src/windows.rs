@@ -450,14 +450,19 @@ mod tests {
 
         let tip =
             Tip { title: "shop.example".into(), text: "https://shop.example/track?id=1".into(), ..Tip::default() };
+        eprintln!("hover step: the link under the mouse came");
         pane.show_tip(Some(&tip));
+        eprintln!("hover step: show_tip returned");
         assert!(pane.tip.is_some(), "the window for the box was made");
         pump_for(Duration::from_millis(200), &pane);
+        eprintln!("hover step: window messages after show went through");
         assert!(pane.tip.as_ref().is_some_and(LinkTipWindow::is_visible), "the box shows");
         pane.hide();
+        eprintln!("hover step: hidden");
         assert!(!pane.tip.as_ref().is_some_and(LinkTipWindow::is_visible), "hiding the web view hides the box");
 
         drop(pane);
+        eprintln!("hover step: web view dropped");
         // SAFETY: our own window, made above.
         unsafe {
             let _ = DestroyWindow(hwnd);

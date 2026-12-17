@@ -137,16 +137,28 @@ impl LinkTipWindow {
                 d => d as i32,
             };
             let hwnd = self.hwnd;
+            #[cfg(test)]
+            eprintln!("link box: SETMAXTIPWIDTH");
             SendMessageW(hwnd, TTM_SETMAXTIPWIDTH, None, Some(LPARAM((MAX_WIDTH * dpi / 96) as isize)));
             SendMessageW(hwnd, TTM_SETTIPBKCOLOR, Some(WPARAM(colorref(tip.background))), None);
             SendMessageW(hwnd, TTM_SETTIPTEXTCOLOR, Some(WPARAM(colorref(tip.color))), None);
             let icon = if tip.warning { TTI_WARNING } else { TTI_NONE };
+            #[cfg(test)]
+            eprintln!("link box: SETTITLEW");
             SendMessageW(hwnd, TTM_SETTITLEW, Some(WPARAM(icon.0 as usize)), Some(LPARAM(title.as_mut_ptr() as isize)));
+            #[cfg(test)]
+            eprintln!("link box: UPDATETIPTEXTW");
             SendMessageW(hwnd, TTM_UPDATETIPTEXTW, None, Some(LPARAM(&raw mut info as isize)));
+            #[cfg(test)]
+            eprintln!("link box: GETBUBBLESIZE");
             let size = SendMessageW(hwnd, TTM_GETBUBBLESIZE, None, Some(LPARAM(&raw mut info as isize))).0;
             let (width, height) = ((size & 0xffff) as i32, ((size >> 16) & 0xffff) as i32);
             let (x, y) = place(mouse, (width, height), BELOW_MOUSE * dpi / 96, work_area(mouse));
+            #[cfg(test)]
+            eprintln!("link box: TRACKPOSITION");
             SendMessageW(hwnd, TTM_TRACKPOSITION, None, Some(LPARAM(packed(x, y))));
+            #[cfg(test)]
+            eprintln!("link box: TRACKACTIVATE");
             SendMessageW(hwnd, TTM_TRACKACTIVATE, Some(WPARAM(1)), Some(LPARAM(&raw mut info as isize)));
         }
         self.showing = true;
