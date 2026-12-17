@@ -476,18 +476,18 @@ fn search_finds_headers_across_folders_newest_first() {
         .upsert_messages(
             inbox,
             &[
-                mail(1, "Factuur november", ("Proximus", "billing@proximus.be"), 10),
+                mail(1, "Factuur november", ("Telco", "billing@telco.example"), 10),
                 mail(2, "Lunch vrijdag?", ("Anna Peeters", "anna@telenet.be"), 20),
             ],
         )
         .unwrap();
-    store.upsert_messages(archive, &[mail(3, "Factuur oktober", ("Proximus", "billing@proximus.be"), 5)]).unwrap();
+    store.upsert_messages(archive, &[mail(3, "Factuur oktober", ("Telco", "billing@telco.example"), 5)]).unwrap();
 
     assert_eq!(subjects(&store.search("factuur", 50).unwrap()), vec!["Factuur november", "Factuur oktober"]);
     assert_eq!(subjects(&store.search("fact", 50).unwrap()).len(), 2, "word starts match");
     assert_eq!(subjects(&store.search("anna", 50).unwrap()), vec!["Lunch vrijdag?"]);
-    assert_eq!(subjects(&store.search("from:proximus oktober", 50).unwrap()), vec!["Factuur oktober"]);
-    assert!(store.search("subject:proximus", 50).unwrap().is_empty());
+    assert_eq!(subjects(&store.search("from:telco oktober", 50).unwrap()), vec!["Factuur oktober"]);
+    assert!(store.search("subject:telco", 50).unwrap().is_empty());
     assert_eq!(store.search("me@example.com", 50).unwrap().len(), 3, "recipients are searchable");
     let found = store.search("oktober", 50).unwrap();
     assert_eq!(found[0].folder_id, archive);
@@ -501,13 +501,13 @@ fn search_filters_narrow_the_results() {
     let (nov, dec) = (day("2026-11-15"), day("2026-12-10"));
     let with_file = MessageHeaders {
         has_attachments: true,
-        ..mail(1, "Factuur november", ("Proximus", "billing@proximus.be"), nov)
+        ..mail(1, "Factuur november", ("Telco", "billing@telco.example"), nov)
     };
     let starred = MessageHeaders {
         flags: Flags { seen: true, flagged: true, ..Default::default() },
         ..mail(2, "Lunch vrijdag", ("Anna Peeters", "anna@telenet.be"), dec)
     };
-    let unread = mail(3, "Factuur december", ("Proximus", "billing@proximus.be"), dec + 60);
+    let unread = mail(3, "Factuur december", ("Telco", "billing@telco.example"), dec + 60);
     store.upsert_messages(inbox, &[with_file, starred, unread]).unwrap();
 
     let find = |q: &str| subjects(&store.search(q, 50).unwrap()).into_iter().map(String::from).collect::<Vec<_>>();
@@ -518,7 +518,7 @@ fn search_filters_narrow_the_results() {
     assert_eq!(find("is:starred"), vec!["Lunch vrijdag"]);
     assert_eq!(find("after:2026-12-01"), vec!["Factuur december", "Lunch vrijdag"]);
     assert_eq!(find("factuur before:1-12-2026"), vec!["Factuur november"]);
-    assert_eq!(find("from:proximus after:2026-12-01 before:2026-12-31"), vec!["Factuur december"]);
+    assert_eq!(find("from:telco after:2026-12-01 before:2026-12-31"), vec!["Factuur december"]);
     assert!(find("has:attachment is:starred").is_empty());
 }
 

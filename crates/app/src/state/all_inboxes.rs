@@ -114,7 +114,7 @@ impl MailState {
             };
             picked.push((*id, label));
         }
-        // Short names that still meet (jeroen@outlook.com and jeroen@outlook.be) say the whole address.
+        // Short names that still meet (me@outlook.com and me@outlook.be) say the whole address.
         let labels: Vec<(AccountId, String)> = picked
             .iter()
             .map(|(id, label)| {

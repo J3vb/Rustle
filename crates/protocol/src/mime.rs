@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn a_mail_file_reads_as_text() {
         let text = eml_as_text(MULTI);
-        assert!(text.starts_with("From: a@b.c\nSubject: pics\nAttachments: dragon.jpg\n\n"), "{text}");
+        assert!(text.starts_with("From: a@b.c\nSubject: pics\nAttachments: kitten.jpg\n\n"), "{text}");
         assert!(text.ends_with("HTML version"), "{text}");
         assert_eq!(eml_as_text(b""), "This file is not a mail Rustle can read.");
         assert_eq!(shown_name("invoice\u{202E}fdp.exe\r\n"), "invoicefdp.exe");
@@ -628,7 +628,7 @@ Content-Type: multipart/mixed; boundary=\"XX\"\r\n\r\n\
 --YY\r\nContent-Type: text/plain\r\n\r\nPlain version\r\n\
 --YY\r\nContent-Type: text/html\r\n\r\n<p>HTML <b>version</b></p>\r\n\
 --YY--\r\n\
---XX\r\nContent-Type: image/jpeg\r\nContent-Disposition: attachment; filename=\"dragon.jpg\"\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8gZHJhZ29u\r\n\
+--XX\r\nContent-Type: image/jpeg\r\nContent-Disposition: attachment; filename=\"kitten.jpg\"\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8ga2l0dGVu\r\n\
 --XX--\r\n";
 
     const HTML_ONLY: &[u8] = b"From: a@b.c\r\nContent-Type: text/html\r\n\r\n<html><body><h1>Factuur</h1><p>Bedrag: <b>64,50</b></p><a href=\"https://telenet.be\">Bekijk</a></body></html>\r\n";
@@ -649,8 +649,8 @@ Content-Type: multipart/mixed; boundary=\"XX\"\r\n\r\n\
         assert!(b.lines[0].spans.iter().any(|s| s.bold && s.text == "version"));
         assert_eq!(b.attachments.len(), 1);
         let a = &b.attachments[0];
-        assert_eq!((a.filename.as_str(), a.mime.as_str(), a.size), ("dragon.jpg", "image/jpeg", 12));
-        assert_eq!(attachment_bytes(MULTI, 0).unwrap(), b"hello dragon");
+        assert_eq!((a.filename.as_str(), a.mime.as_str(), a.size), ("kitten.jpg", "image/jpeg", 12));
+        assert_eq!(attachment_bytes(MULTI, 0).unwrap(), b"hello kitten");
         assert!(attachment_bytes(MULTI, 1).is_none());
     }
 
