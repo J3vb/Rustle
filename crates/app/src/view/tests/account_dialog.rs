@@ -8,9 +8,9 @@ fn add_telenet_account_from_the_dialog(cx: &mut TestAppContext) {
     let button = center(cx, "add-account");
     cx.simulate_click(button, Modifiers::none());
     assert!(form_of(&view, cx).is_some());
-    cx.simulate_input("jeroen@telenet.be");
+    cx.simulate_input("sam@telenet.be");
     cx.simulate_keystrokes("tab");
-    cx.simulate_input("Jeroen");
+    cx.simulate_input("Sam");
     cx.simulate_keystrokes("tab");
     cx.simulate_input("s3cret");
     cx.simulate_keystrokes("enter");
@@ -18,7 +18,7 @@ fn add_telenet_account_from_the_dialog(cx: &mut TestAppContext) {
     match &sent[..] {
         [Command::AddAccount { config, password }] => {
             assert_eq!(config.provider, Provider::Telenet);
-            assert_eq!(config.display_name, "Jeroen");
+            assert_eq!(config.display_name, "Sam");
             assert_eq!(password.as_ref().unwrap().expose(), "s3cret");
         }
         other => panic!("{other:?}"),

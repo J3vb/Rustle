@@ -59,7 +59,7 @@ cargo run -p rustle-app
 ## Read more
 
 - [User guide](docs/user-guide.md): every screen and every key.
-- [Gmail and Outlook sign-in](docs/oauth-setup.md): only needed if you build Rustle yourself.
+- [Gmail and Outlook sign-in](docs/oauth-setup.md): register Rustle with Google and Microsoft yourself (about 10 minutes each).
 - [Developing](docs/development.md): logs, debug settings and tests.
 - [Architecture](docs/architecture.md): how the pieces fit.
 - [Releasing](docs/releasing.md): how to publish a version.
