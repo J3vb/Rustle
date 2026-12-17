@@ -90,15 +90,21 @@ impl LinkTipWindow {
         let mut empty = wide("");
         let mut info = Self::info(owner, &mut empty);
         // SAFETY: `info` and the text it points at live for the call.
-        unsafe {
-            SendMessageW(hwnd, TTM_ADDTOOLW, None, Some(LPARAM(&raw mut info as isize)));
+        let added = unsafe { SendMessageW(hwnd, TTM_ADDTOOLW, None, Some(LPARAM(&raw mut info as isize))) };
+        let tip = Self { hwnd, owner, showing: false };
+        if added.0 == 0 {
+            tracing::warn!("Windows refused the box for links under the mouse");
+            return None;
         }
-        Some(Self { hwnd, owner, showing: false })
+        Some(tip)
     }
 
     fn info(owner: HWND, text: &mut [u16]) -> TTTOOLINFOW {
         TTTOOLINFOW {
-            cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+            // The size Windows' own (version 5) tooltips know: without the last field, which
+            // only version 6 has. rustle.exe asks for no version 6, and a bigger size makes
+            // version 5 refuse the tool, so the box would never show.
+            cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32,
             uFlags: TTF_TRACK | TTF_ABSOLUTE,
             hwnd: owner,
             uId: 1,
