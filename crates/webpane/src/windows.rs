@@ -12,7 +12,8 @@ use wry::http::{Request, Response};
 use wry::{NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
 // wry serves the custom scheme `rustle` on Windows as the web address `ORIGIN`.
-use crate::{Going, ORIGIN, PAGE_PATH, Page, WebPane, answer, going_to};
+use crate::windows_tip::LinkTipWindow;
+use crate::{FromPage, Going, ORIGIN, PAGE_PATH, Page, Tip, WebPane, answer, going_to, hovered_link};
 
 /// See [`crate::load_system_dlls_only`].
 pub(crate) fn load_system_dlls_only() {
@@ -47,6 +48,8 @@ pub struct SystemPane {
     /// Every request the web view made, for the test with the real web view.
     #[cfg(test)]
     asked: Arc<Mutex<Vec<String>>>,
+    /// The box under the mouse for the link it rests on.
+    tip: Option<LinkTipWindow>,
     loads: u64,
     visible: bool,
     bounds: (f32, f32, f32, f32),
@@ -61,7 +64,7 @@ impl SystemPane {
     pub fn create(
         window: RawWindowHandle,
         data_dir: PathBuf,
-        links: async_channel::Sender<String>,
+        links: async_channel::Sender<FromPage>,
     ) -> Result<Self, String> {
         let served = Arc::new(Mutex::new(Page::default()));
         let for_requests = served.clone();
@@ -69,7 +72,7 @@ impl SystemPane {
         let asked = Arc::new(Mutex::new(Vec::new()));
         #[cfg(test)]
         let noted = asked.clone();
-        let (clicked, opened) = (links.clone(), links);
+        let (clicked, opened, hovered) = (links.clone(), links.clone(), links);
         let mut context = WebContext::new(Some(data_dir));
         let view = WebViewBuilder::new_with_web_context(&mut context)
             .with_visible(false)
@@ -103,14 +106,14 @@ impl SystemPane {
             .with_navigation_handler(move |url| match going_to(&url) {
                 Going::Load => true,
                 Going::HandToApp(link) => {
-                    let _ = clicked.try_send(link);
+                    let _ = clicked.try_send(FromPage::Clicked(link));
                     false
                 }
                 Going::Stay => false,
             })
             .with_new_window_req_handler(move |url, _| {
                 if let Going::HandToApp(link) = going_to(&url) {
-                    let _ = opened.try_send(link);
+                    let _ = opened.try_send(FromPage::Clicked(link));
                 }
                 NewWindowResponse::Deny
             })
@@ -118,12 +121,20 @@ impl SystemPane {
             .build_as_child(&Parent(window))
             .map_err(|e| e.to_string())?;
         tracing::info!("web view for the original look is ready");
+        let tip = match window {
+            RawWindowHandle::Win32(handle) => {
+                watch_hovered_links(&view, hovered);
+                LinkTipWindow::create(::windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _))
+            }
+            _ => None,
+        };
         Ok(Self {
             view,
             _context: context,
             served,
             #[cfg(test)]
             asked,
+            tip,
             loads: 0,
             visible: false,
             bounds: (0., 0., 0., 0.),
@@ -144,6 +155,7 @@ impl WebPane for SystemPane {
             }
             *served = page.clone();
         }
+        self.show_tip(None);
         self.loads += 1;
         tracing::debug!(page = page.id, files = page.files.len(), "web view loads a page");
         self.view.load_url(&format!("{ORIGIN}{PAGE_PATH}?v={}", self.loads)).map_err(|e| e.to_string())
@@ -170,6 +182,7 @@ impl WebPane for SystemPane {
     }
 
     fn hide(&mut self) {
+        self.show_tip(None);
         if self.visible {
             self.visible = false;
             if let Err(e) = self.view.set_visible(false) {
@@ -191,6 +204,43 @@ impl WebPane for SystemPane {
         // Runs from the app (ExecuteScript), not from the page: page scripts stay off.
         self.view.print().map_err(|e| e.to_string())
     }
+
+    fn show_tip(&mut self, tip: Option<&Tip>) {
+        let Some(window) = &mut self.tip else { return };
+        match tip {
+            Some(tip) if self.visible => window.show(tip),
+            _ => window.hide(),
+        }
+    }
+}
+
+/// Tell the app which link the mouse rests on. WebView2 knows it as its status text
+/// (what a browser shows in its bottom corner); wry has switched that bar off, so the
+/// text only comes to us. Without that event (a very old WebView2) links show no box.
+fn watch_hovered_links(view: &WebView, hovered: async_channel::Sender<FromPage>) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_12;
+    use webview2_com::StatusBarTextChangedEventHandler;
+    use windows_core_wv::{Interface, PWSTR};
+    use wry::WebViewExtWindows;
+
+    let Ok(core) = view.webview().cast::<ICoreWebView2_12>() else {
+        tracing::info!("this WebView2 does not say which link the mouse is on");
+        return;
+    };
+    let handler = StatusBarTextChangedEventHandler::create(Box::new(move |sender, _| {
+        let Some(sender) = sender.and_then(|s| s.cast::<ICoreWebView2_12>().ok()) else { return Ok(()) };
+        let mut text = PWSTR::null();
+        // SAFETY: WebView2 fills `text` with memory we own; `take_pwstr` frees it.
+        unsafe { sender.StatusBarText(&mut text)? };
+        let link = hovered_link(&webview2_com::take_pwstr(text));
+        let _ = hovered.try_send(FromPage::Hovered(link));
+        Ok(())
+    }));
+    let mut token = 0i64;
+    // SAFETY: `handler` is a COM object WebView2 keeps a reference to; `token` lives for the call.
+    if let Err(e) = unsafe { core.add_StatusBarTextChanged(&handler, &mut token) } {
+        tracing::warn!(error = %e, "could not follow which link the mouse is on");
+    }
 }
 
 /// The real WebView2, in a real window. It needs the WebView2 runtime and a desktop to
@@ -203,6 +253,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use raw_window_handle::Win32WindowHandle;
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
         WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
@@ -235,16 +286,7 @@ mod tests {
         }
     }
 
-    fn pump_for(time: Duration, pane: &SystemPane) {
-        let until = Instant::now() + time;
-        pump_until("some time to pass", pane, |_| Instant::now() >= until);
-    }
-
-    #[test]
-    #[ignore = "needs the WebView2 runtime and a desktop session"]
-    fn the_real_web_view_shows_a_page_from_memory_runs_nothing_and_follows_no_link() {
-        // As in rustle.exe: the web view must work when DLLs load from System32 only.
-        crate::load_system_dlls_only();
+    fn test_window() -> (HWND, RawWindowHandle) {
         // SAFETY: a plain top-level window of a class Windows always has.
         let hwnd = unsafe {
             CreateWindowExW(
@@ -263,10 +305,43 @@ mod tests {
             )
         }
         .expect("a window to put the web view in");
-        let parent = RawWindowHandle::Win32(Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).unwrap()));
+        let raw = RawWindowHandle::Win32(Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).unwrap()));
+        (hwnd, raw)
+    }
+
+    /// A mouse move at (`x`, `y`) of the page, through the browser's own input path.
+    fn move_mouse_in_page(pane: &SystemPane, x: i32, y: i32) {
+        use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+        use windows_core_wv::HSTRING;
+        use wry::WebViewExtWindows;
+
+        // A failed move shows as no link under the mouse; panicking here would cross into WebView2.
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let params = format!(r#"{{"type":"mouseMoved","x":{x},"y":{y}}}"#);
+        // SAFETY: the strings and the handler live for the call; WebView2 keeps its own reference.
+        unsafe {
+            pane.view
+                .webview()
+                .CallDevToolsProtocolMethod(&HSTRING::from("Input.dispatchMouseEvent"), &HSTRING::from(params), &done)
+                .expect("the mouse move is sent");
+        }
+    }
+
+    fn pump_for(time: Duration, pane: &SystemPane) {
+        let until = Instant::now() + time;
+        pump_until("some time to pass", pane, |_| Instant::now() >= until);
+    }
+
+    #[test]
+    #[ignore = "needs the WebView2 runtime and a desktop session"]
+    fn the_real_web_view_shows_a_page_from_memory_runs_nothing_and_follows_no_link() {
+        // As in rustle.exe: the web view must work when DLLs load from System32 only.
+        crate::load_system_dlls_only();
+        let (hwnd, parent) = test_window();
         let dir = tempfile::tempdir().unwrap();
-        let (links, clicked) = async_channel::unbounded::<String>();
+        let (links, from_page) = async_channel::unbounded::<FromPage>();
         let mut pane = SystemPane::create(parent, dir.path().join("webview"), links).expect("WebView2 can be made");
+        let clicks = || std::iter::from_fn(|| from_page.try_recv().ok()).filter(|m| matches!(m, FromPage::Clicked(_)));
 
         // A page with everything a mail must not be able to do. The policy here allows
         // scripts on purpose: the web view itself has them switched off.
@@ -291,8 +366,12 @@ mod tests {
             asked.iter().any(|a| a == "/pic?src=the-end") && asked.iter().any(|a| a.starts_with("/mail?v=1"))
         });
         // The page jumps away by itself after a second: that must come to us, not happen.
-        pump_until("the page's own jump to another address", &pane, |_| !clicked.is_empty());
-        assert_eq!(clicked.try_recv().unwrap(), "https://away.example/gone");
+        let mut seen = Vec::new();
+        pump_until("the page's own jump to another address", &pane, |_| {
+            seen.extend(clicks());
+            !seen.is_empty()
+        });
+        assert_eq!(seen[0], FromPage::Clicked("https://away.example/gone".into()));
         pump_for(Duration::from_millis(500), &pane);
         let asked = pane.asked.lock().unwrap().clone();
         // Pictures are asked from us, with the address as we wrote it.
@@ -324,6 +403,59 @@ mod tests {
         pane.place(10., 10., 300., 200.);
         pump_for(Duration::from_millis(300), &pane);
         assert_eq!(pane.asked.lock().unwrap().len(), before);
+
+        drop(pane);
+        // SAFETY: our own window, made above.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// Jeroen, Dec 2026: hovering a link, button or picture in a mail shows where it goes.
+    #[test]
+    #[ignore = "needs the WebView2 runtime and a desktop session"]
+    fn the_real_web_view_says_which_link_the_mouse_is_on_and_shows_the_box() {
+        crate::load_system_dlls_only();
+        let (hwnd, parent) = test_window();
+        let dir = tempfile::tempdir().unwrap();
+        let (links, from_page) = async_channel::unbounded::<FromPage>();
+        let mut pane = SystemPane::create(parent, dir.path().join("webview"), links).expect("WebView2 can be made");
+        let page = Page {
+            id: 1,
+            html: "<!DOCTYPE html><html style=\"height:100%\"><body style=\"height:100%;margin:0\">\
+                   <a href=\"https://shop.example/track?id=1\" style=\"display:block;height:100%\">Track</a></body></html>"
+                .into(),
+            policy: "default-src 'none'; style-src 'unsafe-inline'".into(),
+            files: HashMap::new(),
+        };
+        pane.show(&page).unwrap();
+        pane.place(0., 0., 600., 400.);
+        pump_until("the page", &pane, |asked| asked.iter().any(|a| a.starts_with("/mail?v=1")));
+        pump_for(Duration::from_millis(500), &pane);
+
+        // The real mouse did not reach the page on the CI machine (no input desktop), so the
+        // move is made inside the browser's own input path: the web view then reports its
+        // status text as it does for the real mouse.
+        move_mouse_in_page(&pane, 300, 200);
+        let mut hovered = None;
+        pump_until("the link under the mouse", &pane, |_| {
+            while let Ok(m) = from_page.try_recv() {
+                if let FromPage::Hovered(Some(url)) = m {
+                    hovered = Some(url);
+                }
+            }
+            hovered.is_some()
+        });
+        assert_eq!(hovered.as_deref(), Some("https://shop.example/track?id=1"));
+
+        let tip =
+            Tip { title: "shop.example".into(), text: "https://shop.example/track?id=1".into(), ..Tip::default() };
+        pane.show_tip(Some(&tip));
+        assert!(pane.tip.is_some(), "the window for the box was made");
+        pump_for(Duration::from_millis(200), &pane);
+        assert!(pane.tip.as_ref().is_some_and(LinkTipWindow::is_visible), "the box shows");
+        pane.hide();
+        assert!(!pane.tip.as_ref().is_some_and(LinkTipWindow::is_visible), "hiding the web view hides the box");
 
         drop(pane);
         // SAFETY: our own window, made above.

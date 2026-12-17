@@ -7,15 +7,15 @@
 
 use gpui::{Bounds, Context, Pixels, Window, canvas, div, px};
 use rustle_domain::MessageId;
-use rustle_webpane::{HasWindowHandle, Page, RawWindowHandle, WebPane};
+use rustle_webpane::{FromPage, HasWindowHandle, Page, RawWindowHandle, WebPane};
 
 use super::*;
 use crate::settings::MailLook;
 
 /// Makes the web view for a window. `None` as the window: it has no handle (tests).
-/// Links the user clicks in the page arrive on the channel.
+/// Links the user clicks in the page, and the link the mouse rests on, arrive on the channel.
 pub type WebMaker =
-    Rc<dyn Fn(Option<RawWindowHandle>, async_channel::Sender<String>) -> Result<Box<dyn WebPane>, String>>;
+    Rc<dyn Fn(Option<RawWindowHandle>, async_channel::Sender<FromPage>) -> Result<Box<dyn WebPane>, String>>;
 
 /// The web view of one window.
 #[derive(Default)]
@@ -238,7 +238,7 @@ impl MailView {
         let parent = HasWindowHandle::window_handle(window).ok().map(|handle| handle.as_raw());
         self.web = Web::Starting;
         self.web_window = Some(Window::window_handle(window));
-        let (links, clicked) = async_channel::unbounded::<String>();
+        let (links, from_page) = async_channel::unbounded::<FromPage>();
         cx.spawn_in(window, async move |this, cx| {
             // Making the web view lets window messages through while it waits. That must
             // not happen in the middle of a GPUI update, so first step out of this one.
@@ -292,9 +292,14 @@ impl MailView {
             if alive.is_err() {
                 return;
             }
-            // The web view follows no link itself. A click arrives here.
-            while let Ok(url) = clicked.recv().await {
-                if this.update(cx, |view, cx| view.page_link_clicked(&url, cx)).is_err() {
+            // The web view follows no link itself. A click arrives here, and so does the
+            // link the mouse rests on.
+            while let Ok(said) = from_page.recv().await {
+                let alive = this.update(cx, |view, cx| match said {
+                    FromPage::Clicked(url) => view.page_link_clicked(&url, cx),
+                    FromPage::Hovered(url) => view.page_link_hovered(url.as_deref()),
+                });
+                if alive.is_err() {
                     break;
                 }
             }

@@ -1,7 +1,7 @@
 //! The original look of HTML mail (see `view/web.rs`), with a web view that only writes
 //! down what it is asked to do.
 
-use rustle_webpane::{Page, RawWindowHandle, WebPane};
+use rustle_webpane::{FromPage, Page, RawWindowHandle, Tip, WebPane};
 
 use super::*;
 use crate::settings::MailLook;
@@ -22,8 +22,10 @@ struct Seen {
     placed: Option<(f32, f32, f32, f32)>,
     zoom: f64,
     prints: usize,
-    /// A click on a link in the page arrives here.
-    links: Option<async_channel::Sender<String>>,
+    /// A click on a link in the page, or the link the mouse rests on, arrives here.
+    links: Option<async_channel::Sender<FromPage>>,
+    /// Every box under the mouse that was shown (`None`: taken away).
+    tips: Vec<Option<Tip>>,
     /// Web views that were let go.
     dropped: usize,
     /// Runs once while the next web view is being made, as a window message can on Windows.
@@ -72,6 +74,10 @@ impl WebPane for FakePane {
     fn print(&mut self) -> Result<(), String> {
         self.seen.borrow_mut().prints += 1;
         Ok(())
+    }
+
+    fn show_tip(&mut self, tip: Option<&Tip>) {
+        self.seen.borrow_mut().tips.push(tip.cloned());
     }
 }
 
@@ -486,13 +492,13 @@ fn a_click_on_a_link_in_the_page_is_handled_by_rustle(cx: &mut TestAppContext) {
     let (view, _rec, cx, seen, ..) = open_shop_mail(cx);
     let links = seen.borrow().links.clone().expect("the web view got a way to report clicks");
     for no in ["javascript:alert(1)", "file:///C:/Windows/system32/calc.exe", "ms-settings:privacy", "about:blank"] {
-        links.try_send(no.to_string()).unwrap();
+        links.try_send(FromPage::Clicked(no.to_string())).unwrap();
     }
     cx.run_until_parked();
     assert!(compose_of(&view, cx).is_none());
     view.read_with(cx, |v, _| assert!(!matches!(v.state.status, Status::Error(_)), "nothing was tried"));
 
-    links.try_send("mailto:help@soup.example?subject=Order".to_string()).unwrap();
+    links.try_send(FromPage::Clicked("mailto:help@soup.example?subject=Order".to_string())).unwrap();
     cx.run_until_parked();
     let compose = compose_of(&view, cx).expect("a mail link starts a new message");
     assert_eq!(compose.read_with(cx, |c, cx| c.to_text(cx)), "help@soup.example");
@@ -673,6 +679,47 @@ fn no_print_button_without_a_web_view(cx: &mut TestAppContext) {
     click(cx, "message-0");
     cx.run_until_parked();
     assert!(cx.debug_bounds("print").is_none());
+}
+
+/// Jeroen, Dec 2026: the mouse on a link in the page shows where it goes, in a box the
+/// web view draws (GPUI cannot draw over it). Mail and web links say so; a link that
+/// leads nowhere has no box, and the box goes when the mouse leaves the link.
+#[gpui::test]
+fn the_link_under_the_mouse_in_the_page_gets_a_box(cx: &mut TestAppContext) {
+    let (_view, _rec, cx, seen, ..) = open_shop_mail(cx);
+    let links = seen.borrow().links.clone().expect("the web view got a way to report links");
+    let last = |seen: &Rc<RefCell<Seen>>| seen.borrow().tips.last().cloned().flatten();
+
+    links.try_send(FromPage::Hovered(Some("mailto:help@soup.example".into()))).unwrap();
+    cx.run_until_parked();
+    let tip = last(&seen).expect("a box for the mail link");
+    assert_eq!(tip.title, "Write to help@soup.example");
+    assert!(!tip.warning);
+
+    links.try_send(FromPage::Hovered(Some("https://www.soup.example/order/7".into()))).unwrap();
+    cx.run_until_parked();
+    let tip = last(&seen).expect("a box for the web link");
+    assert_eq!((tip.title.as_str(), tip.text.as_str()), ("soup.example", "https://www.soup.example/order/7"));
+
+    links.try_send(FromPage::Hovered(Some("http://203.0.113.9/pay".into()))).unwrap();
+    cx.run_until_parked();
+    let tip = last(&seen).expect("a box for the number address");
+    assert!(tip.warning && tip.title.starts_with("Careful"), "{tip:?}");
+    assert_ne!(tip.background, last_plain_background(), "a warning has its own colour");
+
+    links.try_send(FromPage::Hovered(Some("javascript:alert(1)".into()))).unwrap();
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().tips.last(), Some(&None), "no box for a link that leads nowhere");
+
+    links.try_send(FromPage::Hovered(Some("https://www.soup.example/".into()))).unwrap();
+    links.try_send(FromPage::Hovered(None)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().tips.last(), Some(&None), "the box goes when the mouse leaves the link");
+}
+
+fn last_plain_background() -> u32 {
+    let tip = rustle_protocol::linktip::link_tip("https://soup.example/", &[]).unwrap();
+    super::super::link_hover::web_tip(&tip).background
 }
 
 /// Jeroen, 17 Dec 2026: after Delete the next mail opened and its row had two buttons

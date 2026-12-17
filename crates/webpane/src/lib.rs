@@ -4,7 +4,8 @@
 //!
 //! The web view never goes to the internet for a page: it is created with scripts off,
 //! every page and picture is served by [`answer`], and a click on a link is not followed
-//! but sent to the app through a channel.
+//! but sent to the app through a channel. So is the link the mouse rests on: the app
+//! answers with the words of a small box that the web view shows under the mouse.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -14,6 +15,8 @@ pub use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod windows_tip;
 
 /// True where [`system_pane`] can work.
 pub const AVAILABLE: bool = cfg!(windows);
@@ -136,6 +139,38 @@ pub fn going_to(url: &str) -> Going {
     Going::HandToApp(url.to_string())
 }
 
+/// What the page tells the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FromPage {
+    /// The user clicked a link. The web view did not follow it.
+    Clicked(String),
+    /// The mouse rests on a link to this address (see [`hovered_link`]); `None`: on no link.
+    Hovered(Option<String>),
+}
+
+/// The web view's status text (the address of the link under the mouse) as a link the
+/// app should say something about. `None` for no link, or one that leads nowhere.
+pub fn hovered_link(status: &str) -> Option<String> {
+    match going_to(status.trim()) {
+        Going::HandToApp(url) if !url.is_empty() => Some(url),
+        _ => None,
+    }
+}
+
+/// The small box under the mouse that says where a link goes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Tip {
+    /// The first line, in bold.
+    pub title: String,
+    /// The lines under it. May be empty.
+    pub text: String,
+    /// Shows a warning sign before the title.
+    pub warning: bool,
+    /// Colours as `0xRRGGBB`.
+    pub background: u32,
+    pub color: u32,
+}
+
 /// A web view inside a window.
 pub trait WebPane {
     /// Make this the page on screen. Loads only when it differs from the page that is
@@ -148,6 +183,9 @@ pub trait WebPane {
     fn set_zoom(&mut self, factor: f64);
     /// Open the print window for the page that is shown (the page's own scripts stay off).
     fn print(&mut self) -> Result<(), String>;
+    /// Show `tip` just under the mouse, or take it away (`None`). It also goes away by
+    /// itself when the web view is hidden or loads another page.
+    fn show_tip(&mut self, tip: Option<&Tip>);
 }
 
 /// Let Windows load DLLs only from System32, never from the folder rustle.exe runs
@@ -160,8 +198,8 @@ pub fn load_system_dlls_only() {
     windows::load_system_dlls_only();
 }
 
-/// Make the system's web view as a child of `window`. Links the user clicks arrive on
-/// `links`; the web view itself never follows one. `data_dir` is where the web view
+/// Make the system's web view as a child of `window`. Links the user clicks, and the link
+/// the mouse rests on, arrive on `links`; the web view itself never follows one. `data_dir` is where the web view
 /// keeps its own files.
 ///
 /// On Windows the making waits for WebView2 while window messages go on. Call it from a
@@ -169,7 +207,7 @@ pub fn load_system_dlls_only() {
 pub fn system_pane(
     window: RawWindowHandle,
     data_dir: PathBuf,
-    links: async_channel::Sender<String>,
+    links: async_channel::Sender<FromPage>,
 ) -> Result<Box<dyn WebPane>, String> {
     #[cfg(windows)]
     {
@@ -234,6 +272,15 @@ mod tests {
         }
         // Not ours, although it starts the same.
         assert!(matches!(going_to("http://rustle.localhost.evil.example/"), Going::HandToApp(_)));
+    }
+
+    #[test]
+    fn only_links_that_lead_somewhere_are_hovered() {
+        assert_eq!(hovered_link("https://shop.example/track?id=1"), Some("https://shop.example/track?id=1".into()));
+        assert_eq!(hovered_link(" mailto:help@shop.example "), Some("mailto:help@shop.example".into()));
+        for status in ["", "  ", "http://rustle.localhost/mail#top", "http://rustle.localhost/x", "about:blank"] {
+            assert_eq!(hovered_link(status), None, "{status:?}");
+        }
     }
 
     #[test]

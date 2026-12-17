@@ -429,12 +429,20 @@ impl MailView {
             let styled = gpui::StyledText::new(text).with_highlights(highlights);
             let layout = styled.layout().clone();
             let view = cx.entity().downgrade();
-            let interactive = gpui::InteractiveText::new(("body-line", ix), styled).on_click(links, move |i, _, cx| {
-                if let Some(url) = targets.get(i) {
-                    let url = url.clone();
-                    let _ = view.update(cx, |this, cx| this.open_link(&url, cx));
-                }
-            });
+            let for_tip = view.clone();
+            let tip_ranges: Vec<(std::ops::Range<usize>, String)> =
+                links.iter().cloned().zip(targets.iter().cloned()).collect();
+            let interactive = gpui::InteractiveText::new(("body-line", ix), styled)
+                .on_click(links, move |i, _, cx| {
+                    if let Some(url) = targets.get(i) {
+                        let url = url.clone();
+                        let _ = view.update(cx, |this, cx| this.open_link(&url, cx));
+                    }
+                })
+                .tooltip(move |at, _, cx| {
+                    let (_, url) = tip_ranges.iter().find(|(range, _)| range.contains(&at))?;
+                    super::link_hover::link_tip_view(&for_tip, url, cx)
+                });
             let tracked = TrackedText { inner: interactive, line: ix, layout, seen: self.body_layouts.clone() };
             let z = self.zoom.factor();
             let line_px = self.settings.line_spacing.line_px() * z;
@@ -485,8 +493,13 @@ impl MailView {
             .when(w > 0. && h > 0., |i| i.w(px(w)).h(px(h)));
         let mut wrap = div().id(("picture-box", ix)).py_1().debug_selector(move || format!("picture-{ix}")).child(el);
         if let Some(link) = &image.link {
+            let view = cx.entity().downgrade();
+            let for_tip = link.clone();
             let link = link.clone();
-            wrap = wrap.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.open_link(&link, cx)));
+            wrap = wrap
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.open_link(&link, cx)))
+                .tooltip(move |_, cx| super::link_hover::picture_tip_view(&view, &for_tip, cx));
         }
         wrap.into_any_element()
     }
