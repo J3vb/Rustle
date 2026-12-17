@@ -144,7 +144,7 @@ impl MailView {
                 let cmds = self.state.download_update();
                 self.send_all(cmds);
             }
-            crate::state::Update::Ready { path, .. } => {
+            crate::state::Update::Ready { path, version } => {
                 if self.compose.as_deref().into_iter().chain(self.popped.iter().map(|p| &p.compose)).any(|c| {
                     let c = c.read(cx);
                     c.busy || c.is_edited(cx)
@@ -153,7 +153,7 @@ impl MailView {
                 } else if cfg!(test) {
                     tracing::info!("update install skipped in tests");
                 } else {
-                    match crate::installer::install_and_restart(&path) {
+                    match crate::installer::install_and_restart(&path, &version) {
                         // The new version is starting: stop at once, without waiting for
                         // a web view that is being made (two Rustles would run side by side).
                         Ok(()) => {

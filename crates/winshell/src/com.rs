@@ -15,7 +15,6 @@ pub(crate) fn ensure() {
     if JOINED.get() {
         return;
     }
-    JOINED.set(true);
     // SAFETY: plain call with no pointers. It is never undone on purpose (see above).
     // A thread that already has COM in another mode answers RPC_E_CHANGED_MODE,
     // which is fine: it has COM.
@@ -23,7 +22,12 @@ pub(crate) fn ensure() {
     let joined = unsafe {
         windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED)
     };
-    tracing::debug!(result = ?joined, "COM on this thread");
+    if joined.is_ok() || joined == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+        JOINED.set(true);
+        tracing::debug!(result = ?joined, "COM on this thread");
+    } else {
+        tracing::warn!(result = ?joined, "CoInitializeEx failed on UI thread");
+    }
 }
 
 /// Join COM in the shared (multi-threaded) apartment, for good, on a worker thread
@@ -31,10 +35,14 @@ pub(crate) fn ensure() {
 /// worker can't: it only waits for jobs. As it never leaves, the apartment stays open
 /// for its objects whatever other threads do.
 pub(crate) fn join_free_threaded() {
-    JOINED.set(true);
     // SAFETY: plain call with no pointers. Never undone on purpose (see above).
     #[expect(unsafe_code, reason = "joins COM on this thread")]
     let joined =
         unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
-    tracing::debug!(result = ?joined, "COM (free-threaded) on this worker thread");
+    if joined.is_ok() || joined == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+        JOINED.set(true);
+        tracing::debug!(result = ?joined, "COM (free-threaded) on this worker thread");
+    } else {
+        tracing::warn!(result = ?joined, "CoInitializeEx failed on worker thread");
+    }
 }

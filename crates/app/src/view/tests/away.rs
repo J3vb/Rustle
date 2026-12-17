@@ -402,3 +402,30 @@ fn no_lock_when_the_slot_turns_out_to_have_no_password(cx: &mut TestAppContext) 
     assert!(locked.borrow().is_empty());
     assert!(!view.read_with(cx, |v, _| v.away.away.password_set));
 }
+
+#[gpui::test]
+fn lock_now_closes_text_and_popped_compose_windows_and_blanks_view(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
+    let _locked = locks(&view, cx);
+
+    open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
+    cx.simulate_keystrokes("ctrl-u");
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("popped@example.net");
+    view.update(cx, |v, cx| v.pop_out_compose(cx));
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 3, "main window + source TextWindow + popped ComposeWindow");
+
+    let drafts_before = view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap().len());
+    view.update(cx, |v, cx| v.lock_now(Why::Asked, cx));
+    cx.run_until_parked();
+
+    assert_eq!(cx.windows().len(), 1, "source and popped compose windows closed");
+    assert!(view.read_with(cx, |v, _| v.popped_windows().is_empty()));
+    let drafts_after = view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap().len());
+    assert_eq!(drafts_after, drafts_before + 1, "popped compose kept as a draft");
+}

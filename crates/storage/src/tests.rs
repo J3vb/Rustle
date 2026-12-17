@@ -1725,6 +1725,9 @@ fn file_database_uses_wal_with_normal_sync() {
     assert_eq!(seen, 2, "2 = FULL while writing outbox or drafts");
     let after: i64 = store.conn().query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
     assert_eq!(after, 1, "and back to NORMAL");
+    assert!(store.durable::<()>(|_| Err(StoreError::NotFound("boom".into()))).is_err());
+    let after_err: i64 = store.conn().query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
+    assert_eq!(after_err, 1, "back to NORMAL even on error");
 }
 
 #[test]

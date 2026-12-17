@@ -133,10 +133,24 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
                     && is_script_address(&a.value);
                 !(key.starts_with("on")
                     || key == "srcset"
+                    || key == "srcdoc"
+                    || key == "formaction"
+                    || (tag == "form" && key == "action")
                     || key == "ping"
                     || script_link
                     || (plain && matches!(key.as_str(), "style" | "class" | "id")))
             });
+            if tag == "style" && !plain {
+                for child in node.children.borrow().iter() {
+                    if let NodeData::Text { contents } = &child.data {
+                        let mut text = contents.borrow_mut();
+                        let cleaned_css = clean_style(&text);
+                        if cleaned_css.as_str() != &**text {
+                            *text = cleaned_css.into();
+                        }
+                    }
+                }
+            }
             if matches!(tag, "img" | "input" | "source" | "video" | "audio" | "track" | "image") {
                 let unseen = tag == "img" && is_not_meant_to_be_seen(&attrs);
                 for a in attrs.iter_mut().filter(|a| matches!(&*a.name.local, "src" | "poster")) {
@@ -160,6 +174,56 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
         todo.extend(node.children.borrow().iter().rev().cloned());
     }
     Some((dom, pictures))
+}
+
+fn clean_style(css: &str) -> String {
+    let lower = css.to_ascii_lowercase();
+    let mut out = String::with_capacity(css.len());
+    let mut i = 0;
+    while i < css.len() {
+        if lower[i..].starts_with("@import") {
+            let end = lower[i..].find([';', '\n']).map_or(css.len(), |n| i + n + 1);
+            out.push_str("/* blocked */");
+            i = end;
+            continue;
+        }
+        if lower[i..].starts_with("url(") {
+            let mut rest = i + 4;
+            while rest < css.len() && css.as_bytes()[rest].is_ascii_whitespace() {
+                rest += 1;
+            }
+            let quote = css.as_bytes().get(rest).copied().filter(|b| matches!(b, b'"' | b'\''));
+            let target_start = rest + usize::from(quote.is_some());
+            let target = lower[target_start..].trim_start();
+            let external = target.starts_with("http:")
+                || target.starts_with("https:")
+                || target.starts_with("//")
+                || target.starts_with("\\\\")
+                || target.starts_with("file:");
+            if external && let Some(close) = find_css_paren(&css[rest..]) {
+                out.push_str("none");
+                i = rest + close + 1;
+                continue;
+            }
+        }
+        let Some(ch) = css[i..].chars().next() else { break };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn find_css_paren(s: &str) -> Option<usize> {
+    let mut quote = None;
+    for (idx, b) in s.bytes().enumerate() {
+        match (quote, b) {
+            (None, b'\'' | b'"') => quote = Some(b),
+            (Some(q), b) if b == q => quote = None,
+            (None, b')') => return Some(idx),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// What is inside the `<body>` of a cleaned document, as HTML.
@@ -379,13 +443,14 @@ mod tests {
     fn nothing_in_the_page_can_run_or_load_by_itself() {
         let html = "<html><head><meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">\
             <meta charset=\"iso-8859-1\"><base href=\"https://evil.example/\">\
-            <link rel=\"stylesheet\" href=\"https://evil.example/a.css\"><script>alert(1)</script></head>\
+            <link rel=\"stylesheet\" href=\"https://evil.example/a.css\"><script>alert(1)</script>\
+            <style>@import url('https://evil.example/c.css'); body{background:url(https://evil.example/b.png)} p{color:#222}</style></head>\
             <body onload=\"alert(2)\"><!--[if mso]><p>for another program</p><![endif]-->\
             <p onclick=\"alert(3)\" style=\"color:red\">Hello</p>\
             <a href=\" JavaScript:alert(4)\" ping=\"https://evil.example/p\">x</a>\
-            <iframe src=\"https://evil.example\"></iframe><object data=\"x\"></object><embed src=\"x\">\
+            <iframe src=\"https://evil.example\" srcdoc=\"<script>alert(7)</script>\"></iframe><object data=\"x\"></object><embed src=\"x\">\
             <svg><script>alert(5)</script><circle r=\"4\" onmouseover=\"alert(6)\"></circle></svg>\
-            <form action=\"https://evil.example/f\"><input type=\"image\" src=\"https://evil.example/i.png\"></form>\
+            <form action=\"https://evil.example/f\"><button formaction=\"https://evil.example/g\">Go</button><input type=\"image\" src=\"https://evil.example/i.png\"></form>\
             <video poster=\"https://evil.example/v.png\" src=\"https://evil.example/v.mp4\"></video>\
             </body></html>";
         let (page, pictures) = safe_page(html);
@@ -405,13 +470,21 @@ mod tests {
             "onmouseover",
             "javascript:",
             "ping=",
+            "srcdoc",
+            "formaction",
+            "@import",
             "for another program",
+            "evil.example/f",
+            "evil.example/g",
+            "evil.example/b.png",
+            "evil.example/c.css",
             "evil.example/i.png",
             "evil.example/v.",
             "evil.example/a.css",
         ] {
             assert!(!lower.contains(gone), "{gone} is still in the page: {page}");
         }
+        assert!(page.contains("p{color:#222}"), "safe CSS stays: {page}");
         assert!(page.contains("<p style=\"color:red\">Hello</p>"), "the text and its style stay: {page}");
         assert!(page.contains("<circle r=\"4\"></circle>"));
         assert!(pictures.is_empty(), "only <img> pictures are asked for: {pictures:?}");

@@ -3,13 +3,22 @@
 use super::*;
 
 impl MailState {
+    /// Drop any open body and its unpacked pictures/HTML so buffers don't stay resident.
+    pub(super) fn clear_body(&mut self) {
+        self.body = BodyView::Nothing;
+        self.pictures.clear();
+        self.sent_pictures.clear();
+        self.original = None;
+        self.pictures_blocked = false;
+    }
+
     /// Show the selected message: from the local cache if we have it, otherwise
     /// ask the engine to download it. An unread message is put in `read_later`.
     /// Returns the commands to send to the engine.
     pub fn open_selected(&mut self) -> Vec<Command> {
         let Some(ix) = self.selected_message.filter(|_| self.marked.is_empty()) else {
             // Nothing or several rows selected: there is no single message to show.
-            self.body = BodyView::Nothing;
+            self.clear_body();
             self.read_later = None;
             return Vec::new();
         };

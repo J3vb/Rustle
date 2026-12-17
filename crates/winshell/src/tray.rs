@@ -63,6 +63,32 @@ pub fn hide_window(window: RawWindowHandle) -> bool {
     }
 }
 
+static SUSPENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True once if Windows told the hidden tray window it suspended or resumed since the last check.
+/// Catches Modern Standby sleep transitions that interrupt-time deltas can miss.
+pub fn take_suspended() -> bool {
+    SUSPENDED.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Encode `text` into a null-terminated UTF-16 slice without splitting a surrogate pair.
+#[cfg(any(windows, test))]
+fn copy_tooltip(text: &str, buf: &mut [u16]) {
+    buf.fill(0);
+    let max = buf.len().saturating_sub(1);
+    if max == 0 {
+        return;
+    }
+    let mut len = 0;
+    for unit in text.encode_utf16().take(max) {
+        buf[len] = unit;
+        len += 1;
+    }
+    if len == max && (0xD800..=0xDBFF).contains(&buf[len - 1]) {
+        buf[len - 1] = 0;
+    }
+}
+
 /// Show a window that [`hide_window`] hid (and make it the active one). The show is
 /// posted, not done at once. True when the window was hidden and not minimized: then
 /// it is shown, and draws again, only after this.
@@ -81,7 +107,7 @@ pub fn show_window(window: RawWindowHandle) -> bool {
 #[cfg(windows)]
 #[expect(unsafe_code, reason = "tray icon and window calls into Win32; each block says why it is safe")]
 mod windows_impl {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use raw_window_handle::RawWindowHandle;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -93,12 +119,13 @@ mod windows_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, GetCursorPos, HICON,
         IDI_APPLICATION, IsIconic, IsWindowVisible, LoadIconW, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW,
-        RegisterWindowMessageW, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindowAsync, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        TrackPopupMenu, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WNDCLASSW, WS_OVERLAPPED,
+        RegisterWindowMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindowAsync, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WNDCLASSW,
+        WS_OVERLAPPED,
     };
     use windows::core::{PCWSTR, w};
 
-    use super::TrayEvent;
+    use super::{TrayEvent, copy_tooltip};
 
     const CALLBACK: u32 = WM_APP + 1;
     const ICON_ID: u32 = 1;
@@ -106,16 +133,23 @@ mod windows_impl {
     const MENU_QUIT: usize = 2;
     /// Enter or space on the icon (NIN_SELECT | NINF_KEY).
     const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+    const WM_POWERBROADCAST: u32 = 0x0218;
+    const PBT_APMSUSPEND: usize = 4;
+    const PBT_APMRESUMESUSPEND: usize = 7;
+    const PBT_APMRESUMEAUTOMATIC: usize = 18;
+    const SW_RESTORE: SHOW_WINDOW_CMD = SHOW_WINDOW_CMD(9);
 
     thread_local! {
-        /// Where the tray window's messages go. One tray per program.
-        static EVENTS: RefCell<Option<async_channel::Sender<TrayEvent>>> = const { RefCell::new(None) };
-        static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// Where the tray window's messages go, tagged with a monotonic icon id.
+        static EVENTS: RefCell<Option<(u64, async_channel::Sender<TrayEvent>)>> = const { RefCell::new(None) };
+        static NEXT_ID: Cell<u64> = const { Cell::new(1) };
+        static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
         static TIP: RefCell<String> = const { RefCell::new(String::new()) };
     }
 
     pub struct Icon {
         hwnd: HWND,
+        id: u64,
     }
 
     impl Icon {
@@ -155,14 +189,18 @@ mod windows_impl {
                     }
                 };
                 TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+                let id = NEXT_ID.with(|next| {
+                    let cur = next.get();
+                    next.set(cur.wrapping_add(1));
+                    cur
+                });
                 let (tx, rx) = async_channel::unbounded();
-                EVENTS.with(|e| *e.borrow_mut() = Some(tx));
+                EVENTS.with(|e| *e.borrow_mut() = Some((id, tx)));
                 TIP.with(|t| *t.borrow_mut() = tooltip.to_string());
-                let icon = Self { hwnd };
+                let icon = Self { hwnd, id };
                 if !add(hwnd) {
                     tracing::warn!("the tray did not take the icon");
-                    let _ = DestroyWindow(hwnd);
-                    EVENTS.with(|e| *e.borrow_mut() = None);
+                    drop(icon);
                     return None;
                 }
                 tracing::info!("tray icon shown");
@@ -188,7 +226,12 @@ mod windows_impl {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &data(self.hwnd));
                 let _ = DestroyWindow(self.hwnd);
             }
-            EVENTS.with(|e| *e.borrow_mut() = None);
+            EVENTS.with(|e| {
+                let mut slot = e.borrow_mut();
+                if slot.as_ref().is_some_and(|(id, _)| *id == self.id) {
+                    *slot = None;
+                }
+            });
         }
     }
 
@@ -201,10 +244,7 @@ mod windows_impl {
             uCallbackMessage: CALLBACK,
             ..Default::default()
         };
-        TIP.with(|t| {
-            let wide: Vec<u16> = t.borrow().encode_utf16().take(data.szTip.len() - 1).collect();
-            data.szTip[..wide.len()].copy_from_slice(&wide);
-        });
+        TIP.with(|t| copy_tooltip(&t.borrow(), &mut data.szTip));
         data
     }
 
@@ -237,7 +277,7 @@ mod windows_impl {
 
     fn send(event: TrayEvent) {
         EVENTS.with(|e| {
-            if let Some(tx) = e.borrow().as_ref() {
+            if let Some((_, tx)) = e.borrow().as_ref() {
                 let _ = tx.try_send(event);
             }
         });
@@ -276,6 +316,12 @@ mod windows_impl {
             }
             return LRESULT(0);
         }
+        if msg == WM_POWERBROADCAST
+            && matches!(wparam.0, PBT_APMSUSPEND | PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC)
+        {
+            super::SUSPENDED.store(true, std::sync::atomic::Ordering::SeqCst);
+            return LRESULT(1);
+        }
         if msg != 0 && msg == TASKBAR_CREATED.get() {
             // Explorer started again: the icon must be added again.
             tracing::info!("taskbar restarted: tray icon added again");
@@ -300,7 +346,14 @@ mod windows_impl {
         // SAFETY: GPUI gives the handle of its own live window; showing or hiding it frees nothing.
         unsafe {
             let (was_visible, minimized) = (IsWindowVisible(hwnd).as_bool(), IsIconic(hwnd).as_bool());
-            let _ = ShowWindowAsync(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+            let cmd = if !visible {
+                SW_HIDE
+            } else if minimized {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            let _ = ShowWindowAsync(hwnd, cmd);
             Some((was_visible, minimized))
         }
     }
@@ -315,5 +368,15 @@ mod tests {
         assert_eq!(tooltip(0), "Rustle");
         assert_eq!(tooltip(1), "Rustle: 1 unread mail");
         assert_eq!(tooltip(12), "Rustle: 12 unread mails");
+    }
+
+    #[test]
+    fn copy_tooltip_never_splits_a_surrogate_pair() {
+        let text = format!("{}😀tail", "a".repeat(126));
+        let mut buf = [0u16; 128];
+        copy_tooltip(&text, &mut buf);
+        assert_eq!(buf[126], 0, "high surrogate at index 126 must be dropped");
+        assert_eq!(buf[127], 0, "buffer must stay null-terminated");
+        assert_eq!(String::from_utf16(&buf[..126]).unwrap(), "a".repeat(126));
     }
 }

@@ -293,17 +293,17 @@ async fn sign_in(store: &Store, id: AccountId, secrets: Arc<dyn SecretStore>, cl
     let acc = store.get_account(id)?;
     match acc.config.auth {
         AuthKind::Password => {
-            let pw = match std::env::var("RUSTLE_PASSWORD") {
+            let pw = zeroize::Zeroizing::new(match std::env::var("RUSTLE_PASSWORD") {
                 Ok(pw) => pw,
                 Err(_) => rpassword::prompt_password(format!("Password for {}: ", acc.config.email))?,
-            };
+            });
             secrets.set(id, SecretKind::Password, &pw)?;
         }
         AuthKind::OAuth2 => {
             let provider = clients.provider(acc.config.provider)?;
             println!("A browser window opens for {} sign-in...", provider.name);
             let tokens = oauth::authorize_interactive(&provider, &acc.config.email).await?;
-            let rt = tokens.refresh_token.context("provider did not return a refresh token")?;
+            let rt = zeroize::Zeroizing::new(tokens.refresh_token.context("provider did not return a refresh token")?);
             secrets.set(id, SecretKind::RefreshToken, &rt)?;
         }
     }

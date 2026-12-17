@@ -151,22 +151,33 @@ impl MailView {
                     cx.new(|_| ComposeWindow { compose: shown, base_px })
                 },
             );
-            let opened = opened.await;
-            let _ = this.update(cx, |view, cx| {
-                match opened {
-                    Ok(window) => {
-                        if let Some(p) = view.popped.iter_mut().find(|p| p.compose == compose) {
-                            p.window = Some(window);
-                        } else {
-                            // Sent or closed before its window was there.
-                            let _ = window.update(cx, |_, window, _| window.remove_window());
-                        }
+            match opened.await {
+                Ok(window) => {
+                    let kept = this.update(cx, |view, cx| {
+                        let keep = !view.away.away.locking
+                            && if let Some(p) = view.popped.iter_mut().find(|p| p.compose == compose) {
+                                p.window = Some(window);
+                                true
+                            } else {
+                                false
+                            };
+                        cx.notify();
+                        keep
+                    });
+                    if !kept.unwrap_or(false) {
+                        let _ = window.update(cx, |_, window, _| window.remove_window());
                     }
-                    Err(e) => {
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.popped.retain(|p| p.compose != compose);
+                        if view.away.away.locking {
+                            let _ = compose.update(cx, |c, cx| c.save_draft(cx));
+                            return;
+                        }
                         // No window: it goes back into the main window, nothing is lost.
                         tracing::error!(error = %e, "could not open a window for the message");
                         view.state.status = Status::Error(format!("Could not open the window: {e}"));
-                        view.popped.retain(|p| p.compose != compose);
                         if view.compose.is_some() {
                             // Another message is open there now: this one is kept as a draft.
                             if compose.update(cx, |c, cx| c.save_draft(cx)) {
@@ -178,10 +189,10 @@ impl MailView {
                         } else {
                             view.show_compose(compose, cx);
                         }
-                    }
+                        cx.notify();
+                    });
                 }
-                cx.notify();
-            });
+            }
         })
         .detach();
         cx.notify();

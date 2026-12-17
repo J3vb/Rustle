@@ -112,7 +112,7 @@ impl MailState {
             self.settle_marks();
         }
         if self.selected_message.is_none() {
-            self.body = BodyView::Nothing;
+            self.clear_body();
         }
     }
 

@@ -27,6 +27,7 @@ impl PeopleClient {
     pub fn new(access_token: &str, base: &str) -> Result<Self, ProtocolError> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("Rustle")
             .build()
@@ -36,7 +37,16 @@ impl PeopleClient {
         Ok(Self { http, token: access_token.to_string(), base })
     }
 
+    fn same_origin(&self, url: &Url) -> bool {
+        url.scheme() == self.base.scheme()
+            && url.host_str() == self.base.host_str()
+            && url.port_or_known_default() == self.base.port_or_known_default()
+    }
+
     async fn get_json(&self, url: Url) -> Result<Value, ProtocolError> {
+        if !self.same_origin(&url) {
+            return Err(ProtocolError::Http("Google contacts pointed to another server; not following".into()));
+        }
         let resp = self
             .http
             .get(url.clone())
@@ -80,27 +90,28 @@ impl PeopleClient {
                 break;
             }
         }
+        if token.is_some() {
+            tracing::warn!(max_pages = MAX_PAGES, list_key, "people contact list truncated at page limit");
+        }
         Ok(out)
     }
 
     /// Address book and "other contacts", those without an address left out.
     #[instrument(skip_all)]
     pub async fn list_contacts(&self) -> Result<Vec<RemoteContact>, ProtocolError> {
-        let mut people = self
-            .all(
+        let (mut people, other) = tokio::try_join!(
+            self.all(
                 &["people", "me", "connections"],
                 &[("personFields", "names,emailAddresses"), ("pageSize", "1000")],
                 "connections",
-            )
-            .await?;
-        people.extend(
+            ),
             self.all(
                 &["otherContacts"],
                 &[("readMask", "names,emailAddresses"), ("pageSize", "1000")],
                 "otherContacts",
-            )
-            .await?,
-        );
+            ),
+        )?;
+        people.extend(other);
         Ok(people.iter().filter_map(to_contact).collect())
     }
 }
@@ -149,5 +160,13 @@ mod tests {
         let none: Value =
             serde_json::from_str(r#"{"resourceName":"people/c2","names":[{"displayName":"X"}]}"#).unwrap();
         assert_eq!(to_contact(&none), None);
+    }
+
+    #[test]
+    fn rejects_cross_origin_people_urls() {
+        let client = PeopleClient::new("t", PEOPLE_BASE).unwrap();
+        assert!(client.same_origin(&Url::parse("https://people.googleapis.com:443/v1/people/me").unwrap()));
+        assert!(!client.same_origin(&Url::parse("http://people.googleapis.com/v1/people/me").unwrap()));
+        assert!(!client.same_origin(&Url::parse("https://evil.example/v1/people/me").unwrap()));
     }
 }

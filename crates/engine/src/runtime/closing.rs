@@ -61,9 +61,18 @@ impl Engine {
             }
         }
         outbox.abort();
-        for (_, watch) in self.watchers.lock().unwrap_or_else(PoisonError::into_inner).drain() {
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, outbox).await;
+        let drained_watchers: Vec<_> =
+            self.watchers.lock().unwrap_or_else(PoisonError::into_inner).drain().map(|(_, w)| w).collect();
+        for watch in &drained_watchers {
             watch.abort();
         }
+        for watch in drained_watchers {
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, watch).await;
+        }
+        let mut reading = std::mem::take(&mut *self.reading.lock().unwrap_or_else(PoisonError::into_inner));
+        reading.abort_all();
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, async { while reading.join_next().await.is_some() {} }).await;
         // Indexing sees `stopping` between two mails.
         if indexing.await.is_err() {
             warn!("search indexing ended with a panic");

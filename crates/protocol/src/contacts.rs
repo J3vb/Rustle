@@ -62,8 +62,14 @@ pub fn parse_vcard(text: &str) -> Option<(String, Vec<String>)> {
             }
             "ORG" => org = Some(unescape(value.split(';').next().unwrap_or("")).trim().to_string()),
             "EMAIL" => {
-                let v = unescape(value).trim().trim_start_matches("mailto:").to_string();
-                if v.contains('@') && !emails.contains(&v) {
+                let raw = unescape(value);
+                let trimmed = raw.trim();
+                let v = if trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:")) {
+                    trimmed[7..].trim().to_string()
+                } else {
+                    trimmed.to_string()
+                };
+                if v.contains('@') && !emails.iter().any(|e: &String| e.eq_ignore_ascii_case(&v)) {
                     emails.push(v);
                 }
             }
@@ -97,5 +103,11 @@ mod tests {
         let org = "BEGIN:VCARD\nFN:\nORG:Bakkerij De Molen\\, Gent;Sales\nEMAIL:info@example.be\nEND:VCARD";
         assert_eq!(parse_vcard(org).unwrap(), ("Bakkerij De Molen, Gent".into(), vec!["info@example.be".into()]));
         assert_eq!(parse_vcard("not a card"), None);
+    }
+
+    #[test]
+    fn strips_mailto_case_insensitively_and_deduplicates() {
+        let card = "BEGIN:VCARD\nFN:Bo\nEMAIL:MAILTO:bo@example.com\nEMAIL:BO@example.com\nEND:VCARD\n";
+        assert_eq!(parse_vcard(card).unwrap(), ("Bo".into(), vec!["bo@example.com".into()]));
     }
 }

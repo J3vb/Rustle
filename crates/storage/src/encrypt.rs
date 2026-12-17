@@ -110,12 +110,16 @@ fn encrypt_plain(path: &Path, key: &DbKey) -> Result<()> {
     let enc = encrypting(path);
     {
         let plain = Connection::open(path)?;
+        let _ = plain.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         plain.pragma_update(None, "journal_mode", "DELETE")?;
         let version: u32 = plain.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let target = enc.to_string_lossy().replace('\'', "''");
         plain.execute_batch(&format!("ATTACH DATABASE '{target}' AS encrypted KEY {}", key.sql_literal().as_str()))?;
         plain.query_row("SELECT sqlcipher_export('encrypted')", [], |_| Ok(()))?;
         plain.execute_batch(&format!("PRAGMA encrypted.user_version = {version}; DETACH DATABASE encrypted;"))?;
+    }
+    for j in ["-wal", "-shm"] {
+        wipe_file(&with_suffix(path, j)).map_err(io)?;
     }
     // Step 2: the copy must open with the key and hold the same tables.
     {

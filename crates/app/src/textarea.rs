@@ -8,10 +8,9 @@ use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
-    App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight, GlobalElementId, KeyBinding,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, SharedString, Size,
-    Style, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, px, relative, size,
+    App, Bounds, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable, KeyBinding, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Window, WrappedLine, actions, div,
+    point, px,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -24,7 +23,11 @@ use crate::input::{
 use crate::rich::{BULLET, Mark, Marks, Spans, list_start};
 use crate::theme::{Theme, scaled};
 
+mod element;
+mod ime;
 mod spell;
+
+use element::AreaElement;
 
 actions!(
     text_area,
@@ -118,28 +121,28 @@ pub fn line_ranges(text: &str) -> Vec<Range<usize>> {
 }
 
 pub struct TextArea {
-    focus_handle: FocusHandle,
-    content: SharedString,
+    pub(super) focus_handle: FocusHandle,
+    pub(super) content: SharedString,
     /// Which parts of the text are bold, italic or underlined.
-    spans: Spans,
+    pub(super) spans: Spans,
     /// Marks chosen for the text typed next (B pressed with nothing selected).
     typing: Option<Marks>,
-    placeholder: SharedString,
+    pub(super) placeholder: SharedString,
     /// What a screen reader calls the field, when the placeholder is not a name.
     name: Option<SharedString>,
-    selected_range: Range<usize>,
-    selection_reversed: bool,
-    marked_range: Option<Range<usize>>,
+    pub(super) selected_range: Range<usize>,
+    pub(super) selection_reversed: bool,
+    pub(super) marked_range: Option<Range<usize>>,
     /// Wrapped lines from the last paint, with the top y of each.
-    last_lines: Vec<(WrappedLine, Pixels)>,
-    last_bounds: Option<Bounds<Pixels>>,
+    pub(super) last_lines: Vec<(WrappedLine, Pixels)>,
+    pub(super) last_bounds: Option<Bounds<Pixels>>,
     /// Column to keep when moving up and down.
-    goal_x: Option<Pixels>,
+    pub(super) goal_x: Option<Pixels>,
     is_selecting: bool,
     /// Line height at Normal text size (the Settings screen can widen it).
-    line_px: f32,
+    pub(super) line_px: f32,
     /// Line height in real pixels at the last paint.
-    last_lh: Pixels,
+    pub(super) last_lh: Pixels,
     /// Ctrl+Z and Ctrl+Y.
     history: History<Snapshot>,
     /// Misspelled words, when a spell checker is given (see `textarea/spell.rs`).
@@ -147,7 +150,7 @@ pub struct TextArea {
 }
 
 /// (font size, line height) in real pixels: both grow with the window's text size.
-fn metrics(line_px: f32, window: &Window) -> (Pixels, Pixels) {
+pub(super) fn metrics(line_px: f32, window: &Window) -> (Pixels, Pixels) {
     let k = window.rem_size() / px(16.);
     (px(FONT_SIZE) * k, px(line_px) * k)
 }
@@ -354,13 +357,20 @@ impl TextArea {
     }
 
     /// Remember the state before a change that is a step of its own.
-    fn checkpoint(&mut self, edit: Edit) {
+    pub(super) fn checkpoint(&mut self, edit: Edit) {
         let at = self.cursor_offset();
         self.history.record(self.snapshot(), edit, at, at, Instant::now());
     }
 
     /// Replace `range` with `text` as one change the user made, so Ctrl+Z can take it back.
-    fn edit(&mut self, range: Range<usize>, text: &str, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn edit(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        edit: Edit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let after = range.start + text.len();
         self.history.record(self.snapshot(), edit, self.cursor_offset(), after, Instant::now());
         let marks = self.marks_for_edit(&range);
@@ -659,7 +669,7 @@ impl TextArea {
     }
 
     /// Where a byte offset is drawn, relative to the editor's top-left.
-    fn position_for(&self, offset: usize) -> Option<Point<Pixels>> {
+    pub(super) fn position_for(&self, offset: usize) -> Option<Point<Pixels>> {
         let lh = self.last_lh;
         let ranges = line_ranges(&self.content);
         for (range, (line, top)) in ranges.iter().zip(&self.last_lines) {
@@ -672,7 +682,7 @@ impl TextArea {
     }
 
     /// The byte offset nearest to a point relative to the editor's top-left.
-    fn offset_for(&self, p: Point<Pixels>) -> usize {
+    pub(super) fn offset_for(&self, p: Point<Pixels>) -> usize {
         let lh = self.last_lh;
         let ranges = line_ranges(&self.content);
         if self.last_lines.len() != ranges.len() || p.y < px(0.) {
@@ -710,43 +720,9 @@ impl TextArea {
         self.offset_for(point(x, y))
     }
 
-    fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8 = 0;
-        let mut utf16 = 0;
-        for ch in self.content.chars() {
-            if utf16 >= offset {
-                break;
-            }
-            utf16 += ch.len_utf16();
-            utf8 += ch.len_utf8();
-        }
-        utf8
-    }
-
-    fn offset_to_utf16(&self, offset: usize) -> usize {
-        let mut utf16 = 0;
-        let mut utf8 = 0;
-        for ch in self.content.chars() {
-            if utf8 >= offset {
-                break;
-            }
-            utf8 += ch.len_utf8();
-            utf16 += ch.len_utf16();
-        }
-        utf16
-    }
-
-    fn range_to_utf16(&self, r: &Range<usize>) -> Range<usize> {
-        self.offset_to_utf16(r.start)..self.offset_to_utf16(r.end)
-    }
-
-    fn range_from_utf16(&self, r: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(r.start)..self.offset_from_utf16(r.end)
-    }
-
     /// The marks for text that takes the place of `range`: what was chosen with
     /// B, I or U, else those of the text it replaces, else of the letter before.
-    fn marks_for_edit(&self, range: &Range<usize>) -> Marks {
+    pub(super) fn marks_for_edit(&self, range: &Range<usize>) -> Marks {
         match self.typing {
             Some(marks) => marks,
             None if !range.is_empty() => self.spans.at(range.start),
@@ -760,326 +736,6 @@ impl TextArea {
 
     fn next_boundary(&self, offset: usize) -> usize {
         self.content.grapheme_indices(true).find_map(|(i, _)| (i > offset).then_some(i)).unwrap_or(self.content.len())
-    }
-}
-
-impl EntityInputHandler for TextArea {
-    fn text_for_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        actual_range: &mut Option<Range<usize>>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<String> {
-        let range = self.range_from_utf16(&range_utf16);
-        actual_range.replace(self.range_to_utf16(&range));
-        Some(self.content[range].to_string())
-    }
-
-    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
-        Some(UTF16Selection { range: self.range_to_utf16(&self.selected_range), reversed: self.selection_reversed })
-    }
-
-    fn set_selected_text_range(&mut self, range_utf16: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected_range = self.range_from_utf16(&range_utf16);
-        self.selection_reversed = false;
-        window.notify_text_selection_changed(&self.focus_handle);
-        cx.notify();
-    }
-
-    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        Some(self.content.encode_utf16().count())
-    }
-
-    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.marked_range.as_ref().map(|r| self.range_to_utf16(r))
-    }
-
-    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.marked_range = None;
-        window.notify_text_input_changed(&self.focus_handle);
-        cx.notify();
-    }
-
-    fn replace_text_in_range(
-        &mut self,
-        range_utf16: Option<Range<usize>>,
-        new_text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
-        if self.marked_range.is_none() {
-            let edit = if range.is_empty() { Edit::typed(new_text) } else { Edit::Other };
-            self.edit(range, new_text, edit, window, cx);
-            return;
-        }
-        // The end of a composition (IME): its start was already a step for undo.
-        let marks = self.marks_for_edit(&range);
-        self.content = (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..]).into();
-        self.spans.edit(range.clone(), new_text.len(), marks);
-        self.selected_range = range.start + new_text.len()..range.start + new_text.len();
-        self.selection_reversed = false;
-        self.marked_range = None;
-        self.goal_x = None;
-        window.notify_text_input_changed(&self.focus_handle);
-        cx.emit(Changed);
-        cx.notify();
-    }
-
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        range_utf16: Option<Range<usize>>,
-        new_text: &str,
-        new_selected_range_utf16: Option<Range<usize>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
-        if self.marked_range.is_none() {
-            self.checkpoint(Edit::Other);
-        }
-        let marks = self.marks_for_edit(&range);
-        self.content = (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..]).into();
-        self.spans.edit(range.clone(), new_text.len(), marks);
-        self.marked_range = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
-        let start16 = self.offset_to_utf16(range.start);
-        let len16 = new_text.encode_utf16().count();
-        self.selected_range = new_selected_range_utf16
-            .map(|s| self.range_from_utf16(&(start16 + s.start.min(len16)..start16 + s.end.min(len16))))
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
-        self.selection_reversed = false;
-        window.notify_text_input_changed(&self.focus_handle);
-        cx.emit(Changed);
-        cx.notify();
-    }
-
-    fn bounds_for_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        bounds: Bounds<Pixels>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<Bounds<Pixels>> {
-        let range = self.range_from_utf16(&range_utf16);
-        let start = self.position_for(range.start)?;
-        let end = self.position_for(range.end)?;
-        Some(Bounds::from_corners(
-            point(bounds.left() + start.x, bounds.top() + start.y),
-            point(bounds.left() + end.x.max(start.x), bounds.top() + end.y + self.last_lh),
-        ))
-    }
-
-    fn character_index_for_point(&mut self, p: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        let b = self.last_bounds?;
-        Some(self.offset_to_utf16(self.offset_for(point(p.x - b.left(), p.y - b.top()))))
-    }
-}
-
-struct AreaElement {
-    input: Entity<TextArea>,
-}
-
-struct AreaPrepaint {
-    lines: Vec<(WrappedLine, Pixels)>,
-    line_height: Pixels,
-    cursor: Option<PaintQuad>,
-    selection: Vec<PaintQuad>,
-}
-
-/// Lay out the text. `pieces` are (length, marks) for the whole text, in order.
-fn shape(
-    text: &SharedString,
-    pieces: &[(usize, Marks)],
-    misspelled: &[Range<usize>],
-    width: Pixels,
-    color: gpui::Hsla,
-    font_size: Pixels,
-    window: &mut Window,
-) -> Vec<WrappedLine> {
-    let base = window.text_style().font();
-    let runs: Vec<TextRun> = spell::split(pieces, misspelled)
-        .iter()
-        .map(|(len, marks, wrong)| TextRun {
-            len: *len,
-            font: gpui::Font {
-                weight: if marks.bold { FontWeight::BOLD } else { base.weight },
-                style: if marks.italic { FontStyle::Italic } else { base.style },
-                ..base.clone()
-            },
-            color,
-            background_color: None,
-            underline: if *wrong {
-                Some(UnderlineStyle { thickness: px(1.), color: Some(Theme::error()), wavy: true })
-            } else {
-                marks.underline.then_some(UnderlineStyle { thickness: px(1.), color: Some(color), wavy: false })
-            },
-            strikethrough: None,
-        })
-        .collect();
-    window
-        .text_system()
-        .shape_text(text.clone(), font_size, &runs, Some(width), None)
-        .map(|v| v.into_vec())
-        .unwrap_or_default()
-}
-
-impl Element for AreaElement {
-    type RequestLayoutState = ();
-    type PrepaintState = AreaPrepaint;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let text = self.input.read(cx).content.clone();
-        let pieces = self.input.read(cx).spans.runs(text.len());
-        let line_px = self.input.read(cx).line_px;
-        let mut style = Style::default();
-        style.size.width = relative(1.).into();
-        let id = window.request_measured_layout(style, move |known, available, window, _cx| {
-            let width = known.width.unwrap_or(match available.width {
-                AvailableSpace::Definite(w) => w,
-                _ => px(600.),
-            });
-            let (font_size, lh) = metrics(line_px, window);
-            let lines = shape(&text, &pieces, &[], width, Theme::text(), font_size, window);
-            let rows: f32 = lines.iter().map(|l| (l.size(lh).height / lh).max(1.)).sum();
-            Size { width, height: lh * rows.max(1.) }
-        });
-        (id, ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        let input = self.input.read(cx);
-        let (font_size, lh) = metrics(input.line_px, window);
-        let empty = input.content.is_empty();
-        let (text, color) =
-            if empty { (input.placeholder.clone(), Theme::muted()) } else { (input.content.clone(), Theme::text()) };
-        let pieces = if empty { vec![(text.len(), Marks::default())] } else { input.spans.runs(text.len()) };
-        let misspelled = if empty { Vec::new() } else { input.misspelled() };
-        let selected = input.selected_range.clone();
-        let cursor_at = input.cursor_offset();
-        let content = input.content.clone();
-
-        let shaped = shape(&text, &pieces, &misspelled, bounds.size.width, color, font_size, window);
-        let mut lines = Vec::with_capacity(shaped.len());
-        let mut y = px(0.);
-        for l in shaped {
-            let h = l.size(lh).height.max(lh);
-            lines.push((l, y));
-            y += h;
-        }
-
-        let ranges = line_ranges(&content);
-        let pos = |offset: usize| -> Point<Pixels> {
-            for (range, (line, top)) in ranges.iter().zip(&lines) {
-                if offset >= range.start && offset <= range.end {
-                    let p = if empty {
-                        point(px(0.), px(0.))
-                    } else {
-                        line.position_for_index(offset - range.start, lh).unwrap_or_default()
-                    };
-                    return point(p.x, *top + p.y);
-                }
-            }
-            point(px(0.), px(0.))
-        };
-        let origin = bounds.origin;
-        let mut selection = Vec::new();
-        let mut cursor = None;
-        if selected.is_empty() {
-            let p = pos(cursor_at);
-            cursor = Some(fill(Bounds::new(point(origin.x + p.x, origin.y + p.y), size(px(1.5), lh)), Theme::accent()));
-        } else {
-            let (a, b) = (pos(selected.start), pos(selected.end));
-            let right = bounds.size.width;
-            let mut quad = |x0: Pixels, y0: Pixels, x1: Pixels| {
-                selection.push(fill(
-                    Bounds::from_corners(point(origin.x + x0, origin.y + y0), point(origin.x + x1, origin.y + y0 + lh)),
-                    Theme::selected(),
-                ))
-            };
-            if a.y == b.y {
-                quad(a.x, a.y, b.x);
-            } else {
-                quad(a.x, a.y, right);
-                let mut row = a.y + lh;
-                while row < b.y {
-                    quad(px(0.), row, right);
-                    row += lh;
-                }
-                quad(px(0.), b.y, b.x);
-            }
-        }
-        AreaPrepaint { lines, line_height: lh, cursor, selection }
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let focus_handle = self.input.read(cx).focus_handle.clone();
-        window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.input.clone()), cx);
-        for q in prepaint.selection.drain(..) {
-            window.paint_quad(q);
-        }
-        let lh = prepaint.line_height;
-        for (line, top) in &prepaint.lines {
-            let _ = line.paint(
-                point(bounds.left(), bounds.top() + *top),
-                lh,
-                gpui::TextAlign::Left,
-                Some(bounds),
-                window,
-                cx,
-            );
-        }
-        if focus_handle.is_focused(window)
-            && let Some(c) = prepaint.cursor.take()
-        {
-            window.paint_quad(c);
-        }
-        let lines = std::mem::take(&mut prepaint.lines);
-        let empty = self.input.read(cx).content.is_empty();
-        self.input.update(cx, |input, _| {
-            input.last_lines = if empty { Vec::new() } else { lines };
-            input.last_bounds = Some(bounds);
-            input.last_lh = lh;
-        });
     }
 }
 
@@ -1155,291 +811,4 @@ impl Focusable for TextArea {
 }
 
 #[cfg(test)]
-mod tests {
-    use gpui::{TestAppContext, VisualTestContext};
-
-    use super::*;
-
-    struct Host {
-        area: Entity<TextArea>,
-    }
-
-    impl Render for Host {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().w(px(400.)).child(self.area.clone())
-        }
-    }
-
-    fn open(cx: &mut TestAppContext) -> (Entity<TextArea>, &mut VisualTestContext) {
-        cx.update(|cx| cx.bind_keys(key_bindings()));
-        let (host, cx) = cx.add_window_view(|_, cx| Host { area: cx.new(|cx| TextArea::new("Write here", 0, cx)) });
-        let area = host.read_with(cx, |h, _| h.area.clone());
-        cx.update(|window, cx| window.focus(&area.read(cx).focus_handle.clone(), cx));
-        cx.run_until_parked();
-        (area, cx)
-    }
-
-    #[test]
-    fn hard_lines() {
-        assert_eq!(line_ranges("a\nbc\n"), vec![0..1, 2..4, 5..5]);
-        assert_eq!(line_ranges(""), vec![0..0]);
-    }
-
-    #[gpui::test]
-    fn enter_makes_new_lines_and_home_end_stay_on_the_line(cx: &mut TestAppContext) {
-        let (area, cx) = open(cx);
-        cx.simulate_input("Hallo");
-        cx.simulate_keystrokes("enter");
-        cx.simulate_input("wereld");
-        area.read_with(cx, |a, _| assert_eq!(a.text(), "Hallo\nwereld"));
-        cx.simulate_keystrokes("home");
-        cx.simulate_input("> ");
-        cx.simulate_keystrokes("end");
-        cx.simulate_input("!");
-        area.read_with(cx, |a, _| assert_eq!(a.text(), "Hallo\n> wereld!"));
-    }
-
-    #[gpui::test]
-    fn up_and_down_move_between_lines(cx: &mut TestAppContext) {
-        let (area, cx) = open(cx);
-        cx.simulate_input("first line");
-        cx.simulate_keystrokes("enter");
-        cx.simulate_input("second");
-        cx.run_until_parked();
-        cx.simulate_keystrokes("up");
-        area.read_with(cx, |a, _| {
-            assert!(a.cursor_offset() <= "first line".len(), "cursor went up: {}", a.cursor_offset())
-        });
-        cx.simulate_keystrokes("down");
-        area.read_with(cx, |a, _| assert!(a.cursor_offset() > "first line".len()));
-        cx.simulate_keystrokes("ctrl-a backspace");
-        area.read_with(cx, |a, _| assert_eq!(a.text(), ""));
-    }
-
-    /// Review: "Rich text compose".
-    #[gpui::test]
-    fn ctrl_b_makes_the_selection_bold_and_typing_behind_it_stays_bold(cx: &mut TestAppContext) {
-        let (area, cx) = open(cx);
-        cx.simulate_input("Hello world");
-        cx.simulate_keystrokes("shift-left shift-left shift-left shift-left shift-left ctrl-b");
-        area.read_with(cx, |a, _| {
-            assert_eq!(a.spans().to_saved(), vec![(6, 11, 1)]);
-            assert!(a.marks_now().bold, "the B button shows the selection is bold");
-        });
-        // Typing right behind bold text is bold too, like in Outlook.
-        cx.simulate_keystrokes("end");
-        cx.simulate_input("!");
-        area.read_with(cx, |a, _| assert_eq!(a.spans().to_saved(), vec![(6, 12, 1)]));
-        // Ctrl+B with nothing selected: what comes next is plain again.
-        cx.simulate_keystrokes("ctrl-b");
-        area.read_with(cx, |a, _| assert!(!a.marks_now().bold));
-        cx.simulate_input(" ok");
-        area.read_with(cx, |a, _| {
-            assert_eq!(a.text(), "Hello world! ok");
-            assert_eq!(a.spans().to_saved(), vec![(6, 12, 1)]);
-        });
-        // Text typed in front moves the bold part along.
-        cx.simulate_keystrokes("home");
-        cx.simulate_input(">> ");
-        area.read_with(cx, |a, _| assert_eq!(a.spans().to_saved(), vec![(9, 15, 1)]));
-        // Italic and underline go on top; Ctrl+B on bold text takes bold off.
-        cx.simulate_keystrokes("ctrl-a ctrl-i ctrl-u ctrl-b");
-        area.read_with(cx, |a, _| assert_eq!(a.spans().to_saved(), vec![(0, 18, 7)]));
-        cx.simulate_keystrokes("ctrl-b");
-        area.read_with(cx, |a, _| assert_eq!(a.spans().to_saved(), vec![(0, 18, 6)]));
-        cx.run_until_parked();
-    }
-
-    #[gpui::test]
-    fn bold_chosen_first_counts_for_what_is_typed_until_the_cursor_moves(cx: &mut TestAppContext) {
-        let (area, cx) = open(cx);
-        cx.simulate_input("a ");
-        cx.simulate_keystrokes("ctrl-b");
-        cx.simulate_input("big");
-        cx.simulate_keystrokes("ctrl-b");
-        cx.simulate_input(" deal");
-        area.read_with(cx, |a, _| {
-            assert_eq!(a.text(), "a big deal");
-            assert_eq!(a.spans().to_saved(), vec![(2, 5, 1)]);
-        });
-        // Chosen but not used: moving the cursor forgets it.
-        cx.simulate_keystrokes("ctrl-i left right");
-        cx.simulate_input("!");
-        area.read_with(cx, |a, _| assert_eq!(a.spans().to_saved(), vec![(2, 5, 1)]));
-        // Enter in the middle: what is typed at the start of the new line looks like the text behind it.
-        cx.simulate_keystrokes("left left left left left left enter");
-        cx.simulate_input("x");
-        area.read_with(cx, |a, _| {
-            assert_eq!(a.text(), "a big\nx deal!");
-            assert_eq!(a.spans().to_saved(), vec![(2, 6, 1)]);
-        });
-        // Deleting the bold letters leaves no mark behind.
-        cx.simulate_keystrokes("ctrl-a backspace");
-        area.read_with(cx, |a, _| assert!(a.spans().is_empty()));
-        // Enter at the end of a bold line: the new line goes on in bold, like in Word.
-        cx.simulate_keystrokes("ctrl-b");
-        cx.simulate_input("Title");
-        cx.simulate_keystrokes("enter");
-        cx.simulate_input("more");
-        area.read_with(cx, |a, _| assert_eq!(a.spans().to_saved(), vec![(0, 10, 1)]));
-    }
-
-    #[gpui::test]
-    fn a_list_goes_on_with_enter_and_ends_on_an_empty_line(cx: &mut TestAppContext) {
-        let (area, cx) = open(cx);
-        cx.simulate_input("milk");
-        cx.simulate_keystrokes("ctrl-shift-l");
-        area.read_with(cx, |a, _| {
-            assert_eq!(a.text(), "• milk");
-            assert_eq!(a.cursor_offset(), a.text().len(), "the cursor stays behind the word");
-        });
-        cx.simulate_keystrokes("enter");
-        cx.simulate_input("bread");
-        cx.simulate_keystrokes("enter");
-        area.read_with(cx, |a, _| assert_eq!(a.text(), "• milk\n• bread\n• "));
-        // Enter on the empty bullet ends the list.
-        cx.simulate_keystrokes("enter");
-        area.read_with(cx, |a, _| assert_eq!(a.text(), "• milk\n• bread\n"));
-        // A numbered line counts on.
-        cx.simulate_input("1. first");
-        cx.simulate_keystrokes("enter");
-        cx.simulate_input("second");
-        area.read_with(cx, |a, _| assert_eq!(a.text(), "• milk\n• bread\n1. first\n2. second"));
-    }
-
-    #[gpui::test]
-    fn the_list_button_works_on_all_selected_lines_and_keeps_marks_in_place(cx: &mut TestAppContext) {
-        let (area, cx) = open(cx);
-        area.update(cx, |a, cx| {
-            a.set_text("one\ntwo\nthree", 0, cx);
-            a.spans.set(4..7, Mark::Bold, true);
-        });
-        // Select from inside "one" to inside "two".
-        cx.simulate_keystrokes("right shift-down");
-        area.update(cx, |a, cx| a.toggle_list(cx));
-        area.read_with(cx, |a, _| {
-            assert_eq!(a.text(), "• one\n• two\nthree");
-            assert_eq!(&a.text()[a.spans().to_saved()[0].0..a.spans().to_saved()[0].1], "two", "bold moved along");
-            assert_eq!(&a.text()[a.selected_range.clone()], "ne\n• t", "the same letters are still selected");
-        });
-        // All selected lines are list lines: the button takes the bullets off.
-        area.update(cx, |a, cx| a.toggle_list(cx));
-        area.read_with(cx, |a, _| {
-            assert_eq!(a.text(), "one\ntwo\nthree");
-            assert_eq!(a.spans().to_saved(), vec![(4, 7, 1)]);
-            assert_eq!(&a.text()[a.selected_range.clone()], "ne\nt");
-        });
-        // One line has a bullet, one not: both get one.
-        area.update(cx, |a, cx| a.set_text("• one\ntwo", 0, cx));
-        cx.simulate_keystrokes("ctrl-a");
-        area.update(cx, |a, cx| a.toggle_list(cx));
-        area.read_with(cx, |a, _| assert_eq!(a.text(), "• one\n• two"));
-    }
-
-    #[gpui::test]
-    fn replacing_a_part_from_outside_keeps_the_marks_on_the_rest(cx: &mut TestAppContext) {
-        let (area, cx) = open(cx);
-        area.update(cx, |a, cx| {
-            a.set_text("Hi there\n\n-- \nOld name", 0, cx);
-            a.spans.set(3..8, Mark::Italic, true);
-            a.replace_part(14..22, "Somebody else", 2, cx);
-        });
-        area.read_with(cx, |a, _| {
-            assert_eq!(a.text(), "Hi there\n\n-- \nSomebody else");
-            assert_eq!(a.spans().to_saved(), vec![(3, 8, 2)]);
-            assert_eq!(a.cursor_offset(), 2);
-        });
-        // New text from outside is plain: marks of the text before are gone.
-        area.update(cx, |a, cx| a.set_text("fresh", 0, cx));
-        area.read_with(cx, |a, _| assert!(a.spans().is_empty()));
-        cx.run_until_parked();
-    }
-
-    /// Overview 14 Dec: Ctrl+Z / Ctrl+Y when writing mail, with bold and lists.
-    #[gpui::test]
-    fn ctrl_z_undoes_words_bold_and_lists_and_ctrl_y_redoes_them(cx: &mut TestAppContext) {
-        let (area, cx) = open(cx);
-        cx.simulate_input("Hello there");
-        cx.simulate_keystrokes("enter");
-        cx.simulate_input("bye");
-        cx.simulate_keystrokes("ctrl-z");
-        area.read_with(cx, |a, _| assert_eq!(a.text(), "Hello there\n"));
-        cx.simulate_keystrokes("ctrl-z");
-        area.read_with(cx, |a, _| assert_eq!(a.text(), "Hello there", "Enter is a step of its own"));
-        cx.simulate_keystrokes("ctrl-z");
-        area.read_with(cx, |a, _| assert_eq!(a.text(), "Hello"));
-        cx.simulate_keystrokes("ctrl-shift-left ctrl-b");
-        area.read_with(cx, |a, _| assert_eq!(a.spans().to_saved(), vec![(0, 5, 1)]));
-        cx.simulate_keystrokes("ctrl-z");
-        area.read_with(cx, |a, _| {
-            assert!(a.spans().is_empty(), "bold is taken back");
-            assert_eq!(&a.text()[a.selected_range.clone()], "Hello", "with the selection it had");
-        });
-        cx.simulate_keystrokes("ctrl-y");
-        area.read_with(cx, |a, _| assert_eq!(a.spans().to_saved(), vec![(0, 5, 1)]));
-        cx.simulate_keystrokes("ctrl-shift-l");
-        area.read_with(cx, |a, _| assert_eq!(a.text(), "• Hello"));
-        cx.simulate_keystrokes("ctrl-z");
-        area.read_with(cx, |a, _| {
-            assert_eq!(a.text(), "Hello");
-            assert_eq!(a.spans().to_saved(), vec![(0, 5, 1)], "bold stays on the word");
-        });
-        // A signature swapped in from outside is a step too.
-        area.update(cx, |a, cx| a.replace_part(5..5, "\n-- \nJeroen", 0, cx));
-        cx.simulate_keystrokes("ctrl-z");
-        area.read_with(cx, |a, _| assert_eq!(a.text(), "Hello"));
-    }
-
-    /// Overview 14 Dec: word jumps, Ctrl+Home/End and Shift+Home/End in the mail editor.
-    #[gpui::test]
-    fn ctrl_keys_move_and_delete_by_word_and_line(cx: &mut TestAppContext) {
-        let (area, cx) = open(cx);
-        cx.simulate_input("Dag Jan,");
-        cx.simulate_keystrokes("enter");
-        cx.simulate_input("hoe gaat het?");
-        cx.simulate_keystrokes("ctrl-home");
-        area.read_with(cx, |a, _| assert_eq!(a.cursor_offset(), 0));
-        cx.simulate_keystrokes("ctrl-right ctrl-right");
-        area.read_with(cx, |a, _| assert_eq!(a.cursor_offset(), "Dag Jan".len()));
-        cx.simulate_keystrokes("shift-home");
-        area.read_with(cx, |a, _| assert_eq!(&a.text()[a.selected_range.clone()], "Dag Jan"));
-        cx.simulate_keystrokes("ctrl-end shift-home");
-        area.read_with(cx, |a, _| assert_eq!(&a.text()[a.selected_range.clone()], "hoe gaat het?"));
-        cx.simulate_keystrokes("end ctrl-backspace ctrl-backspace");
-        area.read_with(cx, |a, _| assert_eq!(a.text(), "Dag Jan,\nhoe gaat "));
-        cx.simulate_keystrokes("ctrl-shift-home");
-        area.read_with(cx, |a, _| assert_eq!(a.selected_range, 0..a.text().len()));
-        cx.simulate_keystrokes("ctrl-home ctrl-delete");
-        area.read_with(cx, |a, _| assert_eq!(a.text(), "Jan,\nhoe gaat "));
-    }
-
-    #[gpui::test]
-    fn double_click_selects_a_word_and_triple_click_the_line(cx: &mut TestAppContext) {
-        let (area, cx) = open(cx);
-        cx.simulate_input("Dag Jan");
-        cx.simulate_keystrokes("enter");
-        cx.simulate_input("tot morgen");
-        cx.run_until_parked();
-        let at = area.read_with(cx, |a, _| a.last_bounds.expect("painted").origin) + point(px(2.), px(4.));
-        let click = |cx: &mut VisualTestContext, count: usize| {
-            cx.simulate_event(MouseDownEvent {
-                button: MouseButton::Left,
-                position: at,
-                modifiers: Default::default(),
-                click_count: count,
-                first_mouse: false,
-            });
-            cx.simulate_event(MouseUpEvent {
-                button: MouseButton::Left,
-                position: at,
-                modifiers: Default::default(),
-                click_count: count,
-            });
-        };
-        click(cx, 1);
-        click(cx, 2);
-        area.read_with(cx, |a, _| assert_eq!(&a.text()[a.selected_range.clone()], "Dag"));
-        click(cx, 3);
-        area.read_with(cx, |a, _| assert_eq!(&a.text()[a.selected_range.clone()], "Dag Jan"));
-    }
-}
+mod tests;

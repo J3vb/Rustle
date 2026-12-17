@@ -101,3 +101,13 @@ fn the_check_sees_versions_in_every_kind_of_table() {
         ]
     );
 }
+
+#[test]
+fn every_crate_uses_workspace_lints() {
+    let missing: Vec<String> = crate_manifests()
+        .into_iter()
+        .filter(|(_, manifest)| !matches!(manifest.get("lints"), Some(spec) if uses_workspace(spec)))
+        .map(|(name, _)| format!("crates/{name}/Cargo.toml"))
+        .collect();
+    assert!(missing.is_empty(), "add `[lints]\\nworkspace = true` to:\n{}", missing.join("\n"));
+}

@@ -42,6 +42,8 @@ pub struct Seen {
     pub windows_locked: bool,
     /// Total time this PC has been asleep since it started, where that is known.
     pub slept: Option<Duration>,
+    /// True if Windows sent a suspend or resume power broadcast since the last look.
+    pub suspended: bool,
 }
 
 /// Where a look gets its answers. Tests put in their own.
@@ -50,13 +52,19 @@ pub struct Probes {
     pub idle: fn() -> Option<Duration>,
     pub windows_locked: fn() -> bool,
     pub slept: fn() -> Option<Duration>,
+    pub suspended: fn() -> bool,
 }
 
 impl Probes {
-    pub const SYSTEM: Probes = Probes { idle: system_idle, windows_locked, slept: time_asleep };
+    pub const SYSTEM: Probes = Probes {
+        idle: system_idle,
+        windows_locked,
+        slept: time_asleep,
+        suspended: rustle_winshell::tray::take_suspended,
+    };
     /// Nothing from the computer: idle time comes from key presses in Rustle only.
     #[cfg(test)]
-    pub const NONE: Probes = Probes { idle: || None, windows_locked: || false, slept: || None };
+    pub const NONE: Probes = Probes { idle: || None, windows_locked: || false, slept: || None, suspended: || false };
 }
 
 /// The main window's watch.
@@ -95,7 +103,7 @@ impl Away {
             if seen.windows_locked {
                 return Some(Why::WindowsLocked);
             }
-            if slept_since.is_some_and(|s| s >= SLEEP_GAP) {
+            if seen.suspended || slept_since.is_some_and(|s| s >= SLEEP_GAP) {
                 return Some(Why::Slept);
             }
         }
@@ -108,6 +116,7 @@ impl Away {
             idle: (self.probes.idle)().unwrap_or_else(|| self.last_key.elapsed()),
             windows_locked: (self.probes.windows_locked)(),
             slept: (self.probes.slept)(),
+            suspended: (self.probes.suspended)(),
         }
     }
 }
@@ -221,7 +230,12 @@ mod tests {
     use super::*;
 
     fn seen(idle_secs: u64, windows_locked: bool, slept_secs: u64) -> Seen {
-        Seen { idle: Duration::from_secs(idle_secs), windows_locked, slept: Some(Duration::from_secs(slept_secs)) }
+        Seen {
+            idle: Duration::from_secs(idle_secs),
+            windows_locked,
+            slept: Some(Duration::from_secs(slept_secs)),
+            suspended: false,
+        }
     }
 
     fn with_password() -> Away {
@@ -253,6 +267,10 @@ mod tests {
         assert_eq!(away.check(seen(0, false, 100), &settings), None, "the first look only notes the count");
         assert_eq!(away.check(seen(0, false, 100), &settings), None);
         assert_eq!(away.check(seen(0, false, 100 + 3600), &settings), Some(Why::Slept));
+
+        let mut away = with_password();
+        let modern_standby = Seen { idle: Duration::ZERO, windows_locked: false, slept: None, suspended: true };
+        assert_eq!(away.check(modern_standby, &settings), Some(Why::Slept));
     }
 
     /// Review finding: a clock moved forward or a busy window looked like sleep. Only the
@@ -264,7 +282,7 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(away.check(seen(0, false, 42), &settings), None);
         }
-        let unknown = Seen { idle: Duration::ZERO, windows_locked: false, slept: None };
+        let unknown = Seen { idle: Duration::ZERO, windows_locked: false, slept: None, suspended: false };
         assert_eq!(away.check(unknown, &settings), None, "no sleep counter: no sleep lock");
     }
 
@@ -293,6 +311,6 @@ mod tests {
             Away { probes: Probes::NONE, last_key: Instant::now() - Duration::from_secs(90), ..Default::default() };
         let seen = away.look();
         assert!(seen.idle >= Duration::from_secs(90));
-        assert!(!seen.windows_locked && seen.slept.is_none());
+        assert!(!seen.windows_locked && seen.slept.is_none() && !seen.suspended);
     }
 }

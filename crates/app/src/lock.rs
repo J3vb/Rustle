@@ -121,12 +121,13 @@ pub fn start_fresh(db: &Path, slot: &dyn KeySlot, secrets: &dyn SecretStore) -> 
         s.push(suffix);
         PathBuf::from(s)
     };
-    for suffix in ["", "-wal", "-shm"] {
+    for suffix in ["", "-wal"] {
         let from = with(suffix);
         if from.exists() {
             std::fs::rename(&from, with(&format!(".unreadable-{stamp}{suffix}")))?;
         }
     }
+    rustle_storage::encrypt::wipe_file(&with("-shm"))?;
     for id in 1..=OLD_ACCOUNT_IDS {
         if let Err(e) = secrets.delete_all(rustle_domain::AccountId(id)) {
             warn!(error = %e, "could not remove an old account secret");

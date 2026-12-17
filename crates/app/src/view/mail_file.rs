@@ -130,7 +130,9 @@ impl MailView {
 
     /// "Save as .eml…": the whole mail as one file, which other mail programs open too.
     pub(super) fn save_eml(&mut self, id: MessageId, cx: &mut Context<Self>) {
-        let Some(raw) = self.raw_of(id) else { return cx.notify() };
+        if self.raw_of(id).is_none() {
+            return cx.notify();
+        }
         let subject = self.state.store().message_summary(id).ok().flatten().map(|m| m.subject).unwrap_or_default();
         let dir = crate::attachments::download_dir().unwrap_or_default();
         let chosen = cx.prompt_for_new_path(&dir, Some(&eml_name(&subject)));
@@ -138,11 +140,20 @@ impl MailView {
         cx.spawn(async move |this, cx| {
             let result = match chosen.await {
                 Ok(Ok(Some(path))) => {
+                    let Some(store) = this.update(cx, |view, cx| view.store_if_unlocked(cx)).ok().flatten() else {
+                        return;
+                    };
                     crate::scan::on_own_thread(move || {
                         let _span = span.entered();
+                        let raw = store
+                            .get_body(id)
+                            .map_err(std::io::Error::other)?
+                            .ok_or_else(|| std::io::Error::other("Open the mail first, so Rustle downloads it."))?;
                         // A flagged attachment must not reach the disk inside the mail either.
                         let (raw, checked) = crate::scan::whole_mail_in_time(raw).map_err(std::io::Error::other)?;
-                        std::fs::write(&path, &raw).map(|()| (path, checked))
+                        std::fs::write(&path, &raw)?;
+                        crate::attachments::mark_as_downloaded(&path);
+                        Ok((path, checked))
                     })
                     .await
                     .unwrap_or_else(|| Err(std::io::Error::other("the save stopped")))
@@ -213,10 +224,11 @@ impl MailView {
             cx.spawn(async move |this, cx| {
                 let read = read.await;
                 let _ = this.update(cx, |view, cx| match read {
-                    Ok(text) => {
+                    Ok(text) if view.store_if_unlocked(cx).is_some() => {
                         tracing::info!("mail file opened");
                         view.open_text_window(format!("{name} - Rustle"), text, cx);
                     }
+                    Ok(_) => {}
                     Err(e) => {
                         tracing::warn!(error = %e, "could not open a mail file");
                         view.state.status = Status::Error(format!("Could not open {name}: {e}"));
@@ -248,11 +260,18 @@ impl MailView {
             );
             match opened.await {
                 Ok(window) => {
-                    let _ = this.update(cx, |view, cx| {
+                    let kept = this.update(cx, |view, cx| {
+                        if view.store_if_unlocked(cx).is_none() {
+                            return false;
+                        }
                         // Windows the user closed are let go.
                         view.text_windows.retain(|w| w.is_active(cx).is_some());
                         view.text_windows.push(window);
+                        true
                     });
+                    if !kept.unwrap_or(false) {
+                        let _ = window.update(cx, |_, window, _| window.remove_window());
+                    }
                 }
                 Err(e) => {
                     let _ = this.update(cx, |view, cx| {

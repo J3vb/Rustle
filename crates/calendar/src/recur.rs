@@ -122,7 +122,9 @@ fn in_frame(t: &EventTime, frame: Frame) -> DateTime<RTz> {
     let rz = RTz::Tz(zone);
     rz.from_local_datetime(&naive_in_zone)
         .earliest()
-        .or_else(|| rz.from_local_datetime(&(naive_in_zone + Duration::hours(1))).earliest())
+        .or_else(|| {
+            naive_in_zone.checked_add_signed(Duration::hours(1)).and_then(|t| rz.from_local_datetime(&t).earliest())
+        })
         .unwrap_or_else(|| rz.from_utc_datetime(&naive_in_zone))
 }
 
@@ -145,13 +147,26 @@ fn window_in_frame(t: NaiveDateTime, frame: Frame) -> DateTime<RTz> {
 
 /// Every occurrence that overlaps `[from, to)` in the display zone, sorted by start.
 pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &DisplayZone) -> Vec<Occurrence> {
-    // Changed instances of repeating events, by uid and original start.
-    let mut overridden: HashMap<&str, HashSet<NaiveDateTime>> = HashMap::new();
+    let master_frame: HashMap<&str, Frame> = events
+        .iter()
+        .filter(|ev| ev.recurrence_id.is_none())
+        .filter_map(|ev| ev.start.as_ref().map(|s| (ev.uid.as_str(), frame_of(s))))
+        .collect();
+    // Changed instances of repeating events, by UTC instant (for zoned/UTC series)
+    // or local wall-clock time (for floating/all-day series).
+    let mut overridden_utc: HashMap<&str, HashSet<DateTime<Utc>>> = HashMap::new();
+    let mut overridden_clock: HashMap<&str, HashSet<NaiveDateTime>> = HashMap::new();
     for ev in events {
-        if let (Some(rid), Some(start)) = (&ev.recurrence_id, &ev.start) {
-            let frame = frame_of(start);
-            let key = to_display(in_frame(rid, frame), frame, zone);
-            overridden.entry(ev.uid.as_str()).or_default().insert(key);
+        if let Some(rid) = &ev.recurrence_id {
+            let fallback = master_frame.get(ev.uid.as_str()).copied().or_else(|| ev.start.as_ref().map(frame_of));
+            match (frame_of(rid), fallback) {
+                (f @ Frame::Real(_), _) | (Frame::Clock, Some(f @ Frame::Real(_))) => {
+                    overridden_utc.entry(ev.uid.as_str()).or_default().insert(in_frame(rid, f).with_timezone(&Utc));
+                }
+                _ => {
+                    overridden_clock.entry(ev.uid.as_str()).or_default().insert(rid.naive());
+                }
+            }
         }
     }
 
@@ -163,7 +178,7 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
         let (Some(start), Some(end)) = (ev.start.clone(), ev.end_or_default()) else { continue };
         let frame = frame_of(&start);
         let start_f = in_frame(&start, frame);
-        let length = (in_frame(&end, frame) - start_f).max(Duration::zero());
+        let length = in_frame(&end, frame).signed_duration_since(start_f).max(Duration::zero());
         let all_day = start.is_date();
 
         let starts: Vec<DateTime<RTz>> = match (&ev.rrule, &ev.recurrence_id) {
@@ -177,13 +192,19 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
                 v
             }
         };
-        let skip = if ev.recurrence_id.is_none() { overridden.get(ev.uid.as_str()) } else { None };
+        let skip_utc = if ev.recurrence_id.is_none() { overridden_utc.get(ev.uid.as_str()) } else { None };
+        let skip_clock = if ev.recurrence_id.is_none() { overridden_clock.get(ev.uid.as_str()) } else { None };
         for s in starts {
-            let shown_start = to_display(s, frame, zone);
-            if skip.is_some_and(|set| set.contains(&shown_start)) {
+            let overridden = match frame {
+                Frame::Real(_) => skip_utc.is_some_and(|set| set.contains(&s.with_timezone(&Utc))),
+                Frame::Clock => skip_clock.is_some_and(|set| set.contains(&s.naive_local())),
+            };
+            if overridden {
                 continue;
             }
-            let shown_end = to_display(s + length, frame, zone);
+            let shown_start = to_display(s, frame, zone);
+            let Some(end_f) = s.checked_add_signed(length) else { continue };
+            let shown_end = to_display(end_f, frame, zone);
             let overlaps = if shown_end > shown_start {
                 shown_start < to && shown_end > from
             } else {
@@ -194,8 +215,8 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
                     .alarms
                     .iter()
                     .filter_map(|a| match a {
-                        Alarm::FromStart(d) => Some(to_display(s + *d, frame, zone)),
-                        Alarm::FromEnd(d) => Some(to_display(s + length + *d, frame, zone)),
+                        Alarm::FromStart(d) => s.checked_add_signed(*d).map(|t| to_display(t, frame, zone)),
+                        Alarm::FromEnd(d) => end_f.checked_add_signed(*d).map(|t| to_display(t, frame, zone)),
                         // One fixed moment cannot belong to every time a repeating event happens.
                         Alarm::At(t) if ev.rrule.is_none() && ev.rdates.is_empty() => Some(zone.show(*t)),
                         Alarm::At(_) => None,
@@ -220,6 +241,8 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
     out
 }
 
+const MAX_INTERVAL: u32 = 10_000;
+
 fn repeat(
     ev: &VEvent,
     rule: &str,
@@ -235,6 +258,13 @@ fn repeat(
     for part in rule.split(';').filter(|p| !p.is_empty()) {
         match part.split_once('=') {
             Some((k, v)) if k.eq_ignore_ascii_case("UNTIL") => until = parse_until(v, frame),
+            Some((k, v)) if k.eq_ignore_ascii_case("INTERVAL") => {
+                let n: u32 = v.trim().parse().map_err(|_| "invalid INTERVAL".to_string())?;
+                if n == 0 || n > MAX_INTERVAL {
+                    return Err("INTERVAL out of range".to_string());
+                }
+                kept.push(part);
+            }
             _ => kept.push(part),
         }
     }
@@ -246,8 +276,11 @@ fn repeat(
     for d in &ev.rdates {
         set = set.rdate(in_frame(d, frame));
     }
-    let after = window_in_frame(from - Duration::days(1), frame) - length;
-    let mut before = window_in_frame(to + Duration::days(1), frame);
+    let after_naive = from.checked_sub_signed(Duration::days(1)).unwrap_or(from);
+    let after = window_in_frame(after_naive, frame);
+    let after = after.checked_sub_signed(length).unwrap_or(after);
+    let before_naive = to.checked_add_signed(Duration::days(1)).unwrap_or(to);
+    let mut before = window_in_frame(before_naive, frame);
     if let Some(u) = until
         && u < before
     {
@@ -438,5 +471,33 @@ BEGIN:VEVENT\nUID:c\nSTATUS:CANCELLED\nDTSTART:20261206T100000Z\nEND:VEVENT");
         let got = expand(&evs, from, to, &BRUSSELS);
         assert_eq!(got.len(), 1, "a rule we can't read still shows the first time");
         assert_eq!(got[0].summary, "Odd");
+    }
+
+    #[test]
+    fn extreme_dates_and_huge_intervals_do_not_panic() {
+        let evs = cal("BEGIN:VEVENT\nUID:max\nSUMMARY:HugeInterval\nDTSTART:20261205T100000Z\n\
+RRULE:FREQ=DAILY;INTERVAL=999999999\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:y9999\nSUMMARY:LastDay\nDTSTART;VALUE=DATE:99991231\nEND:VEVENT");
+        let (from, to) = month(2026, 12);
+        let got = expand(&evs, from, to, &BRUSSELS);
+        assert_eq!(got.len(), 1, "huge INTERVAL falls back safely to the first instance");
+        let far = expand(&evs, at(9999, 12, 1, 0, 0), at(9999, 12, 31, 23, 59), &BRUSSELS);
+        assert_eq!(far.len(), 1);
+    }
+
+    #[test]
+    fn utc_recurrence_id_suppresses_zoned_instance() {
+        let evs = cal(
+            "BEGIN:VEVENT\nUID:series\nSUMMARY:Weekly\nDTSTART;TZID=Europe/Brussels:20261208T093000\nDTEND;TZID=Europe/Brussels:20261208T100000\nRRULE:FREQ=WEEKLY;COUNT=3\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:series\nRECURRENCE-ID:20261215T083000Z\nSUMMARY:Weekly (moved)\nDTSTART;TZID=Europe/Brussels:20261215T110000\nDTEND;TZID=Europe/Brussels:20261215T113000\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:series\nRECURRENCE-ID:20261222T083000Z\nDTSTART:20261222T083000Z\nSTATUS:CANCELLED\nEND:VEVENT",
+        );
+        let (from, to) = month(2026, 12);
+        let got: Vec<(String, NaiveDateTime)> =
+            expand(&evs, from, to, &BRUSSELS).into_iter().map(|o| (o.summary, o.start)).collect();
+        assert_eq!(
+            got,
+            vec![("Weekly".into(), at(2026, 12, 8, 9, 30)), ("Weekly (moved)".into(), at(2026, 12, 15, 11, 0)),]
+        );
     }
 }

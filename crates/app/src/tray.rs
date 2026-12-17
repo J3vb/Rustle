@@ -21,6 +21,7 @@ pub fn active() -> bool {
 /// Put Rustle's icon in the tray, with the unread count as its tooltip. `show` brings the
 /// main window back. Nothing happens where there is no tray.
 pub fn start(view: &Entity<MailView>, show: fn(&mut App), cx: &mut App) {
+    remove();
     let unread = view.read(cx).inbox_unread();
     let Some((tray, events)) = Tray::new(&tooltip(unread)) else { return };
     TRAY.with(|t| *t.borrow_mut() = Some(tray));

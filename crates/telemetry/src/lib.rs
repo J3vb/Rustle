@@ -222,6 +222,26 @@ where
         }
     }
 
+    fn on_record(&self, id: &tracing::span::Id, values: &tracing::span::Record<'_>, ctx: Context<'_, S>) {
+        let mut c = FieldCollector::default();
+        values.record(&mut c);
+        let extra = c.fields.trim_end();
+        if extra.is_empty() {
+            return;
+        }
+        if let Some(span) = ctx.span(id) {
+            let mut ext = span.extensions_mut();
+            if let Some(fields) = ext.get_mut::<SpanFields>() {
+                if !fields.0.is_empty() {
+                    fields.0.push(' ');
+                }
+                fields.0.push_str(extra);
+            } else {
+                ext.insert(SpanFields(extra.to_string()));
+            }
+        }
+    }
+
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let mut c = FieldCollector::default();
         event.record(&mut c);
@@ -555,5 +575,23 @@ mod tests {
         assert!(e.fields.contains("folder=INBOX"), "{}", e.fields);
         assert!(e.fields.contains("count=3"), "{}", e.fields);
         assert_eq!(e.spans, "sync{account=7}");
+    }
+
+    #[test]
+    fn layer_captures_recorded_span_fields_and_masks_addresses() {
+        let buf = LogBuffer::new(10);
+        let subscriber = tracing_subscriber::registry().with(BufferLayer::new(buf.clone()));
+        with_default(subscriber, || {
+            let span =
+                tracing::info_span!("batch", account = 3, count = tracing::field::Empty, email = tracing::field::Empty);
+            let _g = span.enter();
+            tracing::Span::current().record("count", 42);
+            tracing::Span::current().record("email", "jan.peeters@example.com");
+            tracing::info!("done");
+        });
+        let snap = buf.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert!(snap[0].spans.contains("count=42"), "{}", snap[0].spans);
+        assert!(snap[0].spans.contains("j***@example.com") && !snap[0].spans.contains("peeters"), "{}", snap[0].spans);
     }
 }

@@ -135,7 +135,7 @@ impl MailState {
 
     /// True when the selected messages are all read (or all flagged), so the buttons can say what they will do.
     pub fn selection_all(&self, test: impl Fn(&MessageSummary) -> bool) -> bool {
-        let ids = self.selection();
+        let ids: HashSet<MessageId> = self.selection().into_iter().collect();
         self.loaded().filter(|m| ids.contains(&m.id)).all(test)
     }
 

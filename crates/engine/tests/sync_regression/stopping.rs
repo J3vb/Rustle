@@ -71,3 +71,25 @@ fn closing_does_not_wait_long_for_a_server_that_never_says_goodbye() {
     handle.shutdown();
     assert!(started.elapsed() < Duration::from_secs(8), "closed in {:?}", started.elapsed());
 }
+
+#[test]
+fn closing_aborts_in_flight_sync_promptly() {
+    let s = with_trash();
+    let handle = Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(SlowLogin(s.server.clone(), true)),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+        outbox: Default::default(),
+        watch: None,
+    });
+    handle.send(Command::SyncAccount(s.account.id));
+    std::thread::sleep(Duration::from_millis(50));
+    let started = std::time::Instant::now();
+    handle.shutdown();
+    assert!(started.elapsed() < Duration::from_secs(5), "closed in {:?}", started.elapsed());
+}

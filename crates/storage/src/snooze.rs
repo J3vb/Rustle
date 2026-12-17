@@ -26,11 +26,19 @@ impl Store {
 
     /// Show these messages again now. Returns how many were snoozed.
     pub fn unsnooze(&self, ids: &[MessageId]) -> Result<usize> {
-        let conn = self.conn();
-        let mut done = 0;
-        for id in ids {
-            done += conn.execute("DELETE FROM snoozed WHERE message_id = ?1", [id.0])?;
+        if ids.is_empty() {
+            return Ok(0);
         }
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        let mut done = 0;
+        {
+            let mut stmt = tx.prepare("DELETE FROM snoozed WHERE message_id = ?1")?;
+            for id in ids {
+                done += stmt.execute([id.0])?;
+            }
+        }
+        tx.commit()?;
         Ok(done)
     }
 
@@ -51,19 +59,16 @@ impl Store {
 
     /// Every snoozed message with the moment it comes back, soonest first.
     pub fn snoozed(&self) -> Result<Vec<(MessageSummary, i64)>> {
-        let list: Vec<(MessageId, i64)> = {
-            let conn = self.conn();
-            let mut stmt = conn.prepare("SELECT message_id, until FROM snoozed ORDER BY until, message_id")?;
-            let rows = stmt.query_map([], |r| Ok((MessageId(r.get(0)?), r.get(1)?)))?;
-            rows.collect::<std::result::Result<_, _>>()?
-        };
-        let mut out = Vec::with_capacity(list.len());
-        for (id, until) in list {
-            if let Some(m) = self.message_summary(id)? {
-                out.push((m, until));
-            }
-        }
-        Ok(out)
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.uid, m.subject, m.from_name, m.from_email, m.to_json, m.date, m.flags, m.size,
+                    m.message_id_header, m.has_attachments, m.thread, m.folder_id, s.until
+             FROM snoozed s
+             JOIN messages m ON m.id = s.message_id
+             ORDER BY s.until, s.message_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((crate::summary_row(r)?, r.get(13)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 }
 
@@ -129,5 +134,20 @@ mod tests {
         store.delete_uids(inbox, &[3]).unwrap();
         assert_eq!(store.snoozed().unwrap().len(), 2);
         assert_eq!(store.take_due_snoozes(5_000).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn snoozed_mail_is_excluded_from_folder_counts() {
+        let (store, inbox, ids) = store_with_three();
+        assert_eq!((store.folder(inbox).unwrap().unread, store.folder(inbox).unwrap().total), (3, 3));
+        assert_eq!((store.unread_messages(inbox).unwrap().len(), store.count_messages(inbox).unwrap()), (3, 3));
+
+        store.snooze(&[ids[0], ids[1]], 5_000).unwrap();
+        assert_eq!((store.folder(inbox).unwrap().unread, store.folder(inbox).unwrap().total), (1, 1));
+        assert_eq!((store.unread_messages(inbox).unwrap().len(), store.count_messages(inbox).unwrap()), (1, 1));
+
+        store.unsnooze(&[ids[0]]).unwrap();
+        assert_eq!((store.folder(inbox).unwrap().unread, store.folder(inbox).unwrap().total), (2, 2));
+        assert_eq!((store.unread_messages(inbox).unwrap().len(), store.count_messages(inbox).unwrap()), (2, 2));
     }
 }

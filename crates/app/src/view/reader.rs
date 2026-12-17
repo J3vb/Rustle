@@ -106,20 +106,29 @@ impl MailView {
                     view
                 },
             );
-            let opened = opened.await;
-            let _ = this.update(cx, |main, cx| {
-                match opened {
-                    Ok(window) => {
-                        tracing::info!(mail = message.0, "mail opened in its own window");
-                        main.readers.push((message, window));
-                    }
-                    Err(e) => {
-                        tracing::error!(error = %e, "could not open a window for the mail");
-                        main.state.status = Status::Error(format!("Could not open the window: {e}"));
+            match opened.await {
+                Ok(window) => {
+                    let kept = this.update(cx, |main, cx| {
+                        let keep = !main.away.away.locking;
+                        if keep {
+                            tracing::info!(mail = message.0, "mail opened in its own window");
+                            main.readers.push((message, window));
+                        }
+                        cx.notify();
+                        keep
+                    });
+                    if !kept.unwrap_or(false) {
+                        let _ = window.update(cx, |_, window, _| window.remove_window());
                     }
                 }
-                cx.notify();
-            });
+                Err(e) => {
+                    let _ = this.update(cx, |main, cx| {
+                        tracing::error!(error = %e, "could not open a window for the mail");
+                        main.state.status = Status::Error(format!("Could not open the window: {e}"));
+                        cx.notify();
+                    });
+                }
+            }
         })
         .detach();
     }
@@ -157,6 +166,9 @@ impl MailView {
     pub fn close_readers(&mut self, cx: &mut Context<Self>) {
         // Messages being written in windows of their own are kept as drafts and close too.
         self.close_popped_all(cx);
+        for w in self.text_windows.drain(..) {
+            let _ = w.update(cx, |_, window, _| window.remove_window());
+        }
         self.readers.retain(|(_, w)| {
             let waits = w.update(cx, |reader, window, cx| {
                 reader.keep_draft(cx);

@@ -55,8 +55,9 @@ struct Source {
     repeats: bool,
 }
 
-/// One stored event file, read once. Kept until its text changes.
+/// One stored event file, read once. Kept until its etag or text changes.
 struct ParsedFile {
+    etag: String,
     ics_hash: u64,
     events: Vec<VEvent>,
     repeats: bool,
@@ -145,23 +146,33 @@ impl CalendarState {
         self.files_read = 0;
         let mut seen: HashSet<(CalendarId, String)> = HashSet::new();
         for cal in &self.calendars {
-            match self.store.calendar_files(cal.id) {
+            match self.store.calendar_file_etags(cal.id) {
                 Ok(files) => {
-                    for (url, ics) in files {
+                    for (url, etag) in files {
                         let key = (cal.id, url.clone());
-                        let hash = text_hash(&ics);
-                        let file = match self.parsed.get(&key) {
-                            Some(f) if f.ics_hash == hash => f,
-                            _ => {
+                        let skip_blob = !etag.is_empty() && self.parsed.get(&key).is_some_and(|f| f.etag == etag);
+                        if !skip_blob {
+                            let ics = match self.store.calendar_object(cal.id, &url) {
+                                Ok(Some((_, ics))) => ics,
+                                Ok(None) => continue,
+                                Err(e) => {
+                                    warn!(calendar = cal.id.0, error = %e, "could not read event");
+                                    continue;
+                                }
+                            };
+                            let hash = text_hash(&ics);
+                            if let Some(cached) = self.parsed.get_mut(&key).filter(|f| f.ics_hash == hash) {
+                                cached.etag = etag;
+                            } else {
                                 let events = rustle_calendar::parse(&ics);
                                 let repeats = events
                                     .iter()
                                     .any(|e| e.rrule.is_some() || e.recurrence_id.is_some() || !e.rdates.is_empty());
                                 self.files_read += 1;
-                                self.parsed.insert(key.clone(), ParsedFile { ics_hash: hash, events, repeats });
-                                &self.parsed[&key]
+                                self.parsed.insert(key.clone(), ParsedFile { etag, ics_hash: hash, events, repeats });
                             }
-                        };
+                        }
+                        let file = &self.parsed[&key];
                         for e in &file.events {
                             self.sources
                                 .insert((cal.id, e.uid.clone()), Source { url: url.clone(), repeats: file.repeats });

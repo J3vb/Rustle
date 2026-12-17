@@ -39,12 +39,15 @@ pub trait CredentialSource: Send + Sync {
     fn invalidate(&self, account: AccountId);
 }
 
+type RefreshLocks = Mutex<HashMap<(AccountId, bool), Arc<tokio::sync::Mutex<()>>>>;
+
 /// Reads secrets from a [`SecretStore`] and keeps access tokens in memory.
 pub struct StoredCredentials {
     secrets: Arc<dyn SecretStore>,
     oauth: OAuthSource,
     cache: Mutex<HashMap<AccountId, TokenSet>>,
     calendar_cache: Mutex<HashMap<AccountId, TokenSet>>,
+    refresh_locks: RefreshLocks,
 }
 
 impl StoredCredentials {
@@ -54,12 +57,29 @@ impl StoredCredentials {
             oauth: oauth.into(),
             cache: Mutex::new(HashMap::new()),
             calendar_cache: Mutex::new(HashMap::new()),
+            refresh_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn refresh_lock(&self, account: AccountId, calendar: bool) -> Arc<tokio::sync::Mutex<()>> {
+        self.refresh_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry((account, calendar))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     /// A fresh access token for `scopes`, from the stored refresh token.
     async fn oauth_token(&self, account: &Account, calendar: bool) -> Result<String, AccountsError> {
         let cache = if calendar { &self.calendar_cache } else { &self.cache };
+        if let Some(t) = cache.lock().unwrap_or_else(PoisonError::into_inner).get(&account.id)
+            && !t.is_expired()
+        {
+            return Ok(t.access_token.clone());
+        }
+        let lock = self.refresh_lock(account.id, calendar);
+        let _guard = lock.lock().await;
         if let Some(t) = cache.lock().unwrap_or_else(PoisonError::into_inner).get(&account.id)
             && !t.is_expired()
         {
@@ -159,6 +179,25 @@ mod tests {
         assert_eq!(c, Credentials::OAuth2 { access_token: "cached".into() });
         src.invalidate(AccountId(1));
         assert!(src.credentials(&account(Provider::Gmail)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn concurrent_oauth_callers_wait_on_refresh_lock_and_reuse_cache() {
+        let src = Arc::new(StoredCredentials::new(Arc::new(MemorySecrets::default()), OAuthClients::default()));
+        let guard = src.refresh_lock(AccountId(1), false).lock_owned().await;
+        let waiting = {
+            let src = src.clone();
+            tokio::spawn(async move { src.credentials(&account(Provider::Gmail)).await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "second caller waits while another task holds the refresh lock");
+        src.cache
+            .lock()
+            .unwrap()
+            .insert(AccountId(1), TokenSet { access_token: "fresh".into(), refresh_token: None, expires_at: None });
+        drop(guard);
+        let c = waiting.await.unwrap().unwrap();
+        assert_eq!(c, Credentials::OAuth2 { access_token: "fresh".into() });
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! a change made here shortly before wins over it.
 
 use rusqlite::params;
-use rustle_domain::{Flags, FolderId};
+use rustle_domain::{Flags, FolderId, MessageId};
 
 use crate::{Result, Store, write_tx};
 
@@ -55,6 +55,42 @@ impl Store {
             )?;
             for (uid, f) in flags {
                 changed += stmt.execute(params![folder.0, *uid as i64, f.to_bits(), keep_after])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Set flags on many messages by id in a single transaction.
+    pub fn set_messages_flags(&self, updates: &[(MessageId, Flags)]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        {
+            let mut stmt =
+                tx.prepare("UPDATE messages SET flags = ?2, flags_changed_at = unixepoch() WHERE id = ?1")?;
+            for (id, flags) in updates {
+                stmt.execute(params![id.0, flags.to_bits()])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Copy flags across Gmail label copies for many messages in one transaction.
+    pub fn copy_flags_to_label_copies_many(&self, ids: &[MessageId]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        let mut changed = 0;
+        {
+            let mut stmt = tx.prepare(crate::COPY_FLAGS_SQL)?;
+            for id in ids {
+                changed += stmt.execute([id.0])?;
             }
         }
         tx.commit()?;

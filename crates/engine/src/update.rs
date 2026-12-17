@@ -59,8 +59,19 @@ pub struct WebGet;
 #[async_trait]
 impl HttpGet for WebGet {
     async fn get(&self, url: &str, limit: usize) -> Result<Vec<u8>, EngineError> {
+        if !url.starts_with("https://") {
+            return Err(EngineError::Invalid("update URL must use https".into()));
+        }
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(300))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.url().scheme() != "https" {
+                    attempt.error("update redirect left https")
+                } else {
+                    attempt.follow()
+                }
+            }))
             .user_agent("Rustle-updater")
             .build()
             .map_err(|e| EngineError::Server(e.to_string()))?;
@@ -69,17 +80,17 @@ impl HttpGet for WebGet {
             .header(reqwest::header::ACCEPT, "application/vnd.github+json, application/octet-stream")
             .send()
             .await
-            .map_err(|e| EngineError::Server(e.to_string()))?;
+            .map_err(|e| EngineError::Server(e.without_url().to_string()))?;
         if !resp.status().is_success() {
             return Err(EngineError::Server(format!("HTTP {}", resp.status().as_u16())));
         }
-        if resp.content_length().is_some_and(|n| n as usize > limit) {
+        if resp.content_length().is_some_and(|n| u64::try_from(limit).is_ok_and(|lim| n > lim)) {
             return Err(EngineError::Server("download too big".into()));
         }
         // Read in parts: a server that sends no length must not fill the memory either.
         let mut data = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| EngineError::Server(e.to_string()))? {
-            if data.len() + chunk.len() > limit {
+        while let Some(chunk) = resp.chunk().await.map_err(|e| EngineError::Server(e.without_url().to_string()))? {
+            if data.len().saturating_add(chunk.len()) > limit {
                 return Err(EngineError::Server("download too big".into()));
             }
             data.extend_from_slice(&chunk);
@@ -113,6 +124,13 @@ pub struct Offer {
     pub sig_url: String,
 }
 
+/// Path where the minisign signature of a downloaded `exe_path` is stored.
+pub fn sig_path_for(exe_path: &std::path::Path) -> PathBuf {
+    let mut os = exe_path.as_os_str().to_os_string();
+    os.push(".minisig");
+    PathBuf::from(os)
+}
+
 /// Read the GitHub release JSON. Returns an offer only for a published, stable
 /// release that is newer than `current` and has the exe and its signature.
 pub fn pick_offer(release_json: &[u8], current: &str) -> Result<Option<Offer>, EngineError> {
@@ -131,7 +149,13 @@ pub fn pick_offer(release_json: &[u8], current: &str) -> Result<Option<Offer>, E
     }
     let url = |name: &str| release.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.clone());
     match (url(EXE_ASSET), url(SIG_ASSET)) {
-        (Some(exe_url), Some(sig_url)) => Ok(Some(Offer { version, exe_url, sig_url })),
+        (Some(exe_url), Some(sig_url)) if exe_url.starts_with("https://") && sig_url.starts_with("https://") => {
+            Ok(Some(Offer { version, exe_url, sig_url }))
+        }
+        (Some(_), Some(_)) => {
+            warn!(%version, "release asset URL does not use https, ignored");
+            Ok(None)
+        }
         _ => {
             warn!(%version, "release has no rustle.exe or signature, ignored");
             Ok(None)
@@ -177,9 +201,14 @@ pub async fn download(http: &dyn HttpGet, cfg: &UpdateConfig) -> Result<ReadyUpd
     };
     let sig = http.get(&offer.sig_url, MAX_SIG_BYTES).await?;
     let path = cfg.dir.join(format!("rustle-{}.exe", offer.version));
+    let sig_path = sig_path_for(&path);
     if let Ok(existing) = std::fs::read(&path)
         && check_signature(&existing, &sig, &offer.version, &cfg.signing_key).is_ok()
     {
+        if std::fs::read(&sig_path).ok().as_deref() != Some(sig.as_slice()) {
+            std::fs::create_dir_all(&cfg.dir).map_err(|e| EngineError::Server(format!("update folder: {e}")))?;
+            write_atomic(&cfg.dir, &sig_path, &sig)?;
+        }
         debug!(version = %offer.version, "update already downloaded");
         return Ok(ReadyUpdate { version: offer.version, path });
     }
@@ -193,21 +222,49 @@ pub async fn download(http: &dyn HttpGet, cfg: &UpdateConfig) -> Result<ReadyUpd
         )));
     }
     std::fs::create_dir_all(&cfg.dir).map_err(|e| EngineError::Server(format!("update folder: {e}")))?;
-    // Write next to the target first, so a half-written file is never taken for a good one.
-    let partial = path.with_extension("part");
-    std::fs::write(&partial, &exe).map_err(|e| EngineError::Server(format!("saving update: {e}")))?;
-    std::fs::rename(&partial, &path).map_err(|e| EngineError::Server(format!("saving update: {e}")))?;
-    remove_old_downloads(&cfg.dir, &path);
+    write_atomic(&cfg.dir, &path, &exe)?;
+    write_atomic(&cfg.dir, &sig_path, &sig)?;
+    remove_old_downloads(&cfg.dir, &path, &sig_path);
     info!(version = %offer.version, bytes = exe.len(), "update ready");
     Ok(ReadyUpdate { version: offer.version, path })
 }
 
-fn remove_old_downloads(dir: &std::path::Path, keep: &std::path::Path) {
+fn write_atomic(dir: &std::path::Path, dest: &std::path::Path, bytes: &[u8]) -> Result<(), EngineError> {
+    use std::io::Write;
+    static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    let (partial, mut file) = loop {
+        let n = NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = dir.join(format!(".rustle-{pid}-{n}.part"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(EngineError::Server(format!("saving update: {e}"))),
+        }
+    };
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&partial);
+        return Err(EngineError::Server(format!("saving update: {e}")));
+    }
+    drop(file);
+    std::fs::rename(&partial, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&partial);
+        EngineError::Server(format!("saving update: {e}"))
+    })
+}
+
+fn remove_old_downloads(dir: &std::path::Path, keep_exe: &std::path::Path, keep_sig: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
         let p = e.path();
+        if p == keep_exe || p == keep_sig {
+            continue;
+        }
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if p != keep && name.starts_with("rustle-") && (name.ends_with(".exe") || name.ends_with(".part")) {
+        if (name.starts_with("rustle-") || name.starts_with(".rustle-"))
+            && (name.ends_with(".exe") || name.ends_with(".exe.minisig") || name.ends_with(".part"))
+        {
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -343,6 +400,7 @@ mod tests {
     async fn newer_version_is_downloaded_once() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("rustle-0.1.5.exe"), b"old").unwrap();
+        std::fs::write(dir.path().join("rustle-0.1.5.exe.minisig"), b"oldsig").unwrap();
         let keys = key(KeyAlgorithm::Ed25519);
         let w = web("v0.2.0", b"new exe", &keys, b"new exe", "rustle 0.2.0");
         let offer = find(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap().unwrap();
@@ -351,11 +409,22 @@ mod tests {
         let ready = download(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap();
         assert_eq!(ready.version, "0.2.0");
         assert_eq!(std::fs::read(&ready.path).unwrap(), b"new exe");
+        assert!(sig_path_for(&ready.path).exists(), "sidecar signature saved for install-time verification");
         assert!(!dir.path().join("rustle-0.1.5.exe").exists(), "older downloads are cleaned up");
+        assert!(!dir.path().join("rustle-0.1.5.exe.minisig").exists(), "older signatures are cleaned up");
         w.asked.lock().unwrap().clear();
         let again = download(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap();
         assert_eq!(again, ready);
         assert!(!w.asked.lock().unwrap().contains(&"https://x/rustle.exe".to_string()), "not downloaded twice");
+    }
+
+    #[tokio::test]
+    async fn non_https_urls_are_refused() {
+        let http_asset = br#"{"tag_name":"v9.0.0","assets":[
+            {"name":"rustle.exe","browser_download_url":"http://x/rustle.exe"},
+            {"name":"rustle.exe.minisig","browser_download_url":"https://x/rustle.exe.minisig"}]}"#;
+        assert!(pick_offer(http_asset, "0.1.0").unwrap().is_none());
+        assert!(WebGet.get("http://127.0.0.1/latest", 1024).await.is_err());
     }
 
     #[tokio::test]

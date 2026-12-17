@@ -12,9 +12,9 @@ workspace = true
 [dependencies]
 async-channel.workspace = true
 raw-window-handle.workspace = true
-tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+tracing.workspace = true
 windows-registry.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
@@ -28,3 +28,6 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+tracing.workspace = true

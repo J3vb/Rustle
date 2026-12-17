@@ -54,6 +54,11 @@ impl MailView {
             return;
         };
         let id = *id;
+        if self.state.messages.iter().find(|m| m.id == id).is_some_and(|m| self.state.in_junk(m)) {
+            self.pdfs.clear();
+            self.pdf_big = None;
+            return;
+        }
         self.pdfs.retain(|(m, _), _| *m == id);
         let wanted: Vec<AttachmentInfo> = body
             .attachments

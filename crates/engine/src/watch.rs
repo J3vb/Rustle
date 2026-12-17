@@ -141,11 +141,12 @@ impl Watcher {
                 );
                 let _ = self.events.send(Event::FoldersRefreshed { account }).await;
             }
+            let mut left_inbox = false;
             if !report.new_mail.is_empty() {
                 let new = std::mem::take(&mut report.new_mail);
                 let (keep, done) = crate::rules::on_new_mail(&self.store, &self.rules, account, new).await;
-                // On the watch's own connection: no extra login. The loop selects the
-                // Inbox again before it waits.
+                // On the watch's own connection: no extra login. Re-select the Inbox below
+                // before idling so IDLE never ends up watching a rule destination folder.
                 for folder in &done.refresh {
                     let path = match self.store.folder(*folder) {
                         Ok(f) => f.path,
@@ -154,6 +155,9 @@ impl Watcher {
                             continue;
                         }
                     };
+                    if *folder != inbox.id {
+                        left_inbox = true;
+                    }
                     if let Err(e) = sync_folder(&self.store, session.as_mut(), *folder, &path, &self.sync_options).await
                     {
                         warn!(%folder, error = %e, "refresh after the mail rules failed");
@@ -165,6 +169,9 @@ impl Watcher {
                 if !keep.is_empty() {
                     let _ = self.events.send(Event::NewMail { account, mail: keep }).await;
                 }
+            }
+            if left_inbox {
+                session.examine(&inbox.path).await?;
             }
             *pause = self.options.retry;
 

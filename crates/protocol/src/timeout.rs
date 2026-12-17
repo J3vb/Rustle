@@ -18,27 +18,40 @@ use tokio::time::{Instant, Sleep};
 struct Waiting {
     limit: Duration,
     timer: Option<Pin<Box<Sleep>>>,
+    armed: bool,
 }
 
 impl Waiting {
     fn new(limit: Duration) -> Self {
-        Self { limit, timer: None }
+        Self { limit, timer: None, armed: false }
     }
 
     fn done(&mut self) {
-        self.timer = None;
+        self.armed = false;
     }
 
     /// Called when the stream said "not ready yet". Errors once the limit has passed.
     fn check(&mut self, cx: &mut Context<'_>, what: &str) -> Poll<std::io::Error> {
-        let limit = self.limit;
-        let timer = self.timer.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(Instant::now() + limit)));
+        let deadline = Instant::now() + self.limit;
+        let timer = match self.timer.as_mut() {
+            Some(timer) => {
+                if !self.armed {
+                    timer.as_mut().reset(deadline);
+                    self.armed = true;
+                }
+                timer
+            }
+            None => {
+                self.armed = true;
+                self.timer.insert(Box::pin(tokio::time::sleep_until(deadline)))
+            }
+        };
         match timer.as_mut().poll(cx) {
             Poll::Ready(()) => {
-                self.timer = None;
+                self.armed = false;
                 Poll::Ready(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    format!("server did not {what} for {}s", limit.as_secs()),
+                    format!("server did not {what} for {}s", self.limit.as_secs()),
                 ))
             }
             Poll::Pending => Poll::Pending,
@@ -76,7 +89,7 @@ impl<S> IdleTimeout<S> {
     /// is meant to stay silent for minutes.
     pub fn set_read_limit(&mut self, limit: Duration) {
         self.read.limit = limit;
-        self.read.timer = None;
+        self.read.armed = false;
     }
 }
 
@@ -126,7 +139,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeout<S> {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_shutdown(cx) {
+            Poll::Ready(r) => {
+                this.write.done();
+                Poll::Ready(r)
+            }
+            Poll::Pending => this.write.check(cx, "close").map(Err),
+        }
     }
 }
 
@@ -213,6 +233,34 @@ mod tests {
         let (ours, _theirs) = tokio::io::duplex(8);
         let mut stream = IdleTimeout::new(ours, LIMIT);
         let err = stream.write_all(&[0u8; 64]).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_shutdown_ends_with_timeout() {
+        struct HungShutdown;
+        impl AsyncRead for HungShutdown {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for HungShutdown {
+            fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        let mut stream = IdleTimeout::new(HungShutdown, LIMIT);
+        let err = stream.shutdown().await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 }

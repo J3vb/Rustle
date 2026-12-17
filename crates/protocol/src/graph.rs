@@ -30,6 +30,7 @@ impl GraphClient {
     pub fn new(access_token: &str, base: &str) -> Result<Self, ProtocolError> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("Rustle")
             .build()
@@ -40,7 +41,9 @@ impl GraphClient {
     }
 
     fn same_origin(&self, url: &Url) -> bool {
-        url.scheme() == self.base.scheme() && url.host_str() == self.base.host_str() && url.port() == self.base.port()
+        url.scheme() == self.base.scheme()
+            && url.host_str() == self.base.host_str()
+            && url.port_or_known_default() == self.base.port_or_known_default()
     }
 
     async fn get_json(&self, url: &str) -> Result<Value, ProtocolError> {
@@ -84,6 +87,9 @@ impl GraphClient {
                 out.extend(items.iter().cloned());
             }
             next = page.get("@odata.nextLink").and_then(Value::as_str).map(str::to_string);
+        }
+        if next.is_some() {
+            tracing::warn!(max_pages = MAX_PAGES, "graph list truncated at page limit");
         }
         Ok(out)
     }
@@ -448,5 +454,6 @@ mod tests {
         );
         assert!(!g.same_origin(&Url::parse("https://evil.example/v1.0/me").unwrap()));
         assert!(!g.same_origin(&Url::parse("http://graph.microsoft.com/v1.0/me").unwrap()));
+        assert!(g.same_origin(&Url::parse("https://graph.microsoft.com:443/v1.0/me").unwrap()));
     }
 }

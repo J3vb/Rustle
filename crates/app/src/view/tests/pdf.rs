@@ -280,6 +280,23 @@ fn a_flagged_pdf_shows_a_warning_instead_of_pages(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn no_pdf_preview_for_mail_in_junk(cx: &mut TestAppContext) {
+    let (store, _, _, junk) = store_with_archive_and_junk();
+    let (view, _rec, cx) = open_with(cx, store.clone());
+    view.update(cx, |v, cx| {
+        v.state.select_folder(junk);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let id = view.read_with(cx, |v, _| v.state.messages[0].id);
+    store.save_body(id, &raw_with_pdf()).unwrap();
+    click(cx, "message-0");
+    assert!(cx.debug_bounds("attachment-0").is_some(), "attachment chip is still offered");
+    assert!(cx.debug_bounds("pdf-0-page-0").is_none(), "Junk PDF is not auto-rendered");
+    view.read_with(cx, |v, _| assert!(v.pdfs.is_empty()));
+}
+
 /// Review finding: with a page left out, the note named pages that were not shown.
 #[test]
 fn the_note_names_the_pages_that_are_shown() {

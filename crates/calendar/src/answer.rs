@@ -34,8 +34,19 @@ fn answered_line(line: &str, emails: &[String], answer: Answer) -> Option<String
         return None;
     }
     let who = value.trim();
-    let who = who.get(..7).filter(|p| p.eq_ignore_ascii_case("mailto:")).map_or(who, |_| &who[7..]);
-    if !emails.iter().any(|e| e.eq_ignore_ascii_case(who.trim())) {
+    fn strip_mailto(s: &str) -> &str {
+        let s = s.trim();
+        s.get(..7).filter(|p| p.eq_ignore_ascii_case("mailto:")).map_or(s, |_| &s[7..]).trim()
+    }
+    let matches_email = |candidate: &str| {
+        let c = strip_mailto(candidate);
+        emails.iter().any(|e| e.eq_ignore_ascii_case(c))
+    };
+    let param_email = params[1..].iter().any(|p| {
+        let Some((k, v)) = p.split_once('=') else { return false };
+        k.trim().eq_ignore_ascii_case("EMAIL") && matches_email(v.trim().trim_matches('"'))
+    });
+    if !matches_email(who) && !param_email {
         return None;
     }
     let mut out = String::from("ATTENDEE");
@@ -259,5 +270,15 @@ mod tests {
         // An event without a start that the reader would skip, next to one it reads: refused.
         let no_start = INVITE.replace("DTSTART:20261216T090000Z\r\n", "");
         assert!(invite_to_store(&no_start, &me(), Answer::Accept).is_none());
+    }
+
+    #[test]
+    fn attendee_email_parameter_matches_non_mailto_uri() {
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20261216T090000Z\r\n\
+            ATTENDEE;CN=\"Jo\";EMAIL=\"jo@example.org\";RSVP=TRUE:urn:uuid:1234\r\n\
+            END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let out = with_my_answer(ics, &me(), Answer::Accept).unwrap();
+        assert!(out.contains("PARTSTAT=ACCEPTED:urn:uuid:1234"), "{out}");
+        assert!(!out.contains("RSVP=TRUE"), "{out}");
     }
 }
