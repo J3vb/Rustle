@@ -1,0 +1,349 @@
+//! A support bundle: one zip with the recent logs, the app and Windows version and the
+//! settings, for a bug report. Everything in it goes through [`Scrubber`] first.
+//!
+//! What never goes in: passwords, sign-in tokens, mail, the key of the encrypted mail
+//! store, the database, the account list. None of those is read here at all.
+
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use crate::LogEntry;
+use crate::scrub::{Blanked, Scrubber};
+
+/// How many days of log files go in (one file a day).
+pub const DAYS: usize = 3;
+/// The most of one log file that goes in: its last part, the newest lines.
+pub const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+
+/// What the bundle holds, as shown before it is made.
+pub const WHAT_GOES_IN: &[&str] = &[
+    "Rustle's log of the last 3 days (what it did, warnings and errors)",
+    "The newest lines of the Activity panel",
+    "Rustle's version, the Windows version and the kind of PC (64-bit, ARM)",
+    "Your Settings choices (text size, colours, sync time and so on)",
+];
+
+/// What never goes in, as shown before it is made.
+pub const LEFT_OUT: &[&str] = &[
+    "Passwords, sign-in tokens and the key of your encrypted mail",
+    "Mail, attachments, contacts and calendar events",
+    "Mail addresses, server names and IP addresses: each becomes [address 1], [server 1], [ip 1]",
+    "Your Windows user name and computer name",
+];
+
+/// A log file that will go in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogFile {
+    pub path: PathBuf,
+    pub name: String,
+    pub bytes: u64,
+}
+
+/// What goes into a bundle. Only text that is safe to scrub: no store, no key.
+#[derive(Debug, Default)]
+pub struct BundleParts {
+    pub log_dir: Option<PathBuf>,
+    /// Lines for `system.txt`, like ("Rustle", "0.1.0").
+    pub about: Vec<(String, String)>,
+    /// The settings file as JSON.
+    pub settings_json: Option<String>,
+    pub activity: Vec<LogEntry>,
+    /// Words to blank wherever they show up: the Windows user and computer name.
+    pub names: Vec<String>,
+}
+
+/// What was written, to tell the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    pub files: Vec<String>,
+    pub blanked: Blanked,
+    pub bytes: u64,
+}
+
+/// The newest log files, newest first, at most [`DAYS`].
+pub fn recent_logs(dir: &Path) -> Vec<LogFile> {
+    let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut logs: Vec<LogFile> = read
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            let meta = e.metadata().ok()?;
+            (meta.is_file() && name.starts_with("rustle") && name.ends_with(".jsonl")).then(|| LogFile {
+                path: e.path(),
+                name,
+                bytes: meta.len(),
+            })
+        })
+        .collect();
+    // The date is in the name (rustle.2026-12-17.jsonl), so the name sorts by day.
+    logs.sort_by(|a, b| b.name.cmp(&a.name));
+    logs.truncate(DAYS);
+    logs
+}
+
+/// A name for the zip: `rustle-support-2026-12-17-0413.zip`.
+pub fn file_name(now: chrono::DateTime<chrono::Local>) -> String {
+    format!("rustle-support-{}.zip", now.format("%Y-%m-%d-%H%M"))
+}
+
+/// Make the bundle at `dest`. It is written next to it first and only then gets its
+/// name, so a half-made bundle never sits there looking whole.
+pub fn write(parts: &BundleParts, dest: &Path) -> std::io::Result<Summary> {
+    let _span = tracing::info_span!("support_bundle").entered();
+    let mut part = dest.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let result = write_zip(parts, &part);
+    match result {
+        Ok(summary) => {
+            std::fs::rename(&part, dest)?;
+            tracing::info!(files = summary.files.len(), bytes = summary.bytes, "support bundle made");
+            Ok(summary)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            tracing::warn!(error = %e, "support bundle not made");
+            Err(e)
+        }
+    }
+}
+
+fn write_zip(parts: &BundleParts, path: &Path) -> std::io::Result<Summary> {
+    let mut scrubber = Scrubber::new().with_names(parts.names.iter().cloned());
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path)?);
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let mut files = Vec::new();
+    let mut add = |zip: &mut zip::ZipWriter<std::fs::File>, name: &str, text: &str| -> std::io::Result<()> {
+        zip.start_file(name, options).map_err(std::io::Error::other)?;
+        zip.write_all(text.as_bytes())?;
+        files.push(name.to_string());
+        Ok(())
+    };
+
+    let logs = parts.log_dir.as_deref().map(recent_logs).unwrap_or_default();
+    for log in &logs {
+        let text = match tail(&log.path, MAX_LOG_BYTES) {
+            Ok(text) => text,
+            Err(e) => {
+                tracing::warn!(error = %e, "a log file could not be read; left out");
+                continue;
+            }
+        };
+        let clean = scrub_lines(&mut scrubber, &text);
+        add(&mut zip, &format!("logs/{}", log.name), &clean)?;
+    }
+
+    let activity: String = parts.activity.iter().map(activity_line).collect();
+    add(&mut zip, "activity.txt", &scrub_lines(&mut scrubber, &activity))?;
+
+    if let Some(settings) = &parts.settings_json {
+        add(&mut zip, "settings.json", &scrubber.scrub(settings))?;
+    }
+
+    let mut system = String::new();
+    for (key, value) in &parts.about {
+        system.push_str(&format!("{key}: {value}\n"));
+    }
+    let system = scrubber.scrub(&system);
+    let blanked = scrubber.blanked.clone();
+    add(&mut zip, "system.txt", &system)?;
+    add(&mut zip, "README.txt", &readme(&blanked))?;
+
+    let file = zip.finish().map_err(std::io::Error::other)?;
+    file.sync_all()?;
+    let bytes = file.metadata()?.len();
+    Ok(Summary { files, blanked, bytes })
+}
+
+fn scrub_lines(scrubber: &mut Scrubber, text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        out.push_str(&scrubber.scrub(line));
+        out.push('\n');
+    }
+    out
+}
+
+/// The last `max` bytes of a file, from the start of a line.
+fn tail(path: &Path, max: u64) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let cut = len > max;
+    // One byte more than asked: when it is a line end, the part starts right at a line.
+    if cut {
+        file.seek(SeekFrom::Start(len - max - 1))?;
+    }
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes)?;
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if cut && let Some(newline) = text.find('\n') {
+        text.drain(..=newline);
+    }
+    Ok(text)
+}
+
+fn activity_line(e: &LogEntry) -> String {
+    let mut line = format!("{} {:5} {}", e.time.format("%Y-%m-%d %H:%M:%S%.3f"), e.level, e.target);
+    for part in [&e.spans, &e.message, &e.fields] {
+        if !part.is_empty() {
+            line.push(' ');
+            line.push_str(part);
+        }
+    }
+    line.push('\n');
+    line
+}
+
+fn readme(blanked: &Blanked) -> String {
+    let mut text = String::from(
+        "Rustle support bundle\n\
+         =====================\n\n\
+         Made with Settings > Help > Export support bundle, to send with a bug report.\n\n\
+         What is in it:\n",
+    );
+    for line in WHAT_GOES_IN {
+        text.push_str(&format!("- {line}\n"));
+    }
+    text.push_str("\nWhat is never in it:\n");
+    for line in LEFT_OUT {
+        text.push_str(&format!("- {line}\n"));
+    }
+    text.push_str(&format!(
+        "\nBlanked in this bundle: {} addresses, {} server names, {} IP addresses, {} secrets, \
+         {} bits of mail text, {} user names.\n\n\
+         Files: logs/*.jsonl (one JSON line per log event), activity.txt, settings.json, system.txt.\n",
+        blanked.addresses,
+        blanked.servers,
+        blanked.ip_addresses,
+        blanked.secrets,
+        blanked.mail_text,
+        blanked.user_names
+    ));
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_zip(path: &Path) -> Vec<(String, String)> {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        (0..zip.len())
+            .map(|i| {
+                let mut f = zip.by_index(i).unwrap();
+                let mut text = String::new();
+                f.read_to_string(&mut text).unwrap();
+                (f.name().unwrap().to_string(), text)
+            })
+            .collect()
+    }
+
+    fn entry(message: &str) -> LogEntry {
+        LogEntry {
+            seq: 1,
+            time: chrono::Local::now(),
+            level: tracing::Level::WARN,
+            target: "rustle_engine::sync".into(),
+            spans: "sync{account=1 email=j***@firma.be}".into(),
+            message: message.into(),
+            fields: "host=imap.firma.be".into(),
+        }
+    }
+
+    #[test]
+    fn the_bundle_holds_logs_settings_and_system_and_nothing_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        for day in ["2026-12-13", "2026-12-14", "2026-12-15", "2026-12-16"] {
+            std::fs::write(logs.join(format!("rustle.{day}.jsonl")), format!("{{\"day\":\"{day}\"}}\n")).unwrap();
+        }
+        std::fs::write(
+            logs.join("rustle.2026-12-17.jsonl"),
+            r#"{"fields":{"message":"logged in","username":"jan@firma.be","password":"hunter2"},"spans":[{"name":"sync","host":"imap.firma.be"}]}
+{"fields":{"message":"event","subject":"Salary talk","peer":"81.82.83.84"},"db":"C:\\Users\\Jeroen\\AppData\\Local\\Rustle\\data\\rustle.db"}
+"#,
+        )
+        .unwrap();
+        std::fs::write(logs.join("notes.txt"), "not a log").unwrap();
+        let parts = BundleParts {
+            log_dir: Some(logs),
+            about: vec![("Rustle".into(), "0.1.0".into()), ("Computer".into(), "JEROEN-PC".into())],
+            settings_json: Some(r#"{"text_size":"large","font":"OpenDyslexic"}"#.into()),
+            activity: vec![entry("token refreshed access_token=ya29.secret")],
+            names: vec!["Jeroen".into(), "JEROEN-PC".into()],
+        };
+        let dest = dir.path().join("out").join("bundle.zip");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let summary = write(&parts, &dest).unwrap();
+        assert!(!dir.path().join("out/bundle.zip.part").exists(), "the half-made file is gone");
+        let files = read_zip(&dest);
+        let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "logs/rustle.2026-12-17.jsonl",
+                "logs/rustle.2026-12-16.jsonl",
+                "logs/rustle.2026-12-15.jsonl",
+                "activity.txt",
+                "settings.json",
+                "system.txt",
+                "README.txt"
+            ],
+            "the newest 3 days, nothing that is not a log"
+        );
+        assert_eq!(summary.files, names);
+        let all: String = files.iter().map(|(_, t)| t.as_str()).collect();
+        for gone in ["hunter2", "jan@", "firma.be", "Salary", "81.82.83.84", "Jeroen", "JEROEN-PC", "ya29"] {
+            assert!(!all.contains(gone), "{gone} must not be in the bundle:\n{all}");
+        }
+        for kept in [
+            "[address 1]@[server 1]",
+            "[server 2]",
+            "[ip 1]",
+            "Users\\\\[user]\\\\AppData",
+            "OpenDyslexic",
+            "Rustle: 0.1.0",
+        ] {
+            assert!(all.contains(kept), "{kept} must be in the bundle:\n{all}");
+        }
+        assert!(summary.blanked.secrets >= 2 && summary.blanked.mail_text == 1, "{:?}", summary.blanked);
+        let readme = &files.iter().find(|(n, _)| n == "README.txt").unwrap().1;
+        assert!(readme.contains("Passwords, sign-in tokens"), "{readme}");
+    }
+
+    #[test]
+    fn a_big_log_gives_its_newest_lines_from_a_line_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rustle.2026-12-17.jsonl");
+        let lines: String = (0..100).map(|i| format!("line {i:03}\n")).collect();
+        std::fs::write(&path, &lines).unwrap();
+        assert_eq!(tail(&path, 27).unwrap(), "line 097\nline 098\nline 099\n", "a cut right at a line start");
+        assert_eq!(tail(&path, 25).unwrap(), "line 098\nline 099\n", "a cut inside a line drops that line");
+        assert_eq!(tail(&path, 10_000).unwrap(), lines);
+    }
+
+    #[test]
+    fn without_logs_the_bundle_is_still_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("b.zip");
+        let parts = BundleParts { log_dir: Some(dir.path().join("nothing-here")), ..Default::default() };
+        let summary = write(&parts, &dest).unwrap();
+        assert_eq!(summary.files, ["activity.txt", "system.txt", "README.txt"]);
+    }
+
+    #[test]
+    fn a_bundle_that_cannot_be_written_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("no-such-folder").join("b.zip");
+        assert!(write(&BundleParts::default(), &dest).is_err());
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn the_name_says_when_it_was_made() {
+        use chrono::TimeZone;
+        let when = chrono::Local.with_ymd_and_hms(2026, 12, 17, 4, 13, 0).unwrap();
+        assert_eq!(file_name(when), "rustle-support-2026-12-17-0413.zip");
+    }
+}

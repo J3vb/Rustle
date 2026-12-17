@@ -47,6 +47,7 @@ mod snooze;
 mod spawn;
 mod spellcheck;
 mod state;
+mod support_bundle;
 mod tasks_view;
 mod textarea;
 mod theme;
@@ -362,6 +363,7 @@ fn open_main(
     // Only where the key is kept, never the key itself: the lock handler outlives the window.
     let slot = security.as_ref().map(|s| s.slot.clone());
     let paths = paths.clone();
+    let log_dir = paths.log_dir();
     let reminders = back.map(|b| b.reminders);
     let place = layout_file.0.as_deref().map(Layout::load).and_then(|l| l.window);
     let mut options = placed_window_options("Rustle", 1280., 800., place, cx);
@@ -372,6 +374,7 @@ fn open_main(
         let view = cx.new(|cx| {
             let mut view = MailView::new(store, link::EngineLink::new(engine), logs.clone(), layout_file, cx);
             view.use_settings(settings_file, cx);
+            view.use_log_dir(log_dir);
             view.use_security(security, cx);
             if let Some(kept) = reminders {
                 view.restore_reminders(kept);

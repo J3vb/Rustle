@@ -480,6 +480,7 @@ mod server_drafts;
 mod settings;
 mod sidebar;
 mod snooze;
+mod support_bundle;
 mod tags;
 mod tasks;
 mod templates;

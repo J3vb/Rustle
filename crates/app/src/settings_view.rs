@@ -16,6 +16,8 @@ use crate::settings::{
 };
 use crate::theme::{Theme, scaled};
 
+mod support;
+
 actions!(settings_view, [CloseSettings, NextTab, PrevTab, OpenFirstHit]);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
@@ -45,6 +47,8 @@ pub enum SettingsEvent {
     StandardFolderOrder,
     /// Forget the order the user gave the accounts.
     StandardAccountOrder,
+    /// Ask where to save a support bundle, then make it.
+    ExportSupportBundle,
     Close,
 }
 
@@ -81,6 +85,11 @@ pub struct SettingsView {
     pub own_folder_order: bool,
     /// The accounts are in an order the user chose.
     pub own_account_order: bool,
+    /// Where the log files are, for the list of what goes in a support bundle.
+    pub log_dir: Option<std::path::PathBuf>,
+    show_bundle: bool,
+    /// How the last support bundle went: where it was saved, or what went wrong.
+    pub bundle_note: Option<Result<String, String>>,
     search: Entity<TextInput>,
     /// The place in `GROUPS` of the tab that is open.
     pub tab: usize,
@@ -95,7 +104,7 @@ pub struct SettingsView {
 pub const UNDO_SEND_CHOICES: [u32; 5] = [0, 5, 10, 20, 30];
 
 /// The groups of settings, one tab each, in the order they are shown.
-pub const GROUPS: [&str; 5] = ["Reading", "Mail", "Calendar", "Privacy and security", "Accounts and folders"];
+pub const GROUPS: [&str; 6] = ["Reading", "Mail", "Calendar", "Privacy and security", "Accounts and folders", "Help"];
 
 /// Does the setting `name` (with its line of `help`, in `group`) fit what was typed in the
 /// search box? Every word typed must be somewhere in the three; upper and lower case are the same.
@@ -134,6 +143,9 @@ impl SettingsView {
             autostart_problem: None,
             own_folder_order: false,
             own_account_order: false,
+            log_dir: None,
+            show_bundle: false,
+            bundle_note: None,
             search,
             tab: 0,
             first_hit: None,
@@ -586,7 +598,7 @@ impl Render for SettingsView {
 
         let sample = div().py(px(11.)).border_t_1().border_color(Theme::row_border()).child(sample);
 
-        let [reading, mail, calendar, privacy, accounts] = GROUPS;
+        let [reading, mail, calendar, privacy, accounts, help] = GROUPS;
         let mut entries = vec![
             entry(reading, "Text size", "For everything in the window.", sizes),
             entry(reading, "Line spacing", "Room between the lines of a message you read or write.", spacings),
@@ -711,6 +723,7 @@ impl Render for SettingsView {
                 folder_order,
             ),
         ]);
+        entries.extend(self.support_entries(help, cx));
 
         // Without a search: the settings of the open tab. With one: the settings of every
         // tab that fit it, under the name of their group, and a count on each tab.
@@ -932,6 +945,6 @@ mod tests {
     #[test]
     fn group_names_make_plain_selectors() {
         assert_eq!(selector_of("Privacy and security"), "privacy-and-security");
-        assert_eq!(GROUPS.len(), 5);
+        assert_eq!(GROUPS.len(), 6);
     }
 }

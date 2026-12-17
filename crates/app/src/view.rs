@@ -97,6 +97,7 @@ mod settings_host;
 mod sidebar;
 mod snooze;
 mod subject_line;
+mod support_bundle;
 mod tags;
 mod taskbar;
 mod top_bar;
@@ -378,6 +379,8 @@ pub struct MailView {
     event_form: Option<Open<EventForm>>,
     pub settings: Settings,
     settings_file: SettingsFile,
+    /// Where the log files are, for a support bundle. `None` in tests.
+    log_dir: Option<std::path::PathBuf>,
     settings_view: Option<Open<SettingsView>>,
     /// Redraws when Windows switches between light and dark mode.
     _appearance_sub: Option<Subscription>,
@@ -583,6 +586,7 @@ impl MailView {
             event_form: None,
             settings: Settings::default(),
             settings_file: SettingsFile::default(),
+            log_dir: None,
             settings_view: None,
             _appearance_sub: None,
             menu: None,
