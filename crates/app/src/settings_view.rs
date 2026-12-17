@@ -16,6 +16,7 @@ use crate::settings::{
 };
 use crate::theme::{Theme, scaled};
 
+mod sign_in;
 mod support;
 
 actions!(settings_view, [CloseSettings, NextTab, PrevTab, OpenFirstHit]);
@@ -90,6 +91,8 @@ pub struct SettingsView {
     show_bundle: bool,
     /// How the last support bundle went: where it was saved, or what went wrong.
     pub bundle_note: Option<Result<String, String>>,
+    /// The boxes for the user's own Gmail and Outlook sign-in ids (not in the demo).
+    pub sign_in: Option<sign_in::SignInFields>,
     search: Entity<TextInput>,
     /// The place in `GROUPS` of the tab that is open.
     pub tab: usize,
@@ -146,6 +149,7 @@ impl SettingsView {
             log_dir: None,
             show_bundle: false,
             bundle_note: None,
+            sign_in: None,
             search,
             tab: 0,
             first_hit: None,
@@ -186,7 +190,7 @@ impl SettingsView {
     /// The next or previous tab, going round at the ends. Not while searching: then the
     /// arrow keys belong to the search box and the results show every tab.
     fn step_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.searched(cx).is_empty() {
+        if !self.searched(cx).is_empty() || self.typing_sign_in(window, cx) {
             return;
         }
         let n = GROUPS.len();
@@ -723,6 +727,7 @@ impl Render for SettingsView {
                 folder_order,
             ),
         ]);
+        entries.extend(self.sign_in_entries(accounts, cx));
         entries.extend(self.support_entries(help, cx));
 
         // Without a search: the settings of the open tab. With one: the settings of every
