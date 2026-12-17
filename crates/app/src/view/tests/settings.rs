@@ -236,3 +236,70 @@ fn the_dialog_fills_most_of_the_window(cx: &mut TestAppContext) {
     assert!(f32::from(dialog.size.width) <= 1280., "{dialog:?}");
     assert!(f32::from(dialog.size.height) >= 1100.);
 }
+
+fn settings_dialog(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext) -> gpui::Entity<SettingsView> {
+    view.read_with(cx, |v, _| v.settings_view.as_deref().cloned().expect("settings open"))
+}
+
+/// Jeroen, 17 Dec 2026: users add their own Gmail and Outlook ids in Settings or in
+/// oauth_clients.toml; Rustle comes without ids of its own.
+#[gpui::test]
+fn own_sign_in_ids_are_saved_from_settings_into_the_file(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config").join("oauth_clients.toml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "[microsoft]\nclient_id = \"1a2b3c4d-1a2b-1a2b-1a2b-1a2b3c4d5e6f\"\n").unwrap();
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_resize(gpui::size(px(1300.), px(900.)));
+    view.update(cx, |v, _| v.use_oauth_file(file.clone()));
+    open_settings_dialog(&view, cx);
+    let dialog = settings_dialog(&view, cx);
+
+    // What the file holds is in the boxes, on the Accounts and folders tab.
+    let texts = dialog.read_with(cx, |d, cx| d.sign_in_texts(cx));
+    assert_eq!(texts, [String::new(), String::new(), "1a2b3c4d-1a2b-1a2b-1a2b-1a2b3c4d5e6f".into()]);
+    pick(cx, "sign-in-save");
+    assert!(cx.debug_bounds("settings-group-accounts-and-folders").is_some());
+
+    // A half Gmail setup is refused and the file stays as it was.
+    dialog.update(cx, |d, cx| d.fill_sign_in(["123-abc.apps.googleusercontent.com", ""], "", cx));
+    pick(cx, "sign-in-save");
+    let note = dialog.read_with(cx, |d, _| d.sign_in.as_ref().unwrap().note.clone());
+    assert!(matches!(&note, Some(Err(text)) if text.contains("both")), "{note:?}");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("1a2b3c4d"));
+
+    dialog.update(cx, |d, cx| d.fill_sign_in(["123-abc.apps.googleusercontent.com", "GOCSPX-x"], "", cx));
+    pick(cx, "sign-in-save");
+    let saved = rustle_accounts::OAuthClients::load(&file).unwrap();
+    assert_eq!(saved.google.unwrap().client_id, "123-abc.apps.googleusercontent.com");
+    assert!(saved.microsoft.is_none(), "an emptied box leaves Outlook out");
+    let note = dialog.read_with(cx, |d, _| d.sign_in.as_ref().unwrap().note.clone());
+    assert!(matches!(&note, Some(Ok(text)) if text.starts_with("Saved")), "{note:?}");
+    assert!(cx.debug_bounds("sign-in-note").is_some());
+}
+
+/// The arrow keys move the cursor in a sign-in box; they must not jump to another tab.
+#[gpui::test]
+fn arrow_keys_in_a_sign_in_box_stay_on_the_tab(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, _| v.use_oauth_file(dir.path().join("oauth_clients.toml")));
+    open_settings_dialog(&view, cx);
+    pick(cx, "sign-in-save");
+    let dialog = settings_dialog(&view, cx);
+    let tab = open_tab(&view, cx);
+    let field = dialog.read_with(cx, |d, cx| d.sign_in_focus(cx)).expect("boxes shown");
+    cx.update(|window, cx| window.focus(&field, cx));
+    cx.simulate_keystrokes("down up down");
+    assert_eq!(open_tab(&view, cx), tab);
+}
+
+/// The demo, and a window without a config folder, show no sign-in boxes.
+#[gpui::test]
+fn no_sign_in_boxes_without_a_file(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    open_settings_dialog(&view, cx);
+    pick(cx, "account-order-is-standard");
+    assert!(cx.debug_bounds("sign-in-ids").is_none());
+    assert!(settings_dialog(&view, cx).read_with(cx, |d, _| d.sign_in.is_none()));
+}

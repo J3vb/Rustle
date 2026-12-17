@@ -1,12 +1,12 @@
 //! OAuth2 sign-in for Gmail and Microsoft, using the "installed app" flow:
 //! open the browser, catch the redirect on a local port, swap the code for tokens.
 //!
-//! Client ids are not in the source. Release builds get Rustle's own ids at
-//! build time from CI secrets (see `OAuthClients::built_in`). Anyone can use
-//! their own instead by putting them in `oauth_clients.toml` in the config
-//! folder (see `docs/oauth-setup.md`); that file wins over the built-in ids.
+//! Rustle has no client ids of its own, not in the source and not in a release:
+//! every user registers Rustle with Google and Microsoft themselves and puts the
+//! ids in `oauth_clients.toml` in the config folder, from Settings or by hand
+//! (see `docs/oauth-setup.md`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use oauth2::basic::BasicClient;
@@ -15,7 +15,7 @@ use oauth2::{
     TokenResponse, TokenUrl,
 };
 use rustle_domain::Provider;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tracing::{debug, info, instrument, warn};
@@ -44,19 +44,25 @@ pub enum OAuthError {
     Expired(String),
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ClientConfig {
     pub client_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<String>,
 }
 
 /// Contents of `oauth_clients.toml`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct OAuthClients {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub google: Option<ClientConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub microsoft: Option<ClientConfig>,
 }
+
+/// The first lines of an `oauth_clients.toml` that Rustle writes.
+const FILE_HEADER: &str = "# Your own Gmail and Outlook sign-in ids. Settings > Accounts and folders writes this file;\n\
+                           # changing it by hand works too. How to get the ids: docs/oauth-setup.md.\n\n";
 
 impl OAuthClients {
     /// Missing file means "nothing configured", not an error.
@@ -72,45 +78,19 @@ impl OAuthClients {
         toml::from_str(text).map_err(|e| OAuthError::Config(e.to_string()))
     }
 
-    /// Rustle's own client ids, baked in when the release is built. Empty in
-    /// local builds unless these variables are set while compiling.
-    pub fn built_in() -> Self {
-        Self::from_build_values(
-            option_env!("RUSTLE_GOOGLE_CLIENT_ID"),
-            option_env!("RUSTLE_GOOGLE_CLIENT_SECRET"),
-            option_env!("RUSTLE_MICROSOFT_CLIENT_ID"),
-        )
-    }
-
-    fn from_build_values(google_id: Option<&str>, google_secret: Option<&str>, microsoft_id: Option<&str>) -> Self {
-        // An unset GitHub secret arrives as an empty string.
-        let filled = |v: Option<&str>| v.map(str::trim).filter(|v| !v.is_empty()).map(String::from);
-        Self {
-            google: filled(google_id).map(|client_id| ClientConfig { client_id, client_secret: filled(google_secret) }),
-            microsoft: filled(microsoft_id).map(|client_id| ClientConfig { client_id, client_secret: None }),
+    /// Write the ids to `path`: first to a `.part` file next to it, then over the
+    /// old file, so a crash halfway never leaves half a file. Makes the folder if needed.
+    pub fn save(&self, path: &Path) -> Result<(), OAuthError> {
+        let text = toml::to_string(self).map_err(|e| OAuthError::Config(e.to_string()))?;
+        let io = |e: std::io::Error| OAuthError::Config(e.to_string());
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(io)?;
         }
-    }
-
-    /// Each provider set here wins; the others come from `defaults`.
-    pub fn or(self, defaults: Self) -> Self {
-        Self { google: self.google.or(defaults.google), microsoft: self.microsoft.or(defaults.microsoft) }
-    }
-
-    /// The user's `oauth_clients.toml`, filled up with the built-in ids.
-    pub fn load_with_built_in(path: &Path) -> Result<Self, OAuthError> {
-        let own = Self::load(path)?;
-        let built_in = Self::built_in();
-        let source = |own: bool, built: bool| match (own, built) {
-            (true, _) => "oauth_clients.toml",
-            (false, true) => "built-in",
-            (false, false) => "none",
-        };
-        info!(
-            google = source(own.google.is_some(), built_in.google.is_some()),
-            microsoft = source(own.microsoft.is_some(), built_in.microsoft.is_some()),
-            "OAuth clients ready"
-        );
-        Ok(own.or(built_in))
+        let part = path.with_extension("toml.part");
+        std::fs::write(&part, format!("{FILE_HEADER}{text}")).map_err(io)?;
+        std::fs::rename(&part, path).map_err(io)?;
+        info!(google = self.google.is_some(), microsoft = self.microsoft.is_some(), "own sign-in ids saved");
+        Ok(())
     }
 
     pub fn provider(&self, provider: Provider) -> Result<OAuthProvider, OAuthError> {
@@ -125,6 +105,37 @@ impl OAuthClients {
             }
             other => Err(OAuthError::NotOAuth(other)),
         }
+    }
+}
+
+/// Where the client ids come from. The app reads the file again at each sign-in and
+/// token refresh, so ids saved in Settings count at once, without a restart.
+#[derive(Debug, Clone)]
+pub enum OAuthSource {
+    Fixed(OAuthClients),
+    File(PathBuf),
+}
+
+impl OAuthSource {
+    pub fn clients(&self) -> Result<OAuthClients, OAuthError> {
+        match self {
+            Self::Fixed(clients) => Ok(clients.clone()),
+            Self::File(path) => OAuthClients::load(path),
+        }
+    }
+
+    /// The file the ids are read from, to point the user at it.
+    pub fn file(&self) -> Option<&Path> {
+        match self {
+            Self::Fixed(_) => None,
+            Self::File(path) => Some(path),
+        }
+    }
+}
+
+impl From<OAuthClients> for OAuthSource {
+    fn from(clients: OAuthClients) -> Self {
+        Self::Fixed(clients)
     }
 }
 
@@ -596,36 +607,47 @@ mod tests {
     }
 
     #[test]
-    fn build_values_ignore_empty_secrets() {
-        let c = OAuthClients::from_build_values(Some(""), Some("s"), Some("  "));
-        assert!(c.google.is_none() && c.microsoft.is_none());
-
-        let c = OAuthClients::from_build_values(Some("g"), Some(""), Some("m"));
-        let g = c.google.unwrap();
-        assert_eq!(g.client_id, "g");
-        assert!(g.client_secret.is_none());
-        assert_eq!(c.microsoft.unwrap().client_id, "m");
-
-        let c = OAuthClients::from_build_values(None, None, None);
-        assert!(c.google.is_none() && c.microsoft.is_none());
-    }
-
-    #[test]
-    fn own_file_wins_over_built_in_per_provider() {
-        let own = OAuthClients::parse("[google]\nclient_id = \"mine\"\n").unwrap();
-        let built = OAuthClients::from_build_values(Some("rustle-g"), Some("x"), Some("rustle-m"));
-        let c = own.or(built);
-        assert_eq!(c.provider(Provider::Gmail).unwrap().client.client_id, "mine");
-        assert_eq!(c.provider(Provider::Microsoft).unwrap().client.client_id, "rustle-m");
-    }
-
-    #[test]
-    fn missing_file_falls_back_to_built_in() {
+    fn saved_ids_read_back_the_same_and_empty_ones_are_left_out() {
         let dir = tempfile::tempdir().unwrap();
-        let c = OAuthClients::load_with_built_in(&dir.path().join("missing.toml")).unwrap();
-        let built = OAuthClients::built_in();
-        assert_eq!(c.google.map(|g| g.client_id), built.google.map(|g| g.client_id));
-        assert_eq!(c.microsoft.map(|m| m.client_id), built.microsoft.map(|m| m.client_id));
+        let path = dir.path().join("config").join("oauth_clients.toml");
+        let clients = OAuthClients {
+            google: Some(ClientConfig {
+                client_id: "1-a.apps.googleusercontent.com".into(),
+                client_secret: Some("s".into()),
+            }),
+            microsoft: None,
+        };
+        clients.save(&path).unwrap();
+        assert_eq!(OAuthClients::load(&path).unwrap(), clients);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# Your own Gmail and Outlook sign-in ids."), "{text}");
+        assert!(!text.contains("microsoft"), "{text}");
+        assert!(!path.with_extension("toml.part").exists());
+
+        OAuthClients::default().save(&path).unwrap();
+        assert_eq!(OAuthClients::load(&path).unwrap(), OAuthClients::default());
+    }
+
+    /// Jeroen, 17 Dec 2026: other users must not sign in through his app registrations.
+    /// No ids come with Rustle: with no file, Gmail and Outlook are not set up.
+    #[test]
+    fn no_ids_come_with_rustle() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = OAuthSource::File(dir.path().join("oauth_clients.toml"));
+        let clients = source.clients().unwrap();
+        assert!(matches!(clients.provider(Provider::Gmail), Err(OAuthError::NotConfigured(_))));
+        assert!(matches!(clients.provider(Provider::Microsoft), Err(OAuthError::NotConfigured(_))));
+    }
+
+    #[test]
+    fn a_file_source_sees_a_change_without_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oauth_clients.toml");
+        let source = OAuthSource::File(path.clone());
+        assert!(source.clients().unwrap().microsoft.is_none());
+        std::fs::write(&path, "[microsoft]\nclient_id = \"m\"\n").unwrap();
+        assert_eq!(source.clients().unwrap().microsoft.unwrap().client_id, "m");
+        assert_eq!(source.file(), Some(path.as_path()));
     }
 
     #[test]

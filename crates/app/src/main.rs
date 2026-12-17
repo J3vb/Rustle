@@ -66,8 +66,8 @@ use anyhow::Result;
 use gpui::prelude::*;
 use gpui::{AnyWindowHandle, App, Bounds, Entity, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use rustle_accounts::{
-    BrowserAuthorizer, FakeAuthorizer, KeyringKeySlot, KeyringSecrets, MemorySecrets, OAuthClients, SecretKind,
-    SecretStore, StoredCredentials, preset,
+    BrowserAuthorizer, FakeAuthorizer, KeyringKeySlot, KeyringSecrets, MemorySecrets, OAuthClients, OAuthSource,
+    SecretKind, SecretStore, StoredCredentials, preset,
 };
 use rustle_domain::Provider;
 use rustle_engine::fake::FakeBackend;
@@ -364,6 +364,8 @@ fn open_main(
     let slot = security.as_ref().map(|s| s.slot.clone());
     let paths = paths.clone();
     let log_dir = paths.log_dir();
+    // The demo must not change the real sign-in ids.
+    let oauth_file = (!demo).then(|| paths.oauth_clients());
     let reminders = back.map(|b| b.reminders);
     let place = layout_file.0.as_deref().map(Layout::load).and_then(|l| l.window);
     let mut options = placed_window_options("Rustle", 1280., 800., place, cx);
@@ -375,6 +377,9 @@ fn open_main(
             let mut view = MailView::new(store, link::EngineLink::new(engine), logs.clone(), layout_file, cx);
             view.use_settings(settings_file, cx);
             view.use_log_dir(log_dir);
+            if let Some(file) = oauth_file {
+                view.use_oauth_file(file);
+            }
             view.use_security(security, cx);
             if let Some(kept) = reminders {
                 view.restore_reminders(kept);
@@ -487,14 +492,20 @@ fn update_config(paths: &AppPaths) -> Option<rustle_engine::update::UpdateConfig
 fn real_setup(paths: &AppPaths, key: &DbKey) -> Result<(Store, EngineConfig)> {
     let engine_store = Store::open(paths.db_path(), key)?;
     let store = Store::open(paths.db_path(), key)?;
-    let oauth = OAuthClients::load_with_built_in(&paths.oauth_clients())?;
+    let oauth = OAuthSource::File(paths.oauth_clients());
+    match oauth.clients() {
+        Ok(own) => {
+            tracing::info!(google = own.google.is_some(), microsoft = own.microsoft.is_some(), "own sign-in ids")
+        }
+        Err(e) => tracing::warn!(error = %e, "oauth_clients.toml could not be read"),
+    }
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecrets);
     let cfg = EngineConfig {
         store: engine_store,
         backend: Arc::new(ImapBackend),
         credentials: Arc::new(StoredCredentials::new(secrets.clone(), oauth.clone())),
         secrets,
-        authorizer: Arc::new(BrowserAuthorizer::new(oauth).with_config_path(paths.oauth_clients())),
+        authorizer: Arc::new(BrowserAuthorizer::new(oauth)),
         sync_interval: Some(Duration::from_secs(5 * 60)),
         sync_options: SyncOptions {
             // RUSTLE_FULL_SYNC=1: compare every folder on every sync, as a way out if a folder ever looks stale.

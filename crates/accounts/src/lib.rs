@@ -9,7 +9,7 @@ pub mod secrets;
 
 pub use authorizer::{Authorizer, BrowserAuthorizer, FakeAuthorizer};
 pub use credentials::{CredentialSource, Credentials, StoredCredentials};
-pub use oauth::{OAuthClients, OAuthError, OAuthProvider, TokenSet};
+pub use oauth::{OAuthClients, OAuthError, OAuthProvider, OAuthSource, TokenSet};
 pub use presets::preset;
 pub use secrets::{KeyringKeySlot, KeyringSecrets, MemorySecrets, SecretKind, SecretStore};
 

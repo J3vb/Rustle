@@ -34,11 +34,8 @@ jobs:
           fi
       - run: cargo test --locked --workspace
       - name: Build
+        # No sign-in ids go in: every user brings their own (docs/oauth-setup.md).
         run: cargo build --locked --release -p rustle-app
-        env:
-          RUSTLE_GOOGLE_CLIENT_ID: ${{ secrets.RUSTLE_GOOGLE_CLIENT_ID }}
-          RUSTLE_GOOGLE_CLIENT_SECRET: ${{ secrets.RUSTLE_GOOGLE_CLIENT_SECRET }}
-          RUSTLE_MICROSOFT_CLIENT_ID: ${{ secrets.RUSTLE_MICROSOFT_CLIENT_ID }}
       - name: Checksum
         shell: bash
         run: |

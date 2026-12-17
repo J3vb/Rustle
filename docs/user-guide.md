@@ -6,7 +6,7 @@ How to use Rustle, screen by screen. For the short overview, see the [README](..
 
 Pick Gmail, Outlook or IMAP / SMTP and type your address. For IMAP / SMTP accounts, known providers are filled in for you; for others, type your provider's server names. Rustle checks the login before saving anything. Passwords go to Windows Credential Manager, never to disk or logs. To sign in again or remove an account, click the small wheel behind its name in the folder list (or right-click the name and pick **Account and signature…**). When an account needs a new sign-in, a red **sign in** stands behind its name: click that.
 
-Gmail and Outlook use your browser to sign in. Released builds come with Rustle's own sign-in ids, so there is nothing to set up. Gmail can also use an app password instead (pick **Use an app password** on the Gmail tab). If you build Rustle yourself, or want to use your own ids, see [oauth-setup.md](oauth-setup.md).
+Gmail and Outlook use your browser to sign in. Rustle comes without sign-in ids of its own: register it with Google and Microsoft yourself as [oauth-setup.md](oauth-setup.md) says, then put the ids in **Settings > Accounts and folders > Gmail and Outlook sign-in**. Gmail can also use an app password instead, with no registration (pick **Use an app password** on the Gmail tab).
 
 When a sign-in fails, the dialog says in plain words what is wrong and what to change where; the provider's own error text is behind **Details**. If the browser itself shows an error page, open **The browser shows an error?** in the dialog and look it up, then press **Open the browser again**.
 
