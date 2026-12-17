@@ -12,12 +12,12 @@ use windows::Win32::UI::Controls::{
     ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, SetWindowTheme, TOOLTIPS_CLASSW, TTF_ABSOLUTE,
     TTF_TRACK, TTI_NONE, TTI_WARNING, TTM_ADDTOOLW, TTM_GETBUBBLESIZE, TTM_SETMAXTIPWIDTH, TTM_SETTIPBKCOLOR,
     TTM_SETTIPTEXTCOLOR, TTM_SETTITLEW, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP,
-    TTS_NOPREFIX, TTTOOLINFOW,
+    TTS_NOANIMATE, TTS_NOFADE, TTS_NOPREFIX, TTTOOLINFOW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DestroyWindow, GetCursorPos, SendMessageW, WINDOW_STYLE, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CW_USEDEFAULT, CreateWindowExW, DestroyWindow, GetCursorPos, GetMessagePos, SendMessageW, WINDOW_STYLE,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PWSTR, w};
 
@@ -66,7 +66,7 @@ impl LinkTipWindow {
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
                 TOOLTIPS_CLASSW,
                 None,
-                WS_POPUP | WINDOW_STYLE(TTS_NOPREFIX | TTS_ALWAYSTIP),
+                WS_POPUP | WINDOW_STYLE(TTS_NOPREFIX | TTS_ALWAYSTIP | TTS_NOANIMATE | TTS_NOFADE),
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -121,7 +121,10 @@ impl LinkTipWindow {
         // SAFETY: every pointer handed over lives until its call returns.
         unsafe {
             if GetCursorPos(&mut mouse).is_err() {
-                return;
+                // No input desktop (a locked screen, a remote session starting up): the place
+                // of the last mouse message is close enough.
+                let at = GetMessagePos();
+                mouse = POINT { x: i32::from(at as u16 as i16), y: i32::from((at >> 16) as u16 as i16) };
             }
             let dpi = match GetDpiForWindow(self.owner) {
                 0 => 96,

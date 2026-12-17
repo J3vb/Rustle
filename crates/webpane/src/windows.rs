@@ -451,6 +451,8 @@ mod tests {
         let tip =
             Tip { title: "shop.example".into(), text: "https://shop.example/track?id=1".into(), ..Tip::default() };
         pane.show_tip(Some(&tip));
+        assert!(pane.tip.is_some(), "the window for the box was made");
+        pump_for(Duration::from_millis(200), &pane);
         assert!(pane.tip.as_ref().is_some_and(LinkTipWindow::is_visible), "the box shows");
         pane.hide();
         assert!(!pane.tip.as_ref().is_some_and(LinkTipWindow::is_visible), "hiding the web view hides the box");
