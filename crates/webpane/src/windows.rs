@@ -414,6 +414,7 @@ mod tests {
     /// Jeroen, Dec 2026: hovering a link, button or picture in a mail shows where it goes.
     #[test]
     #[ignore = "needs the WebView2 runtime and a desktop session"]
+    #[expect(clippy::print_stderr, reason = "steps for a crash on the Windows CI run")]
     fn the_real_web_view_says_which_link_the_mouse_is_on_and_shows_the_box() {
         crate::load_system_dlls_only();
         let (hwnd, parent) = test_window();

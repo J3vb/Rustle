@@ -113,6 +113,7 @@ impl LinkTipWindow {
         }
     }
 
+    #[cfg_attr(test, expect(clippy::print_stderr, reason = "steps for a crash on the Windows CI run"))]
     pub(crate) fn show(&mut self, tip: &Tip) {
         // A box always needs a text under its title: a title alone becomes the text.
         let (title, text) = if tip.text.trim().is_empty() {
