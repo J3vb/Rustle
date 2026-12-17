@@ -89,6 +89,7 @@ mod reminders;
 mod rules_host;
 mod safe_link;
 mod saved_searches;
+mod scam;
 mod screens;
 mod search;
 mod search_bar;
@@ -403,6 +404,8 @@ pub struct MailView {
     opened_links: Option<Vec<String>>,
     /// The Unsubscribe card: for which mail, and how.
     unsubscribe_ask: Option<(MessageId, unsubscribe::Way)>,
+    /// Mail whose scam warning the user hid with "Not a scam" (until Rustle restarts).
+    scam_dismissed: std::collections::HashSet<MessageId>,
     rules_dialog: Option<Open<crate::rules_dialog::RulesDialog>>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
@@ -602,6 +605,7 @@ impl MailView {
             #[cfg(test)]
             opened_links: Some(Vec::new()),
             unsubscribe_ask: None,
+            scam_dismissed: Default::default(),
             rules_dialog: None,
             security: None,
             away: Default::default(),

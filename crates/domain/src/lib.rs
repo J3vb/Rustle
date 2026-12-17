@@ -3,7 +3,9 @@
 mod rules;
 pub use rules::{Rule, RuleAction, RuleField, RuleId, actions_for};
 mod folder_label;
+mod scam;
 pub use folder_label::folder_label;
+pub use scam::ScamSign;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -655,6 +657,8 @@ pub struct MessageBody {
     pub invite: Option<String>,
     /// How to leave the mailing list this mail came from, if it says.
     pub unsubscribe: Option<Unsubscribe>,
+    /// Why this mail may be a scam. Empty when nothing was found.
+    pub scam: Vec<ScamSign>,
 }
 
 /// The ways a mail offers to leave its mailing list (`List-Unsubscribe`).

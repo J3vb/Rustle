@@ -205,6 +205,17 @@ Good to know:
 
 Before a web link from a mail opens, Rustle looks for the tricks of fake mail. When the link shows one site but goes to another (the text says `www.bank.be`, the link goes to `bank.be.evil.net`), hides its real site behind an `@`, goes to a bare number (an IP address) or uses letters from other alphabets that look like ours, a card asks first. It says where the link really goes. **Don't open** (or Esc) keeps it closed; **Open anyway** opens it in your browser. Ordinary links open at once. Rustle checks this from the mail alone; nothing is sent anywhere.
 
+## Scam warning
+
+When you open a mail, Rustle looks for the signs of a scam (phishing), the way Thunderbird does, and a little more. If it finds any, a red banner under the header says **Be careful: this mail looks like a scam** and lists every reason:
+
+- Your mail server could not confirm the mail really comes from the sender's address (it failed the DMARC check, or SPF failed and no DKIM signature passed).
+- The sender's name shows another address or site than where the mail comes from ("service@bank.example" sent from evil.example).
+- The sender's address, or a link, uses letters from other alphabets that look like ours.
+- A link shows one site and goes to another, hides its real site behind an `@`, or goes to a bare number (IP address). Addresses on your own network (a router, a NAS) do not count.
+
+**Move to Junk** moves only that mail to the account's Junk folder. **Not a scam** hides the banner for that mail until Rustle restarts. Mail in Sent and Drafts never gets the banner. Everything is checked from the mail itself on your PC; nothing is sent anywhere. Links still get their own check when you click them (see Safe links).
+
 ## Unsubscribe
 
 Mail from a mailing list (a newsletter, a shop) shows a small bar: **Unsubscribe**. A card says what Rustle will do before it does it. When the list allows it, Rustle sends one short request to the list's site and you are done (one-click). Otherwise it sends a short "unsubscribe" mail from your account, or opens the list's own page in your browser. Mail in Junk gets no button: answering spam tells the sender your address is read; delete it or leave it in Junk instead.

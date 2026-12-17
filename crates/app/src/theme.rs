@@ -117,6 +117,16 @@ impl Theme {
     pub fn error() -> Hsla {
         pick(0xf28b82, 0xc0261d)
     }
+    /// The scam warning on a mail: a dark red ground, its edge and its text.
+    pub fn scam_bg() -> Hsla {
+        pick(0x3a2224, 0xfdecea)
+    }
+    pub fn scam_border() -> Hsla {
+        pick(0x7a3a3a, 0xe8a39d)
+    }
+    pub fn scam_text() -> Hsla {
+        pick(0xebc3c0, 0x5c1a15)
+    }
     pub fn warn() -> Hsla {
         pick(0xf59e0b, 0xa85a04)
     }
@@ -193,6 +203,8 @@ mod tests {
                 assert!(contrast(Theme::error(), bg) >= 4.5, "errors, light={light}");
                 assert!(contrast(Theme::muted(), bg) >= 3., "muted text, light={light}");
             }
+            assert!(contrast(Theme::scam_text(), Theme::scam_bg()) >= 7., "scam text, light={light}");
+            assert!(contrast(Theme::error(), Theme::scam_bg()) >= 4.5, "scam title, light={light}");
             for i in 0..6 {
                 assert!(contrast(Theme::account_tint(i), Theme::sidebar()) >= 3., "account {i}, light={light}");
             }

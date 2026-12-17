@@ -52,6 +52,7 @@ pub enum Icon {
     Book,
     Group,
     Globe,
+    Warning,
 }
 
 macro_rules! drawing {
@@ -187,6 +188,10 @@ impl Icon {
                 "1.7",
                 r#"<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.3 2.3 3.4 5.2 3.4 8.5s-1.1 6.2-3.4 8.5M12 3.5C9.7 5.8 8.6 8.7 8.6 12s1.1 6.2 3.4 8.5"/>"#
             ),
+            Icon::Warning => drawing!(
+                "1.9",
+                r#"<path d="M10.3 3.9L2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4"/><path d="M12 17v.5"/>"#
+            ),
         }
     }
 
@@ -234,7 +239,7 @@ pub fn chevron(open: bool, color: Hsla) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 42] = [
+    const ALL: [Icon; 43] = [
         Icon::Chevron,
         Icon::Envelope,
         Icon::Inbox,
@@ -277,6 +282,7 @@ mod tests {
         Icon::Book,
         Icon::Group,
         Icon::Globe,
+        Icon::Warning,
     ];
 
     #[test]

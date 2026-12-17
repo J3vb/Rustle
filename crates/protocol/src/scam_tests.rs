@@ -1,0 +1,140 @@
+//! Tests for the scam checks. Every address here is made up.
+
+use super::*;
+use crate::mime::parse_body;
+
+fn mail(headers: &str, html: &str) -> Vec<u8> {
+    format!("{headers}\r\nSubject: Hello\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n").into_bytes()
+}
+
+const GOOD_AUTH: &str = "Authentication-Results: mx.example.org; dkim=pass header.i=@bank.example; spf=pass smtp.mailfrom=bank.example; dmarc=pass header.from=bank.example\r\n";
+
+#[test]
+fn a_clean_mail_has_no_signs() {
+    let raw = mail(
+        &format!("{GOOD_AUTH}From: Bank <news@bank.example>"),
+        r#"<p>See <a href="https://www.bank.example/offer">www.bank.example</a> or <a href="https://x.example/">click here</a></p>"#,
+    );
+    assert_eq!(parse_body(&raw).scam, vec![]);
+}
+
+#[test]
+fn dmarc_fail_on_top_flags_the_sender() {
+    let raw = mail(
+        "Authentication-Results: mx.example.org; spf=pass smtp.mailfrom=evil.example; dkim=none; dmarc=fail (p=REJECT) header.from=bank.example\r\nFrom: Bank <alerts@bank.example>",
+        "<p>Hi</p>",
+    );
+    assert_eq!(parse_body(&raw).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
+}
+
+#[test]
+fn only_the_top_result_counts() {
+    // A pass the sender wrote lower down cannot hide the server's fail, and the other way round.
+    let raw = mail(
+        "Authentication-Results: mx.example.org; dmarc=pass header.from=bank.example\r\nReceived: from x\r\nAuthentication-Results: evil.example; dmarc=fail\r\nFrom: <a@bank.example>",
+        "<p>Hi</p>",
+    );
+    assert!(parse_body(&raw).scam.is_empty());
+}
+
+#[test]
+fn auth_results_are_read_as_written() {
+    assert!(auth_failed("mx; dmarc=fail header.from=x.example"));
+    assert!(auth_failed("mx; spf=fail smtp.mailfrom=x.example; dkim=none"));
+    assert!(auth_failed("mx;\tspf=FAIL; dkim=fail"));
+    assert!(!auth_failed("mx; spf=fail; dkim=pass header.i=@x.example"), "a list that forwards: DKIM still passes");
+    assert!(!auth_failed("mx; spf=softfail; dkim=none"));
+    assert!(!auth_failed("mx; dmarc=pass; spf=fail"));
+    assert!(!auth_failed("mx (dmarc=fail looks like a result); dmarc=pass"), "comments are no results");
+    assert!(!auth_failed("dmarc=fail"), "the first part is the server's name, not a result");
+    assert!(!auth_failed("mx; none"));
+}
+
+#[test]
+fn a_name_that_shows_another_address_is_named() {
+    assert_eq!(name_shows_other("service@bank.example", "evil.example").as_deref(), Some("service@bank.example"));
+    assert_eq!(name_shows_other("Bank (www.bank.example)", "evil.example").as_deref(), Some("www.bank.example"));
+    assert_eq!(name_shows_other("Support <help@bank.example>", "mail.bank.example"), None);
+    assert_eq!(name_shows_other("Bank.example", "bank.example"), None);
+    for name in ["Your Bank", "Jan de Vries", "Version 1.2", "invoice.pdf", "@team", ""] {
+        assert_eq!(name_shows_other(name, "evil.example"), None, "{name}");
+    }
+    let raw = mail("From: \"service@bank.example\" <x@evil.example>", "<p>Hi</p>");
+    assert_eq!(
+        parse_body(&raw).scam,
+        vec![ScamSign::NameShowsOther { shown: "service@bank.example".into(), real: "x@evil.example".into() }]
+    );
+}
+
+#[test]
+fn a_look_alike_sender_is_named() {
+    let raw = mail("From: <info@xn--pypal-4ve.com>", "<p>Hi</p>");
+    assert_eq!(parse_body(&raw).scam, vec![ScamSign::LookAlikeSender { domain: "xn--pypal-4ve.com".into() }]);
+}
+
+#[test]
+fn links_that_trick_are_named_each_once() {
+    let raw = mail(
+        "From: <a@bank.example>",
+        r#"<p><a href="https://bank-login.example/x">www.bank.example</a>
+        <a href="https://bank-login.example/x">www.bank.example</a>
+        <a href="https://www.bank.example@evil.example/">log in</a>
+        <a href="http://203.0.113.7/pay">pay</a>
+        <a href="http://192.168.1.10/">my NAS</a></p>"#,
+    );
+    assert_eq!(
+        parse_body(&raw).scam,
+        vec![
+            ScamSign::LinkMismatch { shown: "www.bank.example".into(), site: "bank-login.example".into() },
+            ScamSign::HiddenSiteLink { site: "evil.example".into() },
+            ScamSign::IpLink { site: "203.0.113.7".into() },
+        ]
+    );
+}
+
+#[test]
+fn picture_links_are_checked_by_their_alt_text() {
+    let raw = mail(
+        "From: <a@bank.example>",
+        r#"<p><a href="https://evil.example/"><img src="https://x.example/b.png" alt="www.bank.example"></a></p>"#,
+    );
+    let signs = parse_body(&raw).scam;
+    assert!(signs.iter().all(|s| matches!(s, ScamSign::LinkMismatch { .. })), "{signs:?}");
+}
+
+#[test]
+fn many_bad_links_give_a_short_list() {
+    let links: String =
+        (0..20).map(|i| format!(r#"<a href="https://evil{i}.example/">www.bank.example</a> "#)).collect();
+    let raw = mail("From: <a@bank.example>", &format!("<p>{links}</p>"));
+    assert_eq!(parse_body(&raw).scam.len(), MAX_LINK_SIGNS);
+}
+
+#[test]
+fn own_network_addresses_are_no_sign() {
+    for site in ["192.168.1.1", "10.0.0.5", "127.0.0.1", "[::1]", "[fd00::1]", "[fe80::1]", "169.254.1.1"] {
+        assert!(is_own_network(site), "{site}");
+    }
+    for site in ["203.0.113.7", "8.8.8.8", "[2001:db8::1]", "bank.example"] {
+        assert!(!is_own_network(site), "{site}");
+    }
+}
+
+#[test]
+fn unreadable_and_plain_mail_has_no_signs() {
+    assert!(parse_body(b"not a mail at all").scam.is_empty());
+    let raw = b"From: <a@bank.example>\r\nContent-Type: text/plain\r\n\r\nSee https://www.bank.example/x\r\n";
+    assert!(parse_body(raw).scam.is_empty());
+}
+
+#[test]
+fn a_link_text_split_by_styling_is_read_whole() {
+    let raw = mail("From: <a@bank.example>", r#"<p><a href="https://evil.example/">www.bank.<b>example</b></a></p>"#);
+    assert_eq!(
+        parse_body(&raw).scam,
+        vec![ScamSign::LinkMismatch { shown: "www.bank.example".into(), site: "evil.example".into() }]
+    );
+    let raw =
+        mail("From: <a@bank.example>", r#"<p><a href="https://www.bank.example/">www.bank.<b>example</b></a></p>"#);
+    assert!(parse_body(&raw).scam.is_empty(), "no mismatch against a part of the name");
+}

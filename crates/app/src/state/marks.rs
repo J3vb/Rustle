@@ -130,6 +130,29 @@ impl MailState {
         }
     }
 
+    /// The scam warning is for mail that came in: never for mail of Sent or Drafts.
+    pub fn warns_about_scam(&self, id: MessageId) -> bool {
+        self.loaded().find(|m| m.id == id).is_some_and(|m| !self.holds_own_mail(m.folder_id))
+    }
+
+    /// Where Move to Junk on the scam warning sends this one mail: its account's Junk
+    /// folder. `None` when it is there already, is the user's own mail, or there is no Junk.
+    pub fn scam_junk_target(&self, id: MessageId) -> Option<FolderId> {
+        let m = self.loaded().find(|m| m.id == id)?;
+        if self.holds_own_mail(m.folder_id) || self.in_junk(m) {
+            return None;
+        }
+        let tree = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == m.folder_id))?;
+        tree.folders.iter().find(|f| f.role == Some(FolderRole::Junk) && f.selectable).map(|f| f.id)
+    }
+
+    /// Move to Junk from the scam warning: only this mail, not its whole conversation.
+    pub fn scam_to_junk(&mut self, id: MessageId) -> Vec<Command> {
+        let Some(to) = self.scam_junk_target(id) else { return Vec::new() };
+        info!(mail = id.0, "scam warning: moved to Junk");
+        self.move_messages(&[id], to)
+    }
+
     /// A folder of the user's own mail: Sent or Drafts.
     fn holds_own_mail(&self, folder: FolderId) -> bool {
         self.folder(folder).is_some_and(|f| matches!(f.role, Some(FolderRole::Sent | FolderRole::Drafts)))
