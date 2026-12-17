@@ -674,3 +674,26 @@ fn no_print_button_without_a_web_view(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("print").is_none());
 }
+
+/// Jeroen, 17 Dec 2026: after Delete the next mail opened and its row had two buttons
+/// less (Read aloud, Print) for a second or two, until the mail's text was loaded.
+/// Print is in the row while the text loads, and a click on it then does nothing.
+#[gpui::test]
+fn print_stays_in_the_row_while_the_next_mail_loads(cx: &mut TestAppContext) {
+    let (view, _rec, cx, seen, first, _) = open_shop_mail(cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("print").is_some());
+    let third = view.read_with(cx, |v, _| v.state.messages[2].id);
+    click(cx, "message-2");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(!matches!(v.state.body, crate::state::BodyView::Ready(..)), "the third mail has no text yet");
+        assert_eq!(v.state.selected().map(|m| m.id), Some(third));
+    });
+    assert!(cx.debug_bounds("print").is_some(), "Print is still there while the text loads");
+    let asked = seen.borrow().asked;
+    click(cx, "print");
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, asked, "nothing to print yet: no print window");
+    assert_ne!(first, third);
+}
