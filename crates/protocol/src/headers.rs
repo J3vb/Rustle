@@ -61,6 +61,33 @@ pub fn parse(raw: &[u8]) -> ParsedHeaders {
     }
 }
 
+/// The top header block as whole fields ("Name: value"), folded lines joined, in order.
+pub(crate) fn top_fields(raw: &[u8]) -> Vec<String> {
+    let find = |needle: &[u8]| raw.windows(needle.len()).position(|w| w == needle);
+    let end = find(b"\r\n\r\n").or_else(|| find(b"\n\n")).unwrap_or(raw.len());
+    let head = String::from_utf8_lossy(&raw[..end]);
+    let mut fields: Vec<String> = Vec::new();
+    for line in head.lines() {
+        if line.starts_with([' ', '\t']) {
+            if let Some(last) = fields.last_mut() {
+                last.push(' ');
+                last.push_str(line.trim());
+            }
+        } else {
+            fields.push(line.trim_end().to_string());
+        }
+    }
+    fields
+}
+
+/// The value of the first field called `name` (any letter case).
+pub(crate) fn field(fields: &[String], name: &str) -> Option<String> {
+    fields.iter().find_map(|f| {
+        let (key, value) = f.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim().to_string())
+    })
+}
+
 /// A guess from the top-level Content-Type alone: `multipart/mixed` is how mail
 /// programs wrap text plus files, and a message that is itself a PDF or picture is a file.
 /// Text, `multipart/alternative` (plain + HTML) and `multipart/related` (HTML + its pictures) are not.

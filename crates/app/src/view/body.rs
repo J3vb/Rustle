@@ -168,6 +168,7 @@ impl MailView {
             .text_color(Theme::text())
             .debug_selector(|| "body".into())
             .on_scroll(cx.listener(Self::zoom_by_wheel))
+            .children(self.render_scam_banner(id, body, cx))
             .children(self.render_invite(id, body, cx));
         if !body.attachments.is_empty() {
             let mut chips = div().flex().flex_wrap().gap_2().pb_3();
