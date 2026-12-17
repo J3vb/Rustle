@@ -10,14 +10,14 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
 use windows::Win32::UI::Controls::{
     ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, SetWindowTheme, TOOLTIPS_CLASSW, TTF_ABSOLUTE,
-    TTF_TRACK, TTI_NONE, TTI_WARNING, TTM_ADDTOOLW, TTM_GETBUBBLESIZE, TTM_SETMAXTIPWIDTH, TTM_SETTIPBKCOLOR,
-    TTM_SETTIPTEXTCOLOR, TTM_SETTITLEW, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP,
-    TTS_NOANIMATE, TTS_NOFADE, TTS_NOPREFIX, TTTOOLINFOW,
+    TTF_TRACK, TTI_NONE, TTI_WARNING, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_SETTIPBKCOLOR, TTM_SETTIPTEXTCOLOR,
+    TTM_SETTITLEW, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOANIMATE, TTS_NOFADE,
+    TTS_NOPREFIX, TTTOOLINFOW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DestroyWindow, GetCursorPos, GetMessagePos, SendMessageW, WINDOW_STYLE,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CW_USEDEFAULT, CreateWindowExW, DestroyWindow, GetCursorPos, GetMessagePos, GetWindowRect, SendMessageW,
+    WINDOW_STYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PWSTR, w};
 
@@ -150,17 +150,23 @@ impl LinkTipWindow {
             #[cfg(test)]
             eprintln!("link box: UPDATETIPTEXTW");
             SendMessageW(hwnd, TTM_UPDATETIPTEXTW, None, Some(LPARAM(&raw mut info as isize)));
-            #[cfg(test)]
-            eprintln!("link box: GETBUBBLESIZE");
-            let size = SendMessageW(hwnd, TTM_GETBUBBLESIZE, None, Some(LPARAM(&raw mut info as isize))).0;
-            let (width, height) = ((size & 0xffff) as i32, ((size >> 16) & 0xffff) as i32);
-            let (x, y) = place(mouse, (width, height), BELOW_MOUSE * dpi / 96, work_area(mouse));
+            // Show it under the mouse first, then read its size and move it where it fits.
+            // (Asking the size beforehand, crashes Windows' version 5 tooltips.)
+            let below = BELOW_MOUSE * dpi / 96;
             #[cfg(test)]
             eprintln!("link box: TRACKPOSITION");
-            SendMessageW(hwnd, TTM_TRACKPOSITION, None, Some(LPARAM(packed(x, y))));
+            SendMessageW(hwnd, TTM_TRACKPOSITION, None, Some(LPARAM(packed(mouse.x, mouse.y + below))));
             #[cfg(test)]
             eprintln!("link box: TRACKACTIVATE");
             SendMessageW(hwnd, TTM_TRACKACTIVATE, Some(WPARAM(1)), Some(LPARAM(&raw mut info as isize)));
+            let mut shown = RECT::default();
+            if GetWindowRect(hwnd, &mut shown).is_ok() {
+                let size = (shown.right - shown.left, shown.bottom - shown.top);
+                let (x, y) = place(mouse, size, below, work_area(mouse));
+                if (x, y) != (shown.left, shown.top) {
+                    SendMessageW(hwnd, TTM_TRACKPOSITION, None, Some(LPARAM(packed(x, y))));
+                }
+            }
         }
         self.showing = true;
     }
