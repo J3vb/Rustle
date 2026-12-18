@@ -43,6 +43,24 @@ pub fn is_plain_database(path: &Path) -> bool {
     fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && &head == PLAIN_HEADER
 }
 
+/// True when `path` is an existing non-empty database file that is not plaintext SQLite.
+pub fn is_encrypted_database(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) && !is_plain_database(path)
+}
+
+/// Read-only check that `key` cryptographically opens an existing encrypted SQLCipher database.
+pub fn key_opens(path: &Path, key: &DbKey) -> bool {
+    if !is_encrypted_database(path) {
+        return false;
+    }
+    let Ok(conn) = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return false;
+    };
+    let sql = zeroize::Zeroizing::new(format!("PRAGMA key = {};", key.sql_literal().as_str()));
+    conn.execute_batch(&sql).is_ok()
+        && conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).is_ok()
+}
+
 /// Overwrite a file with zeros, flush it to disk, then delete it. A missing file is fine.
 pub fn wipe_file(path: &Path) -> std::io::Result<()> {
     let len = match fs::metadata(path) {

@@ -460,6 +460,8 @@ pub struct MailView {
     dark_page: Option<(MessageId, std::sync::Arc<str>, std::sync::Arc<str>)>,
     /// The look the user picked on the open mail itself; it counts for that mail only.
     look_choice: Option<(MessageId, crate::settings::MailLook)>,
+    /// True while an update binary swap is running in the background.
+    updating: bool,
 }
 
 impl MailView {
@@ -648,6 +650,7 @@ impl MailView {
             web_shows: None,
             dark_page: None,
             look_choice: None,
+            updating: false,
         }
     }
 

@@ -103,7 +103,7 @@ enum AccountsCmd {
 
 /// Open the encrypted database; asks for the unlock password when one is set.
 fn open_store(paths: &AppPaths) -> Result<Store> {
-    let slot = rustle_accounts::KeyringKeySlot;
+    let slot = rustle_accounts::KeyringKeySlot::for_db(paths.db_path());
     let vault = Vault::new(&slot);
     let key = match vault.open_without_password()? {
         Some(key) => key,
@@ -112,13 +112,20 @@ fn open_store(paths: &AppPaths) -> Result<Store> {
             vault.unlock(&password)?
         }
     };
-    match Store::open(paths.db_path(), &key) {
+    let store = match Store::open(paths.db_path(), &key) {
         Err(StoreError::WrongKey) => bail!(
             "the database at {} cannot be opened with the saved key; start the app to start fresh",
             paths.db_path().display()
         ),
-        r => r.context("opening database"),
+        r => r.context("opening database")?,
+    };
+    if let Ok(accounts) = store.list_accounts() {
+        let ids: Vec<_> = accounts.into_iter().map(|a| a.id).collect();
+        if let Err(e) = slot.migrate_legacy_profile(&ids, &KeyringSecrets) {
+            tracing::warn!(error = %e, "could not migrate legacy keyring entries to scoped RUSTLE_HOME service");
+        }
     }
+    Ok(store)
 }
 
 #[tokio::main]

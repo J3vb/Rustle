@@ -119,7 +119,7 @@ fn main() -> Result<()> {
     });
     tracing::info!(demo, db = %paths.db_path().display(), "starting Rustle");
 
-    let slot: Arc<dyn KeySlot> = Arc::new(KeyringKeySlot);
+    let slot: Arc<dyn KeySlot> = Arc::new(KeyringKeySlot::for_db(paths.db_path()));
     // Two copies would fight over the database: a second start shows the first copy and stops.
     let second_starts = if demo {
         None
@@ -493,6 +493,12 @@ fn update_config(paths: &AppPaths) -> Option<rustle_engine::update::UpdateConfig
 fn real_setup(paths: &AppPaths, key: &DbKey) -> Result<(Store, EngineConfig)> {
     let engine_store = Store::open(paths.db_path(), key)?;
     let store = Store::open(paths.db_path(), key)?;
+    if let Ok(accounts) = store.list_accounts() {
+        let ids: Vec<_> = accounts.into_iter().map(|a| a.id).collect();
+        if let Err(e) = KeyringKeySlot::for_db(paths.db_path()).migrate_legacy_profile(&ids, &KeyringSecrets) {
+            tracing::warn!(error = %e, "could not migrate legacy keyring entries to scoped RUSTLE_HOME service");
+        }
+    }
     let oauth = OAuthSource::File(paths.oauth_clients());
     match oauth.clients() {
         Ok(own) => {
