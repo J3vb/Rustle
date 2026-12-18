@@ -39,7 +39,9 @@ pub enum When {
 }
 
 pub(crate) fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace("\r\n", "\\n").replace('\n', "\\n")
+    let cleaned: String =
+        s.replace("\r\n", "\n").replace('\r', "\n").chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+    cleaned.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace('\n', "\\n")
 }
 
 /// Lines longer than 75 bytes are folded, as iCalendar asks.
@@ -128,14 +130,21 @@ pub fn new_event_ics(uid: &str, fields: &EventFields, now: DateTime<Utc>) -> Str
 pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool, now: DateTime<Utc>) -> String {
     // Work on unfolded lines, write folded ones.
     let lines = crate::ics::unfold(existing);
-    let name_of = |l: &str| l.split([':', ';']).next().unwrap_or("").trim().to_ascii_uppercase();
+    let name_of = |l: &str| {
+        crate::ics::name_and_value(l)
+            .map(|(n, _)| n)
+            .unwrap_or_else(|| l.split([':', ';']).next().unwrap_or("").trim().to_ascii_uppercase())
+    };
+    let is_tag = |l: &str, tag: &str, val: &str| {
+        crate::ics::name_and_value(l).is_some_and(|(n, v)| n == tag && v.trim().eq_ignore_ascii_case(val))
+    };
 
     // Find the main VEVENT block.
     let mut start = None;
     let mut i = 0;
     while i < lines.len() {
-        if lines[i].eq_ignore_ascii_case("BEGIN:VEVENT") {
-            let end = (i..lines.len()).find(|&j| lines[j].eq_ignore_ascii_case("END:VEVENT")).unwrap_or(lines.len());
+        if is_tag(&lines[i], "BEGIN", "VEVENT") {
+            let end = (i..lines.len()).find(|&j| is_tag(&lines[j], "END", "VEVENT")).unwrap_or(lines.len());
             let is_override = lines[i..end].iter().any(|l| name_of(l) == "RECURRENCE-ID");
             if !is_override {
                 start = Some((i, end));
@@ -155,25 +164,24 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
     }
     let sequence = lines[b..e]
         .iter()
-        .find(|l| name_of(l) == "SEQUENCE")
-        .and_then(|l| l.split(':').nth(1))
+        .find_map(|l| crate::ics::name_and_value(l).filter(|(n, _)| n == "SEQUENCE").map(|(_, v)| v))
         .and_then(|n| n.trim().parse::<u32>().ok())
         .unwrap_or(0);
     // Only lines at the top level of the event, not inside an alarm.
     let new_reminder = fields.reminder != ReminderChoice::Keep;
-    let mut depth = 0;
+    let mut depth = 0usize;
     let mut kept: Vec<String> = Vec::new();
     // The lines of the alarm being read, until its end says if it stays.
     let mut alarm: Option<Vec<String>> = None;
     for l in &lines[b + 1..e] {
         let name = name_of(l);
         if name == "BEGIN" {
-            depth += 1;
-            if depth == 1 && new_reminder && l.eq_ignore_ascii_case("BEGIN:VALARM") {
+            depth = depth.saturating_add(1);
+            if depth == 1 && new_reminder && is_tag(l, "BEGIN", "VALARM") {
                 alarm = Some(Vec::new());
             }
         } else if name == "END" {
-            depth -= 1;
+            depth = depth.saturating_sub(1);
         } else if depth == 0 && replace.contains(&name.as_str()) {
             continue;
         }
@@ -183,11 +191,10 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
                 if depth == 0 {
                     let block = alarm.take().unwrap_or_default();
                     let silent = block.iter().any(|l| {
-                        name_of(l) == "ACTION"
-                            && l.split(':').nth(1).is_some_and(|a| {
-                                let a = a.trim();
-                                a.eq_ignore_ascii_case("EMAIL") || a.eq_ignore_ascii_case("NONE")
-                            })
+                        crate::ics::name_and_value(l).is_some_and(|(n, v)| {
+                            let a = v.trim();
+                            n == "ACTION" && (a.eq_ignore_ascii_case("EMAIL") || a.eq_ignore_ascii_case("NONE"))
+                        })
                     });
                     if silent {
                         kept.extend(block);
@@ -201,7 +208,7 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
     let mut fresh: Vec<String> = Vec::new();
     fresh.push(format!("DTSTAMP:{}", now.format("%Y%m%dT%H%M%SZ")));
     fresh.push(format!("LAST-MODIFIED:{}", now.format("%Y%m%dT%H%M%SZ")));
-    fresh.push(format!("SEQUENCE:{}", sequence + 1));
+    fresh.push(format!("SEQUENCE:{}", sequence.saturating_add(1)));
     if change_times {
         fresh.extend(time_lines(&fields.when));
     }
@@ -366,5 +373,17 @@ BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Its own\r\nTRIGGER:-PT45M\r\nEND:V
         let ev = &parse(&ics)[0];
         assert!(ev.attendees.is_empty());
         assert_eq!(ev.uid, "abcATTENDEE:mailto:evil@example.org");
+    }
+
+    #[test]
+    fn bare_cr_and_max_sequence_do_not_inject_or_overflow() {
+        let mut f = fields("Hi\rATTENDEE:mailto:evil@example.org");
+        f.description = "a\rb".into();
+        let ics = new_event_ics("u1", &f, now());
+        assert!(!ics.contains("\rATTENDEE:"), "{ics}");
+        let old = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nSEQUENCE:4294967295\r\n\
+            DTSTART:20261215T090000Z\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let updated = update_event_ics(old, &fields("Safe"), true, now());
+        assert!(updated.contains("SEQUENCE:4294967295"));
     }
 }

@@ -42,7 +42,11 @@ fn close_window_of(view: &gpui::WeakEntity<MailView>, cx: &mut gpui::App) {
         let Some(handle) = window.downcast::<MailView>() else { continue };
         if handle.entity(cx).is_ok_and(|e| e == entity) {
             tracing::info!("one-mail window closed by the lock");
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            let _ = handle.update(cx, |reader, window, cx| {
+                if reader.ready_to_close(cx) {
+                    window.remove_window();
+                }
+            });
         }
     }
 }
@@ -63,6 +67,8 @@ impl MailView {
             return;
         }
         let Some(security) = &self.security else { return };
+        // Drain any stale sleep signal from before unlock so unlocking does not re-lock at once.
+        let _ = rustle_winshell::tray::take_suspended();
         self.away.away.password_set = security.may_have_password();
         self.away.started = true;
         tracing::info!(password_set = self.away.away.password_set, "watching for the user going away");
@@ -194,20 +200,31 @@ impl MailView {
             });
         }
         self.close_readers(cx);
-        // Any mail, text, or compose window that opened but is not in the list yet closes too.
+        // Any mail, text, print, or compose window that opened but is not in the list yet closes too.
         let me = cx.entity();
         for window in cx.windows() {
             if let Some(handle) = window.downcast::<MailView>() {
                 if handle.entity(cx).is_ok_and(|e| e != me) {
                     let _ = handle.update(cx, |reader, window, cx| {
                         reader.keep_draft_now(cx);
-                        window.remove_window();
+                        if reader.ready_to_close(cx) {
+                            window.remove_window();
+                        }
                     });
                 }
             } else if let Some(handle) = window.downcast::<super::mail_file::TextWindow>() {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             } else if let Some(handle) = window.downcast::<super::compose_window::ComposeWindow>() {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                let _ = handle.update(cx, |w, window, cx| {
+                    w.save_draft(cx);
+                    window.remove_window();
+                });
+            } else if let Some(handle) = window.downcast::<super::print::PrintView>() {
+                let _ = handle.update(cx, |p, window, cx| {
+                    if p.ready_to_close(cx) {
+                        window.remove_window();
+                    }
+                });
             }
         }
         let mut not_kept = self.not_kept();

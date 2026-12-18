@@ -273,8 +273,14 @@ impl SessionPool {
             return (Err(error), false);
         }
         debug!(%error, "pooled connection was gone, retrying on a fresh one");
-        // The account may have signed in again meanwhile: the new connection is of now.
-        let taken_at = self.waiting.lock().await.forgotten.get(&account).copied().unwrap_or(0);
+        // The account may have signed in again or the engine may be closing meanwhile.
+        let taken_at = {
+            let waiting = self.waiting.lock().await;
+            if waiting.closed {
+                return (Err(EngineError::Lost("engine is closing".into())), true);
+            }
+            waiting.forgotten.get(&account).copied().unwrap_or(0)
+        };
         let mut fresh = match self.connect_fresh(account).await {
             Ok(fresh) => fresh,
             Err(e) => return (Err(e), true),
@@ -347,9 +353,10 @@ impl SessionPool {
         .await
     }
 
-    /// Drop the pooled connections of one account (after sign-in or removal). One that is
-    /// in use right now is logged out when it comes back.
-    pub async fn forget(&self, account: AccountId) {
+    /// Immediately evict all idle/kept sessions for `account` and bump its generation so
+    /// in-flight connections won't be returned to the pool. Caller decides whether to await
+    /// `logout()` inline or in a detached task.
+    pub(crate) async fn evict(&self, account: AccountId) -> Vec<Box<dyn MailSession>> {
         self.forget_unreachable(account);
         *self.sync_generation.lock().await.1.entry(account).or_default() += 1;
         let sessions = {
@@ -358,7 +365,13 @@ impl SessionPool {
             waiting.idle.remove(&account).unwrap_or_default()
         };
         let kept = self.sync_kept.lock().await.remove(&account);
-        for session in sessions.into_iter().map(|pooled| pooled.session).chain(kept) {
+        sessions.into_iter().map(|pooled| pooled.session).chain(kept).collect()
+    }
+
+    /// Drop the pooled connections of one account (after sign-in or removal). One that is
+    /// in use right now is logged out when it comes back.
+    pub async fn forget(&self, account: AccountId) {
+        for session in self.evict(account).await {
             session.logout().await;
         }
     }
@@ -432,8 +445,11 @@ impl SessionPool {
             }
             self.store.save_body(message, &raw)?;
             info!(bytes = raw.len(), "body cached");
-            if let Err(e) = crate::search::index_one(&self.store, message, &raw) {
-                warn!(error = %e, "could not make message searchable");
+            let store = self.store.clone();
+            match tokio::task::spawn_blocking(move || crate::search::index_one(&store, message, &raw)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!(error = %e, "could not make message searchable"),
+                Err(e) => warn!(error = %e, "search indexing task failed"),
             }
             Ok(())
         }
@@ -479,14 +495,45 @@ fn too_big(bytes: usize) -> EngineError {
 
 pub const MAX_ATTACHMENTS: usize = 18 * 1_048_576;
 
-/// Read the files picked in the compose screen.
-pub(crate) async fn read_files(paths: &[std::path::PathBuf]) -> Result<Vec<OutgoingAttachment>, EngineError> {
+/// Read the files picked in the compose screen without ever reading more than `max_bytes`
+/// total into memory.
+pub(crate) async fn read_files(
+    paths: &[std::path::PathBuf],
+    max_bytes: usize,
+) -> Result<Vec<OutgoingAttachment>, EngineError> {
+    use tokio::io::AsyncReadExt;
     let mut out = Vec::new();
+    let mut remaining = max_bytes;
     for path in paths {
         let filename =
             path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "attachment".into());
-        let data =
-            tokio::fs::read(path).await.map_err(|e| EngineError::Invalid(format!("Could not read {filename}: {e}")))?;
+        let meta = tokio::fs::metadata(path)
+            .await
+            .map_err(|e| EngineError::Invalid(format!("Could not read {filename}: {e}")))?;
+        if meta.len() > remaining as u64 {
+            let over = (max_bytes - remaining) as u64 + meta.len();
+            return Err(EngineError::Invalid(format!(
+                "The attachments are {} MB together. Most mail servers take at most 25 MB.",
+                over.div_ceil(1_048_576)
+            )));
+        }
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|e| EngineError::Invalid(format!("Could not read {filename}: {e}")))?;
+        let mut data = Vec::with_capacity((meta.len() as usize).min(remaining));
+        let limit = (remaining as u64).saturating_add(1);
+        file.take(limit)
+            .read_to_end(&mut data)
+            .await
+            .map_err(|e| EngineError::Invalid(format!("Could not read {filename}: {e}")))?;
+        if data.len() > remaining {
+            let over = (max_bytes - remaining).saturating_add(data.len());
+            return Err(EngineError::Invalid(format!(
+                "The attachments are {} MB together. Most mail servers take at most 25 MB.",
+                over.div_ceil(1_048_576)
+            )));
+        }
+        remaining -= data.len();
         let mime = rustle_protocol::mime::mime_for_name(&filename).to_string();
         out.push(OutgoingAttachment { filename, mime, data });
     }
@@ -548,7 +595,14 @@ impl SessionPool {
                 }
                 None => Vec::new(),
             };
-            attachments.extend(read_files(&draft.files).await?);
+            let existing: usize = attachments.iter().map(|a| a.data.len()).sum();
+            if existing > MAX_ATTACHMENTS {
+                return Err(EngineError::Invalid(format!(
+                    "The attachments are {} MB together. Most mail servers take at most 25 MB.",
+                    existing.div_ceil(1_048_576)
+                )));
+            }
+            attachments.extend(read_files(&draft.files, MAX_ATTACHMENTS - existing).await?);
             let total: usize = attachments.iter().map(|a| a.data.len()).sum();
             if total > MAX_ATTACHMENTS {
                 return Err(EngineError::Invalid(format!(

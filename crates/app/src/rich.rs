@@ -232,19 +232,25 @@ pub fn wants_html(text: &str, spans: &Spans) -> bool {
 }
 
 const QUOTE_STYLE: &str = "margin:0 0 0 .8ex;border-left:2px solid #ccc;padding-left:1ex";
+/// Deepest `>` quote nesting rendered as nested `<blockquote>` tags; deeper lines stay plain
+/// so a crafted reply with thousands of leading `>` cannot overflow the stack.
+const MAX_QUOTE_DEPTH: usize = 32;
 
 /// The HTML version of a written mail.
 pub fn to_html(text: &str, spans: &Spans) -> String {
     let lines = crate::textarea::line_ranges(text);
     let mut out = String::with_capacity(text.len() * 2 + 200);
     out.push_str("<html><body><div style=\"font-family:Calibri,'Segoe UI',Arial,sans-serif;font-size:11pt\">");
-    blocks(text, spans, &lines, &mut out);
+    blocks(text, spans, &lines, 0, &mut out);
     out.push_str("</div></body></html>");
     out
 }
 
-fn blocks(text: &str, spans: &Spans, lines: &[Range<usize>], out: &mut String) {
-    let start = |ix: usize| start_of(&text[lines[ix].clone()]);
+fn blocks(text: &str, spans: &Spans, lines: &[Range<usize>], depth: usize, out: &mut String) {
+    let start = |ix: usize| match start_of(&text[lines[ix].clone()]) {
+        Start::Quote(_) if depth >= MAX_QUOTE_DEPTH => Start::Plain,
+        other => other,
+    };
     let mut ix = 0;
     while ix < lines.len() {
         let mut end = ix + 1;
@@ -261,7 +267,7 @@ fn blocks(text: &str, spans: &Spans, lines: &[Range<usize>], out: &mut String) {
                     })
                     .collect();
                 out.push_str(&format!("<blockquote style=\"{QUOTE_STYLE}\">"));
-                blocks(text, spans, &inner, out);
+                blocks(text, spans, &inner, depth + 1, out);
                 out.push_str("</blockquote>");
             }
             Start::Bullet(_) => {
@@ -537,5 +543,13 @@ mod tests {
         assert_eq!((bold, italic), (vec!["world"], vec!["milk"]));
         let link = back.lines.iter().flat_map(|l| &l.spans).find_map(|p| p.link.clone());
         assert_eq!(link.as_deref(), Some("https://example.org/x"));
+    }
+
+    #[test]
+    fn deeply_nested_quotes_do_not_overflow_stack() {
+        let deep = format!("{} hello", ">".repeat(10_000));
+        let html = to_html(&deep, &Spans::default());
+        assert!(html.contains("hello"));
+        assert_eq!(html.matches("<blockquote").count(), MAX_QUOTE_DEPTH);
     }
 }

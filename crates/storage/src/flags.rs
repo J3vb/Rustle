@@ -100,7 +100,7 @@ impl Store {
     /// Were flags of this folder's mail changed here after `after` (Unix seconds)?
     pub fn flags_changed_here_after(&self, folder: FolderId, after: i64) -> Result<bool> {
         Ok(self.conn().query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE folder_id = ?1 AND flags_changed_at > ?2)",
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE folder_id = ?1 AND flags_changed_at > 0 AND flags_changed_at > ?2)",
             params![folder.0, after],
             |r| r.get(0),
         )?)

@@ -23,13 +23,14 @@ pub struct ParsedHeaders {
 /// reading direction around (they can make "knab ruoY" read as "Your bank") are left out.
 pub fn one_line(text: &str) -> String {
     let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
-    let turns = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let turns =
+        |c: char| matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
     let clean: String = text.chars().filter(|c| !turns(*c)).map(|c| if breaks(c) { ' ' } else { c }).collect();
     clean.trim().to_string()
 }
 
 fn convert(m: Mailbox<'_>) -> Option<Address> {
-    Some(Address { name: m.name().map(one_line), email: m.address()?.to_string() })
+    Some(Address { name: m.name().map(one_line), email: one_line(m.address()?) })
 }
 
 fn addresses(v: Option<AddressList<'_>>) -> Vec<Address> {
@@ -61,21 +62,37 @@ pub fn parse(raw: &[u8]) -> ParsedHeaders {
     }
 }
 
+/// Maximum header bytes scanned by [`top_fields`].
+const MAX_HEADER_BYTES: usize = 1024 * 1024;
+
 /// The top header block as whole fields ("Name: value"), folded lines joined, in order.
+/// Stops at the first empty line (`\r\n` or `\n`) so LF-delimited mail cannot smuggle body lines.
 pub(crate) fn top_fields(raw: &[u8]) -> Vec<String> {
-    let find = |needle: &[u8]| raw.windows(needle.len()).position(|w| w == needle);
-    let end = find(b"\r\n\r\n").or_else(|| find(b"\n\n")).unwrap_or(raw.len());
-    let head = String::from_utf8_lossy(&raw[..end]);
+    let slice = &raw[..raw.len().min(MAX_HEADER_BYTES)];
     let mut fields: Vec<String> = Vec::new();
-    for line in head.lines() {
-        if line.starts_with([' ', '\t']) {
+    let mut i = 0;
+    while i < slice.len() {
+        let line_end = slice[i..].iter().position(|&b| b == b'\n').map_or(slice.len(), |n| i + n);
+        let mut line = &slice[i..line_end];
+        if line.ends_with(b"\r") {
+            line = &line[..line.len() - 1];
+        }
+        if line.is_empty() {
+            break;
+        }
+        let text = String::from_utf8_lossy(line);
+        if text.starts_with([' ', '\t']) {
             if let Some(last) = fields.last_mut() {
                 last.push(' ');
-                last.push_str(line.trim());
+                last.push_str(text.trim());
             }
         } else {
-            fields.push(line.trim_end().to_string());
+            fields.push(text.trim_end().to_string());
         }
+        if line_end == slice.len() {
+            break;
+        }
+        i = line_end + 1;
     }
     fields
 }
@@ -86,6 +103,23 @@ pub(crate) fn field(fields: &[String], name: &str) -> Option<String> {
         let (key, value) = f.split_once(':')?;
         key.trim().eq_ignore_ascii_case(name).then(|| value.trim().to_string())
     })
+}
+
+/// All values of fields called `name` that appear above the first `Received:` hop
+/// (so separate milters on the receiving server all count, while forged headers lower down do not).
+pub(crate) fn fields_before_received(fields: &[String], name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in fields {
+        let Some((key, value)) = f.split_once(':') else { continue };
+        let key = key.trim();
+        if key.eq_ignore_ascii_case("Received") {
+            break;
+        }
+        if key.eq_ignore_ascii_case(name) {
+            out.push(value.trim().to_string());
+        }
+    }
+    out
 }
 
 /// A guess from the top-level Content-Type alone: `multipart/mixed` is how mail
@@ -185,5 +219,13 @@ Subject: =?UTF-8?Q?Invoice=0AFrom:_your_bank=E2=80=A8paid?=\r\n\r\n";
         assert!(!clip("Content-Type: multipart/related; boundary=b"), "HTML with its own pictures");
         assert!(!clip("Content-Type: text/html; charset=utf-8"));
         assert!(!clip("X-Nothing: here"), "no Content-Type means plain text");
+    }
+
+    #[test]
+    fn lf_header_end_stops_before_body_crlf_headers_and_strips_lrm_rlm() {
+        let raw = b"From: a@example.com\nSubject: Hi\n\nList-Unsubscribe: <https://evil.example/unsub>\r\n\r\nbody";
+        let fields = top_fields(raw);
+        assert!(fields.iter().all(|line| !line.to_ascii_lowercase().starts_with("list-unsubscribe:")), "{fields:?}");
+        assert_eq!(one_line("a\u{200E}b\u{200F}c\u{061C}d"), "abcd");
     }
 }

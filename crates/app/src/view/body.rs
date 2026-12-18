@@ -367,16 +367,25 @@ impl MailView {
 
     /// Turn stored picture bytes into drawable images, once per picture, after
     /// their virus check. The bytes decide the type; SVG and pictures too big to
-    /// decode are never drawn.
+    /// decode are never drawn (and cached as undrawable so frames do not re-sniff them).
     pub(super) fn sync_pictures(&mut self, cx: &mut Context<Self>) {
         self.sync_picture_checks(cx);
-        let keep: Vec<String> = self.pictures.keys().filter(|src| self.picture_allowed(src)).cloned().collect();
-        self.pictures.retain(|src, _| keep.contains(src));
+        let allowed: std::collections::HashSet<String> =
+            self.state.pictures.keys().filter(|src| self.picture_allowed(src)).cloned().collect();
+        self.pictures.retain(|src, _| allowed.contains(src));
+        self.undrawable_pictures
+            .retain(|src, bytes| self.state.pictures.get(src).is_some_and(|pic| Arc::ptr_eq(&pic.data, bytes)));
         for (src, pic) in &self.state.pictures {
-            if self.pictures.contains_key(src) || !self.picture_allowed(src) {
+            if self.pictures.contains_key(src)
+                || !allowed.contains(src)
+                || self.undrawable_pictures.get(src).is_some_and(|b| Arc::ptr_eq(b, &pic.data))
+            {
                 continue;
             }
-            let Some(format) = rustle_engine::images::drawable(&pic.data).and_then(image_format) else { continue };
+            let Some(format) = rustle_engine::images::drawable(&pic.data).and_then(image_format) else {
+                self.undrawable_pictures.insert(src.clone(), pic.data.clone());
+                continue;
+            };
             let size = imagesize::blob_size(&pic.data).map(|s| (s.width as f32, s.height as f32)).unwrap_or((0., 0.));
             self.pictures.insert(src.clone(), (Arc::new(gpui::Image::from_bytes(format, pic.data.to_vec())), size));
         }

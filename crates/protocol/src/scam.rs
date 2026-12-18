@@ -28,16 +28,29 @@ const MAX_LINKS: usize = 1000;
 pub fn signs(raw: &[u8], body: &MessageBody) -> Vec<ScamSign> {
     let fields = crate::headers::top_fields(raw);
     let from = crate::headers::parse(raw).from;
+    signs_with(&fields, from.as_ref(), body)
+}
+
+pub(crate) fn signs_with(
+    fields: &[String],
+    from: Option<&rustle_domain::Address>,
+    body: &MessageBody,
+) -> Vec<ScamSign> {
     let mut out = Vec::new();
-    if let Some(from) = &from {
+    if let Some(from) = from {
         let domain = domain_of(&from.email);
         if !domain.is_empty() {
-            if let Some(results) = crate::headers::field(&fields, "Authentication-Results")
-                && auth_failed(&results)
-            {
+            let auth_headers = crate::headers::fields_before_received(fields, "Authentication-Results");
+            let auth_headers = if auth_headers.is_empty() {
+                crate::headers::field(fields, "Authentication-Results").into_iter().collect()
+            } else {
+                auth_headers
+            };
+            if auth_failed_any(&auth_headers) {
                 out.push(ScamSign::SenderNotVerified { domain: domain.clone() });
             }
-            if let Some(shown) = from.name.as_deref().and_then(|name| name_shows_other(name, &domain)) {
+            let ascii_domain = ascii_domain_of(&domain);
+            if let Some(shown) = from.name.as_deref().and_then(|name| name_shows_other(name, &ascii_domain)) {
                 out.push(ScamSign::NameShowsOther { shown, real: from.email.to_lowercase() });
             }
             if is_look_alike(&domain) {
@@ -58,23 +71,38 @@ fn domain_of(email: &str) -> String {
     email.rsplit_once('@').map(|(_, d)| d.trim().trim_end_matches('.').to_lowercase()).unwrap_or_default()
 }
 
-/// True when the first `Authentication-Results` field (the one the user's own server put on
-/// top) says the sender failed: `dmarc=fail`, or `spf=fail` with no `dkim=pass`. A result
-/// the sender wrote lower down is never read; a forged "fail" would only flag the forger.
+/// Punycode form of an IDN domain so it matches what `safelink::shown_site` returns.
+fn ascii_domain_of(domain: &str) -> String {
+    if domain.is_ascii() {
+        return domain.to_string();
+    }
+    url::Url::parse(&format!("https://{domain}"))
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_else(|| domain.to_string())
+}
+
+/// True when the receiving server's `Authentication-Results` field(s) say the sender failed:
+/// `dmarc=fail`, or `spf=fail` with no `dkim=pass`.
 pub fn auth_failed(value: &str) -> bool {
-    let value = without_comments(value);
+    auth_failed_any(&[value.to_string()])
+}
+
+fn auth_failed_any(headers: &[String]) -> bool {
     let mut dmarc: Option<String> = None;
     let mut spf: Option<String> = None;
     let mut dkim_pass = false;
-    // The first part is the name of the server that checked.
-    for part in value.split(';').skip(1) {
-        let Some((method, rest)) = part.trim().split_once('=') else { continue };
-        let result = rest.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
-        match method.trim().to_ascii_lowercase().as_str() {
-            "dmarc" if dmarc.is_none() => dmarc = Some(result),
-            "spf" if spf.is_none() => spf = Some(result),
-            "dkim" => dkim_pass |= result == "pass",
-            _ => {}
+    for value in headers {
+        for part in auth_results_parts(value).into_iter().skip(1) {
+            let Some((method, rest)) = part.trim().split_once('=') else { continue };
+            let method = method.trim().split('/').next().unwrap_or_default().trim().to_ascii_lowercase();
+            let result = rest.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+            match method.as_str() {
+                "dmarc" if dmarc.is_none() => dmarc = Some(result),
+                "spf" if spf.is_none() => spf = Some(result),
+                "dkim" => dkim_pass |= result == "pass",
+                _ => {}
+            }
         }
     }
     match dmarc.as_deref() {
@@ -84,36 +112,82 @@ pub fn auth_failed(value: &str) -> bool {
     }
 }
 
-/// The text without `( … )` comments, which may hold any words, also "dmarc=fail".
-fn without_comments(value: &str) -> String {
+/// Split an RFC 8601 `Authentication-Results` header on top-level `;`, skipping RFC 5322
+/// `( ... )` comments (with `\` escapes) and preserving `"..."` quoted strings (with `\` escapes)
+/// so neither a quoted `;` nor a quoted `(` can inject or hide results.
+fn auth_results_parts(value: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
     let mut depth = 0usize;
-    let mut out = String::with_capacity(value.len());
+    let mut in_quotes = false;
+    let mut escaped = false;
     for c in value.chars() {
+        if escaped {
+            escaped = false;
+            if depth == 0 {
+                cur.push(c);
+            }
+            continue;
+        }
+        if depth > 0 {
+            match c {
+                '\\' => escaped = true,
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        if in_quotes {
+            match c {
+                '\\' => {
+                    escaped = true;
+                    cur.push(c);
+                }
+                '"' => {
+                    in_quotes = false;
+                    cur.push(c);
+                }
+                _ => cur.push(c),
+            }
+            continue;
+        }
         match c {
-            '(' => depth += 1,
-            ')' if depth > 0 => depth -= 1,
-            _ if depth == 0 => out.push(c),
-            _ => {}
+            '(' => depth = 1,
+            '"' => {
+                in_quotes = true;
+                cur.push(c);
+            }
+            ';' => parts.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
         }
     }
-    out
+    parts.push(cur);
+    parts
 }
 
 /// A mail address or a site in the sender's name that is not the sender's own site:
 /// "PayPal <service@paypal.com>" shown by a mail from evil.example. `None` when the name
 /// shows nothing like that.
 pub fn name_shows_other(name: &str, domain: &str) -> Option<String> {
-    for word in name.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | ',' | ';')) {
+    let domain = ascii_domain_of(domain);
+    for word in name.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '“' | '”' | '‘' | '’' | '«' | '»'
+            )
+    }) {
         let word = word.trim_end_matches(['.', ':', '!', '?']);
         if let Some((user, site)) = word.rsplit_once('@') {
-            let site = site.to_lowercase();
-            if !user.is_empty() && site.contains('.') && !safelink::same_site(&site, domain) {
+            let site = ascii_domain_of(&site.to_lowercase());
+            if !user.is_empty() && site.contains('.') && !safelink::same_site(&site, &domain) {
                 return Some(word.to_lowercase());
             }
             continue;
         }
         if let Some(site) = safelink::shown_site(word)
-            && !safelink::same_site(&site, domain)
+            && !safelink::same_site(&site, &domain)
         {
             return Some(site);
         }
@@ -132,6 +206,7 @@ fn link_signs(body: &MessageBody) -> Vec<ScamSign> {
     // Link address → the texts shown for it, in the order they come.
     let mut links: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut order: Vec<&str> = Vec::new();
+    let mut empty_text_hosts: std::collections::HashSet<String> = std::collections::HashSet::new();
     for line in &body.lines {
         // A link's text can be split over styled spans ("bank." + bold "com"): spans next
         // to each other with the same link are one text. Two links apart stay two texts.
@@ -152,14 +227,24 @@ fn link_signs(body: &MessageBody) -> Vec<ScamSign> {
             pairs.push((url, image.alt.clone()));
         }
         for (url, text) in pairs {
+            let trimmed = text.trim();
             if !links.contains_key(url) {
+                if trimmed.is_empty()
+                    && let Ok(parsed) = url::Url::parse(url.trim())
+                    && parsed.username().is_empty()
+                    && parsed.password().is_none()
+                    && let Some(host) = parsed.host_str()
+                    && !empty_text_hosts.insert(host.to_ascii_lowercase())
+                {
+                    continue;
+                }
                 if order.len() >= MAX_LINKS {
                     continue;
                 }
                 order.push(url);
             }
             let texts = links.entry(url).or_default();
-            if !text.trim().is_empty() && !texts.contains(&text) {
+            if !trimmed.is_empty() && !texts.contains(&text) {
                 texts.push(text);
             }
         }

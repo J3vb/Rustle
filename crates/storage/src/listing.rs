@@ -85,8 +85,12 @@ impl Default for ListOrder {
 impl ListOrder {
     fn sql(&self) -> String {
         let dir = if self.ascending { "ASC" } else { "DESC" };
+        if self.by == SortBy::Date {
+            // Avoid redundant `date DESC, date DESC` so SQLite uses `messages_folder_date_uid_id` directly.
+            return format!("date {dir}, uid DESC, id DESC");
+        }
         let column = match self.by {
-            SortBy::Date => "date".to_string(),
+            SortBy::Date => unreachable!(),
             SortBy::From => FROM_NAME.to_string(),
             SortBy::Subject => "lower(subject)".to_string(),
             SortBy::Size => "size".to_string(),
@@ -129,7 +133,10 @@ fn folder_where(folder: FolderId, filter: &QuickFilter, args: &mut Vec<Value>) -
         sql.push_str(" AND has_attachments = 1");
     }
     if filter.contacts {
-        sql.push_str(" AND lower(from_email) IN (SELECT lower(email) FROM contact_emails)");
+        sql.push_str(
+            " AND (lower(from_email) IN (SELECT lower(email) FROM contact_emails) \
+              OR lower(from_email) IN (SELECT lower(email) FROM own_contact_emails))",
+        );
     }
     for word in filter.text.split_whitespace().take(8) {
         sql.push_str(
@@ -470,5 +477,26 @@ mod tests {
                 assert_eq!(subjects(&store, folder, SortBy::Who, false), ["one", "four", "three", "two"], "{broken:?}");
             }
         }
+    }
+
+    #[test]
+    fn contacts_filter_includes_local_own_contacts_and_default_sort_uses_index() {
+        let (store, folder) = folder_with_mail();
+        store.save_own_contact(None, "Bert Local", &["bert@example.be".into()], 100).unwrap();
+        let got = subjects(&store, folder, &QuickFilter { contacts: true, ..Default::default() }, ListOrder::default());
+        assert_eq!(got, ["beta_test results"]);
+
+        let conn = store.conn();
+        let mut stmt = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT id FROM messages WHERE folder_id = ?1 ORDER BY {} LIMIT 50",
+                ListOrder::default().sql()
+            ))
+            .unwrap();
+        let plans: Vec<String> =
+            stmt.query_map([folder.0], |r| r.get(3)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        let joined = plans.join("\n");
+        assert!(joined.contains("messages_folder_date_uid_id"), "{joined}");
+        assert!(!joined.contains("TEMP B-TREE"), "{joined}");
     }
 }

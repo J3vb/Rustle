@@ -421,25 +421,51 @@ async fn sync_calendars_round(
                 home
             }
             // Gmail and Outlook always have a calendar: a refusal means the sign-in lacks calendar access.
-            Err(e) if e.is_auth() && oauth => return Err(e),
-            // The user named this server: say what went wrong, and look again next round.
-            Err(e) if manual.is_some() => return Err(e),
+            Err(e) if e.is_auth() && oauth => {
+                credentials.invalidate(account.id);
+                return Err(e);
+            }
+            // The user named this server (or OAuth provider always has calendars): report errors, never cache missing for 7 days.
+            Err(e) if manual.is_some() => {
+                if e.is_auth() {
+                    credentials.invalidate(account.id);
+                }
+                return Err(e);
+            }
+            Err(e) if oauth => return Err(e),
             Ok(None) if manual.is_some() => {
                 return Err(EngineError::Server("no calendars found at the calendar address you typed".into()));
             }
-            other => {
-                if let Err(e) = &other {
-                    debug!(error = %e, "no calendar server");
-                } else {
-                    debug!("no calendar server");
-                }
+            Ok(None) if !takes_calendar_address(account) => {
+                debug!("calendar server discovery returned none; will retry");
+                return Ok(Round::Done(None));
+            }
+            Ok(None) => {
+                debug!("no calendar server");
                 store.set_dav_endpoint(account.id, CALDAV, None, now)?;
+                return Ok(Round::Done(None));
+            }
+            Err(e) if e.is_auth() => {
+                debug!(error = %e, "no calendar server");
+                store.set_dav_endpoint(account.id, CALDAV, None, now)?;
+                return Ok(Round::Done(None));
+            }
+            Err(e) => {
+                debug!(error = %e, "calendar server discovery failed temporarily; will retry");
                 return Ok(Round::Done(None));
             }
         },
     };
 
-    let remote = dav.list_calendars(&home).await?;
+    let remote = match dav.list_calendars(&home).await {
+        Ok(r) => r,
+        Err(e) => {
+            if e.is_auth() {
+                credentials.invalidate(account.id);
+            }
+            return Err(e);
+        }
+    };
     if address_changed()? {
         return Ok(Round::AddressChanged);
     }
@@ -456,7 +482,10 @@ async fn sync_calendars_round(
                 report.removed += removed;
             }
             // The login is the same for every calendar: stop and ask to sign in again.
-            Err(e) if e.is_auth() => return Err(e),
+            Err(e) if e.is_auth() => {
+                credentials.invalidate(account.id);
+                return Err(e);
+            }
             // One broken calendar must not stop the others; it is tried again next round.
             Err(e) => {
                 report.failed += 1;
@@ -492,7 +521,8 @@ async fn sync_one_calendar(
     let listed = dav.list_events(&cal.url).await?;
     let changed: Vec<String> =
         listed.iter().filter(|o| local.get(&o.url) != Some(&o.etag)).map(|o| o.url.clone()).collect();
-    let gone: Vec<String> = local.keys().filter(|url| !listed.iter().any(|o| &o.url == *url)).cloned().collect();
+    let listed_urls: std::collections::HashSet<&str> = listed.iter().map(|o| o.url.as_str()).collect();
+    let gone: Vec<String> = local.keys().filter(|url| !listed_urls.contains(url.as_str())).cloned().collect();
     let mut fetched = 0;
     if !changed.is_empty() {
         for obj in dav.fetch_events(&cal.url, &changed).await? {
@@ -506,8 +536,13 @@ async fn sync_one_calendar(
         }
     }
     let removed = store.delete_calendar_objects(id, &gone)?;
-    store.set_calendar_ctag(id, cal.ctag.as_deref())?;
-    debug!(fetched = changed.len(), removed = gone.len(), "calendar synced");
+    // Only advance ctag when every requested event actually came back with content.
+    if fetched == changed.len() {
+        store.set_calendar_ctag(id, cal.ctag.as_deref())?;
+    } else {
+        store.set_calendar_ctag(id, None)?;
+    }
+    debug!(fetched, wanted = changed.len(), removed = gone.len(), "calendar synced");
     Ok((fetched, removed))
 }
 
@@ -564,7 +599,15 @@ pub async fn save_event(
 ) -> Result<AccountId, EngineError> {
     let (cal, dav) = open_calendar(store, backend, credentials, draft.calendar).await?;
     let existing = draft.url.as_deref().map(|u| stored(store, cal.id, u)).transpose()?;
-    let saved = dav.save_event(&cal.url, existing.as_ref(), &draft.fields, draft.change_times).await?;
+    let saved = match dav.save_event(&cal.url, existing.as_ref(), &draft.fields, draft.change_times).await {
+        Ok(s) => s,
+        Err(e) => {
+            if e.is_auth() {
+                credentials.invalidate(cal.account_id);
+            }
+            return Err(e);
+        }
+    };
     if let Some(ics) = &saved.ics {
         store.upsert_calendar_object(cal.id, &saved.url, &saved.etag, ics)?;
     }
@@ -618,7 +661,13 @@ pub async fn write_invite_answer(
         debug!("answer to one day of a repeating meeting; calendar left alone");
         return Ok(AnswerWritten::Skipped);
     }
-    let me = vec![acc.config.email.trim().to_lowercase()];
+    let mut me = vec![acc.config.email.trim().to_lowercase()];
+    for alias in store.aliases(account)? {
+        let addr = alias.email.trim().to_lowercase();
+        if !addr.is_empty() && !me.contains(&addr) {
+            me.push(addr);
+        }
+    }
     let Some(organizer) = inv.event.organizer.as_ref().map(|o| o.email.trim().to_lowercase()) else {
         debug!("invitation without an organizer; calendar left alone");
         return Ok(AnswerWritten::Skipped);
@@ -645,7 +694,15 @@ pub async fn write_invite_answer(
             return Ok(AnswerWritten::Skipped);
         };
         let (cal, dav) = open_calendar(store, backend, credentials, calendar).await?;
-        let saved = dav.put_ics(&url, &changed, Some(&etag)).await?;
+        let saved = match dav.put_ics(&url, &changed, Some(&etag)).await {
+            Ok(s) => s,
+            Err(e) => {
+                if e.is_auth() {
+                    credentials.invalidate(cal.account_id);
+                }
+                return Err(e);
+            }
+        };
         store.upsert_calendar_object(cal.id, &saved.url, &saved.etag, &changed)?;
         store.set_calendar_ctag(cal.id, None)?;
         info!("answer written into the calendar");
@@ -664,7 +721,15 @@ pub async fn write_invite_answer(
         return Ok(AnswerWritten::Skipped);
     };
     let (cal, dav) = open_calendar(store, backend, credentials, first.id).await?;
-    let saved = dav.put_ics(&event_url(&cal.url, &uid), &ics, None).await?;
+    let saved = match dav.put_ics(&event_url(&cal.url, &uid), &ics, None).await {
+        Ok(s) => s,
+        Err(e) => {
+            if e.is_auth() {
+                credentials.invalidate(cal.account_id);
+            }
+            return Err(e);
+        }
+    };
     store.upsert_calendar_object(cal.id, &saved.url, &saved.etag, &ics)?;
     store.set_calendar_ctag(cal.id, None)?;
     info!("meeting added to the calendar");
@@ -682,7 +747,12 @@ pub async fn delete_event(
 ) -> Result<AccountId, EngineError> {
     let (cal, dav) = open_calendar(store, backend, credentials, calendar).await?;
     let etag = store.calendar_object(cal.id, url)?.map(|(etag, _)| etag).unwrap_or_default();
-    dav.remove_event(url, &etag).await?;
+    if let Err(e) = dav.remove_event(url, &etag).await {
+        if e.is_auth() {
+            credentials.invalidate(cal.account_id);
+        }
+        return Err(e);
+    }
     store.delete_calendar_objects(cal.id, &[url.to_string()])?;
     store.set_calendar_ctag(cal.id, None)?;
     info!("event deleted");

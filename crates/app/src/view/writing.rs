@@ -26,6 +26,7 @@ impl MailView {
         self.refresh_drafts(cx);
         self.show_drafts = !self.show_drafts && !self.drafts.is_empty();
         self.show_outbox = false;
+        self.show_snoozed = false;
         self.show_screen(Screen::Mail, cx);
     }
 
@@ -44,6 +45,7 @@ impl MailView {
         let view = cx.new(|cx| ComposeView::resume(&draft, senders, cx).with_store(store));
         self.show_drafts = false;
         self.show_outbox = false;
+        self.show_snoozed = false;
         self.show_compose(view, cx);
     }
 

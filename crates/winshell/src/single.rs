@@ -45,25 +45,26 @@ pub fn release() {
 #[cfg(windows)]
 #[expect(unsafe_code, reason = "mutex and event calls into Win32; each block says why it is safe")]
 mod windows_impl {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0, WIN32_ERROR,
     };
-    use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForSingleObject};
+    use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForMultipleObjects};
     use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
-    use windows::core::HSTRING;
+    use windows::core::{HSTRING, PCWSTR};
 
     use super::Claim;
 
     const ERROR_ACCESS_DENIED_CODE: u32 = 5;
+    const ERROR_INVALID_HANDLE_CODE: u32 = 6;
 
-    static HELD_MUTEXES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-
-    /// A handle closed when dropped; safe to move across threads (only used to wait/signal/close).
+    /// A handle closed when dropped; safe to move/share across threads (kernel handle only waited/signaled/closed).
     struct Handle(HANDLE);
-    // SAFETY: a Win32 mutex/event handle may be used from any thread; it is only waited on or closed.
+    // SAFETY: Win32 mutex/event handles are thread-safe kernel objects; Handle closes only on final Drop.
     unsafe impl Send for Handle {}
+    // SAFETY: Win32 event/mutex handles may be waited on or signaled concurrently; closed only on final Drop.
+    unsafe impl Sync for Handle {}
 
     impl Drop for Handle {
         fn drop(&mut self) {
@@ -76,41 +77,48 @@ mod windows_impl {
         }
     }
 
+    struct HeldInstance {
+        _mutex: Handle,
+        stop_event: Option<Arc<Handle>>,
+        waiter: Option<std::thread::JoinHandle<()>>,
+    }
+
+    static HELD_INSTANCES: Mutex<Vec<HeldInstance>> = Mutex::new(Vec::new());
+
+    fn is_taken_error(err: &windows::core::Error) -> bool {
+        err.code() == WIN32_ERROR(ERROR_ACCESS_DENIED_CODE).to_hresult()
+            || err.code() == WIN32_ERROR(ERROR_INVALID_HANDLE_CODE).to_hresult()
+    }
+
     pub fn release() {
-        let handles: Vec<usize> = HELD_MUTEXES.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
-        for raw in handles {
-            // SAFETY: each stored raw value came from an owned open mutex handle.
-            unsafe {
-                let _ = CloseHandle(HANDLE(raw as *mut _));
+        let held: Vec<HeldInstance> = HELD_INSTANCES.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
+        for mut instance in held {
+            if let Some(stop) = instance.stop_event.as_ref() {
+                // SAFETY: `stop.0` is an open Win32 manual-reset event owned by `Arc<Handle>`.
+                unsafe {
+                    let _ = SetEvent(stop.0);
+                }
             }
+            if let Some(waiter) = instance.waiter.take() {
+                let _ = waiter.join();
+            }
+            // Dropping `instance` closes `_mutex` only after the waiter thread has stopped.
+            drop(instance);
         }
     }
 
     pub fn claim(name: &str, wake: bool) -> Claim {
         let mutex_name = HSTRING::from(format!("Local\\{name}.Instance"));
         let event_name = HSTRING::from(format!("Local\\{name}.Show"));
-        // The event comes first (made, or opened when it is there), so a second start that
-        // comes in just after the first one can always reach it.
-        // SAFETY: no security attributes, and the name is a valid HSTRING that outlives the call.
-        let event = match unsafe { CreateEventW(None, false, false, &event_name) } {
-            Ok(e) => Handle(e),
-            Err(e) if e.code() == WIN32_ERROR(ERROR_ACCESS_DENIED_CODE).to_hresult() => {
-                tracing::warn!(error = %e, "single-copy event access denied; treating as second copy");
-                return Claim::Second;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "a second start can't bring this window back");
-                return super::claim_unguarded();
-            }
-        };
-        // SAFETY: as above: no security attributes, and a valid name.
+        // Acquire the mutex first so an event failure never lets two copies share the database.
+        // SAFETY: no security attributes, and `mutex_name` is a valid HSTRING that outlives the call.
         let mutex = unsafe { CreateMutexW(None, false, &mutex_name) };
         // SAFETY: only reads this thread's last error, right after CreateMutexW set it.
         let taken = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         let mutex = match mutex {
             Ok(m) => Handle(m),
-            Err(e) if e.code() == WIN32_ERROR(ERROR_ACCESS_DENIED_CODE).to_hresult() => {
-                tracing::warn!(error = %e, "single-copy mutex access denied; treating as second copy");
+            Err(e) if is_taken_error(&e) => {
+                tracing::warn!(error = %e, "single-copy mutex unavailable; treating as second copy");
                 return Claim::Second;
             }
             Err(e) => {
@@ -120,32 +128,64 @@ mod windows_impl {
         };
         if taken {
             if wake {
-                wake_first(event.0);
+                // SAFETY: `event_name` is a valid HSTRING; opens the running copy's wake event.
+                match unsafe { CreateEventW(None, false, false, &event_name) } {
+                    Ok(e) => {
+                        let event = Handle(e);
+                        wake_first(event.0);
+                    }
+                    Err(e) => tracing::warn!(error = %e, "could not open wake event for running Rustle"),
+                }
             }
             return Claim::Second;
         }
-        // Keep the mutex handle alive for the session; `release()` closes it before restart.
-        let raw = mutex.0.0 as usize;
-        std::mem::forget(mutex);
-        HELD_MUTEXES.lock().unwrap_or_else(|e| e.into_inner()).push(raw);
-        let (tx, asks) = async_channel::unbounded();
-        let spawned = std::thread::Builder::new().name("single-copy".into()).spawn(move || {
-            let event = event;
-            loop {
-                // SAFETY: the event handle stays open for as long as this copy runs.
-                if unsafe { WaitForSingleObject(event.0, INFINITE) } != WAIT_OBJECT_0 {
-                    tracing::warn!("stopped waiting for a second start");
-                    return;
-                }
-                tracing::info!("Rustle was started again: showing this copy");
-                if tx.send_blocking(()).is_err() {
-                    return;
+
+        // We own the single-instance mutex; now set up the wake event and stoppable waiter thread.
+        // SAFETY: `event_name` is a valid HSTRING; anonymous stop event uses a null name.
+        let wake_event = unsafe { CreateEventW(None, false, false, &event_name) }.map(Handle);
+        // SAFETY: plain anonymous manual-reset event with no security attributes.
+        let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map(|h| Arc::new(Handle(h)));
+        let (tx, asks) = async_channel::bounded(1);
+
+        let (stop_slot, waiter) = match (wake_event, stop_event) {
+            (Ok(wake_event), Ok(stop_event)) => {
+                let stop_for_thread = Arc::clone(&stop_event);
+                let spawned = std::thread::Builder::new().name("single-copy".into()).spawn(move || {
+                    let wake_event = wake_event;
+                    let handles = [wake_event.0, stop_for_thread.0];
+                    loop {
+                        // SAFETY: both handles stay open for the entire lifetime of this thread.
+                        let res = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                        if res == WAIT_OBJECT_0 {
+                            tracing::info!("Rustle was started again: showing this copy");
+                            match tx.try_send(()) {
+                                Ok(()) | Err(async_channel::TrySendError::Full(())) => {}
+                                Err(async_channel::TrySendError::Closed(())) => return,
+                            }
+                        } else {
+                            return;
+                        }
+                    }
+                });
+                match spawned {
+                    Ok(handle) => (Some(stop_event), Some(handle)),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "a second start can't bring this window back");
+                        (None, None)
+                    }
                 }
             }
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::warn!(error = %e, "a second start can't bring this window back");
+                (None, None)
+            }
+        };
+
+        HELD_INSTANCES.lock().unwrap_or_else(|e| e.into_inner()).push(HeldInstance {
+            _mutex: mutex,
+            stop_event: stop_slot,
+            waiter,
         });
-        if let Err(e) = spawned {
-            tracing::warn!(error = %e, "a second start can't bring this window back");
-        }
         Claim::First { asks }
     }
 
@@ -164,7 +204,7 @@ mod windows_impl {
 
 #[cfg(windows)]
 fn claim_unguarded() -> Claim {
-    let (tx, asks) = async_channel::unbounded();
+    let (tx, asks) = async_channel::bounded(1);
     std::mem::forget(tx);
     Claim::First { asks }
 }
@@ -188,6 +228,9 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(woke.join().unwrap().is_ok());
+        release();
+        assert!(matches!(claim_named(&name, false), Claim::First { .. }), "release frees the mutex and waiter");
+        release();
     }
 
     #[cfg(not(windows))]

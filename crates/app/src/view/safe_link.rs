@@ -55,11 +55,9 @@ impl MailView {
                 }
             }
         }
-        if let Some((_, page)) = self.state.original_page() {
-            for text in rustle_protocol::original::link_texts(page, url) {
-                if !texts.contains(&text) {
-                    texts.push(text);
-                }
+        for text in self.state.original_link_texts(url) {
+            if !texts.contains(text) {
+                texts.push(text.clone());
             }
         }
         texts

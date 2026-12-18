@@ -41,18 +41,29 @@ fn domain_char(c: char) -> bool {
 }
 
 /// Hide who a mail address belongs to: `jan.peeters@example.com` becomes `j***@example.com`.
-/// The first letter and the domain stay, so two accounts can still be told apart in a log.
-/// Text without an address comes back as it was, without a copy.
+/// Also masks `%40` URL-encoded addresses. Text without an address comes back without a copy.
 pub fn mask_addresses(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.contains('@') {
+    let masked = mask_with_sep(text, "@");
+    if masked.contains("%40") {
+        match mask_with_sep(&masked, "%40") {
+            std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(s),
+            std::borrow::Cow::Borrowed(_) => masked,
+        }
+    } else {
+        masked
+    }
+}
+
+fn mask_with_sep<'a>(text: &'a str, sep: &str) -> std::borrow::Cow<'a, str> {
+    if !text.contains(sep) {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     let mut changed = false;
     let mut rest = text;
-    while let Some(at) = rest.find('@') {
+    while let Some(at) = rest.find(sep) {
         let before = &rest[..at];
-        let after = &rest[at + 1..];
+        let after = &rest[at + sep.len()..];
         let local_start = before.char_indices().rev().take_while(|(_, c)| local_char(*c)).last().map(|(i, _)| i);
         let domain_len: usize = after.chars().take_while(|c| domain_char(*c)).map(char::len_utf8).sum();
         let domain = after[..domain_len].trim_end_matches(['.', '-']);
@@ -60,14 +71,15 @@ pub fn mask_addresses(text: &str) -> std::borrow::Cow<'_, str> {
             Some(start) if domain.contains('.') && !domain.starts_with('.') => {
                 out.push_str(&before[..start]);
                 out.extend(before[start..].chars().next());
-                out.push_str("***@");
+                out.push_str("***");
+                out.push_str(sep);
                 out.push_str(domain);
                 rest = &after[domain.len()..];
                 changed = true;
             }
             _ => {
                 out.push_str(before);
-                out.push('@');
+                out.push_str(sep);
                 rest = after;
             }
         }
@@ -139,12 +151,15 @@ impl LogBuffer {
     }
 
     pub fn push(&self, mut entry: LogEntry) {
+        entry.seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.capacity == 0 {
+            return;
+        }
         for text in [&mut entry.spans, &mut entry.message, &mut entry.fields] {
             if let std::borrow::Cow::Owned(masked) = mask_addresses(text) {
                 *text = masked;
             }
         }
-        entry.seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() == self.capacity {
             q.pop_front();
@@ -383,7 +398,7 @@ pub fn init(opts: TelemetryOptions) -> Telemetry {
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        log_dir = ?opts.log_dir,
+        log_dir = opts.log_dir.as_ref().map(|d| tracing::field::display(d.display())),
         "telemetry started"
     );
 

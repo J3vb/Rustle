@@ -33,6 +33,9 @@ impl MailView {
                     return;
                 }
             };
+            if this.update(cx, |view, cx| view.store_if_unlocked(cx).is_none()).unwrap_or(true) {
+                return;
+            }
             let result = crate::scan::on_own_thread(move || {
                 let _span = span.entered();
                 let summary = rustle_telemetry::bundle::write(&parts, &path).map_err(|e| e.to_string())?;

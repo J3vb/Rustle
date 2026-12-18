@@ -165,8 +165,7 @@ mod windows_impl {
     use super::MAX_SUGGESTIONS;
 
     fn factory() -> Option<ISpellCheckerFactory> {
-        crate::com::ensure();
-        // SAFETY: makes a fresh COM object; this thread has COM (`com::ensure`).
+        // SAFETY: makes a fresh COM object; the worker's thread already joined MTA COM.
         match unsafe { CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER) } {
             Ok(f) => Some(f),
             Err(e) => {
@@ -180,7 +179,11 @@ mod windows_impl {
         let mut buf = [0u16; 85];
         // SAFETY: `buf` is a stack buffer of LOCALE_NAME_MAX_LENGTH (85) and Windows is told its size.
         let n = unsafe { GetUserDefaultLocaleName(&mut buf) };
-        if n <= 1 { "en-US".into() } else { String::from_utf16_lossy(&buf[..n as usize - 1]) }
+        if n <= 1 {
+            return "en-US".into();
+        }
+        let len = (n as usize).min(buf.len());
+        String::from_utf16_lossy(&buf[..len - 1])
     }
 
     /// Read a string Windows made and free it.
@@ -215,7 +218,7 @@ mod windows_impl {
     pub fn checker(language: &str) -> Option<(ISpellChecker, String)> {
         let factory = factory()?;
         let language = if language.is_empty() { windows_language() } else { language.to_string() };
-        let tag = HSTRING::from(language.as_str());
+        let tag = HSTRING::from(language.replace('\0', ""));
         // SAFETY: `tag` is a valid wide string for the call.
         if !unsafe { factory.IsSupported(&tag) }.is_ok_and(|b| b.as_bool()) {
             tracing::info!(%language, "Windows has no spell checker for this language");
@@ -232,8 +235,10 @@ mod windows_impl {
     }
 
     pub fn check(checker: &ISpellChecker, text: &str) -> Vec<(u32, u32)> {
+        // Replace embedded NULs 1:1 with spaces so UTF-16 offsets stay aligned with `text`.
+        let clean = if text.contains('\0') { std::borrow::Cow::Owned(text.replace('\0', " ")) } else { text.into() };
         // SAFETY: the text is a valid wide string for the call; COM keeps what it needs.
-        let Ok(errors) = (unsafe { checker.Check(&HSTRING::from(text)) }) else { return Vec::new() };
+        let Ok(errors) = (unsafe { checker.Check(&HSTRING::from(clean.as_ref())) }) else { return Vec::new() };
         let mut out = Vec::new();
         loop {
             let mut error: Option<ISpellingError> = None;
@@ -251,16 +256,18 @@ mod windows_impl {
     }
 
     pub fn suggest(checker: &ISpellChecker, word: &str) -> Vec<String> {
+        let clean = word.replace('\0', "");
         // SAFETY: the word is a valid wide string for the call.
-        match unsafe { checker.Suggest(&HSTRING::from(word)) } {
+        match unsafe { checker.Suggest(&HSTRING::from(clean)) } {
             Ok(list) => strings(list, MAX_SUGGESTIONS),
             Err(_) => Vec::new(),
         }
     }
 
     pub fn add(checker: &ISpellChecker, word: &str) {
+        let clean = word.replace('\0', "");
         // SAFETY: the word is a valid wide string for the call.
-        if let Err(e) = unsafe { checker.Add(&HSTRING::from(word)) } {
+        if let Err(e) = unsafe { checker.Add(&HSTRING::from(clean)) } {
             tracing::warn!(error = %e, "could not add a word to the dictionary");
         }
     }

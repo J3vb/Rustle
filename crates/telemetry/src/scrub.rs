@@ -12,8 +12,21 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// Field names whose value is always blanked: anything that might be a secret.
-const SECRET_WORDS: &[&str] =
-    &["password", "passwd", "secret", "token", "authorization", "bearer", "cookie", "credential", "apikey", "api_key"];
+const SECRET_WORDS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "authorization",
+    "bearer",
+    "cookie",
+    "credential",
+    "apikey",
+    "api_key",
+    "api-key",
+    "code_verifier",
+    "client_assertion",
+];
 
 /// Field names whose value is mail or calendar text. A number (an id) stays.
 const CONTENT_KEYS: &[&str] = &[
@@ -110,8 +123,10 @@ impl Scrubber {
     pub fn scrub(&mut self, text: &str) -> String {
         let text = self.values(text);
         let text = self.addresses(&text);
-        let text = self.user_paths(&text);
+        // Blank known user/computer names before generic path matching so multi-word
+        // Windows profile names are redacted whole before path heuristics split on spaces.
         let text = self.names(&text);
+        let text = self.user_paths(&text);
         let text = self.ips(&text);
         self.servers(&text)
     }
@@ -152,26 +167,31 @@ impl Scrubber {
             rest = tail;
         }
         out.push_str(rest);
-        let out = blank_after_word(&out, "Bearer ", &mut self.blanked.secrets);
-        let out = blank_after_word(&out, "Basic ", &mut self.blanked.secrets);
+        let out = blank_after_word_ci(&out, "bearer ", &mut self.blanked.secrets);
+        let out = blank_after_word_ci(&out, "basic ", &mut self.blanked.secrets);
         blank_query_secrets(&out, &mut self.blanked.secrets)
     }
 
     fn addresses(&mut self, text: &str) -> String {
-        if !text.contains('@') {
+        let text = self.addresses_with_sep(text, "@");
+        if text.contains("%40") { self.addresses_with_sep(&text, "%40") } else { text }
+    }
+
+    fn addresses_with_sep(&mut self, text: &str, sep: &str) -> String {
+        if !text.contains(sep) {
             return text.to_string();
         }
         let mut out = String::with_capacity(text.len());
         let mut rest = text;
-        while let Some(at) = rest.find('@') {
-            let (before, after) = (&rest[..at], &rest[at + 1..]);
+        while let Some(at) = rest.find(sep) {
+            let (before, after) = (&rest[..at], &rest[at + sep.len()..]);
             let local_len: usize = before.chars().rev().take_while(|c| local_char(*c)).map(char::len_utf8).sum();
             let domain_len: usize = after.chars().take_while(|c| host_char(*c)).map(char::len_utf8).sum();
             let domain = after[..domain_len].trim_end_matches(['.', '-']);
             let local = &before[before.len() - local_len..];
             if local.is_empty() || !domain.contains('.') || domain.starts_with('.') {
                 out.push_str(before);
-                out.push('@');
+                out.push_str(sep);
                 rest = after;
                 continue;
             }
@@ -180,7 +200,7 @@ impl Scrubber {
             let next = self.addresses.len() + 1;
             let n = *self.addresses.entry(whole).or_insert(next);
             self.blanked.addresses += 1;
-            out.push_str(&format!("[address {n}]@"));
+            out.push_str(&format!("[address {n}]{sep}"));
             let shown = self.server(domain);
             out.push_str(&shown);
             rest = &after[domain.len()..];
@@ -189,24 +209,31 @@ impl Scrubber {
         out
     }
 
-    /// `C:\Users\jeroen\...`, also with the doubled `\\` of a JSON log line, and `/home/jeroen/`.
+    /// `C:\Users\jeroen\...`, also with doubled/quadrupled `\\` in JSON logs, and `/home/jeroen/`.
     fn user_paths(&mut self, text: &str) -> String {
-        let mut out = text.to_string();
-        for marker in ["\\\\Users\\\\", "\\Users\\", "/Users/", "/home/"] {
-            let mut done = String::with_capacity(out.len());
-            let mut rest = out.as_str();
-            while let Some(at) = rest.find(marker) {
-                let start = at + marker.len();
-                done.push_str(&rest[..start]);
-                let name_len = rest[start..].find(['\\', '/', '"', '\'', ' ', '\n']).unwrap_or(rest.len() - start);
+        let bytes = text.as_bytes();
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if let Some(after_prefix) = match_user_dir_prefix(text, i) {
+                out.push_str(&text[i..after_prefix]);
+                let rest = &text[after_prefix..];
+                if rest.starts_with("[user]") {
+                    out.push_str("[user]");
+                    i = after_prefix + "[user]".len();
+                    continue;
+                }
+                let name_len = profile_segment_len(rest);
                 if name_len > 0 {
-                    done.push_str("[user]");
+                    out.push_str("[user]");
                     self.blanked.user_names += 1;
                 }
-                rest = &rest[start + name_len..];
+                i = after_prefix + name_len;
+                continue;
             }
-            done.push_str(rest);
-            out = done;
+            let Some(ch) = text[i..].chars().next() else { break };
+            out.push(ch);
+            i += ch.len_utf8();
         }
         out
     }
@@ -214,11 +241,24 @@ impl Scrubber {
     fn names(&mut self, text: &str) -> String {
         let mut out = text.to_string();
         for name in &self.names {
-            let lower = out.to_lowercase();
             let wanted = name.to_lowercase();
-            // Lower case can change the length of some letters: then leave this text alone.
-            if lower.len() != out.len() {
+            if wanted.is_empty() {
                 continue;
+            }
+            // Map every byte of the case-folded string back to its original character's
+            // byte span in `out`, so length-changing folds (e.g. `İ` -> `i\u{307}`) never
+            // abort redaction or slice mid-codepoint.
+            let mut lower = String::with_capacity(out.len());
+            let mut bounds: Vec<(usize, usize)> = Vec::with_capacity(out.len());
+            for (orig_start, ch) in out.char_indices() {
+                let orig_end = orig_start + ch.len_utf8();
+                for lc in ch.to_lowercase() {
+                    let before = lower.len();
+                    lower.push(lc);
+                    for _ in before..lower.len() {
+                        bounds.push((orig_start, orig_end));
+                    }
+                }
             }
             let mut done = String::with_capacity(out.len());
             let mut from = 0;
@@ -226,13 +266,20 @@ impl Scrubber {
             while let Some(found) = lower[search..].find(&wanted) {
                 let at = search + found;
                 let end = at + wanted.len();
-                let whole_word = !lower[..at].chars().next_back().is_some_and(word_char)
+                let clean_edges = (at == 0 || bounds[at - 1].0 != bounds[at].0)
+                    && (end == bounds.len() || bounds[end - 1].0 != bounds[end].0);
+                let whole_word = clean_edges
+                    && !lower[..at].chars().next_back().is_some_and(word_char)
                     && !lower[end..].chars().next().is_some_and(word_char);
                 if whole_word {
-                    done.push_str(&out[from..at]);
-                    done.push_str("[user]");
-                    self.blanked.user_names += 1;
-                    from = end;
+                    let orig_at = bounds[at].0;
+                    let orig_end = bounds[end - 1].1;
+                    if orig_at >= from {
+                        done.push_str(&out[from..orig_at]);
+                        done.push_str("[user]");
+                        self.blanked.user_names += 1;
+                        from = orig_end;
+                    }
                 }
                 search = end;
             }
@@ -243,20 +290,71 @@ impl Scrubber {
     }
 
     fn ips(&mut self, text: &str) -> String {
-        replace_runs(
-            text,
-            |c| c.is_ascii_hexdigit() || c == ':' || c == '.',
-            |run| {
-                let ip = ip_in(run.trim_end_matches(['.', ':']))?;
-                if ip.starts_with("127.") || ip == "::1" || ip == "::" {
-                    return None;
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.char_indices().peekable();
+        let mut prev: Option<char> = None;
+        while let Some((start, c)) = chars.next() {
+            let fits = |ch: char| ch.is_ascii_hexdigit() || ch == ':' || ch == '.';
+            if !fits(c) {
+                out.push(c);
+                prev = Some(c);
+                continue;
+            }
+            let mut end = start + c.len_utf8();
+            let mut last = c;
+            while let Some(&(i, next)) = chars.peek() {
+                if !fits(next) {
+                    break;
                 }
-                let next = self.ips.len() + 1;
-                let n = *self.ips.entry(ip.to_string()).or_insert(next);
-                self.blanked.ip_addresses += 1;
-                Some(format!("[ip {n}]{}", &run[ip.len()..]))
-            },
-        )
+                end = i + next.len_utf8();
+                last = next;
+                chars.next();
+            }
+            let run = &text[start..end];
+            let after = text[end..].chars().next();
+            let replaced = if !after.is_some_and(word_char) {
+                if !prev.is_some_and(word_char) {
+                    self.replace_ip_run(run)
+                } else if let Some(rest) = run.strip_prefix(':')
+                    && !rest.starts_with(':')
+                {
+                    // `host:81.82.83.84` starts with `:` right after a word char.
+                    self.replace_ipv4_run(rest).map(|s| format!(":{s}"))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            match replaced {
+                Some(new) => out.push_str(&new),
+                None => out.push_str(run),
+            }
+            prev = Some(last);
+        }
+        out
+    }
+
+    fn replace_ip_run(&mut self, run: &str) -> Option<String> {
+        let ip = ip_in(run.trim_end_matches(['.', ':']))?;
+        if ip.starts_with("127.") || ip == "::1" || ip == "::" {
+            return None;
+        }
+        let next = self.ips.len() + 1;
+        let n = *self.ips.entry(ip.to_string()).or_insert(next);
+        self.blanked.ip_addresses += 1;
+        Some(format!("[ip {n}]{}", &run[ip.len()..]))
+    }
+
+    fn replace_ipv4_run(&mut self, run: &str) -> Option<String> {
+        let ip = ip_in(run.trim_end_matches(['.', ':']))?;
+        if !ip.contains('.') || ip.starts_with("127.") {
+            return None;
+        }
+        let next = self.ips.len() + 1;
+        let n = *self.ips.entry(ip.to_string()).or_insert(next);
+        self.blanked.ip_addresses += 1;
+        Some(format!("[ip {n}]{}", &run[ip.len()..]))
     }
 
     fn servers(&mut self, text: &str) -> String {
@@ -281,6 +379,42 @@ impl Scrubber {
         self.blanked.servers += 1;
         format!("[server {n}]")
     }
+}
+
+/// Match `\\+Users\\+` (case-insensitive) or `/+Users/+` or `/+home/+` starting at `at`.
+fn match_user_dir_prefix(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let sep = *bytes.get(at)?;
+    if sep != b'\\' && sep != b'/' {
+        return None;
+    }
+    let mut i = at;
+    while bytes.get(i) == Some(&sep) {
+        i += 1;
+    }
+    let word = if text[i..].get(..5).is_some_and(|w| w.eq_ignore_ascii_case("users")) {
+        5
+    } else if sep == b'/' && text[i..].get(..4).is_some_and(|w| w.eq_ignore_ascii_case("home")) {
+        4
+    } else {
+        return None;
+    };
+    i += word;
+    let sep_start = i;
+    while bytes.get(i) == Some(&sep) {
+        i += 1;
+    }
+    (i > sep_start).then_some(i)
+}
+
+/// Length of the user name segment right after `Users\` or `/home/`.
+/// Allows spaces inside a Windows profile folder when another path separator follows shortly.
+fn profile_segment_len(rest: &str) -> usize {
+    let hard_stop = rest.find(['\\', '/', '"', '\'', '\n', '\r']).unwrap_or(rest.len());
+    if hard_stop > 0 && hard_stop <= 64 && matches!(rest.as_bytes().get(hard_stop), Some(b'\\' | b'/')) {
+        return hard_stop;
+    }
+    rest.find(['\\', '/', '"', '\'', ' ', '\n', '\r']).unwrap_or(rest.len())
 }
 
 fn word_char(c: char) -> bool {
@@ -310,10 +444,10 @@ fn looks_like_server(host: &str) -> bool {
         && !FILE_ENDINGS.contains(&last.to_ascii_lowercase().as_str())
 }
 
-/// The field name right before a `:` or `=`: `"subject"`, `subject`, `\"subject\"`.
+/// The field name right before a `:` or `=`: `"subject"`, `subject`, `\"subject\"`, `X-Api-Key`.
 fn key_before(before: &str) -> &str {
     let trimmed = before.trim_end_matches(['"', '\\']);
-    let len: usize = trimmed.chars().rev().take_while(|c| word_char(*c)).map(char::len_utf8).sum();
+    let len: usize = trimmed.chars().rev().take_while(|c| word_char(*c) || *c == '-').map(char::len_utf8).sum();
     &trimmed[trimmed.len() - len..]
 }
 
@@ -375,30 +509,40 @@ fn quotes_of(value: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// `Bearer abc.def` becomes `Bearer [removed]`.
-fn blank_after_word(text: &str, word: &str, count: &mut usize) -> String {
+/// `Bearer abc.def` or `bearer abc.def` becomes `Bearer [removed]`.
+fn blank_after_word_ci(text: &str, word_lower: &str, count: &mut usize) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(word) {
-        out.push_str(&rest[..at + word.len()]);
-        rest = &rest[at + word.len()..];
-        let end = rest.find([' ', '"', '\\', ',', '\n']).unwrap_or(rest.len());
-        if end > 0 && !rest.starts_with("[removed]") {
-            out.push_str("[removed]");
-            *count += 1;
-            rest = &rest[end..];
+    let mut i = 0;
+    let wlen = word_lower.len();
+    while i < text.len() {
+        let prev_is_word = text[..i].chars().next_back().is_some_and(word_char);
+        if !prev_is_word && text.get(i..i + wlen).is_some_and(|s| s.eq_ignore_ascii_case(word_lower)) {
+            out.push_str(&text[i..i + wlen]);
+            i += wlen;
+            let rest = &text[i..];
+            let end = rest.find([' ', '"', '\\', ',', '\n']).unwrap_or(rest.len());
+            if end > 0 && !rest.starts_with("[removed]") {
+                out.push_str("[removed]");
+                *count += 1;
+                i += end;
+            }
+            continue;
         }
+        let Some(ch) = text[i..].chars().next() else { break };
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    out.push_str(rest);
     out
 }
 
-/// Blank values of secret URL query parameters (`?code=...&state=...`).
+/// Blank values of secret URL query/fragment parameters (`?code=...&state=...`, `#access_token=...`).
 fn blank_query_secrets(text: &str, count: &mut usize) -> String {
     const PARAMS: &[&str] = &[
         "access_token=",
         "refresh_token=",
         "client_secret=",
+        "client_assertion=",
+        "code_verifier=",
         "id_token=",
         "signature=",
         "password=",
@@ -411,10 +555,21 @@ fn blank_query_secrets(text: &str, count: &mut usize) -> String {
     ];
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find(['?', '&']) {
-        out.push_str(&rest[..=at]);
-        rest = &rest[at + 1..];
-        let lower = rest.get(..20).map(str::to_ascii_lowercase).unwrap_or_else(|| rest.to_ascii_lowercase());
+    while !rest.is_empty() {
+        let next_delim = rest.find(['?', '&', '#']);
+        let next_u26 = rest.find("\\u0026");
+        let (at, delim_len) = match (next_delim, next_u26) {
+            (Some(a), Some(b)) if b < a => (b, 6),
+            (Some(a), _) => {
+                let len = if rest[a..].starts_with("&amp;") { 5 } else { 1 };
+                (a, len)
+            }
+            (None, Some(b)) => (b, 6),
+            (None, None) => break,
+        };
+        out.push_str(&rest[..at + delim_len]);
+        rest = &rest[at + delim_len..];
+        let lower = rest.get(..24).map(str::to_ascii_lowercase).unwrap_or_else(|| rest.to_ascii_lowercase());
         let Some(param) = PARAMS.iter().find(|p| lower.starts_with(**p)) else {
             continue;
         };
@@ -580,5 +735,30 @@ mod tests {
         {
             let _ = scrub(odd);
         }
+    }
+
+    #[test]
+    fn escaped_paths_spaced_profiles_unicode_casefold_and_extra_secret_forms_are_scrubbed() {
+        let mut s = Scrubber::new().with_names(["Jan Peeters".to_string(), "Jeroen".to_string()]);
+        assert_eq!(
+            s.scrub(r#"{"log_dir":"Some(\"C:\\\\Users\\\\Jeroen\\\\AppData\\\\Local\\\\Rustle\")"}"#),
+            r#"{"log_dir":"Some(\"C:\\\\Users\\\\[user]\\\\AppData\\\\Local\\\\Rustle\")"}"#
+        );
+        assert_eq!(
+            s.scrub(r"C:\Users\Jan Peeters\AppData\Local\Rustle\rustle.db"),
+            r"C:\Users\[user]\AppData\Local\Rustle\rustle.db"
+        );
+        assert_eq!(s.scrub(r"C:\users\Other Person\AppData\Local\Rustle"), r"C:\users\[user]\AppData\Local\Rustle");
+        // Length-changing case folds (`İ` -> 3 bytes, `Ω` -> 2 bytes) must not panic or skip redaction.
+        let out = s.scrub("İ Ω signed in as JEROEN");
+        assert!(out.contains("[user]") && !out.contains("JEROEN"), "{out}");
+        assert_eq!(s.scrub("header bearer abc.def and basic xyz"), "header bearer [removed] and basic [removed]");
+        assert_eq!(s.scrub("X-Api-Key: secret123 ok"), "X-Api-Key: [removed] ok");
+        assert_eq!(
+            s.scrub("https://a.example/?ok=1&amp;code=123\\u0026state=st#access_token=tok"),
+            "https://[server 1]/?ok=1&amp;code=[removed]\\u0026state=[removed]#access_token=[removed]"
+        );
+        assert_eq!(s.scrub("user=jan.peeters%40firma.be"), "user=[address 1]%40[server 2]");
+        assert_eq!(s.scrub("host:81.82.83.84:993"), "host:[ip 1]:993");
     }
 }

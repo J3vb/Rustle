@@ -30,6 +30,15 @@ pub struct ComposeWindow {
     base_px: f32,
 }
 
+impl ComposeWindow {
+    /// Save the draft held by this window when a lock closes it before tracking catches up.
+    pub(super) fn save_draft(&self, cx: &mut App) {
+        self.compose.update(cx, |c, cx| {
+            c.save_draft(cx);
+        });
+    }
+}
+
 impl Render for ComposeWindow {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let base = px(self.base_px);

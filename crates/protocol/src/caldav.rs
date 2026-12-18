@@ -48,6 +48,7 @@ pub struct DavClient {
     creds: Credentials,
     /// Hosts (and their subdomains) that may see the password or token.
     trusted: Vec<String>,
+    allows_loopback: bool,
 }
 
 /// Is `host` trusted? An entry is an exact host (`mail.example.org`), or
@@ -85,14 +86,30 @@ impl DavClient {
     /// Every other host, even one a redirect or reply points to, is asked
     /// without it.
     pub fn new(username: &str, creds: Credentials, trusted: Vec<String>) -> Result<Self, ProtocolError> {
-        let http = reqwest::Client::builder()
+        let allows_loopback = trusted.iter().any(|h| {
+            let h = h.trim().to_ascii_lowercase();
+            matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1")
+        });
+        let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent("Rustle")
-            .build()
-            .map_err(|e| ProtocolError::Http(e.to_string()))?;
-        Ok(Self { http, username: username.to_string(), creds, trusted })
+            .user_agent("Rustle");
+        if !allows_loopback {
+            builder = builder.dns_resolver(std::sync::Arc::new(crate::net::PublicOnly));
+        }
+        let http = builder.build().map_err(|e| ProtocolError::Http(e.to_string()))?;
+        Ok(Self { http, username: username.to_string(), creds, trusted, allows_loopback })
+    }
+
+    fn check_url(&self, url: &Url) -> Result<(), ProtocolError> {
+        if self.allows_loopback && is_loopback(url) && matches!(url.scheme(), "http" | "https") {
+            return Ok(());
+        }
+        if !crate::net::is_public_url(url, true) {
+            return Err(ProtocolError::Http("refusing to contact a non-public or insecure calendar address".into()));
+        }
+        Ok(())
     }
 
     /// Send a WebDAV request, following redirects by hand so the method and
@@ -100,6 +117,7 @@ impl DavClient {
     async fn request(&self, method: &str, url: &str, depth: u8, body: String) -> Result<(Url, String), ProtocolError> {
         let method = Method::from_bytes(method.as_bytes()).map_err(|e| ProtocolError::Http(e.to_string()))?;
         let mut url = Url::parse(url).map_err(|e| ProtocolError::Http(format!("bad address: {e}")))?;
+        self.check_url(&url)?;
         for _ in 0..=MAX_REDIRECTS {
             let mut req = self
                 .http
@@ -129,9 +147,7 @@ impl DavClient {
                 if next.scheme() != "https" && url.scheme() == "https" {
                     return Err(ProtocolError::Http("server redirected to an insecure address".into()));
                 }
-                if !is_loopback(&url) && (is_loopback(&next) || !crate::net::is_public_url(&next, false)) {
-                    return Err(ProtocolError::Http("server redirected to a local address".into()));
-                }
+                self.check_url(&next)?;
                 url = next;
                 continue;
             }
@@ -156,6 +172,7 @@ impl DavClient {
     #[instrument(skip_all)]
     pub async fn put_event(&self, url: &str, ics: &str, etag: Option<&str>) -> Result<Option<String>, ProtocolError> {
         let target = Url::parse(url).map_err(|e| ProtocolError::Http(format!("bad address: {e}")))?;
+        self.check_url(&target)?;
         let mut req = self
             .http
             .put(target.clone())
@@ -173,6 +190,7 @@ impl DavClient {
     #[instrument(skip_all)]
     pub async fn delete_event(&self, url: &str, etag: Option<&str>) -> Result<(), ProtocolError> {
         let target = Url::parse(url).map_err(|e| ProtocolError::Http(format!("bad address: {e}")))?;
+        self.check_url(&target)?;
         let mut req = self.http.delete(target.clone());
         if let Some(tag) = etag {
             req = req.header(header::IF_MATCH, tag);
@@ -216,7 +234,7 @@ impl DavClient {
 
     /// The login only goes to trusted hosts, and only over https (or to this computer).
     fn may_send_login(&self, url: &Url) -> bool {
-        let secure = url.scheme() == "https" || is_loopback(url);
+        let secure = url.scheme() == "https" || (self.allows_loopback && is_loopback(url));
         secure && url.host_str().is_some_and(|h| host_is_trusted(h, &self.trusted))
     }
 
@@ -552,5 +570,16 @@ END:VCARD</card:address-data></d:prop></d:propstat></d:response></d:multistatus>
     fn garbage_is_an_error_not_a_panic() {
         assert!(parse_multistatus("<not closed", &base()).is_err());
         assert_eq!(last_segment("https://x/cal/home/"), "home");
+    }
+
+    #[test]
+    fn non_public_urls_are_rejected_unless_loopback_is_explicitly_trusted() {
+        let dav = DavClient::new("me", Credentials::Password(String::new()), vec!["*.example.org".into()]).unwrap();
+        assert!(dav.check_url(&Url::parse("https://dav.example.org/cal/").unwrap()).is_ok());
+        assert!(dav.check_url(&Url::parse("http://127.0.0.1:8080/cal/").unwrap()).is_err());
+        assert!(dav.check_url(&Url::parse("http://169.254.169.254/latest/meta-data/").unwrap()).is_err());
+        assert!(dav.check_url(&Url::parse("http://dav.example.org/cal/").unwrap()).is_err());
+        let local = DavClient::new("me", Credentials::Password(String::new()), vec!["127.0.0.1".into()]).unwrap();
+        assert!(local.check_url(&Url::parse("http://127.0.0.1:5232/cal/").unwrap()).is_ok());
     }
 }

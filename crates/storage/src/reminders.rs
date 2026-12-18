@@ -10,10 +10,16 @@ use crate::{Result, Store};
 impl Store {
     /// Remember that these reminders are dealt with. `now` is Unix seconds.
     pub fn reminders_mark_done(&self, keys: &[String], now: i64) -> Result<()> {
-        let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
-        for key in keys {
-            tx.execute("INSERT OR REPLACE INTO reminders_done (key, done_at) VALUES (?1, ?2)", params![key, now])?;
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn)?;
+        {
+            let mut stmt = tx.prepare("INSERT OR REPLACE INTO reminders_done (key, done_at) VALUES (?1, ?2)")?;
+            for key in keys {
+                stmt.execute(params![key, now])?;
+            }
         }
         tx.commit()?;
         Ok(())

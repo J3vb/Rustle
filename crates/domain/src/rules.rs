@@ -66,8 +66,11 @@ pub struct Rule {
 
 impl Rule {
     pub fn matches(&self, mail: &MessageSummary) -> bool {
+        if !self.enabled {
+            return false;
+        }
         let wanted = self.contains.trim().to_lowercase();
-        if wanted.is_empty() || !self.enabled {
+        if wanted.is_empty() {
             return false;
         }
         let has = |text: &str| text.to_lowercase().contains(&wanted);
@@ -82,8 +85,34 @@ impl Rule {
 /// What the rules do with one mail, in order: the actions of every matching rule up to
 /// and including the first one that moves the mail away.
 pub fn actions_for(rules: &[Rule], mail: &MessageSummary) -> Vec<RuleAction> {
+    if !rules.iter().any(|r| r.enabled) {
+        return Vec::new();
+    }
+    let from_email = mail.from.as_ref().map(|a| a.email.to_lowercase());
+    let from_name = mail.from.as_ref().and_then(|a| a.name.as_deref()).map(str::to_lowercase);
+    let to: Vec<(String, Option<String>)> =
+        mail.to.iter().map(|a| (a.email.to_lowercase(), a.name.as_deref().map(str::to_lowercase))).collect();
+    let subject = mail.subject.to_lowercase();
+
     let mut out = Vec::new();
-    for rule in rules.iter().filter(|r| r.matches(mail)) {
+    for rule in rules.iter().filter(|r| r.enabled) {
+        let wanted = rule.contains.trim().to_lowercase();
+        if wanted.is_empty() {
+            continue;
+        }
+        let hit = match rule.field {
+            RuleField::From => {
+                from_email.as_deref().is_some_and(|e| e.contains(&wanted))
+                    || from_name.as_deref().is_some_and(|n| n.contains(&wanted))
+            }
+            RuleField::To => {
+                to.iter().any(|(e, n)| e.contains(&wanted) || n.as_deref().is_some_and(|n| n.contains(&wanted)))
+            }
+            RuleField::Subject => subject.contains(&wanted),
+        };
+        if !hit {
+            continue;
+        }
         if !out.contains(&rule.action) {
             out.push(rule.action);
         }

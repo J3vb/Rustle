@@ -211,11 +211,19 @@ impl Store {
     }
 
     pub fn delete_contacts(&self, account: AccountId, sources: &[String]) -> Result<usize> {
-        let conn = self.conn();
-        let mut n = 0;
-        for s in sources {
-            n += conn.execute("DELETE FROM contacts WHERE account_id = ?1 AND source = ?2", params![account.0, s])?;
+        if sources.is_empty() {
+            return Ok(0);
         }
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn)?;
+        let mut n = 0;
+        {
+            let mut stmt = tx.prepare("DELETE FROM contacts WHERE account_id = ?1 AND source = ?2")?;
+            for s in sources {
+                n += stmt.execute(params![account.0, s])?;
+            }
+        }
+        tx.commit()?;
         Ok(n)
     }
 
@@ -316,7 +324,10 @@ impl Store {
                  UNION ALL
                  SELECT name, email, score, 0 FROM known_addresses
              )
-             SELECT MAX(CASE WHEN book = 1 THEN name END), MAX(name), email, SUM(weight) AS score
+             SELECT MAX(CASE WHEN book = 1 THEN NULLIF(trim(name), '') END),
+                    MAX(NULLIF(trim(name), '')),
+                    email,
+                    SUM(weight) AS score
                FROM seen
               WHERE email LIKE '%@%'
                 AND (email LIKE ?1 ESCAPE '\\' OR lower(name) LIKE ?1 ESCAPE '\\')

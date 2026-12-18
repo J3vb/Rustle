@@ -47,10 +47,31 @@ impl Page {
     /// make it flash and lose the place the user scrolled to.
     pub fn differs_from(&self, other: &Page) -> bool {
         self.id != other.id
+            || self.policy != other.policy
             || (!Arc::ptr_eq(&self.html, &other.html) && self.html != other.html)
             || self.files.len() != other.files.len()
-            || self.files.keys().any(|k| !other.files.contains_key(k))
+            || self.files.iter().any(|(k, (mime, bytes))| {
+                other.files.get(k).is_none_or(|(other_mime, other_bytes)| {
+                    mime != other_mime || (!Arc::ptr_eq(bytes, other_bytes) && bytes != other_bytes)
+                })
+            })
     }
+}
+
+/// Content-Security-Policy attached to every non-HTML subresource (pictures and placeholders)
+/// so even a direct load of a subresource runs in a sandboxed, script-free context.
+pub const SUBRESOURCE_POLICY: &str = "default-src 'none'; sandbox";
+
+/// Only plain raster image MIME types are ever served by the custom protocol; SVG, HTML,
+/// scripts, and unknown types fall back to the 1x1 transparent placeholder GIF.
+fn safe_image_mime(mime: &str) -> bool {
+    let essence = mime.split(';').next().unwrap_or("").trim();
+    essence.eq_ignore_ascii_case("image/png")
+        || essence.eq_ignore_ascii_case("image/jpeg")
+        || essence.eq_ignore_ascii_case("image/gif")
+        || essence.eq_ignore_ascii_case("image/webp")
+        || essence.eq_ignore_ascii_case("image/bmp")
+        || essence.eq_ignore_ascii_case("image/tiff")
 }
 
 /// What goes back to the web view for one request.
@@ -58,7 +79,7 @@ impl Page {
 pub struct Answer {
     pub mime: String,
     pub body: Vec<u8>,
-    /// Only on the page itself.
+    /// Sent on the page itself, and a strict sandbox policy on every subresource.
     pub policy: Option<String>,
 }
 
@@ -69,6 +90,56 @@ pub(crate) const NOTHING: &[u8] = &[
     0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02,
     0x02, 0x44, 0x01, 0x00, 0x3b,
 ];
+
+/// A [`Page`] with pre-indexed unescaped file paths so the web view answers requests in O(1)
+/// without cloning the whole page or linearly scanning every key on percent-escape differences.
+#[cfg(any(windows, test))]
+pub(crate) struct ServedPage {
+    page: Page,
+    unescaped_files: HashMap<Vec<u8>, (String, Arc<Vec<u8>>)>,
+}
+
+#[cfg(any(windows, test))]
+impl ServedPage {
+    pub(crate) fn new(page: Page) -> Self {
+        let mut unescaped_files = HashMap::with_capacity(page.files.len());
+        for (key, (mime, data)) in &page.files {
+            if safe_image_mime(mime) {
+                unescaped_files.entry(unescaped(key)).or_insert_with(|| (mime.clone(), data.clone()));
+            }
+        }
+        Self { page, unescaped_files }
+    }
+
+    pub(crate) fn page(&self) -> &Page {
+        &self.page
+    }
+
+    pub(crate) fn answer(&self, path_and_query: &str) -> Answer {
+        let path = path_and_query.split('?').next().unwrap_or_default();
+        if path == PAGE_PATH {
+            return Answer {
+                mime: "text/html; charset=utf-8".into(),
+                body: self.page.html.as_bytes().to_vec(),
+                policy: Some(self.page.policy.clone()),
+            };
+        }
+        let found = self
+            .page
+            .files
+            .get(path_and_query)
+            .filter(|(mime, _)| safe_image_mime(mime))
+            .or_else(|| self.unescaped_files.get(&unescaped(path_and_query)));
+        match found {
+            Some((mime, data)) => {
+                Answer { mime: mime.clone(), body: data.to_vec(), policy: Some(SUBRESOURCE_POLICY.into()) }
+            }
+            None => {
+                Answer { mime: "image/gif".into(), body: NOTHING.to_vec(), policy: Some(SUBRESOURCE_POLICY.into()) }
+            }
+        }
+    }
+}
 
 /// Answer a request of the page from what the app gave. Nothing is ever fetched.
 pub fn answer(page: &Page, path_and_query: &str) -> Answer {
@@ -81,13 +152,18 @@ pub fn answer(page: &Page, path_and_query: &str) -> Answer {
         };
     }
     // The web view may write the same address with other escapes than we did.
-    let found = page.files.get(path_and_query).or_else(|| {
+    let found = page.files.get(path_and_query).filter(|(mime, _)| safe_image_mime(mime)).or_else(|| {
         let asked = unescaped(path_and_query);
-        page.files.iter().find(|(key, _)| unescaped(key) == asked).map(|(_, file)| file)
+        page.files
+            .iter()
+            .find(|(key, (mime, _))| safe_image_mime(mime) && unescaped(key) == asked)
+            .map(|(_, file)| file)
     });
     match found {
-        Some((mime, data)) => Answer { mime: mime.clone(), body: data.to_vec(), policy: None },
-        None => Answer { mime: "image/gif".into(), body: NOTHING.to_vec(), policy: None },
+        Some((mime, data)) => {
+            Answer { mime: mime.clone(), body: data.to_vec(), policy: Some(SUBRESOURCE_POLICY.into()) }
+        }
+        None => Answer { mime: "image/gif".into(), body: NOTHING.to_vec(), policy: Some(SUBRESOURCE_POLICY.into()) },
     }
 }
 
@@ -124,6 +200,32 @@ pub enum Going {
     Stay,
 }
 
+/// True when `lower` (already ASCII-lowercased) has host `rustle.localhost` under any scheme,
+/// port, userinfo, or trailing dot.
+fn is_local_origin_host(lower: &str) -> bool {
+    let Some((_, after_scheme)) = lower.split_once("://") else { return false };
+    let authority = after_scheme.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("").trim_end_matches('.');
+    host == "rustle.localhost"
+}
+
+/// Whether WebView2 may let a resource request pass through to our custom protocol (or safe
+/// inline raster data URLs / `about:blank`). Every other URI is rejected with 403 before
+/// touching the network.
+#[cfg(any(windows, test))]
+pub(crate) fn allowed_resource_uri(uri: &str) -> bool {
+    let lower = uri.to_ascii_lowercase();
+    if lower == "about:blank" || lower.starts_with(&format!("{ORIGIN}/")) {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("data:") {
+        let mime = rest.split([';', ',']).next().unwrap_or("").trim();
+        return safe_image_mime(mime);
+    }
+    false
+}
+
 /// The web view never leaves the page of the mail by itself.
 pub fn going_to(url: &str) -> Going {
     let own_page = format!("{ORIGIN}{PAGE_PATH}");
@@ -131,9 +233,9 @@ pub fn going_to(url: &str) -> Going {
     if url == "about:blank" || rest.is_some_and(|r| r.is_empty() || r.starts_with('?') || r.starts_with('#')) {
         return Going::Load;
     }
-    // "http://rustle.localhost/…": a link without a full address, which in a mail leads nowhere.
+    // Any URL targeting our internal host (relative link, port, https, fragment) leads nowhere.
     let lower = url.to_ascii_lowercase();
-    if lower == ORIGIN || lower.starts_with(&format!("{ORIGIN}/")) || lower.starts_with(&format!("{ORIGIN}?")) {
+    if is_local_origin_host(&lower) || lower.starts_with("about:") {
         return Going::Stay;
     }
     Going::HandToApp(url.to_string())
@@ -148,10 +250,23 @@ pub enum FromPage {
     Hovered(Option<String>),
 }
 
+/// Longest link status text accepted from the web view (4 KiB).
+const MAX_HOVERED_LINK: usize = 4096;
+
 /// The web view's status text (the address of the link under the mouse) as a link the
 /// app should say something about. `None` for no link, or one that leads nowhere.
 pub fn hovered_link(status: &str) -> Option<String> {
-    match going_to(status.trim()) {
+    let trimmed = status.trim();
+    let bounded = if trimmed.len() > MAX_HOVERED_LINK {
+        let mut end = MAX_HOVERED_LINK;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        &trimmed[..end]
+    } else {
+        trimmed
+    };
+    match going_to(bounded) {
         Going::HandToApp(url) if !url.is_empty() => Some(url),
         _ => None,
     }
@@ -169,6 +284,40 @@ pub struct Tip {
     /// Colours as `0xRRGGBB`.
     pub background: u32,
     pub color: u32,
+}
+
+/// Choose the Win32 tooltip's `(title, body)` text: when a warning has no body, keep the
+/// title and warning icon visible rather than collapsing it into a plain body-only tip.
+#[cfg(any(windows, test))]
+pub(crate) fn tip_parts(tip: &Tip) -> (&str, &str) {
+    if tip.text.trim().is_empty() {
+        if tip.warning { (&tip.title, " ") } else { ("", &tip.title) }
+    } else {
+        (&tip.title, &tip.text)
+    }
+}
+
+/// Encode `text` into a NUL-terminated UTF-16 buffer for Win32 tooltips, stripping embedded
+/// NULs and control characters (keeping `\n` when `allow_newlines` is true) and capping at
+/// `max_utf16` UTF-16 code units without splitting a surrogate pair.
+#[cfg(any(windows, test))]
+pub(crate) fn clean_tip_wide(text: &str, allow_newlines: bool, max_utf16: Option<usize>) -> Vec<u16> {
+    let mut out = Vec::new();
+    for c in text.chars() {
+        if c == '\0' || (c.is_control() && !(allow_newlines && c == '\n')) {
+            continue;
+        }
+        let units = c.len_utf16();
+        if let Some(limit) = max_utf16
+            && out.len() + units > limit
+        {
+            break;
+        }
+        let mut buf = [0u16; 2];
+        out.extend_from_slice(c.encode_utf16(&mut buf));
+    }
+    out.push(0);
+    out
 }
 
 /// A web view inside a window.
@@ -238,16 +387,40 @@ mod tests {
         assert_eq!(mail.body, b"<html><body>Hi</body></html>");
         assert_eq!(mail.policy.as_deref(), Some("default-src 'none'"));
         let logo = answer(&p, "/pic?src=cid%3Alogo");
-        assert_eq!((logo.mime.as_str(), logo.body.as_slice(), logo.policy), ("image/png", &[1u8, 2, 3][..], None));
+        assert_eq!(
+            (logo.mime.as_str(), logo.body.as_slice(), logo.policy.as_deref()),
+            ("image/png", &[1u8, 2, 3][..], Some(SUBRESOURCE_POLICY))
+        );
+    }
+
+    #[test]
+    fn svg_and_html_subresources_are_refused() {
+        let mut p = page();
+        p.files.insert("/pic?src=svg".into(), ("image/svg+xml".into(), Arc::new(b"<svg/>".to_vec())));
+        p.files.insert("/pic?src=doc".into(), ("text/html".into(), Arc::new(b"<b>x</b>".to_vec())));
+        p.files.insert("/pic?src=ico".into(), ("image/x-icon".into(), Arc::new(vec![0, 0, 1, 0])));
+        let served = ServedPage::new(p.clone());
+        assert_eq!(served.page().id, p.id);
+        for path in ["/pic?src=svg", "/pic?src=doc", "/pic?src=ico"] {
+            let direct = answer(&p, path);
+            let indexed = served.answer(path);
+            assert_eq!(direct, indexed, "{path}");
+            assert_eq!(direct.mime, "image/gif", "{path}");
+            assert_eq!(direct.body, NOTHING, "{path}");
+            assert_eq!(direct.policy.as_deref(), Some(SUBRESOURCE_POLICY), "{path}");
+        }
     }
 
     #[test]
     fn a_picture_is_found_whatever_escapes_the_web_view_writes() {
         let p = page();
+        let served = ServedPage::new(p.clone());
         for asked in ["/pic?src=cid%3alogo", "/pic?src=cid:logo", "/pic?src=%63id%3Alogo"] {
             assert_eq!(answer(&p, asked).mime, "image/png", "{asked}");
+            assert_eq!(served.answer(asked).mime, "image/png", "{asked}");
         }
         assert_eq!(answer(&p, "/pic?src=cid%3Alogo2").mime, "image/gif");
+        assert_eq!(served.answer("/pic?src=cid%3Alogo2").mime, "image/gif");
     }
 
     #[test]
@@ -255,13 +428,19 @@ mod tests {
         for own in ["http://rustle.localhost/mail?v=3", "http://rustle.localhost/mail?v=3#totals", "about:blank"] {
             assert_eq!(going_to(own), Going::Load, "{own}");
         }
-        // A link without a full address would otherwise replace the mail by an empty page.
+        // A link without a full address (or another scheme/port to our host) leads nowhere.
         for nowhere in [
             "http://rustle.localhost/unsubscribe.html",
             "http://rustle.localhost/mailbox",
             "http://rustle.localhost/pic?src=cid%3Alogo",
             "http://rustle.localhost/",
             "HTTP://RUSTLE.LOCALHOST/x",
+            "http://rustle.localhost:80/x",
+            "https://rustle.localhost/x",
+            "http://rustle.localhost#top",
+            "http://user@rustle.localhost/x",
+            "http://rustle.localhost./x",
+            "about:srcdoc",
         ] {
             assert_eq!(going_to(nowhere), Going::Stay, "{nowhere}");
         }
@@ -275,12 +454,35 @@ mod tests {
     }
 
     #[test]
+    fn only_custom_origin_and_raster_data_resources_are_allowed() {
+        assert!(allowed_resource_uri("http://rustle.localhost/mail?v=1"));
+        assert!(allowed_resource_uri("http://rustle.localhost/pic?src=cid%3A1"));
+        assert!(allowed_resource_uri("about:blank"));
+        assert!(allowed_resource_uri("data:image/png;base64,AAAA"));
+        for blocked in [
+            "https://tracker.example/pixel.gif",
+            "http://127.0.0.1/secret",
+            "http://rustle.localhost:80/mail",
+            "https://rustle.localhost/mail",
+            "data:image/svg+xml,<svg/>",
+            "data:text/html,<b>hi</b>",
+            "file:///C:/Windows/win.ini",
+        ] {
+            assert!(!allowed_resource_uri(blocked), "{blocked}");
+        }
+    }
+
+    #[test]
     fn only_links_that_lead_somewhere_are_hovered() {
         assert_eq!(hovered_link("https://shop.example/track?id=1"), Some("https://shop.example/track?id=1".into()));
         assert_eq!(hovered_link(" mailto:help@shop.example "), Some("mailto:help@shop.example".into()));
         for status in ["", "  ", "http://rustle.localhost/mail#top", "http://rustle.localhost/x", "about:blank"] {
             assert_eq!(hovered_link(status), None, "{status:?}");
         }
+        let huge = format!("https://shop.example/{}", "a".repeat(5000));
+        let capped = hovered_link(&huge).unwrap();
+        assert!(capped.len() <= MAX_HOVERED_LINK);
+        assert!(capped.starts_with("https://shop.example/"));
     }
 
     #[test]
@@ -289,17 +491,21 @@ mod tests {
         for asked in ["/pic?src=https%3A%2F%2Ftracker.example%2Fp.gif", "/favicon.ico", "/", "/pic"] {
             let a = answer(&p, asked);
             assert_eq!(a.mime, "image/gif", "{asked}");
-            assert!(a.body.starts_with(b"GIF89a") && a.policy.is_none());
+            assert!(a.body.starts_with(b"GIF89a"));
+            assert_eq!(a.policy.as_deref(), Some(SUBRESOURCE_POLICY));
         }
     }
 
     #[test]
-    fn the_web_view_loads_again_only_for_another_page_or_new_pictures() {
+    fn the_web_view_loads_again_only_for_another_page_policy_or_pictures() {
         let p = page();
         assert!(!p.differs_from(&p.clone()));
         let mut other_mail = p.clone();
         other_mail.id = 8;
         assert!(p.differs_from(&other_mail));
+        let mut other_policy = p.clone();
+        other_policy.policy = "default-src 'none'; img-src 'self'".into();
+        assert!(p.differs_from(&other_policy));
         let mut same_text = p.clone();
         same_text.html = "<html><body>Hi</body></html>".into();
         assert!(!p.differs_from(&same_text), "the same mail opened again is not loaded again");
@@ -309,6 +515,31 @@ mod tests {
         let mut more = p.clone();
         more.files.insert("/pic?src=x".into(), ("image/png".into(), Arc::new(vec![9])));
         assert!(p.differs_from(&more) && more.differs_from(&p));
+        let mut changed_bytes = p.clone();
+        changed_bytes.files.insert("/pic?src=cid%3Alogo".into(), ("image/png".into(), Arc::new(vec![4, 5, 6])));
+        assert!(p.differs_from(&changed_bytes));
+        let mut changed_mime = p.clone();
+        changed_mime.files.insert("/pic?src=cid%3Alogo".into(), ("image/jpeg".into(), Arc::new(vec![1, 2, 3])));
+        assert!(p.differs_from(&changed_mime));
+    }
+
+    #[test]
+    fn tip_wide_strips_nuls_and_never_splits_utf16_surrogate_pairs() {
+        let with_nul = clean_tip_wide("mailto:a\0@evil.com\nline2", true, None);
+        let decoded = String::from_utf16(&with_nul[..with_nul.len() - 1]).unwrap();
+        assert_eq!(decoded, "mailto:a@evil.com\nline2");
+
+        // 98 ASCII chars + 2-unit emoji would be 100 units (> 99), so the emoji must be omitted whole.
+        let long_title = format!("{}😀tail", "a".repeat(98));
+        let encoded = clean_tip_wide(&long_title, false, Some(99));
+        assert_eq!(encoded.len(), 99, "98 units + trailing NUL");
+        assert_eq!(encoded[98], 0);
+        assert_eq!(String::from_utf16(&encoded[..98]).unwrap(), "a".repeat(98));
+
+        let warn_no_body = Tip { title: "Careful".into(), text: "  ".into(), warning: true, ..Tip::default() };
+        assert_eq!(tip_parts(&warn_no_body), ("Careful", " "));
+        let plain_no_body = Tip { title: "example.com".into(), text: "".into(), warning: false, ..Tip::default() };
+        assert_eq!(tip_parts(&plain_no_body), ("", "example.com"));
     }
 
     #[cfg(not(windows))]

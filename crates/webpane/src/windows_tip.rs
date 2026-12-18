@@ -16,28 +16,26 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DestroyWindow, GetCursorPos, GetMessagePos, GetWindowRect, SendMessageW,
-    WINDOW_STYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CW_USEDEFAULT, CreateWindowExW, DestroyWindow, GetCursorPos, GetMessagePos, GetWindowRect, IsWindow, SendMessageW,
+    WINDOW_STYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PWSTR, w};
 
-use crate::Tip;
+use crate::{Tip, clean_tip_wide, tip_parts};
 
-/// Windows shows at most this many characters of a tooltip's title.
+/// Windows shows at most this many UTF-16 code units of a tooltip's title.
 const MAX_TITLE: usize = 99;
 /// How wide the box may get before its lines wrap, at 100% scale.
 const MAX_WIDTH: i32 = 360;
 /// How far under the mouse's point the box starts, at 100% scale: below the arrow.
 const BELOW_MOUSE: i32 = 22;
+/// Gap above the cursor when the box flips above the mouse, at 100% scale.
+const ABOVE_GAP: i32 = 4;
 
 pub(crate) struct LinkTipWindow {
     hwnd: HWND,
     owner: HWND,
     showing: bool,
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// `0xRRGGBB` as Windows writes a colour (`0x00BBGGRR`).
@@ -60,10 +58,11 @@ impl LinkTipWindow {
         };
         // SAFETY: `init` lives for the call; registering the classes twice is harmless.
         let _ = unsafe { InitCommonControlsEx(&init) };
+        // Owned popup stays above its owner without WS_EX_TOPMOST floating over other apps.
         // SAFETY: plain window creation; `owner` is the living window the web view sits in.
         let made = unsafe {
             CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
                 TOOLTIPS_CLASSW,
                 None,
                 WS_POPUP | WINDOW_STYLE(TTS_NOPREFIX | TTS_ALWAYSTIP | TTS_NOANIMATE | TTS_NOFADE),
@@ -87,7 +86,7 @@ impl LinkTipWindow {
         // Without the system's look the box takes the colours it is given.
         // SAFETY: `hwnd` was just made.
         let _ = unsafe { SetWindowTheme(hwnd, w!(""), w!("")) };
-        let mut empty = wide("");
+        let mut empty = clean_tip_wide("", false, None);
         let mut info = Self::info(owner, &mut empty);
         // SAFETY: `info` and the text it points at live for the call.
         let added = unsafe { SendMessageW(hwnd, TTM_ADDTOOLW, None, Some(LPARAM(&raw mut info as isize))) };
@@ -114,14 +113,14 @@ impl LinkTipWindow {
     }
 
     pub(crate) fn show(&mut self, tip: &Tip) {
-        // A box always needs a text under its title: a title alone becomes the text.
-        let (title, text) = if tip.text.trim().is_empty() {
-            (String::new(), tip.title.clone())
-        } else {
-            (tip.title.chars().take(MAX_TITLE).collect(), tip.text.clone())
-        };
-        let mut title = wide(&title);
-        let mut text = wide(&text);
+        // SAFETY: `IsWindow` safely validates `self.hwnd` before sending messages to it.
+        if !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
+            self.showing = false;
+            return;
+        }
+        let (title_str, text_str) = tip_parts(tip);
+        let mut title = clean_tip_wide(title_str, false, Some(MAX_TITLE));
+        let mut text = clean_tip_wide(text_str, true, None);
         let mut info = Self::info(self.owner, &mut text);
         let mut mouse = POINT::default();
         // SAFETY: every pointer handed over lives until its call returns.
@@ -146,12 +145,13 @@ impl LinkTipWindow {
             // Show it under the mouse first, then read its size and move it where it fits.
             // (Asking the size beforehand, crashes Windows' version 5 tooltips.)
             let below = BELOW_MOUSE * dpi / 96;
+            let gap = (ABOVE_GAP * dpi / 96).max(1);
             SendMessageW(hwnd, TTM_TRACKPOSITION, None, Some(LPARAM(packed(mouse.x, mouse.y + below))));
             SendMessageW(hwnd, TTM_TRACKACTIVATE, Some(WPARAM(1)), Some(LPARAM(&raw mut info as isize)));
             let mut shown = RECT::default();
             if GetWindowRect(hwnd, &mut shown).is_ok() {
                 let size = (shown.right - shown.left, shown.bottom - shown.top);
-                let (x, y) = place(mouse, size, below, work_area(mouse));
+                let (x, y) = place(mouse, size, below, gap, work_area(mouse));
                 if (x, y) != (shown.left, shown.top) {
                     SendMessageW(hwnd, TTM_TRACKPOSITION, None, Some(LPARAM(packed(x, y))));
                 }
@@ -162,8 +162,11 @@ impl LinkTipWindow {
 
     #[cfg(test)]
     pub(crate) fn is_visible(&self) -> bool {
-        // SAFETY: asks about our own window.
-        unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd).as_bool() }
+        // SAFETY: asks about our own window after checking it still exists.
+        unsafe {
+            IsWindow(Some(self.hwnd)).as_bool()
+                && windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd).as_bool()
+        }
     }
 
     pub(crate) fn hide(&mut self) {
@@ -171,7 +174,11 @@ impl LinkTipWindow {
             return;
         }
         self.showing = false;
-        let mut empty = wide("");
+        // SAFETY: `IsWindow` safely validates `self.hwnd` before sending a message.
+        if !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
+            return;
+        }
+        let mut empty = clean_tip_wide("", false, None);
         let mut info = Self::info(self.owner, &mut empty);
         // SAFETY: `info` lives for the call.
         unsafe {
@@ -182,8 +189,13 @@ impl LinkTipWindow {
 
 impl Drop for LinkTipWindow {
     fn drop(&mut self) {
-        // SAFETY: the window is ours and not destroyed before.
-        let _ = unsafe { DestroyWindow(self.hwnd) };
+        // SAFETY: `IsWindow` checks whether our owned popup still exists (if the owner
+        // window closed first, Windows already destroyed the popup with it).
+        unsafe {
+            if IsWindow(Some(self.hwnd)).as_bool() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
     }
 }
 
@@ -201,11 +213,11 @@ fn work_area(mouse: POINT) -> RECT {
 
 /// Where the box goes: just under the mouse, or above it when there is no room below,
 /// and moved left when it would run off the screen.
-fn place(mouse: POINT, (width, height): (i32, i32), below: i32, screen: RECT) -> (i32, i32) {
+fn place(mouse: POINT, (width, height): (i32, i32), below: i32, gap: i32, screen: RECT) -> (i32, i32) {
     let mut x = mouse.x;
     let mut y = mouse.y + below;
     if y + height > screen.bottom {
-        y = mouse.y - height - 4;
+        y = mouse.y - height - gap;
     }
     if x + width > screen.right {
         x = screen.right - width;
@@ -221,9 +233,9 @@ mod tests {
 
     #[test]
     fn the_box_sits_under_the_mouse_and_stays_on_the_screen() {
-        assert_eq!(place(POINT { x: 100, y: 100 }, (300, 50), 22, SCREEN), (100, 122));
-        assert_eq!(place(POINT { x: 100, y: 1000 }, (300, 50), 22, SCREEN), (100, 946), "no room below: above");
-        assert_eq!(place(POINT { x: 1800, y: 100 }, (300, 50), 22, SCREEN), (1620, 122), "no room right: left");
+        assert_eq!(place(POINT { x: 100, y: 100 }, (300, 50), 22, 4, SCREEN), (100, 122));
+        assert_eq!(place(POINT { x: 100, y: 1000 }, (300, 50), 22, 4, SCREEN), (100, 946), "no room below: above");
+        assert_eq!(place(POINT { x: 1800, y: 100 }, (300, 50), 22, 4, SCREEN), (1620, 122), "no room right: left");
     }
 
     #[test]

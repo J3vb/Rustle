@@ -388,6 +388,7 @@ pub struct PasswordDialog {
     repeat: Entity<TextInput>,
     focus: FocusHandle,
     problem: Option<String>,
+    busy: bool,
 }
 
 impl EventEmitter<PasswordDialogEvent> for PasswordDialog {}
@@ -402,6 +403,7 @@ impl PasswordDialog {
             repeat: cx.new(|cx| TextInput::new("New password again", 3, cx).password()),
             focus: cx.focus_handle(),
             problem: None,
+            busy: false,
         }
     }
 
@@ -413,21 +415,38 @@ impl PasswordDialog {
     }
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let typed = Typed {
             current: Zeroizing::new(self.current.read(cx).text().to_string()),
             new: Zeroizing::new(self.new.read(cx).text().to_string()),
             repeat: Zeroizing::new(self.repeat.read(cx).text().to_string()),
         };
-        match apply(self.ask, &self.security, &typed) {
-            Ok(done) => cx.emit(PasswordDialogEvent::Done(done)),
-            Err(problem) => {
-                self.problem = Some(problem);
+        let (ask, security) = (self.ask, self.security.clone());
+        self.busy = true;
+        self.problem = None;
+        cx.notify();
+        // Argon2 takes a moment: run off the window thread so the app stays responsive.
+        let work = cx.background_spawn(async move { apply(ask, &security, &typed) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |dialog, cx| {
+                dialog.busy = false;
+                match result {
+                    Ok(done) => cx.emit(PasswordDialogEvent::Done(done)),
+                    Err(problem) => dialog.problem = Some(problem),
+                }
                 cx.notify();
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     fn cancel(&mut self, _: &CancelDialog, _: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         cx.emit(PasswordDialogEvent::Close);
     }
 }
@@ -451,6 +470,7 @@ impl Render for PasswordDialog {
         };
         let asks_current = self.ask != PasswordAsk::Set;
         let asks_new = self.ask != PasswordAsk::Remove;
+        let ok_label = if self.busy { "Saving…" } else { action };
         div()
             .id("password-dialog")
             .role(gpui::Role::Dialog)
@@ -497,7 +517,7 @@ impl Render for PasswordDialog {
                             .on_click(cx.listener(|t, _, w, cx| t.cancel(&CancelDialog, w, cx))),
                     )
                     .child(
-                        button("password-dialog-ok", action, true)
+                        button("password-dialog-ok", ok_label, true)
                             .on_click(cx.listener(|t, _, w, cx| t.submit(&Submit, w, cx))),
                     ),
             )

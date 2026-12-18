@@ -37,6 +37,9 @@ impl GraphClient {
             .map_err(|e| ProtocolError::Http(e.to_string()))?;
         let base =
             Url::parse(base.trim_end_matches('/')).map_err(|e| ProtocolError::Http(format!("bad address: {e}")))?;
+        if !matches!(base.scheme(), "http" | "https") || base.cannot_be_a_base() {
+            return Err(ProtocolError::Http("bad Graph address".into()));
+        }
         Ok(Self { http, token: access_token.to_string(), base })
     }
 
@@ -76,15 +79,28 @@ impl GraphClient {
         serde_json::from_str(&text).map_err(|e| ProtocolError::Http(format!("bad Graph reply: {e}")))
     }
 
-    /// Every item of a paged list.
-    async fn all_pages(&self, first: String) -> Result<Vec<Value>, ProtocolError> {
+    /// Walk every page of a list without keeping raw JSON pages in memory.
+    async fn each_page<T>(
+        &self,
+        first: String,
+        mut map: impl FnMut(&Value) -> Option<T>,
+    ) -> Result<Vec<T>, ProtocolError> {
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut next = Some(first);
         for _ in 0..MAX_PAGES {
             let Some(url) = next.take() else { break };
-            let page = self.get_json(&url).await?;
-            if let Some(items) = page.get("value").and_then(Value::as_array) {
-                out.extend(items.iter().cloned());
+            if !seen.insert(url.clone()) {
+                tracing::warn!("graph list repeated nextLink; stopping pagination");
+                break;
+            }
+            let mut page = self.get_json(&url).await?;
+            if let Some(items) = page.get_mut("value").and_then(Value::as_array_mut) {
+                for item in std::mem::take(items) {
+                    if let Some(mapped) = map(&item) {
+                        out.push(mapped);
+                    }
+                }
             }
             next = page.get("@odata.nextLink").and_then(Value::as_str).map(str::to_string);
         }
@@ -96,7 +112,9 @@ impl GraphClient {
 
     fn url(&self, path: &[&str], query: &[(&str, &str)]) -> String {
         let mut u = self.base.clone();
-        u.path_segments_mut().expect("http base").extend(path);
+        if let Ok(mut segs) = u.path_segments_mut() {
+            segs.extend(path);
+        }
         if !query.is_empty() {
             u.query_pairs_mut().extend_pairs(query);
         }
@@ -108,29 +126,25 @@ impl GraphClient {
     pub async fn list_contacts(&self) -> Result<Vec<crate::contacts::RemoteContact>, ProtocolError> {
         let first =
             self.url(&["me", "contacts"], &[("$select", "id,changeKey,displayName,emailAddresses"), ("$top", "500")]);
-        Ok(self
-            .all_pages(first)
-            .await?
-            .iter()
-            .filter_map(|c| {
-                let emails: Vec<String> = c
-                    .get("emailAddresses")?
-                    .as_array()?
-                    .iter()
-                    .filter_map(|e| e.get("address").and_then(Value::as_str).map(|a| a.trim().to_string()))
-                    .filter(|a| a.contains('@'))
-                    .collect();
-                if emails.is_empty() {
-                    return None;
-                }
-                Some(crate::contacts::RemoteContact {
-                    source: c.get("id")?.as_str()?.to_string(),
-                    etag: c.get("changeKey").and_then(Value::as_str).unwrap_or("").to_string(),
-                    name: c.get("displayName").and_then(Value::as_str).unwrap_or("").to_string(),
-                    emails,
-                })
+        self.each_page(first, |c| {
+            let emails: Vec<String> = c
+                .get("emailAddresses")?
+                .as_array()?
+                .iter()
+                .filter_map(|e| e.get("address").and_then(Value::as_str).map(|a| a.trim().to_string()))
+                .filter(|a| a.contains('@'))
+                .collect();
+            if emails.is_empty() {
+                return None;
+            }
+            Some(crate::contacts::RemoteContact {
+                source: c.get("id")?.as_str()?.to_string(),
+                etag: c.get("changeKey").and_then(Value::as_str).unwrap_or("").to_string(),
+                name: c.get("displayName").and_then(Value::as_str).unwrap_or("").to_string(),
+                emails,
             })
-            .collect())
+        })
+        .await
     }
 
     /// Where the user's calendars live; stored like a CalDAV calendar home.
@@ -141,21 +155,17 @@ impl GraphClient {
     #[instrument(skip_all)]
     pub async fn list_calendars(&self) -> Result<Vec<RemoteCalendar>, ProtocolError> {
         let first = self.url(&["me", "calendars"], &[("$select", "id,name,hexColor"), ("$top", "100")]);
-        Ok(self
-            .all_pages(first)
-            .await?
-            .iter()
-            .filter_map(|c| {
-                let id = c.get("id")?.as_str()?;
-                Some(RemoteCalendar {
-                    url: self.url(&["me", "calendars", id], &[]),
-                    name: c.get("name").and_then(Value::as_str).unwrap_or("Calendar").to_string(),
-                    color: c.get("hexColor").and_then(Value::as_str).filter(|h| !h.is_empty()).map(str::to_string),
-                    // Graph has no cheap "anything changed?" tag for a calendar.
-                    ctag: None,
-                })
+        self.each_page(first, |c| {
+            let id = c.get("id")?.as_str()?;
+            Some(RemoteCalendar {
+                url: self.url(&["me", "calendars", id], &[]),
+                name: c.get("name").and_then(Value::as_str).unwrap_or("Calendar").to_string(),
+                color: c.get("hexColor").and_then(Value::as_str).filter(|h| !h.is_empty()).map(str::to_string),
+                // Graph has no cheap "anything changed?" tag for a calendar.
+                ctag: None,
             })
-            .collect())
+        })
+        .await
     }
 
     /// The calendar's events between `from` and `to`, repeats expanded, as `.ics` text.
@@ -175,18 +185,15 @@ impl GraphClient {
             ("$select", "id,changeKey,subject,isAllDay,isCancelled,start,end,location,bodyPreview,isReminderOn,reminderMinutesBeforeStart"),
             ("$top", "250"),
         ]);
-        let items = self.all_pages(url.to_string()).await?;
-        Ok(items
-            .iter()
-            .filter_map(|e| {
-                let id = e.get("id")?.as_str()?;
-                Some(DavObject {
-                    url: self.url(&["me", "events", id], &[]),
-                    etag: event_etag(e),
-                    ics: Some(event_to_ics(e)?),
-                })
+        self.each_page(url.to_string(), |e| {
+            let id = e.get("id")?.as_str()?;
+            Some(DavObject {
+                url: self.url(&["me", "events", id], &[]),
+                etag: event_etag(e),
+                ics: Some(event_to_ics(e)?),
             })
-            .collect())
+        })
+        .await
     }
 }
 
@@ -313,7 +320,9 @@ fn event_etag(e: &Value) -> String {
 }
 
 fn ics_text(s: &str) -> String {
-    s.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace("\r\n", "\\n").replace('\n', "\\n")
+    let cleaned: String =
+        s.replace("\r\n", "\n").replace('\r', "\n").chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+    cleaned.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace('\n', "\\n")
 }
 
 /// One Graph event as a minimal iCalendar text. `None` if it has no usable times.

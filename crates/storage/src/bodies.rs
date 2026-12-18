@@ -22,6 +22,13 @@ impl Store {
             .optional()?)
     }
 
+    /// True when the full raw message source is already cached locally, without loading its BLOB.
+    pub fn has_body(&self, id: MessageId) -> Result<bool> {
+        Ok(self
+            .conn()
+            .query_row("SELECT EXISTS(SELECT 1 FROM message_bodies WHERE message_id = ?1)", [id.0], |r| r.get(0))?)
+    }
+
     /// Remember a downloaded picture. An empty `data` marks one that should not be
     /// shown (failed, too big, or a tracking pixel), so it is not downloaded again.
     pub fn save_web_image(&self, url: &str, mime: &str, data: &[u8]) -> Result<()> {
@@ -49,9 +56,11 @@ impl Store {
 
     /// Make the readable text of a downloaded message searchable.
     pub fn index_body_text(&self, id: MessageId, text: &str) -> Result<()> {
-        let conn = self.conn();
-        conn.execute("UPDATE message_search SET body = ?2 WHERE rowid = ?1", params![id.0, text])?;
-        conn.execute("UPDATE message_bodies SET indexed = 1 WHERE message_id = ?1", [id.0])?;
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn)?;
+        tx.execute("UPDATE message_search SET body = ?2 WHERE rowid = ?1", params![id.0, text])?;
+        tx.execute("UPDATE message_bodies SET indexed = 1 WHERE message_id = ?1", [id.0])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -80,11 +89,25 @@ impl Store {
         Ok(())
     }
 
-    /// Downloaded messages whose text is not searchable yet.
+    /// Downloaded messages whose text is not searchable yet, capped by both row count
+    /// and total raw bytes so indexing a burst of huge mails does not spike RAM.
     pub fn unindexed_bodies(&self, limit: u32) -> Result<Vec<(MessageId, Vec<u8>)>> {
+        const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
         let conn = self.conn();
         let mut stmt = conn.prepare("SELECT message_id, raw FROM message_bodies WHERE indexed = 0 LIMIT ?1")?;
-        let rows = stmt.query_map([limit], |r| Ok((MessageId(r.get(0)?), r.get(1)?)))?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        let mut rows = stmt.query([limit])?;
+        let mut out = Vec::new();
+        let mut total = 0usize;
+        while let Some(r) = rows.next()? {
+            let id = MessageId(r.get(0)?);
+            let raw: Vec<u8> = r.get(1)?;
+            let next = total.saturating_add(raw.len());
+            if !out.is_empty() && next > MAX_BATCH_BYTES {
+                break;
+            }
+            total = next;
+            out.push((id, raw));
+        }
+        Ok(out)
     }
 }

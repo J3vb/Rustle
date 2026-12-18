@@ -149,26 +149,93 @@ impl MailView {
                 self.send_all(cmds);
             }
             crate::state::Update::Ready { path, version } => {
-                if self.compose.as_deref().into_iter().chain(self.popped.iter().map(|p| &p.compose)).any(|c| {
-                    let c = c.read(cx);
-                    c.busy || c.is_edited(cx)
-                }) {
+                if self.updating {
+                    return;
+                }
+                let reader_editing = self.readers.iter().any(|(_, w)| {
+                    w.read(cx).is_ok_and(|r| {
+                        r.compose.as_deref().is_some_and(|c| {
+                            let c = c.read(cx);
+                            c.busy || c.is_edited(cx)
+                        })
+                    })
+                });
+                if reader_editing
+                    || self.compose.as_deref().into_iter().chain(self.popped.iter().map(|p| &p.compose)).any(|c| {
+                        let c = c.read(cx);
+                        c.busy || c.is_edited(cx)
+                    })
+                {
                     self.state.status = Status::Error("Send or discard your message first, then restart.".into());
                 } else if cfg!(test) {
                     tracing::info!("update install skipped in tests");
                 } else {
-                    match crate::installer::install_and_restart(&path, &version) {
-                        // The new version is starting: stop at once, without waiting for
-                        // a web view that is being made (two Rustles would run side by side).
-                        Ok(()) => {
-                            self.before_quit(cx);
-                            cx.quit();
+                    self.updating = true;
+                    // Verify and replace the executable BEFORE stopping the engine or closing
+                    // child windows, so a failure (e.g. non-writable install directory) leaves
+                    // the running app and engine intact.
+                    cx.spawn(async move |this, cx| {
+                        let replaced = cx
+                            .background_spawn({
+                                let version = version.clone();
+                                async move {
+                                    crate::installer::replace_binary(&path, &version).map_err(|e| e.to_string())
+                                }
+                            })
+                            .await;
+                        let exe = match replaced {
+                            Ok(exe) => exe,
+                            Err(e) => {
+                                tracing::error!(error = %e, "update install failed");
+                                let _ = this.update(cx, |view, cx| {
+                                    view.updating = false;
+                                    view.state.status = Status::Error(format!("Update: {e}"));
+                                    cx.notify();
+                                });
+                                return;
+                            }
+                        };
+                        // Binary swap succeeded: now close child windows/web views and stop the
+                        // engine so rustle.db is released before single::release() and relaunch.
+                        let stopped = this
+                            .update(cx, |view, cx| {
+                                view.before_quit(cx);
+                                view.engine.stop_in_background()
+                            })
+                            .ok()
+                            .flatten();
+                        if let Some(stopped) = stopped {
+                            let (done_tx, done_rx) = async_channel::bounded::<()>(1);
+                            let wait_tx = done_tx.clone();
+                            cx.background_spawn(async move {
+                                let _ = stopped.recv().await;
+                                let _ = wait_tx.try_send(());
+                            })
+                            .detach();
+                            let timer = cx.background_executor().timer(Duration::from_secs(3));
+                            cx.background_spawn(async move {
+                                timer.await;
+                                let _ = done_tx.try_send(());
+                            })
+                            .detach();
+                            let _ = done_rx.recv().await;
                         }
-                        Err(e) => {
-                            tracing::error!(error = %e, "update install failed");
-                            self.state.status = Status::Error(format!("Update: {e}"));
+                        let launched = cx
+                            .background_spawn(async move {
+                                crate::installer::launch_restarted(&exe, &version).map_err(|e| e.to_string())
+                            })
+                            .await;
+                        if let Err(e) = launched {
+                            // The new binary is already on disk and the engine is stopped:
+                            // exit cleanly rather than leaving an engine-less window open.
+                            tracing::error!(
+                                error = %e,
+                                "update installed, but could not start the new version; exiting"
+                            );
                         }
-                    }
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
                 }
             }
             _ => {}

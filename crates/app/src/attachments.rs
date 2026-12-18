@@ -26,13 +26,16 @@ fn hides_the_real_name(c: char) -> bool {
     matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{061C}' | '\u{FEFF}')
 }
 
-/// An attachment name as it may be shown: without direction marks or invisible characters.
+/// Maximum characters kept in a sanitized attachment file name (fits Windows path limits).
+const MAX_SAFE_NAME_CHARS: usize = 200;
+
+/// An attachment name as it may be shown: without direction marks, invisible or control characters.
 pub fn display_name(name: &str) -> String {
-    name.chars().filter(|c| !hides_the_real_name(*c)).collect()
+    name.chars().filter(|c| !hides_the_real_name(*c) && !c.is_control()).collect()
 }
 
 /// Make an attachment's name safe to use as a file name on Windows: no folders,
-/// no reserved characters or device names, no trailing dots or spaces.
+/// no reserved characters or device names, no trailing dots or spaces, and capped length.
 pub fn safe_file_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
     let mut out: String = base
@@ -43,8 +46,19 @@ pub fn safe_file_name(name: &str) -> String {
     while out.ends_with(['.', ' ']) {
         out.pop();
     }
-    let out = out.trim_start().to_string();
-    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let mut out = out.trim_start().to_string();
+    if out.chars().count() > MAX_SAFE_NAME_CHARS {
+        let truncated = match out.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() && ext.chars().count() <= 20 => {
+                let keep = MAX_SAFE_NAME_CHARS.saturating_sub(ext.chars().count() + 1);
+                let head: String = stem.chars().take(keep).collect();
+                format!("{}.{ext}", head.trim_end_matches(['.', ' ']))
+            }
+            _ => out.chars().take(MAX_SAFE_NAME_CHARS).collect(),
+        };
+        out = truncated.trim_end_matches(['.', ' ']).to_string();
+    }
+    let stem = out.split('.').next().unwrap_or("").trim_end_matches([' ', '.']).to_ascii_uppercase();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
         || ((stem.starts_with("COM") || stem.starts_with("LPT"))
             && matches!(&stem[3..], "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
@@ -88,17 +102,30 @@ pub fn mark_as_downloaded(path: &Path) {
     }
 }
 
-/// `dir/name`, or `dir/name (2).ext` etc. if that file already exists.
-pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if !first.exists() {
-        return first;
-    }
+/// Atomically create a new file in `dir` without overwriting an existing file (`create_new`),
+/// trying `name`, then `stem (2)ext`, `stem (3)ext`, ... on collision.
+fn create_unique_file(dir: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+    use std::io::Write;
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),
     };
-    (2..).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).expect("ran out of file names")
+    for attempt in 1u64..=10_000 {
+        let candidate = if attempt == 1 { dir.join(name) } else { dir.join(format!("{stem} ({attempt}){ext}")) };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(e).with_context(|| format!("writing {}", candidate.display()));
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("writing {}", candidate.display())),
+        }
+    }
+    Err(anyhow!("could not pick a free file name for {name}"))
 }
 
 /// Write attachment `index` of a cached message into `dir`. Returns the file written,
@@ -114,8 +141,7 @@ pub fn save(
     let bytes = rustle_protocol::mime::attachment_bytes(&raw, index).ok_or_else(|| anyhow!("attachment not found"))?;
     let (bytes, checked) = crate::scan::attachment_in_time(bytes, filename.to_string())?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let path = unique_path(dir, &safe_file_name(filename));
-    std::fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+    let path = create_unique_file(dir, &safe_file_name(filename), &bytes)?;
     mark_as_downloaded(&path);
     info!(message_id = message.0, index, bytes = bytes.len(), checked, "attachment saved");
     Ok((path, checked))
@@ -241,13 +267,11 @@ mod tests {
     #[test]
     fn unique_names_count_up() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(unique_path(dir.path(), "a.pdf"), dir.path().join("a.pdf"));
-        std::fs::write(dir.path().join("a.pdf"), b"x").unwrap();
-        assert_eq!(unique_path(dir.path(), "a.pdf"), dir.path().join("a (2).pdf"));
-        std::fs::write(dir.path().join("a (2).pdf"), b"x").unwrap();
-        assert_eq!(unique_path(dir.path(), "a.pdf"), dir.path().join("a (3).pdf"));
-        std::fs::write(dir.path().join("README"), b"x").unwrap();
-        assert_eq!(unique_path(dir.path(), "README"), dir.path().join("README (2)"));
+        assert_eq!(create_unique_file(dir.path(), "a.pdf", b"1").unwrap(), dir.path().join("a.pdf"));
+        assert_eq!(create_unique_file(dir.path(), "a.pdf", b"2").unwrap(), dir.path().join("a (2).pdf"));
+        assert_eq!(create_unique_file(dir.path(), "a.pdf", b"3").unwrap(), dir.path().join("a (3).pdf"));
+        assert_eq!(create_unique_file(dir.path(), "README", b"1").unwrap(), dir.path().join("README"));
+        assert_eq!(create_unique_file(dir.path(), "README", b"2").unwrap(), dir.path().join("README (2)"));
     }
 
     /// A store with one message whose body is `raw`.
@@ -309,5 +333,24 @@ mod tests {
         let chosen = dir.path().join("chosen.pdf");
         assert!(save_to(&store, id, a.index, &a.filename, &chosen).is_err());
         assert!(!chosen.exists());
+    }
+
+    #[test]
+    fn hardened_names_and_atomic_save() {
+        assert_eq!(display_name("ok\r\n\x1b[31m\u{202E}bad.pdf"), "ok[31mbad.pdf");
+        assert_eq!(safe_file_name("CON .txt"), "_CON .txt");
+        assert_eq!(safe_file_name("aux .pdf"), "_aux .pdf");
+        let long = format!("{}.pdf", "a".repeat(300));
+        let cleaned = safe_file_name(&long);
+        assert!(cleaned.chars().count() <= MAX_SAFE_NAME_CHARS);
+        assert!(cleaned.ends_with(".pdf"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = create_unique_file(dir.path(), "note.txt", b"one").unwrap();
+        let p2 = create_unique_file(dir.path(), "note.txt", b"two").unwrap();
+        assert_eq!(p1, dir.path().join("note.txt"));
+        assert_eq!(p2, dir.path().join("note (2).txt"));
+        assert_eq!(std::fs::read(&p1).unwrap(), b"one");
+        assert_eq!(std::fs::read(&p2).unwrap(), b"two");
     }
 }

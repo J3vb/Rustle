@@ -1,48 +1,63 @@
-//! COM for the thread that makes a voice or a spell checker.
+//! COM apartment setup for worker threads (spell checker, voice, taskbar button).
 //!
 //! Without its own COM set-up, a thread can still make COM objects while some other
 //! thread happens to hold the shared (multi-threaded) apartment open, such as the
 //! virus check's thread. When that thread ends, the objects die under us and the next
-//! call crashes. So each thread that makes one first joins COM itself, and never leaves:
-//! the objects are kept per thread and may be freed at its very end.
+//! call crashes. Each worker thread therefore joins COM itself and balances it with
+//! `CoUninitialize` via [`ComGuard`] after its COM objects have dropped.
 
-thread_local! {
-    static JOINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// Calls `CoUninitialize` on drop when `CoInitializeEx` returned `S_OK` or `S_FALSE`.
+/// Bind this before creating COM objects so reverse drop order releases them first.
+pub(crate) struct ComGuard {
+    uninit: bool,
 }
 
-/// Make sure this thread has COM. Cheap after the first call on a thread.
-pub(crate) fn ensure() {
-    if JOINED.get() {
-        return;
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.uninit {
+            // SAFETY: balances the successful `CoInitializeEx` on this same thread, after
+            // all COM objects bound later in the same scope have been dropped.
+            #[expect(unsafe_code, reason = "balances CoInitializeEx on this thread")]
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
     }
-    // SAFETY: plain call with no pointers. It is never undone on purpose (see above).
-    // A thread that already has COM in another mode answers RPC_E_CHANGED_MODE,
-    // which is fine: it has COM.
-    #[expect(unsafe_code, reason = "joins COM on this thread")]
+}
+
+/// Join COM in a single-threaded apartment (STA) on this worker thread.
+pub(crate) fn init_sta() -> ComGuard {
+    // SAFETY: plain call with no pointers; balanced by `ComGuard::drop` if `is_ok()`.
+    #[expect(unsafe_code, reason = "joins COM STA on this thread")]
     let joined = unsafe {
         windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED)
     };
-    if joined.is_ok() || joined == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
-        JOINED.set(true);
-        tracing::debug!(result = ?joined, "COM on this thread");
+    if joined.is_ok() {
+        tracing::debug!(result = ?joined, "COM (STA) on this worker thread");
+        ComGuard { uninit: true }
+    } else if joined == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+        tracing::debug!(result = ?joined, "COM already initialized in another mode");
+        ComGuard { uninit: false }
     } else {
-        tracing::warn!(result = ?joined, "CoInitializeEx failed on UI thread");
+        tracing::warn!(result = ?joined, "CoInitializeEx (STA) failed on worker thread");
+        ComGuard { uninit: false }
     }
 }
 
-/// Join COM in the shared (multi-threaded) apartment, for good, on a worker thread
-/// (see `worker`). Such a thread never has to handle window messages for COM, which a
-/// worker can't: it only waits for jobs. As it never leaves, the apartment stays open
-/// for its objects whatever other threads do.
-pub(crate) fn join_free_threaded() {
-    // SAFETY: plain call with no pointers. Never undone on purpose (see above).
-    #[expect(unsafe_code, reason = "joins COM on this thread")]
+/// Join COM in the shared multi-threaded apartment (MTA) on this worker thread.
+pub(crate) fn init_mta() -> ComGuard {
+    // SAFETY: plain call with no pointers; balanced by `ComGuard::drop` if `is_ok()`.
+    #[expect(unsafe_code, reason = "joins COM MTA on this thread")]
     let joined =
         unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
-    if joined.is_ok() || joined == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
-        JOINED.set(true);
-        tracing::debug!(result = ?joined, "COM (free-threaded) on this worker thread");
+    if joined.is_ok() {
+        tracing::debug!(result = ?joined, "COM (MTA) on this worker thread");
+        ComGuard { uninit: true }
+    } else if joined == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+        tracing::debug!(result = ?joined, "COM already initialized in another mode");
+        ComGuard { uninit: false }
     } else {
-        tracing::warn!(result = ?joined, "CoInitializeEx failed on worker thread");
+        tracing::warn!(result = ?joined, "CoInitializeEx (MTA) failed on worker thread");
+        ComGuard { uninit: false }
     }
 }

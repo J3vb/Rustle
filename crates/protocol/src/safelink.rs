@@ -59,11 +59,19 @@ impl LinkCheck {
 pub fn check(url: &str, shown: &[String]) -> LinkCheck {
     let open = url.to_string();
     let Ok(mut parsed) = Url::parse(url.trim()) else { return LinkCheck { open, ..Default::default() } };
+    let mut suspicious_wrapper = false;
     for _ in 0..3 {
         match unwrapped(&parsed) {
-            Some(inner) => parsed = inner,
-            None => break,
+            Unwrap::One(inner) => parsed = inner,
+            Unwrap::Conflicting(inner) => {
+                suspicious_wrapper = true;
+                parsed = inner;
+            }
+            Unwrap::None => break,
         }
+    }
+    if !matches!(unwrapped(&parsed), Unwrap::None) {
+        suspicious_wrapper = true;
     }
     if !matches!(parsed.scheme(), "http" | "https") {
         return LinkCheck { open, ..Default::default() };
@@ -78,7 +86,7 @@ pub fn check(url: &str, shown: &[String]) -> LinkCheck {
             concerns.push(Concern::Mismatch { shown: shown_site });
         }
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    if suspicious_wrapper || !parsed.username().is_empty() || parsed.password().is_some() {
         concerns.push(Concern::HiddenSite);
     }
     match host {
@@ -95,22 +103,38 @@ pub fn check(url: &str, shown: &[String]) -> LinkCheck {
     LinkCheck { site, open, concerns }
 }
 
+enum Unwrap {
+    None,
+    One(Url),
+    Conflicting(Url),
+}
+
 /// The address inside a wrapper link that passes the click on after its own check: Microsoft 365's
 /// Safe Links (`*.safelinks.protection.outlook.com/?url=…`) and Google's
 /// `www.google.com/url?q=…`. `None` for every other link.
-fn unwrapped(url: &Url) -> Option<Url> {
-    let host = url.host_str()?.to_ascii_lowercase();
+fn unwrapped(url: &Url) -> Unwrap {
+    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else { return Unwrap::None };
     let keys: &[&str] =
         if host == "safelinks.protection.outlook.com" || host.ends_with(".safelinks.protection.outlook.com") {
             &["url"]
         } else if matches!(host.as_str(), "www.google.com" | "google.com") && url.path() == "/url" {
             &["q", "url"]
         } else {
-            return None;
+            return Unwrap::None;
         };
-    let inner = url.query_pairs().find(|(k, _)| keys.contains(&k.as_ref()))?.1.into_owned();
-    let inner = Url::parse(&inner).ok()?;
-    matches!(inner.scheme(), "http" | "https").then_some(inner)
+    let mut targets: Vec<Url> = Vec::new();
+    for (k, v) in url.query_pairs() {
+        if !keys.contains(&k.as_ref()) {
+            continue;
+        }
+        if let Ok(inner) = Url::parse(&v)
+            && matches!(inner.scheme(), "http" | "https")
+        {
+            targets.push(inner);
+        }
+    }
+    let Some(first) = targets.first().cloned() else { return Unwrap::None };
+    if targets.iter().skip(1).any(|other| other != &first) { Unwrap::Conflicting(first) } else { Unwrap::One(first) }
 }
 
 fn is_bidi_control(c: char) -> bool {
@@ -162,14 +186,23 @@ pub fn shown_sites(text: &str) -> Vec<String> {
 /// "https://bank.be/login", "bank.com"). `None` for ordinary words like "Click".
 pub fn shown_site(text: &str) -> Option<String> {
     let clean: String = text.chars().filter(|c| !is_invisible(*c)).collect();
-    let t = clean.trim().trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '>']).trim_start_matches(['(', '<']);
-    if t.is_empty() || t.chars().any(char::is_whitespace) || t.contains('@') {
+    let t = clean
+        .trim()
+        .trim_matches(['"', '\'', '“', '”', '‘', '’', '«', '»'])
+        .trim_start_matches(['(', '<', '['])
+        .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '>', ']', '"', '\'', '“', '”', '‘', '’', '«', '»']);
+    if t.is_empty() || t.chars().any(char::is_whitespace) {
         return None;
     }
     let lower = t.to_lowercase();
     let has_scheme = lower.starts_with("http://") || lower.starts_with("https://");
     let full = if has_scheme { t.to_string() } else { format!("https://{t}") };
     let parsed = Url::parse(&full).ok()?;
+    // Plain email addresses ("alice@bank.be") are not web links, but URLs with `@` in the
+    // path or query ("https://paypal.com/verify?email=me@x.com" or "paypal.com/@support") are.
+    if !has_scheme && (!parsed.username().is_empty() || parsed.password().is_some()) {
+        return None;
+    }
     let host = match parsed.host()? {
         Host::Domain(d) => d.to_ascii_lowercase(),
         // "3.50" reads as an IP address too: only an address written out in full counts.
@@ -342,5 +375,17 @@ mod tests {
         for text in ["README.md", "src/main.rs", "setup.py", "See build.sh for more", "notes.pdf"] {
             assert!(check("https://github.com/x/y/blob/main/README.md", &shown(&[text])).is_fine(), "{text}");
         }
+    }
+
+    #[test]
+    fn shown_site_handles_at_in_urls_and_quotes_and_flags_conflicting_wrappers() {
+        assert_eq!(shown_site("https://paypal.com/verify?email=me@x.com").as_deref(), Some("paypal.com"));
+        assert_eq!(shown_site("\"paypal.com\"").as_deref(), Some("paypal.com"));
+        assert_eq!(shown_site("[bank.be]").as_deref(), Some("bank.be"));
+        assert_eq!(shown_site("me@paypal.com"), None);
+        let c = check("https://evil.example/", &shown(&["https://paypal.com/verify?email=me@x.com"]));
+        assert!(c.concerns.iter().any(|x| matches!(x, Concern::Mismatch { .. })), "{c:?}");
+        let dup = check("https://www.google.com/url?q=https%3A%2F%2Fbank.be%2F&url=https%3A%2F%2Fevil.example%2F", &[]);
+        assert!(dup.concerns.contains(&Concern::HiddenSite), "{dup:?}");
     }
 }

@@ -3,6 +3,7 @@
 
 #![expect(clippy::print_stdout, reason = "a command-line tool prints its answers")]
 
+use std::io::Write;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -103,7 +104,7 @@ enum AccountsCmd {
 
 /// Open the encrypted database; asks for the unlock password when one is set.
 fn open_store(paths: &AppPaths) -> Result<Store> {
-    let slot = rustle_accounts::KeyringKeySlot;
+    let slot = rustle_accounts::KeyringKeySlot::for_db(paths.db_path());
     let vault = Vault::new(&slot);
     let key = match vault.open_without_password()? {
         Some(key) => key,
@@ -112,13 +113,20 @@ fn open_store(paths: &AppPaths) -> Result<Store> {
             vault.unlock(&password)?
         }
     };
-    match Store::open(paths.db_path(), &key) {
+    let store = match Store::open(paths.db_path(), &key) {
         Err(StoreError::WrongKey) => bail!(
             "the database at {} cannot be opened with the saved key; start the app to start fresh",
             paths.db_path().display()
         ),
-        r => r.context("opening database"),
+        r => r.context("opening database")?,
+    };
+    if let Ok(accounts) = store.list_accounts() {
+        let ids: Vec<_> = accounts.into_iter().map(|a| a.id).collect();
+        if let Err(e) = slot.migrate_legacy_profile(&ids, &KeyringSecrets) {
+            tracing::warn!(error = %e, "could not migrate legacy keyring entries to scoped RUSTLE_HOME service");
+        }
     }
+    Ok(store)
 }
 
 #[tokio::main]
@@ -131,23 +139,28 @@ async fn main() -> Result<()> {
         ..Default::default()
     });
     let cli = Cli::parse();
+    if let Cmd::Paths = cli.command {
+        println!("database: {}", paths.db_path().display());
+        println!("logs:     {}", paths.log_dir().display());
+        println!("oauth:    {}", paths.oauth_clients().display());
+        return Ok(());
+    }
     let store = open_store(&paths)?;
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecrets);
-    let oauth_clients = OAuthClients::load(&paths.oauth_clients())?;
+    let load_oauth = || OAuthClients::load(&paths.oauth_clients()).context("loading oauth_clients.toml");
 
     match cli.command {
-        Cmd::Paths => {
-            println!("database: {}", paths.db_path().display());
-            println!("logs:     {}", paths.log_dir().display());
-            println!("oauth:    {}", paths.oauth_clients().display());
-        }
-        Cmd::Accounts(cmd) => accounts(cmd, &store, secrets, &oauth_clients).await?,
+        Cmd::Paths => unreachable!(),
+        Cmd::Accounts(cmd) => accounts(cmd, &store, secrets, &paths.oauth_clients()).await?,
         Cmd::Sync { account } => {
+            let oauth_clients = load_oauth()?;
             let creds = StoredCredentials::new(secrets, oauth_clients);
-            for acc in store.list_accounts()?.into_iter().filter(|a| account.is_none_or(|id| a.id.0 == id)) {
+            let list = select_accounts(&store, account)?;
+            for acc in list {
                 let r = sync_account(&store, &ImapBackend, &creds, &acc, &SyncOptions::default()).await;
                 match r {
-                    Ok(r) => println!(
+                    Ok(r) => writeln!(
+                        std::io::stdout(),
                         "{}: {} folders, {} new, {} flag changes, {} removed, {} folder errors in {:.1}s",
                         acc.config.email,
                         r.folders,
@@ -156,16 +169,23 @@ async fn main() -> Result<()> {
                         r.removed_messages,
                         r.folder_errors.len(),
                         r.duration.as_secs_f32()
-                    ),
-                    Err(e) => println!("{}: FAILED: {e}", acc.config.email),
+                    )?,
+                    Err(e) => writeln!(std::io::stdout(), "{}: FAILED: {e}", acc.config.email)?,
                 }
             }
         }
         Cmd::Folders { account } => {
-            for acc in store.list_accounts()?.into_iter().filter(|a| account.is_none_or(|id| a.id.0 == id)) {
-                println!("{} ({})", acc.config.email, acc.id);
+            for acc in select_accounts(&store, account)? {
+                writeln!(std::io::stdout(), "{} ({})", acc.config.email, acc.id)?;
                 for f in store.list_folders(acc.id)? {
-                    println!("  [{:>4}] {:<40} {:>5} unread / {:>6}", f.id.0, f.path, f.unread, f.total);
+                    writeln!(
+                        std::io::stdout(),
+                        "  [{:>4}] {:<40} {:>5} unread / {:>6}",
+                        f.id.0,
+                        f.path,
+                        f.unread,
+                        f.total
+                    )?;
                 }
             }
         }
@@ -181,6 +201,8 @@ async fn main() -> Result<()> {
         }
         Cmd::Send { account, to, subject, body } => {
             let acc = store.get_account(AccountId(account))?;
+            let oauth_clients =
+                if acc.config.auth == AuthKind::OAuth2 { load_oauth()? } else { OAuthClients::default() };
             let creds = StoredCredentials::new(secrets, oauth_clients).credentials(&acc).await?;
             let msg = rustle_protocol::smtp::build(&rustle_protocol::smtp::Draft {
                 from: &acc.config.email,
@@ -207,11 +229,18 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn select_accounts(store: &Store, account: Option<i64>) -> Result<Vec<rustle_domain::Account>> {
+    match account {
+        Some(id) => Ok(vec![store.get_account(AccountId(id)).with_context(|| format!("unknown account {id}"))?]),
+        None => Ok(store.list_accounts()?),
+    }
+}
+
 async fn accounts(
     cmd: AccountsCmd,
     store: &Store,
     secrets: Arc<dyn SecretStore>,
-    clients: &OAuthClients,
+    oauth_path: &std::path::Path,
 ) -> Result<()> {
     match cmd {
         AccountsCmd::List => {
@@ -272,41 +301,55 @@ async fn accounts(
             if cfg.imap.host.is_empty() || cfg.smtp.host.is_empty() {
                 bail!("custom provider needs --imap-host and --smtp-host");
             }
+            // Obtain credentials before creating the DB row so a cancelled or failed sign-in
+            // never leaves a half-added account behind.
+            let (kind, secret) = obtain_secret(&cfg, oauth_path).await?;
             let id = store.insert_account(&cfg)?;
-            if let Err(e) = sign_in(store, id, secrets, clients).await {
-                store.delete_account(id)?;
-                return Err(e);
+            if let Err(e) = secrets.set(id, kind, &secret) {
+                let _ = store.delete_account(id);
+                return Err(e.into());
             }
+            println!("credentials saved to the system keychain");
             println!("account {} added; run `rustle-cli sync --account {}`", id.0, id.0);
         }
-        AccountsCmd::Signin { id } => sign_in(store, AccountId(id), secrets, clients).await?,
+        AccountsCmd::Signin { id } => {
+            let acc = store.get_account(AccountId(id))?;
+            let (kind, secret) = obtain_secret(&acc.config, oauth_path).await?;
+            secrets.set(acc.id, kind, &secret)?;
+            println!("credentials saved to the system keychain");
+        }
         AccountsCmd::Remove { id } => {
-            store.delete_account(AccountId(id))?;
-            secrets.delete_all(AccountId(id))?;
+            let id = AccountId(id);
+            let _ = store.get_account(id)?;
+            secrets.delete_all(id)?;
+            store.delete_account(id)?;
             println!("removed");
         }
     }
     Ok(())
 }
 
-async fn sign_in(store: &Store, id: AccountId, secrets: Arc<dyn SecretStore>, clients: &OAuthClients) -> Result<()> {
-    let acc = store.get_account(id)?;
-    match acc.config.auth {
+async fn obtain_secret(
+    cfg: &rustle_domain::AccountConfig,
+    oauth_path: &std::path::Path,
+) -> Result<(SecretKind, zeroize::Zeroizing<String>)> {
+    match cfg.auth {
         AuthKind::Password => {
             let pw = zeroize::Zeroizing::new(match std::env::var("RUSTLE_PASSWORD") {
                 Ok(pw) => pw,
-                Err(_) => rpassword::prompt_password(format!("Password for {}: ", acc.config.email))?,
+                Err(_) => rpassword::prompt_password(format!("Password for {}: ", cfg.email))?,
             });
-            secrets.set(id, SecretKind::Password, &pw)?;
+            Ok((SecretKind::Password, pw))
         }
         AuthKind::OAuth2 => {
-            let provider = clients.provider(acc.config.provider)?;
+            let clients = OAuthClients::load(oauth_path).context("loading oauth_clients.toml")?;
+            let provider = clients.provider(cfg.provider)?;
             println!("A browser window opens for {} sign-in...", provider.name);
-            let tokens = oauth::authorize_interactive(&provider, &acc.config.email).await?;
-            let rt = zeroize::Zeroizing::new(tokens.refresh_token.context("provider did not return a refresh token")?);
-            secrets.set(id, SecretKind::RefreshToken, &rt)?;
+            let tokens = oauth::authorize_interactive(&provider, &cfg.email).await?;
+            let rt = zeroize::Zeroizing::new(
+                tokens.refresh_token.clone().context("provider did not return a refresh token")?,
+            );
+            Ok((SecretKind::RefreshToken, rt))
         }
     }
-    println!("credentials saved to the system keychain");
-    Ok(())
 }

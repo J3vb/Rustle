@@ -44,11 +44,29 @@ pub enum OAuthError {
     Expired(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ClientConfig {
     pub client_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<String>,
+}
+
+impl Drop for ClientConfig {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(secret) = &mut self.client_secret {
+            secret.zeroize();
+        }
+    }
+}
+
+impl std::fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &self.client_secret.as_ref().map(|_| "[hidden]"))
+            .finish()
+    }
 }
 
 /// Contents of `oauth_clients.toml`.
@@ -78,17 +96,47 @@ impl OAuthClients {
         toml::from_str(text).map_err(|e| OAuthError::Config(e.to_string()))
     }
 
-    /// Write the ids to `path`: first to a `.part` file next to it, then over the
-    /// old file, so a crash halfway never leaves half a file. Makes the folder if needed.
+    /// Write the ids to `path`: first to a fresh private `.part` file next to it, then
+    /// over the old file, so a crash halfway never leaves half a file. Makes the folder if needed.
     pub fn save(&self, path: &Path) -> Result<(), OAuthError> {
+        use std::io::Write;
+        static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let text = toml::to_string(self).map_err(|e| OAuthError::Config(e.to_string()))?;
         let io = |e: std::io::Error| OAuthError::Config(e.to_string());
-        if let Some(dir) = path.parent() {
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(dir).map_err(io)?;
         }
-        let part = path.with_extension("toml.part");
-        std::fs::write(&part, format!("{FILE_HEADER}{text}")).map_err(io)?;
-        std::fs::rename(&part, path).map_err(io)?;
+        let pid = std::process::id();
+        let (part, mut file) = loop {
+            let n = NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut candidate = path.as_os_str().to_owned();
+            candidate.push(format!(".{pid}-{n}.part"));
+            let candidate = PathBuf::from(candidate);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(io(e)),
+            }
+        };
+        let write_result = file.write_all(format!("{FILE_HEADER}{text}").as_bytes()).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&part);
+            return Err(io(e));
+        }
+        if let Err(e) = std::fs::rename(&part, path) {
+            let _ = std::fs::remove_file(&part);
+            return Err(io(e));
+        }
         info!(google = self.google.is_some(), microsoft = self.microsoft.is_some(), "own sign-in ids saved");
         Ok(())
     }
@@ -181,11 +229,17 @@ impl OAuthProvider {
     }
 
     pub fn microsoft(client: ClientConfig) -> Self {
+        let mut scopes: Vec<String> = Vec::new();
+        for s in MS_MAIL_SCOPES.iter().chain(MS_GRAPH_SCOPES.iter()) {
+            if !scopes.iter().any(|existing| existing == s) {
+                scopes.push((*s).to_string());
+            }
+        }
         Self {
             name: "Microsoft",
             auth_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize".into(),
             token_url: "https://login.microsoftonline.com/common/oauth2/v2.0/token".into(),
-            scopes: [MS_MAIL_SCOPES, MS_GRAPH_SCOPES].concat().into_iter().map(String::from).collect(),
+            scopes,
             mail_scopes: MS_MAIL_SCOPES.iter().map(|s| s.to_string()).collect(),
             calendar_scopes: MS_GRAPH_SCOPES.iter().map(|s| s.to_string()).collect(),
             client,
@@ -210,6 +264,16 @@ pub struct TokenSet {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at: Option<Instant>,
+}
+
+impl Drop for TokenSet {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.access_token.zeroize();
+        if let Some(rt) = &mut self.refresh_token {
+            rt.zeroize();
+        }
+    }
 }
 
 /// Never shows the tokens, so a `?tokens` in a log line cannot leak them.
@@ -255,10 +319,16 @@ fn to_token_set<T: TokenResponse>(t: &T) -> TokenSet {
 /// Run the full browser sign-in. `login_hint` pre-fills the email on the provider's page.
 #[instrument(skip_all, fields(provider = p.name))]
 pub async fn authorize_interactive(p: &OAuthProvider, login_hint: &str) -> Result<TokenSet, OAuthError> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
+    let listener_v4 = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener_v4.local_addr()?.port();
+    // When `redirect_host` is `localhost`, some browsers resolve `::1` before `127.0.0.1`.
+    let listener_v6 = if p.redirect_host == "localhost" {
+        TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).await.ok()
+    } else {
+        None
+    };
     let redirect = format!("http://{}:{}", p.redirect_host, port);
-    debug!(%redirect, "listening for OAuth redirect");
+    debug!(%redirect, ipv6 = listener_v6.is_some(), "listening for OAuth redirect");
 
     let mut client = BasicClient::new(ClientId::new(p.client.client_id.clone()))
         .set_auth_uri(AuthUrl::new(p.auth_url.clone()).map_err(|e| OAuthError::Config(e.to_string()))?)
@@ -286,9 +356,12 @@ pub async fn authorize_interactive(p: &OAuthProvider, login_hint: &str) -> Resul
         warn!(error = %e, provider = p.name, "could not open browser for sign-in");
     }
 
-    let (code, _) = tokio::time::timeout(Duration::from_secs(300), wait_for_redirect(&listener, csrf.secret()))
-        .await
-        .map_err(|_| OAuthError::Timeout)??;
+    let (code, _) = tokio::time::timeout(
+        Duration::from_secs(300),
+        wait_for_redirect_listeners(&listener_v4, listener_v6.as_ref(), csrf.secret(), REQUEST_LINE_TIMEOUT),
+    )
+    .await
+    .map_err(|_| OAuthError::Timeout)??;
 
     let mut exchange = client.exchange_code(AuthorizationCode::new(code)).set_pkce_verifier(verifier);
     if !p.mail_scopes.is_empty() {
@@ -345,31 +418,52 @@ fn describe_token_error<E: std::error::Error>(e: &E) -> String {
     s
 }
 
-/// How long one browser connection gets to send its request line.
+/// How long one browser connection gets for its whole request/response cycle.
 const REQUEST_LINE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest request line read from a connection.
 const MAX_REQUEST_LINE: u64 = 8 * 1024;
 
-async fn wait_for_redirect(listener: &TcpListener, state: &str) -> Result<(String, String), OAuthError> {
-    wait_for_redirect_with(listener, state, REQUEST_LINE_TIMEOUT).await
-}
-
-/// Wait for the browser to come back with our `state`. Requests without it (a
-/// favicon, or a web page or program on this computer guessing the port) get
-/// "waiting" and are otherwise ignored, so they cannot end or spoil the sign-in.
+#[cfg(test)]
 async fn wait_for_redirect_with(
     listener: &TcpListener,
     state: &str,
     per_connection: Duration,
 ) -> Result<(String, String), OAuthError> {
+    wait_for_redirect_listeners(listener, None, state, per_connection).await
+}
+
+async fn accept_either(v4: &TcpListener, v6: Option<&TcpListener>) -> std::io::Result<tokio::net::TcpStream> {
+    match v6 {
+        Some(v6) => tokio::select! {
+            res = v4.accept() => res.map(|(s, _)| s),
+            res = v6.accept() => res.map(|(s, _)| s),
+        },
+        None => v4.accept().await.map(|(s, _)| s),
+    }
+}
+
+/// Wait for the browser to come back with our `state`. Requests without it (a
+/// favicon, or a web page or program on this computer guessing the port) get
+/// "waiting" and are otherwise ignored, so they cannot end or spoil the sign-in.
+async fn wait_for_redirect_listeners(
+    listener_v4: &TcpListener,
+    listener_v6: Option<&TcpListener>,
+    state: &str,
+    per_connection: Duration,
+) -> Result<(String, String), OAuthError> {
     loop {
-        let (mut stream, _) = listener.accept().await?;
+        let mut stream = accept_either(listener_v4, listener_v6).await?;
+        let deadline = tokio::time::Instant::now() + per_connection;
         let mut reader = BufReader::new(&mut stream);
         let mut line = String::new();
         // Browsers open spare connections and send nothing on them. Waiting on one
         // would keep the real redirect, on the next connection, from being read.
         let mut limited = tokio::io::AsyncReadExt::take(&mut reader, MAX_REQUEST_LINE);
-        match tokio::time::timeout(per_connection, limited.read_line(&mut line)).await {
+        match tokio::time::timeout_at(deadline, limited.read_line(&mut line)).await {
+            Ok(Ok(0)) => {
+                debug!("redirect connection closed without data; waiting for the next one");
+                continue;
+            }
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 debug!(error = %e, "redirect connection dropped; waiting for the next one");
@@ -384,7 +478,7 @@ async fn wait_for_redirect_with(
         for _ in 0..64 {
             let mut hdr = String::new();
             let mut hdr_reader = tokio::io::AsyncReadExt::take(&mut reader, 4096);
-            match tokio::time::timeout(per_connection, hdr_reader.read_line(&mut hdr)).await {
+            match tokio::time::timeout_at(deadline, hdr_reader.read_line(&mut hdr)).await {
                 Ok(Ok(0)) => break,
                 Ok(Ok(n)) => {
                     header_bytes += n;
@@ -414,9 +508,12 @@ async fn wait_for_redirect_with(
             body.len(),
             body
         );
-        let _ = stream.write_all(response.as_bytes()).await;
-        let _ = stream.flush().await;
-        let _ = stream.shutdown().await;
+        let _ = tokio::time::timeout_at(deadline, async {
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.flush().await;
+            let _ = stream.shutdown().await;
+        })
+        .await;
         match result {
             Err(OAuthError::BadRedirect(_)) => continue,
             other => return other,
@@ -678,6 +775,7 @@ mod tests {
     fn microsoft_asks_once_but_gets_one_token_per_service() {
         let ms = OAuthProvider::microsoft(ClientConfig { client_id: "m".into(), client_secret: None });
         assert!(ms.scopes.iter().any(|s| s.contains("IMAP")) && ms.scopes.iter().any(|s| s.contains("graph")));
+        assert_eq!(ms.scopes.iter().filter(|s| s.as_str() == "offline_access").count(), 1);
         assert!(ms.mail_scopes.iter().all(|s| !s.contains("graph.microsoft.com")));
         assert!(ms.calendar_scopes.iter().all(|s| !s.contains("outlook.office.com")));
         assert!(ms.calendar_scopes.iter().any(|s| s.ends_with("Calendars.ReadWrite")));
@@ -688,10 +786,18 @@ mod tests {
     }
 
     #[test]
+    fn client_config_debug_hides_secret() {
+        let cfg = ClientConfig { client_id: "id".into(), client_secret: Some("super-secret".into()) };
+        let shown = format!("{cfg:?}");
+        assert!(!shown.contains("super-secret"), "{shown}");
+        assert!(shown.contains("[hidden]"), "{shown}");
+    }
+
+    #[test]
     fn token_expiry() {
-        let t = TokenSet { access_token: "a".into(), refresh_token: None, expires_at: None };
+        let mut t = TokenSet { access_token: "a".into(), refresh_token: None, expires_at: None };
         assert!(!t.is_expired());
-        let t = TokenSet { expires_at: Some(Instant::now() + Duration::from_secs(30)), ..t };
+        t.expires_at = Some(Instant::now() + Duration::from_secs(30));
         assert!(t.is_expired());
     }
 }

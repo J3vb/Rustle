@@ -57,9 +57,11 @@ impl MailView {
             self.state
                 .page_picture_names()
                 .iter()
+                .filter(|src| self.picture_allowed(src))
                 .filter_map(|src| {
                     let pic = self.state.pictures.get(src)?;
-                    Some((rustle_protocol::original::picture_address(src), (pic.mime.clone(), pic.data.clone())))
+                    let mime = rustle_engine::images::drawable(&pic.data)?;
+                    Some((rustle_protocol::original::picture_address(src), (mime.to_string(), pic.data.clone())))
                 })
                 .collect()
         } else {
@@ -77,9 +79,11 @@ impl MailView {
     fn print_mail(&mut self, id: MessageId, cx: &mut Context<Self>) {
         let (Some(maker), Some((page, title))) = (self.web_maker(), self.print_page(id)) else { return };
         tracing::info!(mail = id.0, pictures = page.files.len(), "print window opens");
+        let main = self.main.clone().unwrap_or_else(|| cx.entity().downgrade());
         let bounds = Bounds::centered(None, size(px(820.), px(900.)), cx);
         // The window is made after this click is done, not in the middle of it.
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
+            let main_for_view = main.clone();
             let opened = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -88,36 +92,99 @@ impl MailView {
                 },
                 move |window, cx| {
                     let parent = HasWindowHandle::window_handle(window).ok().map(|h| h.as_raw());
-                    cx.new(|cx| PrintView::new(page, maker, parent, cx))
+                    let handle = Window::window_handle(window);
+                    let view = cx.new(|cx| PrintView::new(page, maker, parent, handle, main_for_view, cx));
+                    let closing = view.downgrade();
+                    window.on_window_should_close(cx, move |_, cx| {
+                        closing.update(cx, |view, cx| view.ready_to_close(cx)).unwrap_or(true)
+                    });
+                    view
                 },
             );
-            if let Err(e) = opened.await {
-                tracing::error!(error = %e, "could not open the print window");
+            match opened.await {
+                Ok(window) => {
+                    let kept = this.update(cx, |view, cx| {
+                        if view.store_if_unlocked(cx).is_none() {
+                            return false;
+                        }
+                        view.print_windows.retain(|w| w.is_active(cx).is_some());
+                        view.print_windows.push(window);
+                        true
+                    });
+                    if !kept.unwrap_or(false) {
+                        let _ = window.update(cx, |view, window, cx| {
+                            if view.ready_to_close(cx) {
+                                window.remove_window();
+                            }
+                        });
+                    }
+                }
+                Err(e) => tracing::error!(error = %e, "could not open the print window"),
             }
         })
         .detach();
     }
 }
 
+enum PrintPane {
+    Starting,
+    Ready(Rc<RefCell<Box<dyn WebPane>>>),
+    Closing,
+    Closed,
+    Failed,
+}
+
 pub(super) struct PrintView {
     page: Page,
-    pane: Option<Rc<RefCell<Box<dyn WebPane>>>>,
+    pane: PrintPane,
     note: SharedString,
+    window: gpui::AnyWindowHandle,
+    main: gpui::WeakEntity<MailView>,
 }
 
 impl PrintView {
-    fn new(page: Page, maker: WebMaker, parent: Option<RawWindowHandle>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        page: Page,
+        maker: WebMaker,
+        parent: Option<RawWindowHandle>,
+        window: gpui::AnyWindowHandle,
+        main: gpui::WeakEntity<MailView>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.spawn(async move |this, cx| {
             // Making the web view lets window messages through; step out of this update first.
             cx.background_executor().spawn(async {}).await;
+            let go_on = this.update(cx, |view, cx| {
+                if view.is_locked(cx) || matches!(view.pane, PrintPane::Closing | PrintPane::Closed) {
+                    view.pane = PrintPane::Closed;
+                    let win = view.window;
+                    cx.defer(move |cx| {
+                        let _ = win.update(cx, |_, window, _| window.remove_window());
+                    });
+                    return false;
+                }
+                true
+            });
+            if !go_on.unwrap_or(false) {
+                return;
+            }
             // Links are not followed in the print window: nobody listens.
             let (links, _) = async_channel::bounded::<rustle_webpane::FromPage>(1);
             let made = maker(parent, links);
             let ready = this.update(cx, |view, cx| {
+                if view.is_locked(cx) || matches!(view.pane, PrintPane::Closing | PrintPane::Closed) {
+                    drop(made);
+                    view.pane = PrintPane::Closed;
+                    let win = view.window;
+                    cx.defer(move |cx| {
+                        let _ = win.update(cx, |_, window, _| window.remove_window());
+                    });
+                    return false;
+                }
                 match made {
                     Ok(mut pane) => match pane.show(&view.page) {
                         Ok(()) => {
-                            view.pane = Some(Rc::new(RefCell::new(pane)));
+                            view.pane = PrintPane::Ready(Rc::new(RefCell::new(pane)));
                             view.note = "".into();
                         }
                         Err(e) => view.failed(e),
@@ -125,25 +192,62 @@ impl PrintView {
                     Err(e) => view.failed(e),
                 }
                 cx.notify();
-                view.pane.is_some()
+                matches!(view.pane, PrintPane::Ready(_))
             });
             if !matches!(ready, Ok(true)) {
                 return;
             }
             cx.background_executor().timer(SETTLE).await;
-            let _ = this.update(cx, |view, cx| view.print(cx));
+            let _ = this.update(cx, |view, cx| {
+                if !view.is_locked(cx) {
+                    view.print(cx);
+                }
+            });
         })
         .detach();
-        Self { page, pane: None, note: "Getting the page ready…".into() }
+        Self { page, pane: PrintPane::Starting, note: "Getting the page ready…".into(), window, main }
+    }
+
+    fn is_locked(&self, cx: &gpui::App) -> bool {
+        self.main.upgrade().is_none_or(|m| m.read(cx).away.away.locking)
+    }
+
+    /// Drop the web view before the window closes, or defer closing until WebView2 finishes starting.
+    pub(super) fn ready_to_close(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.pane {
+            PrintPane::Closing => false,
+            PrintPane::Starting => {
+                self.pane = PrintPane::Closing;
+                let win = self.window;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(super::web::WAIT_FOR_WEB_BEFORE_CLOSING).await;
+                    let _ = this.update(cx, |view, cx| {
+                        if matches!(view.pane, PrintPane::Closing) {
+                            view.pane = PrintPane::Closed;
+                            cx.defer(move |cx| {
+                                let _ = win.update(cx, |_, window, _| window.remove_window());
+                            });
+                        }
+                    });
+                })
+                .detach();
+                false
+            }
+            PrintPane::Ready(_) | PrintPane::Failed | PrintPane::Closed => {
+                self.pane = PrintPane::Closed;
+                true
+            }
+        }
     }
 
     fn failed(&mut self, error: String) {
         tracing::warn!(%error, "no web view for printing");
+        self.pane = PrintPane::Failed;
         self.note = format!("Printing does not work on this computer ({error}).").into();
     }
 
     fn print(&mut self, cx: &mut Context<Self>) {
-        let Some(pane) = &self.pane else { return };
+        let PrintPane::Ready(pane) = &self.pane else { return };
         if let Err(e) = pane.borrow_mut().print() {
             tracing::warn!(error = %e, "could not open the print window");
             self.note = format!("Could not print: {e}").into();
@@ -154,7 +258,10 @@ impl PrintView {
 
 impl Render for PrintView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let pane = self.pane.clone();
+        let pane = match &self.pane {
+            PrintPane::Ready(pane) => Some(pane.clone()),
+            _ => None,
+        };
         let bar = div()
             .flex()
             .flex_none()
@@ -171,11 +278,13 @@ impl Render for PrintView {
                     .debug_selector(|| "print-again".into())
                     .on_click(cx.listener(|this, _, _, cx| this.print(cx))),
             )
-            .child(
-                hint_button("print-close", "Close", "")
-                    .debug_selector(|| "print-close".into())
-                    .on_click(|_, window, _| window.remove_window()),
-            );
+            .child(hint_button("print-close", "Close", "").debug_selector(|| "print-close".into()).on_click(
+                cx.listener(|this, _, window, cx| {
+                    if this.ready_to_close(cx) {
+                        window.remove_window();
+                    }
+                }),
+            ));
         div().size_full().flex().flex_col().bg(gpui::white()).text_color(Theme::text()).child(bar).child(
             div().debug_selector(|| "print-page".into()).flex_1().child(
                 canvas(

@@ -169,7 +169,13 @@ fn an_html_mail_is_shown_in_its_original_look(cx: &mut TestAppContext) {
         vec![Command::FetchImages { message: first, urls: vec![LOGO.into(), SMALL.into()] }],
         "all pictures of the page"
     );
-    view.read_with(cx, |v, _| v.state.store().save_web_image(LOGO, "image/png", b"png").unwrap());
+    const TINY_PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+        0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D,
+        0xB4, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    view.read_with(cx, |v, _| v.state.store().save_web_image(LOGO, "image/png", TINY_PNG).unwrap());
     rec.events.try_send(Event::ImagesReady { message: first }).unwrap();
     cx.run_until_parked();
     let seen = seen.borrow();
@@ -743,6 +749,78 @@ fn print_stays_in_the_row_while_the_next_mail_loads(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(seen.borrow().asked, asked, "nothing to print yet: no print window");
     assert_ne!(first, third);
+}
+
+#[gpui::test]
+fn print_blocks_flagged_images_and_closes_when_locked_and_svg_never_reaches_web(cx: &mut TestAppContext) {
+    use rustle_storage::{KeySlot, MemorySlot, Vault};
+    let (view, rec, cx, seen, first, _) = open_shop_mail(cx);
+    // SVG bytes disguised as image/png must never reach the web view or print pane.
+    click(cx, "show-pictures");
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
+    view.read_with(cx, |v, _| {
+        v.state.store().save_web_image(LOGO, "image/png", svg).unwrap();
+        v.state.store().save_web_image(SMALL, "image/png", &crate::scan::tests::eicar()).unwrap();
+    });
+    rec.events.try_send(Event::ImagesReady { message: first }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        seen.borrow().loads.last().map(|l| &l.1),
+        Some(&Vec::<String>::new()),
+        "SVG and EICAR-flagged images must never be served to the web view"
+    );
+
+    // Print must also exclude SVG and flagged images.
+    click(cx, "print");
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 2, "print window opened");
+    assert_eq!(
+        seen.borrow().loads.last().map(|l| &l.1),
+        Some(&Vec::<String>::new()),
+        "print page must enforce picture_allowed and images::drawable"
+    );
+
+    // Locking closes the print window too (no decrypted mail left open on screen).
+    let slot: Arc<dyn KeySlot> = Arc::new(MemorySlot::default());
+    let key = Vault::new(&*slot).open_without_password().unwrap().unwrap();
+    let password = format!("{:?}-made-up", std::time::Instant::now());
+    Vault::new(&*slot).set_password(&key, &password).unwrap();
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(crate::lock::Security { slot, key }), cx);
+        v.lock_now(crate::away::Why::Asked, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1, "print window closed on lock");
+}
+
+#[gpui::test]
+fn web_view_hides_behind_password_dialog_and_snoozed_list(cx: &mut TestAppContext) {
+    use rustle_storage::{KeySlot, MemorySlot, Vault};
+    let (view, _rec, cx, seen, ..) = open_shop_mail(cx);
+    assert!(seen.borrow().visible);
+
+    view.update(cx, |v, cx| {
+        v.show_snoozed = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(!seen.borrow().visible, "web view must hide behind Snoozed list");
+    view.update(cx, |v, cx| {
+        v.show_snoozed = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(seen.borrow().visible);
+
+    let slot: Arc<dyn KeySlot> = Arc::new(MemorySlot::default());
+    let key = Vault::new(&*slot).open_without_password().unwrap().unwrap();
+    view.update(cx, |v, cx| {
+        v.use_security(Some(crate::lock::Security { slot, key }), cx);
+        v.ask_password(crate::lock::PasswordAsk::Set, cx);
+    });
+    cx.run_until_parked();
+    assert!(!seen.borrow().visible, "web view must hide behind PasswordDialog");
 }
 
 /// Codex review of PR 151: the web view is a window of its own over GPUI, so it covered

@@ -138,3 +138,18 @@ fn a_link_text_split_by_styling_is_read_whole() {
         mail("From: <a@bank.example>", r#"<p><a href="https://www.bank.example/">www.bank.<b>example</b></a></p>"#);
     assert!(parse_body(&raw).scam.is_empty(), "no mismatch against a part of the name");
 }
+
+#[test]
+fn quoted_auth_results_and_multiple_milter_headers_are_not_bypassed() {
+    assert!(auth_failed(r#"mx.example; spf=pass smtp.mailfrom="a; dmarc=pass "@evil.example; dmarc=fail"#));
+    assert!(auth_failed(r#"mx.example; spf=pass smtp.mailfrom="a("@evil.example; dmarc=fail"#));
+    let raw = mail(
+        "Authentication-Results: mx.example.org; dkim=pass\r\n\
+         Authentication-Results: mx.example.org; dmarc=fail header.from=bank.example\r\n\
+         Received: from mx.example.org\r\n\
+         Authentication-Results: attacker.example; dmarc=pass\r\n\
+         From: Bank <alerts@bank.example>",
+        "<p>Hi</p>",
+    );
+    assert_eq!(parse_body(&raw).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
+}

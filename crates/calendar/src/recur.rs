@@ -70,7 +70,7 @@ pub(crate) fn known_zone(tzid: &str) -> Option<chrono_tz::Tz> {
     {
         return Some(z);
     }
-    // Outlook writes Windows zone names.
+    // Outlook writes Windows zone names (CLDR windowsZones mapping).
     let iana = match tzid {
         "Romance Standard Time" => "Europe/Brussels",
         "W. Europe Standard Time" => "Europe/Berlin",
@@ -81,10 +81,57 @@ pub(crate) fn known_zone(tzid: &str) -> Option<chrono_tz::Tz> {
         "E. Europe Standard Time" => "Europe/Chisinau",
         "FLE Standard Time" => "Europe/Kiev",
         "GTB Standard Time" => "Europe/Bucharest",
-        "Eastern Standard Time" => "America/New_York",
+        "Russian Standard Time" => "Europe/Moscow",
+        "Turkey Standard Time" => "Europe/Istanbul",
+        "Israel Standard Time" => "Asia/Jerusalem",
+        "Egypt Standard Time" => "Africa/Cairo",
+        "South Africa Standard Time" => "Africa/Johannesburg",
+        "W. Central Africa Standard Time" => "Africa/Lagos",
+        "E. Africa Standard Time" => "Africa/Nairobi",
+        "Arab Standard Time" => "Asia/Riyadh",
+        "Arabian Standard Time" => "Asia/Dubai",
+        "Iran Standard Time" => "Asia/Tehran",
+        "Pakistan Standard Time" => "Asia/Karachi",
+        "West Asia Standard Time" => "Asia/Tashkent",
+        "India Standard Time" => "Asia/Kolkata",
+        "Sri Lanka Standard Time" => "Asia/Colombo",
+        "Nepal Standard Time" => "Asia/Kathmandu",
+        "Central Asia Standard Time" => "Asia/Almaty",
+        "Bangladesh Standard Time" => "Asia/Dhaka",
+        "SE Asia Standard Time" => "Asia/Bangkok",
+        "China Standard Time" => "Asia/Shanghai",
+        "Singapore Standard Time" => "Asia/Singapore",
+        "Taipei Standard Time" => "Asia/Taipei",
+        "W. Australia Standard Time" => "Australia/Perth",
+        "Tokyo Standard Time" => "Asia/Tokyo",
+        "Korea Standard Time" => "Asia/Seoul",
+        "Cen. Australia Standard Time" => "Australia/Adelaide",
+        "AUS Central Standard Time" => "Australia/Darwin",
+        "E. Australia Standard Time" => "Australia/Brisbane",
+        "AUS Eastern Standard Time" => "Australia/Sydney",
+        "Tasmania Standard Time" => "Australia/Hobart",
+        "New Zealand Standard Time" => "Pacific/Auckland",
+        "Fiji Standard Time" => "Pacific/Fiji",
+        "Azores Standard Time" => "Atlantic/Azores",
+        "Cape Verde Standard Time" => "Atlantic/Cape_Verde",
+        "Newfoundland Standard Time" => "America/St_Johns",
+        "Atlantic Standard Time" => "America/Halifax",
+        "Eastern Standard Time" | "US Eastern Standard Time" => "America/New_York",
         "Central Standard Time" => "America/Chicago",
+        "Central Standard Time (Mexico)" => "America/Mexico_City",
         "Mountain Standard Time" => "America/Denver",
+        "US Mountain Standard Time" => "America/Phoenix",
+        "Mountain Standard Time (Mexico)" => "America/Mazatlan",
         "Pacific Standard Time" => "America/Los_Angeles",
+        "Pacific Standard Time (Mexico)" => "America/Tijuana",
+        "Alaskan Standard Time" => "America/Anchorage",
+        "Hawaiian Standard Time" => "Pacific/Honolulu",
+        "SA Pacific Standard Time" => "America/Bogota",
+        "SA Western Standard Time" => "America/La_Paz",
+        "Pacific SA Standard Time" => "America/Santiago",
+        "E. South America Standard Time" => "America/Sao_Paulo",
+        "Argentina Standard Time" => "America/Buenos_Aires",
+        "SA Eastern Standard Time" => "America/Cayenne",
         "UTC" | "Coordinated Universal Time" => "UTC",
         _ => return None,
     };
@@ -187,8 +234,17 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
                 vec![start_f]
             }),
             _ => {
-                let mut v = vec![start_f];
-                v.extend(ev.rdates.iter().map(|d| in_frame(d, frame)));
+                let exdates: HashSet<DateTime<RTz>> = ev.exdates.iter().map(|d| in_frame(d, frame)).collect();
+                let mut v = Vec::with_capacity(1 + ev.rdates.len());
+                if !exdates.contains(&start_f) {
+                    v.push(start_f);
+                }
+                for d in &ev.rdates {
+                    let dt = in_frame(d, frame);
+                    if !exdates.contains(&dt) && !v.contains(&dt) {
+                        v.push(dt);
+                    }
+                }
                 v
             }
         };
@@ -242,6 +298,9 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
 }
 
 const MAX_INTERVAL: u32 = 10_000;
+/// Hard cap on total recurrence steps evaluated (including pre-window occurrences), so an
+/// ancient DTSTART or sub-daily rule can never freeze the UI thread.
+const MAX_STEPS: usize = 100_000;
 
 fn repeat(
     ev: &VEvent,
@@ -257,7 +316,9 @@ fn repeat(
     let mut kept = Vec::new();
     for part in rule.split(';').filter(|p| !p.is_empty()) {
         match part.split_once('=') {
-            Some((k, v)) if k.eq_ignore_ascii_case("UNTIL") => until = parse_until(v, frame),
+            Some((k, v)) if k.eq_ignore_ascii_case("UNTIL") => {
+                until = Some(parse_until(v, frame).ok_or_else(|| "invalid UNTIL".to_string())?);
+            }
             Some((k, v)) if k.eq_ignore_ascii_case("INTERVAL") => {
                 let n: u32 = v.trim().parse().map_err(|_| "invalid INTERVAL".to_string())?;
                 if n == 0 || n > MAX_INTERVAL {
@@ -269,28 +330,44 @@ fn repeat(
         }
     }
     let parsed: RRule<Unvalidated> = kept.join(";").parse().map_err(|e: rrule::RRuleError| e.to_string())?;
+    let exdates: HashSet<DateTime<RTz>> = ev.exdates.iter().map(|d| in_frame(d, frame)).collect();
     let mut set = parsed.build(start).map_err(|e| e.to_string())?;
-    for d in &ev.exdates {
-        set = set.exdate(in_frame(d, frame));
-    }
-    for d in &ev.rdates {
-        set = set.rdate(in_frame(d, frame));
+    for d in &exdates {
+        set = set.exdate(*d);
     }
     let after_naive = from.checked_sub_signed(Duration::days(1)).unwrap_or(from);
     let after = window_in_frame(after_naive, frame);
     let after = after.checked_sub_signed(length).unwrap_or(after);
     let before_naive = to.checked_add_signed(Duration::days(1)).unwrap_or(to);
-    let mut before = window_in_frame(before_naive, frame);
-    if let Some(u) = until
-        && u < before
-    {
-        before = u;
+    let before = window_in_frame(before_naive, frame);
+    let rule_before = until.map_or(before, |u| u.min(before));
+
+    let mut dates = Vec::new();
+    if rule_before >= start {
+        for dt in set.into_iter().take(MAX_STEPS) {
+            if dt > rule_before {
+                break;
+            }
+            if dt >= after {
+                dates.push(dt);
+                if dates.len() >= usize::from(MAX_PER_EVENT) {
+                    break;
+                }
+            }
+        }
     }
-    if before < start {
-        return Ok(Vec::new());
+    // RFC 5545 §3.8.5.2: UNTIL bounds RRULE only, never explicit RDATE entries.
+    for d in &ev.rdates {
+        if dates.len() >= usize::from(MAX_PER_EVENT) {
+            break;
+        }
+        let dt = in_frame(d, frame);
+        if dt >= after && dt <= before && !exdates.contains(&dt) && !dates.contains(&dt) {
+            dates.push(dt);
+        }
     }
-    let result = set.after(after).before(before).all(MAX_PER_EVENT);
-    Ok(result.dates)
+    dates.sort();
+    Ok(dates)
 }
 
 fn parse_until(value: &str, frame: Frame) -> Option<DateTime<RTz>> {
@@ -299,9 +376,14 @@ fn parse_until(value: &str, frame: Frame) -> Option<DateTime<RTz>> {
         Frame::Clock => RTz::Tz(chrono_tz::UTC),
         Frame::Real(z) => RTz::Tz(z),
     };
+    let resolve_local = |t: NaiveDateTime| {
+        rz.from_local_datetime(&t)
+            .earliest()
+            .or_else(|| t.checked_add_signed(Duration::hours(1)).and_then(|t| rz.from_local_datetime(&t).earliest()))
+    };
     if value.len() == 8 {
         let d = chrono::NaiveDate::parse_from_str(value, "%Y%m%d").ok()?;
-        return rz.from_local_datetime(&d.and_time(NaiveTime::from_hms_opt(23, 59, 59)?)).earliest();
+        return resolve_local(d.and_time(NaiveTime::from_hms_opt(23, 59, 59)?));
     }
     if let Some(utc) = value.strip_suffix(['Z', 'z']) {
         let t = NaiveDateTime::parse_from_str(utc, "%Y%m%dT%H%M%S").ok()?;
@@ -311,7 +393,7 @@ fn parse_until(value: &str, frame: Frame) -> Option<DateTime<RTz>> {
         });
     }
     let t = NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").ok()?;
-    rz.from_local_datetime(&t).earliest()
+    resolve_local(t)
 }
 
 #[cfg(test)]
@@ -499,5 +581,27 @@ BEGIN:VEVENT\nUID:series\nRECURRENCE-ID:20261222T083000Z\nDTSTART:20261222T08300
             got,
             vec![("Weekly".into(), at(2026, 12, 8, 9, 30)), ("Weekly (moved)".into(), at(2026, 12, 15, 11, 0)),]
         );
+    }
+
+    #[test]
+    fn exdate_without_rrule_invalid_until_rdate_past_until_and_step_cap() {
+        let evs = cal("BEGIN:VEVENT\nUID:e1\nDTSTART:20261205T100000Z\nEXDATE:20261205T100000Z\nEND:VEVENT");
+        assert!(expand(&evs, month(2026, 12).0, month(2026, 12).1, &BRUSSELS).is_empty());
+
+        let bad_until =
+            cal("BEGIN:VEVENT\nUID:e2\nDTSTART:20261201T100000Z\nRRULE:FREQ=DAILY;UNTIL=notadate\nEND:VEVENT");
+        assert_eq!(
+            expand(&bad_until, month(2026, 12).0, month(2026, 12).1, &BRUSSELS).len(),
+            1,
+            "unparseable UNTIL falls back to single instance rather than infinite series"
+        );
+
+        let rdate_after_until = cal(
+            "BEGIN:VEVENT\nUID:e3\nDTSTART:20261201T100000Z\nRRULE:FREQ=DAILY;UNTIL=20261202T100000Z\nRDATE:20261210T100000Z\nEND:VEVENT",
+        );
+        assert_eq!(expand(&rdate_after_until, month(2026, 12).0, month(2026, 12).1, &BRUSSELS).len(), 3);
+
+        let ancient = cal("BEGIN:VEVENT\nUID:e4\nDTSTART:00010101T000000Z\nRRULE:FREQ=DAILY\nEND:VEVENT");
+        let _ = expand(&ancient, month(2026, 12).0, month(2026, 12).1, &BRUSSELS);
     }
 }

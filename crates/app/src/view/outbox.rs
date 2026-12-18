@@ -82,6 +82,7 @@ impl MailView {
         self.refresh_outbox(cx);
         self.show_outbox = !self.show_outbox && !self.outbox.is_empty();
         self.show_drafts = false;
+        self.show_snoozed = false;
         self.show_screen(Screen::Mail, cx);
     }
 

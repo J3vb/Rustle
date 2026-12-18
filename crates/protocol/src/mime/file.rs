@@ -28,10 +28,10 @@ pub fn eml_as_text(raw: &[u8]) -> String {
     let people = |a: Option<mail_parser::AddressList<'_>>| -> String {
         a.map(|a| {
             a.mailboxes()
-                .map(|m| match (m.name(), m.address()) {
-                    (Some(n), Some(e)) if !n.trim().is_empty() => format!("{} <{e}>", n.trim()),
-                    (_, Some(e)) => e.to_string(),
-                    (Some(n), None) => n.to_string(),
+                .map(|m| match (m.name().map(crate::headers::one_line), m.address().map(crate::headers::one_line)) {
+                    (Some(n), Some(e)) if !n.is_empty() && !e.is_empty() => format!("{n} <{e}>"),
+                    (_, Some(e)) => e,
+                    (Some(n), None) => n,
                     (None, None) => String::new(),
                 })
                 .filter(|s| !s.is_empty())
@@ -46,7 +46,7 @@ pub fn eml_as_text(raw: &[u8]) -> String {
         ("To", people(msg.to())),
         ("Cc", people(msg.cc())),
         ("Date", msg.date().map(|d| d.to_rfc3339()).unwrap_or_default()),
-        ("Subject", msg.subject().unwrap_or_default().to_string()),
+        ("Subject", crate::headers::one_line(msg.subject().unwrap_or_default())),
     ] {
         if !value.is_empty() {
             out.push_str(&format!("{label}: {value}\n"));

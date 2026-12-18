@@ -66,12 +66,16 @@ fn feed_name(ics: &str, url: &str) -> String {
 /// matches has a few hundred).
 pub const MAX_EVENTS: usize = 3000;
 
+/// Maximum explicit RDATE timestamps kept on a single event in a web calendar feed.
+const MAX_RDATES_PER_EVENT: usize = 500;
+
 /// The text of a downloaded feed, made safe to keep: whoever runs the web
 /// server writes it. Read line by line the way the calendar reader does,
 /// then: every reminder block (VALARM) is left out, so a feed can't pop up
-/// messages; events whose repeat rule runs more than once a day are left
-/// out, so a feed can't make the calendar work out millions of times; more
-/// than `MAX_EVENTS` events is refused.
+/// messages; events whose repeat rule runs more than once a day or pack too
+/// many RDATEs are left out; malformed nested blocks inside VEVENT are
+/// refused; more than `MAX_EVENTS` events is refused; and the result is
+/// cross-checked with `rustle_calendar::parse`.
 fn check_feed(data: Vec<u8>) -> Result<String, EngineError> {
     let text = String::from_utf8(data).map_err(|_| EngineError::Server("the link did not give a calendar".into()))?;
     let lines = rustle_calendar::unfold_lines(text.trim_start_matches('\u{feff}'));
@@ -85,42 +89,76 @@ fn check_feed(data: Vec<u8>) -> Result<String, EngineError> {
         return Err(EngineError::Server("the link did not give a calendar (no BEGIN:VCALENDAR)".into()));
     }
     let mut out = String::with_capacity(text.len());
-    let mut event: Option<(String, bool)> = None;
+    let mut stack: Vec<String> = Vec::new();
+    let mut event: Option<(String, bool, usize)> = None;
     let (mut alarm_depth, mut events) = (0usize, 0usize);
     for line in &lines {
         let (name, value) = name_and_value(line);
-        let is = |n: &str, v: &str| name == n && value == v;
-        if is("BEGIN", "VALARM") {
-            alarm_depth += 1;
-            continue;
-        }
-        if alarm_depth > 0 {
-            if is("END", "VALARM") {
+        if name == "BEGIN" {
+            if value.is_empty() || stack.len() >= 16 {
+                return Err(EngineError::Server("the calendar has malformed nested blocks".into()));
+            }
+            if alarm_depth > 0 {
+                alarm_depth += 1;
+                stack.push(value);
+                continue;
+            }
+            if value == "VALARM" {
+                alarm_depth = 1;
+                stack.push(value);
+                continue;
+            }
+            if event.is_some() {
+                // RFC 5545 only permits VALARM inside VEVENT.
+                return Err(EngineError::Server("the calendar has unexpected nested blocks inside an event".into()));
+            }
+            if value == "VEVENT" {
+                if stack.last().map(String::as_str) != Some("VCALENDAR") {
+                    return Err(EngineError::Server("the calendar has an event outside VCALENDAR".into()));
+                }
+                events += 1;
+                if events > MAX_EVENTS {
+                    return Err(EngineError::Server(format!("the calendar has more than {MAX_EVENTS} events")));
+                }
+                event = Some((String::new(), false, 0));
+            }
+            stack.push(value.clone());
+        } else if name == "END" {
+            if stack.last().map(String::as_str) != Some(value.as_str()) {
+                return Err(EngineError::Server("the calendar has mismatched BEGIN/END blocks".into()));
+            }
+            stack.pop();
+            if alarm_depth > 0 {
                 alarm_depth -= 1;
+                continue;
             }
+        } else if alarm_depth > 0 {
             continue;
         }
-        if is("BEGIN", "VEVENT") {
-            events += 1;
-            if events > MAX_EVENTS {
-                return Err(EngineError::Server(format!("the calendar has more than {MAX_EVENTS} events")));
-            }
-            event = Some((String::new(), false));
-        }
+
         match event.as_mut() {
-            Some((buf, too_often)) => {
+            Some((buf, too_often, rdates)) => {
                 if matches!(name.as_str(), "RRULE" | "EXRULE") && runs_too_often(&value) {
                     *too_often = true;
+                } else if name == "RDATE" {
+                    *rdates = rdates.saturating_add(value.split(',').filter(|s| !s.trim().is_empty()).count());
+                    if *rdates > MAX_RDATES_PER_EVENT {
+                        *too_often = true;
+                    }
                 }
-                buf.push_str(line);
-                buf.push_str("\r\n");
-                if is("END", "VEVENT") {
-                    let (block, too_often) = event.take().unwrap_or_default();
+                if name == "BEGIN" && value == "VEVENT" {
+                    buf.push_str("BEGIN:VEVENT\r\n");
+                } else if name == "END" && value == "VEVENT" {
+                    buf.push_str("END:VEVENT\r\n");
+                    let (block, too_often, _) = event.take().unwrap_or_default();
                     if too_often {
                         debug!("event that repeats too often left out");
                     } else {
                         out.push_str(&block);
                     }
+                } else {
+                    buf.push_str(line);
+                    buf.push_str("\r\n");
                 }
             }
             None => {
@@ -129,15 +167,31 @@ fn check_feed(data: Vec<u8>) -> Result<String, EngineError> {
             }
         }
     }
+    if !stack.is_empty() || event.is_some() || alarm_depth > 0 {
+        return Err(EngineError::Server("the calendar is incomplete (unclosed block)".into()));
+    }
+    // Cross-check with the real calendar parser so parser differentials cannot slip through.
+    let parsed = rustle_calendar::parse(&out);
+    if parsed.len() > MAX_EVENTS
+        || parsed.iter().any(|e| {
+            !e.alarms.is_empty()
+                || e.rrule.as_deref().is_some_and(runs_too_often)
+                || e.rdates.len() > MAX_RDATES_PER_EVENT
+        })
+    {
+        return Err(EngineError::Server("the calendar failed safety verification".into()));
+    }
     Ok(out)
 }
 
 /// A repeat rule that runs more than once a day: every second, minute or
 /// hour, or a daily (or longer) rule with BYHOUR, BYMINUTE or BYSECOND.
 fn runs_too_often(rule: &str) -> bool {
-    rule.split(';').any(|part| {
-        matches!(part.trim(), "FREQ=SECONDLY" | "FREQ=MINUTELY" | "FREQ=HOURLY")
-            || ["BYHOUR=", "BYMINUTE=", "BYSECOND="].iter().any(|p| part.trim().starts_with(p))
+    let upper = rule.to_ascii_uppercase();
+    upper.split(';').any(|part| {
+        let p = part.trim();
+        matches!(p, "FREQ=SECONDLY" | "FREQ=MINUTELY" | "FREQ=HOURLY")
+            || ["BYHOUR=", "BYMINUTE=", "BYSECOND="].iter().any(|prefix| p.starts_with(prefix))
     })
 }
 
@@ -324,5 +378,17 @@ mod tests {
             "BEGIN:VEVENT\r\nUID:x\r\nEND:VEVENT\r\n".repeat(MAX_EVENTS + 1)
         );
         assert!(check_feed(many.into_bytes()).is_err());
+
+        // Malformed nested block inside VEVENT and mismatched END tags are rejected.
+        let nested_event = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nBEGIN:VEVENT\r\nUID:2\r\nEND:VEVENT\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert!(check_feed(nested_event.as_bytes().to_vec()).is_err());
+        let mismatched = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nEND:VCALENDAR\r\n";
+        assert!(check_feed(mismatched.as_bytes().to_vec()).is_err());
+        let excessive_rdates = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nSUMMARY:Many\r\nDTSTART:20261214T090000Z\r\nRDATE:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            vec!["20261215T090000Z"; MAX_RDATES_PER_EVENT + 1].join(",")
+        );
+        let kept = check_feed(excessive_rdates.into_bytes()).unwrap();
+        assert!(rustle_calendar::parse(&kept).is_empty(), "event with too many RDATEs dropped");
     }
 }

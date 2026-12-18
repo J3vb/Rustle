@@ -133,7 +133,6 @@ pub fn drawable(data: &[u8]) -> Option<&'static str> {
         ImageType::Webp => "image/webp",
         ImageType::Bmp => "image/bmp",
         ImageType::Tiff => "image/tiff",
-        ImageType::Ico => "image/x-icon",
         _ => return None,
     };
     let size = imagesize::blob_size(data).ok()?;
@@ -141,61 +140,109 @@ pub fn drawable(data: &[u8]) -> Option<&'static str> {
     if pixels == 0 || pixels > MAX_PIXELS {
         return None;
     }
-    let frames = match kind {
-        ImageType::Gif => gif_frames(data)?,
-        ImageType::Webp => webp_frames(data)?,
-        _ => 1,
+    let (frames, max_frame_pixels) = match kind {
+        ImageType::Gif => gif_frame_stats(data)?,
+        ImageType::Webp => webp_frame_stats(data)?,
+        _ => (1, pixels),
     };
-    (frames <= MAX_FRAMES && pixels.saturating_mul(4).saturating_mul(frames) <= MAX_DECODED).then_some(mime)
+    let worst = pixels.max(max_frame_pixels);
+    (worst <= MAX_PIXELS && frames <= MAX_FRAMES && worst.saturating_mul(4).saturating_mul(frames) <= MAX_DECODED)
+        .then_some(mime)
 }
 
-/// How many pictures a GIF holds, by walking its blocks without decoding them.
-fn gif_frames(data: &[u8]) -> Option<u64> {
+/// How many pictures a GIF holds and its largest sub-frame pixel area, by walking
+/// its blocks without decoding them. Rejects sub-frames that exceed `MAX_PIXELS`.
+fn gif_frame_stats(data: &[u8]) -> Option<(u64, u64)> {
     let color_table = |packed: u8| if packed & 0x80 != 0 { 3usize << ((packed & 7) + 1) } else { 0 };
     let skip_sub_blocks = |mut at: usize| -> Option<usize> {
         loop {
             let len = *data.get(at)? as usize;
-            at += 1 + len;
+            at = at.checked_add(1)?.checked_add(len)?;
             if len == 0 {
                 return Some(at);
             }
         }
     };
-    let mut at = 13 + color_table(*data.get(10)?);
-    let mut frames = 0;
+    let mut at = 13usize.checked_add(color_table(*data.get(10)?))?;
+    let mut frames = 0u64;
+    let mut max_frame_pixels = 0u64;
     while let Some(&block) = data.get(at) {
         match block {
-            0x21 => at = skip_sub_blocks(at + 2)?,
+            0x21 => at = skip_sub_blocks(at.checked_add(2)?)?,
             0x2C => {
-                frames += 1;
-                at = skip_sub_blocks(at + 10 + color_table(*data.get(at + 9)?) + 1)?;
+                let header = data.get(at..at.checked_add(10)?)?;
+                let fw = u16::from_le_bytes([header[5], header[6]]) as u64;
+                let fh = u16::from_le_bytes([header[7], header[8]]) as u64;
+                let frame_pixels = fw.saturating_mul(fh);
+                if frame_pixels > MAX_PIXELS {
+                    return None;
+                }
+                max_frame_pixels = max_frame_pixels.max(frame_pixels);
+                frames = frames.saturating_add(1);
+                let lct = color_table(header[9]);
+                at = skip_sub_blocks(at.checked_add(10)?.checked_add(lct)?.checked_add(1)?)?;
             }
             0x3B => break,
             _ => return None,
         }
     }
-    Some(frames.max(1))
+    Some((frames.max(1), max_frame_pixels))
 }
 
-/// How many pictures a WebP holds: one, or one per animation frame chunk.
-fn webp_frames(data: &[u8]) -> Option<u64> {
-    let mut at = 12;
-    let mut frames = 0;
+#[cfg(test)]
+fn gif_frames(data: &[u8]) -> Option<u64> {
+    gif_frame_stats(data).map(|(frames, _)| frames)
+}
+
+/// How many pictures a WebP holds and its largest animation sub-frame area.
+fn webp_frame_stats(data: &[u8]) -> Option<(u64, u64)> {
+    let mut at = 12usize;
+    let mut frames = 0u64;
+    let mut max_frame_pixels = 0u64;
     while at + 8 <= data.len() {
         let len = u32::from_le_bytes(data[at + 4..at + 8].try_into().ok()?) as usize;
         if &data[at..at + 4] == b"ANMF" {
-            frames += 1;
+            frames = frames.saturating_add(1);
+            if len >= 12
+                && let Some(payload) = data.get(at + 8..at + 20)
+            {
+                let fw = (u32::from_le_bytes([payload[6], payload[7], payload[8], 0]) + 1) as u64;
+                let fh = (u32::from_le_bytes([payload[9], payload[10], payload[11], 0]) + 1) as u64;
+                let frame_pixels = fw.saturating_mul(fh);
+                if frame_pixels > MAX_PIXELS {
+                    return None;
+                }
+                max_frame_pixels = max_frame_pixels.max(frame_pixels);
+            }
         }
         at = at.checked_add(len)?.checked_add(8 + (len & 1))?;
     }
-    Some(frames.max(1))
+    Some((frames.max(1), max_frame_pixels))
+}
+
+#[cfg(test)]
+fn webp_frames(data: &[u8]) -> Option<u64> {
+    webp_frame_stats(data).map(|(frames, _)| frames)
+}
+
+/// True when a download error is permanent enough to negatively cache instead of retrying next open.
+fn permanent_fetch_error(e: &EngineError) -> bool {
+    let msg = e.to_string();
+    msg.contains("HTTP 404")
+        || msg.contains("404 for ")
+        || msg.contains("HTTP 410")
+        || msg.contains("HTTP 403")
+        || msg.contains("picture too big")
+        || msg.contains("local network")
 }
 
 /// Download the pictures that are not stored yet. Returns how many new ones can be shown.
 pub async fn fetch_all(store: &Store, backend: &dyn MailBackend, urls: &[String]) -> usize {
+    let mut seen = std::collections::HashSet::new();
     let todo: Vec<String> = urls
         .iter()
         .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .filter(|u| seen.insert(u.as_str()))
         .filter(|u| !matches!(store.web_image(u), Ok(Some(_))))
         .cloned()
         .collect();
@@ -205,15 +252,18 @@ pub async fn fetch_all(store: &Store, backend: &dyn MailBackend, urls: &[String]
     debug!(count = todo.len(), "downloading pictures");
     let results: Vec<bool> = futures::stream::iter(todo)
         .map(|url: String| async move {
-            let (mime, data) = match backend.fetch_web(&url).await {
+            let outcome = match backend.fetch_web(&url).await {
                 Ok((mime, data)) => match accept(&mime, &data) {
-                    Some(m) => (m, data),
-                    None => (String::new(), Vec::new()),
+                    Some(m) => Some((m, data)),
+                    None => Some((String::new(), Vec::new())),
                 },
                 Err(e) => {
                     debug!(error = %e, "picture not downloaded");
-                    (String::new(), Vec::new())
+                    permanent_fetch_error(&e).then(|| (String::new(), Vec::new()))
                 }
+            };
+            let Some((mime, data)) = outcome else {
+                return false;
             };
             let shown = !data.is_empty();
             if let Err(e) = store.save_web_image(&url, &mime, &data) {
@@ -421,5 +471,36 @@ mod tests {
         assert!(err.to_string().contains("local network"), "127.0.0.1 written as a number: {err}");
         let err = download("file:///C:/Windows/win.ini").await.unwrap_err();
         assert!(err.to_string().contains("local network"), "{err}");
+    }
+
+    #[test]
+    fn ico_and_oversized_gif_subframes_are_rejected() {
+        // Minimal 1-entry 16x16 ICO header (could wrap an oversized embedded PNG).
+        let mut ico = vec![0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0, 22, 0, 0, 0];
+        ico.extend_from_slice(&png(6000, 6000));
+        assert_eq!(drawable(&ico), None, "ICO container must not pass drawable");
+
+        // GIF with tiny 10x10 logical screen but a 6000x6000 image descriptor sub-frame.
+        let mut bomb = b"GIF89a".to_vec();
+        bomb.extend_from_slice(&10u16.to_le_bytes());
+        bomb.extend_from_slice(&10u16.to_le_bytes());
+        bomb.extend_from_slice(&[0x00, 0, 0]);
+        bomb.push(0x2C);
+        bomb.extend_from_slice(&0u16.to_le_bytes());
+        bomb.extend_from_slice(&0u16.to_le_bytes());
+        bomb.extend_from_slice(&6000u16.to_le_bytes());
+        bomb.extend_from_slice(&6000u16.to_le_bytes());
+        bomb.push(0);
+        bomb.extend_from_slice(&[2, 2, 0x4C, 0x01, 0, 0x3B]);
+        assert_eq!(drawable(&bomb), None, "oversized GIF sub-frame must be rejected");
+    }
+
+    #[test]
+    fn transient_fetch_errors_are_not_negatively_cached() {
+        assert!(!permanent_fetch_error(&EngineError::Server("timed out".into())));
+        assert!(!permanent_fetch_error(&EngineError::Server("HTTP 503".into())));
+        assert!(permanent_fetch_error(&EngineError::Server("HTTP 404".into())));
+        assert!(permanent_fetch_error(&EngineError::Server("HTTP 410".into())));
+        assert!(permanent_fetch_error(&EngineError::Server("picture too big".into())));
     }
 }
