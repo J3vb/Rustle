@@ -1,0 +1,183 @@
+//! Updates: the card in the corner (download, restart, later) and Settings › About
+//! (check for updates, the daily check, links).
+
+use gpui::{Modifiers, TestAppContext};
+
+use super::*;
+use crate::state::Update;
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let at = center(cx, selector);
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn card_title(cx: &mut VisualTestContext) -> bool {
+    cx.debug_bounds("update-card-title").is_some()
+}
+
+/// Asked for: auto-update that asks before downloading. 18 Dec 2026: the small status bar
+/// line was too easy to miss, so a newer version now shows a card in the corner.
+#[gpui::test]
+fn update_card_downloads_only_when_clicked_then_offers_restart(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    assert!(cx.debug_bounds("update-card").is_none(), "nothing shown while up to date");
+    assert!(cx.debug_bounds("update").is_none());
+    rec.events.try_send(Event::UpdateAvailable { version: "0.9.0".into() }).unwrap();
+    cx.run_until_parked();
+    assert!(rec.take().is_empty(), "nothing downloads by itself");
+    assert!(card_title(cx), "a card shows the newer version");
+    assert!(cx.debug_bounds("update").is_none(), "no second offer in the status bar while the card shows");
+    let card = cx.debug_bounds("update-card").unwrap();
+    let size = cx.update(|window, _| window.viewport_size());
+    assert!(card.right() <= size.width && card.bottom() <= size.height, "the card is inside the window");
+    assert!(card.center().x > size.width / 2. && card.center().y > size.height / 2., "bottom right");
+
+    click(cx, "update-card-go");
+    assert_eq!(rec.take(), vec![Command::DownloadUpdate]);
+    view.read_with(cx, |v, _| assert_eq!(v.state.update, Update::Downloading("0.9.0".into())));
+    assert!(card_title(cx), "the card stays while it downloads");
+    assert!(cx.debug_bounds("update-card-go").is_none(), "nothing to click while it downloads");
+    assert!(view.update(cx, |v, _| v.state.download_update()).is_empty(), "no second download while one runs");
+
+    rec.events.try_send(Event::UpdateFailed { error: "HTTP 503".into() }).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.update, Update::Available("0.9.0".into()), "can try again");
+        assert!(matches!(&v.state.status, Status::Error(e) if e.contains("503")));
+    });
+    assert!(cx.debug_bounds("update-card-go").is_some());
+
+    let path = std::path::PathBuf::from("rustle-0.9.0.exe");
+    rec.events.try_send(Event::UpdateReady { version: "0.9.0".into(), path: path.clone() }).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert_eq!(v.state.update, Update::Ready { version: "0.9.0".into(), path }));
+    assert!(cx.debug_bounds("update-card-go").is_some(), "Restart now");
+    // A later check must not take the restart button away.
+    rec.events.try_send(Event::UpdateAvailable { version: "0.9.0".into() }).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(matches!(v.state.update, Update::Ready { .. })));
+}
+
+#[gpui::test]
+fn later_moves_the_offer_to_the_status_bar_until_the_download_is_ready(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    rec.events.try_send(Event::UpdateAvailable { version: "0.9.0".into() }).unwrap();
+    cx.run_until_parked();
+    click(cx, "update-card-later");
+    assert!(cx.debug_bounds("update-card").is_none(), "Later closes the card");
+    assert!(rec.take().is_empty(), "Later downloads nothing");
+    // The daily check finds the same version again: the card stays closed.
+    rec.events.try_send(Event::UpdateAvailable { version: "0.9.0".into() }).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("update-card").is_none());
+
+    click(cx, "update");
+    assert_eq!(rec.take(), vec![Command::DownloadUpdate], "the status bar line still downloads");
+    rec.events
+        .try_send(Event::UpdateReady { version: "0.9.0".into(), path: std::path::PathBuf::from("r.exe") })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(card_title(cx), "ready to install: the card asks for the restart once more");
+    click(cx, "update-card-later");
+    assert!(cx.debug_bounds("update-card").is_none());
+    assert!(cx.debug_bounds("update").is_some(), "Restart to update stays in the status bar");
+    view.read_with(cx, |v, _| assert!(matches!(v.state.update, Update::Ready { .. })));
+}
+
+#[gpui::test]
+fn whats_new_on_the_card_opens_the_release_notes(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    rec.events.try_send(Event::UpdateAvailable { version: "0.9.0".into() }).unwrap();
+    cx.run_until_parked();
+    click(cx, "update-card-notes");
+    let opened = view.read_with(cx, |v, _| v.opened_links.clone().unwrap_or_default());
+    assert_eq!(opened, vec!["https://github.com/J3vb/Rustle/releases/tag/v0.9.0".to_string()]);
+}
+
+fn open_about(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext) {
+    cx.simulate_resize(gpui::size(px(1300.), px(900.)));
+    open_settings_dialog(view, cx);
+    click(cx, "settings-tab-about");
+}
+
+fn about_status(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext) -> String {
+    let dialog = view.read_with(cx, |v, _| v.settings_view.as_deref().cloned().expect("settings open"));
+    dialog.read_with(cx, |d, _| d.about.status().0)
+}
+
+/// Asked for (18 Dec 2026): Settings gets "Check for updates" and an About with the version and the repo.
+#[gpui::test]
+fn about_shows_the_version_and_check_for_updates_asks_the_engine(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    open_about(&view, cx);
+    assert!(cx.debug_bounds("about-version").is_some(), "the version is shown");
+    assert_eq!(about_status(&view, cx), "Not checked yet.");
+
+    click(cx, "about-update-button");
+    assert_eq!(rec.take(), vec![Command::CheckUpdate]);
+    assert_eq!(about_status(&view, cx), "Looking for a newer version…");
+    click(cx, "about-update-button");
+    assert!(rec.take().is_empty(), "one look at a time");
+
+    rec.events.try_send(Event::UpToDate).unwrap();
+    cx.run_until_parked();
+    assert!(about_status(&view, cx).starts_with("● You have the newest version (checked "));
+
+    click(cx, "about-update-button");
+    rec.take();
+    rec.events.try_send(Event::UpdateCheckFailed { error: "HTTP 503".into() }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(about_status(&view, cx), "Could not check: HTTP 503");
+    view.read_with(cx, |v, _| assert!(!matches!(v.state.status, Status::Error(_)), "the status bar stays calm"));
+
+    click(cx, "about-update-button");
+    rec.take();
+    rec.events.try_send(Event::UpdateCheckFailed { error: rustle_engine::UPDATES_OFF.into() }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(about_status(&view, cx), "Updates are off in this build.");
+
+    click(cx, "about-update-button");
+    rec.take();
+    rec.events.try_send(Event::UpdateAvailable { version: "0.9.0".into() }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(about_status(&view, cx), "Rustle 0.9.0 is available.");
+    click(cx, "about-update-button");
+    assert_eq!(rec.take(), vec![Command::DownloadUpdate], "the button now downloads it");
+}
+
+#[gpui::test]
+fn the_daily_check_can_be_turned_off_and_the_links_open(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    open_about(&view, cx);
+    pick(cx, "update-check-asked");
+    view.read_with(cx, |v, _| assert!(!v.settings.check_updates));
+    assert_eq!(rec.take(), vec![Command::SetUpdateCheck(false)]);
+    pick(cx, "update-check-daily");
+    assert_eq!(rec.take(), vec![Command::SetUpdateCheck(true)]);
+
+    for tile in ["about-source", "about-whats-new", "about-report"] {
+        click(cx, tile);
+    }
+    let opened = view.read_with(cx, |v, _| v.opened_links.clone().unwrap_or_default());
+    assert_eq!(
+        opened,
+        vec![
+            crate::about::REPO_URL.to_string(),
+            crate::about::RELEASES_URL.to_string(),
+            crate::about::NEW_ISSUE_URL.to_string(),
+        ]
+    );
+}
+
+#[gpui::test]
+fn searching_settings_for_update_finds_the_about_tab(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_resize(gpui::size(px(1300.), px(900.)));
+    open_settings_dialog(&view, cx);
+    let dialog = view.read_with(cx, |v, _| v.settings_view.as_deref().cloned().expect("settings open"));
+    dialog.update(cx, |d, cx| d.search_for("update", cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-group-about").is_some());
+    assert!(cx.debug_bounds("about-update-button").is_some());
+}

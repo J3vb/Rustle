@@ -120,7 +120,12 @@ pub struct Engine {
     /// Background tasks whose progress need not delay shutdown (reading, syncs, setup, updates).
     /// Closing aborts and drains them so no task retains a database handle past shutdown.
     pub(super) reading: Mutex<tokio::task::JoinSet<()>>,
+    /// Look for a newer Rustle by itself every day (Settings › About).
+    update_check_on: Arc<std::sync::atomic::AtomicBool>,
 }
+
+/// The answer to an update check or download in a build without updates (debug, not Windows).
+pub const UPDATES_OFF: &str = "updates are off in this build";
 
 impl Engine {
     pub fn start(cfg: EngineConfig) -> EngineHandle {
@@ -145,6 +150,7 @@ impl Engine {
                     SessionPool::new(cfg.store.clone(), cfg.backend.clone(), cfg.credentials.clone())
                         .with_leaving(cfg.sync_options.leaving.clone()),
                 );
+                let cfg_check_by_itself = cfg.updates.as_ref().is_some_and(|u| u.check_by_itself);
                 let engine = Arc::new(Engine {
                     cfg,
                     running: Mutex::new(HashSet::new()),
@@ -160,6 +166,7 @@ impl Engine {
                     refresh_waiting: Mutex::new(HashSet::new()),
                     refresh_turn: Mutex::new(HashMap::new()),
                     setup_attempt: std::sync::atomic::AtomicU64::new(0),
+                    update_check_on: Arc::new(std::sync::atomic::AtomicBool::new(cfg_check_by_itself)),
                     reading: Mutex::new(tokio::task::JoinSet::new()),
                 });
                 rt.block_on(engine.run(cmd_rx));
@@ -191,14 +198,11 @@ impl Engine {
         let indexing = self.start_indexing();
         if let Some(updates) = self.cfg.updates.clone() {
             let events = self.events.clone();
+            let on = self.update_check_on.clone();
             self.spawn_reading(async move {
                 loop {
-                    match crate::update::find(&crate::update::WebGet, &updates).await {
-                        Ok(Some(offer)) => {
-                            let _ = events.send(Event::UpdateAvailable { version: offer.version }).await;
-                        }
-                        Ok(None) => {}
-                        Err(e) => warn!(error = %e, "update check failed"),
+                    if on.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = events.send(crate::update::check(&crate::update::WebGet, &updates).await).await;
                     }
                     tokio::time::sleep(updates.interval).await;
                 }
@@ -246,11 +250,25 @@ impl Engine {
                     info!(interval = ?every, "sync interval changed");
                     ticker = every.filter(|d| !d.is_zero()).map(timer);
                 }
+                Command::CheckUpdate => {
+                    let me = self.clone();
+                    self.spawn_reading(async move {
+                        let ev = match &me.cfg.updates {
+                            None => Event::UpdateCheckFailed { error: UPDATES_OFF.into() },
+                            Some(cfg) => crate::update::check(&crate::update::WebGet, cfg).await,
+                        };
+                        let _ = me.events.send(ev).await;
+                    });
+                }
+                Command::SetUpdateCheck(on) => {
+                    info!(on, "daily update check switched");
+                    self.update_check_on.store(on, std::sync::atomic::Ordering::SeqCst);
+                }
                 Command::DownloadUpdate => {
                     let me = self.clone();
                     self.spawn_reading(async move {
                         let ev = match &me.cfg.updates {
-                            None => Event::UpdateFailed { error: "updates are off in this build".into() },
+                            None => Event::UpdateFailed { error: UPDATES_OFF.into() },
                             Some(cfg) => match crate::update::download(&crate::update::WebGet, cfg).await {
                                 Ok(r) => Event::UpdateReady { version: r.version, path: r.path },
                                 Err(e) => {

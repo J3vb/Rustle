@@ -104,6 +104,19 @@ pub enum Update {
     },
 }
 
+/// How the last look for a newer Rustle went, for Settings › About and the update card.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateCheck {
+    /// "Check for updates" was clicked and no answer came yet.
+    pub checking: bool,
+    /// When the last answer came (newer or newest).
+    pub last: Option<chrono::DateTime<chrono::Local>>,
+    /// Why the last look got no answer.
+    pub error: Option<String>,
+    /// The card in the corner was closed with Later: for this version, and whether it was ready.
+    pub card_closed: Option<(String, bool)>,
+}
+
 /// How a row of the message list stands in its conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadRow {
@@ -168,6 +181,7 @@ pub struct MailState {
     /// The open mail, when the user marked it unread by hand: it is not marked read by itself.
     left_unread: Option<MessageId>,
     pub update: Update,
+    pub update_check: UpdateCheck,
     /// Deleting from Trash is for good, so the first Delete press only asks.
     confirm_delete: Option<(Vec<MessageId>, String)>,
     /// The rows picked with Ctrl or Shift, when there is more than one.
@@ -300,6 +314,7 @@ impl MailState {
             read_later: None,
             left_unread: None,
             update: Update::None,
+            update_check: UpdateCheck::default(),
             pending: Vec::new(),
             syncing: HashSet::new(),
             notices: Default::default(),

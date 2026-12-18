@@ -53,6 +53,8 @@ pub enum Icon {
     Group,
     Globe,
     Warning,
+    /// An arrow down onto a line: download, update.
+    Download,
 }
 
 macro_rules! drawing {
@@ -192,6 +194,7 @@ impl Icon {
                 "1.9",
                 r#"<path d="M10.3 3.9L2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4"/><path d="M12 17v.5"/>"#
             ),
+            Icon::Download => drawing!("2", r#"<path d="M12 4v11"/><path d="M7 10.5l5 5 5-5"/><path d="M5 20h14"/>"#),
         }
     }
 
@@ -239,7 +242,7 @@ pub fn chevron(open: bool, color: Hsla) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 43] = [
+    const ALL: [Icon; 44] = [
         Icon::Chevron,
         Icon::Envelope,
         Icon::Inbox,
@@ -283,6 +286,7 @@ mod tests {
         Icon::Group,
         Icon::Globe,
         Icon::Warning,
+        Icon::Download,
     ];
 
     #[test]

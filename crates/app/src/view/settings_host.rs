@@ -43,6 +43,7 @@ impl MailView {
         let own_folder_order = !self.state.order.folders.is_empty();
         let own_account_order = !self.state.order.accounts.is_empty();
         let log_dir = self.log_dir.clone();
+        let about = self.about_update();
         let oauth_file = self.oauth_file.clone();
         let view = cx.new(|cx| {
             let mut view = SettingsView::new(settings, fonts, trusted, cx).with_lock(lock);
@@ -51,6 +52,7 @@ impl MailView {
             view.autostart = autostart;
             view.tray = crate::tray::active();
             view.log_dir = log_dir;
+            view.about = about;
             if let Some(file) = oauth_file {
                 view.use_oauth_file(file, cx);
             }
@@ -61,6 +63,16 @@ impl MailView {
             SettingsEvent::StandardFolderOrder => this.reset_folder_order(cx),
             SettingsEvent::StandardAccountOrder => this.reset_account_order(cx),
             SettingsEvent::ExportSupportBundle => this.export_support_bundle(cx),
+            SettingsEvent::CheckUpdate => {
+                let cmds = this.state.check_update();
+                this.send_all(cmds);
+                this.settings_see_update(cx);
+            }
+            SettingsEvent::UpdateButton => {
+                this.update_clicked(cx);
+                this.settings_see_update(cx);
+            }
+            SettingsEvent::OpenLink(url) => this.open_web_link(url, cx),
             SettingsEvent::ForgetPictureSenders => {
                 match this.state.store().forget_picture_senders() {
                     Ok(n) => tracing::info!(senders = n, "always-show-pictures list emptied"),
@@ -83,6 +95,22 @@ impl MailView {
         cx.notify();
     }
 
+    fn about_update(&self) -> crate::settings_view::AboutUpdate {
+        crate::settings_view::AboutUpdate { update: self.state.update.clone(), check: self.state.update_check.clone() }
+    }
+
+    /// Keep the About tab in step with the updates: after an engine event or a click.
+    pub(super) fn settings_see_update(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.settings_view.as_deref().cloned() else { return };
+        let about = self.about_update();
+        view.update(cx, |v, cx| {
+            if v.about != about {
+                v.about = about;
+                cx.notify();
+            }
+        });
+    }
+
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_view = None;
         self.pending_focus = Some(match &self.compose {
@@ -98,6 +126,9 @@ impl MailView {
             return;
         }
         tracing::info!(settings = ?new, "settings changed");
+        if new.check_updates != self.settings.check_updates {
+            self.engine.send(Command::SetUpdateCheck(new.check_updates));
+        }
         if new.sync_minutes != self.settings.sync_minutes {
             self.engine.send(Command::SetSyncInterval(new.sync_interval()));
         }
