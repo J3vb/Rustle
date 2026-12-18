@@ -34,6 +34,9 @@ impl MailState {
                 self.reload();
             }
             Event::UpdateAvailable { version } => {
+                self.update_check.checking = false;
+                self.update_check.last = Some(chrono::Local::now());
+                self.update_check.error = None;
                 // A newer check never undoes a download in progress or done.
                 if matches!(self.update, Update::None | Update::Available(_)) {
                     self.update = Update::Available(version.clone());
@@ -42,6 +45,16 @@ impl MailState {
             Event::UpdateReady { version, path } => {
                 self.update = Update::Ready { version: version.clone(), path: path.clone() };
                 self.status = Status::Ok(format!("Rustle {version} is downloaded. Restart to update."));
+            }
+            Event::UpToDate => {
+                self.update_check.checking = false;
+                self.update_check.last = Some(chrono::Local::now());
+                self.update_check.error = None;
+            }
+            // Only Settings › About shows it: a daily look that failed is no reason to bother anyone.
+            Event::UpdateCheckFailed { error } => {
+                self.update_check.checking = false;
+                self.update_check.error = Some(error.clone());
             }
             Event::UpdateFailed { error } => {
                 if let Update::Downloading(v) = &self.update {

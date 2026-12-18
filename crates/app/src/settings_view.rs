@@ -16,8 +16,11 @@ use crate::settings::{
 };
 use crate::theme::{Theme, scaled};
 
+mod about;
 mod sign_in;
 mod support;
+
+pub use about::AboutUpdate;
 
 actions!(settings_view, [CloseSettings, NextTab, PrevTab, OpenFirstHit]);
 
@@ -50,6 +53,12 @@ pub enum SettingsEvent {
     StandardAccountOrder,
     /// Ask where to save a support bundle, then make it.
     ExportSupportBundle,
+    /// Look for a newer Rustle now.
+    CheckUpdate,
+    /// The update button once a newer Rustle is known: download it, or restart into it.
+    UpdateButton,
+    /// Open one of Rustle's own pages (About tab) in the browser.
+    OpenLink(String),
     Close,
 }
 
@@ -91,6 +100,10 @@ pub struct SettingsView {
     show_bundle: bool,
     /// How the last support bundle went: where it was saved, or what went wrong.
     pub bundle_note: Option<Result<String, String>>,
+    /// Updates as the About tab shows them; the main window keeps it fresh.
+    pub about: AboutUpdate,
+    /// "Copy version info" was clicked.
+    version_copied: bool,
     /// The boxes for the user's own Gmail and Outlook sign-in ids (not in the demo).
     pub sign_in: Option<sign_in::SignInFields>,
     search: Entity<TextInput>,
@@ -107,7 +120,8 @@ pub struct SettingsView {
 pub const UNDO_SEND_CHOICES: [u32; 5] = [0, 5, 10, 20, 30];
 
 /// The groups of settings, one tab each, in the order they are shown.
-pub const GROUPS: [&str; 6] = ["Reading", "Mail", "Calendar", "Privacy and security", "Accounts and folders", "Help"];
+pub const GROUPS: [&str; 7] =
+    ["Reading", "Mail", "Calendar", "Privacy and security", "Accounts and folders", "Help", "About"];
 
 /// Does the setting `name` (with its line of `help`, in `group`) fit what was typed in the
 /// search box? Every word typed must be somewhere in the three; upper and lower case are the same.
@@ -149,6 +163,8 @@ impl SettingsView {
             log_dir: None,
             show_bundle: false,
             bundle_note: None,
+            about: AboutUpdate::default(),
+            version_copied: false,
             sign_in: None,
             search,
             tab: 0,
@@ -602,7 +618,7 @@ impl Render for SettingsView {
 
         let sample = div().py(px(11.)).border_t_1().border_color(Theme::row_border()).child(sample);
 
-        let [reading, mail, calendar, privacy, accounts, help] = GROUPS;
+        let [reading, mail, calendar, privacy, accounts, help, about] = GROUPS;
         let mut entries = vec![
             entry(reading, "Text size", "For everything in the window.", sizes),
             entry(reading, "Line spacing", "Room between the lines of a message you read or write.", spacings),
@@ -729,6 +745,7 @@ impl Render for SettingsView {
         ]);
         entries.extend(self.sign_in_entries(accounts, cx));
         entries.extend(self.support_entries(help, cx));
+        entries.extend(self.about_entries(about, cx));
 
         // Without a search: the settings of the open tab. With one: the settings of every
         // tab that fit it, under the name of their group, and a count on each tab.
@@ -950,6 +967,6 @@ mod tests {
     #[test]
     fn group_names_make_plain_selectors() {
         assert_eq!(selector_of("Privacy and security"), "privacy-and-security");
-        assert_eq!(GROUPS.len(), 6);
+        assert_eq!(GROUPS.len(), 7);
     }
 }

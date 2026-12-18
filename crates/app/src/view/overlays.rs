@@ -21,6 +21,7 @@ impl MailView {
             .font_family(self.font_family())
             .text_color(Theme::text())
             .child(main)
+            .children(self.render_update_card(cx))
             // A mail file dropped on the window opens; other files only count in a message being written.
             .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
                 if this.compose.is_none() {

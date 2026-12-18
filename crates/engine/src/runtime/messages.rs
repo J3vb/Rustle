@@ -19,6 +19,10 @@ pub enum Command {
     SyncAll,
     /// Download the newer version that `UpdateAvailable` announced.
     DownloadUpdate,
+    /// Look for a newer Rustle now. Answered with `UpdateAvailable`, `UpToDate` or `UpdateCheckFailed`.
+    CheckUpdate,
+    /// Turn the daily look for a newer Rustle on or off.
+    SetUpdateCheck(bool),
     SyncAccount(AccountId),
     /// Change how often every account is synced by itself. `None`: only when asked.
     SetSyncInterval(Option<Duration>),
@@ -133,6 +137,8 @@ impl Command {
         match self {
             Command::SyncAll => "SyncAll".into(),
             Command::DownloadUpdate => "DownloadUpdate".into(),
+            Command::CheckUpdate => "CheckUpdate".into(),
+            Command::SetUpdateCheck(on) => format!("SetUpdateCheck {on}"),
             Command::SyncAccount(a) => format!("SyncAccount {a}"),
             Command::SetSyncInterval(d) => format!("SetSyncInterval {:?}", d.map(|d| d.as_secs())),
             Command::LoadOlder(f) => format!("LoadOlder folder={f}"),
@@ -203,6 +209,12 @@ pub enum Event {
         path: std::path::PathBuf,
     },
     UpdateFailed {
+        error: String,
+    },
+    /// A look for a newer Rustle found none: this is the newest.
+    UpToDate,
+    /// A look for a newer Rustle did not get an answer.
+    UpdateCheckFailed {
         error: String,
     },
     /// Some folders of the account were synced: after a move, delete or send,

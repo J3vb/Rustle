@@ -892,6 +892,8 @@ mod mail_rules;
 mod pictures;
 #[path = "sync_regression/unsubscribe.rs"]
 mod unsubscribe;
+#[path = "sync_regression/updates.rs"]
+mod updates;
 
 /// Test report: the log held the full text of every sent mail.
 #[test]

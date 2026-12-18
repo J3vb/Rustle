@@ -106,6 +106,7 @@ mod taskbar;
 mod top_bar;
 mod undo_send;
 mod unsubscribe;
+mod update_card;
 mod web;
 mod web_calendars;
 mod window_place;
@@ -666,6 +667,7 @@ impl MailView {
                     view.web_calendars_see(&event, cx);
                     view.contacts_see(&event, cx);
                     view.readers_see(&event, cx);
+                    view.settings_see_update(cx);
                     cx.notify();
                 });
                 if alive.is_err() {

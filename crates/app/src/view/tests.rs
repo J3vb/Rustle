@@ -489,6 +489,7 @@ mod templates;
 mod top_bar;
 mod tray;
 mod unsubscribe;
+mod updates;
 mod web;
 mod web_calendars;
 mod web_pictures;
