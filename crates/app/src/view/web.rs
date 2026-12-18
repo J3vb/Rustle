@@ -406,7 +406,11 @@ impl MailView {
             Web::Ready(pane) if !self.page_is_covered(id) => Some(pane.clone()),
             _ => None,
         };
-        div().flex().flex_1().min_h(px(80.)).px(px(16.)).pb(px(16.)).child(
+        // The web view is a window of its own that GPUI cannot draw over: it stops short
+        // of the update card in the corner, so the card's buttons stay visible.
+        let bottom =
+            if self.state.update_card().is_some() { scaled(super::update_card::CARD_ROOM + 16.) } else { scaled(16.) };
+        div().flex().flex_1().min_h(px(80.)).px(px(16.)).pb(bottom).child(
             div().debug_selector(|| "page-slot".into()).flex().flex_1().bg(gpui::white()).child(
                 canvas(
                     |_, _, _| (),

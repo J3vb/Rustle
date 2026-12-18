@@ -822,3 +822,21 @@ fn web_view_hides_behind_password_dialog_and_snoozed_list(cx: &mut TestAppContex
     cx.run_until_parked();
     assert!(!seen.borrow().visible, "web view must hide behind PasswordDialog");
 }
+
+/// Codex review of PR 151: the web view is a window of its own over GPUI, so it covered
+/// the update card in the corner and its buttons. It now stops short of the card.
+#[gpui::test]
+fn the_web_view_leaves_room_for_the_update_card(cx: &mut TestAppContext) {
+    let (_view, rec, cx, seen, _, _) = open_shop_mail(cx);
+    let before = seen.borrow().placed.expect("placed");
+    rec.events.try_send(Event::UpdateAvailable { version: "0.9.0".into() }).unwrap();
+    cx.run_until_parked();
+    let card = cx.debug_bounds("update-card").expect("the card shows");
+    let (x, y, w, h) = seen.borrow().placed.expect("still placed");
+    assert!(seen.borrow().visible, "the mail stays visible");
+    assert!(y + h <= f32::from(card.top()), "the web view ends above the card: {y}+{h} vs {:?}", card.top());
+    assert_eq!((x, y, w), (before.0, before.1, before.2), "only the height changes");
+
+    click(cx, "update-card-later");
+    assert_eq!(seen.borrow().placed, Some(before), "Later gives the room back");
+}

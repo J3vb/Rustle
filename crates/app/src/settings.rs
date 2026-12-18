@@ -195,6 +195,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Spell check while writing: "" is Windows' own language, "off", or a language like "nl-BE".
     pub spell_language: String,
+    /// Look for a newer Rustle by itself once a day (Settings › About).
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -221,6 +223,7 @@ impl Default for Settings {
             dark_mail: false,
             close_to_tray: true,
             spell_language: String::new(),
+            check_updates: true,
         }
     }
 }
@@ -371,6 +374,7 @@ mod tests {
             dark_mail: true,
             close_to_tray: false,
             spell_language: "nl-BE".into(),
+            check_updates: false,
         };
         file.save(&s);
         assert_eq!(file.load(), s);

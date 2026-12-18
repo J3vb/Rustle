@@ -57,6 +57,36 @@ impl MailState {
         vec![Command::DownloadUpdate]
     }
 
+    /// The user clicked "Check for updates". One look at a time.
+    pub fn check_update(&mut self) -> Vec<Command> {
+        if self.update_check.checking {
+            return Vec::new();
+        }
+        info!("update check requested");
+        self.update_check.checking = true;
+        self.update_check.error = None;
+        vec![Command::CheckUpdate]
+    }
+
+    /// The update card in the corner, if it shows: the version and whether it is ready.
+    /// Later hides it until the download is ready (then it asks for the restart once more).
+    pub fn update_card(&self) -> Option<(String, bool)> {
+        let key = match &self.update {
+            Update::None => return None,
+            Update::Available(v) | Update::Downloading(v) => (v.clone(), false),
+            Update::Ready { version, .. } => (version.clone(), true),
+        };
+        (self.update_check.card_closed.as_ref() != Some(&key)).then_some(key)
+    }
+
+    /// Later on the update card.
+    pub fn close_update_card(&mut self) {
+        if let Some(key) = self.update_card() {
+            info!(version = %key.0, ready = key.1, "update card closed for later");
+            self.update_check.card_closed = Some(key);
+        }
+    }
+
     /// Mark the message read if it is still the open one and still unread.
     pub fn mark_read_if_still_open(&mut self, id: MessageId) -> Vec<Command> {
         let Some(ix) = self.selected_message.filter(|ix| self.messages.get(*ix).is_some_and(|m| m.id == id)) else {

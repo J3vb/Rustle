@@ -113,8 +113,12 @@ impl MailView {
             .child(list)
     }
 
-    /// The update button in the status bar: download, progress, or restart.
+    /// The small update line in the status bar, once the card in the corner was closed
+    /// with Later: download, progress, or restart.
     pub(super) fn render_update(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if self.state.update_card().is_some() {
+            return None;
+        }
         let (label, clickable) = match &self.state.update {
             crate::state::Update::None => return None,
             crate::state::Update::Available(v) => (format!("Rustle {v} is available · Download"), true),

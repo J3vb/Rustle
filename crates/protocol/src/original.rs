@@ -177,6 +177,9 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
                     || key == "background"
                     || (tag == "form" && key == "action")
                     || key == "ping"
+                    // The mail's own hover text: the web view draws it as a second box on top
+                    // of ours with the link's address, and it can say anything about a link.
+                    || key == "title"
                     || script_link
                     || svg_external_ref
                     || (plain && matches!(key.as_str(), "style" | "class" | "id")))
@@ -719,6 +722,15 @@ mod tests {
         assert!(page.contains("<circle r=\"4\"></circle>"));
         assert!(pictures.is_empty(), "only <img> pictures are asked for: {pictures:?}");
         assert_eq!(page.matches("charset").count(), 1, "only our own charset line");
+    }
+
+    #[test]
+    fn the_mail_brings_no_hover_text_of_its_own() {
+        let html = "<p><a href=\"https://t.example/r/?id=1\" title=\"Get started\">\
+            <img src=\"cid:btn\" TITLE=\"Logo\"></a> <abbr title=\"x\">BE</abbr></p>";
+        let (page, _) = safe_page(html);
+        assert!(!page.to_ascii_lowercase().contains("title="), "{page}");
+        assert!(page.contains("href=\"https://t.example/r/?id=1\""), "the link stays: {page}");
     }
 
     #[test]

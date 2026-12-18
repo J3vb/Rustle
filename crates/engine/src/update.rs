@@ -37,6 +37,8 @@ pub struct UpdateConfig {
     pub dir: PathBuf,
     /// How often to look again after the check at startup.
     pub interval: Duration,
+    /// Look by itself (at startup and every `interval`). Off: only when the user asks.
+    pub check_by_itself: bool,
     /// The minisign public key a download must be signed with ([`SIGNING_KEY`]).
     pub signing_key: String,
 }
@@ -193,6 +195,18 @@ pub async fn find(http: &dyn HttpGet, cfg: &UpdateConfig) -> Result<Option<Offer
         None => debug!(current = %cfg.current_version, "no newer version"),
     }
     Ok(offer)
+}
+
+/// One look for a newer version, as the event the app gets.
+pub async fn check(http: &dyn HttpGet, cfg: &UpdateConfig) -> crate::Event {
+    match find(http, cfg).await {
+        Ok(Some(offer)) => crate::Event::UpdateAvailable { version: offer.version },
+        Ok(None) => crate::Event::UpToDate,
+        Err(e) => {
+            warn!(error = %e, "update check failed");
+            crate::Event::UpdateCheckFailed { error: e.to_string() }
+        }
+    }
 }
 
 /// Download the newest version and check it. Returns it once it is on disk and
@@ -367,6 +381,7 @@ mod tests {
             releases_url: "https://api/latest".into(),
             dir: dir.to_path_buf(),
             interval: Duration::from_secs(86_400),
+            check_by_itself: true,
             signing_key: public(keys),
         }
     }
@@ -481,5 +496,23 @@ mod tests {
         let w = web("v0.1.0", b"x", &keys, b"x", "rustle 0.1.0");
         assert!(find(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap().is_none());
         assert_eq!(*w.asked.lock().unwrap(), ["https://api/latest"]);
+    }
+
+    #[tokio::test]
+    async fn a_check_says_newer_newest_or_what_went_wrong() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = key(KeyAlgorithm::Ed25519);
+        let w = web("v0.2.0", b"x", &keys, b"x", "rustle 0.2.0");
+        assert_eq!(
+            check(&w, &cfg(dir.path(), "0.1.0", &keys)).await,
+            crate::Event::UpdateAvailable { version: "0.2.0".into() }
+        );
+        assert_eq!(check(&w, &cfg(dir.path(), "0.2.0", &keys)).await, crate::Event::UpToDate);
+        let offline = FakeWeb::default();
+        assert_eq!(
+            check(&offline, &cfg(dir.path(), "0.1.0", &keys)).await,
+            crate::Event::UpdateCheckFailed { error: EngineError::Server("HTTP 404".into()).to_string() }
+        );
+        assert!(w.asked.lock().unwrap().iter().all(|u| u == "https://api/latest"), "a check downloads no exe");
     }
 }

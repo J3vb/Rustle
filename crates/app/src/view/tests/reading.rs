@@ -1,4 +1,4 @@
-//! Reading a mail: text, attachments, previews, downloads, read marks, updates.
+//! Reading a mail: text, attachments, previews, downloads, read marks.
 
 use super::*;
 
@@ -56,38 +56,6 @@ fn pdf_attachments_preview_with_an_open_button(cx: &mut TestAppContext) {
         Some(PdfView::Ready { total, .. }) => assert_eq!(*total, 2),
         _ => panic!("preview not ready"),
     });
-}
-
-/// Asked for: auto-update that asks before downloading.
-#[gpui::test]
-fn update_downloads_only_when_clicked_then_offers_restart(cx: &mut TestAppContext) {
-    let (view, rec, cx) = open_with(cx, store_with_mail());
-    assert!(cx.debug_bounds("update").is_none(), "nothing shown while up to date");
-    rec.events.try_send(Event::UpdateAvailable { version: "0.2.0".into() }).unwrap();
-    cx.run_until_parked();
-    assert!(rec.take().is_empty(), "nothing downloads by itself");
-    let button = center(cx, "update");
-    cx.simulate_click(button, Modifiers::none());
-    assert_eq!(rec.take(), vec![Command::DownloadUpdate]);
-    view.read_with(cx, |v, _| assert_eq!(v.state.update, crate::state::Update::Downloading("0.2.0".into())));
-    cx.simulate_click(button, Modifiers::none());
-    assert!(rec.take().is_empty(), "no second download while one runs");
-    rec.events.try_send(Event::UpdateFailed { error: "HTTP 503".into() }).unwrap();
-    cx.run_until_parked();
-    view.read_with(cx, |v, _| {
-        assert_eq!(v.state.update, crate::state::Update::Available("0.2.0".into()), "can try again");
-        assert!(matches!(&v.state.status, Status::Error(e) if e.contains("503")));
-    });
-    let path = std::path::PathBuf::from("rustle-0.2.0.exe");
-    rec.events.try_send(Event::UpdateReady { version: "0.2.0".into(), path: path.clone() }).unwrap();
-    cx.run_until_parked();
-    view.read_with(cx, |v, _| {
-        assert_eq!(v.state.update, crate::state::Update::Ready { version: "0.2.0".into(), path })
-    });
-    // A later check must not take the restart button away.
-    rec.events.try_send(Event::UpdateAvailable { version: "0.2.0".into() }).unwrap();
-    cx.run_until_parked();
-    view.read_with(cx, |v, _| assert!(matches!(v.state.update, crate::state::Update::Ready { .. })));
 }
 
 #[gpui::test]

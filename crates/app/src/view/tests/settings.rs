@@ -96,7 +96,7 @@ fn keys_go_from_tab_to_tab_and_go_round_at_the_ends(cx: &mut TestAppContext) {
     assert_eq!(open_tab(&view, cx), 0);
     cx.simulate_keystrokes("up");
     assert_eq!(open_tab(&view, cx), last, "before the first comes the last");
-    assert!(cx.debug_bounds("settings-group-help").is_some());
+    assert!(cx.debug_bounds("settings-group-about").is_some());
     cx.simulate_keystrokes("down");
     assert_eq!(open_tab(&view, cx), 0, "after the last comes the first");
 
