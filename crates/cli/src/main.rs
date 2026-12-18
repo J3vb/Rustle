@@ -3,6 +3,7 @@
 
 #![expect(clippy::print_stdout, reason = "a command-line tool prints its answers")]
 
+use std::io::Write;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -158,7 +159,8 @@ async fn main() -> Result<()> {
             for acc in list {
                 let r = sync_account(&store, &ImapBackend, &creds, &acc, &SyncOptions::default()).await;
                 match r {
-                    Ok(r) => println!(
+                    Ok(r) => writeln!(
+                        std::io::stdout(),
                         "{}: {} folders, {} new, {} flag changes, {} removed, {} folder errors in {:.1}s",
                         acc.config.email,
                         r.folders,
@@ -167,16 +169,23 @@ async fn main() -> Result<()> {
                         r.removed_messages,
                         r.folder_errors.len(),
                         r.duration.as_secs_f32()
-                    ),
-                    Err(e) => println!("{}: FAILED: {e}", acc.config.email),
+                    )?,
+                    Err(e) => writeln!(std::io::stdout(), "{}: FAILED: {e}", acc.config.email)?,
                 }
             }
         }
         Cmd::Folders { account } => {
             for acc in select_accounts(&store, account)? {
-                println!("{} ({})", acc.config.email, acc.id);
+                writeln!(std::io::stdout(), "{} ({})", acc.config.email, acc.id)?;
                 for f in store.list_folders(acc.id)? {
-                    println!("  [{:>4}] {:<40} {:>5} unread / {:>6}", f.id.0, f.path, f.unread, f.total);
+                    writeln!(
+                        std::io::stdout(),
+                        "  [{:>4}] {:<40} {:>5} unread / {:>6}",
+                        f.id.0,
+                        f.path,
+                        f.unread,
+                        f.total
+                    )?;
                 }
             }
         }
