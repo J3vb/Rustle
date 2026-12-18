@@ -304,7 +304,7 @@ To report a bug, open **Settings > Help** and click **Export support bundle…**
 
 Open it with the **Settings** button at the top, or Ctrl+,. Every choice applies right away and is remembered.
 
-The settings are in five tabs down the left: **Reading**, **Mail**, **Calendar**, **Privacy and security**, **Accounts and folders**. Click a tab to see its settings on the right. Ctrl+Tab, Ctrl+Page Down or ↓ goes to the next tab; Ctrl+Shift+Tab, Ctrl+Page Up or ↑ to the one before.
+The settings are in six tabs down the left: **Reading**, **Mail**, **Calendar**, **Privacy and security**, **Accounts and folders**, **Help**. Click a tab to see its settings on the right. Ctrl+Tab, Ctrl+Page Down or ↓ goes to the next tab; Ctrl+Shift+Tab, Ctrl+Page Up or ↑ to the one before.
 
 Type in **Search settings** to look through every tab at once: the settings that fit (a word from the name, the help line or the group) show together, and each tab shows how many of its settings fit. Enter opens the tab of the first one; clicking a tab opens that whole tab. Both end the search; Ctrl+Z in the search box brings it back. Esc or **Close** closes Settings.
 
