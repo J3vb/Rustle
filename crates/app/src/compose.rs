@@ -810,14 +810,14 @@ impl Render for ComposeView {
             };
             let mut chips = div().flex().flex_wrap().gap_2();
             for name in &self.seed.attachment_names {
-                chips = chips.child(chip().child(name.clone()));
+                chips = chips.child(chip().child(crate::attachments::display_name(name)));
             }
             for (ix, (path, size)) in self.files.iter().enumerate() {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 chips = chips.child(
                     chip()
                         .debug_selector(move || format!("compose-file-{ix}"))
-                        .child(name)
+                        .child(crate::attachments::display_name(&name))
                         .child(div().text_color(Theme::muted()).child(crate::view::human_size(*size as usize)))
                         .child(
                             div()

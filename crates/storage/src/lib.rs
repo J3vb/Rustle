@@ -109,7 +109,8 @@ impl Store {
     /// A connection with the key set and checked, nothing else.
     pub(crate) fn open_raw(path: &Path, key: &DbKey) -> Result<Connection> {
         let conn = Connection::open(path)?;
-        conn.execute_batch(&format!("PRAGMA key = {};", key.sql_literal().as_str()))?;
+        let sql = zeroize::Zeroizing::new(format!("PRAGMA key = {};", key.sql_literal().as_str()));
+        conn.execute_batch(&sql)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         match conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)) {
             Ok(_) => Ok(conn),
@@ -210,7 +211,16 @@ impl Store {
     }
 
     pub fn get_account(&self, id: AccountId) -> Result<Account> {
-        self.list_accounts()?.into_iter().find(|a| a.id == id).ok_or_else(|| StoreError::NotFound(id.to_string()))
+        self.conn()
+            .query_row(
+                "SELECT id, display_name, email, provider, username, auth,
+                    imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security
+                 FROM accounts WHERE id = ?1",
+                [id.0],
+                read_account_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))?
     }
 
     /// The text put under new messages from this account. Empty means none.
@@ -292,18 +302,20 @@ impl Store {
     /// Delete local folders that no longer exist on the server.
     pub fn remove_folders_except(&self, account: AccountId, keep: &[&str]) -> Result<usize> {
         let keep: std::collections::HashSet<&str> = keep.iter().copied().collect();
-        let existing = self.list_folders(account)?;
-        let gone: Vec<_> = existing.into_iter().filter(|f| !keep.contains(f.path.as_str())).collect();
-        if gone.is_empty() {
-            return Ok(0);
-        }
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
-        {
+        let gone: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare("SELECT id, path FROM folders WHERE account_id = ?1")?;
+            let rows = stmt
+                .query_map([account.0], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter().filter(|(_, path)| !keep.contains(path.as_str())).collect()
+        };
+        if !gone.is_empty() {
             let mut stmt = tx.prepare("DELETE FROM folders WHERE id = ?1")?;
-            for f in &gone {
-                stmt.execute([f.id.0])?;
-                debug!(path = %rustle_domain::folder_label(&f.path), "folder removed locally (gone on server)");
+            for (id, path) in &gone {
+                stmt.execute([id])?;
+                debug!(path = %rustle_domain::folder_label(path), "folder removed locally (gone on server)");
             }
         }
         tx.commit()?;
@@ -430,7 +442,11 @@ impl Store {
                  ON CONFLICT (folder_id, uid) DO UPDATE SET
                     subject = excluded.subject, from_name = excluded.from_name,
                     from_email = excluded.from_email, to_json = excluded.to_json,
-                    date = excluded.date, flags = excluded.flags, size = excluded.size,
+                    date = excluded.date,
+                    flags = CASE
+                        WHEN messages.flags_changed_at > unixepoch() - ?12 THEN messages.flags
+                        ELSE excluded.flags END,
+                    size = excluded.size,
                     message_id_header = excluded.message_id_header,
                     -- Once the message was downloaded the mark is exact; headers are only a guess.
                     has_attachments = CASE
@@ -452,6 +468,7 @@ impl Store {
                     m.size as i64,
                     m.message_id_header,
                     m.has_attachments,
+                    LOCAL_FLAGS_WIN,
                 ])?;
                 if is_new {
                     let row = tx.last_insert_rowid();
@@ -898,14 +915,30 @@ fn write_tx(conn: &mut Connection) -> rusqlite::Result<rusqlite::Transaction<'_>
 
 fn migrate(conn: &mut Connection) -> Result<()> {
     let current: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if current as usize > MIGRATIONS.len() {
+        return Err(StoreError::Io(format!(
+            "database schema version {current} is newer than this version of Rustle supports ({})",
+            MIGRATIONS.len()
+        )));
+    }
+    if current as usize == MIGRATIONS.len() {
+        return Ok(());
+    }
+    let tx = write_tx(conn)?;
+    let current: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if current as usize > MIGRATIONS.len() {
+        return Err(StoreError::Io(format!(
+            "database schema version {current} is newer than this version of Rustle supports ({})",
+            MIGRATIONS.len()
+        )));
+    }
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
         let version = i as u32 + 1;
-        let tx = conn.transaction()?;
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "user_version", version)?;
-        tx.commit()?;
         info!(version, "database migrated");
     }
+    tx.commit()?;
     Ok(())
 }
 

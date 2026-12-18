@@ -41,35 +41,83 @@ fn unescape(v: &str) -> String {
     out
 }
 
+fn split_vcard_line(line: &str) -> Option<(&str, &str)> {
+    let mut in_quotes = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            ':' if !in_quotes => return Some((&line[..i], &line[i + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_unescaped_semicolons(value: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut escaped = false;
+    for (i, c) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            ';' => {
+                out.push(&value[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&value[start..]);
+    out
+}
+
+fn valid_vcard_email(s: &str) -> bool {
+    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some((local, domain)) = s.split_once('@') else { return false };
+    !local.is_empty() && !domain.is_empty() && !domain.contains('@') && domain.contains('.')
+}
+
 /// Name and email addresses from vCard text (version 3 or 4). The first card counts.
 pub fn parse_vcard(text: &str) -> Option<(String, Vec<String>)> {
     let mut in_card = false;
     let (mut full, mut structured, mut org) = (None, None, None);
     let mut emails = Vec::new();
     for line in unfold(text) {
-        let Some((key, value)) = line.split_once(':') else { continue };
+        let Some((key, value)) = split_vcard_line(&line) else { continue };
         let name = key.split(';').next().unwrap_or("").rsplit('.').next().unwrap_or("").to_ascii_uppercase();
         match name.as_str() {
             "BEGIN" if value.trim().eq_ignore_ascii_case("VCARD") => in_card = true,
             "END" if value.trim().eq_ignore_ascii_case("VCARD") => break,
             _ if !in_card => {}
-            "FN" => full = Some(unescape(value).trim().to_string()),
+            "FN" => full = Some(crate::headers::one_line(&unescape(value))),
             "N" => {
-                let parts: Vec<String> = value.split(';').map(|p| unescape(p).trim().to_string()).collect();
+                let parts: Vec<String> = split_unescaped_semicolons(value)
+                    .into_iter()
+                    .map(|p| crate::headers::one_line(&unescape(p)))
+                    .collect();
                 let given = parts.get(1).cloned().unwrap_or_default();
                 let family = parts.first().cloned().unwrap_or_default();
                 structured = Some(format!("{given} {family}").trim().to_string());
             }
-            "ORG" => org = Some(unescape(value.split(';').next().unwrap_or("")).trim().to_string()),
+            "ORG" => {
+                let first = split_unescaped_semicolons(value).into_iter().next().unwrap_or("");
+                org = Some(crate::headers::one_line(&unescape(first)));
+            }
             "EMAIL" => {
-                let raw = unescape(value);
+                let raw = crate::headers::one_line(&unescape(value));
                 let trimmed = raw.trim();
                 let v = if trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:")) {
                     trimmed[7..].trim().to_string()
                 } else {
                     trimmed.to_string()
                 };
-                if v.contains('@') && !emails.iter().any(|e: &String| e.eq_ignore_ascii_case(&v)) {
+                if valid_vcard_email(&v) && !emails.iter().any(|e: &String| e.eq_ignore_ascii_case(&v)) {
                     emails.push(v);
                 }
             }
@@ -109,5 +157,13 @@ mod tests {
     fn strips_mailto_case_insensitively_and_deduplicates() {
         let card = "BEGIN:VCARD\nFN:Bo\nEMAIL:MAILTO:bo@example.com\nEMAIL:BO@example.com\nEND:VCARD\n";
         assert_eq!(parse_vcard(card).unwrap(), ("Bo".into(), vec!["bo@example.com".into()]));
+    }
+
+    #[test]
+    fn quoted_param_colon_and_escaped_semicolon_are_parsed() {
+        let card = "BEGIN:VCARD\nFN;ALTID=\"urn:uuid:1\":Alice\nEMAIL;LABEL=\"a:b\":alice@example.com\nEMAIL:bad address@x\nEND:VCARD\n";
+        assert_eq!(parse_vcard(card).unwrap(), ("Alice".into(), vec!["alice@example.com".into()]));
+        let org = "BEGIN:VCARD\nORG:A\\;B Co;Dept\nEMAIL:x@example.com\nEND:VCARD\n";
+        assert_eq!(parse_vcard(org).unwrap(), ("A;B Co".into(), vec!["x@example.com".into()]));
     }
 }

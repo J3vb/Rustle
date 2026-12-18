@@ -57,14 +57,19 @@ impl Store {
     /// Store a rule: a new one goes last, a known one keeps its place. A rule that
     /// moves mail must name a folder of its own account.
     pub fn save_rule(&self, rule: &Rule) -> Result<RuleId> {
-        if let RuleAction::Move(folder) = rule.action
-            && self.folder(folder)?.account_id != rule.account
-        {
-            return Err(StoreError::NotFound("that folder in this account".into()));
+        let conn = self.conn();
+        if let RuleAction::Move(folder) = rule.action {
+            let owner: Option<i64> = rusqlite::OptionalExtension::optional(conn.query_row(
+                "SELECT account_id FROM folders WHERE id = ?1",
+                [folder.0],
+                |r| r.get(0),
+            ))?;
+            if owner != Some(rule.account.0) {
+                return Err(StoreError::NotFound("that folder in this account".into()));
+            }
         }
         let (action, folder) = action_parts(rule.action);
         let contains = rule.contains.trim();
-        let conn = self.conn();
         match rule.id {
             Some(id) => {
                 let changed = conn.execute(

@@ -153,8 +153,8 @@ pub struct MailState {
     /// The pictures that came inside the open message, unpacked once when it was opened.
     sent_pictures: std::collections::HashMap<String, Picture>,
     /// The own HTML of the mail in `body` as a safe page (for the original look), with
-    /// the pictures that page shows. `None` for a mail without an HTML part.
-    original: Option<(std::sync::Arc<str>, Vec<String>)>,
+    /// the pictures and pre-extracted link texts that page holds. `None` without an HTML part.
+    original: Option<body::OriginalMail>,
     /// The original look is in use: the pictures of the page are loaded as well.
     page_pictures: bool,
     /// Web pictures are not loaded for mail in Junk until asked, so spammers can't see it was opened.

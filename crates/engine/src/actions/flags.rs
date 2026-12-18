@@ -161,10 +161,9 @@ impl OnItsWay {
 
     /// The part of `change` that no other change on its way for this mail sets too. That
     /// other one is newer or still coming: what is stored for its flags is left alone.
-    fn mine_alone(&self, message: MessageId, mut change: FlagChange) -> FlagChange {
-        let all = self.all();
+    fn mine_alone_locked(all: &FlagChanges, number: u64, message: MessageId, mut change: FlagChange) -> FlagChange {
         for other in all.per_mail.get(&message).map(Vec::as_slice).unwrap_or_default() {
-            if other.number != self.number {
+            if other.number != number {
                 change = change.without(&other.change);
             }
         }
@@ -173,10 +172,9 @@ impl OnItsWay {
 
     /// An older change for this mail that sets one of these flags is still on its way. What
     /// is shown is that one's: should it fail, this one must still be sent (and stay).
-    fn same_flag_on_its_way(&self, message: MessageId) -> bool {
-        let all = self.all();
+    fn same_flag_on_its_way_locked(all: &FlagChanges, number: u64, message: MessageId, change: FlagChange) -> bool {
         let list = all.per_mail.get(&message).map(Vec::as_slice).unwrap_or_default();
-        list.iter().any(|c| c.number != self.number && self.change.without(&c.change) != self.change)
+        list.iter().any(|c| c.number != number && change.without(&c.change) != change)
     }
 
     /// The mails of `folder` with an older change on its way that sets "read" or "unread".
@@ -186,26 +184,24 @@ impl OnItsWay {
         all.per_mail.iter().filter(|(_, list)| list.iter().any(older)).map(|(id, _)| *id).collect()
     }
 
-    /// This mail's change starts: `before` is what it goes back to should the server say no.
-    fn add(&mut self, message: MessageId, folder: rustle_domain::FolderId, before: Flags) {
-        let entry = InFlight { number: self.number, folder, change: self.change, before };
-        self.all().per_mail.entry(message).or_default().push(entry);
-        self.messages.push(message);
-    }
-
     /// The server said no: what the mail's flags are now, given what is stored (`now`).
     /// A flag goes back to what it was before this change. But when a newer change for
     /// the same flag is still on its way, what is stored is that one's and stays; the
     /// newer one then goes back to *our* "before" should it fail too (its own "before"
     /// was our change, which the server never had).
-    fn take_back(&self, message: MessageId, mut now: Flags) -> Flags {
-        let mut all = self.all();
+    fn take_back_locked(
+        all: &mut FlagChanges,
+        number: u64,
+        change: FlagChange,
+        message: MessageId,
+        mut now: Flags,
+    ) -> Flags {
         let Some(list) = all.per_mail.get_mut(&message) else { return now };
-        let Some(before) = list.iter().find(|c| c.number == self.number).map(|c| c.before) else { return now };
+        let Some(before) = list.iter().find(|c| c.number == number).map(|c| c.before) else { return now };
         macro_rules! flag {
             ($name:ident) => {
-                if self.change.$name.is_some() {
-                    let newer = list.iter_mut().find(|c| c.number > self.number && c.change.$name.is_some());
+                if change.$name.is_some() {
+                    let newer = list.iter_mut().find(|c| c.number > number && c.change.$name.is_some());
                     match newer {
                         Some(newer) => newer.before.$name = before.$name,
                         None => now.$name = before.$name,
@@ -216,10 +212,10 @@ impl OnItsWay {
         flag!(seen);
         flag!(flagged);
         flag!(answered);
-        if let Some((ix, _)) = self.change.tag {
+        if let Some((ix, _)) = change.tag {
             let (ix, was) = (ix as usize, before.has_tag(ix as usize));
             let same_tag = |c: &InFlight| c.change.tag.is_some_and(|(t, _)| t as usize == ix);
-            match list.iter_mut().find(|c| c.number > self.number && same_tag(c)) {
+            match list.iter_mut().find(|c| c.number > number && same_tag(c)) {
                 Some(newer) => newer.before = newer.before.with_tag(ix, was),
                 None => now = now.with_tag(ix, was),
             }
@@ -227,23 +223,33 @@ impl OnItsWay {
         now
     }
 
-    /// These mails are done: their change is no longer on its way.
-    fn done(&mut self, messages: &[MessageId]) {
-        let mut all = self.queue.changes.lock().unwrap_or_else(PoisonError::into_inner);
+    fn remove_in_flight_locked(all: &mut FlagChanges, number: u64, messages: &[MessageId]) {
         for message in messages {
             if let Some(list) = all.per_mail.get_mut(message) {
-                list.retain(|c| c.number != self.number);
+                list.retain(|c| c.number != number);
                 if list.is_empty() {
                     all.per_mail.remove(message);
                 }
             }
         }
+    }
+
+    fn forget_local(&mut self, messages: &[MessageId]) {
         if messages.len() > 8 {
             let done_set: std::collections::HashSet<MessageId> = messages.iter().copied().collect();
             self.messages.retain(|m| !done_set.contains(m));
         } else {
             self.messages.retain(|m| !messages.contains(m));
         }
+    }
+
+    /// These mails are done: their change is no longer on its way.
+    fn done(&mut self, messages: &[MessageId]) {
+        {
+            let mut all = self.queue.changes.lock().unwrap_or_else(PoisonError::into_inner);
+            Self::remove_in_flight_locked(&mut all, self.number, messages);
+        }
+        self.forget_local(messages);
     }
 }
 
@@ -323,7 +329,7 @@ impl FlagChange {
 
 impl SessionPool {
     /// A new flag change, numbered in the order they were asked for. Its mails are added
-    /// one by one ([`OnItsWay::add`]).
+    /// one by one.
     fn flag_change_on_its_way(&self, change: FlagChange) -> OnItsWay {
         let mut all = self.flags.changes.lock().unwrap_or_else(PoisonError::into_inner);
         all.next += 1;
@@ -402,22 +408,25 @@ impl SessionPool {
                 result
             }
         };
-        // The turn is kept until what follows is written here too (it ends with this
-        // function): a newer change must not finish in between and be written over.
+        // Hold `FlagQueue.changes` across Store read+write+in-flight removal (strict
+        // lock order: FlagQueue -> Store) so a concurrent click can never observe stale
+        // flags or get overwritten by a rollback.
         match result {
             Ok(()) => {
-                // A sync that ran while this waited for a connection may have written the
-                // server's old flags over the change. The server has it now: write it again,
-                // but not a flag that another change on its way sets too (that one is newer
-                // or still coming). A mail that is gone here needs no flags.
-                let after = match self.store.message_flags(message) {
-                    Ok(now) => {
-                        let now = on_its_way.mine_alone(message, change).apply(now);
-                        self.store.set_message_flags(message, now)?;
-                        now
-                    }
-                    Err(_) => after,
+                let after = {
+                    let mut all = on_its_way.all();
+                    let after = match self.store.message_flags(message) {
+                        Ok(now) => {
+                            let now = OnItsWay::mine_alone_locked(&all, on_its_way.number, message, change).apply(now);
+                            self.store.set_message_flags(message, now)?;
+                            now
+                        }
+                        Err(_) => after,
+                    };
+                    OnItsWay::remove_in_flight_locked(&mut all, on_its_way.number, &[message]);
+                    after
                 };
+                on_its_way.forget_local(&[message]);
                 let gmail_like = self.store.list_folders(loc.account)?.iter().any(|f| f.role == Some(FolderRole::All));
                 let copies = if gmail_like { self.store.copy_flags_to_label_copies(message)? } else { 0 };
                 debug!(message_id = message.0, ?after, copies, "flags updated");
@@ -425,9 +434,15 @@ impl SessionPool {
             }
             Err(e) => {
                 warn!(message_id = message.0, error = %e, "flag change failed, undone locally");
-                if let Ok(now) = self.store.message_flags(message) {
-                    self.store.set_message_flags(message, on_its_way.take_back(message, now))?;
+                {
+                    let mut all = on_its_way.all();
+                    if let Ok(now) = self.store.message_flags(message) {
+                        let back = OnItsWay::take_back_locked(&mut all, on_its_way.number, change, message, now);
+                        self.store.set_message_flags(message, back)?;
+                    }
+                    OnItsWay::remove_in_flight_locked(&mut all, on_its_way.number, &[message]);
                 }
+                on_its_way.forget_local(&[message]);
                 Err(e)
             }
         }
@@ -447,16 +462,26 @@ impl SessionPool {
         on_its_way: &mut OnItsWay,
         message: MessageId,
     ) -> Result<Option<(Flags, MessageLocation)>, EngineError> {
-        let before = self.store.message_flags(message)?;
-        let after = on_its_way.change.apply(before);
-        if after == before && !on_its_way.same_flag_on_its_way(message) {
-            return Ok(None);
-        }
-        let loc = self.store.message_location(message)?;
-        on_its_way.goes_to(vec![loc.account]);
-        on_its_way.add(message, loc.folder, before);
-        self.store.set_message_flags(message, after)?;
-        Ok(Some((after, loc)))
+        let change = on_its_way.change;
+        let number = on_its_way.number;
+        let outcome = {
+            let mut all = on_its_way.all();
+            let before = self.store.message_flags(message)?;
+            let after = change.apply(before);
+            if after == before && !OnItsWay::same_flag_on_its_way_locked(&all, number, message, change) {
+                return Ok(None);
+            }
+            let loc = self.store.message_location(message)?;
+            self.store.set_message_flags(message, after)?;
+            if let Some(entry) = all.sending.get_mut(&number) {
+                *entry = Some(vec![loc.account]);
+            }
+            all.per_mail.entry(message).or_default().push(InFlight { number, folder: loc.folder, change, before });
+            (after, loc)
+        };
+        on_its_way.messages.push(message);
+        on_its_way.queue.turn.notify_waiters();
+        Ok(Some(outcome))
     }
 }
 
@@ -514,35 +539,42 @@ impl SessionPool {
     ) -> Vec<(MessageLocation, Vec<Changed>)> {
         let took = std::time::Instant::now();
         let change = on_its_way.change;
-        // Each mail is listed before it is written here in one transaction, and taken off
-        // if that write fails or when its folder is done.
+        let number = on_its_way.number;
         let mut to_write: Vec<(MessageId, Flags)> = Vec::new();
-        let mut added_ids: Vec<MessageId> = Vec::new();
+        let mut added: Vec<(MessageId, rustle_domain::FolderId, Flags)> = Vec::new();
         let mut groups: Vec<(MessageLocation, Vec<Changed>)> = Vec::new();
-        for id in messages {
-            let (before, loc) = match (self.store.message_flags(*id), self.store.message_location(*id)) {
-                (Ok(f), Ok(l)) => (f, l),
-                // Gone in the meantime (moved or deleted): nothing to change.
-                _ => continue,
-            };
-            let differs = change.apply(before) != before;
-            if !differs && !on_its_way.same_flag_on_its_way(*id) {
-                continue;
+        {
+            let mut all = on_its_way.all();
+            for id in messages {
+                let (before, loc) = match (self.store.message_flags(*id), self.store.message_location(*id)) {
+                    (Ok(f), Ok(l)) => (f, l),
+                    // Gone in the meantime (moved or deleted): nothing to change.
+                    _ => continue,
+                };
+                let after = change.apply(before);
+                let differs = after != before;
+                if !differs && !OnItsWay::same_flag_on_its_way_locked(&all, number, *id, change) {
+                    continue;
+                }
+                added.push((*id, loc.folder, before));
+                to_write.push((*id, after));
+                let entry = (*id, loc.uid, differs);
+                match groups.iter_mut().find(|(l, _)| l.folder == loc.folder) {
+                    Some((_, list)) => list.push(entry),
+                    None => groups.push((loc, vec![entry])),
+                }
             }
-            on_its_way.add(*id, loc.folder, before);
-            added_ids.push(*id);
-            to_write.push((*id, change.apply(before)));
-            let entry = (*id, loc.uid, differs);
-            match groups.iter_mut().find(|(l, _)| l.folder == loc.folder) {
-                Some((_, list)) => list.push(entry),
-                None => groups.push((loc, vec![entry])),
+            if let Err(e) = self.store.set_messages_flags(&to_write) {
+                error.get_or_insert(e.into());
+                groups.clear();
+                added.clear();
+            } else {
+                for &(id, folder, before) in &added {
+                    all.per_mail.entry(id).or_default().push(InFlight { number, folder, change, before });
+                }
             }
         }
-        if let Err(e) = self.store.set_messages_flags(&to_write) {
-            error.get_or_insert(e.into());
-            on_its_way.done(&added_ids);
-            groups.clear();
-        }
+        on_its_way.messages.extend(added.into_iter().map(|(id, ..)| id));
         debug!(count = messages.len(), took_ms = took.elapsed().as_millis() as u64, "bulk flag change shown");
         groups
     }
@@ -626,15 +658,18 @@ impl SessionPool {
                 match result {
                     Ok(()) => {
                         report.changed += list.iter().filter(|c| c.2).count();
-                        // As for one mail: the change goes on what is stored now.
-                        let mut updates = Vec::with_capacity(list.len());
-                        for (id, ..) in &list {
-                            if let Ok(now) = self.store.message_flags(*id) {
-                                let mine = on_its_way.mine_alone(*id, change);
-                                updates.push((*id, mine.apply(now)));
+                        {
+                            let mut all = on_its_way.all();
+                            let mut updates = Vec::with_capacity(list.len());
+                            for (id, ..) in &list {
+                                if let Ok(now) = self.store.message_flags(*id) {
+                                    let mine = OnItsWay::mine_alone_locked(&all, on_its_way.number, *id, change);
+                                    updates.push((*id, mine.apply(now)));
+                                }
                             }
+                            let _ = self.store.set_messages_flags(&updates);
+                            OnItsWay::remove_in_flight_locked(&mut all, on_its_way.number, &ids);
                         }
-                        let _ = self.store.set_messages_flags(&updates);
                         let gmail_like = self
                             .store
                             .list_folders(loc.account)
@@ -646,17 +681,24 @@ impl SessionPool {
                     }
                     Err(e) => {
                         warn!(folder = %folder_label(&loc.folder_path), error = %e, "flag change failed, undone locally");
-                        let mut rollbacks = Vec::with_capacity(list.len());
-                        for (id, ..) in &list {
-                            if let Ok(now) = self.store.message_flags(*id) {
-                                rollbacks.push((*id, on_its_way.take_back(*id, now)));
+                        {
+                            let mut all = on_its_way.all();
+                            let mut rollbacks = Vec::with_capacity(list.len());
+                            for (id, ..) in &list {
+                                if let Ok(now) = self.store.message_flags(*id) {
+                                    rollbacks.push((
+                                        *id,
+                                        OnItsWay::take_back_locked(&mut all, on_its_way.number, change, *id, now),
+                                    ));
+                                }
                             }
+                            let _ = self.store.set_messages_flags(&rollbacks);
+                            OnItsWay::remove_in_flight_locked(&mut all, on_its_way.number, &ids);
                         }
-                        let _ = self.store.set_messages_flags(&rollbacks);
                         report.error.get_or_insert(e);
                     }
                 }
-                on_its_way.done(&ids);
+                on_its_way.forget_local(&ids);
             }
             on_its_way.sent();
             report

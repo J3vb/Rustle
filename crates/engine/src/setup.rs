@@ -116,6 +116,9 @@ impl AccountSetup<'_> {
             }
             // Servers and password change together: the new password never sits with the
             // old servers, nor the new servers with the old password.
+            // Re-verify the account still exists after the interactive/network steps so a
+            // concurrent removal never leaves an orphaned secret in the OS credential store.
+            self.store.get_account(account)?;
             if servers.is_some() {
                 self.store.set_servers(account, &cfg.imap, &cfg.smtp)?;
             }
@@ -139,8 +142,9 @@ impl AccountSetup<'_> {
 
     /// Delete the account, its mail cache and its secrets.
     pub fn remove(&self, account: AccountId) -> Result<(), EngineError> {
-        self.store.delete_account(account)?;
+        let _ = self.store.get_account(account)?;
         self.secrets.delete_all(account)?;
+        self.store.delete_account(account)?;
         self.credentials.invalidate(account);
         info!(%account, "account removed");
         Ok(())
@@ -158,11 +162,11 @@ impl AccountSetup<'_> {
             }
             AuthKind::OAuth2 => {
                 let tokens = self.authorizer.sign_in(cfg.provider, cfg.email.trim()).await?;
-                let refresh = tokens.refresh_token.ok_or_else(|| {
+                let refresh = tokens.refresh_token.clone().ok_or_else(|| {
                     EngineError::Auth("the provider did not allow offline access; try signing in again".into())
                 })?;
                 Ok((
-                    Credentials::OAuth2 { access_token: tokens.access_token },
+                    Credentials::OAuth2 { access_token: tokens.access_token.clone() },
                     SecretKind::RefreshToken,
                     Secret::new(refresh),
                 ))

@@ -406,4 +406,57 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE INDEX outbox_state ON outbox(state);
     CREATE INDEX drafts_account ON drafts(account_id);
     "#,
+    // 32: index plain recipient names/emails in FTS5 (not raw to_json keys), plus folder sort,
+    // recent local flag changes, and local-contact lookup indexes.
+    r#"
+    DROP TRIGGER IF EXISTS message_search_insert;
+    DROP TRIGGER IF EXISTS message_search_update;
+
+    CREATE TRIGGER message_search_insert AFTER INSERT ON messages BEGIN
+        INSERT INTO message_search (rowid, subject, sender, recipients, body)
+        VALUES (
+            new.id,
+            new.subject,
+            coalesce(new.from_name, '') || ' ' || coalesce(new.from_email, ''),
+            coalesce(
+                (SELECT group_concat(
+                    trim(coalesce(json_extract(value, '$.name'), '') || ' ' || coalesce(json_extract(value, '$.email'), '')),
+                    ' '
+                ) FROM json_each(CASE WHEN json_valid(new.to_json) AND json_type(new.to_json) = 'array' THEN new.to_json ELSE '[]' END)),
+                ''
+            ),
+            ''
+        );
+    END;
+
+    CREATE TRIGGER message_search_update AFTER UPDATE OF subject, from_name, from_email, to_json ON messages
+    WHEN old.subject IS NOT new.subject OR old.from_name IS NOT new.from_name
+      OR old.from_email IS NOT new.from_email OR old.to_json IS NOT new.to_json
+    BEGIN
+        UPDATE message_search SET
+            subject = new.subject,
+            sender = coalesce(new.from_name, '') || ' ' || coalesce(new.from_email, ''),
+            recipients = coalesce(
+                (SELECT group_concat(
+                    trim(coalesce(json_extract(value, '$.name'), '') || ' ' || coalesce(json_extract(value, '$.email'), '')),
+                    ' '
+                ) FROM json_each(CASE WHEN json_valid(new.to_json) AND json_type(new.to_json) = 'array' THEN new.to_json ELSE '[]' END)),
+                ''
+            )
+        WHERE rowid = new.id;
+    END;
+
+    UPDATE message_search SET recipients = coalesce(
+        (SELECT group_concat(
+            trim(coalesce(json_extract(j.value, '$.name'), '') || ' ' || coalesce(json_extract(j.value, '$.email'), '')),
+            ' '
+        ) FROM messages m, json_each(CASE WHEN json_valid(m.to_json) AND json_type(m.to_json) = 'array' THEN m.to_json ELSE '[]' END) j
+          WHERE m.id = message_search.rowid),
+        ''
+    );
+
+    CREATE INDEX messages_folder_date_uid_id ON messages(folder_id, date DESC, uid DESC, id DESC);
+    CREATE INDEX messages_folder_flags_changed ON messages(folder_id, flags_changed_at) WHERE flags_changed_at > 0;
+    CREATE INDEX own_contact_emails_lower_email ON own_contact_emails(lower(email));
+    "#,
 ];

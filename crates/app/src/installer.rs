@@ -29,12 +29,18 @@ fn verify_update_files(new_exe: &Path, version: &str, key: &str) -> anyhow::Resu
     Ok(file)
 }
 
+/// Verify the downloaded update binary and sidecar signature without installing yet.
+pub fn verify_update(new_exe: &Path, version: &str) -> anyhow::Result<()> {
+    let _ = verify_update_files(new_exe, version, SIGNING_KEY)?;
+    Ok(())
+}
+
 pub fn install_and_restart(new_exe: &Path, version: &str) -> anyhow::Result<()> {
     let sig_path = sig_path_for(new_exe);
+    let exe = std::env::current_exe().context("finding rustle.exe")?;
     let held = verify_update_files(new_exe, version, SIGNING_KEY)?;
     self_replace::self_replace(new_exe).context("replacing rustle.exe")?;
     drop(held);
-    let exe = std::env::current_exe().context("finding rustle.exe")?;
     let _starting = crate::spawn::lock();
     rustle_winshell::single::release();
     std::process::Command::new(&exe).spawn().context("starting the new version")?;

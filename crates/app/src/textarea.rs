@@ -147,6 +147,8 @@ pub struct TextArea {
     history: History<Snapshot>,
     /// Misspelled words, when a spell checker is given (see `textarea/spell.rs`).
     spell: Option<spell::Spell>,
+    /// Selection and copying still work, but typing, pasting, deleting, and formatting do nothing.
+    pub(super) read_only: bool,
 }
 
 /// (font size, line height) in real pixels: both grow with the window's text size.
@@ -177,12 +179,19 @@ impl TextArea {
             last_lh: px(LINE_HEIGHT),
             history: History::default(),
             spell: None,
+            read_only: false,
         }
     }
 
     /// The name a screen reader says for the field, like the label shown beside it.
     pub fn named(mut self, name: impl Into<SharedString>) -> Self {
         self.name = Some(name.into());
+        self
+    }
+
+    /// Keep selection, scrolling and copying working, while ignoring edits.
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
         self
     }
 
@@ -252,6 +261,9 @@ impl TextArea {
     /// Make the selection bold, italic or underlined (or plain again). With
     /// nothing selected it counts for what is typed next.
     pub fn toggle_mark(&mut self, mark: Mark, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if self.selected_range.is_empty() {
             let now = self.marks_now();
             self.typing = Some(now.with(mark, !now.has(mark)));
@@ -265,6 +277,9 @@ impl TextArea {
 
     /// Put "• " in front of the lines of the selection, or take it off when they all have it.
     pub fn toggle_list(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let sel = self.selected_range.clone();
         let first = self.content[..sel.start].rfind('\n').map_or(0, |i| i + 1);
         let lines: Vec<usize> = std::iter::once(first)
@@ -295,6 +310,7 @@ impl TextArea {
         }
         self.content = text.into();
         self.selected_range = start..end;
+        self.marked_range = None;
         self.typing = None;
         self.goal_x = None;
         cx.emit(Changed);
@@ -371,6 +387,9 @@ impl TextArea {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let after = range.start + text.len();
         self.history.record(self.snapshot(), edit, self.cursor_offset(), after, Instant::now());
         let marks = self.marks_for_edit(&range);
@@ -400,12 +419,18 @@ impl TextArea {
     }
 
     fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if let Some(before) = self.history.undo(self.snapshot()) {
             self.restore(before, window, cx);
         }
     }
 
     fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if let Some(after) = self.history.redo(self.snapshot()) {
             self.restore(after, window, cx);
         }
@@ -606,6 +631,9 @@ impl TextArea {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
             self.edit(self.selected_range.clone(), "", Edit::Other, window, cx);

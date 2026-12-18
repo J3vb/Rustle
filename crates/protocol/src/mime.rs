@@ -1,12 +1,12 @@
 //! Turning a raw message into something readable: styled paragraphs, plain
 //! text for quoting and search, and a list of real attachments.
 
-use html2text::render::RichAnnotation;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use html2text::config::ImageRenderMode;
+use html2text::render::RichAnnotation;
 use mail_parser::{Message, MessageParser, MessagePart, PartKind};
-use rustle_domain::{AttachmentInfo, BodyImage, BodyLine, MessageBody, OutgoingAttachment, Span};
+use rustle_domain::{Address, AttachmentInfo, BodyImage, BodyLine, MessageBody, OutgoingAttachment, Span};
 
 mod file;
 mod text;
@@ -19,7 +19,10 @@ const NO_WRAP: usize = 4000;
 /// Parse a full message. Never fails: unreadable input gives the raw bytes as text.
 pub fn parse_body(raw: &[u8]) -> MessageBody {
     match MessageParser::default().parse(raw) {
-        Some(msg) => with_header_checks(raw, body_of(&msg)),
+        Some(msg) => {
+            let html = html_part(&msg);
+            with_header_checks(raw, &msg, body_of_with_html(&msg, html.as_deref()))
+        }
         None => unreadable(raw),
     }
 }
@@ -44,6 +47,8 @@ pub struct OriginalPage {
     pub html: String,
     /// The pictures the page asks for, as the mail names them (`cid:…`, `https://…`).
     pub pictures: Vec<String>,
+    /// Pre-extracted map of normalized link URL -> shown texts (anchor text and img/area alt).
+    pub links: HashMap<String, Vec<String>>,
 }
 
 /// Everything the reading pane needs from a message, with one pass over it.
@@ -52,7 +57,8 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
     let Some(msg) = MessageParser::default().parse(raw) else {
         return OpenedMail { body: unreadable(raw), ..OpenedMail::default() };
     };
-    let body = with_header_checks(raw, body_of(&msg));
+    let html = html_part(&msg);
+    let body = with_header_checks(raw, &msg, body_of_with_html(&msg, html.as_deref()));
     let mut inline: Vec<(String, String, Vec<u8>)> = Vec::new();
     for src in body.lines.iter().filter_map(|l| l.image.as_ref()).map(|i| &i.src) {
         if !src.starts_with("cid:") || inline.iter().any(|(s, ..)| s == src) {
@@ -68,9 +74,9 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
         .filter(|a| a.mime.starts_with("image/") && a.size <= preview_limit)
         .filter_map(|a| Some((a.index, a.mime.clone(), msg.attachments().nth(a.index)?.decoded().into_owned())))
         .collect();
-    let original = html_part(&msg).map(|html| {
-        let (html, pictures) = crate::original::safe_page(&html);
-        OriginalPage { html, pictures }
+    let original = html.map(|html| {
+        let (html, pictures, links) = crate::original::safe_page_with_links(&html);
+        OriginalPage { html, pictures, links }
     });
     // The page can show pictures of the mail that the text view leaves out.
     for src in original.iter().flat_map(|page| &page.pictures) {
@@ -95,9 +101,13 @@ fn html_part(msg: &Message<'_>) -> Option<String> {
 
 /// Adds what the top headers say: how to unsubscribe, and the scam checks (which also
 /// look at the links of the finished body).
-fn with_header_checks(raw: &[u8], body: MessageBody) -> MessageBody {
-    let mut body = MessageBody { unsubscribe: crate::unsubscribe::from_raw(raw), ..body };
-    body.scam = crate::scam::signs(raw, &body);
+fn with_header_checks(raw: &[u8], msg: &Message<'_>, body: MessageBody) -> MessageBody {
+    let fields = crate::headers::top_fields(raw);
+    let from = msg.from().and_then(|list| list.mailboxes().next()).and_then(|m| {
+        Some(Address { name: m.name().map(crate::headers::one_line), email: crate::headers::one_line(m.address()?) })
+    });
+    let mut body = MessageBody { unsubscribe: crate::unsubscribe::from_fields(&fields), ..body };
+    body.scam = crate::scam::signs_with(&fields, from.as_ref(), &body);
     body
 }
 
@@ -106,10 +116,15 @@ fn unreadable(raw: &[u8]) -> MessageBody {
 }
 
 fn body_of(msg: &Message<'_>) -> MessageBody {
+    let html = html_part(msg);
+    body_of_with_html(msg, html.as_deref())
+}
+
+fn body_of_with_html(msg: &Message<'_>, html: Option<&str>) -> MessageBody {
     // Prefer the HTML part: senders often put junk in the text part (raw tags,
     // tracking links, the message twice), and the HTML is what webmail shows.
-    let (lines, from_html) = match html_part(msg) {
-        Some(html) => (html_lines(&html), true),
+    let (lines, from_html) = match html {
+        Some(html) => (html_lines(html), true),
         None => match msg.text_body().next() {
             Some(part) if matches!(part.kind(), PartKind::Text) => {
                 (plain_lines(&part.text().unwrap_or_default()), false)
@@ -251,7 +266,7 @@ fn attachment_list(msg: &Message<'_>) -> Vec<AttachmentInfo> {
 const NO_ALT: &str = "\u{FFFC}";
 
 fn html_lines(html: &str) -> Vec<BodyLine> {
-    let hidden = invisible_images(html);
+    let hidden = crate::original::hidden_images(html);
     // "1 | Soup | €4.50" in three table cells reads as one line, not three.
     let joined = crate::rows::join_short_rows(html);
     let html = match &joined {
@@ -331,57 +346,6 @@ fn is_shown_image(src: &str) -> bool {
     s.starts_with("cid:") || s.starts_with("https://") || s.starts_with("http://")
 }
 
-/// Pictures that are not meant to be seen: tracking pixels (1x1) and hidden images.
-fn invisible_images(html: &str) -> HashSet<String> {
-    let mut found = HashSet::new();
-    let lower = html.to_ascii_lowercase();
-    let mut from = 0;
-    while let Some(i) = lower[from..].find("<img") {
-        let start = from + i;
-        let end = lower[start..].find('>').map(|e| start + e).unwrap_or(lower.len());
-        let tag = &lower[start..end];
-        let tiny = |name: &str| {
-            attr(tag, name).and_then(|v| v.trim_end_matches("px").trim().parse::<f32>().ok()).is_some_and(|n| n <= 3.0)
-        };
-        let style = attr(tag, "style").unwrap_or_default().replace(' ', "");
-        let hidden = style.contains("display:none")
-            || style.contains("visibility:hidden")
-            || style.contains("width:1px")
-            || style.contains("height:1px")
-            || style.contains("width:0")
-            || style.contains("height:0");
-        if tiny("width") || tiny("height") || hidden {
-            // Keep the original case of the address.
-            if let Some(src) = attr(&html[start..end], "src").or_else(|| attr(&html[start..end], "SRC")) {
-                found.insert(src.trim().to_string());
-            }
-        }
-        from = end.max(start + 4);
-    }
-    found
-}
-
-/// The value of `name="..."` (or '...' or bare) inside one tag.
-fn attr(tag: &str, name: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    let mut from = 0;
-    while let Some(i) = lower[from..].find(name) {
-        let at = from + i;
-        let before_ok = at == 0 || lower[..at].ends_with(|c: char| c.is_whitespace());
-        let rest = lower[at + name.len()..].trim_start();
-        if before_ok && rest.starts_with('=') {
-            let offset = tag.len() - rest.len() + 1;
-            let value = tag[offset..].trim_start();
-            return Some(match value.chars().next() {
-                Some(q @ ('"' | '\'')) => value[1..].split(q).next().unwrap_or("").to_string(),
-                _ => value.split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().unwrap_or("").to_string(),
-            });
-        }
-        from = at + name.len();
-    }
-    None
-}
-
 /// The picture sent with the message under `Content-ID: <cid>`, as (mime type, bytes).
 pub fn inline_image(raw: &[u8], cid: &str) -> Option<(String, Vec<u8>)> {
     inline_image_in(&MessageParser::default().parse(raw)?, cid)
@@ -441,18 +405,21 @@ pub fn thread_info(raw: &[u8]) -> ThreadInfo {
         a.map(|a| {
             a.mailboxes()
                 .filter_map(|m| {
-                    let email = m.address()?;
-                    Some(match m.name().map(str::trim) {
-                        Some(n) if !n.is_empty() && !n.eq_ignore_ascii_case(email) => {
-                            if n.chars()
-                                .any(|c| matches!(c, ',' | ';' | '@' | '<' | '>' | '"' | ':' | '(' | ')' | '[' | ']'))
-                            {
-                                format!("\"{}\" <{email}>", n.replace('"', "'"))
+                    let email = crate::headers::one_line(m.address()?);
+                    if email.is_empty() {
+                        return None;
+                    }
+                    Some(match m.name().map(crate::headers::one_line) {
+                        Some(n) if !n.is_empty() && !n.eq_ignore_ascii_case(&email) => {
+                            if n.chars().any(|c| {
+                                matches!(c, ',' | ';' | '@' | '<' | '>' | '"' | '\\' | ':' | '(' | ')' | '[' | ']')
+                            }) {
+                                format!("\"{}\" <{email}>", n.replace(['"', '\\'], "'"))
                             } else {
                                 format!("{n} <{email}>")
                             }
                         }
-                        _ => email.to_string(),
+                        _ => email,
                     })
                 })
                 .collect()

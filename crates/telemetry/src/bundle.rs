@@ -66,8 +66,12 @@ pub fn recent_logs(dir: &Path) -> Vec<LogFile> {
     let mut logs: Vec<LogFile> = read
         .flatten()
         .filter_map(|e| {
+            // Use `file_type()` so symlinks inside `log_dir` are never followed.
+            if !e.file_type().ok()?.is_file() {
+                return None;
+            }
             let name = e.file_name().to_str()?.to_string();
-            let meta = e.metadata().ok()?;
+            let meta = std::fs::symlink_metadata(e.path()).ok()?;
             (meta.is_file() && name.starts_with("rustle") && name.ends_with(".jsonl")).then(|| LogFile {
                 path: e.path(),
                 name,
@@ -75,10 +79,15 @@ pub fn recent_logs(dir: &Path) -> Vec<LogFile> {
             })
         })
         .collect();
-    // The date is in the name (rustle.2026-12-17.jsonl), so the name sorts by day.
-    logs.sort_by(|a, b| b.name.cmp(&a.name));
+    // Sort by the YYYY-MM-DD date suffix (e.g. `rustle.2026-12-17.jsonl`), newest first.
+    logs.sort_by(|a, b| log_date_key(&b.name).cmp(log_date_key(&a.name)).then_with(|| b.name.cmp(&a.name)));
     logs.truncate(DAYS);
     logs
+}
+
+fn log_date_key(name: &str) -> &str {
+    let stem = name.strip_suffix(".jsonl").unwrap_or(name);
+    stem.rsplit_once('.').map_or("", |(_, date)| date)
 }
 
 /// A name for the zip: `rustle-support-2026-12-17-0413.zip`.
@@ -86,17 +95,29 @@ pub fn file_name(now: chrono::DateTime<chrono::Local>) -> String {
     format!("rustle-support-{}.zip", now.format("%Y-%m-%d-%H%M"))
 }
 
-/// Make the bundle at `dest`. It is written next to it first and only then gets its
-/// name, so a half-made bundle never sits there looking whole.
+/// Make the bundle at `dest`. It is written to a fresh temporary file next to it
+/// first and only then gets its name, so a half-made bundle never sits there looking whole.
 pub fn write(parts: &BundleParts, dest: &Path) -> std::io::Result<Summary> {
+    static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let _span = tracing::info_span!("support_bundle").entered();
-    let mut part = dest.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
-    let result = write_zip(parts, &part);
+    let pid = std::process::id();
+    let (part, file) = loop {
+        let n = NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut candidate = dest.as_os_str().to_owned();
+        candidate.push(format!(".{pid}-{n}.part"));
+        let candidate = PathBuf::from(candidate);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = write_zip(parts, file).and_then(|summary| {
+        std::fs::rename(&part, dest)?;
+        Ok(summary)
+    });
     match result {
         Ok(summary) => {
-            std::fs::rename(&part, dest)?;
             tracing::info!(files = summary.files.len(), bytes = summary.bytes, "support bundle made");
             Ok(summary)
         }
@@ -108,9 +129,9 @@ pub fn write(parts: &BundleParts, dest: &Path) -> std::io::Result<Summary> {
     }
 }
 
-fn write_zip(parts: &BundleParts, path: &Path) -> std::io::Result<Summary> {
+fn write_zip(parts: &BundleParts, file: std::fs::File) -> std::io::Result<Summary> {
     let mut scrubber = Scrubber::new().with_names(parts.names.iter().cloned());
-    let mut zip = zip::ZipWriter::new(std::fs::File::create(path)?);
+    let mut zip = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let mut files = Vec::new();
     let mut add = |zip: &mut zip::ZipWriter<std::fs::File>, name: &str, text: &str| -> std::io::Result<()> {
@@ -176,8 +197,15 @@ fn tail(path: &Path, max: u64) -> std::io::Result<String> {
     let mut bytes = Vec::new();
     file.take(max + 1).read_to_end(&mut bytes)?;
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    if cut && let Some(newline) = text.find('\n') {
-        text.drain(..=newline);
+    if cut {
+        match text.find('\n') {
+            Some(newline) => {
+                text.drain(..=newline);
+            }
+            None => {
+                text = "[log line longer than limit omitted]\n".into();
+            }
+        }
     }
     Ok(text)
 }

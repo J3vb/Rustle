@@ -145,26 +145,65 @@ impl MailView {
                 self.send_all(cmds);
             }
             crate::state::Update::Ready { path, version } => {
-                if self.compose.as_deref().into_iter().chain(self.popped.iter().map(|p| &p.compose)).any(|c| {
-                    let c = c.read(cx);
-                    c.busy || c.is_edited(cx)
-                }) {
+                let reader_editing = self.readers.iter().any(|(_, w)| {
+                    w.read(cx).is_ok_and(|r| {
+                        r.compose.as_deref().is_some_and(|c| {
+                            let c = c.read(cx);
+                            c.busy || c.is_edited(cx)
+                        })
+                    })
+                });
+                if reader_editing
+                    || self.compose.as_deref().into_iter().chain(self.popped.iter().map(|p| &p.compose)).any(|c| {
+                        let c = c.read(cx);
+                        c.busy || c.is_edited(cx)
+                    })
+                {
                     self.state.status = Status::Error("Send or discard your message first, then restart.".into());
                 } else if cfg!(test) {
                     tracing::info!("update install skipped in tests");
+                } else if let Err(e) = crate::installer::verify_update(&path, &version) {
+                    tracing::error!(error = %e, "update verification failed");
+                    self.state.status = Status::Error(format!("Update: {e}"));
                 } else {
-                    match crate::installer::install_and_restart(&path, &version) {
-                        // The new version is starting: stop at once, without waiting for
-                        // a web view that is being made (two Rustles would run side by side).
-                        Ok(()) => {
-                            self.before_quit(cx);
-                            cx.quit();
+                    // Close child windows/web views and stop the engine so rustle.db is released
+                    // before single::release() and launching the new version.
+                    self.before_quit(cx);
+                    let stopped = self.engine.stop_in_background();
+                    cx.spawn(async move |this, cx| {
+                        if let Some(stopped) = stopped {
+                            let (done_tx, done_rx) = async_channel::bounded::<()>(1);
+                            let wait_tx = done_tx.clone();
+                            cx.background_spawn(async move {
+                                let _ = stopped.recv().await;
+                                let _ = wait_tx.try_send(());
+                            })
+                            .detach();
+                            let timer = cx.background_executor().timer(Duration::from_secs(3));
+                            cx.background_spawn(async move {
+                                timer.await;
+                                let _ = done_tx.try_send(());
+                            })
+                            .detach();
+                            let _ = done_rx.recv().await;
                         }
-                        Err(e) => {
-                            tracing::error!(error = %e, "update install failed");
-                            self.state.status = Status::Error(format!("Update: {e}"));
+                        let result = cx
+                            .background_spawn(async move {
+                                crate::installer::install_and_restart(&path, &version).map_err(|e| e.to_string())
+                            })
+                            .await;
+                        match result {
+                            Ok(()) => cx.update(|cx| cx.quit()),
+                            Err(e) => {
+                                tracing::error!(error = %e, "update install failed");
+                                let _ = this.update(cx, |view, cx| {
+                                    view.state.status = Status::Error(format!("Update: {e}"));
+                                    cx.notify();
+                                });
+                            }
                         }
-                    }
+                    })
+                    .detach();
                 }
             }
             _ => {}

@@ -110,18 +110,21 @@ mod windows_impl {
     use std::cell::{Cell, RefCell};
 
     use raw_window_handle::RawWindowHandle;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Power::{
+        HPOWERNOTIFY, RegisterSuspendResumeNotification, UnregisterSuspendResumeNotification,
+    };
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT,
         NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, GetCursorPos, HICON,
-        IDI_APPLICATION, IsIconic, IsWindowVisible, LoadIconW, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW,
-        RegisterWindowMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindowAsync, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WNDCLASSW,
-        WS_OVERLAPPED,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyMenu,
+        DestroyWindow, GetCursorPos, HICON, IDI_APPLICATION, IsIconic, IsWindowVisible, LoadIconW, MF_SEPARATOR,
+        MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOW,
+        SetForegroundWindow, ShowWindowAsync, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WM_APP,
+        WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
     };
     use windows::core::{PCWSTR, w};
 
@@ -145,11 +148,16 @@ mod windows_impl {
         static NEXT_ID: Cell<u64> = const { Cell::new(1) };
         static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
         static TIP: RefCell<String> = const { RefCell::new(String::new()) };
+        /// True when `NIM_SETVERSION(NOTIFYICON_VERSION_4)` succeeded (uses `NIN_SELECT` and `WM_CONTEXTMENU`).
+        static V4_ACTIVE: Cell<bool> = const { Cell::new(false) };
+        /// Reentrancy guard while modal `TrackPopupMenu` is open.
+        static MENU_OPEN_NOW: Cell<bool> = const { Cell::new(false) };
     }
 
     pub struct Icon {
         hwnd: HWND,
         id: u64,
+        power_notify: Option<HPOWERNOTIFY>,
     }
 
     impl Icon {
@@ -188,6 +196,16 @@ mod windows_impl {
                         return None;
                     }
                 };
+                // Modern Standby (S0ix) laptops do not broadcast WM_POWERBROADCAST to top-level
+                // windows unless explicitly registered via RegisterSuspendResumeNotification.
+                let power_notify = match RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE)
+                {
+                    Ok(handle) => Some(handle),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not register for Modern Standby notifications");
+                        None
+                    }
+                };
                 TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
                 let id = NEXT_ID.with(|next| {
                     let cur = next.get();
@@ -197,7 +215,7 @@ mod windows_impl {
                 let (tx, rx) = async_channel::unbounded();
                 EVENTS.with(|e| *e.borrow_mut() = Some((id, tx)));
                 TIP.with(|t| *t.borrow_mut() = tooltip.to_string());
-                let icon = Self { hwnd, id };
+                let icon = Self { hwnd, id, power_notify };
                 if !add(hwnd) {
                     tracing::warn!("the tray did not take the icon");
                     drop(icon);
@@ -221,8 +239,12 @@ mod windows_impl {
 
     impl Drop for Icon {
         fn drop(&mut self) {
-            // SAFETY: the icon data is alive during the call; the window is ours and not used after this.
+            // SAFETY: `power_notify`, `data(self.hwnd)`, and `self.hwnd` are owned by this icon
+            // and are not used again after this.
             unsafe {
+                if let Some(notify) = self.power_notify.take() {
+                    let _ = UnregisterSuspendResumeNotification(notify);
+                }
                 let _ = Shell_NotifyIconW(NIM_DELETE, &data(self.hwnd));
                 let _ = DestroyWindow(self.hwnd);
             }
@@ -270,7 +292,8 @@ mod windows_impl {
                 return false;
             }
             data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+            let v4 = Shell_NotifyIconW(NIM_SETVERSION, &data).as_bool();
+            V4_ACTIVE.set(v4);
         }
         true
     }
@@ -283,7 +306,17 @@ mod windows_impl {
         });
     }
 
-    fn menu(hwnd: HWND) {
+    fn menu(hwnd: HWND, anchor: Option<POINT>) {
+        struct MenuGuard;
+        impl Drop for MenuGuard {
+            fn drop(&mut self) {
+                MENU_OPEN_NOW.set(false);
+            }
+        }
+        if MENU_OPEN_NOW.replace(true) {
+            return;
+        }
+        let _guard = MenuGuard;
         // SAFETY: the menu is made, shown and destroyed here; its texts are static wide strings, and
         // `at` lives on the stack for the call that fills it.
         unsafe {
@@ -291,8 +324,11 @@ mod windows_impl {
             let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("Open Rustle"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit Rustle"));
-            let mut at = POINT::default();
-            let _ = GetCursorPos(&mut at);
+            let at = anchor.unwrap_or_else(|| {
+                let mut at = POINT::default();
+                let _ = GetCursorPos(&mut at);
+                at
+            });
             // Without this the menu does not close when the user clicks elsewhere.
             let _ = SetForegroundWindow(hwnd);
             let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, None, hwnd, None);
@@ -306,30 +342,57 @@ mod windows_impl {
         }
     }
 
-    unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         if msg == CALLBACK {
-            // Version 4: the low word of lparam is what happened.
-            match (lparam.0 as u32) & 0xffff {
-                x if x == WM_LBUTTONUP || x == NIN_SELECT || x == NIN_KEYSELECT => send(TrayEvent::Show),
-                WM_CONTEXTMENU => menu(hwnd),
-                _ => {}
+            // Version 4 puts the event in the low word of lparam and anchor coordinates in wparam.
+            let event = (lparam.0 as u32) & 0xffff;
+            if V4_ACTIVE.get() {
+                let x = i32::from(wparam.0 as u16 as i16);
+                let y = i32::from((wparam.0 >> 16) as u16 as i16);
+                let anchor = (x != 0 || y != 0).then_some(POINT { x, y });
+                match event {
+                    x if x == NIN_SELECT || x == NIN_KEYSELECT => send(TrayEvent::Show),
+                    WM_CONTEXTMENU => menu(hwnd, anchor),
+                    _ => {}
+                }
+            } else {
+                match event {
+                    WM_LBUTTONUP => send(TrayEvent::Show),
+                    WM_RBUTTONUP | WM_CONTEXTMENU => menu(hwnd, None),
+                    _ => {}
+                }
             }
-            return LRESULT(0);
+            return Some(LRESULT(0));
         }
         if msg == WM_POWERBROADCAST
             && matches!(wparam.0, PBT_APMSUSPEND | PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC)
         {
             super::SUSPENDED.store(true, std::sync::atomic::Ordering::SeqCst);
-            return LRESULT(1);
+            return Some(LRESULT(1));
         }
         if msg != 0 && msg == TASKBAR_CREATED.get() {
             // Explorer started again: the icon must be added again.
             tracing::info!("taskbar restarted: tray icon added again");
             add(hwnd);
-            return LRESULT(0);
+            return Some(LRESULT(0));
         }
-        // SAFETY: hands Windows' own message back to its default handler unchanged.
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        None
+    }
+
+    unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        let handled =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_message(hwnd, msg, wparam, lparam)));
+        match handled {
+            Ok(Some(res)) => res,
+            Ok(None) => {
+                // SAFETY: hands Windows' own message back to its default handler unchanged.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            Err(_) => {
+                tracing::error!(msg, "panic inside tray window procedure");
+                LRESULT(0)
+            }
+        }
     }
 
     /// Whether the window was visible before, and whether it is minimized; `None` when

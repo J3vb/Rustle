@@ -9,9 +9,10 @@
 //! thread, and that is waited for: never at the very end of the program, where letting go
 //! of a COM object can hang it.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::mpsc;
+#[cfg(any(windows, test))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 type Job<T> = Box<dyn FnOnce(&T) + Send>;
@@ -34,8 +35,12 @@ pub(crate) struct Worker<T> {
     /// Closes when the thread has let go of the object.
     ended: mpsc::Receiver<()>,
     /// Asked jobs that ran out of time and still run: later questions get no answer at
-    /// once instead of waiting behind them.
-    late: Arc<AtomicUsize>,
+    /// once instead of waiting behind them. Guarded by a mutex so timeout marking and
+    /// completion decrement cannot race or underflow.
+    late: Arc<Mutex<usize>>,
+    /// True while the worker thread is still running.
+    #[cfg(any(windows, test))]
+    alive: Arc<AtomicBool>,
     name: String,
 }
 
@@ -43,6 +48,45 @@ pub(crate) struct Worker<T> {
 const RUNNING: u8 = 0;
 const DONE: u8 = 1;
 const GIVEN_UP: u8 = 2;
+
+/// Ensures `late` is decremented even if a timed-out job panics while unwinding.
+struct FinishGuard {
+    status: Arc<AtomicU8>,
+    late: Arc<Mutex<usize>>,
+}
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        let mut late = self.late.lock().unwrap_or_else(|e| e.into_inner());
+        if self.status.swap(DONE, Ordering::SeqCst) == GIVEN_UP {
+            *late = late.saturating_sub(1);
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+struct AliveGuard(Arc<AtomicBool>);
+
+#[cfg(any(windows, test))]
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(windows)]
+fn pump_messages() {
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
+    let mut msg = MSG::default();
+    // SAFETY: plain message pump for this worker's own STA thread; `msg` lives on the stack.
+    #[expect(unsafe_code, reason = "pumps COM STA messages on this worker thread")]
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
 
 impl<T: 'static> Worker<T> {
     /// Start a thread named `name` and make the object there. `None` when there is no
@@ -52,8 +96,8 @@ impl<T: 'static> Worker<T> {
     }
 
     /// As [`Worker::start`], for an object Windows only makes in a single-threaded
-    /// apartment (the taskbar's). Its jobs are only calls out of the thread; nothing
-    /// calls into it, so it needs no window messages.
+    /// apartment (the taskbar's). Pumps pending Win32 messages between jobs so COM
+    /// marshaling never stalls.
     #[cfg(windows)]
     pub(crate) fn start_single_threaded(name: &str, make: impl FnOnce() -> Option<T> + Send + 'static) -> Option<Self> {
         Self::spawn(name, true, make)
@@ -63,15 +107,17 @@ impl<T: 'static> Worker<T> {
         let (jobs, inbox) = mpsc::channel::<Job<T>>();
         let (made, is_made) = mpsc::sync_channel::<bool>(1);
         let (end, ended) = mpsc::sync_channel::<()>(0);
+        #[cfg(any(windows, test))]
+        let alive = Arc::new(AtomicBool::new(true));
+        #[cfg(any(windows, test))]
+        let alive_for_thread = Arc::clone(&alive);
         let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
-            // Dropped last: after the object.
+            // Drop order (reverse): `object` -> `_com` (`CoUninitialize`) -> `_alive` -> `_end`.
             let _end = end;
+            #[cfg(any(windows, test))]
+            let _alive = AliveGuard(alive_for_thread);
             #[cfg(windows)]
-            if single_threaded {
-                crate::com::ensure();
-            } else {
-                crate::com::join_free_threaded();
-            }
+            let _com = if single_threaded { crate::com::init_sta() } else { crate::com::init_mta() };
             #[cfg(not(windows))]
             let _ = single_threaded;
             let Some(object) = make() else {
@@ -79,6 +125,19 @@ impl<T: 'static> Worker<T> {
                 return;
             };
             let _ = made.send(true);
+            #[cfg(windows)]
+            if single_threaded {
+                loop {
+                    pump_messages();
+                    match inbox.recv_timeout(Duration::from_millis(50)) {
+                        Ok(job) => job(&object),
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                pump_messages();
+                return;
+            }
             while let Ok(job) = inbox.recv() {
                 job(&object);
             }
@@ -88,13 +147,26 @@ impl<T: 'static> Worker<T> {
             return None;
         }
         match is_made.recv_timeout(START_WITHIN) {
-            Ok(true) => Some(Self { jobs: Some(jobs), ended, late: Arc::default(), name: name.into() }),
+            Ok(true) => Some(Self {
+                jobs: Some(jobs),
+                ended,
+                late: Arc::new(Mutex::new(0)),
+                #[cfg(any(windows, test))]
+                alive,
+                name: name.into(),
+            }),
             Ok(false) => None,
             Err(_) => {
                 tracing::warn!(name, "a Windows part took too long to start; going on without it");
                 None
             }
         }
+    }
+
+    /// True while the worker thread has not exited.
+    #[cfg(any(windows, test))]
+    pub(crate) fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
     }
 
     /// Run `job` on the object and wait for its answer. `None` when the thread is gone,
@@ -111,29 +183,35 @@ impl<T: 'static> Worker<T> {
         within: Duration,
         job: impl FnOnce(&T) -> R + Send + 'static,
     ) -> Option<R> {
-        if self.late.load(Ordering::SeqCst) > 0 {
+        if self.late_count() > 0 {
             return None;
         }
         let (answer, answered) = mpsc::sync_channel(1);
-        let state = Arc::new(AtomicU8::new(RUNNING));
-        let (job_state, late) = (state.clone(), self.late.clone());
+        let status = Arc::new(AtomicU8::new(RUNNING));
+        let guard = FinishGuard { status: status.clone(), late: self.late.clone() };
         let sent = self.send(Box::new(move |object| {
+            let _guard = guard;
             let _ = answer.send(job(object));
-            if job_state.compare_exchange(RUNNING, DONE, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-                late.fetch_sub(1, Ordering::SeqCst);
-            }
         }));
         if !sent {
             return None;
         }
         match answered.recv_timeout(within) {
             Ok(got) => Some(got),
-            Err(_) => {
-                if state.compare_exchange(RUNNING, GIVEN_UP, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                    self.late.fetch_add(1, Ordering::SeqCst);
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // Worker exited or job panicked; never poison `late`.
+                None
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let mut late = self.late.lock().unwrap_or_else(|e| e.into_inner());
+                if status.load(Ordering::SeqCst) == RUNNING {
+                    status.store(GIVEN_UP, Ordering::SeqCst);
+                    *late += 1;
+                    drop(late);
                     tracing::warn!(name = %self.name, "a Windows part did not answer in time");
                     None
                 } else {
+                    drop(late);
                     // Answered just now, after all.
                     answered.try_recv().ok()
                 }
@@ -152,10 +230,16 @@ impl<T: 'static> Worker<T> {
     }
 }
 
+impl<T> Worker<T> {
+    fn late_count(&self) -> usize {
+        *self.late.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 impl<T> Drop for Worker<T> {
     fn drop(&mut self) {
         self.jobs = None;
-        if self.late.load(Ordering::SeqCst) > 0 {
+        if self.late_count() > 0 {
             // Stuck: waiting would only hold the window once more. The thread lets go of
             // the object on its own once its jobs are done.
             tracing::warn!(name = %self.name, "a stuck Windows part is left to stop on its own");
@@ -207,10 +291,41 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(500), "no second wait");
         go.send(()).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while worker.late.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
+        while worker.late_count() > 0 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(worker.ask(|_| 2), Some(2), "answers again once the late one is done");
+    }
+
+    #[test]
+    fn disconnected_worker_does_not_poison_late_counter() {
+        let worker = Worker::start("test-panic", || Some(())).unwrap();
+        assert!(worker.is_alive());
+        let got: Option<()> = worker.ask(|_| panic!("boom"));
+        assert_eq!(got, None);
+        assert_eq!(worker.late_count(), 0, "Disconnected must not increment late");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while worker.is_alive() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!worker.is_alive());
+    }
+
+    #[test]
+    fn rapid_timeout_and_completion_never_underflows_late() {
+        let worker = Worker::start("test-race", || Some(())).unwrap();
+        for _ in 0..50 {
+            let _ = worker.ask_within(Duration::from_micros(50), |_| {
+                std::thread::sleep(Duration::from_micros(60));
+                1u32
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while worker.late_count() > 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(worker.late_count(), 0);
+        }
+        assert_eq!(worker.ask(|_| 7), Some(7));
     }
 
     #[test]

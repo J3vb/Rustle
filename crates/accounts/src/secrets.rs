@@ -11,6 +11,24 @@ use crate::AccountsError;
 
 const SERVICE: &str = "rustle";
 
+/// Keyring service name: `"rustle"` by default, or isolated per `RUSTLE_HOME` profile so
+/// separate profiles do not overwrite each other's database key or account credentials.
+fn service_name() -> String {
+    service_name_for(std::env::var_os("RUSTLE_HOME").as_deref())
+}
+
+fn service_name_for(home: Option<&std::ffi::OsStr>) -> String {
+    let Some(home) = home.filter(|h| !h.is_empty()) else {
+        return SERVICE.to_string();
+    };
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in home.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{SERVICE}-{hash:016x}")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SecretKind {
     Password,
@@ -36,8 +54,9 @@ pub trait SecretStore: Send + Sync {
     fn delete(&self, account: AccountId, kind: SecretKind) -> Result<(), AccountsError>;
 
     fn delete_all(&self, account: AccountId) -> Result<(), AccountsError> {
-        self.delete(account, SecretKind::Password)?;
-        self.delete(account, SecretKind::RefreshToken)
+        let pw = self.delete(account, SecretKind::Password);
+        let rt = self.delete(account, SecretKind::RefreshToken);
+        pw.and(rt)
     }
 }
 
@@ -47,7 +66,8 @@ pub struct KeyringSecrets;
 
 impl KeyringSecrets {
     fn entry(account: AccountId, kind: SecretKind) -> Result<keyring::Entry, AccountsError> {
-        keyring::Entry::new(SERVICE, &entry_name(account, kind)).map_err(|e| AccountsError::Secret(e.to_string()))
+        keyring::Entry::new(&service_name(), &entry_name(account, kind))
+            .map_err(|e| AccountsError::Secret(e.to_string()))
     }
 }
 
@@ -80,7 +100,7 @@ pub struct KeyringKeySlot;
 
 impl KeyringKeySlot {
     fn entry() -> Result<keyring::Entry, String> {
-        keyring::Entry::new(SERVICE, "database-key").map_err(|e| e.to_string())
+        keyring::Entry::new(&service_name(), "database-key").map_err(|e| e.to_string())
     }
 }
 
@@ -141,5 +161,15 @@ mod tests {
     #[test]
     fn entry_names_are_distinct_per_kind() {
         assert_ne!(entry_name(AccountId(1), SecretKind::Password), entry_name(AccountId(1), SecretKind::RefreshToken));
+    }
+
+    #[test]
+    fn keyring_service_is_scoped_when_rustle_home_is_set() {
+        assert_eq!(service_name_for(None), "rustle");
+        assert_eq!(service_name_for(Some(std::ffi::OsStr::new(""))), "rustle");
+        let a = service_name_for(Some(std::ffi::OsStr::new("/tmp/profile-a")));
+        let b = service_name_for(Some(std::ffi::OsStr::new("/tmp/profile-b")));
+        assert!(a.starts_with("rustle-"));
+        assert_ne!(a, b);
     }
 }

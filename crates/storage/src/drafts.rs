@@ -12,7 +12,7 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, i64, i64, String)> 
 
 fn to_draft((id, account, updated_at, data): (i64, i64, i64, String)) -> Result<SavedDraft> {
     let content =
-        serde_json::from_str(&data).map_err(|_| StoreError::Corrupt { column: "drafts.data", value: data })?;
+        serde_json::from_str(&data).map_err(|_| StoreError::Corrupt { column: "drafts.data", value: String::new() })?;
     Ok(SavedDraft { id: DraftId(id), account: AccountId(account), updated_at, content })
 }
 

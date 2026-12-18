@@ -65,7 +65,17 @@ impl SessionPool {
                 }
                 None => Vec::new(),
             };
-            attachments.extend(read_files(&draft.files).await?);
+            let existing: usize = attachments.iter().map(|a| a.data.len()).sum();
+            if existing > MAX_ATTACHMENTS {
+                return Err(EngineError::Invalid("the attachments are too big for a draft on the server".into()));
+            }
+            attachments.extend(read_files(&draft.files, MAX_ATTACHMENTS - existing).await.map_err(|e| {
+                if e.to_string().contains("25 MB") {
+                    EngineError::Invalid("the attachments are too big for a draft on the server".into())
+                } else {
+                    e
+                }
+            })?);
             if attachments.iter().map(|a| a.data.len()).sum::<usize>() > MAX_ATTACHMENTS {
                 return Err(EngineError::Invalid("the attachments are too big for a draft on the server".into()));
             }
@@ -139,7 +149,7 @@ impl Engine {
         draft: OutgoingDraft,
         token: String,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let turn = self.pool.draft_line.next();
+        let turn = self.pool.draft_line.next(account);
         async move {
             let _done = turn.wait().await;
             match self.pool.save_draft_on_server(account, draft, token).await {
@@ -159,7 +169,7 @@ impl Engine {
         account: AccountId,
         token: String,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let turn = self.pool.draft_line.next();
+        let turn = self.pool.draft_line.next(account);
         async move {
             let _done = turn.wait().await;
             match self.pool.delete_draft_on_server(account, token).await {
@@ -174,8 +184,8 @@ impl Engine {
     }
 }
 
-/// A place in the line of server-draft jobs. They run one after the other, in the
-/// order the commands came: a save and then a delete of one draft run at the same
+/// A place in the line of server-draft jobs. They run one after the other per account,
+/// in the order the commands came: a save and then a delete of one draft run at the same
 /// time on the account's two connections would otherwise leave the copy behind.
 pub(crate) struct DraftTurn {
     before: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -192,15 +202,15 @@ impl DraftTurn {
     }
 }
 
-/// The line of server-draft jobs: the end of the last one taken.
+/// Per-account line of server-draft jobs: one stalled account never blocks another.
 #[derive(Default)]
-pub(crate) struct DraftLine(std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>);
+pub(crate) struct DraftLine(std::sync::Mutex<std::collections::HashMap<AccountId, tokio::sync::oneshot::Receiver<()>>>);
 
 impl DraftLine {
-    /// Take the next place in the line. Called in command order, before spawning.
-    pub(crate) fn next(&self) -> DraftTurn {
+    /// Take the next place in the account's line. Called in command order, before spawning.
+    pub(crate) fn next(&self, account: AccountId) -> DraftTurn {
         let (done, next) = tokio::sync::oneshot::channel();
-        let before = self.0.lock().unwrap_or_else(PoisonError::into_inner).replace(next);
+        let before = self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(account, next);
         DraftTurn { before, done }
     }
 }
@@ -212,14 +222,18 @@ mod tests {
     #[tokio::test]
     async fn server_draft_jobs_run_in_the_order_they_came() {
         let line = DraftLine::default();
+        let a1 = AccountId(1);
+        let a2 = AccountId(2);
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (first, second) = (line.next(), line.next());
-        // The second starts first, but waits until the first is done.
+        let (first, second) = (line.next(a1), line.next(a1));
+        let other = line.next(a2);
+        // The second for account 1 waits for the first, while account 2 proceeds immediately.
         let l2 = log.clone();
         let later = tokio::spawn(async move {
             let _done = second.wait().await;
             l2.lock().unwrap().push("delete");
         });
+        let _other_done = other.wait().await;
         tokio::task::yield_now().await;
         assert!(log.lock().unwrap().is_empty(), "the delete waits for the save");
         let done = first.wait().await;
@@ -236,5 +250,14 @@ mod tests {
             assert!(!valid_token(bad), "{bad}");
         }
         assert_eq!(search_key("abcdef12"), "HEADER Message-ID \"<abcdef12@rustle.invalid>\"");
+    }
+
+    #[tokio::test]
+    async fn read_files_refuses_files_over_the_byte_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.bin");
+        std::fs::write(&file, vec![b'a'; 1024]).unwrap();
+        assert!(read_files(std::slice::from_ref(&file), 1024).await.is_ok());
+        assert!(read_files(std::slice::from_ref(&file), 512).await.is_err());
     }
 }

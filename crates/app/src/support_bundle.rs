@@ -46,10 +46,14 @@ pub fn start_folder() -> PathBuf {
     crate::attachments::downloads().unwrap_or_default()
 }
 
-/// A bundle always ends in `.zip`, also when another name was typed.
+/// A bundle always ends in `.zip`, also when another name (or a dotted name like `bug.2026`) was typed.
 pub fn with_zip_ending(path: PathBuf) -> PathBuf {
-    let is_zip = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-    if is_zip { path } else { path.with_extension("zip") }
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+        return path;
+    }
+    let mut os = path.into_os_string();
+    os.push(".zip");
+    PathBuf::from(os)
 }
 
 /// Open the folder of the bundle, with the bundle selected where Windows can.
@@ -61,9 +65,15 @@ pub fn show_in_folder(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        // Resolve Explorer from SystemRoot so running rustle.exe out of Downloads cannot
+        // accidentally execute a planted Downloads\explorer.exe.
+        let explorer = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("explorer.exe");
         // Explorer wants the quotes after the comma, which std would put around the whole argument.
         // It hands the work to the running Explorer and stops at once; its exit code means nothing.
-        std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).status()?;
+        std::process::Command::new(explorer).raw_arg(format!("/select,\"{}\"", path.display())).status()?;
         Ok(())
     }
     #[cfg(not(windows))]
@@ -135,7 +145,8 @@ mod tests {
         assert_eq!(with_zip_ending("a/b.zip".into()), PathBuf::from("a/b.zip"));
         assert_eq!(with_zip_ending("a/b.ZIP".into()), PathBuf::from("a/b.ZIP"));
         assert_eq!(with_zip_ending("a/b".into()), PathBuf::from("a/b.zip"));
-        assert_eq!(with_zip_ending("a/b.txt".into()), PathBuf::from("a/b.zip"));
+        assert_eq!(with_zip_ending("a/bug.2026".into()), PathBuf::from("a/bug.2026.zip"));
+        assert_eq!(with_zip_ending("a/b.txt".into()), PathBuf::from("a/b.txt.zip"));
     }
 
     #[test]

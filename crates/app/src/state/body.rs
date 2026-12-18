@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// The open mail's safe HTML page, its picture addresses, and pre-extracted link texts.
+pub(super) struct OriginalMail {
+    pub(super) html: std::sync::Arc<str>,
+    pub(super) pictures: Vec<String>,
+    pub(super) links: HashMap<String, Vec<String>>,
+}
+
 impl MailState {
     /// Drop any open body and its unpacked pictures/HTML so buffers don't stay resident.
     pub(super) fn clear_body(&mut self) {
@@ -133,15 +140,22 @@ impl MailState {
     /// The open mail's own HTML as a safe page, once the mail is on screen.
     pub fn original_page(&self) -> Option<(MessageId, &std::sync::Arc<str>)> {
         let BodyView::Ready(id, _) = &self.body else { return None };
-        self.original.as_ref().map(|(html, _)| (*id, html))
+        self.original.as_ref().map(|o| (*id, &o.html))
     }
 
     /// The pictures the open mail's page shows, as the mail names them.
     pub fn page_picture_names(&self) -> &[String] {
         match (&self.body, &self.original) {
-            (BodyView::Ready(..), Some((_, names))) => names,
+            (BodyView::Ready(..), Some(o)) => &o.pictures,
             _ => &[],
         }
+    }
+
+    /// The visible link texts for `url` in the open mail's HTML page, pre-extracted once on open.
+    pub fn original_link_texts(&self, url: &str) -> &[String] {
+        let (BodyView::Ready(..), Some(o)) = (&self.body, &self.original) else { return &[] };
+        let Some(key) = rustle_protocol::original::normalized_link_key(url) else { return &[] };
+        o.links.get(&key).map(Vec::as_slice).unwrap_or(&[])
     }
 
     /// The original look goes on or off: its page can show pictures the text view leaves out.
@@ -178,11 +192,21 @@ impl MailState {
             return Vec::new();
         };
         let id = *id;
-        let mut srcs: Vec<String> = body.lines.iter().filter_map(|l| l.image.as_ref().map(|i| i.src.clone())).collect();
+        let mut seen_srcs = HashSet::new();
+        let mut srcs = Vec::new();
+        for src in body.lines.iter().filter_map(|l| l.image.as_ref().map(|i| &i.src)) {
+            if seen_srcs.insert(src.clone()) {
+                srcs.push(src.clone());
+            }
+        }
         if self.page_pictures
-            && let Some((_, names)) = &self.original
+            && let Some(o) = &self.original
         {
-            srcs.extend(names.iter().filter(|n| !srcs.contains(n)).cloned().collect::<Vec<_>>());
+            for name in &o.pictures {
+                if seen_srcs.insert(name.clone()) {
+                    srcs.push(name.clone());
+                }
+            }
         }
         if srcs.is_empty() && self.sent_pictures.is_empty() {
             self.pictures.clear();
@@ -242,7 +266,6 @@ impl MailState {
         }
         self.pictures = pictures;
         self.pictures_blocked = blocked;
-        missing.dedup();
         if missing.is_empty() {
             Vec::new()
         } else {
@@ -277,7 +300,11 @@ impl MailState {
             .map(|(src, mime, data)| (src, picture(mime, data)))
             .chain(opened.attached.into_iter().map(|(index, mime, data)| (attachment_key(index), picture(mime, data))))
             .collect();
-        self.original = opened.original.map(|page| (page.html.into(), page.pictures));
+        self.original = opened.original.map(|page| OriginalMail {
+            html: page.html.into(),
+            pictures: page.pictures,
+            links: page.links,
+        });
         self.correct_paperclip(id, &opened.body);
         self.body = BodyView::Ready(id, opened.body);
         true

@@ -92,20 +92,22 @@ fn time_line(name: &str, t: &EventTime) -> String {
 }
 
 fn person_line(name: &str, extra: &str, p: &Person) -> String {
-    let cn = p.name.replace(['"', '\r', '\n'], "");
+    let cn: String = p.name.chars().filter(|c| !c.is_control() && *c != '"').collect();
     let cn = if cn.trim().is_empty() { String::new() } else { format!(";CN=\"{}\"", cn.trim()) };
-    format!("{name}{extra}{cn}:mailto:{}", p.email)
+    let email: String = p.email.chars().filter(|c| !c.is_control()).collect();
+    format!("{name}{extra}{cn}:mailto:{}", email.trim())
 }
 
 /// The calendar text of the answer (METHOD:REPLY) for the organizer.
 pub fn reply_ics(event: &VEvent, me: &Person, answer: Answer, now: DateTime<Utc>) -> String {
+    let uid: String = event.uid.chars().filter(|c| !c.is_control()).collect();
     let mut lines = vec![
         "BEGIN:VCALENDAR".to_string(),
         "PRODID:-//Rustle//Rustle//EN".into(),
         "VERSION:2.0".into(),
         "METHOD:REPLY".into(),
         "BEGIN:VEVENT".into(),
-        format!("UID:{}", event.uid),
+        format!("UID:{uid}"),
         format!("DTSTAMP:{}", now.format("%Y%m%dT%H%M%SZ")),
         format!("SEQUENCE:{}", event.sequence),
     ];

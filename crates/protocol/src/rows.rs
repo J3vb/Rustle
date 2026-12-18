@@ -211,6 +211,9 @@ fn cell_kind(cell: &Handle, hiding: &HashSet<String>) -> Cell {
                 }
                 (seen_text, new_line) = (true, false);
                 chars += words;
+                if chars > MAX_CELL + 1 {
+                    return Cell::Other;
+                }
             }
             NodeData::Element { .. } => {
                 let name = tag(&node).unwrap_or_default();

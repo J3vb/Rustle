@@ -49,7 +49,7 @@ pub(super) fn strip_prefixes(mut spans: Vec<Span>) -> BodyLine {
     if let Some(first) = spans.first_mut() {
         let mut t = first.text.as_str();
         while let Some(rest) = t.strip_prefix("> ") {
-            line.quote += 1;
+            line.quote = line.quote.saturating_add(1);
             t = rest;
         }
         let hashes = t.chars().take_while(|c| *c == '#').count();

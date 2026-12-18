@@ -121,7 +121,14 @@ impl MailView {
             .border_color(Theme::border())
             .text_xs()
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(div().min_w_0().text_sm().text_color(Theme::bright()).truncate().child(att.filename.clone()))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(Theme::bright())
+                    .truncate()
+                    .child(crate::attachments::display_name(&att.filename)),
+            )
             .child(div().debug_selector(|| "pdf-big-place".into()).flex_none().text_color(Theme::muted()).child(place))
             .child(div().flex_1())
             .when(big.page > 0, |d| {

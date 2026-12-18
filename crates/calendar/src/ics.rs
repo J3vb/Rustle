@@ -146,14 +146,14 @@ pub fn parse(text: &str) -> Vec<VEvent> {
     let mut alarm: Option<AlarmDraft> = None;
     for line in unfold(text) {
         let Some((name, params, value)) = split_line(&line) else { continue };
-        match (name.as_str(), value) {
-            ("BEGIN", "VEVENT") if current.is_none() => {
+        match (name.as_str(), value.trim()) {
+            ("BEGIN", kind) if current.is_none() && kind.eq_ignore_ascii_case("VEVENT") => {
                 current = Some(VEvent::default());
                 duration = None;
                 nested = 0;
                 alarm = None;
             }
-            ("END", "VEVENT") if nested == 0 => {
+            ("END", kind) if nested == 0 && kind.eq_ignore_ascii_case("VEVENT") => {
                 if let Some(mut ev) = current.take() {
                     if ev.end.is_none()
                         && let (Some(start), Some(d)) = (&ev.start, duration)
@@ -320,13 +320,29 @@ fn split_line(line: &str) -> Option<(String, Params, &str)> {
         (c == ':' && !in_quotes).then_some(i)
     })?;
     let (head, value) = (&line[..colon], &line[colon + 1..]);
-    let mut parts = head.split(';');
+    let mut parts = split_outside_quotes(head, ';').into_iter();
     let name = parts.next()?.trim().to_ascii_uppercase();
     let params = parts
         .filter_map(|p| p.split_once('='))
         .map(|(k, v)| (k.trim().to_ascii_uppercase(), v.trim().trim_matches('"').to_string()))
         .collect();
     Some((name, params, value))
+}
+
+fn split_outside_quotes(s: &str, sep: char) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        if c == '"' {
+            in_quotes = !in_quotes;
+        } else if c == sep && !in_quotes {
+            out.push(&s[start..i]);
+            start = i + c.len_utf8();
+        }
+    }
+    out.push(&s[start..]);
+    out
 }
 
 fn param<'a>(params: &'a Params, name: &str) -> Option<&'a str> {

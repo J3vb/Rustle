@@ -355,6 +355,9 @@ fn platform_scan(bytes: &[u8], name: &str) -> Verdict {
     };
     use windows::core::{HSTRING, w};
 
+    if bytes.is_empty() {
+        return Verdict::Clean;
+    }
     let Ok(len) = u32::try_from(bytes.len()) else { return Verdict::NotScanned("too big for the scanner".into()) };
     let content_name = HSTRING::from(crate::attachments::safe_file_name(name));
     // AMSI talks to the scanner through COM, and Rustle's worker threads never set

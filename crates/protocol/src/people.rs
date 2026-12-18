@@ -34,6 +34,9 @@ impl PeopleClient {
             .map_err(|e| ProtocolError::Http(e.to_string()))?;
         let base =
             Url::parse(base.trim_end_matches('/')).map_err(|e| ProtocolError::Http(format!("bad address: {e}")))?;
+        if !matches!(base.scheme(), "http" | "https") || base.cannot_be_a_base() {
+            return Err(ProtocolError::Http("bad Google contacts address".into()));
+        }
         Ok(Self { http, token: access_token.to_string(), base })
     }
 
@@ -71,8 +74,14 @@ impl PeopleClient {
         serde_json::from_str(&text).map_err(|e| ProtocolError::Http(format!("bad Google reply: {e}")))
     }
 
-    async fn all(&self, path: &[&str], query: &[(&str, &str)], list_key: &str) -> Result<Vec<Value>, ProtocolError> {
+    async fn all(
+        &self,
+        path: &[&str],
+        query: &[(&str, &str)],
+        list_key: &str,
+    ) -> Result<Vec<RemoteContact>, ProtocolError> {
         let mut out = Vec::new();
+        let mut seen_tokens = std::collections::HashSet::new();
         let mut token: Option<String> = None;
         for _ in 0..MAX_PAGES {
             let mut url = self.base.clone();
@@ -81,13 +90,23 @@ impl PeopleClient {
             if let Some(t) = &token {
                 url.query_pairs_mut().append_pair("pageToken", t);
             }
-            let page = self.get_json(url).await?;
-            if let Some(items) = page.get(list_key).and_then(Value::as_array) {
-                out.extend(items.iter().cloned());
+            let mut page = self.get_json(url).await?;
+            if let Some(items) = page.get_mut(list_key).and_then(Value::as_array_mut) {
+                for item in std::mem::take(items) {
+                    if let Some(contact) = to_contact(&item) {
+                        out.push(contact);
+                    }
+                }
             }
             token = page.get("nextPageToken").and_then(Value::as_str).map(str::to_string);
-            if token.is_none() {
-                break;
+            match &token {
+                None => break,
+                Some(t) if !seen_tokens.insert(t.clone()) => {
+                    tracing::warn!(list_key, "people contact list repeated pageToken; stopping pagination");
+                    token = None;
+                    break;
+                }
+                Some(_) => {}
             }
         }
         if token.is_some() {
@@ -112,7 +131,7 @@ impl PeopleClient {
             ),
         )?;
         people.extend(other);
-        Ok(people.iter().filter_map(to_contact).collect())
+        Ok(people)
     }
 }
 

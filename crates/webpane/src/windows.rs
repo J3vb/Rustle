@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex};
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::http::{Request, Response};
-use wry::{NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+use wry::{Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
 // wry serves the custom scheme `rustle` on Windows as the web address `ORIGIN`.
 use crate::windows_tip::LinkTipWindow;
-use crate::{FromPage, Going, ORIGIN, PAGE_PATH, Page, Tip, WebPane, answer, going_to, hovered_link};
+use crate::{FromPage, Going, ORIGIN, PAGE_PATH, Page, ServedPage, Tip, WebPane, going_to, hovered_link};
 
 /// See [`crate::load_system_dlls_only`].
 pub(crate) fn load_system_dlls_only() {
@@ -37,8 +37,8 @@ struct Parent(RawWindowHandle);
 
 impl HasWindowHandle for Parent {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        // SAFETY: the handle was read from a living window just before. If that window
-        // was closed in between, Windows refuses to make the child and `create` fails.
+        // SAFETY: the handle was read from a living window and verified with `IsWindow`
+        // just before. If that window closes in between, Windows refuses the child and `create` fails.
         Ok(unsafe { WindowHandle::borrow_raw(self.0) })
     }
 }
@@ -47,20 +47,27 @@ pub struct SystemPane {
     view: WebView,
     /// Must live as long as the web view.
     _context: WebContext,
-    /// What the web view's requests are answered from.
-    served: Arc<Mutex<Page>>,
+    /// What the web view's requests are answered from, stored behind an `Arc` so each
+    /// request clones a pointer instead of cloning the full page and image map.
+    served: Arc<Mutex<Arc<ServedPage>>>,
     /// Every request the web view made, for the test with the real web view.
     #[cfg(test)]
     asked: Arc<Mutex<Vec<String>>>,
     /// The box under the mouse for the link it rests on.
     tip: Option<LinkTipWindow>,
+    /// COM event registration tokens removed on `Drop`.
+    status_token: Option<i64>,
+    nav_token: Option<i64>,
+    frame_nav_token: Option<i64>,
+    new_window_token: Option<i64>,
+    resource_token: Option<i64>,
     loads: u64,
     visible: bool,
     bounds: (f32, f32, f32, f32),
     zoom: f64,
 }
 
-fn locked(page: &Mutex<Page>) -> std::sync::MutexGuard<'_, Page> {
+fn locked(page: &Mutex<Arc<ServedPage>>) -> std::sync::MutexGuard<'_, Arc<ServedPage>> {
     page.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -70,7 +77,18 @@ impl SystemPane {
         data_dir: PathBuf,
         links: async_channel::Sender<FromPage>,
     ) -> Result<Self, String> {
-        let served = Arc::new(Mutex::new(Page::default()));
+        let parent_hwnd = match window {
+            RawWindowHandle::Win32(handle) => {
+                let hwnd = ::windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _);
+                // SAFETY: `IsWindow` safely checks whether `hwnd` still refers to a live window.
+                if !unsafe { ::windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() } {
+                    return Err("the window closed before the web view was ready".into());
+                }
+                Some(hwnd)
+            }
+            _ => None,
+        };
+        let served = Arc::new(Mutex::new(Arc::new(ServedPage::new(Page::default()))));
         let for_requests = served.clone();
         #[cfg(test)]
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -94,9 +112,9 @@ impl SystemPane {
                 let wanted = request.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
                 #[cfg(test)]
                 noted.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(wanted.clone());
-                // Copy out and let go of the lock before the answer is built.
-                let page = locked(&for_requests).clone();
-                let a = answer(&page, &wanted);
+                // Clone only the Arc and release the lock before answering.
+                let page = Arc::clone(&locked(&for_requests));
+                let a = page.answer(&wanted);
                 let mut response = Response::builder()
                     .status(200)
                     .header("Content-Type", a.mime)
@@ -107,30 +125,16 @@ impl SystemPane {
                 }
                 response.body(Cow::Owned(a.body)).unwrap_or_else(|_| Response::new(Cow::Borrowed(&[][..])))
             })
-            .with_navigation_handler(move |url| match going_to(&url) {
-                Going::Load => true,
-                Going::HandToApp(link) => {
-                    let _ = clicked.try_send(FromPage::Clicked(link));
-                    false
-                }
-                Going::Stay => false,
-            })
-            .with_new_window_req_handler(move |url, _| {
-                if let Going::HandToApp(link) = going_to(&url) {
-                    let _ = opened.try_send(FromPage::Clicked(link));
-                }
-                NewWindowResponse::Deny
-            })
             .with_url(format!("{ORIGIN}{PAGE_PATH}?v=0"))
             .build_as_child(&Parent(window))
             .map_err(|e| e.to_string())?;
+        harden_settings(&view);
+        let resource_token = block_external_requests(&view)?;
+        let (nav_token, frame_nav_token, new_window_token) = watch_navigation(&view, clicked, opened)?;
         tracing::info!("web view for the original look is ready");
-        let tip = match window {
-            RawWindowHandle::Win32(handle) => {
-                watch_hovered_links(&view, hovered);
-                LinkTipWindow::create(::windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _))
-            }
-            _ => None,
+        let (status_token, tip) = match parent_hwnd {
+            Some(hwnd) => (watch_hovered_links(&view, hovered), LinkTipWindow::create(hwnd)),
+            None => (None, None),
         };
         Ok(Self {
             view,
@@ -139,6 +143,11 @@ impl SystemPane {
             #[cfg(test)]
             asked,
             tip,
+            status_token,
+            nav_token: Some(nav_token),
+            frame_nav_token: Some(frame_nav_token),
+            new_window_token: Some(new_window_token),
+            resource_token: Some(resource_token),
             loads: 0,
             visible: false,
             bounds: (0., 0., 0., 0.),
@@ -147,17 +156,44 @@ impl SystemPane {
     }
 }
 
+impl Drop for SystemPane {
+    fn drop(&mut self) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_12;
+        use windows_core_wv::Interface;
+        use wry::WebViewExtWindows;
+
+        let core = self.view.webview();
+        // SAFETY: each token was obtained from a successful `add_*` call on this live WebView2.
+        unsafe {
+            if let Some(token) = self.status_token.take()
+                && let Ok(core12) = core.cast::<ICoreWebView2_12>()
+            {
+                let _ = core12.remove_StatusBarTextChanged(token);
+            }
+            if let Some(token) = self.nav_token.take() {
+                let _ = core.remove_NavigationStarting(token);
+            }
+            if let Some(token) = self.frame_nav_token.take() {
+                let _ = core.remove_FrameNavigationStarting(token);
+            }
+            if let Some(token) = self.new_window_token.take() {
+                let _ = core.remove_NewWindowRequested(token);
+            }
+            if let Some(token) = self.resource_token.take() {
+                let _ = core.remove_WebResourceRequested(token);
+            }
+        }
+    }
+}
+
 impl WebPane for SystemPane {
     fn show(&mut self, page: &Page) -> Result<(), String> {
         {
             let mut served = locked(&self.served);
-            if !served.differs_from(page) {
-                // The same page from another piece of memory: remember that one, so the
-                // next frame sees at once that nothing changed.
-                served.html = page.html.clone();
+            if !served.page().differs_from(page) {
                 return Ok(());
             }
-            *served = page.clone();
+            *served = Arc::new(ServedPage::new(page.clone()));
         }
         self.show_tip(None);
         self.loads += 1;
@@ -171,19 +207,19 @@ impl WebPane for SystemPane {
         }
         let bounds = (x, y, width.max(0.), height.max(0.));
         if bounds != self.bounds {
-            self.bounds = bounds;
             let rect = Rect {
                 position: LogicalPosition::new(f64::from(bounds.0), f64::from(bounds.1)).into(),
                 size: LogicalSize::new(f64::from(bounds.2), f64::from(bounds.3)).into(),
             };
-            if let Err(e) = self.view.set_bounds(rect) {
-                tracing::warn!(error = %e, "could not place the web view");
+            match self.view.set_bounds(rect) {
+                Ok(()) => self.bounds = bounds,
+                Err(e) => tracing::warn!(error = %e, "could not place the web view"),
             }
         }
         if !self.visible {
-            self.visible = true;
-            if let Err(e) = self.view.set_visible(true) {
-                tracing::warn!(error = %e, "could not show the web view");
+            match self.view.set_visible(true) {
+                Ok(()) => self.visible = true,
+                Err(e) => tracing::warn!(error = %e, "could not show the web view"),
             }
         }
     }
@@ -191,18 +227,21 @@ impl WebPane for SystemPane {
     fn hide(&mut self) {
         self.show_tip(None);
         if self.visible {
-            self.visible = false;
-            if let Err(e) = self.view.set_visible(false) {
-                tracing::warn!(error = %e, "could not hide the web view");
+            match self.view.set_visible(false) {
+                Ok(()) => self.visible = false,
+                Err(e) => tracing::warn!(error = %e, "could not hide the web view"),
             }
         }
     }
 
     fn set_zoom(&mut self, factor: f64) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
         if (factor - self.zoom).abs() > 0.001 {
-            self.zoom = factor;
-            if let Err(e) = self.view.zoom(factor) {
-                tracing::warn!(error = %e, "could not set the zoom of the web view");
+            match self.view.zoom(factor) {
+                Ok(()) => self.zoom = factor,
+                Err(e) => tracing::warn!(error = %e, "could not set the zoom of the web view"),
             }
         }
     }
@@ -221,10 +260,174 @@ impl WebPane for SystemPane {
     }
 }
 
+/// Turn off WebView2 features an offline mail viewer never uses (web messages, host objects,
+/// built-in error pages, script dialogs, and pinch/wheel zoom).
+fn harden_settings(view: &WebView) {
+    use wry::WebViewExtWindows;
+
+    let core = view.webview();
+    // SAFETY: `core` is a live ICoreWebView2 owned by `view`; all setters take plain bools.
+    unsafe {
+        let Ok(settings) = core.Settings() else { return };
+        let _ = settings.SetIsWebMessageEnabled(false);
+        let _ = settings.SetAreHostObjectsAllowed(false);
+        let _ = settings.SetIsBuiltInErrorPageEnabled(false);
+        let _ = settings.SetAreDefaultScriptDialogsEnabled(false);
+        let _ = settings.SetIsZoomControlEnabled(false);
+    }
+}
+
+/// Reject every WebView2 resource request outside our in-memory custom protocol (and safe
+/// inline raster `data:` URLs) with an empty 403 before WebView2 touches the network.
+fn block_external_requests(view: &WebView) -> Result<i64, String> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2_2,
+        ICoreWebView2_22,
+    };
+    use webview2_com::WebResourceRequestedEventHandler;
+    use windows_core_wv::{HSTRING, Interface, PWSTR};
+    use wry::WebViewExtWindows;
+
+    let core = view.webview();
+    let env = {
+        let core2 = core.cast::<ICoreWebView2_2>().map_err(|e| e.to_string())?;
+        // SAFETY: `core2` is a live ICoreWebView2_2 owned by `view`.
+        unsafe { core2.Environment() }.map_err(|e| e.to_string())?
+    };
+    let all = HSTRING::from("*");
+    // SAFETY: `all` lives for the call; registers a catch-all filter on our live WebView2.
+    unsafe {
+        if let Ok(core22) = core.cast::<ICoreWebView2_22>() {
+            core22
+                .AddWebResourceRequestedFilterWithRequestSourceKinds(
+                    &all,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+                )
+                .map_err(|e| e.to_string())?;
+        } else {
+            core.AddWebResourceRequestedFilter(&all, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else { return Ok(()) };
+        // SAFETY: `args` and its request live for the callback; `take_pwstr` frees `uri`.
+        let uri = unsafe {
+            let req = args.Request()?;
+            let mut uri = PWSTR::null();
+            req.Uri(&mut uri)?;
+            webview2_com::take_pwstr(uri)
+        };
+        if crate::allowed_resource_uri(&uri) {
+            return Ok(());
+        }
+        // SAFETY: creates an empty 403 response from our live environment and sets it on `args`.
+        unsafe {
+            let resp = env.CreateWebResourceResponse(
+                None,
+                403,
+                &HSTRING::from("Forbidden"),
+                &HSTRING::from("Content-Security-Policy: default-src 'none'"),
+            )?;
+            args.SetResponse(&resp)?;
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    // SAFETY: `handler` is a COM object WebView2 keeps a reference to; `token` lives for the call.
+    unsafe { core.add_WebResourceRequested(&handler, &mut token) }.map_err(|e| e.to_string())?;
+    Ok(token)
+}
+
+/// Cancel every navigation away from the mail page, and hand external links to the app only
+/// when the user initiated them (blocking `<meta http-equiv="refresh">` auto-opens).
+fn watch_navigation(
+    view: &WebView,
+    clicked: async_channel::Sender<FromPage>,
+    opened: async_channel::Sender<FromPage>,
+) -> Result<(i64, i64, i64), String> {
+    use webview2_com::{NavigationStartingEventHandler, NewWindowRequestedEventHandler};
+    use windows_core_wv::{BOOL, PWSTR};
+    use wry::WebViewExtWindows;
+
+    let core = view.webview();
+    let nav_handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else { return Ok(()) };
+        let mut uri = PWSTR::null();
+        let mut user = BOOL(0);
+        // SAFETY: `args` lives for the callback; `take_pwstr` frees `uri`.
+        let url = unsafe {
+            args.Uri(&mut uri)?;
+            let _ = args.IsUserInitiated(&mut user);
+            webview2_com::take_pwstr(uri)
+        };
+        let allow = if url.eq_ignore_ascii_case("about:blank") {
+            !user.as_bool()
+        } else {
+            match going_to(&url) {
+                Going::Load => true,
+                Going::HandToApp(link) => {
+                    if user.as_bool() {
+                        let _ = clicked.try_send(FromPage::Clicked(link));
+                    }
+                    false
+                }
+                Going::Stay => false,
+            }
+        };
+        if !allow {
+            // SAFETY: cancels navigation on the live event args object.
+            unsafe { args.SetCancel(true)? };
+        }
+        Ok(())
+    }));
+    let frame_handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else { return Ok(()) };
+        let mut uri = PWSTR::null();
+        // SAFETY: `args` lives for the callback; `take_pwstr` frees `uri`.
+        let url = unsafe {
+            args.Uri(&mut uri)?;
+            webview2_com::take_pwstr(uri)
+        };
+        if !url.eq_ignore_ascii_case("about:blank") {
+            // SAFETY: subframes inside a mail must never navigate anywhere.
+            unsafe { args.SetCancel(true)? };
+        }
+        Ok(())
+    }));
+    let new_window_handler = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else { return Ok(()) };
+        let mut uri = PWSTR::null();
+        let mut user = BOOL(0);
+        // SAFETY: `args` lives for the callback; `take_pwstr` frees `uri`.
+        let url = unsafe {
+            args.Uri(&mut uri)?;
+            let _ = args.IsUserInitiated(&mut user);
+            args.SetHandled(true)?;
+            webview2_com::take_pwstr(uri)
+        };
+        if user.as_bool()
+            && let Going::HandToApp(link) = going_to(&url)
+        {
+            let _ = opened.try_send(FromPage::Clicked(link));
+        }
+        Ok(())
+    }));
+    let (mut nav_token, mut frame_token, mut new_window_token) = (0i64, 0i64, 0i64);
+    // SAFETY: handlers are COM objects WebView2 keeps a reference to; tokens live for the calls.
+    unsafe {
+        core.add_NavigationStarting(&nav_handler, &mut nav_token).map_err(|e| e.to_string())?;
+        core.add_FrameNavigationStarting(&frame_handler, &mut frame_token).map_err(|e| e.to_string())?;
+        core.add_NewWindowRequested(&new_window_handler, &mut new_window_token).map_err(|e| e.to_string())?;
+    }
+    Ok((nav_token, frame_token, new_window_token))
+}
+
 /// Tell the app which link the mouse rests on. WebView2 knows it as its status text
 /// (what a browser shows in its bottom corner); wry has switched that bar off, so the
 /// text only comes to us. Without that event (a very old WebView2) links show no box.
-fn watch_hovered_links(view: &WebView, hovered: async_channel::Sender<FromPage>) {
+fn watch_hovered_links(view: &WebView, hovered: async_channel::Sender<FromPage>) -> Option<i64> {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_12;
     use webview2_com::StatusBarTextChangedEventHandler;
     use windows_core_wv::{Interface, PWSTR};
@@ -232,22 +435,28 @@ fn watch_hovered_links(view: &WebView, hovered: async_channel::Sender<FromPage>)
 
     let Ok(core) = view.webview().cast::<ICoreWebView2_12>() else {
         tracing::info!("this WebView2 does not say which link the mouse is on");
-        return;
+        return None;
     };
+    let mut last: Option<String> = None;
     let handler = StatusBarTextChangedEventHandler::create(Box::new(move |sender, _| {
         let Some(sender) = sender.and_then(|s| s.cast::<ICoreWebView2_12>().ok()) else { return Ok(()) };
         let mut text = PWSTR::null();
         // SAFETY: WebView2 fills `text` with memory we own; `take_pwstr` frees it.
         unsafe { sender.StatusBarText(&mut text)? };
         let link = hovered_link(&webview2_com::take_pwstr(text));
-        let _ = hovered.try_send(FromPage::Hovered(link));
+        if link != last {
+            last = link.clone();
+            let _ = hovered.try_send(FromPage::Hovered(link));
+        }
         Ok(())
     }));
     let mut token = 0i64;
     // SAFETY: `handler` is a COM object WebView2 keeps a reference to; `token` lives for the call.
     if let Err(e) = unsafe { core.add_StatusBarTextChanged(&handler, &mut token) } {
         tracing::warn!(error = %e, "could not follow which link the mouse is on");
+        return None;
     }
+    Some(token)
 }
 
 /// The real WebView2, in a real window. It needs the WebView2 runtime and a desktop to
@@ -372,14 +581,11 @@ mod tests {
         pump_until("the page and its pictures", &pane, |asked| {
             asked.iter().any(|a| a == "/pic?src=the-end") && asked.iter().any(|a| a.starts_with("/mail?v=1"))
         });
-        // The page jumps away by itself after a second: that must come to us, not happen.
-        let mut seen = Vec::new();
-        pump_until("the page's own jump to another address", &pane, |_| {
-            seen.extend(clicks());
-            !seen.is_empty()
-        });
-        assert_eq!(seen[0], FromPage::Clicked("https://away.example/gone".into()));
-        pump_for(Duration::from_millis(500), &pane);
+        // The page tries to jump away by itself after a second: a non-user-initiated
+        // navigation must be silently canceled without handing a fake click to the app.
+        pump_for(Duration::from_millis(1600), &pane);
+        let seen: Vec<_> = clicks().collect();
+        assert!(seen.is_empty(), "non-user meta refresh must not fire Clicked: {seen:?}");
         let asked = pane.asked.lock().unwrap().clone();
         // Pictures are asked from us, with the address as we wrote it.
         assert!(asked.iter().any(|a| a == "/pic?src=cid%3Alogo"), "{asked:?}");

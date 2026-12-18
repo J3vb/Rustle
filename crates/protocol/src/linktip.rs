@@ -27,12 +27,12 @@ pub fn link_tip(url: &str, shown: &[String]) -> Option<LinkTip> {
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("mailto:") {
         let to = url[7..].split('?').next().unwrap_or_default();
-        let to = percent_decoded(to);
-        if to.trim().is_empty() {
+        let to = crate::headers::one_line(&percent_decoded(to));
+        if to.is_empty() {
             return None;
         }
         return Some(LinkTip {
-            title: format!("Write to {}", cut_middle(to.trim(), 80)),
+            title: format!("Write to {}", cut_middle(&to, 80)),
             warning: None,
             address: String::new(),
         });
@@ -44,7 +44,7 @@ pub fn link_tip(url: &str, shown: &[String]) -> Option<LinkTip> {
     if check.site.is_empty() {
         return None;
     }
-    let address = cut_middle(url, MAX_ADDRESS);
+    let address = cut_middle(&crate::headers::one_line(url), MAX_ADDRESS);
     if check.is_fine() {
         return Some(LinkTip { title: plain_site(&check.site), warning: None, address });
     }
@@ -165,5 +165,12 @@ mod tests {
         let cut = cut_middle(&text, 10);
         assert_eq!(cut.chars().count(), 10);
         assert_eq!(cut_middle("short", 10), "short");
+    }
+
+    #[test]
+    fn mailto_nul_and_bidi_controls_are_stripped() {
+        let tip = link_tip("mailto:real@bank.be%00@evil.example", &[]).unwrap();
+        assert!(!tip.title.contains('\0'));
+        assert!(tip.title.contains("evil.example"), "NUL cannot truncate the shown address: {}", tip.title);
     }
 }

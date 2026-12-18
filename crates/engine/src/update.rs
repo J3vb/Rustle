@@ -66,7 +66,9 @@ impl HttpGet for WebGet {
             .timeout(Duration::from_secs(300))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.url().scheme() != "https" {
+                if attempt.previous().len() >= 10 {
+                    attempt.error("too many update redirects")
+                } else if attempt.url().scheme() != "https" {
                     attempt.error("update redirect left https")
                 } else {
                     attempt.follow()
@@ -202,30 +204,55 @@ pub async fn download(http: &dyn HttpGet, cfg: &UpdateConfig) -> Result<ReadyUpd
     let sig = http.get(&offer.sig_url, MAX_SIG_BYTES).await?;
     let path = cfg.dir.join(format!("rustle-{}.exe", offer.version));
     let sig_path = sig_path_for(&path);
-    if let Ok(existing) = std::fs::read(&path)
-        && check_signature(&existing, &sig, &offer.version, &cfg.signing_key).is_ok()
-    {
-        if std::fs::read(&sig_path).ok().as_deref() != Some(sig.as_slice()) {
-            std::fs::create_dir_all(&cfg.dir).map_err(|e| EngineError::Server(format!("update folder: {e}")))?;
-            write_atomic(&cfg.dir, &sig_path, &sig)?;
-        }
+    let already_ready = {
+        let (dir, path, sig_path, sig, version, key) = (
+            cfg.dir.clone(),
+            path.clone(),
+            sig_path.clone(),
+            sig.clone(),
+            offer.version.clone(),
+            cfg.signing_key.clone(),
+        );
+        tokio::task::spawn_blocking(move || -> Result<bool, EngineError> {
+            if let Ok(existing) = std::fs::read(&path)
+                && check_signature(&existing, &sig, &version, &key).is_ok()
+            {
+                if std::fs::read(&sig_path).ok().as_deref() != Some(sig.as_slice()) {
+                    std::fs::create_dir_all(&dir).map_err(|e| EngineError::Server(format!("update folder: {e}")))?;
+                    write_atomic(&dir, &sig_path, &sig)?;
+                }
+                return Ok(true);
+            }
+            Ok(false)
+        })
+        .await
+        .map_err(|e| EngineError::Server(format!("update check failed: {e}")))??
+    };
+    if already_ready {
         debug!(version = %offer.version, "update already downloaded");
         return Ok(ReadyUpdate { version: offer.version, path });
     }
     info!(version = %offer.version, "downloading update");
     let exe = http.get(&offer.exe_url, MAX_EXE_BYTES).await?;
-    if let Err(why) = check_signature(&exe, &sig, &offer.version, &cfg.signing_key) {
-        warn!(version = %offer.version, %why, "update refused");
-        return Err(EngineError::Server(format!(
-            "update {} is not signed with Rustle's release key, not installed",
-            offer.version
-        )));
-    }
-    std::fs::create_dir_all(&cfg.dir).map_err(|e| EngineError::Server(format!("update folder: {e}")))?;
-    write_atomic(&cfg.dir, &path, &exe)?;
-    write_atomic(&cfg.dir, &sig_path, &sig)?;
-    remove_old_downloads(&cfg.dir, &path, &sig_path);
-    info!(version = %offer.version, bytes = exe.len(), "update ready");
+    let exe_len = exe.len();
+    let (dir, write_path, write_sig_path, version, key) =
+        (cfg.dir.clone(), path.clone(), sig_path, offer.version.clone(), cfg.signing_key.clone());
+    tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
+        if let Err(why) = check_signature(&exe, &sig, &version, &key) {
+            warn!(version = %version, %why, "update refused");
+            return Err(EngineError::Server(format!(
+                "update {version} is not signed with Rustle's release key, not installed",
+            )));
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| EngineError::Server(format!("update folder: {e}")))?;
+        write_atomic(&dir, &write_path, &exe)?;
+        write_atomic(&dir, &write_sig_path, &sig)?;
+        remove_old_downloads(&dir, &write_path, &write_sig_path);
+        Ok(())
+    })
+    .await
+    .map_err(|e| EngineError::Server(format!("saving update failed: {e}")))??;
+    info!(version = %offer.version, bytes = exe_len, "update ready");
     Ok(ReadyUpdate { version: offer.version, path })
 }
 

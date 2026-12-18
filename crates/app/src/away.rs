@@ -162,6 +162,14 @@ pub fn time_asleep() -> Option<Duration> {
     None
 }
 
+/// Milliseconds elapsed between `last_input` and `now` on Windows' 32-bit tick counter.
+/// A tiny negative skew (e.g. `dwTime` 1 ms ahead of `GetTickCount`) clamps to `0` instead
+/// of wrapping around to 49.7 days and locking immediately.
+#[cfg(any(windows, test))]
+fn tick_diff_ms(now: u32, last_input: u32) -> u64 {
+    i64::from(now.wrapping_sub(last_input) as i32).max(0) as u64
+}
+
 /// Time since the last key press or mouse move anywhere on this PC (Windows), or `None`
 /// where that cannot be asked.
 #[cfg(windows)]
@@ -174,9 +182,9 @@ pub fn system_idle() -> Option<Duration> {
         warn_once(&IDLE_FAILED, "Windows did not say how long the user was away; key presses in Rustle count", false);
         return None;
     }
-    // SAFETY: no arguments. Both counts wrap after 49 days; wrapping_sub keeps the difference right.
+    // SAFETY: no arguments.
     let now = unsafe { GetTickCount() };
-    Some(Duration::from_millis(u64::from(now.wrapping_sub(info.dwTime))))
+    Some(Duration::from_millis(tick_diff_ms(now, info.dwTime)))
 }
 
 #[cfg(not(windows))]
@@ -312,5 +320,13 @@ mod tests {
         let seen = away.look();
         assert!(seen.idle >= Duration::from_secs(90));
         assert!(!seen.windows_locked && seen.slept.is_none() && !seen.suspended);
+    }
+
+    #[test]
+    fn tick_skew_clamps_to_zero_and_wraps_cleanly() {
+        assert_eq!(tick_diff_ms(1_000, 1_001), 0, "1ms negative skew must not wrap to 49.7 days");
+        assert_eq!(tick_diff_ms(0, 1), 0, "wraparound negative skew clamps to 0");
+        assert_eq!(tick_diff_ms(5_000, 1_000), 4_000);
+        assert_eq!(tick_diff_ms(5, u32::MAX - 4), 10, "forward 32-bit wraparound stays accurate");
     }
 }

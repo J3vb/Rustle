@@ -171,7 +171,7 @@ mod windows_impl {
 
     impl Overlay {
         pub fn new(hwnd: isize) -> Option<Self> {
-            // SAFETY: a plain COM object request; the worker's thread has COM (`com::ensure`).
+            // SAFETY: a plain COM object request; the worker's thread joined STA COM (`com::init_sta`).
             let list: ITaskbarList3 = match unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) } {
                 Ok(list) => list,
                 Err(e) => {
@@ -216,12 +216,18 @@ mod windows_impl {
     }
 
     pub(super) fn icon(pixels: &[u8]) -> Option<HICON> {
+        const { assert!(super::SIZE.is_multiple_of(16)) };
+        if pixels.len() < super::SIZE * super::SIZE * 4 {
+            tracing::warn!(len = pixels.len(), "badge pixel buffer is smaller than 16x16 BGRA");
+            return None;
+        }
         let size = super::SIZE as i32;
-        // SAFETY: both pixel buffers hold SIZE × SIZE pixels at the bit depth given and outlive
-        // the calls; the bitmaps are deleted after CreateIconIndirect copied them.
+        // SAFETY: `pixels` holds at least SIZE × SIZE × 4 bytes and `mask_bits` is WORD-aligned
+        // (as CreateBitmap requires for 1-bpp scanlines) holding SIZE × SIZE bits; both outlive
+        // the calls and the bitmaps are deleted after CreateIconIndirect copies them.
         unsafe {
             let color = CreateBitmap(size, size, 1, 32, Some(pixels.as_ptr().cast()));
-            let mask_bits = [0u8; (super::SIZE * super::SIZE) / 8];
+            let mask_bits = [0u16; (super::SIZE * super::SIZE) / 16];
             let mask = CreateBitmap(size, size, 1, 1, Some(mask_bits.as_ptr().cast()));
             if color.is_invalid() || mask.is_invalid() {
                 if !color.is_invalid() {
@@ -283,6 +289,7 @@ mod tests {
     #[test]
     #[expect(unsafe_code, reason = "frees the icon Windows made")]
     fn windows_makes_an_icon_of_the_badge() {
+        assert!(windows_impl::icon(&[0u8; 4]).is_none(), "short pixel buffer is rejected safely");
         for n in [1, 42, 1000] {
             let icon = windows_impl::icon(&pixels(n).unwrap()).expect("an icon");
             // SAFETY: the icon was just made and is not used again.

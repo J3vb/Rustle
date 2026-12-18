@@ -17,6 +17,15 @@ use crate::settings::MailLook;
 pub type WebMaker =
     Rc<dyn Fn(Option<RawWindowHandle>, async_channel::Sender<FromPage>) -> Result<Box<dyn WebPane>, String>>;
 
+/// Cached `Page` last handed to the web view so steady-state frames avoid re-encoding
+/// picture addresses and cloning `HashMap`s every frame.
+pub(super) struct CachedPage {
+    id: MessageId,
+    html: Arc<str>,
+    sources: Vec<(String, Arc<Vec<u8>>)>,
+    page: Page,
+}
+
 /// The web view of one window.
 #[derive(Default)]
 pub(super) enum Web {
@@ -56,6 +65,7 @@ impl MailView {
         }
         self.web = Web::Closed;
         self.web_shows = None;
+        self.web_page_cache = None;
         cx.notify();
     }
 
@@ -143,11 +153,13 @@ impl MailView {
             || self.state.delete_question().is_some()
             || self.unsubscribe_ask.is_some()
             || self.settings_view.is_some()
+            || self.password_dialog.is_some()
             || self.event_form.is_some()
             || self.form.is_some()
             || self.compose.is_some()
             || self.show_drafts
             || self.show_outbox
+            || self.show_snoozed
             || self.keys_open
             || self.notices_open
             || self.screen != Screen::Mail
@@ -172,6 +184,7 @@ impl MailView {
         self.web_shows = None;
         let wanted = wanted.map(|(id, html)| (id, self.dark_if_wanted(id, html)));
         let Web::Ready(pane) = &self.web else { return };
+        let pane = pane.clone();
         let Some((id, html)) = wanted else {
             pane.borrow_mut().hide();
             return;
@@ -183,26 +196,45 @@ impl MailView {
         if !names.iter().any(|src| self.picture_waiting(src)) {
             self.web_pictures = names.iter().filter(|src| self.picture_allowed(src)).cloned().collect();
         }
-        let files = self
+        let sources: Vec<(String, Arc<Vec<u8>>)> = self
             .web_pictures
             .iter()
             .filter(|src| self.picture_allowed(src))
             .filter_map(|src| {
                 let pic = self.state.pictures.get(src)?;
-                Some((rustle_protocol::original::picture_address(src), (pic.mime.clone(), pic.data.clone())))
+                Some((src.clone(), pic.data.clone()))
             })
             .collect();
-        let page = Page {
-            id: id.0 as u64,
-            html,
-            policy: rustle_protocol::original::CONTENT_SECURITY_POLICY.to_string(),
-            files,
-        };
+        let reuse = self.web_page_cache.as_ref().is_some_and(|c| {
+            c.id == id
+                && Arc::ptr_eq(&c.html, &html)
+                && c.sources.len() == sources.len()
+                && c.sources.iter().zip(&sources).all(|((a, ab), (b, bb))| a == b && Arc::ptr_eq(ab, bb))
+        });
+        if !reuse {
+            // Only sniffed safe raster images reach the web view; SVGs and image bombs are excluded.
+            let files = sources
+                .iter()
+                .filter_map(|(src, data)| {
+                    let mime = rustle_engine::images::drawable(data)?;
+                    Some((rustle_protocol::original::picture_address(src), (mime.to_string(), data.clone())))
+                })
+                .collect();
+            let page = Page {
+                id: id.0 as u64,
+                html: html.clone(),
+                policy: rustle_protocol::original::CONTENT_SECURITY_POLICY.to_string(),
+                files,
+            };
+            self.web_page_cache = Some(CachedPage { id, html, sources, page });
+        }
+        let page = &self.web_page_cache.as_ref().expect("cached page just populated").page;
+        let covered = self.page_is_covered(id);
         let shown = {
             let mut pane = pane.borrow_mut();
             pane.set_zoom(f64::from(self.text_scale() * self.zoom.factor()));
-            let shown = pane.show(&page);
-            if shown.is_err() || self.page_is_covered(id) {
+            let shown = pane.show(page);
+            if shown.is_err() || covered {
                 pane.hide();
             }
             shown
@@ -238,6 +270,13 @@ impl MailView {
         let parent = HasWindowHandle::window_handle(window).ok().map(|handle| handle.as_raw());
         self.web = Web::Starting;
         self.web_window = Some(Window::window_handle(window));
+        if self._activation_sub.is_none() {
+            self._activation_sub = Some(cx.observe_window_activation(window, |view, window, _| {
+                if !window.is_window_active() {
+                    view.page_link_hovered(None);
+                }
+            }));
+        }
         let (links, from_page) = async_channel::unbounded::<FromPage>();
         cx.spawn_in(window, async move |this, cx| {
             // Making the web view lets window messages through while it waits. That must

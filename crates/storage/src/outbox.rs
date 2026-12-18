@@ -106,16 +106,21 @@ impl Store {
     /// Mark a waiting message as being sent. False when it is gone or not
     /// waiting any more (deleted, or taken back to change it): do not send it.
     pub fn outbox_claim(&self, id: OutboxId) -> Result<bool> {
-        let changed = self.conn().execute(
-            "UPDATE outbox SET state = 'sending', attempts = attempts + 1 WHERE id = ?1 AND state = 'waiting'",
-            [id.0],
-        )?;
+        let changed = self.durable(|conn| {
+            Ok(conn.execute(
+                "UPDATE outbox SET state = 'sending', attempts = attempts + 1 WHERE id = ?1 AND state = 'waiting'",
+                [id.0],
+            )?)
+        })?;
         Ok(changed == 1)
     }
 
     /// The mail server has the message: it leaves the outbox.
     pub fn outbox_sent(&self, id: OutboxId) -> Result<()> {
-        self.conn().execute("DELETE FROM outbox WHERE id = ?1", [id.0])?;
+        self.durable(|conn| {
+            conn.execute("DELETE FROM outbox WHERE id = ?1", [id.0])?;
+            Ok(())
+        })?;
         debug!(outbox = id.0, "message left the outbox");
         Ok(())
     }
@@ -132,14 +137,15 @@ impl Store {
     /// Take a message out of the outbox to delete it or to change it. Returns it,
     /// or `None` when it is gone or being sent this very moment.
     pub fn outbox_take(&self, id: OutboxId) -> Result<Option<OutboxItem>> {
-        let conn = self.conn();
-        let row = conn
-            .query_row(
-                &format!("DELETE FROM outbox WHERE id = ?1 AND state <> 'sending' RETURNING {COLUMNS}"),
-                [id.0],
-                read_row,
-            )
-            .optional()?;
+        let row = self.durable(|conn| {
+            Ok(conn
+                .query_row(
+                    &format!("DELETE FROM outbox WHERE id = ?1 AND state <> 'sending' RETURNING {COLUMNS}"),
+                    [id.0],
+                    read_row,
+                )
+                .optional()?)
+        })?;
         row.map(to_item).transpose()
     }
 

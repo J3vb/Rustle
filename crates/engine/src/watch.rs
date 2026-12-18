@@ -84,6 +84,10 @@ impl Watcher {
                         info!("inbox watch off: the account has no Inbox yet");
                         return;
                     }
+                    Err(EngineError::Store(rustle_storage::StoreError::NotFound(_))) => {
+                        info!("inbox watch off: the account was removed");
+                        return;
+                    }
                     // A missing password or an expired sign-in cannot fix itself; a refused login gets one more try.
                     Err(e) if e.needs_sign_in() && (!e.is_auth() || refused >= MAX_REFUSED_LOGINS) => {
                         info!(error = %e, "inbox watch stopped until the account is signed in again");
@@ -145,8 +149,9 @@ impl Watcher {
             if !report.new_mail.is_empty() {
                 let new = std::mem::take(&mut report.new_mail);
                 let (keep, done) = crate::rules::on_new_mail(&self.store, &self.rules, account, new).await;
-                // On the watch's own connection: no extra login. Re-select the Inbox below
-                // before idling so IDLE never ends up watching a rule destination folder.
+                // On the watch's own connection: no extra login. When rules refreshed another
+                // folder, loop back to re-sync the Inbox before IDLE so mail arriving in the
+                // meantime is noticed right away.
                 for folder in &done.refresh {
                     let path = match self.store.folder(*folder) {
                         Ok(f) => f.path,
@@ -170,10 +175,10 @@ impl Watcher {
                     let _ = self.events.send(Event::NewMail { account, mail: keep }).await;
                 }
             }
-            if left_inbox {
-                session.examine(&inbox.path).await?;
-            }
             *pause = self.options.retry;
+            if left_inbox {
+                continue;
+            }
 
             let (back, changed) = session.idle(self.options.idle_for).await?;
             session = back;

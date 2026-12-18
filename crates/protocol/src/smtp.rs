@@ -255,11 +255,17 @@ fn transport(
         .build())
 }
 
+const SMTP_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const SMTP_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
 /// Sign in to the outgoing server without sending anything, to check the server and the login.
 #[instrument(skip(server, username, creds), fields(host = %server.host, port = server.port))]
 pub async fn check(server: &ServerConfig, username: &str, creds: &Credentials) -> Result<(), ProtocolError> {
     let t = transport(server, username, creds)?;
-    match t.test_connection().await {
+    let res = tokio::time::timeout(SMTP_CHECK_TIMEOUT, t.test_connection())
+        .await
+        .map_err(|_| ProtocolError::Timeout(SMTP_CHECK_TIMEOUT.as_secs()))?;
+    match res {
         Ok(true) => {
             info!("outgoing server accepted the login");
             Ok(())
@@ -278,15 +284,18 @@ pub async fn send(
     message: Message,
 ) -> Result<(), ProtocolError> {
     let t = transport(server, username, creds)?;
-    let resp = t.send(message).await.map_err(|e| {
-        if e.is_permanent() && e.to_string().contains("535") {
-            ProtocolError::Auth(e.to_string())
-        } else if e.is_permanent() {
-            ProtocolError::Rejected(e.to_string())
-        } else {
-            ProtocolError::Smtp(e.to_string())
-        }
-    })?;
+    let resp = tokio::time::timeout(SMTP_SEND_TIMEOUT, t.send(message))
+        .await
+        .map_err(|_| ProtocolError::Timeout(SMTP_SEND_TIMEOUT.as_secs()))?
+        .map_err(|e| {
+            if e.is_permanent() && e.to_string().contains("535") {
+                ProtocolError::Auth(e.to_string())
+            } else if e.is_permanent() {
+                ProtocolError::Rejected(e.to_string())
+            } else {
+                ProtocolError::Smtp(e.to_string())
+            }
+        })?;
     info!(code = %resp.code(), "message sent");
     Ok(())
 }

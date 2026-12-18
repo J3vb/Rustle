@@ -94,14 +94,14 @@ impl SettingsView {
                 input
             })
         };
-        let google_id = field("….apps.googleusercontent.com", "Gmail client ID", google.client_id, cx);
-        let secret = google.client_secret.unwrap_or_default();
+        let google_id = field("….apps.googleusercontent.com", "Gmail client ID", google.client_id.clone(), cx);
+        let secret = google.client_secret.clone().unwrap_or_default();
         let google_secret = cx.new(|cx| {
             let mut input = TextInput::new("GOCSPX-…", 0, cx).named("Gmail client secret").password();
             input.set_text(secret, cx);
             input
         });
-        let microsoft = own.microsoft.map(|m| m.client_id).unwrap_or_default();
+        let microsoft = own.microsoft.as_ref().map(|m| m.client_id.clone()).unwrap_or_default();
         let microsoft_id = field("Application (client) ID", "Outlook client ID", microsoft, cx);
         self.sign_in = Some(SignInFields { file, google_id, google_secret, microsoft_id, note });
     }

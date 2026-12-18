@@ -84,3 +84,17 @@ fn locking_while_save_as_eml_dialog_is_open_writes_nothing(cx: &mut TestAppConte
     cx.run_until_parked();
     assert!(!target.exists(), "must not read or write mail body after lock started");
 }
+
+#[gpui::test]
+fn text_window_is_read_only(cx: &mut TestAppContext) {
+    let (win, cx) =
+        cx.add_window_view(|_, cx| super::super::mail_file::TextWindow::new("Source".into(), "Subject: hi".into(), cx));
+    cx.update(|window, cx| {
+        let focus = win.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    });
+    cx.simulate_input("injected");
+    cx.simulate_keystrokes("backspace delete ctrl-x");
+    cx.run_until_parked();
+    assert_eq!(win.read_with(cx, |w, cx| w.text(cx)), "Subject: hi");
+}

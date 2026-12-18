@@ -69,8 +69,23 @@ fn answered_line(line: &str, emails: &[String], answer: Answer) -> Option<String
 pub fn with_my_answer(ics: &str, emails: &[String], answer: Answer) -> Option<String> {
     let mut found = false;
     let mut out = String::new();
+    let mut stack: Vec<String> = Vec::new();
     for line in unfold(ics) {
-        if let Some(changed) = answered_line(&line, emails, answer) {
+        if let Some((name, value)) = crate::ics::name_and_value(&line) {
+            let upper = value.trim().to_ascii_uppercase();
+            if name == "BEGIN" {
+                stack.push(upper);
+                out.push_str(&fold(&line));
+                continue;
+            }
+            if name == "END" {
+                stack.pop();
+                out.push_str(&fold(&line));
+                continue;
+            }
+        }
+        let at_event_top = stack.len() == 2 && stack[0] == "VCALENDAR" && stack[1] == "VEVENT";
+        if at_event_top && let Some(changed) = answered_line(&line, emails, answer) {
             found = true;
             out.push_str(&fold(&changed));
         } else {
@@ -113,27 +128,27 @@ pub fn invite_to_store(invite: &str, emails: &[String], answer: Answer) -> Optio
     let (mut uids, mut organizers): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     let (mut events, mut rdates) = (0, 0);
     for line in unfold(invite) {
-        let name = line.split([';', ':']).next().unwrap_or("").trim().to_ascii_uppercase();
-        let value = line.split_once(':').map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+        let (name, raw_value) = crate::ics::name_and_value(&line)?;
+        let value = raw_value.trim().to_string();
         let upper = value.to_ascii_uppercase();
         if name == "BEGIN" {
             stack.push(upper.clone());
             let wanted = match stack.len() {
                 1 => upper == "VCALENDAR",
-                2 => upper == "VEVENT" || upper == "VTIMEZONE",
-                // A time zone holds only its STANDARD and DAYLIGHT parts.
-                3 if stack[1] == "VTIMEZONE" => upper == "STANDARD" || upper == "DAYLIGHT",
-                _ => stack[1] == "VEVENT" && !stack[2..].iter().any(|c| c == "VALARM" || c == "VEVENT"),
+                2 => stack[0] == "VCALENDAR" && (upper == "VEVENT" || upper == "VTIMEZONE"),
+                // A time zone holds only its STANDARD and DAYLIGHT parts; no nested parts inside VEVENT.
+                3 if stack[0] == "VCALENDAR" && stack[1] == "VTIMEZONE" => upper == "STANDARD" || upper == "DAYLIGHT",
+                _ => false,
             };
             if skipping.is_none() && !wanted {
                 skipping = Some(stack.len());
             }
-            if upper == "VEVENT" && stack.len() == 2 {
+            if upper == "VEVENT" && stack.len() == 2 && stack[0] == "VCALENDAR" {
                 events += 1;
             }
         }
         if skipping.is_none() {
-            let in_event = stack.len() == 2 && stack[1] == "VEVENT";
+            let in_event = stack.len() == 2 && stack[0] == "VCALENDAR" && stack[1] == "VEVENT";
             match name.as_str() {
                 "METHOD" if stack.len() == 1 => {}
                 "RRULE" | "EXRULE" if in_event && too_often(&upper) => return None,
@@ -152,11 +167,17 @@ pub fn invite_to_store(invite: &str, emails: &[String], answer: Answer) -> Optio
             }
         }
         if name == "END" {
+            if stack.last().is_none_or(|top| *top != upper) {
+                return None;
+            }
             if skipping == Some(stack.len()) {
                 skipping = None;
             }
             stack.pop();
         }
+    }
+    if !stack.is_empty() {
+        return None;
     }
     let text: String = kept.iter().map(|l| fold(l)).collect();
     // The same checks again on what the calendar reader makes of it, so the two cannot disagree.
@@ -280,5 +301,18 @@ mod tests {
         let out = with_my_answer(ics, &me(), Answer::Accept).unwrap();
         assert!(out.contains("PARTSTAT=ACCEPTED:urn:uuid:1234"), "{out}");
         assert!(!out.contains("RSVP=TRUE"), "{out}");
+    }
+
+    #[test]
+    fn parameterized_valarm_is_stripped_and_valarm_attendee_is_not_rewritten() {
+        let smuggled =
+            INVITE.replace("BEGIN:VALARM", "BEGIN;X=\"a:b\":VALARM").replace("END:VALARM", "END;X=\"a:b\":VALARM");
+        let out = invite_to_store(&smuggled, &me(), Answer::Accept).unwrap();
+        assert!(!out.contains("VALARM") && !out.contains("everyone@"), "{out}");
+
+        let only_alarm = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20261216T090000Z\r\n\
+            BEGIN:VALARM\r\nACTION:EMAIL\r\nATTENDEE:mailto:jo@example.org\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n\
+            END:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert!(with_my_answer(only_alarm, &me(), Answer::Accept).is_none());
     }
 }

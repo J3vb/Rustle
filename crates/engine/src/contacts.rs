@@ -198,25 +198,58 @@ pub async fn sync_contacts_at(
                 store.set_dav_endpoint(account.id, CARDDAV, Some(&home), now)?;
                 home
             }
-            Err(e) if e.is_auth() && oauth => return Err(e),
-            other => {
-                if let Err(e) = &other {
-                    debug!(error = %e, "no address book server");
-                }
+            Err(e) if e.is_auth() && oauth => {
+                credentials.invalidate(account.id);
+                return Err(e);
+            }
+            Err(e) if oauth => return Err(e),
+            Ok(None) if matches!(account.config.provider, Provider::Gmail | Provider::Microsoft) => {
+                debug!("address book discovery returned none; will retry");
+                return Ok(None);
+            }
+            Ok(None) => {
+                debug!("no address book server");
                 store.set_dav_endpoint(account.id, CARDDAV, None, now)?;
+                return Ok(None);
+            }
+            Err(e) if e.is_auth() => {
+                debug!(error = %e, "no address book server");
+                store.set_dav_endpoint(account.id, CARDDAV, None, now)?;
+                return Ok(None);
+            }
+            Err(e) => {
+                debug!(error = %e, "address book discovery failed temporarily; will retry");
                 return Ok(None);
             }
         },
     };
 
-    let listed = session.contact_versions(&home).await?;
+    let listed = match session.contact_versions(&home).await {
+        Ok(v) => v,
+        Err(e) => {
+            if e.is_auth() {
+                credentials.invalidate(account.id);
+            }
+            return Err(e);
+        }
+    };
     let local = store.contact_etags(account.id)?;
     let changed: Vec<String> =
         listed.iter().filter(|(s, etag)| local.get(s) != Some(etag)).map(|(s, _)| s.clone()).collect();
-    let gone: Vec<String> = local.keys().filter(|s| !listed.iter().any(|(l, _)| l == *s)).cloned().collect();
+    let listed_sources: std::collections::HashSet<&str> = listed.iter().map(|(l, _)| l.as_str()).collect();
+    let gone: Vec<String> = local.keys().filter(|s| !listed_sources.contains(s.as_str())).cloned().collect();
     let mut report = ContactReport::default();
     if !changed.is_empty() {
-        for c in session.fetch_contacts(&changed).await? {
+        let fetched = match session.fetch_contacts(&changed).await {
+            Ok(c) => c,
+            Err(e) => {
+                if e.is_auth() {
+                    credentials.invalidate(account.id);
+                }
+                return Err(e);
+            }
+        };
+        for c in fetched {
             store.upsert_contact(account.id, &c.source, &c.etag, &c.name, &c.emails)?;
             report.fetched += 1;
         }

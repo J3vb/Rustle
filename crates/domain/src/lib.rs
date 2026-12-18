@@ -284,7 +284,16 @@ impl Folder {
             Some(d) if !d.is_empty() => self.path.rsplit(d.as_str()).next().unwrap_or(&self.path),
             _ => &self.path,
         };
-        decode_folder_name(last)
+        let decoded = decode_folder_name(last);
+        let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+        let turns = |c: char| matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+        decoded
+            .chars()
+            .filter(|c| !turns(*c))
+            .map(|c| if breaks(c) { ' ' } else { c })
+            .collect::<String>()
+            .trim()
+            .to_string()
     }
 
     /// How deep the folder sits in the tree: 0 for top-level folders.
@@ -697,6 +706,12 @@ impl Secret {
 
     pub fn expose(&self) -> &str {
         &self.0
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
     }
 }
 

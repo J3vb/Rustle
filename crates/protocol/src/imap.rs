@@ -17,6 +17,9 @@ use crate::{ProtocolError, headers, uidset};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the server may stay silent in the middle of a command before we give up.
 const IO_TIMEOUT: Duration = Duration::from_secs(90);
+const LOGOUT_TIMEOUT: Duration = Duration::from_secs(3);
+const GREETING_BUDGET: u64 = 256 * 1024;
+const COMMAND_READ_BUDGET: u64 = 32 * 1024 * 1024;
 const FETCH_BATCH: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,7 +177,9 @@ impl ImapConnection {
             Security::StartTls => return Err(ProtocolError::Unsupported("IMAP STARTTLS; use port 993 with TLS")),
         };
 
-        let mut client = async_imap::Client::new(IdleTimeout::new(stream, io_timeout));
+        let mut transport = IdleTimeout::new(stream, io_timeout);
+        transport.set_read_budget(Some(GREETING_BUDGET));
+        let mut client = async_imap::Client::new(transport);
         let greeting = client.read_response().await.map_err(|source| ProtocolError::Connect {
             host: server.host.clone(),
             port: server.port,
@@ -185,13 +190,14 @@ impl ImapConnection {
         debug!(got_one = greeting.is_some(), "server greeting");
         tracing::trace!(greeting = ?greeting.as_ref().map(|g| format!("{:?}", g.parsed())), "server greeting text");
 
-        let session = match creds {
+        let mut session = match creds {
             Credentials::Password(pw) => client.login(username, pw).await.map_err(|(e, _)| login_error(e))?,
             Credentials::OAuth2 { access_token } => client
                 .authenticate("XOAUTH2", XOAuth2(xoauth2_string(username, access_token)))
                 .await
                 .map_err(|(e, _)| login_error(e))?,
         };
+        session.as_mut().set_read_budget(None);
         info!("IMAP logged in");
         Ok(Self { session, host: server.host.clone(), caps: None, changed_since_refused: false, open: None })
     }
@@ -273,30 +279,45 @@ impl ImapConnection {
     async fn ask(
         &mut self,
         command: &str,
+        each: impl FnMut(&async_imap::imap_proto::Response<'_>),
+    ) -> Result<(), ProtocolError> {
+        self.ask_with_budget(command, COMMAND_READ_BUDGET, each).await
+    }
+
+    async fn ask_with_budget(
+        &mut self,
+        command: &str,
+        budget: u64,
         mut each: impl FnMut(&async_imap::imap_proto::Response<'_>),
     ) -> Result<(), ProtocolError> {
         use async_imap::error::Error as Imap;
         use async_imap::imap_proto::{Response, Status};
-        let tag = self.session.run_command(command).await?;
-        loop {
-            let line = match self.session.read_response().await {
-                Ok(Some(line)) => line,
-                Ok(None) => return Err(Imap::ConnectionLost.into()),
-                Err(e) => return Err(Imap::Io(e).into()),
-            };
-            match line.parsed() {
-                Response::Done { tag: of, status, outcome } if *of == tag => {
-                    let said = outcome.information.as_deref().unwrap_or_default().to_string();
-                    return match status {
-                        Status::Ok => Ok(()),
-                        Status::No => Err(Imap::No(said).into()),
-                        Status::Bad => Err(Imap::Bad(said).into()),
-                        other => Err(Imap::Io(std::io::Error::other(format!("{other:?}: {said}"))).into()),
-                    };
+        self.session.as_mut().set_read_budget(Some(budget));
+        let res = async {
+            let tag = self.session.run_command(command).await?;
+            loop {
+                let line = match self.session.read_response().await {
+                    Ok(Some(line)) => line,
+                    Ok(None) => return Err(Imap::ConnectionLost.into()),
+                    Err(e) => return Err(Imap::Io(e).into()),
+                };
+                match line.parsed() {
+                    Response::Done { tag: of, status, outcome } if *of == tag => {
+                        let said = outcome.information.as_deref().unwrap_or_default().to_string();
+                        return match status {
+                            Status::Ok => Ok(()),
+                            Status::No => Err(Imap::No(said).into()),
+                            Status::Bad => Err(Imap::Bad(said).into()),
+                            other => Err(Imap::Io(std::io::Error::other(format!("{other:?}: {said}"))).into()),
+                        };
+                    }
+                    other => each(other),
                 }
-                other => each(other),
             }
         }
+        .await;
+        self.session.as_mut().set_read_budget(None);
+        res
     }
 
     /// Make a new folder and subscribe to it, so other mail programs show it too.
@@ -437,18 +458,15 @@ impl ImapConnection {
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, ProtocolError> {
         let query = format!("(UID BODY.PEEK[]<0.{}>)", u64::from(MAX_MESSAGE) + 1);
-        self.session.as_mut().set_read_budget(Some(u64::from(MAX_MESSAGE) + FETCH_SLACK));
         let mut raw = None;
-        // Through `ask`, so a refused fetch is an error and not "this mail is gone".
-        let asked = self
-            .ask(&format!("UID FETCH {uid} {query}"), |line| {
-                if raw.is_none() {
-                    raw = body_of(line, uid);
-                }
-            })
-            .await;
-        self.session.as_mut().set_read_budget(None);
-        asked?;
+        // Through `ask_with_budget`, so a refused fetch is an error and not "this mail is gone",
+        // and the full message size budget is not overwritten by the smaller command budget.
+        self.ask_with_budget(&format!("UID FETCH {uid} {query}"), u64::from(MAX_MESSAGE) + FETCH_SLACK, |line| {
+            if raw.is_none() {
+                raw = body_of(line, uid);
+            }
+        })
+        .await?;
         debug!(bytes = raw.as_ref().map(Vec::len), "message source fetched");
         Ok(raw)
     }
@@ -606,8 +624,10 @@ impl ImapConnection {
     }
 
     pub async fn logout(mut self) {
-        if let Err(e) = self.session.logout().await {
-            debug!(error = %e, "logout failed (ignored)");
+        match tokio::time::timeout(LOGOUT_TIMEOUT, self.session.logout()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => debug!(error = %e, "logout failed (ignored)"),
+            Err(_) => debug!("logout timed out (ignored)"),
         }
     }
 }

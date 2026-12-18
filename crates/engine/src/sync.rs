@@ -30,6 +30,26 @@ use tracing::{Instrument, debug, info, info_span, warn};
 use crate::EngineError;
 use crate::backend::{MailBackend, MailSession};
 
+use std::sync::{Arc, PoisonError};
+
+/// Per-folder mutexes so a timed sync, an inbox watch, a folder refresh, and
+/// "load older mail" never race on the same folder's local rows and sync mark.
+#[derive(Debug, Default, Clone)]
+pub struct FolderLocks(Arc<std::sync::Mutex<HashMap<rustle_domain::FolderId, Arc<tokio::sync::Mutex<()>>>>>);
+
+impl FolderLocks {
+    pub(crate) async fn lock(&self, folder: rustle_domain::FolderId) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(folder)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        mutex.lock_owned().await
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SyncOptions {
     /// On a folder's first sync, only fetch this many of the newest messages.
@@ -42,7 +62,9 @@ pub struct SyncOptions {
     pub local_flags_seconds: i64,
     /// Mail a move or delete took out of a folder and the server still has. Give the pool
     /// the same one ([`crate::SessionPool::with_leaving`]), or a sync can add that mail back.
-    pub leaving: std::sync::Arc<crate::Leaving>,
+    pub leaving: Arc<crate::Leaving>,
+    /// Serializes syncs of the same folder across timed sync, inbox watch, and refreshes.
+    pub folder_locks: FolderLocks,
 }
 
 impl Default for SyncOptions {
@@ -52,6 +74,7 @@ impl Default for SyncOptions {
             skip_unchanged: true,
             local_flags_seconds: rustle_storage::LOCAL_FLAGS_WIN,
             leaving: Default::default(),
+            folder_locks: Default::default(),
         }
     }
 }
@@ -273,7 +296,15 @@ pub async fn load_older(
     let span = info_span!("load_older", account = account.id.0, path = %folder_label(&folder.path));
     async move {
         let credentials = creds.credentials(account).await?;
-        let mut session = backend.connect(account, &credentials).await?;
+        let mut session = match backend.connect(account, &credentials).await {
+            Ok(s) => s,
+            Err(e) => {
+                if e.is_auth() {
+                    creds.invalidate(account.id);
+                }
+                return Err(e);
+            }
+        };
         let result = older_batch(store, session.as_mut(), &folder, opts).await;
         session.logout().await;
         if let Ok(r) = &result {
@@ -291,8 +322,11 @@ async fn older_batch(
     folder: &rustle_domain::Folder,
     opts: &SyncOptions,
 ) -> Result<OlderReport, EngineError> {
+    let folder_guard = opts.folder_locks.lock(folder.id).await;
     let status = session.examine(&folder.path).await?;
     if store.set_uid_validity(folder.id, status.uid_validity)? {
+        // Release before delegating to `sync_folder`, which takes the same per-folder lock.
+        drop(folder_guard);
         // The server renumbered the folder, so "older than what we have" means
         // nothing now. A normal sync rebuilds the folder.
         info!("UIDVALIDITY changed; syncing the folder instead");
@@ -426,6 +460,7 @@ pub(crate) async fn sync_folder(
     path: &str,
     opts: &SyncOptions,
 ) -> Result<SyncReport, EngineError> {
+    let _folder_guard = opts.folder_locks.lock(folder).await;
     let mut report = SyncReport::default();
     // Before the server is asked anything: mail that starts leaving from here on may
     // still be in the server's answers.

@@ -286,3 +286,17 @@ fn double_click_selects_a_word_and_triple_click_the_line(cx: &mut TestAppContext
     click(cx, 3);
     area.read_with(cx, |a, _| assert_eq!(&a.text()[a.selected_range.clone()], "Dag Jan"));
 }
+
+#[gpui::test]
+fn toggle_list_clears_marked_range(cx: &mut TestAppContext) {
+    let (area, cx) = open(cx);
+    cx.simulate_input("hello");
+    area.update(cx, |a, cx| {
+        a.marked_range = Some(0..5);
+        a.toggle_list(cx);
+    });
+    area.read_with(cx, |a, _| {
+        assert_eq!(a.marked_range, None);
+        assert_eq!(a.text(), "• hello");
+    });
+}

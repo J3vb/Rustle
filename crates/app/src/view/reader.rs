@@ -169,6 +169,13 @@ impl MailView {
         for w in self.text_windows.drain(..) {
             let _ = w.update(cx, |_, window, _| window.remove_window());
         }
+        for w in self.print_windows.drain(..) {
+            let _ = w.update(cx, |view, window, cx| {
+                if view.ready_to_close(cx) {
+                    window.remove_window();
+                }
+            });
+        }
         self.readers.retain(|(_, w)| {
             let waits = w.update(cx, |reader, window, cx| {
                 reader.keep_draft(cx);

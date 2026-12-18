@@ -18,6 +18,15 @@ pub enum Credentials {
     OAuth2 { access_token: String },
 }
 
+impl Drop for Credentials {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        match self {
+            Credentials::Password(s) | Credentials::OAuth2 { access_token: s } => s.zeroize(),
+        }
+    }
+}
+
 impl std::fmt::Debug for Credentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -39,7 +48,9 @@ pub trait CredentialSource: Send + Sync {
     fn invalidate(&self, account: AccountId);
 }
 
-type RefreshLocks = Mutex<HashMap<(AccountId, bool), Arc<tokio::sync::Mutex<()>>>>;
+/// One refresh lock per account: mail and calendar (e.g. Outlook + Microsoft Graph)
+/// share one rotating refresh token, so concurrent refreshes must serialize.
+type RefreshLocks = Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>;
 
 /// Reads secrets from a [`SecretStore`] and keeps access tokens in memory.
 pub struct StoredCredentials {
@@ -61,11 +72,11 @@ impl StoredCredentials {
         }
     }
 
-    fn refresh_lock(&self, account: AccountId, calendar: bool) -> Arc<tokio::sync::Mutex<()>> {
+    fn refresh_lock(&self, account: AccountId) -> Arc<tokio::sync::Mutex<()>> {
         self.refresh_locks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entry((account, calendar))
+            .entry(account)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
@@ -78,23 +89,24 @@ impl StoredCredentials {
         {
             return Ok(t.access_token.clone());
         }
-        let lock = self.refresh_lock(account.id, calendar);
+        let lock = self.refresh_lock(account.id);
         let _guard = lock.lock().await;
         if let Some(t) = cache.lock().unwrap_or_else(PoisonError::into_inner).get(&account.id)
             && !t.is_expired()
         {
             return Ok(t.access_token.clone());
         }
-        let refresh_token = self
-            .secrets
-            .get(account.id, SecretKind::RefreshToken)?
-            .ok_or(AccountsError::MissingSecret { account: account.id.0, kind: SecretKind::RefreshToken })?;
+        let refresh_token = zeroize::Zeroizing::new(
+            self.secrets
+                .get(account.id, SecretKind::RefreshToken)?
+                .ok_or(AccountsError::MissingSecret { account: account.id.0, kind: SecretKind::RefreshToken })?,
+        );
         let provider = self.oauth.clients()?.provider(account.config.provider)?;
         let scopes = if calendar { &provider.calendar_scopes } else { &provider.mail_scopes };
         let tokens = oauth::refresh_with(&provider, &refresh_token, scopes).await?;
         // Microsoft rotates refresh tokens; keep the newest one.
         if let Some(new_rt) = &tokens.refresh_token
-            && *new_rt != refresh_token
+            && *new_rt != *refresh_token
         {
             self.secrets.set(account.id, SecretKind::RefreshToken, new_rt)?;
             debug!("refresh token rotated");
@@ -184,20 +196,31 @@ mod tests {
     #[tokio::test]
     async fn concurrent_oauth_callers_wait_on_refresh_lock_and_reuse_cache() {
         let src = Arc::new(StoredCredentials::new(Arc::new(MemorySecrets::default()), OAuthClients::default()));
-        let guard = src.refresh_lock(AccountId(1), false).lock_owned().await;
+        let guard = src.refresh_lock(AccountId(1)).lock_owned().await;
         let waiting = {
             let src = src.clone();
             tokio::spawn(async move { src.credentials(&account(Provider::Gmail)).await })
         };
+        let waiting_cal = {
+            let src = src.clone();
+            tokio::spawn(async move { src.calendar_credentials(&account(Provider::Microsoft)).await })
+        };
         tokio::task::yield_now().await;
         assert!(!waiting.is_finished(), "second caller waits while another task holds the refresh lock");
+        assert!(!waiting_cal.is_finished(), "calendar refresh shares the account refresh lock");
         src.cache
             .lock()
             .unwrap()
             .insert(AccountId(1), TokenSet { access_token: "fresh".into(), refresh_token: None, expires_at: None });
+        src.calendar_cache
+            .lock()
+            .unwrap()
+            .insert(AccountId(1), TokenSet { access_token: "fresh-cal".into(), refresh_token: None, expires_at: None });
         drop(guard);
         let c = waiting.await.unwrap().unwrap();
         assert_eq!(c, Credentials::OAuth2 { access_token: "fresh".into() });
+        let cal = waiting_cal.await.unwrap().unwrap();
+        assert_eq!(cal, Credentials::OAuth2 { access_token: "fresh-cal".into() });
     }
 
     #[test]

@@ -149,17 +149,17 @@ impl MailBackend for ImapBackend {
     ) -> Result<Box<dyn crate::contacts::ContactSession>, EngineError> {
         use crate::contacts::{CardDavSession, ListedContacts};
         use rustle_domain::Provider;
-        match (account.config.provider, creds) {
+        match (account.config.provider, &creds) {
             (Provider::Gmail, Credentials::OAuth2 { access_token }) => {
-                Ok(Box::new(ListedContacts::google(access_token)))
+                Ok(Box::new(ListedContacts::google(access_token.clone())))
             }
             (Provider::Microsoft, Credentials::OAuth2 { access_token }) => {
-                Ok(Box::new(ListedContacts::outlook(access_token)))
+                Ok(Box::new(ListedContacts::outlook(access_token.clone())))
             }
             (Provider::Gmail | Provider::Microsoft, _) => {
                 Err(EngineError::Auth("contacts need browser sign-in".into()))
             }
-            (_, creds) => {
+            _ => {
                 let trusted = crate::calendar::trusted_hosts(account);
                 let client = rustle_protocol::caldav::DavClient::new(&account.config.username, creds, trusted)?;
                 Ok(Box::new(CardDavSession::new(client)))

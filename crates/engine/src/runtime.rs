@@ -314,11 +314,21 @@ impl Engine {
                 }
                 Command::RemoveAccount(account) => {
                     self.stop_watching(account);
-                    self.forget_connections(account).await;
+                    let sessions = self.pool.evict(account).await;
+                    self.outlook_calendar_at.lock().unwrap_or_else(PoisonError::into_inner).remove(&account);
                     let ev = match self.setup().remove(account) {
                         Ok(()) => Event::AccountRemoved { account },
                         Err(e) => Event::AccountSetupFailed { account: Some(account), error: e.to_string() },
                     };
+                    // Stop any watcher started by an in-flight sync right before `remove` deleted the account.
+                    self.stop_watching(account);
+                    if !sessions.is_empty() {
+                        self.spawn_reading(async move {
+                            for session in sessions {
+                                let _ = tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
+                            }
+                        });
+                    }
                     let _ = self.events.send(ev).await;
                 }
                 Command::Send { account, draft, source } => {
@@ -451,7 +461,7 @@ impl Engine {
                     _ = busy.spawn(self.clone().subscribe_web_calendar(account, url))
                 }
                 Command::RemoveWebCalendar(calendar) => self.remove_web_calendar(calendar).await,
-                Command::RunRules(folder) => self.spawn_run_rules(folder),
+                Command::RunRules(folder) => _ = busy.spawn(self.clone().run_rules(folder)),
                 Command::Unsubscribe { message, url } => self.spawn_unsubscribe(message, url),
                 Command::FetchImages { message, urls } => {
                     let me = self.clone();
@@ -656,8 +666,9 @@ impl Engine {
     fn ensure_watching(&self, account: AccountId) {
         let Some(options) = self.cfg.watch.clone() else { return };
         let mut watchers = self.watchers.lock().unwrap_or_else(PoisonError::into_inner);
-        // Closing: no new watch. Checked under the lock: closing sets the flag before it empties this list.
-        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+        // Closing or removed: no new watch. Checked under the lock: closing and RemoveAccount
+        // update state before taking this lock.
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) || self.cfg.store.get_account(account).is_err() {
             return;
         }
         if watchers.get(&account).is_some_and(|w| !w.is_finished()) {

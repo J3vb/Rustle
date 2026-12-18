@@ -381,4 +381,38 @@ mod tests {
         let no_words = store.search_in("is:unread", &SearchScope::All, SearchOrder::BestMatch, 50).unwrap();
         assert_eq!(no_words[0].subject, "Weekend", "without words: newest first");
     }
+
+    #[test]
+    fn recipients_fts_indexes_plain_text_not_json_keys() {
+        use crate::Store;
+        use crate::tests::sample_config;
+        use rustle_domain::{Address, Flags, FolderRole, MessageHeaders};
+        let store = Store::open_in_memory().unwrap();
+        let me = store.insert_account(&sample_config("me@telenet.be")).unwrap();
+        let inbox = store.upsert_folder(me, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        store
+            .upsert_messages(
+                inbox,
+                &[MessageHeaders {
+                    uid: 1,
+                    subject: "Hello".into(),
+                    from: Some(Address { name: Some("Bert".into()), email: "bert@example.be".into() }),
+                    to: vec![Address { name: None, email: "anna@example.be".into() }],
+                    date: 1_000,
+                    flags: Flags::default(),
+                    size: 10,
+                    message_id_header: None,
+                    has_attachments: false,
+                    references: Vec::new(),
+                }],
+            )
+            .unwrap();
+        for noise in ["email", "name", "null"] {
+            assert!(
+                store.search_in(noise, &SearchScope::All, SearchOrder::Newest, 50).unwrap().is_empty(),
+                "JSON noise word `{noise}` should not match"
+            );
+        }
+        assert_eq!(store.search_in("anna", &SearchScope::All, SearchOrder::Newest, 50).unwrap().len(), 1);
+    }
 }

@@ -42,14 +42,18 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
             if seg[0] == 0x2002 {
                 return is_public_ip(embedded(seg[1], seg[2]));
             }
+            // IPv4-translated (::ffff:0:0/96, RFC 2765) and discard-only (100::/64, RFC 6666).
+            if seg[..6] == [0, 0, 0, 0, 0xffff, 0] || seg[..4] == [0x0100, 0, 0, 0] {
+                return false;
+            }
             !(seg[..6] == [0; 6]
                 || v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (seg[0] == 0x2001 && seg[1] == 0)
+                || (seg[0] == 0x2001 && seg[1] <= 0x01ff)
                 || (seg[0] == 0x2001 && seg[1] == 0x0db8)
-                || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
-                || (seg[0] == 0x2001 && (0x0020..=0x002f).contains(&seg[1]))
+                || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0)
+                || seg[0] == 0x5f00
                 || (seg[0] & 0xfe00) == 0xfc00
                 || (seg[0] & 0xffc0) == 0xfe80
                 || (seg[0] & 0xffc0) == 0xfec0)
@@ -66,9 +70,21 @@ pub fn is_public_host_name(domain: &str) -> bool {
     if lower == "localhost" {
         return false;
     }
-    ![".localhost", ".local", ".internal", ".lan", ".home", ".corp", ".home.arpa", ".invalid", ".test"]
-        .iter()
-        .any(|suffix| lower.ends_with(suffix))
+    ![
+        ".localhost",
+        ".local",
+        ".localdomain",
+        ".internal",
+        ".intranet",
+        ".lan",
+        ".home",
+        ".corp",
+        ".home.arpa",
+        ".invalid",
+        ".test",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
 }
 
 /// True when `url` uses HTTPS (or HTTP if `!https_only`), has no userinfo, and points
@@ -144,6 +160,10 @@ mod tests {
             "fe80::1",
             "fec0::1",
             "ff02::1",
+            "::ffff:0:127.0.0.1",
+            "100::1",
+            "3fff::1",
+            "5f00::1",
         ] {
             assert!(!is_public_ip(blocked.parse().unwrap()), "{blocked}");
         }
@@ -170,6 +190,8 @@ mod tests {
             "https://box.lan/a",
             "https://nas.home/a",
             "https://svc.corp/a",
+            "https://host.localdomain/a",
+            "https://wiki.intranet/a",
             "https://router.home.arpa/a",
             "https://example.org./a",
             "https://user:pw@example.org/a",

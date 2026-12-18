@@ -41,38 +41,47 @@ impl Store {
         name: &str,
         color: Option<&str>,
     ) -> Result<CalendarId> {
-        let conn = self.conn();
-        conn.execute(
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn)?;
+        tx.execute(
             "INSERT INTO calendars (account_id, url, name, color) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (account_id, url) DO UPDATE SET name = excluded.name, color = excluded.color
              WHERE calendars.source = 'dav'",
             params![account.0, url, name, color],
         )?;
-        let id = conn.query_row(
-            "SELECT id FROM calendars WHERE account_id = ?1 AND url = ?2 AND source = 'dav'",
-            params![account.0, url],
-            |r| r.get(0),
-        )?;
+        let id = tx
+            .query_row(
+                "SELECT id FROM calendars WHERE account_id = ?1 AND url = ?2 AND source = 'dav'",
+                params![account.0, url],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| crate::StoreError::NotFound("calendar address is already used by a web calendar".into()))?;
+        tx.commit()?;
         Ok(CalendarId(id))
     }
 
     /// Forget calendars that are gone from the server (their events go too).
     #[instrument(skip(self, keep))]
     pub fn remove_calendars_except(&self, account: AccountId, keep: &[&str]) -> Result<usize> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT id, url FROM calendars WHERE account_id = ?1 AND source = 'dav'")?;
-        let gone: Vec<i64> = stmt
-            .query_map([account.0], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-            .filter_map(|r| r.ok())
-            .filter(|(_, url)| !keep.contains(&url.as_str()))
-            .map(|(id, _)| id)
-            .collect();
-        for id in &gone {
-            conn.execute("DELETE FROM calendars WHERE id = ?1", [id])?;
-        }
+        let keep: std::collections::HashSet<&str> = keep.iter().copied().collect();
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn)?;
+        let gone: Vec<i64> = {
+            let mut stmt = tx.prepare("SELECT id, url FROM calendars WHERE account_id = ?1 AND source = 'dav'")?;
+            let rows = stmt
+                .query_map([account.0], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter().filter(|(_, url)| !keep.contains(url.as_str())).map(|(id, _)| id).collect()
+        };
         if !gone.is_empty() {
+            let mut del = tx.prepare("DELETE FROM calendars WHERE id = ?1")?;
+            for id in &gone {
+                del.execute([id])?;
+            }
             debug!(count = gone.len(), "calendars removed");
         }
+        tx.commit()?;
         Ok(gone.len())
     }
 
@@ -124,12 +133,19 @@ impl Store {
     }
 
     pub fn delete_calendar_objects(&self, id: CalendarId, urls: &[String]) -> Result<usize> {
-        let conn = self.conn();
-        let mut n = 0;
-        for url in urls {
-            n +=
-                conn.execute("DELETE FROM calendar_objects WHERE calendar_id = ?1 AND url = ?2", params![id.0, url])?;
+        if urls.is_empty() {
+            return Ok(0);
         }
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn)?;
+        let mut n = 0;
+        {
+            let mut stmt = tx.prepare("DELETE FROM calendar_objects WHERE calendar_id = ?1 AND url = ?2")?;
+            for url in urls {
+                n += stmt.execute(params![id.0, url])?;
+            }
+        }
+        tx.commit()?;
         Ok(n)
     }
 
@@ -207,7 +223,7 @@ impl Store {
     /// Put the whole downloaded feed in place of the old one.
     pub fn replace_web_calendar(&self, id: CalendarId, ics: &str, fetched_at: i64) -> Result<()> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = crate::write_tx(&mut conn)?;
         let url: String =
             tx.query_row("SELECT url FROM calendars WHERE id = ?1 AND source = 'web'", [id.0], |r| r.get(0))?;
         tx.execute("DELETE FROM calendar_objects WHERE calendar_id = ?1", [id.0])?;

@@ -1,6 +1,7 @@
 //! The tray icon (Windows): closing the main window can keep Rustle running there.
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use gpui::{App, Entity, SystemNotification, Window};
 use rustle_webpane::HasWindowHandle;
@@ -9,7 +10,7 @@ use rustle_winshell::tray::{Tray, TrayEvent, hide_window, show_window, tooltip};
 use crate::view::MailView;
 
 thread_local! {
-    static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
+    static TRAY: RefCell<Option<Rc<Tray>>> = const { RefCell::new(None) };
     static TOLD: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -24,7 +25,7 @@ pub fn start(view: &Entity<MailView>, show: fn(&mut App), cx: &mut App) {
     remove();
     let unread = view.read(cx).inbox_unread();
     let Some((tray, events)) = Tray::new(&tooltip(unread)) else { return };
-    TRAY.with(|t| *t.borrow_mut() = Some(tray));
+    TRAY.with(|t| *t.borrow_mut() = Some(Rc::new(tray)));
     cx.spawn(async move |cx| {
         while let Ok(event) = events.recv().await {
             tracing::debug!(?event, "tray icon used");
@@ -40,11 +41,11 @@ pub fn start(view: &Entity<MailView>, show: fn(&mut App), cx: &mut App) {
         let unread = view.read(cx).inbox_unread();
         if unread != shown {
             shown = unread;
-            TRAY.with(|t| {
-                if let Some(tray) = t.borrow().as_ref() {
-                    tray.set_tooltip(&tooltip(unread));
-                }
-            });
+            // Clone the Rc out so the RefCell borrow is released before Shell_NotifyIconW runs.
+            let tray = TRAY.with(|t| t.borrow().clone());
+            if let Some(tray) = tray {
+                tray.set_tooltip(&tooltip(unread));
+            }
         }
     })
     .detach();

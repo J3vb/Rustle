@@ -36,47 +36,84 @@ impl MailView {
     pub(super) fn sync_office(&mut self, cx: &mut Context<Self>) {
         let BodyView::Ready(id, body) = &self.state.body else {
             self.office.clear();
+            self.office_task = None;
             return;
         };
         let id = *id;
         self.office.retain(|(m, _), _| *m == id);
+        if self.office_task.as_ref().is_some_and(|(m, _)| *m != id) {
+            self.office_task = None;
+        }
         // Mail in Junk is not read by itself (as with its pictures); the file can still be opened.
         if self.state.selected().is_some_and(|m| m.id == id && self.state.in_junk(m)) {
+            self.office.clear();
+            self.office_task = None;
             return;
         }
-        let wanted: Vec<(usize, Kind)> = body
+        let wanted: Vec<(usize, Kind, String)> = body
             .attachments
             .iter()
             .filter(|a| a.size <= crate::office::MAX_BYTES && !self.office.contains_key(&(id, a.index)))
-            .filter_map(|a| Some((a.index, kind(&a.filename, &a.mime)?)))
+            .filter_map(|a| Some((a.index, kind(&a.filename, &a.mime)?, a.filename.clone())))
             .collect();
-        for (index, kind) in wanted {
-            self.office.insert((id, index), OfficeView::Loading);
-            let store = self.state.store().clone();
-            let name =
-                body.attachments.iter().find(|a| a.index == index).map(|a| a.filename.clone()).unwrap_or_default();
-            let span = self.attachment_span("office_preview", id, Some(index));
-            let task = cx.background_spawn(async move {
-                let _span = span.enter();
-                let failed = |e: &str| NoPreview::Failed(e.to_string());
-                let raw = store
-                    .get_body(id)
-                    .map_err(|e| failed(&e.to_string()))?
-                    .ok_or_else(|| failed("message is not downloaded"))?;
-                let data = rustle_protocol::mime::attachment_bytes(&raw, index)
-                    .ok_or_else(|| failed("attachment not found"))?;
-                let limit = crate::scan::limit_for(data.len());
-                let (data, verdict) = crate::scan::scan_in_time(data, name, limit).map_err(failed)?;
-                let checked = match verdict {
-                    crate::scan::Verdict::Flagged { by } => return Err(NoPreview::Flagged(by)),
-                    crate::scan::Verdict::Clean => true,
-                    crate::scan::Verdict::NotScanned(_) => false,
+        if wanted.is_empty() {
+            return;
+        }
+        for (index, _, _) in &wanted {
+            self.office.insert((id, *index), OfficeView::Loading);
+        }
+        let store = self.state.store().clone();
+        let span = self.attachment_span("office_preview", id, None);
+        // Load the raw mail once and scan/parse attachments sequentially so a mail with
+        // many Office files neither re-reads the raw BLOB N times nor floods the thread pool.
+        let (tx, rx) = async_channel::bounded::<(usize, Result<(Preview, bool), NoPreview>)>(1);
+        let worker = cx.background_spawn(async move {
+            let _span = span.enter();
+            let failed = |e: &str| NoPreview::Failed(e.to_string());
+            let raw = match store.get_body(id) {
+                Ok(Some(raw)) => raw,
+                Ok(None) => {
+                    for (index, _, _) in wanted {
+                        if tx.send((index, Err(failed("message is not downloaded")))).await.is_err() {
+                            break;
+                        }
+                    }
+                    return;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    for (index, _, _) in wanted {
+                        if tx.send((index, Err(failed(&msg)))).await.is_err() {
+                            break;
+                        }
+                    }
+                    return;
+                }
+            };
+            for (index, kind, name) in wanted {
+                let result = match rustle_protocol::mime::attachment_bytes(&raw, index) {
+                    None => Err(failed("attachment not found")),
+                    Some(data) => {
+                        let limit = crate::scan::limit_for(data.len());
+                        match crate::scan::scan_in_time(data, name, limit) {
+                            Err(e) => Err(failed(e)),
+                            Ok((_, crate::scan::Verdict::Flagged { by })) => Err(NoPreview::Flagged(by)),
+                            Ok((data, verdict)) => {
+                                let checked = matches!(verdict, crate::scan::Verdict::Clean);
+                                crate::office::preview(&data, kind).map(|p| (p, checked)).map_err(NoPreview::Failed)
+                            }
+                        }
+                    }
                 };
-                crate::office::preview(&data, kind).map(|p| (p, checked)).map_err(NoPreview::Failed)
-            });
-            cx.spawn(async move |this, cx| {
-                let result = task.await;
-                let _ = this.update(cx, |view, cx| {
+                if tx.send((index, result)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let _worker = worker;
+            while let Ok((index, result)) = rx.recv().await {
+                let alive = this.update(cx, |view, cx| {
                     let Some(slot) = view.office.get_mut(&(id, index)) else { return };
                     *slot = match result {
                         Ok((p, checked)) => OfficeView::Ready(p, checked),
@@ -88,9 +125,12 @@ impl MailView {
                     };
                     cx.notify();
                 });
-            })
-            .detach();
-        }
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        self.office_task = Some((id, task));
     }
 
     /// A Word or Excel attachment: a bar with its name and Open, then its text or rows.
@@ -128,7 +168,7 @@ impl MailView {
             .items_center()
             .gap_2()
             .text_xs()
-            .child(div().text_color(Theme::bright()).child(att.filename.clone()))
+            .child(div().text_color(Theme::bright()).child(crate::attachments::display_name(&att.filename)))
             .child(div().flex_1().min_w_0().truncate().text_color(Theme::muted()).child(note))
             .child(
                 hint_button(("open-office", ix), app, "")

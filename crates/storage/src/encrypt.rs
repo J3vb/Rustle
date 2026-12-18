@@ -52,7 +52,7 @@ pub fn wipe_file(path: &Path) -> std::io::Result<()> {
     };
     {
         let mut f = OpenOptions::new().write(true).open(path)?;
-        let zeros = vec![0u8; 1024 * 1024];
+        let zeros = vec![0u8; len.min(1024 * 1024) as usize];
         let mut left = len;
         while left > 0 {
             let n = left.min(zeros.len() as u64) as usize;
@@ -71,6 +71,13 @@ fn wipe_with_journals(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn any_with_journals_exists(path: &Path) -> bool {
+    path.exists()
+        || with_suffix(path, "-wal").exists()
+        || with_suffix(path, "-shm").exists()
+        || with_suffix(path, "-journal").exists()
+}
+
 fn io(e: std::io::Error) -> StoreError {
     StoreError::Io(e.to_string())
 }
@@ -82,8 +89,8 @@ pub fn prepare(path: &Path, key: &DbKey) -> Result<()> {
     let enc = encrypting(path);
     let old = wiping(path);
 
-    // Cut off after step 4: only the old file is left to wipe.
-    if old.exists() && path.exists() && !enc.exists() {
+    // Cut off after step 4: wipe the old file and any stray journals left beside it.
+    if any_with_journals_exists(&old) && path.exists() && !enc.exists() {
         info!("finishing the wipe of the old unencrypted database");
         wipe_with_journals(&old).map_err(io)?;
     }
@@ -94,7 +101,7 @@ pub fn prepare(path: &Path, key: &DbKey) -> Result<()> {
         wipe_with_journals(&old).map_err(io)?;
     }
     // Cut off before step 3: the copy may be half done, start it again.
-    if enc.exists() {
+    if any_with_journals_exists(&enc) {
         wipe_with_journals(&enc).map_err(io)?;
     }
     if is_plain_database(path) {
@@ -113,8 +120,13 @@ fn encrypt_plain(path: &Path, key: &DbKey) -> Result<()> {
         let _ = plain.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         plain.pragma_update(None, "journal_mode", "DELETE")?;
         let version: u32 = plain.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        let target = enc.to_string_lossy().replace('\'', "''");
-        plain.execute_batch(&format!("ATTACH DATABASE '{target}' AS encrypted KEY {}", key.sql_literal().as_str()))?;
+        let target =
+            enc.to_str().ok_or_else(|| StoreError::Io("database path is not valid UTF-8".into()))?.replace('\'', "''");
+        let attach = zeroize::Zeroizing::new(format!(
+            "ATTACH DATABASE '{target}' AS encrypted KEY {};",
+            key.sql_literal().as_str()
+        ));
+        plain.execute_batch(&attach)?;
         plain.query_row("SELECT sqlcipher_export('encrypted')", [], |_| Ok(()))?;
         plain.execute_batch(&format!("PRAGMA encrypted.user_version = {version}; DETACH DATABASE encrypted;"))?;
     }

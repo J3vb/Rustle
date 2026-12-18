@@ -127,11 +127,11 @@ async fn sign_in_again_replaces_the_password() {
     let id = w.setup().add(telenet(), Some(Secret::new("old"))).await.unwrap();
     let acc = w.store.get_account(id).unwrap();
     assert!(
-        matches!(w.creds.credentials(&acc).await.unwrap(), rustle_accounts::Credentials::Password(p) if p == "old")
+        matches!(w.creds.credentials(&acc).await.unwrap(), rustle_accounts::Credentials::Password(ref p) if p == "old")
     );
     w.setup().sign_in(id, Some(Secret::new("new")), None).await.unwrap();
     assert!(
-        matches!(w.creds.credentials(&acc).await.unwrap(), rustle_accounts::Credentials::Password(p) if p == "new")
+        matches!(w.creds.credentials(&acc).await.unwrap(), rustle_accounts::Credentials::Password(ref p) if p == "new")
     );
     // A rejected new password keeps the old one.
     w.server.reject_login(true);

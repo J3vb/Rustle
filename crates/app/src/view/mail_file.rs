@@ -30,7 +30,7 @@ pub struct TextWindow {
 
 impl TextWindow {
     pub fn new(title: SharedString, text: String, cx: &mut Context<Self>) -> Self {
-        let area = cx.new(|cx| TextArea::new("", 0, cx).named(title.clone()));
+        let area = cx.new(|cx| TextArea::new("", 0, cx).named(title.clone()).read_only());
         area.update(cx, |a, cx| a.set_text(text, 0, cx));
         Self { title, text: area, focus: cx.focus_handle() }
     }
@@ -130,8 +130,16 @@ impl MailView {
 
     /// "Save as .eml…": the whole mail as one file, which other mail programs open too.
     pub(super) fn save_eml(&mut self, id: MessageId, cx: &mut Context<Self>) {
-        if self.raw_of(id).is_none() {
-            return cx.notify();
+        match self.state.store().has_body(id) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.state.status = Status::Error("Open the mail first, so Rustle downloads it.".into());
+                return cx.notify();
+            }
+            Err(e) => {
+                self.state.status = Status::Error(format!("Could not read the mail: {e}"));
+                return cx.notify();
+            }
         }
         let subject = self.state.store().message_summary(id).ok().flatten().map(|m| m.subject).unwrap_or_default();
         let dir = crate::attachments::download_dir().unwrap_or_default();

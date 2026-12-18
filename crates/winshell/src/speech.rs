@@ -12,6 +12,9 @@ pub struct Voice {
     /// Why the last reading could not start, once known (see [`Voice::take_error`]).
     #[cfg(windows)]
     error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// True while a `speak` request is pending or active; cleared on error, `stop`, or `SPRS_DONE`.
+    #[cfg(windows)]
+    active: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg_attr(windows, expect(unsafe_code, reason = "SAPI calls into Windows; each block says why it is safe"))]
@@ -21,10 +24,10 @@ impl Voice {
         #[cfg(windows)]
         {
             use windows::Win32::Media::Speech::{ISpVoice, SpVoice};
-            use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+            use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
             let voice = crate::worker::Worker::start("read-aloud", || {
-                // SAFETY: makes a fresh COM object; the worker's thread has COM (`com::ensure`).
-                match unsafe { CoCreateInstance::<_, ISpVoice>(&SpVoice, None, CLSCTX_ALL) } {
+                // SAFETY: makes a fresh in-process COM object; the worker's thread joined COM.
+                match unsafe { CoCreateInstance::<_, ISpVoice>(&SpVoice, None, CLSCTX_INPROC_SERVER) } {
                     Ok(voice) => Some(voice),
                     Err(e) => {
                         tracing::warn!(error = %e, "Windows has no voice to read aloud");
@@ -32,7 +35,7 @@ impl Voice {
                     }
                 }
             })?;
-            Some(Self { voice, error: Default::default() })
+            Some(Self { voice, error: Default::default(), active: Default::default() })
         }
         #[cfg(not(windows))]
         None
@@ -43,12 +46,17 @@ impl Voice {
     pub fn speak(&self, text: &str) -> Result<(), String> {
         #[cfg(windows)]
         {
+            use std::sync::atomic::Ordering;
+
             use windows::Win32::Media::Speech::{SPF_ASYNC, SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK};
-            let text = text.to_string();
+            *self.error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.active.store(true, Ordering::SeqCst);
+            let text: String = text.chars().filter(|&c| c != '\0').collect();
             let flags = (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0 | SPF_IS_NOT_XML.0) as u32;
             // Not waited for: the first time, the voice takes a while to load, and it then
             // speaks anyway. A failure comes back through `take_error`.
             let error = self.error.clone();
+            let active = self.active.clone();
             self.voice.tell(move |voice| {
                 let text = windows::core::HSTRING::from(text);
                 // SAFETY: `text` is a valid wide string for the call; SAPI copies it before it
@@ -56,6 +64,7 @@ impl Voice {
                 if let Err(e) = unsafe { voice.Speak(&text, flags, None) } {
                     tracing::warn!(error = %e, "the voice could not read the mail");
                     *error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+                    active.store(false, Ordering::SeqCst);
                 }
             });
             Ok(())
@@ -70,7 +79,11 @@ impl Voice {
     pub fn stop(&self) {
         #[cfg(windows)]
         {
+            use std::sync::atomic::Ordering;
+
             use windows::Win32::Media::Speech::{SPF_ASYNC, SPF_PURGEBEFORESPEAK};
+            *self.error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.active.store(false, Ordering::SeqCst);
             let flags = (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0) as u32;
             self.voice.tell(move |voice| {
                 // SAFETY: a null text with SPF_PURGEBEFORESPEAK is SAPI's documented way to stop.
@@ -94,18 +107,30 @@ impl Voice {
     pub fn is_speaking(&self) -> bool {
         #[cfg(windows)]
         {
+            use std::sync::atomic::Ordering;
+
             use windows::Win32::Media::Speech::{SPRS_DONE, SPVOICESTATUS};
+            if !self.active.load(Ordering::SeqCst) || !self.voice.is_alive() {
+                return false;
+            }
+            let active = self.active.clone();
             // Asked twice a second by the window: a short wait, never behind a slow start.
-            let speaking = self.voice.ask_within(std::time::Duration::from_millis(100), |voice| {
+            let speaking = self.voice.ask_within(std::time::Duration::from_millis(100), move |voice| {
+                if !active.load(Ordering::SeqCst) {
+                    return false;
+                }
                 let mut status = SPVOICESTATUS::default();
                 // SAFETY: `status` lives on the stack for the call; a null bookmark pointer is allowed.
                 let ok = unsafe { voice.GetStatus(&mut status, std::ptr::null_mut()) }.is_ok();
-                // "Not done" counts: the first time, the voice takes a moment before it speaks.
-                ok && status.dwRunningState & SPRS_DONE.0 as u32 == 0
+                // "Not done" counts while active: the first time, the voice takes a moment before it speaks.
+                let still = ok && status.dwRunningState & SPRS_DONE.0 as u32 == 0;
+                if !still {
+                    active.store(false, Ordering::SeqCst);
+                }
+                still
             });
-            // No answer (the voice is still loading or busy) counts as speaking: the Stop
-            // button stays.
-            speaking.unwrap_or(true)
+            // No answer while the voice is still loading counts as speaking only while active and alive.
+            speaking.unwrap_or_else(|| self.active.load(Ordering::SeqCst) && self.voice.is_alive())
         }
         #[cfg(not(windows))]
         false
@@ -116,8 +141,9 @@ impl Voice {
 /// lines (the earlier mails a reply carries along).
 pub fn mail_text(from: &str, subject: &str, body: &str) -> String {
     let mut out = String::new();
-    if !from.trim().is_empty() {
-        out.push_str(&format!("From {}.\n", from.trim()));
+    let from = from.trim();
+    if !from.is_empty() {
+        out.push_str(&format!("From {from}.\n"));
     }
     let subject = subject.trim();
     if !subject.is_empty() {
@@ -132,7 +158,7 @@ pub fn mail_text(from: &str, subject: &str, body: &str) -> String {
         out.push_str(line);
         out.push('\n');
     }
-    out.trim_end().to_string()
+    out.trim_end().replace('\0', "")
 }
 
 #[cfg(test)]
@@ -145,6 +171,11 @@ mod tests {
         assert_eq!(text, "From Anna.\nLunch?\nFriday at noon?\n\nSee you");
         assert_eq!(mail_text(" ", "", "Hi"), "Hi");
         assert!(mail_text("", "Offer", "").starts_with("Offer."));
+    }
+
+    #[test]
+    fn embedded_nuls_are_stripped_from_spoken_text() {
+        assert_eq!(mail_text("A\0nna", "Sub\0ject", "Hello\0 world"), "From Anna.\nSubject.\nHello world");
     }
 
     #[cfg(not(windows))]

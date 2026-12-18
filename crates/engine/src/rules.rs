@@ -175,23 +175,20 @@ pub async fn on_folder(store: &Store, pool: &SessionPool, folder: FolderId) -> R
 
 impl crate::runtime::Engine {
     /// `Command::RunRules`: run the rules on a stored folder and say how it went.
-    pub(crate) fn spawn_run_rules(self: &std::sync::Arc<Self>, folder: FolderId) {
-        let me = self.clone();
-        self.spawn_reading(async move {
-            let ev = match on_folder(&me.cfg.store, &me.pool, folder).await {
-                Ok(r) => {
-                    if let Ok(f) = me.cfg.store.folder(folder) {
-                        me.clone().spawn_refresh(f.account_id, r.refresh);
-                    }
-                    crate::Event::RulesRan { folder, acted: r.acted, error: None }
+    pub(crate) async fn run_rules(self: std::sync::Arc<Self>, folder: FolderId) {
+        let ev = match on_folder(&self.cfg.store, &self.pool, folder).await {
+            Ok(r) => {
+                if let Ok(f) = self.cfg.store.folder(folder) {
+                    self.clone().spawn_refresh(f.account_id, r.refresh);
                 }
-                Err(e) => {
-                    warn!(%folder, error = %e, "running the rules failed");
-                    crate::Event::RulesRan { folder, acted: 0, error: Some(e.to_string()) }
-                }
-            };
-            let _ = me.events.send(ev).await;
-        });
+                crate::Event::RulesRan { folder, acted: r.acted, error: None }
+            }
+            Err(e) => {
+                warn!(%folder, error = %e, "running the rules failed");
+                crate::Event::RulesRan { folder, acted: 0, error: Some(e.to_string()) }
+            }
+        };
+        let _ = self.events.send(ev).await;
     }
 
     /// After a sync: the rules act on the new mail first; only what is left gets a notice.

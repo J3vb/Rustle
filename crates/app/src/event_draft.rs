@@ -54,15 +54,18 @@ pub fn show_time(t: NaiveTime) -> String {
 pub fn parse_date(s: &str, today: NaiveDate) -> Option<NaiveDate> {
     let s = s.trim();
     if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return Some(d);
+        return (1..=9999).contains(&d.year()).then_some(d);
     }
     let parts: Vec<&str> = s.split(['/', '-', '.']).map(str::trim).collect();
     let num = |p: &str| p.parse::<u32>().ok();
     match parts.as_slice() {
         [d, m] => NaiveDate::from_ymd_opt(today.year(), num(m)?, num(d)?),
         [d, m, y] => {
-            let y = num(y)? as i32;
-            let y = if y < 100 { 2000 + y } else { y };
+            let y_num = i32::try_from(num(y)?).ok()?;
+            let y = if y.len() <= 2 { 2000 + y_num } else { y_num };
+            if !(1..=9999).contains(&y) {
+                return None;
+            }
             NaiveDate::from_ymd_opt(y, num(m)?, num(d)?)
         }
         _ => None,
@@ -72,10 +75,11 @@ pub fn parse_date(s: &str, today: NaiveDate) -> Option<NaiveDate> {
 /// `9`, `09:30`, `9.30`, `9u30`, `0930`.
 pub fn parse_time(s: &str) -> Option<NaiveTime> {
     let s = s.trim().to_ascii_lowercase();
+    let all_digits = s.bytes().all(|b| b.is_ascii_digit());
     let (h, m) = match s.split_once([':', '.', 'u', 'h']) {
         Some((h, m)) => (h.to_string(), if m.is_empty() { "0".to_string() } else { m.to_string() }),
-        None if s.len() == 4 => (s[..2].to_string(), s[2..].to_string()),
-        None if s.len() == 3 => (s[..1].to_string(), s[1..].to_string()),
+        None if all_digits && s.len() == 4 => (s[..2].to_string(), s[2..].to_string()),
+        None if all_digits && s.len() == 3 => (s[..1].to_string(), s[1..].to_string()),
         None => (s.clone(), "0".to_string()),
     };
     NaiveTime::from_hms_opt(h.trim().parse().ok()?, m.trim().parse().ok()?, 0)
@@ -138,7 +142,8 @@ impl FormValues {
             if end_date < start_date {
                 return Err("The event ends before it starts.".into());
             }
-            When::AllDay { start: start_date, end: end_date + Duration::days(1) }
+            let end = end_date.checked_add_days(chrono::Days::new(1)).ok_or("End date is out of range.")?;
+            When::AllDay { start: start_date, end }
         } else {
             let start_time =
                 parse_time(&self.start_time).ok_or("Start time not understood: use hours:minutes, like 14:30.")?;
@@ -356,5 +361,25 @@ mod tests {
             ..ok.clone()
         };
         assert!(err(gap).contains("doesn't exist"));
+    }
+
+    #[test]
+    fn non_ascii_time_and_extreme_dates_never_panic() {
+        let today = d(2026, 12, 12);
+        for bad in ["é1", "あ", "€12", "éé", "12€", "😀"] {
+            assert_eq!(parse_time(bad), None, "bad time {bad:?}");
+        }
+        assert_eq!(parse_date("31/12/262142", today), None);
+        assert_eq!(parse_date("262142-12-31", today), None);
+        assert_eq!(parse_date("01/01/0000", today), None);
+        assert!(parse_date("31/12/9999", today).is_some());
+        let max_day = FormValues {
+            title: "Future".into(),
+            start_date: "31/12/9999".into(),
+            end_date: "31/12/9999".into(),
+            all_day: true,
+            ..Default::default()
+        };
+        assert!(max_day.to_fields(&BRUSSELS, today).is_ok());
     }
 }

@@ -9,8 +9,13 @@ const MAX_ADDRESS: usize = 2048;
 
 /// The ways to unsubscribe that the headers of this mail offer. `None` when it offers none.
 pub fn from_raw(raw: &[u8]) -> Option<Unsubscribe> {
-    let (list, post) = list_headers(raw);
-    let list = list?;
+    let fields = crate::headers::top_fields(raw);
+    from_fields(&fields)
+}
+
+pub(crate) fn from_fields(fields: &[String]) -> Option<Unsubscribe> {
+    let list = crate::headers::field(fields, "List-Unsubscribe")?;
+    let post = crate::headers::field(fields, "List-Unsubscribe-Post");
     let one_click_allowed =
         post.is_some_and(|p| p.split(',').any(|v| v.trim().eq_ignore_ascii_case("List-Unsubscribe=One-Click")));
     let mut found = Unsubscribe::default();
@@ -33,13 +38,6 @@ pub fn from_raw(raw: &[u8]) -> Option<Unsubscribe> {
         }
     }
     (found != Unsubscribe::default()).then_some(found)
-}
-
-/// The values of `List-Unsubscribe` and `List-Unsubscribe-Post` in the top headers.
-fn list_headers(raw: &[u8]) -> (Option<String>, Option<String>) {
-    let fields = crate::headers::top_fields(raw);
-    let value = |name: &str| crate::headers::field(&fields, name);
-    (value("List-Unsubscribe"), value("List-Unsubscribe-Post"))
 }
 
 /// The addresses between `<` and `>`, in order.
@@ -131,17 +129,8 @@ pub fn one_click_target(address: &str) -> Option<String> {
         return None;
     }
     let Some(Host::Domain(name)) = url.host() else { return None };
-    // A name with a dot at the end is the same site, but the request would look it up
-    // again by that other spelling: refused, so the checked address is the one used.
-    if name.ends_with('.') {
-        return None;
-    }
     let name = name.to_ascii_lowercase();
-    let local = !name.contains('.')
-        || [".localhost", ".local", ".lan", ".home", ".internal", ".intranet", ".corp", ".home.arpa"]
-            .iter()
-            .any(|end| name.ends_with(end));
-    (!local).then_some(name)
+    crate::net::is_public_host_name(&name).then_some(name)
 }
 
 /// The body of a one-click POST (RFC 8058).

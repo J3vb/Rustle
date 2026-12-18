@@ -24,15 +24,17 @@ impl Store {
         if query.is_empty() || query.len() > SAVED_SEARCH_MAX {
             return Ok(());
         }
-        let conn = self.conn();
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn)?;
         // A remembered text keeps its first spelling's row: delete first, so the new spelling shows.
-        conn.execute("DELETE FROM recent_searches WHERE query = ?1", [&query])?;
-        conn.execute("INSERT INTO recent_searches (query, used_at) VALUES (?1, ?2)", rusqlite::params![query, now])?;
-        conn.execute(
+        tx.execute("DELETE FROM recent_searches WHERE query = ?1", [&query])?;
+        tx.execute("INSERT INTO recent_searches (query, used_at) VALUES (?1, ?2)", rusqlite::params![query, now])?;
+        tx.execute(
             "DELETE FROM recent_searches WHERE rowid NOT IN
                 (SELECT rowid FROM recent_searches ORDER BY used_at DESC, rowid DESC LIMIT ?1)",
             [RECENT_SEARCHES_KEPT as i64],
         )?;
+        tx.commit()?;
         Ok(())
     }
 

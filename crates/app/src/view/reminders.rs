@@ -34,13 +34,26 @@ impl MailView {
         self.fixed_now.unwrap_or_else(|| crate::event_draft::now_in(&self.calendar.read(cx).state.zone()))
     }
 
-    /// Read the calendar again and work out what reminds when.
+    /// Read the calendar again off the UI thread and work out what reminds when.
     pub fn plan_reminders(&mut self, cx: &mut Context<Self>) {
+        self.reminder_plan_gen = self.reminder_plan_gen.wrapping_add(1);
+        let generation = self.reminder_plan_gen;
         let now = self.reminder_time(cx);
         let zone = self.calendar.read(cx).state.zone();
-        let found = find(self.state.store(), &zone, now);
-        self.reminders.plan(found);
-        tracing::debug!(next = ?self.reminders.next(now), "reminders planned");
+        let store = self.state.store().clone();
+        let work = cx.background_spawn(async move { find(&store, &zone, now) });
+        cx.spawn(async move |this, cx| {
+            let found = work.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.reminder_plan_gen != generation || view.store_if_unlocked(cx).is_none() {
+                    return;
+                }
+                view.reminders.plan(found);
+                tracing::debug!(next = ?view.reminders.next(now), "reminders planned");
+                view.check_reminders(cx);
+            });
+        })
+        .detach();
     }
 
     /// Show what became due: a line in the bar and a notice from the system.

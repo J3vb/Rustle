@@ -217,3 +217,26 @@ fn account_dialog_signs_in_again_or_removes(cx: &mut TestAppContext) {
     cx.simulate_click(remove, Modifiers::none());
     assert_eq!(rec.take(), vec![Command::RemoveAccount(id)]);
 }
+
+#[gpui::test]
+fn switching_from_gmail_app_password_to_imap_keeps_spaces(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| v.open_form(Mode::Add, cx));
+    cx.run_until_parked();
+    let form = form_of(&view, cx).unwrap();
+    form.update(cx, |f, cx| {
+        f.set_kind(crate::account_form::Kind::Gmail, cx);
+        f.set_app_password(true, cx);
+        f.set_kind(crate::account_form::Kind::Imap, cx);
+    });
+    cx.run_until_parked();
+    assert!(!form.read_with(cx, |f, _| f.app_password), "app_password resets on tab switch");
+    cx.simulate_input("user@telenet.be");
+    cx.simulate_keystrokes("tab tab");
+    cx.simulate_input("my pass word");
+    cx.simulate_keystrokes("enter");
+    match &rec.take()[..] {
+        [Command::AddAccount { password: Some(p), .. }] => assert_eq!(p.expose(), "my pass word"),
+        other => panic!("expected AddAccount with unstripped IMAP password, got {other:?}"),
+    }
+}

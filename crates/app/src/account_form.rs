@@ -449,7 +449,8 @@ impl AccountForm {
     fn email_changed(&mut self, cx: &mut Context<Self>) {
         let email = self.email.read(cx).text().to_string();
         let guessed = kind_for(&email);
-        if guessed != Kind::Imap {
+        if guessed != Kind::Imap && self.kind != guessed {
+            self.app_password = false;
             self.kind = guessed;
         }
         if !self.servers_touched {
@@ -463,6 +464,9 @@ impl AccountForm {
     }
 
     pub fn set_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        if self.kind != kind {
+            self.app_password = false;
+        }
         self.kind = kind;
         self.clear_error();
         cx.notify();
@@ -488,7 +492,8 @@ impl AccountForm {
             return;
         }
         let v = self.values(cx);
-        let typed = if self.app_password { v.password.replace(' ', "") } else { v.password.clone() };
+        let strip_spaces = self.kind == Kind::Gmail && self.app_password;
+        let typed = if strip_spaces { v.password.replace(' ', "") } else { v.password.clone() };
         let password = self.uses_password().then(|| Secret::new(typed));
         let cmd = match &self.mode {
             Mode::Add => match build_config(self.kind, &v) {

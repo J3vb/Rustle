@@ -335,6 +335,8 @@ pub struct MailView {
     reading_shown: Option<MessageId>,
     /// Decoded pictures of the open message, with their size in pixels.
     pictures: HashMap<String, (Arc<gpui::Image>, (f32, f32))>,
+    /// Pictures already checked and found undrawable (SVG, bomb, bad bytes), keyed by bytes Arc.
+    undrawable_pictures: HashMap<String, Arc<Vec<u8>>>,
     /// Virus checks of the open message's pictures; only passed ones are drawn.
     picture_checks: picture_check::PictureChecks,
     picture_worker: Option<picture_check::PictureWorker>,
@@ -342,10 +344,14 @@ pub struct MailView {
     forward_checks: forward_check::ForwardChecks,
     /// The page pictures the web view was last given (see `sync_web`).
     web_pictures: Vec<String>,
+    /// Cached `Page` sent to the web view so steady-state frames avoid rebuilding `Page.files`.
+    web_page_cache: Option<web::CachedPage>,
     /// PDF previews of the open message, by attachment index.
     pdfs: HashMap<(MessageId, usize), PdfView>,
     /// Previews of Word and Excel attachments of the open message.
     office: HashMap<(MessageId, usize), office::OfficeView>,
+    /// Single sequential background worker for Office attachment previews of the open mail.
+    office_task: Option<(MessageId, gpui::Task<()>)>,
     /// The PDF page that is shown big, over the window.
     pdf_big: Option<pdf_big::PdfBig>,
     /// Holds the keyboard while a PDF page is shown big.
@@ -389,6 +395,8 @@ pub struct MailView {
     settings_view: Option<Open<SettingsView>>,
     /// Redraws when Windows switches between light and dark mode.
     _appearance_sub: Option<Subscription>,
+    /// Hides the web link tooltip when the window loses focus (Alt+Tab).
+    _activation_sub: Option<Subscription>,
     /// The right-click menu that is open.
     menu: Option<ContextMenu>,
     /// The list of recent problems, opened from the status bar.
@@ -423,6 +431,8 @@ pub struct MailView {
     reminders: crate::reminders::Reminders,
     /// How often the reminders were checked; the calendar is read again every so many checks.
     reminder_checks: u32,
+    /// Generation counter for background reminder planning so stale scans are ignored.
+    reminder_plan_gen: u64,
     /// Tests set the time here. `None` means the computer's clock.
     pub fixed_now: Option<chrono::NaiveDateTime>,
     /// The invitation card of the open mail, read once per mail.
@@ -434,6 +444,8 @@ pub struct MailView {
     readers: Vec<(MessageId, gpui::WindowHandle<MailView>)>,
     /// Windows that show a mail's source or an opened mail file.
     text_windows: Vec<gpui::WindowHandle<mail_file::TextWindow>>,
+    /// Open print preview windows, closed on quit or lock.
+    print_windows: Vec<gpui::WindowHandle<print::PrintView>>,
     /// In a one-mail window: the main window, to tell it when the mail was deleted or moved here.
     main: Option<gpui::WeakEntity<MailView>>,
     /// This one-mail window has told the main window that its mail is gone.
@@ -561,12 +573,15 @@ impl MailView {
             reading_scroll: gpui::ScrollHandle::new(),
             reading_shown: None,
             pictures: HashMap::new(),
+            undrawable_pictures: HashMap::new(),
             picture_checks: HashMap::new(),
             picture_worker: None,
             forward_checks: HashMap::new(),
             web_pictures: Vec::new(),
+            web_page_cache: None,
             pdfs: HashMap::new(),
             office: HashMap::new(),
+            office_task: None,
             pdf_big: None,
             pdf_big_focus: cx.focus_handle(),
             saved_searches: Self::load_saved_searches(&store),
@@ -597,6 +612,7 @@ impl MailView {
             oauth_file: None,
             settings_view: None,
             _appearance_sub: None,
+            _activation_sub: None,
             menu: None,
             notices_open: false,
             keys_open: false,
@@ -616,12 +632,14 @@ impl MailView {
             title_unread: None,
             reminders: Self::stored_reminders(&store),
             reminder_checks: 0,
+            reminder_plan_gen: 0,
             fixed_now: None,
             invite_shown: RefCell::new(None),
             invite_confirm: Default::default(),
             reader: only.is_some(),
             readers: Vec::new(),
             text_windows: Vec::new(),
+            print_windows: Vec::new(),
             main: None,
             told_main: false,
             web_maker: None,
