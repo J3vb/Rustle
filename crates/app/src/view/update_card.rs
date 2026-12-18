@@ -11,6 +11,10 @@ use crate::icons::{Icon, icon};
 use crate::state::Update;
 use crate::theme::{Theme, scaled};
 
+/// How far above the status bar the card reaches (its height and its gap), at Normal
+/// text size, so the mail's web view can stop below it.
+pub(super) const CARD_ROOM: f32 = 150.;
+
 impl MailView {
     pub(super) fn render_update_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (version, _) = self.state.update_card()?;
