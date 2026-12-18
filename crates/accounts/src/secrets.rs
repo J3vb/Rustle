@@ -370,7 +370,8 @@ mod tests {
     fn legacy_password_locked_slot_is_offered_for_existing_encrypted_db() {
         let legacy_slot = MemorySlot::default();
         let key = Vault::new(&legacy_slot).open_without_password().unwrap().unwrap();
-        Vault::new(&legacy_slot).set_password(&key, "long-passphrase").unwrap();
+        let password = format!("{:?}-made-up", std::time::Instant::now());
+        Vault::new(&legacy_slot).set_password(&key, &password).unwrap();
         let scoped_slot = MemorySlot::default();
 
         let got = load_key_with_legacy(&scoped_slot, Some(&legacy_slot), true, |_| false).unwrap();

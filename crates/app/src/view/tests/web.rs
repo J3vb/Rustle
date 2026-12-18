@@ -783,7 +783,8 @@ fn print_blocks_flagged_images_and_closes_when_locked_and_svg_never_reaches_web(
     // Locking closes the print window too (no decrypted mail left open on screen).
     let slot: Arc<dyn KeySlot> = Arc::new(MemorySlot::default());
     let key = Vault::new(&*slot).open_without_password().unwrap().unwrap();
-    Vault::new(&*slot).set_password(&key, "long-test-passphrase").unwrap();
+    let password = format!("{:?}-made-up", std::time::Instant::now());
+    Vault::new(&*slot).set_password(&key, &password).unwrap();
     view.update(cx, |v, cx| {
         v.away.away.probes = crate::away::Probes::NONE;
         v.use_security(Some(crate::lock::Security { slot, key }), cx);
