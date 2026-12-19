@@ -9,11 +9,15 @@
 //! mail that starts leaving while it watches stays left out for that sync, also when the
 //! move is done before the sync compares lists: the server's list is older than the move,
 //! and the sync's own connection may not have heard of the move yet either.
+//!
+//! Folders made, renamed or deleted here are marked the same way: a sync that listed the
+//! server's folders before such an edit ended must not apply that older list, or it would
+//! take the renamed folder (with its rules, snoozes and kept mail) out of the store.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rustle_domain::FolderId;
+use rustle_domain::{AccountId, FolderId};
 
 /// Shared between the moves and deletes ([`crate::SessionPool`]) and the syncs
 /// ([`crate::SyncOptions`]) of one engine.
@@ -29,6 +33,8 @@ struct Inner {
     /// Syncs going on: the folder each one looks at, and the mail it must leave out.
     watches: HashMap<u64, (FolderId, HashSet<u32>)>,
     next_watch: u64,
+    /// Per account: how many folder edits started or ended so far, and how many go on now.
+    folder_edits: HashMap<AccountId, (u64, usize)>,
 }
 
 impl Leaving {
@@ -52,6 +58,31 @@ impl Leaving {
         LeavingGuard { leaving: self.clone(), folder, uids: uids.to_vec() }
     }
 
+    /// A folder of `account` is being made, renamed or deleted, from before the server is
+    /// asked until the store is updated: hold the returned guard for that whole time.
+    pub fn folder_edit(self: &Arc<Self>, account: AccountId) -> FolderEditGuard {
+        let mut inner = self.lock();
+        let edits = inner.folder_edits.entry(account).or_default();
+        edits.0 += 1;
+        edits.1 += 1;
+        FolderEditGuard { leaving: self.clone(), account }
+    }
+
+    /// Where the folder edits of `account` stand: take it before asking the server for its folders.
+    pub fn folder_edits_seen(&self, account: AccountId) -> u64 {
+        self.lock().folder_edits.get(&account).map_or(0, |e| e.0)
+    }
+
+    /// Runs `apply` (writing the server's folder list to the store) only when no folder
+    /// edit of `account` started since `seen` or goes on now. None can start while it runs.
+    pub fn apply_folder_list<R>(&self, account: AccountId, seen: u64, apply: impl FnOnce() -> R) -> Option<R> {
+        let inner = self.lock();
+        let calm = inner.folder_edits.get(&account).is_none_or(|e| e.0 == seen && e.1 == 0);
+        let out = calm.then(apply);
+        drop(inner);
+        out
+    }
+
     /// Start watching `folder` for a sync: call before asking the server for its mail.
     pub fn watch(self: &Arc<Self>, folder: FolderId) -> LeavingWatch {
         let mut inner = self.lock();
@@ -69,6 +100,23 @@ pub struct LeavingGuard {
     leaving: Arc<Leaving>,
     folder: FolderId,
     uids: Vec<u32>,
+}
+
+/// Keeps a folder edit marked; dropping it ends the mark, however the edit ended.
+#[must_use]
+pub struct FolderEditGuard {
+    leaving: Arc<Leaving>,
+    account: AccountId,
+}
+
+impl Drop for FolderEditGuard {
+    fn drop(&mut self) {
+        let mut inner = self.leaving.lock();
+        if let Some(edits) = inner.folder_edits.get_mut(&self.account) {
+            edits.0 += 1;
+            edits.1 = edits.1.saturating_sub(1);
+        }
+    }
 }
 
 impl Drop for LeavingGuard {
@@ -138,5 +186,21 @@ mod tests {
         assert_eq!(leaving.watch(inbox).left_out(), HashSet::from([7]));
         drop(second);
         assert!(leaving.watch(inbox).left_out().is_empty());
+    }
+
+    /// Audit H11: a sync listed the folders, a rename went through meanwhile, and the sync
+    /// then took the renamed folder out of the store with everything that hung on it.
+    #[test]
+    fn a_folder_list_from_before_or_during_a_folder_edit_is_not_applied() {
+        let leaving = Arc::new(Leaving::default());
+        let (me, other) = (AccountId(1), AccountId(2));
+        let seen = leaving.folder_edits_seen(me);
+        let edit = leaving.folder_edit(me);
+        assert_eq!(leaving.apply_folder_list(me, seen, || ()), None, "an edit goes on");
+        assert_eq!(leaving.apply_folder_list(other, leaving.folder_edits_seen(other), || 1), Some(1));
+        drop(edit);
+        assert_eq!(leaving.apply_folder_list(me, seen, || ()), None, "the list is older than the edit");
+        let fresh = leaving.folder_edits_seen(me);
+        assert_eq!(leaving.apply_folder_list(me, fresh, || 2), Some(2), "a list asked for after it is fine");
     }
 }

@@ -100,6 +100,7 @@ impl SessionPool {
         parent: Option<FolderId>,
         name: &str,
     ) -> Result<FolderEdit, EngineError> {
+        let _edit = self.leaving.folder_edit(account);
         let folders = self.store.list_folders(account)?;
         let parent = match parent {
             Some(id) => Some(
@@ -142,6 +143,7 @@ impl SessionPool {
     /// Give a folder another name. It stays where it is, and its mail and subfolders stay with it.
     pub async fn rename_folder(&self, folder: FolderId, name: &str) -> Result<(AccountId, FolderEdit), EngineError> {
         let f = self.store.folder(folder)?;
+        let _edit = self.leaving.folder_edit(f.account_id);
         if f.role.is_some() {
             return Err(EngineError::Invalid(
                 "The mail account uses this folder itself, so it cannot be renamed.".into(),
@@ -204,6 +206,7 @@ impl SessionPool {
         folder: FolderId,
     ) -> Result<(AccountId, FolderEdit, Option<FolderId>), EngineError> {
         let f = self.store.folder(folder)?;
+        let _edit = self.leaving.folder_edit(f.account_id);
         if f.role.is_some() {
             return Err(EngineError::Invalid(
                 "The mail account uses this folder itself, so it cannot be deleted.".into(),

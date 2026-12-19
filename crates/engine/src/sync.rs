@@ -366,17 +366,23 @@ async fn sync_folders(
     opts: &SyncOptions,
 ) -> Result<(SyncReport, bool), EngineError> {
     let mut report = SyncReport::default();
+    let seen = opts.leaving.folder_edits_seen(account.id);
     let remote = session.list_folders().await?;
 
-    let mut keep = Vec::new();
-    for rf in &remote {
-        store.upsert_folder(account.id, &rf.path, rf.delimiter.as_deref(), rf.role)?;
-        store.set_folder_selectable(account.id, &rf.path, rf.selectable)?;
-        keep.push(rf.path.as_str());
-    }
-    let gone = store.remove_folders_except(account.id, &keep)?;
-    if gone > 0 {
-        info!(gone, "removed folders deleted on server");
+    let applied = opts.leaving.apply_folder_list(account.id, seen, || -> Result<usize, EngineError> {
+        let mut keep = Vec::new();
+        for rf in &remote {
+            store.upsert_folder(account.id, &rf.path, rf.delimiter.as_deref(), rf.role)?;
+            store.set_folder_selectable(account.id, &rf.path, rf.selectable)?;
+            keep.push(rf.path.as_str());
+        }
+        Ok(store.remove_folders_except(account.id, &keep)?)
+    });
+    match applied.transpose()? {
+        Some(gone) if gone > 0 => info!(gone, "removed folders deleted on server"),
+        Some(_) => {}
+        // The next round lists them again.
+        None => info!("a folder was made, renamed or deleted here meanwhile; folder list kept as it is"),
     }
 
     let local_folders = store.list_folders(account.id)?;
