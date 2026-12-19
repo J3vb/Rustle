@@ -241,6 +241,23 @@ fn a_result_the_sender_wrote_or_a_dkim_pass_for_no_domain_does_not_clear_a_failu
         "<p>Hi</p>",
     );
     assert!(parse_body(&milters).scam.is_empty(), "{:?}", parse_body(&milters).scam);
+    // A failure in a later field of the server's still counts.
+    let later_fail = mail(
+        "Authentication-Results: mx.victim.example; dmarc=none\r\n\
+         Authentication-Results: mx.victim.example; dmarc=fail header.from=bank.example\r\n\
+         Received: from relay.example by mx.victim.example\r\n\
+         From: Bank <alerts@bank.example>",
+        "<p>Hi</p>",
+    );
+    assert_eq!(parse_body(&later_fail).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
+    // With no Received line at all, nothing shows which fields are the server's.
+    let no_received = mail(
+        "Authentication-Results: mx.victim.example; spf=fail smtp.mailfrom=bank.example\r\n\
+         Authentication-Results: mx.victim.example; dkim=pass header.d=bank.example\r\n\
+         From: Bank <alerts@bank.example>",
+        "<p>Hi</p>",
+    );
+    assert_eq!(parse_body(&no_received).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
 
     let no_domain = mail(
         "Authentication-Results: mx.example.org; spf=fail; dkim=pass\r\nFrom: Bank <alerts@bank.example>",

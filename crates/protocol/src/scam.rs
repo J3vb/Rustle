@@ -44,7 +44,10 @@ pub(crate) fn signs_with(
             // Fields above the first Received are all the receiving server's own. Fields
             // below one may hold a copy the sender wrote.
             let name = "Authentication-Results";
-            let all_ours = !crate::headers::fields_before_received(fields, name).is_empty();
+            let has_received = fields
+                .iter()
+                .any(|f| f.split_once(':').is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("Received")));
+            let all_ours = has_received && !crate::headers::fields_before_received(fields, name).is_empty();
             let auth_headers = crate::headers::fields_in_first_hop(fields, name);
             if auth_failed_any(&auth_headers, Some(&ascii_domain), all_ours) {
                 out.push(ScamSign::SenderNotVerified { domain: domain.clone() });
@@ -111,10 +114,9 @@ fn auth_failed_any(headers: &[String], from_domain: Option<&str>, all_ours: bool
             let result = rest.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
             let failed = result == "fail";
             match method.as_str() {
-                "dmarc" if failed && !trusted => dmarc = Some(result),
-                "dmarc" if trusted && dmarc.is_none() => dmarc = Some(result),
-                "spf" if failed && !trusted => spf = Some(result),
-                "spf" if trusted && spf.is_none() => spf = Some(result),
+                // A failure always counts; otherwise the first trusted answer stands.
+                "dmarc" if failed || (trusted && dmarc.is_none()) => dmarc = Some(result),
+                "spf" if failed || (trusted && spf.is_none()) => spf = Some(result),
                 "dkim" if trusted && result == "pass" => {
                     // A pass that does not say for which domain cannot vouch for the sender.
                     let aligned = match (from_domain, dkim_clause_domain(rest)) {
