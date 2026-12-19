@@ -73,7 +73,7 @@ impl Store {
         // Fallback only for rare DAV resources that bundle multiple distinct UIDs in one .ics file.
         let mut stmt = conn.prepare(
             "SELECT o.calendar_id, o.url, o.etag, o.ics FROM calendar_objects o JOIN calendars c ON c.id = o.calendar_id
-             WHERE c.account_id = ?1 AND c.source = 'dav' AND (o.uid = ?2 OR o.uid IS NULL) ORDER BY c.id, o.url",
+             WHERE c.account_id = ?1 AND c.source = 'dav' AND o.uid = ?2 ORDER BY c.id, o.url",
         )?;
         let rows = stmt.query_map(params![account.0, MULTI_UID_SENTINEL], |r| {
             Ok((CalendarId(r.get(0)?), r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
@@ -106,8 +106,13 @@ pub(crate) fn extract_ics_uid(ics: &str) -> String {
     found.unwrap_or_default()
 }
 
-/// Populate `calendar_objects.uid` once for existing rows after migration 33.
-pub(crate) fn backfill_calendar_uids(conn: &mut rusqlite::Connection) -> Result<()> {
+/// Populate `calendar_objects.uid` for existing rows, once: after migration 33 added the
+/// column and after 35 cleared the ones a reminder's UID had spoiled. `from` is the
+/// version the database had before it was opened.
+pub(crate) fn backfill_calendar_uids(conn: &mut rusqlite::Connection, from: u32) -> Result<()> {
+    if from >= 35 {
+        return Ok(());
+    }
     let missing: Vec<(i64, String)> = {
         let mut stmt = conn.prepare("SELECT id, ics FROM calendar_objects WHERE uid IS NULL")?;
         stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
@@ -117,7 +122,7 @@ pub(crate) fn backfill_calendar_uids(conn: &mut rusqlite::Connection) -> Result<
     }
     let tx = crate::write_tx(conn)?;
     {
-        let mut upd = tx.prepare("UPDATE calendar_objects SET uid = ?2 WHERE id = ?1")?;
+        let mut upd = tx.prepare("UPDATE calendar_objects SET uid = ?2 WHERE id = ?1 AND uid IS NULL")?;
         for (id, ics) in &missing {
             upd.execute(params![id, extract_ics_uid(ics)])?;
         }
@@ -129,6 +134,9 @@ pub(crate) fn backfill_calendar_uids(conn: &mut rusqlite::Connection) -> Result<
 /// Unfolded `UID` property values in `ics` (handling CRLF, LF, and bare CR line endings).
 fn ics_uids(ics: &str) -> Vec<String> {
     let normalized = ics.replace("\r\n", "\n").replace('\r', "\n");
+    // Components open around each line: a reminder (VALARM, RFC 9074) and the time zone
+    // parts can have a UID of their own, which is not the event's.
+    let mut open: Vec<String> = Vec::new();
     let mut lines: Vec<String> = Vec::new();
     for line in normalized.split('\n') {
         if let Some(cont) = line.strip_prefix([' ', '\t']) {
@@ -142,6 +150,18 @@ fn ics_uids(ics: &str) -> Vec<String> {
     lines
         .iter()
         .filter_map(|line| {
+            let upper = line.trim().to_ascii_uppercase();
+            if let Some(name) = upper.strip_prefix("BEGIN:") {
+                open.push(name.to_string());
+                return None;
+            }
+            if upper.starts_with("END:") {
+                open.pop();
+                return None;
+            }
+            if open.last().is_some_and(|c| matches!(c.as_str(), "VALARM" | "VTIMEZONE" | "STANDARD" | "DAYLIGHT")) {
+                return None;
+            }
             let mut in_quotes = false;
             let colon = line.bytes().enumerate().find_map(|(i, b)| match b {
                 b'"' => {
@@ -183,5 +203,41 @@ mod tests {
         store.upsert_calendar_object(cal, "https://dav.example/cal/1.ics", "\"e1\"", ics).unwrap();
         let found = store.event_by_uid(acc, uid).unwrap();
         assert!(found.is_some());
+    }
+
+    /// Audit M15: a reminder with a UID of its own made every such event look like a file
+    /// with several events, so each invitation lookup read all of them.
+    #[test]
+    fn a_reminders_uid_is_not_the_events() {
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:X\r\nBEGIN:STANDARD\r\nUID:tz\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n\
+BEGIN:VEVENT\r\nUID:meeting@example.com\r\nBEGIN:VALARM\r\nUID:alarm-1\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert_eq!(extract_ics_uid(ics), "meeting@example.com");
+        let two = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:b\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert_eq!(extract_ics_uid(two), MULTI_UID_SENTINEL);
+        let store = Store::open_in_memory().unwrap();
+        let acc = store.insert_account(&sample_config("me@example.com")).unwrap();
+        let cal = store.upsert_calendar(acc, "https://dav.example/cal/", "Cal", None).unwrap();
+        store.upsert_calendar_object(cal, "https://dav.example/cal/1.ics", "\"e1\"", ics).unwrap();
+        store.upsert_calendar_object(cal, "https://dav.example/cal/2.ics", "\"e2\"", two).unwrap();
+        assert!(store.event_by_uid(acc, "meeting@example.com").unwrap().is_some());
+        assert!(store.event_by_uid(acc, "b").unwrap().is_some(), "a file with two events is still read");
+        assert!(store.event_by_uid(acc, "alarm-1").unwrap().is_none());
+    }
+
+    /// Audit M15: the lookup for a missing invitation read every stored event, also those
+    /// with a known UID of their own.
+    #[test]
+    fn a_missed_lookup_uses_the_uid_index() {
+        let store = Store::open_in_memory().unwrap();
+        let conn = store.conn();
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT o.calendar_id FROM calendar_objects o JOIN calendars c ON c.id = o.calendar_id
+                 WHERE c.account_id = 1 AND c.source = 'dav' AND o.uid = char(0) ORDER BY c.id, o.url",
+            )
+            .unwrap();
+        let plan: Vec<String> =
+            stmt.query_map([], |r| r.get::<_, String>(3)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert!(plan.iter().any(|p| p.contains("calendar_objects_cal_uid")), "{plan:?}");
     }
 }

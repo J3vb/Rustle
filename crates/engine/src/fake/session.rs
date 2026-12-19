@@ -181,8 +181,11 @@ impl MailSession for FakeSession {
     async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), EngineError> {
         let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
         let mut st = self.state.lock().unwrap();
-        if st.fail_actions {
+        if st.fail_actions || st.stores_before_failing == Some(0) {
             return Err(st.failure("simulated store failure"));
+        }
+        if let Some(left) = st.stores_before_failing.as_mut() {
+            *left -= 1;
         }
         let f = st.folders.get_mut(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
         for uid in uids {
@@ -243,6 +246,10 @@ impl MailSession for FakeSession {
         self.wait_if_held().await;
         let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
         let mut st = self.state.lock().unwrap();
+        if let Some((subject, from)) = st.arrives_on_failed_move.take() {
+            super::insert_mail(&mut st, "INBOX", &subject, &from, 900, super::plain_mail(&subject, &from));
+            return Err(st.failure("simulated move failure"));
+        }
         if st.fail_actions {
             return Err(st.failure("simulated move failure"));
         }

@@ -333,8 +333,40 @@ fn link_signs(body: &MessageBody) -> Vec<ScamSign> {
         }
     }
     let mut out: Vec<ScamSign> = Vec::new();
-    for url in order {
-        let check = safelink::check(url, &links[url]);
+    add_checked(&mut out, order.into_iter().map(|url| (url, links[url].as_slice())));
+    out
+}
+
+/// Adds the signs of links that only the mail's own page has (a picture button with a
+/// `data:` picture, an image map `<area>`), which the text view leaves out. `links` is
+/// the page's link address → shown texts. Signs already in `signs` are not added twice.
+pub(crate) fn add_page_link_signs(signs: &mut Vec<ScamSign>, links: &std::collections::HashMap<String, Vec<String>>) {
+    let mut page: Vec<(&str, &[String])> = links.iter().map(|(url, texts)| (url.as_str(), texts.as_slice())).collect();
+    page.sort_unstable_by_key(|(url, _)| *url);
+    page.truncate(MAX_LINKS);
+    let (mut link, other): (Vec<ScamSign>, Vec<ScamSign>) = std::mem::take(signs).into_iter().partition(is_link_sign);
+    add_checked(&mut link, page.into_iter());
+    *signs = other;
+    signs.extend(link);
+}
+
+fn is_link_sign(sign: &ScamSign) -> bool {
+    matches!(
+        sign,
+        ScamSign::LinkMismatch { .. }
+            | ScamSign::HiddenSiteLink { .. }
+            | ScamSign::IpLink { .. }
+            | ScamSign::LookAlikeLink { .. }
+    )
+}
+
+/// Checks each link and adds its signs to `out`, each once, up to [`MAX_LINK_SIGNS`].
+fn add_checked<'a>(out: &mut Vec<ScamSign>, links: impl Iterator<Item = (&'a str, &'a [String])>) {
+    for (url, shown) in links {
+        if out.len() >= MAX_LINK_SIGNS {
+            break;
+        }
+        let check = safelink::check(url, shown);
         for concern in &check.concerns {
             let sign = match concern {
                 Concern::Mismatch { shown } => {
@@ -349,12 +381,8 @@ fn link_signs(body: &MessageBody) -> Vec<ScamSign> {
                 out.push(sign);
             }
         }
-        if out.len() >= MAX_LINK_SIGNS {
-            out.truncate(MAX_LINK_SIGNS);
-            break;
-        }
     }
-    out
+    out.truncate(MAX_LINK_SIGNS);
 }
 
 /// An address on the user's own network (a router, a NAS): mail from home servers links

@@ -183,3 +183,37 @@ fn a_draft_open_in_its_own_window_is_not_deleted_from_the_list(cx: &mut TestAppC
     });
     assert_eq!(stored_drafts(&view, cx).len(), 1, "still there");
 }
+
+/// Audit H17: an invitation answer sent while a message in its own window waited for the
+/// engine took that message's answer: its draft was thrown away and the window closed.
+#[gpui::test]
+fn an_invitation_answer_waits_while_a_message_is_being_sent(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_invites());
+    open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    let pop = center(cx, "compose-pop-out");
+    cx.simulate_click(pop, Modifiers::none());
+    cx.run_until_parked();
+    let mut windows = popped(&view, cx);
+    let (own, own_cx) = &mut windows[0];
+    own.update(own_cx, |c, cx| c.set_body_for_test("See you at 3.", cx));
+    rec.take();
+    own_cx.simulate_keystrokes("ctrl-enter");
+    assert!(matches!(&rec.take()[..], [Command::Send { .. }]));
+
+    let accept = center(cx, "invite-accept");
+    cx.simulate_click(accept, Modifiers::none());
+    assert!(rec.take().is_empty(), "the answer is not sent while the message waits");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.status, Status::Error("Another message is being sent. Try again in a moment.".into()))
+    });
+    // The engine's answer is the message's: its window closes, as it should.
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    rec.events.try_send(Event::SendQueued { account, id: rustle_domain::OutboxId(1) }).unwrap();
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.popped_windows()).is_empty());
+    // Now the answer goes.
+    cx.simulate_click(accept, Modifiers::none());
+    assert!(matches!(&rec.take()[..], [Command::Send { .. }, Command::WriteInviteAnswer { .. }]));
+}

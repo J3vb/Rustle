@@ -199,3 +199,26 @@ pub(super) fn quiet_engine(s: &Setup) -> rustle_engine::EngineHandle {
         watch: None,
     })
 }
+
+/// Audit M9: mail that came in while the rules' failed move was being put right went
+/// straight to a notice, past the rules.
+#[test]
+fn mail_found_while_the_rules_put_a_failed_move_right_goes_through_the_rules_too() {
+    let s = setup();
+    s.server.add_folder("News", None);
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    let news = s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == "News").unwrap().id;
+    rule(&s, RuleField::From, "shop.example", RuleAction::Move(news));
+    wait_until("the inbox is being watched", || s.server.idle_counts().1 == 1);
+
+    s.server.next_move_fails_as_mail_arrives("Second sale", "news@shop.example");
+    s.server.deliver("INBOX", "Big sale", "news@shop.example", 200);
+    // The Inbox look after the failed move finds both: the rules move both this time.
+    wait_until("both sales moved by the rule", || s.server.uids("News").len() == 2);
+    assert!(s.server.uids("INBOX").is_empty());
+    let events = events_until(&handle, |e| matches!(e, Event::FoldersRefreshed { .. }));
+    assert!(new_mail_subjects(&events).is_empty(), "no notice for mail the rules moved: {events:?}");
+    handle.shutdown();
+}

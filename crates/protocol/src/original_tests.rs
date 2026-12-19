@@ -337,3 +337,12 @@ fn mathml_links_are_taken_out_and_an_svg_link_is_checked_where_it_goes() {
     assert_eq!(links.get("https://evil.example/").map(Vec::as_slice), Some(&["www.bank.be".to_string()][..]));
     assert!(!links.contains_key("https://www.bank.be/"), "{links:?}");
 }
+
+#[test]
+fn icon_data_pictures_are_dropped_like_the_web_view_does() {
+    // The web view refuses icons, so the page must not keep them either (audit L3).
+    let (page, _) =
+        safe_page("<p><img src=\"data:image/x-icon;base64,AAAB\"><img src=\"data:image/gif;base64,R0lG\"></p>");
+    assert!(!page.contains("x-icon"), "{page}");
+    assert!(page.contains("src=\"data:image/gif;base64,R0lG\""), "{page}");
+}

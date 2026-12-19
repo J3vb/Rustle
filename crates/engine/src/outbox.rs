@@ -133,7 +133,14 @@ impl Engine {
         match sent {
             Ok(report) => {
                 info!(%account, outbox = id.0, "message left the outbox");
-                let _ = self.events.send(Event::MessageSent { account, saved_copy: report.saved_copy }).await;
+                let _ = self
+                    .events
+                    .send(Event::MessageSent {
+                        account,
+                        saved_copy: report.saved_copy,
+                        copy_failed: report.copy_failed,
+                    })
+                    .await;
                 if report.saved_copy {
                     let sent = self.folder_with_role(account, FolderRole::Sent);
                     self.clone().spawn_refresh(account, sent.into_iter().collect());

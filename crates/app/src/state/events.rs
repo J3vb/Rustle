@@ -203,8 +203,14 @@ impl MailState {
             Event::EventFailed { error, .. } => {
                 self.status = Status::Error(format!("Event not saved: {error}"));
             }
-            Event::MessageSent { saved_copy, .. } => {
-                self.status = Status::Ok(if *saved_copy { "Sent, copy saved in Sent".into() } else { "Sent".into() });
+            Event::MessageSent { saved_copy, copy_failed, .. } => {
+                self.status = if *copy_failed {
+                    Status::Error("Sent, but no copy could be saved in Sent".into())
+                } else if *saved_copy {
+                    Status::Ok("Sent, copy saved in Sent".into())
+                } else {
+                    Status::Ok("Sent".into())
+                };
             }
             Event::SendQueued { id, .. } => self.status = Status::Ok(self.queued_text(*id)),
             Event::OutboxChanged => {}

@@ -482,4 +482,41 @@ pub const MIGRATIONS: &[&str] = &[
         UPDATE id_floors SET last = OLD.id WHERE name = 'accounts' AND last < OLD.id;
     END;
     "#,
+    // 35: a snooze outlives its mail's row. A server that renumbers a folder (UIDVALIDITY),
+    // a move that fails after the mail left the list, or a move by another program takes
+    // the row away; when the same mail (by Message-ID) comes back in this account, it is
+    // snoozed again. Not in Trash or Junk: a deleted mail should not come back from there.
+    r#"
+    CREATE TABLE snoozed_kept (
+        account_id        INTEGER NOT NULL,
+        message_id_header TEXT NOT NULL,
+        until             INTEGER NOT NULL,
+        PRIMARY KEY (account_id, message_id_header)
+    ) WITHOUT ROWID;
+    CREATE TRIGGER messages_keep_snooze BEFORE DELETE ON messages
+    WHEN OLD.message_id_header IS NOT NULL BEGIN
+        INSERT INTO snoozed_kept (account_id, message_id_header, until)
+        SELECT f.account_id, OLD.message_id_header, s.until
+        FROM snoozed s JOIN folders f ON f.id = OLD.folder_id
+        WHERE s.message_id = OLD.id
+        ON CONFLICT (account_id, message_id_header) DO UPDATE SET until = excluded.until;
+    END;
+    CREATE TRIGGER messages_snooze_again AFTER INSERT ON messages
+    WHEN NEW.message_id_header IS NOT NULL AND EXISTS (SELECT 1 FROM snoozed_kept) BEGIN
+        INSERT INTO snoozed (message_id, until)
+        SELECT NEW.id, k.until
+        FROM snoozed_kept k JOIN folders f ON f.id = NEW.folder_id
+        WHERE k.account_id = f.account_id AND k.message_id_header = NEW.message_id_header
+            AND k.until > unixepoch() AND f.role IS NOT 'trash' AND f.role IS NOT 'junk'
+        ON CONFLICT (message_id) DO NOTHING;
+        DELETE FROM snoozed_kept
+        WHERE message_id_header = NEW.message_id_header
+            AND account_id = (SELECT account_id FROM folders WHERE id = NEW.folder_id);
+    END;
+    CREATE TRIGGER accounts_drop_kept_snoozes AFTER DELETE ON accounts BEGIN
+        DELETE FROM snoozed_kept WHERE account_id = OLD.id;
+    END;
+    -- Event UIDs are read again (by Store::open): a reminder's own UID no longer counts.
+    UPDATE calendar_objects SET uid = NULL WHERE uid = char(0);
+    "#,
 ];

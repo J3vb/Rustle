@@ -306,3 +306,33 @@ fn a_tab_in_the_scheme_or_a_dot_after_the_site_does_not_hide_a_link() {
         parse_body(&dot).scam
     );
 }
+
+#[test]
+fn links_only_the_page_shows_are_checked_too() {
+    // A picture button with a `data:` picture and an image map: the text view has neither.
+    let raw = mail(
+        &format!("{GOOD_AUTH}From: Bank <news@bank.example>"),
+        r##"<p>Hi</p><a href="http://203.0.113.7/pay"><img src="data:image/png;base64,AAAA"></a>
+<img usemap="#m" src="cid:x"><map name="m"><area href="https://evil.example/login" alt="www.bank.example"></map>"##,
+    );
+    let signs = crate::mime::open_mail(&raw, 0).body.scam;
+    assert!(signs.contains(&ScamSign::IpLink { site: "203.0.113.7".into() }), "{signs:?}");
+    assert!(
+        signs.contains(&ScamSign::LinkMismatch { shown: "www.bank.example".into(), site: "evil.example".into() }),
+        "{signs:?}"
+    );
+}
+
+#[test]
+fn page_links_do_not_repeat_signs_or_pass_the_limit() {
+    let many: String = (1..=9)
+        .map(|n| format!(r#"<a href="http://203.0.113.{n}/"><img src="data:image/png;base64,AA"></a>"#))
+        .collect();
+    let raw = mail(
+        &format!("{GOOD_AUTH}From: Bank <news@bank.example>"),
+        &format!(r#"<a href="http://203.0.113.1/">203.0.113.1</a>{many}"#),
+    );
+    let signs = crate::mime::open_mail(&raw, 0).body.scam;
+    assert_eq!(signs.len(), MAX_LINK_SIGNS, "{signs:?}");
+    assert_eq!(signs.iter().filter(|s| **s == ScamSign::IpLink { site: "203.0.113.1".into() }).count(), 1);
+}

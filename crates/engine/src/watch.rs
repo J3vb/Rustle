@@ -24,6 +24,9 @@ use crate::backend::MailBackend;
 use crate::runtime::Event;
 use crate::sync::{SyncOptions, sync_folder};
 
+/// How often the rules run again on mail found while their own refresh looked at the Inbox.
+const RULE_ROUNDS: usize = 3;
+
 #[derive(Debug, Clone)]
 pub struct WatchOptions {
     /// Without news, end the wait after this long and start a fresh one.
@@ -146,9 +149,19 @@ impl Watcher {
                 let _ = self.events.send(Event::FoldersRefreshed { account }).await;
             }
             let mut left_inbox = false;
-            if !report.new_mail.is_empty() {
-                let new = std::mem::take(&mut report.new_mail);
-                let (mut keep, done) = crate::rules::on_new_mail(&self.store, &self.rules, account, new).await;
+            // Mail found in the Inbox again while the rules' folders were looked at goes
+            // through the rules too (a few rounds at most; what is left after that only
+            // gets its notice).
+            let mut pending = std::mem::take(&mut report.new_mail);
+            let mut rounds = 0;
+            while !pending.is_empty() {
+                rounds += 1;
+                let new = std::mem::take(&mut pending);
+                let (keep, done) = if rounds <= RULE_ROUNDS {
+                    crate::rules::on_new_mail(&self.store, &self.rules, account, new).await
+                } else {
+                    (new, Default::default())
+                };
                 let mut fatal_err: Option<EngineError> = None;
                 // On the watch's own connection: no extra login. When rules refreshed another
                 // folder, loop back to re-sync the Inbox before IDLE so mail arriving in the
@@ -165,15 +178,12 @@ impl Watcher {
                         left_inbox = true;
                     }
                     match sync_folder(&self.store, session.as_mut(), *folder, &path, &self.sync_options).await {
-                        Ok(refreshed) => {
-                            if *folder == inbox.id && !refreshed.new_mail.is_empty() {
-                                for m in refreshed.new_mail {
-                                    if !keep.iter().any(|existing| existing.message == m.message) {
-                                        keep.push(m);
-                                    }
-                                }
-                            }
+                        Ok(refreshed) if *folder == inbox.id => {
+                            pending.extend(
+                                refreshed.new_mail.into_iter().filter(|m| !keep.iter().any(|k| k.message == m.message)),
+                            );
                         }
+                        Ok(_) => {}
                         Err(e) if e.is_auth() || e.connection_lost() => {
                             warn!(%folder, error = %e, "refresh after the mail rules lost the connection");
                             fatal_err = Some(e);

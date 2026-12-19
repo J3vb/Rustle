@@ -137,8 +137,8 @@ impl Store {
     fn init(mut conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "temp_store", "MEMORY")?; // Sorting never spills plain text to disk.
-        migrate(&mut conn)?;
-        invites::backfill_calendar_uids(&mut conn)?;
+        let from = migrate(&mut conn)?;
+        invites::backfill_calendar_uids(&mut conn, from)?;
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
     }
 
@@ -924,7 +924,8 @@ fn write_tx(conn: &mut Connection) -> rusqlite::Result<rusqlite::Transaction<'_>
     conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
 }
 
-fn migrate(conn: &mut Connection) -> Result<()> {
+/// Returns the version the database had before.
+fn migrate(conn: &mut Connection) -> Result<u32> {
     let current: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if current as usize > MIGRATIONS.len() {
         return Err(StoreError::Io(format!(
@@ -933,7 +934,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         )));
     }
     if current as usize == MIGRATIONS.len() {
-        return Ok(());
+        return Ok(current);
     }
     let tx = write_tx(conn)?;
     let current: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -950,7 +951,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         info!(version, "database migrated");
     }
     tx.commit()?;
-    Ok(())
+    Ok(current)
 }
 
 fn read_account_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Account>> {

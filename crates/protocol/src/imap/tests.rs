@@ -652,3 +652,94 @@ async fn utf8_is_never_enabled_once_a_folder_was_opened() {
     let _ = conn.examine("Café").await;
     assert_eq!(recorded(&seen, "ENABLE").await, 0, "{:?}", seen.lock().unwrap());
 }
+
+#[tokio::test]
+async fn capability_line_during_enable_does_not_count_as_enabled() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        write.write_all(b"* OK ready\r\n").await.unwrap();
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut parts = line.splitn(2, ' ');
+            let tag = parts.next().unwrap_or("");
+            let rest = parts.next().unwrap_or("");
+            seen_srv.lock().unwrap().push(rest.to_string());
+            let verb = rest.split(' ').next().unwrap_or_default().to_ascii_uppercase();
+            let reply = match verb.as_str() {
+                "LOGIN" => format!("{tag} OK logged in\r\n"),
+                "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 ENABLE UTF8=ACCEPT IDLE\r\n{tag} OK caps\r\n"),
+                // An unasked CAPABILITY list, but no `* ENABLED`: UTF-8 was not switched on.
+                "ENABLE" => format!("* CAPABILITY IMAP4rev1 ENABLE UTF8=ACCEPT\r\n{tag} OK ignored\r\n"),
+                "EXAMINE" => format!(
+                    "* 0 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n* OK [UIDNEXT 1] ok\r\n{tag} OK [READ-ONLY] examine\r\n"
+                ),
+                _ => format!("{tag} OK done\r\n"),
+            };
+            let _ = write.write_all(reply.as_bytes()).await;
+        }
+    });
+    let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
+    let creds = Credentials::Password("pw".into());
+    let mut conn =
+        ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5)).await.unwrap();
+    assert!(conn.can_idle().await.unwrap());
+    conn.examine("Caf&AOk-").await.unwrap();
+    let commands = seen.lock().unwrap().clone();
+    assert!(commands.iter().any(|c| c == "EXAMINE \"Caf&AOk-\""), "expected Modified UTF-7 on wire: {commands:?}");
+}
+
+/// Audit M9: new mail the server told of in the middle of a fetch was dropped, and the
+/// wait for news that followed did not hear of it again for up to nine minutes.
+#[tokio::test]
+async fn news_told_during_a_command_ends_the_next_wait_at_once() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        write.write_all(b"* OK ready\r\n").await.unwrap();
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut parts = line.splitn(2, ' ');
+            let tag = parts.next().unwrap_or("");
+            let rest = parts.next().unwrap_or("");
+            seen_srv.lock().unwrap().push(rest.to_string());
+            let verb = rest.split(' ').next().unwrap_or_default().to_ascii_uppercase();
+            let reply = match verb.as_str() {
+                "LOGIN" => format!("{tag} OK logged in\r\n"),
+                "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK caps\r\n"),
+                "EXAMINE" => format!(
+                    "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n* OK [UIDNEXT 2] ok\r\n{tag} OK [READ-ONLY] examine\r\n"
+                ),
+                "UID" => format!("* 2 EXISTS\r\n{tag} OK fetched\r\n"),
+                "IDLE" => "+ idling\r\n".to_string(),
+                _ => format!("{tag} OK done\r\n"),
+            };
+            let _ = write.write_all(reply.as_bytes()).await;
+        }
+    });
+    let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
+    let creds = Credentials::Password("pw".into());
+    let mut conn =
+        ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5)).await.unwrap();
+    conn.examine("INBOX").await.unwrap();
+    assert_eq!(conn.fetch_raw(1).await.unwrap(), None);
+    let waited = tokio::time::timeout(Duration::from_secs(5), conn.idle(Duration::from_secs(60))).await;
+    let (mut conn, end) = waited.expect("no wait").unwrap();
+    assert_eq!(end, IdleEnd::Changed);
+    assert!(!seen.lock().unwrap().iter().any(|c| c == "IDLE"), "no wait was started");
+    // Told once: a fresh look at the folder starts quiet again.
+    conn.examine("INBOX").await.unwrap();
+    assert!(!conn.news);
+}

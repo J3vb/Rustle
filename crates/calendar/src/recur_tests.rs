@@ -376,3 +376,44 @@ fn a_skipped_time_moves_by_the_real_jump() {
     assert_eq!(one("Australia/Lord_Howe", "20261004", "021500", lord_howe()), vec![at(2026, 10, 4, 2, 45)]);
     assert_eq!(one("Europe/Brussels", "20260329", "023000", BRUSSELS), vec![at(2026, 3, 29, 3, 30)]);
 }
+
+/// Audit H16: a "this and later" change that made an all-day series timed in a zone (or
+/// a timed one all-day) showed the later days in the old form: hours off, or 06:00 to 06:00.
+#[test]
+fn a_this_and_later_change_of_form_reaches_the_later_days() {
+    let timed =
+        cal("BEGIN:VEVENT\nUID:f1\nSUMMARY:Day\nDTSTART;VALUE=DATE:20261201\nRRULE:FREQ=DAILY;COUNT=4\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:f1\nRECURRENCE-ID;RANGE=THISANDFUTURE;VALUE=DATE:20261203\nSUMMARY:Call\n\
+DTSTART;TZID=America/New_York:20261203T090000\nDTEND;TZID=America/New_York:20261203T100000\nEND:VEVENT");
+    let got: Vec<(String, NaiveDateTime, bool)> = expand(&timed, month(2026, 12).0, month(2026, 12).1, &BRUSSELS)
+        .into_iter()
+        .map(|o| (o.summary, o.start, o.all_day))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("Day".into(), at(2026, 12, 1, 0, 0), true),
+            ("Day".into(), at(2026, 12, 2, 0, 0), true),
+            ("Call".into(), at(2026, 12, 3, 15, 0), false),
+            ("Call".into(), at(2026, 12, 4, 15, 0), false),
+        ]
+    );
+
+    let all_day = cal("BEGIN:VEVENT\nUID:f2\nSUMMARY:Call\nDTSTART;TZID=America/New_York:20261201T090000\n\
+DTEND;TZID=America/New_York:20261201T100000\nRRULE:FREQ=DAILY;COUNT=4\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:f2\nRECURRENCE-ID;RANGE=THISANDFUTURE;TZID=America/New_York:20261203T090000\nSUMMARY:Day\n\
+DTSTART;VALUE=DATE:20261203\nEND:VEVENT");
+    let got: Vec<(String, NaiveDateTime, NaiveDateTime, bool)> =
+        expand(&all_day, month(2026, 12).0, month(2026, 12).1, &BRUSSELS)
+            .into_iter()
+            .filter(|o| o.all_day)
+            .map(|o| (o.summary, o.start, o.end, o.all_day))
+            .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("Day".into(), at(2026, 12, 3, 0, 0), at(2026, 12, 4, 0, 0), true),
+            ("Day".into(), at(2026, 12, 4, 0, 0), at(2026, 12, 5, 0, 0), true),
+        ]
+    );
+}
