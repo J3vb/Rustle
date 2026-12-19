@@ -93,6 +93,11 @@ fn transfer_parts(
     count: Option<i64>,
     mut content: DraftContent,
 ) -> Result<DraftId> {
+    // Undo and Change create a new local draft. The editor may still own the
+    // old server copy, or its deletion may already be in progress. Closing the
+    // returned draft will assign its own token.
+    content.server_token = None;
+    content.server_account = None;
     content.attachments_from = None;
     content.saved_attachments.clear();
     content.files.clear();

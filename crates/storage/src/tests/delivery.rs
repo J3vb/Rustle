@@ -222,3 +222,28 @@ fn a_pending_move_hides_the_row_without_deleting_it() {
     assert_eq!(store.unread_messages(inbox).unwrap(), [id]);
     assert_eq!(store.count_messages(inbox).unwrap(), 1);
 }
+
+#[test]
+fn taking_a_queued_version_back_cannot_delete_the_edited_versions_server_copy() {
+    let (store, account, _) = setup();
+    let mut source = DraftContent {
+        body: "Queued".into(),
+        server_token: Some("original".into()),
+        server_account: Some(account),
+        ..Default::default()
+    };
+    let edited = store.save_draft(None, account, &source).unwrap();
+    let queued = store.outbox_add(account, &OutgoingDraft::default(), Some(&source)).unwrap();
+    source.body = "Later edits".into();
+    store.save_draft(Some(edited), account, &source).unwrap();
+    let job = store.queue_server_draft(account, "original", Some(b"Later edits")).unwrap().unwrap();
+
+    let taken = store.outbox_to_draft(queued, |item| item.source.clone().unwrap()).unwrap().unwrap();
+    let returned = store.get_draft(taken).unwrap().unwrap().content;
+    assert_eq!(returned.body, "Queued");
+    assert_eq!(returned.server_token, None);
+    assert_eq!(returned.server_account, None);
+    store.delete_draft(taken).unwrap();
+    assert_eq!(store.get_draft(edited).unwrap().unwrap().content, source);
+    assert_eq!(store.server_draft_jobs(account).unwrap(), [job]);
+}
