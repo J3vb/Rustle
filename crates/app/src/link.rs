@@ -1,16 +1,22 @@
 //! The view's connection to the engine. Tests swap the real engine for a
 //! recorder, because GPUI's test scheduler must not see work from other threads.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use async_channel::Receiver;
+use rustle_domain::MessageId;
 use rustle_engine::{Command, EngineHandle, Event};
 
 /// The engine, shared by the main window and its one-mail windows. Stopping takes it out
 /// for all of them at once, so no window is left holding it.
-type Shared = std::sync::Arc<std::sync::Mutex<Option<EngineHandle>>>;
+type Shared = Arc<Mutex<Option<EngineHandle>>>;
 
 pub struct EngineLink {
     handle: Option<Shared>,
     events: Receiver<Event>,
+    /// Each accepted FetchImages produces one ImagesReady, also across readers of the same mail.
+    downloads: Arc<Mutex<HashMap<MessageId, usize>>>,
     #[cfg(test)]
     sent: Option<std::sync::Arc<std::sync::Mutex<Vec<Command>>>>,
     /// Tests: the engine takes no command, as when it has stopped.
@@ -24,6 +30,7 @@ impl EngineLink {
         Self {
             handle: Some(std::sync::Arc::new(std::sync::Mutex::new(Some(handle)))),
             events,
+            downloads: Default::default(),
             #[cfg(test)]
             sent: None,
             #[cfg(test)]
@@ -48,7 +55,11 @@ impl EngineLink {
             }
             sent.lock().unwrap().push(cmd.clone());
         }
-        match &self.handle {
+        let batch = match &cmd {
+            Command::FetchImages { message, .. } => Some(*message),
+            _ => None,
+        };
+        let accepted = match &self.handle {
             Some(h) => match h.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 Some(engine) => engine.offer_with_attempt(cmd, attempt),
                 None => {
@@ -57,7 +68,27 @@ impl EngineLink {
                 }
             },
             None => true,
+        };
+        if let Some(message) = batch.filter(|_| accepted) {
+            let mut downloads = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
+            *downloads.entry(message).or_default() += 1;
         }
+        accepted
+    }
+
+    /// Called once in the main window, before the event is shared with the readers.
+    pub fn images_ready(&self, message: MessageId) {
+        let mut downloads = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = downloads.get_mut(&message) {
+            *count -= 1;
+            if *count == 0 {
+                downloads.remove(&message);
+            }
+        }
+    }
+
+    pub fn images_pending(&self, message: MessageId) -> bool {
+        self.downloads.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&message)
     }
 
     /// Stop the engine on its own thread: stopping waits for a message that is going out and
@@ -99,6 +130,7 @@ impl EngineLink {
         Self {
             handle: self.handle.clone(),
             events: never,
+            downloads: self.downloads.clone(),
             #[cfg(test)]
             sent: self.sent.clone(),
             #[cfg(test)]
@@ -143,7 +175,13 @@ impl EngineLink {
         let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         (
-            Self { handle: None, events: rx, sent: Some(sent.clone()), refuse: refuse.clone() },
+            Self {
+                handle: None,
+                events: rx,
+                downloads: Default::default(),
+                sent: Some(sent.clone()),
+                refuse: refuse.clone(),
+            },
             Recorder { events: tx, sent, refuse },
         )
     }
@@ -177,5 +215,22 @@ mod tests {
         assert!(stopped.is_closed(), "the channel says it stopped");
         assert!(STOPPING.lock().unwrap().is_empty());
         assert!(main.stop_in_background().is_none(), "stopping twice does nothing");
+    }
+
+    #[test]
+    fn all_windows_wait_for_the_same_accepted_picture_requests() {
+        let (main, recorder) = EngineLink::recording();
+        let reader = main.commands_only();
+        let message = rustle_domain::MessageId(13);
+        let batch = Command::FetchImages { message, urls: vec!["https://img.example/logo".into()] };
+        assert!(main.offer(batch.clone()));
+        assert!(reader.offer(batch.clone()));
+        recorder.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!reader.offer(batch));
+        main.images_ready(message);
+        assert!(reader.images_pending(message));
+        main.images_ready(message);
+        assert!(!main.images_pending(message));
+        assert!(!reader.images_pending(message));
     }
 }

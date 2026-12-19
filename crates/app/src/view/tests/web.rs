@@ -119,6 +119,13 @@ Content-Type: text/html; charset=utf-8\r\n\r\n\
 <p><a href=\"mailto:help@soup.example\">Mail us</a></p><script>alert(1)</script>\
 <img src=\"https://track.soup.example/open.gif\" width=\"1\" height=\"1\"></body></html>\r\n";
 
+const TINY_PNG: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I',
+    b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00,
+    0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+];
+
 const LOGO: &str = "https://img.soup.example/logo.png";
 /// A picture the mail's own styles show on a narrow screen only: the text view leaves it out.
 const SMALL: &str = "https://img.soup.example/small.png";
@@ -175,12 +182,6 @@ fn an_html_mail_is_shown_in_its_original_look(cx: &mut TestAppContext) {
         vec![Command::FetchImages { message: first, urls: vec![LOGO.into(), SMALL.into()] }],
         "all pictures of the page"
     );
-    const TINY_PNG: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', 0x00, 0x00,
-        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
-        0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D,
-        0xB4, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
-    ];
     view.read_with(cx, |v, _| v.state.store().save_web_image(LOGO, "image/png", TINY_PNG).unwrap());
     rec.events.try_send(Event::ImagesReady { message: first }).unwrap();
     cx.run_until_parked();
@@ -866,11 +867,59 @@ fn short_window_with_update_card_keeps_page_slot_usable(cx: &mut TestAppContext)
 fn print_waits_for_an_approved_download_before_making_its_snapshot(cx: &mut TestAppContext) {
     let (view, rec, cx, seen, first, _) = open_shop_mail(cx);
     click(cx, "show-pictures");
+    view.update(cx, |v, _| v.state.status = Status::Idle);
     click(cx, "print");
     assert_eq!(seen.borrow().asked, 1);
     view.read_with(cx, |v, _| assert_eq!(v.pending_print, Some(first)));
     rec.events.try_send(Event::ImagesReady { message: first }).unwrap();
     cx.run_until_parked();
     assert_eq!(seen.borrow().asked, 2);
-    view.read_with(cx, |v, _| assert_eq!(v.pending_print, None));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.pending_print, None);
+        assert_eq!(v.state.status, Status::Ok("Ready".into()));
+    });
+}
+
+#[gpui::test]
+fn print_waits_for_both_requests_when_switching_to_original(cx: &mut TestAppContext) {
+    let (view, rec, cx, seen, first, _) = open_shop_mail(cx);
+    click(cx, "look-clean");
+    click(cx, "show-pictures");
+    click(cx, "look-original");
+    assert_eq!(fetches(&rec).len(), 2);
+    view.update(cx, |v, _| v.state.status = Status::Ok("Synced".into()));
+    click(cx, "print");
+    rec.events.try_send(Event::ImagesReady { message: first }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 1, "the second request is still in flight");
+
+    view.read_with(cx, |v, _| v.state.store().save_web_image(LOGO, "image/png", TINY_PNG).unwrap());
+    rec.events.try_send(Event::ImagesReady { message: first }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 2);
+    assert_eq!(seen.borrow().loads.last().unwrap().1, vec![rustle_protocol::original::picture_address(LOGO)]);
+    view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Synced".into())));
+}
+
+#[gpui::test]
+fn printing_waits_for_a_scheduled_scan_retry(cx: &mut TestAppContext) {
+    use super::super::picture_check::Check;
+
+    let (view, rec, cx, seen, first, _) = open_shop_mail(cx);
+    click(cx, "show-pictures");
+    view.read_with(cx, |v, _| v.state.store().save_web_image(LOGO, "image/png", TINY_PNG).unwrap());
+    rec.events.try_send(Event::ImagesReady { message: first }).unwrap();
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        let data = v.state.pictures[LOGO].data.clone();
+        v.picture_answered((LOGO.into(), data, Some(Check::Refused(None))), cx);
+    });
+    cx.run_until_parked();
+    click(cx, "print");
+    assert_eq!(seen.borrow().asked, 1);
+    view.read_with(cx, |v, _| assert!(matches!(v.state.status, Status::Error(_))));
+    cx.executor().advance_clock(Duration::from_secs(11));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 2);
+    assert_eq!(seen.borrow().loads.last().unwrap().1, vec![rustle_protocol::original::picture_address(LOGO)]);
 }

@@ -285,9 +285,6 @@ impl MailState {
                 if matches!(&self.body, BodyView::Ready(id, _) if id == message) {
                     self.load_pictures(false);
                 }
-                if self.downloading_pictures == Some(*message) {
-                    self.downloading_pictures = None;
-                }
             }
             Event::RelocateFailed { error, .. } => {
                 self.status = Status::Error(format!("Could not move or delete: {error}"));

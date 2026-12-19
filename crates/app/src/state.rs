@@ -157,8 +157,6 @@ pub struct MailState {
     pub status: Status,
     /// Only the window requesting an unsubscribe may display its result.
     pub pending_unsubscribe: HashSet<MessageId>,
-    /// A remote picture request can still change this message's print preview.
-    pub downloading_pictures: Option<MessageId>,
     pub last_sync: Option<chrono::DateTime<chrono::Local>>,
     pub body: BodyView,
     /// The mail that reading took out of this window's unread results.
@@ -301,7 +299,6 @@ impl MailState {
             selected_message: None,
             status: Status::Idle,
             pending_unsubscribe: HashSet::new(),
-            downloading_pictures: None,
             last_sync: None,
             body: BodyView::Nothing,
             auto_read: None,

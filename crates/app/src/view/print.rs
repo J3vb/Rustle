@@ -17,7 +17,7 @@ use rustle_webpane::{HasWindowHandle, Page, RawWindowHandle, WebPane};
 use super::actions::{Act, Button};
 use super::{MailView, WebMaker, format_date_long, hint_button};
 use crate::icons::Icon;
-use crate::state::BodyView;
+use crate::state::{BodyView, Status};
 use crate::theme::Theme;
 
 /// The print window opens when the page had a moment to load.
@@ -35,8 +35,11 @@ impl MailView {
         if let BodyView::Ready(id, _) = &self.state.body {
             self.pending_print = Some(*id);
             self.sync_print(cx);
-            if self.pending_print.is_some() {
-                self.state.status = crate::state::Status::Ok(WAITING.into());
+            if self.pending_print.is_some()
+                && self.before_print.is_none()
+                && !matches!(self.state.status, Status::Error(_))
+            {
+                self.before_print = Some(std::mem::replace(&mut self.state.status, Status::Ok(WAITING.into())));
                 cx.notify();
             }
         }
@@ -47,17 +50,22 @@ impl MailView {
     pub(super) fn sync_print(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.pending_print else { return };
         let current = matches!(&self.state.body, BodyView::Ready(open, _) if *open == id)
-            && self.state.selected().is_some_and(|m| m.id == id)
+            && self.state.reading().is_some_and(|m| m.id == id)
             && !self.is_locked(cx);
         if current
-            && (self.state.downloading_pictures == Some(id)
-                || self.state.page_picture_names().iter().any(|src| self.picture_waiting(src)))
+            && (self.engine.images_pending(id)
+                || self.state.page_picture_names().iter().any(|src| self.print_picture_waiting(src)))
         {
             return;
         }
         self.pending_print = None;
-        if matches!(&self.state.status, crate::state::Status::Ok(text) if text == WAITING) {
-            self.state.status = crate::state::Status::Idle;
+        if let Some(previous) = self.before_print.take()
+            && matches!(&self.state.status, Status::Ok(text) if text == WAITING)
+        {
+            self.state.status = match previous {
+                Status::Idle => Status::Ok("Ready".into()),
+                other => other,
+            };
         }
         if current {
             self.print_mail(id, cx);
@@ -67,7 +75,7 @@ impl MailView {
     /// The page to print for the open mail `id`, and its window title.
     fn print_page(&self, id: MessageId) -> Option<(Page, SharedString)> {
         let BodyView::Ready(open, body) = &self.state.body else { return None };
-        let m = self.state.selected().filter(|m| m.id == id && *open == id)?;
+        let m = self.state.reading().filter(|m| m.id == id && *open == id)?;
         let address = |a: &rustle_domain::Address| match &a.name {
             Some(name) if !name.trim().is_empty() => format!("{} <{}>", name.trim(), a.email),
             _ => a.email.clone(),

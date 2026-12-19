@@ -460,6 +460,7 @@ pub struct MailView {
     text_windows: Vec<gpui::WindowHandle<mail_file::TextWindow>>,
     /// Waiting for an approved picture download or scan before taking the print snapshot.
     pending_print: Option<MessageId>,
+    before_print: Option<Status>,
     /// Open print preview windows, closed on quit or lock.
     print_windows: Vec<gpui::WindowHandle<print::PrintView>>,
     /// In a one-mail window: the main window, to tell it when the mail was deleted or moved here.
@@ -663,6 +664,7 @@ impl MailView {
             readers: Vec::new(),
             text_windows: Vec::new(),
             pending_print: None,
+            before_print: None,
             print_windows: Vec::new(),
             main: None,
             told_main: false,
@@ -688,6 +690,7 @@ impl MailView {
                     }
                     let Some(event) = view.current_event(event, cx) else { return };
                     match &event {
+                        rustle_engine::Event::ImagesReady { message } => view.engine.images_ready(*message),
                         rustle_engine::Event::Relocated { .. } => view.a_delete_ended(&[]),
                         rustle_engine::Event::RelocateFailed { messages, .. } => view.a_delete_ended(messages),
                         _ => {}
@@ -794,6 +797,7 @@ impl Render for MailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.away.away.locking {
             self.pending_print = None;
+            self.before_print = None;
             self.clear_web_for_lock();
             return div().size_full().bg(Theme::bg()).into_any_element();
         }

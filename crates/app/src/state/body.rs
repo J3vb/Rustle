@@ -54,7 +54,6 @@ impl MailState {
         self.body = BodyView::Nothing;
         self.auto_read = None;
         self.read_later = None;
-        self.downloading_pictures = None;
         self.pictures.clear();
         self.sent_pictures.clear();
         self.original = None;
@@ -370,7 +369,6 @@ impl MailState {
         if missing.is_empty() {
             Vec::new()
         } else {
-            self.downloading_pictures = Some(id);
             debug!(count = missing.len(), "asking for web pictures");
             vec![Command::FetchImages { message: id, urls: missing }]
         }

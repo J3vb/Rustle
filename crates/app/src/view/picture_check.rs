@@ -198,6 +198,11 @@ impl MailView {
         self.state.pictures.contains_key(src) && matches!(self.picture_check(src), None | Some(Check::Running))
     }
 
+    /// A print snapshot cannot be updated later when a pending retry succeeds.
+    pub(super) fn print_picture_waiting(&self, src: &str) -> bool {
+        self.picture_waiting(src) || self.picture_check(src) == Some(&Check::Refused(None))
+    }
+
     /// True when the picture now stored under `src` passed its check.
     pub(super) fn picture_allowed(&self, src: &str) -> bool {
         self.picture_check(src) == Some(&Check::Allowed)
