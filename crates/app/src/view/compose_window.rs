@@ -64,20 +64,37 @@ pub(super) struct Popped {
 }
 
 impl MailView {
+    /// A message handed to the engine has no answer yet (other than `except`, the one
+    /// asking). The answer does not say which message it is about, so every Send waits.
+    pub(super) fn a_send_is_waiting(&self, except: Option<&Entity<ComposeView>>, cx: &App) -> bool {
+        sending_now(cx)
+            || self
+                .compose
+                .as_deref()
+                .into_iter()
+                .chain(self.popped.iter().map(|p| &p.compose))
+                .any(|c| Some(c) != except && c.read(cx).busy)
+    }
+
+    /// For a Send that does not come from a compose screen (an invitation answer, an
+    /// unsubscribe mail): false, with a word to the user, while another one waits.
+    pub(super) fn may_send_now(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.a_send_is_waiting(None, cx) {
+            self.state.status = Status::Error("Another message is being sent. Try again in a moment.".into());
+            cx.notify();
+            return false;
+        }
+        set_sending(true, cx);
+        true
+    }
+
     /// What a message being written asks for, in the main window or in its own.
     pub(super) fn compose_event(&mut self, from: &Entity<ComposeView>, ev: &ComposeEvent, cx: &mut Context<Self>) {
         match ev {
             ComposeEvent::Send(cmd) => {
                 // One at a time: the engine's answer does not say which message it is about.
                 // Also across windows: a reply in a one-mail window counts too.
-                let other_busy = sending_now(cx)
-                    || self
-                        .compose
-                        .as_deref()
-                        .into_iter()
-                        .chain(self.popped.iter().map(|p| &p.compose))
-                        .any(|c| c != from && c.read(cx).busy);
-                if other_busy {
+                if self.a_send_is_waiting(Some(from), cx) {
                     from.update(cx, |c, cx| {
                         c.set_error("Another message is being sent. Press Send again in a moment.".into(), cx)
                     });

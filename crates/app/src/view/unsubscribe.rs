@@ -135,6 +135,9 @@ impl MailView {
                     body: parts.body,
                     ..Default::default()
                 };
+                if !self.may_send_now(cx) {
+                    return;
+                }
                 self.send_all(vec![Command::Send { account, draft, source: None }]);
                 self.state.status = Status::Ok("Unsubscribe mail is in the outbox.".into());
             }
