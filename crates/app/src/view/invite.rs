@@ -6,7 +6,7 @@ use std::cell::Cell;
 use gpui::prelude::*;
 use gpui::{Context, FontWeight, div, px};
 use rustle_calendar::{Answer, Method};
-use rustle_domain::{Account, MessageBody, MessageId, MessageSummary};
+use rustle_domain::{Account, Address, MessageBody, MessageId, MessageSummary};
 use rustle_engine::Command;
 
 use super::{MailView, Screen};
@@ -87,17 +87,30 @@ impl MailView {
         self.state.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder)).map(|t| &t.account)
     }
 
+    /// Use the same invited address for the remembered answer and the outgoing mail.
+    fn invited_alias(&self, account: &Account, invite: &InviteCard) -> rustle_storage::Result<Option<Address>> {
+        let invited =
+            |email: &str| invite.event.attendees.iter().any(|a| a.who.email.trim().eq_ignore_ascii_case(email.trim()));
+        if invited(&account.config.email) {
+            return Ok(None);
+        }
+        Ok(self.state.store().aliases(account.id)?.into_iter().find(|a| invited(&a.email)))
+    }
+
     /// The invitation in this mail, if it has one.
     fn read_invite(&self, id: MessageId, body: &MessageBody, cx: &gpui::App) -> Option<InviteShown> {
         let ics = body.invite.as_deref()?;
         let account = self.account_of_message(id);
         let me = account.map(|a| a.config.email.clone()).unwrap_or_default();
         let card = card(ics, &self.calendar.read(cx).state.zone(), &me)?;
-        let (account, store) = (account.map(|a| a.id), self.state.store());
-        let answered = account
-            .and_then(|a| store.invite_answer(a, &rustle_calendar::answer_key(&card.event)).ok().flatten())
-            .and_then(|a| Some((Answer::from_name(&a.answer)?, a.sequence)));
-        let in_calendar = account.is_some_and(|a| store.calendar_has_uid(a, &card.event.uid).unwrap_or(false));
+        let store = self.state.store();
+        let answered = account.and_then(|a| {
+            let alias = self.invited_alias(a, &card).ok()?;
+            let key = rustle_storage::InviteAnswer::key_for(&rustle_calendar::answer_key(&card.event), alias.as_ref());
+            let saved = store.invite_answer(a.id, &key).ok()??;
+            Some((Answer::from_name(&saved.answer)?, saved.sequence))
+        });
+        let in_calendar = account.is_some_and(|a| store.calendar_has_uid(a.id, &card.event.uid).unwrap_or(false));
         let other_sender = if card.can_answer { self.other_sender(id, &card) } else { None };
         Some(InviteShown { card, answered, in_calendar, other_sender })
     }
@@ -153,18 +166,12 @@ impl MailView {
     fn answer_invite(&mut self, id: MessageId, invite: &InviteCard, answer: Answer, cx: &mut Context<Self>) {
         let Some(account) = self.account_of_message(id).cloned() else { return };
         let config = &account.config;
-        let invited =
-            |email: &str| invite.event.attendees.iter().any(|a| a.who.email.trim().eq_ignore_ascii_case(email.trim()));
-        let alias = if invited(&config.email) {
-            None
-        } else {
-            match self.state.store().aliases(account.id) {
-                Ok(aliases) => aliases.into_iter().find(|a| invited(&a.email)),
-                Err(e) => {
-                    self.state.status = Status::Error(format!("Could not check the invited address: {e}"));
-                    cx.notify();
-                    return;
-                }
+        let alias = match self.invited_alias(&account, invite) {
+            Ok(alias) => alias,
+            Err(e) => {
+                self.state.status = Status::Error(format!("Could not check the invited address: {e}"));
+                cx.notify();
+                return;
             }
         };
         let email = alias.as_ref().map_or(config.email.as_str(), |a| a.email.as_str());

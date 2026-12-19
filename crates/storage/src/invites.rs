@@ -17,6 +17,17 @@ pub struct InviteAnswer {
     pub answered_at: i64,
 }
 
+impl InviteAnswer {
+    /// Keep the original meeting/occurrence key for the primary address. An alias
+    /// answers as a separate attendee, even on the same account and occurrence.
+    pub fn key_for(uid: &str, alias: Option<&rustle_domain::Address>) -> String {
+        match alias {
+            Some(a) => format!("{uid}\0ATTENDEE:{}", a.email.trim().to_ascii_lowercase()),
+            None => uid.to_string(),
+        }
+    }
+}
+
 impl Store {
     /// Remember the answer to the meeting with this UID. A newer answer replaces the old one.
     pub fn set_invite_answer(
@@ -130,6 +141,11 @@ pub(crate) fn backfill_calendar_uids(tx: &rusqlite::Transaction<'_>) -> Result<(
 
 /// Unfolded `UID` property values in `ics` (handling CRLF, LF, and bare CR line endings).
 fn ics_uids(ics: &str) -> Vec<String> {
+    ics_values(ics, "UID")
+}
+
+/// Unfold properties and skip quoted parameters, including colons in names.
+pub(crate) fn ics_values(ics: &str, property: &str) -> Vec<String> {
     let normalized = ics.replace("\r\n", "\n").replace('\r', "\n");
     // Components open around each line: a reminder (VALARM, RFC 9074) and the time zone
     // parts can have a UID of their own, which is not the event's.
@@ -170,7 +186,7 @@ fn ics_uids(ics: &str) -> Vec<String> {
             })?;
             let head = &line[..colon];
             let name = head.split(';').next().unwrap_or("").trim();
-            if name.eq_ignore_ascii_case("UID") {
+            if name.eq_ignore_ascii_case(property) {
                 let value = line[colon + 1..].trim();
                 (!value.is_empty()).then(|| value.to_string())
             } else {

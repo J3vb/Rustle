@@ -10,13 +10,20 @@ fn the_invited_alias_is_the_attendee_and_the_sender(cx: &mut TestAppContext) {
     let account = store.list_accounts().unwrap()[0].id;
     let alias = rustle_domain::Address { name: Some("Jo".into()), email: "jo@example.org".into() };
     store.set_aliases(account, std::slice::from_ref(&alias)).unwrap();
-    let (view, rec, cx) = open_with(cx, store);
+    store.set_invite_answer(account, MEETING, 1, "declined", 1).unwrap();
+    let (view, rec, cx) = open_with(cx, store.clone());
     open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
     rec.take();
     let accept = center(cx, "invite-accept");
     cx.simulate_click(accept, Modifiers::none());
     let commands = rec.take();
     let [Command::WriteInviteAnswer { draft, .. }] = commands.as_slice() else { panic!("no reply") };
+    assert!(cx.debug_bounds("invite-decline-chosen").is_none(), "primary address declined, alias has not");
+    let key = rustle_storage::InviteAnswer::key_for(MEETING, Some(&alias));
+    store.set_invite_answer(account, &key, 1, "accepted", 2).unwrap();
+    rec.events.try_send(Event::SendQueued { account, id: rustle_domain::OutboxId(1) }).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("invite-accept-chosen").is_some());
     assert_eq!(draft.from.as_ref(), Some(&alias));
     assert!(draft.calendar.as_ref().unwrap().ics.contains("mailto:jo@example.org"));
 }

@@ -787,6 +787,13 @@ pub async fn write_invite_answer(
     if me.contains(&organizer) {
         return Ok(AnswerWritten::Skipped);
     }
+    // Match the card's sender selection. A stored event may include both this
+    // guest and another address of the same account with a different answer.
+    let invited = |email: &String| inv.event.attendees.iter().any(|a| a.who.email.eq_ignore_ascii_case(email));
+    if let Some(selected) = me.iter().position(invited) {
+        me.swap(0, selected);
+        me.truncate(1);
+    }
     let uid = inv.event.uid.clone();
     if let Some((calendar, url, etag, ics)) = store.event_by_uid(account, &uid)? {
         // Another mail could reuse the id of a real meeting: only the same organizer's

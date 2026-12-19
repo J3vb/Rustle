@@ -169,6 +169,7 @@ impl Engine {
         let id = self.cfg.store.queue_invite_answer(account, &draft, &key, &choice)?.ok_or_else(|| {
             EngineError::Invalid("another reply is being sent or you already answered a newer invitation".into())
         })?;
+        let key = rustle_storage::InviteAnswer::key_for(&key, draft.from.as_ref());
         Ok((id, key, choice))
     }
 

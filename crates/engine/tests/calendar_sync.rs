@@ -652,6 +652,31 @@ async fn an_invitation_answer_changes_the_meeting_already_in_the_calendar() {
 }
 
 #[tokio::test]
+async fn an_alias_answer_leaves_the_primary_guest_line_alone() {
+    use rustle_calendar::Answer;
+    use rustle_engine::calendar::{AnswerWritten, write_invite_answer};
+    let s = setup();
+    let alias = rustle_domain::Address { name: None, email: "other@example.org".into() };
+    s.store.set_aliases(s.account.id, &[alias]).unwrap();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let file = "https://dav.example.org/cal/me/work/both.ics";
+    let request = invite("both").replace("mailto:me@example.org", "mailto:other@example.org");
+    let primary = "ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.org";
+    let stored = request.replace("METHOD:REQUEST\r\n", "");
+    let stored = stored.replace("BEGIN:VALARM", &format!("{primary}\r\nBEGIN:VALARM"));
+    s.server.put_event(WORK, file, &stored);
+    s.sync_at(1000).await.unwrap();
+    let done = write_invite_answer(&s.store, &s.server, s.creds.as_ref(), s.account.id, &request, Answer::Decline)
+        .await
+        .unwrap();
+    assert_eq!(done, AnswerWritten::Updated);
+    let updated = s.server.event_file(WORK, file).unwrap();
+    assert!(updated.contains(primary));
+    assert!(updated.contains("PARTSTAT=DECLINED:mailto:other@example.org"));
+}
+
+#[tokio::test]
 async fn an_accepted_invitation_that_is_not_in_the_calendar_is_added_without_its_alarms() {
     use rustle_calendar::Answer;
     use rustle_engine::calendar::{AnswerWritten, event_url, write_invite_answer};
