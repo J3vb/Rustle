@@ -68,6 +68,8 @@ Tags are kept on the mail server, so they are the same on every PC. On Gmail a t
 
 The bar above the mail list narrows the open folder, or **All inboxes**. **Unread**, **Flagged**, **Attachment** and **Contacts** (mail from people in your address book) can be combined. Type words in the box (Ctrl+Shift+K jumps there) to keep mail whose subject or sender has all of them. The filter stays when you open another folder; **Clear** takes it away. **Sort** puts the list in order of Date, From, Subject or Size; click the same one again to turn the order around. Rustle remembers the order. Conversations are grouped only in the normal view (newest first, no filter).
 
+As soon as you type in the quick filter, actions such as **Delete** and **Move** apply only to the selected rows you can see. Messages hidden inside a conversation stay in place, even while the list is refreshing.
+
 ## The search panel
 
 Click in the search box (or press Ctrl+E) and a panel opens under it while the box is empty. **Look in** picks where to search: **All accounts**, **This account** (the account of the open folder) or **This folder** (over All inboxes: every Inbox). The choice stays until you change it. **Add a filter** puts filter words in the box for you: **From…**, **To…** and **Subject…** wait for you to type the name or word, **Has file**, **Unread** and **Flagged** search right away, **Date** and **Tag** open a row to pick from. **Recent** lists the last 8 searches you used (by Enter, ↓, or opening a result): click one to run it again, × forgets it, **Clear** forgets all. Recent searches are kept in the encrypted store on this PC. Esc or a click elsewhere closes the panel; once you type, the results show instead.
@@ -125,6 +127,8 @@ When you press Send the message goes into the Outbox and the screen is free agai
 **Today's agenda**: under the folder list on the mail screen, **TODAY** lists today's events from the calendars you show (all-day ones first, finished ones dimmed, six at most and then "+N more"). A click opens that day in the calendar. Settings → Calendar → **Today's agenda** hides it.
 
 **Web calendars** (public holidays, a club's matches): click **+ Subscribe to a web calendar…** under the calendar list and paste the link (`https://…` or `webcal://…`, usually ending in `.ics`). Rustle downloads it once to check it is a calendar, then again every six hours. It is read-only: its events can be looked at but not changed, and new events never go there. Plain `http://` links are refused, because anyone on the way could change them. The **✕** next to a web calendar removes it. A web calendar is kept with a mail account; with more than one account the dialog asks which. No password is ever sent to a web calendar link.
+
+If a CalDAV server sends an appointment with a missing or unreadable start time, Rustle keeps the last good local copy of that calendar and tries again on the next sync. Other calendars can still update.
 
 **Calendars on another server than your mail** (for example iCloud): open the account (the gear next to its name), type the address in **Calendar address** and press **Save calendar address**. For iCloud that is `caldav.icloud.com`, with an app-specific password from appleid.apple.com as the account password. The address must use https, because your password goes there. Rustle looks for your calendars there at once. Empty the field and save to let Rustle find the server itself again. Gmail and Outlook calendars always come from Google and Microsoft, so those accounts have no such field.
 
