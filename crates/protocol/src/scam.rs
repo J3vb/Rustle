@@ -41,15 +41,14 @@ pub(crate) fn signs_with(
         let domain = domain_of(&from.email);
         if !domain.is_empty() {
             let ascii_domain = ascii_domain_of(&domain);
-            // A block of these fields at the very top, with a Received right under it, is
-            // all the receiving server's own. Below a Received, one may be a copy the sender wrote.
+            // Fields above the first Received are all the receiving server's own: every mail
+            // server stamps a Received (RFC 5321 §4.4) above what the sender wrote. Fields
+            // below one may hold a copy the sender wrote.
             let name = "Authentication-Results";
-            let keys: Vec<String> = fields
+            let has_received = fields
                 .iter()
-                .filter_map(|f| f.split_once(':').map(|(key, _)| key.trim().to_ascii_lowercase()))
-                .collect();
-            let block = keys.iter().take_while(|k| *k == "authentication-results").count();
-            let all_ours = block > 0 && keys.get(block).is_some_and(|k| k == "received");
+                .any(|f| f.split_once(':').is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("Received")));
+            let all_ours = has_received && !crate::headers::fields_before_received(fields, name).is_empty();
             let auth_headers = crate::headers::fields_in_first_hop(fields, name);
             if auth_failed_any(&auth_headers, Some(&ascii_domain), all_ours) {
                 out.push(ScamSign::SenderNotVerified { domain: domain.clone() });

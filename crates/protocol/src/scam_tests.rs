@@ -258,16 +258,17 @@ fn a_result_the_sender_wrote_or_a_dkim_pass_for_no_domain_does_not_clear_a_failu
         "<p>Hi</p>",
     );
     assert_eq!(parse_body(&no_received).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
-    // A Received further down (written by the sender) does not make the top block the server's.
-    let later_received = mail(
-        "Authentication-Results: mx.victim.example; spf=fail smtp.mailfrom=bank.example\r\n\
+    // Other fields the server adds between its results do not matter.
+    let interleaved = mail(
+        "Return-Path: <alerts@bank.example>\r\n\
+         Authentication-Results: mx.victim.example; spf=fail smtp.mailfrom=bank.example\r\n\
+         X-Spam-Status: No\r\n\
          Authentication-Results: mx.victim.example; dkim=pass header.d=bank.example\r\n\
-         Subject: Hi\r\n\
-         Received: from attacker-relay.example\r\n\
+         Received: from relay.example by mx.victim.example\r\n\
          From: Bank <alerts@bank.example>",
         "<p>Hi</p>",
     );
-    assert_eq!(parse_body(&later_received).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
+    assert!(parse_body(&interleaved).scam.is_empty(), "{:?}", parse_body(&interleaved).scam);
 
     let no_domain = mail(
         "Authentication-Results: mx.example.org; spf=fail; dkim=pass\r\nFrom: Bank <alerts@bank.example>",
