@@ -39,7 +39,7 @@ impl MailView {
                 | Command::DeleteFolder(folder)
                 | Command::ExpungeFolder(folder) = command.as_ref()
                 {
-                    this.state.note_folder_edit(*folder);
+                    this.state.note_folder_edit(folder.id);
                 }
                 this.engine.send(command.as_ref().clone());
             }

@@ -4,7 +4,7 @@ use gpui::prelude::*;
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, Window, actions, div, px,
 };
-use rustle_domain::{AccountId, FolderId};
+use rustle_domain::{AccountId, Folder, FolderId};
 use rustle_engine::Command;
 
 use crate::input::TextInput;
@@ -25,14 +25,13 @@ pub enum FolderAsk {
         account: AccountId,
         parent: Option<(FolderId, String)>,
     },
+    /// Hold the original mailbox even if a sync runs while the dialog is open.
     Rename {
-        folder: FolderId,
-        name: String,
+        folder: Folder,
     },
     /// `to_trash`: the account has a Trash folder for the mail in it.
     Delete {
-        folder: FolderId,
-        name: String,
+        folder: Folder,
         to_trash: bool,
     },
 }
@@ -55,9 +54,9 @@ impl EventEmitter<FolderDialogEvent> for FolderDialog {}
 impl FolderDialog {
     pub fn new(ask: FolderAsk, cx: &mut Context<Self>) -> Self {
         let name = cx.new(|cx| TextInput::new("Folder name", 1, cx));
-        if let FolderAsk::Rename { name: current, .. } = &ask {
+        if let FolderAsk::Rename { folder } = &ask {
             name.update(cx, |input, cx| {
-                input.set_text(current.clone(), cx);
+                input.set_text(folder.display_name(), cx);
                 input.select_everything(cx);
             });
         }
@@ -85,8 +84,8 @@ impl FolderDialog {
     fn confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
         let typed = self.name.read(cx).text().trim().to_string();
         let command = match &self.ask {
-            FolderAsk::Delete { folder, to_trash: true, .. } => Command::DeleteFolder(*folder),
-            FolderAsk::Delete { folder, to_trash: false, .. } => Command::ExpungeFolder(*folder),
+            FolderAsk::Delete { folder, to_trash: true } => Command::DeleteFolder(folder.clone()),
+            FolderAsk::Delete { folder, to_trash: false } => Command::ExpungeFolder(folder.clone()),
             _ if typed.is_empty() => {
                 self.problem = Some("Type a name for the folder.");
                 cx.notify();
@@ -95,7 +94,7 @@ impl FolderDialog {
             FolderAsk::New { account, parent } => {
                 Command::CreateFolder { account: *account, parent: parent.as_ref().map(|(id, _)| *id), name: typed }
             }
-            FolderAsk::Rename { folder, .. } => Command::RenameFolder { folder: *folder, name: typed },
+            FolderAsk::Rename { folder } => Command::RenameFolder { folder: folder.clone(), name: typed },
         };
         cx.emit(FolderDialogEvent::Do(Box::new(command)));
     }
@@ -114,15 +113,17 @@ impl Render for FolderDialog {
             FolderAsk::New { parent: None, .. } => {
                 ("New folder", "The new folder goes at the top.".to_string(), "Create")
             }
-            FolderAsk::Rename { name, .. } => ("Rename folder", format!("A new name for \"{name}\"."), "Rename"),
-            FolderAsk::Delete { name, to_trash: true, .. } => (
+            FolderAsk::Rename { folder } => {
+                ("Rename folder", format!("A new name for \"{}\".", folder.display_name()), "Rename")
+            }
+            FolderAsk::Delete { folder, to_trash: true } => (
                 "Delete folder",
-                format!("Delete the folder \"{name}\"? The mail in it goes to Trash."),
+                format!("Delete the folder \"{}\"? The mail in it goes to Trash.", folder.display_name()),
                 "Delete folder",
             ),
-            FolderAsk::Delete { name, to_trash: false, .. } => (
+            FolderAsk::Delete { folder, to_trash: false } => (
                 "Delete folder",
-                format!("Delete the folder \"{name}\"? The mail in it is deleted for good."),
+                format!("Delete the folder \"{}\"? The mail in it is deleted for good.", folder.display_name()),
                 "Delete folder",
             ),
         };

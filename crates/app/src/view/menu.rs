@@ -222,12 +222,12 @@ impl MailView {
             }
             MenuItem::RenameFolder(folder) => {
                 if let Some(f) = self.state.folder(folder) {
-                    self.ask_folder(FolderAsk::Rename { folder, name: f.display_name() }, cx);
+                    self.ask_folder(FolderAsk::Rename { folder: f.clone() }, cx);
                 }
             }
             MenuItem::DeleteFolder(folder) => {
                 if let Some(f) = self.state.folder(folder) {
-                    let ask = FolderAsk::Delete { folder, name: f.display_name(), to_trash: self.goes_to_trash(f) };
+                    let ask = FolderAsk::Delete { folder: f.clone(), to_trash: self.goes_to_trash(f) };
                     self.ask_folder(ask, cx);
                 }
             }

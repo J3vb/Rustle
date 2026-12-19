@@ -101,6 +101,8 @@ fn right_click_on_a_folder_makes_renames_and_deletes_folders(cx: &mut TestAppCon
     let folders = store.list_folders(acc).unwrap();
     let id = |path: &str| folders.iter().find(|f| f.path == path).unwrap().id;
     let (inbox, old) = (id("INBOX"), id("Archive/2026"));
+    store.set_uid_validity(old, 23).unwrap();
+    let shown = store.folder(old).unwrap();
     let (view, rec, cx) = open_with(cx, store);
     rec.take();
     let folder_items = ["menu-mark-all-read", "menu-new-folder", "menu-rename-folder", "menu-delete-folder"];
@@ -131,12 +133,12 @@ fn right_click_on_a_folder_makes_renames_and_deletes_folders(cx: &mut TestAppCon
     assert_eq!(typed, "2026");
     cx.simulate_input("Last year");
     pick(cx, "folder-dialog-ok");
-    assert_eq!(rec.take(), vec![Command::RenameFolder { folder: old, name: "Last year".into() }]);
+    assert_eq!(rec.take(), vec![Command::RenameFolder { folder: shown.clone(), name: "Last year".into() }]);
 
     // Delete asks first and says where the mail goes.
     right_click(cx, "folder-Archive/2026");
     pick(cx, "menu-delete-folder");
-    assert_eq!(asked(&view, cx), Some(FolderAsk::Delete { folder: old, name: "2026".into(), to_trash: true }));
+    assert_eq!(asked(&view, cx), Some(FolderAsk::Delete { folder: shown.clone(), to_trash: true }));
     pick(cx, "folder-dialog-cancel");
     assert!(rec.take().is_empty() && cx.debug_bounds("folder-dialog").is_none());
     right_click(cx, "folder-Archive/2026");
@@ -145,8 +147,13 @@ fn right_click_on_a_folder_makes_renames_and_deletes_folders(cx: &mut TestAppCon
     assert!(rec.take().is_empty() && cx.debug_bounds("folder-dialog").is_none(), "Esc cancels too");
     right_click(cx, "folder-Archive/2026");
     pick(cx, "menu-delete-folder");
+    // A sync replaced the mailbox while the question was on screen.
+    view.update(cx, |v, _| {
+        v.state.store().set_uid_validity(old, 24).unwrap();
+        v.state.reload();
+    });
     pick(cx, "folder-dialog-ok");
-    assert_eq!(rec.take(), vec![Command::DeleteFolder(old)]);
+    assert_eq!(rec.take(), vec![Command::DeleteFolder(shown)]);
 
     // What the engine answers shows in the sidebar and the status line.
     view.read_with(cx, |v, _| v.state.store().remove_folder(old).unwrap());

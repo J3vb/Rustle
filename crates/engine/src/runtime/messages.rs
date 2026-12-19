@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use rustle_domain::{
-    AccountConfig, AccountId, CalendarId, DraftContent, Flags, FolderId, MessageId, NewMail, OutboxId, OutgoingDraft,
-    Secret, ServerConfig,
+    AccountConfig, AccountId, CalendarId, DraftContent, Flags, Folder, FolderId, MessageId, NewMail, OutboxId,
+    OutgoingDraft, Secret, ServerConfig,
 };
 
 use crate::actions::{FlagChange, FolderEdit};
@@ -42,7 +42,8 @@ pub enum Command {
     /// Mark every unread message of the folder as read.
     MarkFolderRead(FolderId),
     /// Delete everything in a Trash or Junk folder for good.
-    EmptyFolder(FolderId),
+    /// Folder operations carry the mailbox as shown in the UI, including its UIDVALIDITY.
+    EmptyFolder(Folder),
     /// Make a new folder, inside `parent` or at the top of the account.
     CreateFolder {
         account: AccountId,
@@ -50,13 +51,13 @@ pub enum Command {
         name: String,
     },
     RenameFolder {
-        folder: FolderId,
+        folder: Folder,
         name: String,
     },
     /// Delete a folder after moving its contents to Trash.
-    DeleteFolder(FolderId),
+    DeleteFolder(Folder),
     /// The user explicitly confirmed deleting the folder and its contents for good.
-    ExpungeFolder(FolderId),
+    ExpungeFolder(Folder),
     /// Sign in, check the login, save the account, then sync it.
     AddAccount {
         config: AccountConfig,
@@ -156,13 +157,13 @@ impl Command {
             Command::SetFlags { message, change } => format!("SetFlags message={} {change:?}", message.0),
             Command::SetFlagsMany { messages, change } => format!("SetFlagsMany count={} {change:?}", messages.len()),
             Command::MarkFolderRead(f) => format!("MarkFolderRead folder={f}"),
-            Command::EmptyFolder(f) => format!("EmptyFolder folder={f}"),
+            Command::EmptyFolder(f) => format!("EmptyFolder folder={}", f.id),
             Command::CreateFolder { account, parent, .. } => {
                 format!("CreateFolder account={account} inside={}", parent.map_or("-".to_string(), |p| p.to_string()))
             }
-            Command::RenameFolder { folder, .. } => format!("RenameFolder folder={folder}"),
-            Command::DeleteFolder(f) => format!("DeleteFolder folder={f}"),
-            Command::ExpungeFolder(f) => format!("ExpungeFolder folder={f}"),
+            Command::RenameFolder { folder, .. } => format!("RenameFolder folder={}", folder.id),
+            Command::DeleteFolder(f) => format!("DeleteFolder folder={}", f.id),
+            Command::ExpungeFolder(f) => format!("ExpungeFolder folder={}", f.id),
             Command::AddAccount { .. } => "AddAccount".into(),
             Command::SignIn { account, servers, .. } => format!("SignIn {account} new_servers={}", servers.is_some()),
             Command::UseGoogle(a) => format!("UseGoogle {a}"),

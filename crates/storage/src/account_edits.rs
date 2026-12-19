@@ -55,6 +55,7 @@ impl Store {
         .map_err(StoreError::from)?;
         if changed {
             // UIDs, even with matching UIDVALIDITY, are meaningful only on their own server.
+            // Saved snoozes now belong to their folder and cascade with it.
             tx.execute("DELETE FROM folders WHERE account_id = ?1", [id.0]).map_err(StoreError::from)?;
         }
         save_password()?;

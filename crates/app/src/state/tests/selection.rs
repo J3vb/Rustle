@@ -244,13 +244,29 @@ fn emptying_trash_asks_first_and_is_only_for_trash_and_junk() {
     assert!(s.empty_folder().is_empty(), "the first click only asks");
     assert!(matches!(&s.status, Status::Error(m) if m.contains("everything in Trash for good")));
     assert_eq!(s.messages.len(), 2);
-    assert_eq!(s.empty_folder(), vec![Command::EmptyFolder(trash)]);
+    assert_eq!(s.empty_folder(), vec![Command::EmptyFolder(store.folder(trash).unwrap())]);
     assert!(s.messages.is_empty());
     assert!(!s.can_empty_folder());
 
     store.delete_uids(trash, &[1, 2]).unwrap();
     s.apply_event(&Event::FolderEmptied { account: s.accounts[0].account.id, count: 2 });
     assert_eq!(s.status, Status::Ok("Deleted 2 messages for good".into()));
+}
+
+#[test]
+fn replacing_trash_between_clicks_requires_a_new_confirmation() {
+    let (mut s, store, ..) = five();
+    let trash = s.accounts[0].folders.iter().find(|f| f.role == Some(FolderRole::Trash)).unwrap().id;
+    store.set_uid_validity(trash, 1).unwrap();
+    store.upsert_messages(trash, &[headers(1, 1)]).unwrap();
+    s.reload();
+    s.select_folder(trash);
+    assert!(s.empty_folder().is_empty());
+    let current = s.accounts[0].folders.iter_mut().find(|f| f.id == trash).unwrap();
+    current.uid_validity = Some(2);
+    let replacement = current.clone();
+    assert!(s.empty_folder().is_empty(), "the old warning cannot authorize a different Trash");
+    assert_eq!(s.empty_folder(), vec![Command::EmptyFolder(replacement)]);
 }
 
 #[test]

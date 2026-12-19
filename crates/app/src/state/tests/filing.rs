@@ -131,7 +131,7 @@ fn empty_needs_a_fresh_warning_after_refresh_or_status_change() {
     s.status = Status::Ok("Updated".into());
     assert!(s.empty_folder().is_empty());
     assert_eq!(s.messages.len(), 2);
-    assert_eq!(s.empty_folder(), [Command::EmptyFolder(junk)]);
+    assert_eq!(s.empty_folder(), [Command::EmptyFolder(store.folder(junk).unwrap())]);
 }
 
 #[test]

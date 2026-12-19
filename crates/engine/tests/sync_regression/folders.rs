@@ -224,14 +224,8 @@ async fn folders_that_must_stay_are_not_deleted() {
     assert!(s.server.uids("Trash").is_empty());
 }
 
-#[test]
-fn engine_makes_renames_and_deletes_folders_on_command() {
-    use rustle_engine::FolderEdit;
-    let s = setup();
-    s.server.add_folder("Trash", Some(FolderRole::Trash));
-    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-    rt.block_on(s.sync());
-    let handle = Engine::start(EngineConfig {
+fn folder_engine(s: &Setup) -> rustle_engine::EngineHandle {
+    Engine::start(EngineConfig {
         store: s.store.clone(),
         backend: Arc::new(s.server.clone()),
         credentials: s.creds.clone(),
@@ -242,7 +236,17 @@ fn engine_makes_renames_and_deletes_folders_on_command() {
         updates: None,
         outbox: Default::default(),
         watch: None,
-    });
+    })
+}
+
+#[test]
+fn engine_makes_renames_and_deletes_folders_on_command() {
+    use rustle_engine::FolderEdit;
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(s.sync());
+    let handle = folder_engine(&s);
     let account = s.account.id;
 
     handle.send(Command::CreateFolder { account, parent: None, name: "Work".into() });
@@ -251,12 +255,12 @@ fn engine_makes_renames_and_deletes_folders_on_command() {
         next_events(&handle, 1),
         vec![Event::FolderEdited { account, edit: FolderEdit::Created { folder: work, name: "Work".into() } }]
     );
-    handle.send(Command::RenameFolder { folder: work, name: "Clients".into() });
+    handle.send(Command::RenameFolder { folder: s.store.folder(work).unwrap(), name: "Clients".into() });
     assert_eq!(
         next_events(&handle, 1),
         vec![Event::FolderEdited { account, edit: FolderEdit::Renamed { folder: work, name: "Clients".into() } }]
     );
-    handle.send(Command::RenameFolder { folder: s.inbox().id, name: "Mail".into() });
+    handle.send(Command::RenameFolder { folder: s.inbox(), name: "Mail".into() });
     let events = next_events(&handle, 1);
     let inbox = s.inbox().id;
     assert!(
@@ -266,7 +270,7 @@ fn engine_makes_renames_and_deletes_folders_on_command() {
 
     // Deleting a folder with mail: the mail shows up in Trash without a manual sync.
     s.server.deliver("Clients", "Offer", "a@example.com", 100);
-    handle.send(Command::DeleteFolder(work));
+    handle.send(Command::DeleteFolder(s.store.folder(work).unwrap()));
     let events = events_until(&handle, |e| matches!(e, Event::FoldersRefreshed { .. }));
     let deleted = FolderEdit::Deleted { name: "Clients".into(), messages: 1, to_trash: true };
     assert!(events.contains(&Event::FolderEdited { account, edit: deleted }), "{events:?}");
@@ -302,6 +306,68 @@ async fn replacement_folders_are_never_emptied_renamed_or_deleted() {
     assert!(pool.rename_folder(work, "New").await.is_err());
     assert!(pool.delete_folder(work).await.is_err());
     assert_eq!(s.server.uids("Trash"), [1]);
+    assert_eq!(s.server.uids("Work"), [1]);
+}
+
+#[test]
+fn a_sync_during_confirmation_cannot_retarget_folder_commands() {
+    let s = setup();
+    s.server.add_folder("Junk", Some(FolderRole::Junk));
+    s.server.add_folder("Work", None);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(s.sync());
+    let work = s.store.folder(folder_id(&s, "Work")).unwrap();
+    let junk = s.store.folder(folder_id(&s, "Junk")).unwrap();
+    for path in ["Junk", "Work"] {
+        s.server.reset_uid_validity(path);
+        s.server.deliver(path, "keep", "x@example.com", 1);
+    }
+    rt.block_on(s.sync());
+    assert_ne!(s.store.folder(work.id).unwrap().uid_validity, work.uid_validity);
+    assert_ne!(s.store.folder(junk.id).unwrap().uid_validity, junk.uid_validity);
+
+    let handle = folder_engine(&s);
+    handle.send(Command::RenameFolder { folder: work.clone(), name: "Other".into() });
+    assert!(matches!(next_events(&handle, 1)[0], Event::FolderEditFailed { .. }));
+    handle.send(Command::ExpungeFolder(work));
+    events_until(&handle, |e| matches!(e, Event::FolderEditFailed { .. }));
+    handle.send(Command::EmptyFolder(junk));
+    events_until(&handle, |e| matches!(e, Event::RelocateFailed { .. }));
+    handle.shutdown();
+    assert_eq!(s.server.uids("Work"), [1]);
+    assert_eq!(s.server.uids("Junk"), [1]);
+}
+
+#[tokio::test]
+async fn changed_mailboxes_keep_their_mail_after_the_uid_search() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Work", None);
+    for path in ["Work", "Trash"] {
+        s.server.deliver(path, "keep", "x@example.com", 1);
+    }
+    s.sync().await;
+    let pool = s.pool();
+    let server = s.server.clone();
+    s.server.after_next_uid_list(move || server.reset_uid_validity("Work"));
+    assert!(pool.delete_folder(folder_id(&s, "Work")).await.is_err());
+    let server = s.server.clone();
+    s.server.after_next_uid_list(move || server.reset_uid_validity("Trash"));
+    assert!(pool.empty_folder(folder_id(&s, "Trash")).await.is_err());
+    assert_eq!(s.server.uids("Work"), [1]);
+    assert_eq!(s.server.uids("Trash"), [1]);
+}
+
+#[tokio::test]
+async fn replacing_a_folder_after_its_uid_list_does_not_authorize_permanent_deletion() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    s.server.deliver("Work", "old", "x@example.com", 1);
+    s.sync().await;
+    let server = s.server.clone();
+    // Keep the exact same UID set. Only UIDVALIDITY reveals the replacement.
+    s.server.after_next_uid_list(move || server.reset_uid_validity("Work"));
+    assert!(s.pool().delete_folder_confirmed(folder_id(&s, "Work"), true).await.is_err());
     assert_eq!(s.server.uids("Work"), [1]);
 }
 

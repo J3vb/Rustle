@@ -570,11 +570,12 @@ impl Engine {
                         let _ = me.events.send(Event::FlagsChanged { changed: report.changed, error }).await;
                     });
                 }
-                Command::EmptyFolder(folder) => {
+                Command::EmptyFolder(shown) => {
+                    let folder = shown.id;
                     let account = self.cfg.store.folder(folder).map(|f| f.account_id).ok();
                     let me = self.clone();
                     busy.spawn(async move {
-                        match me.pool.empty_folder(folder).await {
+                        match me.pool.empty_folder_as_shown(shown).await {
                             Ok((account, count)) => {
                                 let _ = me.events.send(Event::FolderEmptied { account, count }).await;
                             }
@@ -599,18 +600,20 @@ impl Engine {
                         me.after_folder_edit(None, result.map(|edit| (account, edit, None))).await;
                     });
                 }
-                Command::RenameFolder { folder, name } => {
+                Command::RenameFolder { folder: shown, name } => {
+                    let folder = shown.id;
                     let me = self.clone();
                     busy.spawn(async move {
-                        let result = me.pool.rename_folder(folder, &name).await;
+                        let result = me.pool.rename_folder_as_shown(shown, &name).await;
                         me.after_folder_edit(Some(folder), result.map(|(account, edit)| (account, edit, None))).await;
                     });
                 }
-                Command::DeleteFolder(folder) | Command::ExpungeFolder(folder) => {
+                Command::DeleteFolder(shown) | Command::ExpungeFolder(shown) => {
+                    let folder = shown.id;
                     let me = self.clone();
                     busy.spawn(async move {
                         let account = me.cfg.store.folder(folder).ok().map(|f| f.account_id);
-                        let result = me.pool.delete_folder_confirmed(folder, permanent).await;
+                        let result = me.pool.delete_folder_as_shown(shown, permanent).await;
                         if result.is_err()
                             && let Some(account) = account
                         {

@@ -46,11 +46,12 @@ impl MailState {
         if !self.can_empty_folder() {
             return Vec::new();
         }
-        let Some((folder, name)) = self.open_folder().map(|f| (f.id, f.display_name())) else { return Vec::new() };
+        let Some(shown) = self.open_folder().cloned() else { return Vec::new() };
+        let (folder, name) = (shown.id, shown.display_name());
         let warning =
             Status::Error(format!("This deletes everything in {name} for good. Click Empty again to confirm."));
-        if self.confirm_empty.as_ref().map(|(id, _)| *id) != Some(folder) || self.status != warning {
-            self.confirm_empty = Some((folder, warning.clone()));
+        if self.confirm_empty.as_ref().map(|(f, _)| f) != Some(&shown) || self.status != warning {
+            self.confirm_empty = Some((shown, warning.clone()));
             self.status = warning;
             return Vec::new();
         }
@@ -67,7 +68,7 @@ impl MailState {
             f.total = 0;
         }
         info!(%folder, "empty folder requested");
-        vec![Command::EmptyFolder(folder)]
+        vec![Command::EmptyFolder(shown)]
     }
 
     /// Move messages to another folder. Messages already in that folder are skipped.

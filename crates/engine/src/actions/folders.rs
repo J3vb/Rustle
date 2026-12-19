@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use rustle_domain::{AccountId, FolderId, FolderRole, folder_label};
+use rustle_domain::{AccountId, Folder, FolderId, FolderRole, folder_label};
 use tracing::{Instrument, info, info_span};
 
 use super::{SessionPool, UIDS_PER_COMMAND};
@@ -75,6 +75,8 @@ fn check_source(store: &rustle_storage::Store, expected: &rustle_domain::Folder)
         || current.path != expected.path
         || current.uid_validity != expected.uid_validity
         || current.role != expected.role
+        || current.delimiter != expected.delimiter
+        || !expected.selectable
         || !current.selectable
     {
         return Err(EngineError::Invalid("The folder changed while waiting. Sync and try again.".into()));
@@ -86,7 +88,12 @@ impl SessionPool {
     /// Delete everything in Trash or Junk for good, also mail that was never
     /// downloaded. Returns the account and how many messages the server held.
     pub async fn empty_folder(&self, folder: FolderId) -> Result<(AccountId, usize), EngineError> {
-        let f = self.store.folder(folder)?;
+        self.empty_folder_as_shown(self.store.folder(folder)?).await
+    }
+
+    pub(crate) async fn empty_folder_as_shown(&self, f: Folder) -> Result<(AccountId, usize), EngineError> {
+        check_source(&self.store, &f)?;
+        let folder = f.id;
         if !matches!(f.role, Some(FolderRole::Trash | FolderRole::Junk)) {
             return Err(EngineError::Invalid("Only Trash and Junk can be emptied.".into()));
         }
@@ -102,6 +109,8 @@ impl SessionPool {
                         check_source(&store, &source)?;
                         same_mailbox(source.uid_validity, s.select(&source.path).await?.uid_validity)?;
                         let uids = s.all_uids().await?;
+                        check_source(&store, &source)?;
+                        same_mailbox(source.uid_validity, s.select(&source.path).await?.uid_validity)?;
                         for chunk in uids.chunks(UIDS_PER_COMMAND) {
                             s.expunge_messages(chunk).await?;
                         }
@@ -172,7 +181,16 @@ impl SessionPool {
 
     /// Give a folder another name. It stays where it is, and its mail and subfolders stay with it.
     pub async fn rename_folder(&self, folder: FolderId, name: &str) -> Result<(AccountId, FolderEdit), EngineError> {
-        let f = self.store.folder(folder)?;
+        self.rename_folder_as_shown(self.store.folder(folder)?, name).await
+    }
+
+    pub(crate) async fn rename_folder_as_shown(
+        &self,
+        f: Folder,
+        name: &str,
+    ) -> Result<(AccountId, FolderEdit), EngineError> {
+        check_source(&self.store, &f)?;
+        let folder = f.id;
         let _edit = self.leaving.folder_edit(f.account_id);
         if f.role.is_some() {
             return Err(EngineError::Invalid(
@@ -247,7 +265,16 @@ impl SessionPool {
         folder: FolderId,
         permanent: bool,
     ) -> Result<(AccountId, FolderEdit, Option<FolderId>), EngineError> {
-        let f = self.store.folder(folder)?;
+        self.delete_folder_as_shown(self.store.folder(folder)?, permanent).await
+    }
+
+    pub(crate) async fn delete_folder_as_shown(
+        &self,
+        f: Folder,
+        permanent: bool,
+    ) -> Result<(AccountId, FolderEdit, Option<FolderId>), EngineError> {
+        check_source(&self.store, &f)?;
+        let folder = f.id;
         let _edit = self.leaving.folder_edit(f.account_id);
         if f.role.is_some() {
             return Err(EngineError::Invalid(
@@ -334,8 +361,7 @@ impl Removal {
         let path = &self.source.path;
         if self.asked.load(Ordering::SeqCst) {
             // The DELETE reply was lost. Never delete a replacement by the old name.
-            let target = if self.trash.is_some() { &self.temporary } else { path };
-            if !s.list_folders().await?.iter().any(|f| f.path == *target) {
+            if !s.list_folders().await?.iter().any(|f| f.path == self.temporary) {
                 return Ok(());
             }
             return Err(EngineError::Invalid("Could not confirm folder deletion. Sync and check the folder.".into()));
@@ -350,6 +376,9 @@ impl Removal {
         same_mailbox(self.source.uid_validity, s.select(path).await?.uid_validity)?;
         let uids = s.all_uids().await?;
         if let Some(trash) = &self.trash {
+            // The search can take a while. Check both ends again before moving any UID.
+            same_mailbox(trash.uid_validity, s.examine(&trash.path).await?.uid_validity)?;
+            same_mailbox(self.source.uid_validity, s.select(path).await?.uid_validity)?;
             for chunk in uids.chunks(UIDS_PER_COMMAND) {
                 self.moving.store(true, Ordering::SeqCst);
                 s.move_messages(chunk, &trash.path).await?;
@@ -359,29 +388,20 @@ impl Removal {
             if !s.all_uids().await?.is_empty() {
                 return Err(EngineError::Invalid("New mail arrived. The folder was kept.".into()));
             }
-            self.remove_empty(s).await
+            self.remove_checked(s, &[]).await
         } else {
             // Only reached after explicit confirmation of permanent deletion.
             self.count.store(uids.len(), Ordering::SeqCst);
-            s.examine(&self.inbox).await?;
-            self.asked.store(true, Ordering::SeqCst);
-            s.delete_folder(path).await
+            self.remove_checked(s, &uids).await
         }
     }
 
-    /// IMAP has no DELETE IF EMPTY. First take the old delivery address out of
-    /// service with RENAME. Never delete the original path after a move to Trash.
-    async fn remove_empty(&self, s: &mut dyn MailSession) -> Result<(), EngineError> {
+    /// IMAP has no conditional DELETE. Take the old name out of service and
+    /// recheck the mailbox and its contents before deleting the temporary path.
+    async fn remove_checked(&self, s: &mut dyn MailSession, expected: &[u32]) -> Result<(), EngineError> {
         s.examine(&self.inbox).await?;
         s.rename_folder(&self.source.path, &self.temporary).await?;
-        let status = s.examine(&self.temporary).await?;
-        s.examine(&self.inbox).await?;
-        let result = if status.exists > 0 || Some(status.uid_validity) != self.source.uid_validity {
-            Err(EngineError::Invalid("The folder changed or received new mail. Its contents were kept.".into()))
-        } else {
-            self.asked.store(true, Ordering::SeqCst);
-            s.delete_folder(&self.temporary).await
-        };
+        let result = self.delete_temporary(s, expected).await;
         if let Err(e) = &result
             && !e.connection_lost()
             && let Err(restore) = s.rename_folder(&self.temporary, &self.source.path).await
@@ -390,5 +410,18 @@ impl Removal {
             return Err(EngineError::Invalid("Sync to see the folder with its temporary Rustle name.".into()));
         }
         result
+    }
+
+    async fn delete_temporary(&self, s: &mut dyn MailSession, expected: &[u32]) -> Result<(), EngineError> {
+        let status = s.examine(&self.temporary).await?;
+        let unchanged = Some(status.uid_validity) == self.source.uid_validity
+            && status.exists as usize == expected.len()
+            && (expected.is_empty() || s.all_uids().await? == expected);
+        s.examine(&self.inbox).await?;
+        if !unchanged {
+            return Err(EngineError::Invalid("The folder changed or received new mail. Its contents were kept.".into()));
+        }
+        self.asked.store(true, Ordering::SeqCst);
+        s.delete_folder(&self.temporary).await
     }
 }

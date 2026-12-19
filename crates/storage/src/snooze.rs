@@ -228,6 +228,23 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_incoming_server_clears_snoozes_awaiting_a_refetch() {
+        let (store, inbox, ids) = store_with_three();
+        let account = store.folder(inbox).unwrap().account_id;
+        let mut cfg = store.get_account(account).unwrap().config;
+        store.set_uid_validity(inbox, 1).unwrap();
+        store.snooze(&[ids[0]], later()).unwrap();
+        store.set_uid_validity(inbox, 2).unwrap();
+        let kept = || store.conn().query_row("SELECT count(*) FROM snoozed_kept", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(kept(), 1);
+        cfg.imap.host = "other.example.com".into();
+        store.set_servers(account, &cfg.imap, &cfg.smtp).unwrap();
+        assert!(store.list_folders(account).unwrap().is_empty());
+        assert_eq!(kept(), 0);
+        assert_eq!(store.get_account(account).unwrap().config.imap, cfg.imap);
+    }
+
+    #[test]
     fn a_move_ends_a_snooze_in_either_sync_order() {
         for destination_first in [false, true] {
             let (store, inbox, ids) = store_with_three();
