@@ -6,14 +6,8 @@ use rustle_domain::{BodyLine, Span};
 fn is_invisible(c: char) -> bool {
     matches!(
         c,
-        '\u{034F}'
-            | '\u{00AD}'
-            | '\u{200B}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{FEFF}'
-            | '\u{180E}'
+        '\u{034F}' | '\u{00AD}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{2060}'
+            ..='\u{2064}' | '\u{FEFF}' | '\u{180E}'
     )
 }
 

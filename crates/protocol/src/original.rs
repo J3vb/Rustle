@@ -169,8 +169,8 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
             NodeData::Element { name, attrs, .. } => {
                 let in_svg = &*name.ns == "http://www.w3.org/2000/svg";
                 // Discard the whole hidden subtree before stripping sender styles.
-                let omit = plain
-                    && (str::eq_ignore_ascii_case(&name.local, "style") || is_element_hidden(&attrs.borrow()));
+                let omit =
+                    plain && (str::eq_ignore_ascii_case(&name.local, "style") || is_element_hidden(&attrs.borrow()));
                 !is_banned(&name.local, in_svg) && !omit
             }
             // Comments can hide markup for other mail programs; a doctype of the mail's

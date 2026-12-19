@@ -399,9 +399,9 @@ pub fn event_to_ics(e: &Value) -> Option<String> {
     if !location.is_empty() {
         ics.push_str(&format!("LOCATION:{}\r\n", ics_text(location)));
     }
-    let full = e.get("body").filter(|b| {
-        b.get("contentType").and_then(Value::as_str).is_some_and(|kind| kind.eq_ignore_ascii_case("text"))
-    });
+    let full = e
+        .get("body")
+        .filter(|b| b.get("contentType").and_then(Value::as_str).is_some_and(|kind| kind.eq_ignore_ascii_case("text")));
     let body = match full.and_then(|b| b.get("content")).and_then(Value::as_str) {
         Some(content) => {
             ics.push_str("X-RUSTLE-FULL-BODY:1\r\n");

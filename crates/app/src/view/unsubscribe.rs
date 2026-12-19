@@ -74,10 +74,7 @@ impl Way {
 }
 
 fn delivery_alias(aliases: &[Address], to: &[Address], cc: &[Address]) -> Option<Address> {
-    to.iter()
-        .chain(cc)
-        .find_map(|r| aliases.iter().find(|a| a.email.eq_ignore_ascii_case(&r.email)))
-        .cloned()
+    to.iter().chain(cc).find_map(|r| aliases.iter().find(|a| a.email.eq_ignore_ascii_case(&r.email))).cloned()
 }
 
 impl MailView {

@@ -246,10 +246,8 @@ impl SessionPool {
             return Err(EngineError::Invalid("Delete or move the folders inside it first.".into()));
         }
         // Mail in a folder that already sits inside Trash is not moved up into Trash.
-        let trash = folders
-            .iter()
-            .find(|t| t.role == Some(FolderRole::Trash) && t.selectable)
-            .filter(|t| !inside(t, &f));
+        let trash =
+            folders.iter().find(|t| t.role == Some(FolderRole::Trash) && t.selectable).filter(|t| !inside(t, &f));
         if permanent == trash.is_some() {
             return Err(EngineError::Invalid("Trash changed. Sync and confirm the folder deletion again.".into()));
         }

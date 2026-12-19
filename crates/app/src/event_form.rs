@@ -317,17 +317,13 @@ impl EventForm {
                 .flex_col()
                 .gap_1()
                 .child(div().font_family(Theme::mono_family()).text_xs().child(when))
-                .child(
-                    div()
-                        .debug_selector(|| "event-repeats".into())
-                        .text_xs()
-                        .text_color(Theme::muted())
-                        .child(if self.exception() {
-                            "Save changes only this occurrence. Delete it in the original calendar."
-                        } else {
-                            "Save changes the series. Delete removes every date, including moved meetings."
-                        }),
-                );
+                .child(div().debug_selector(|| "event-repeats".into()).text_xs().text_color(Theme::muted()).child(
+                    if self.exception() {
+                        "Save changes only this occurrence. Delete it in the original calendar."
+                    } else {
+                        "Save changes the series. Delete removes every date, including moved meetings."
+                    },
+                ));
         }
         let date_time = |date: &Entity<TextInput>, time: &Entity<TextInput>, all_day: bool| {
             div()
