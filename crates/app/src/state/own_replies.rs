@@ -90,10 +90,11 @@ mod tests {
         store.upsert_messages(sent, &[talk(1, 60, "Re: Plan", "<me@x>", &["<a@x>"])]).unwrap();
         let mut s = MailState::new(store);
         s.select_message(0);
-        let before = s.selection();
-        assert_eq!(before.len(), 3);
+        let lead = s.messages[0].id;
+        assert_eq!(s.selection().len(), 3);
         s.set_quick_filter_text_pending("plan".into());
-        assert_eq!(s.selection(), before);
+        assert_eq!(s.thread_row(0), ThreadRow::Single);
+        assert_eq!(s.selection(), vec![lead]);
     }
 
     #[test]

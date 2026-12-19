@@ -227,6 +227,45 @@ fn search_results_and_the_setting_off_show_one_row_per_mail() {
 }
 
 #[test]
+fn typing_a_filter_excludes_folded_mail_even_past_the_page_boundary() {
+    let (store, _, _) = store_with_conversation();
+    let mut s = MailState::new(store);
+    s.limit = 1;
+    s.reload_messages();
+    s.select_message(0);
+    let lead = s.messages[0].id;
+    assert_eq!(s.selection().len(), 3, "the other two are past the page boundary");
+
+    s.set_quick_filter_text_pending("plan".into());
+    assert_eq!(s.thread_row(0), ThreadRow::Single);
+    assert_eq!(s.selection(), vec![lead]);
+    assert_eq!(s.drag_ids(0), vec![lead]);
+    assert!(matches!(&s.toggle_flag_at(0)[..], [Command::SetFlags { message, .. }] if *message == lead));
+    assert!(s.delete_selected().is_empty());
+    assert_eq!(s.delete_selected(), vec![Command::Expunge(vec![lead])]);
+    assert!(s.messages.is_empty(), "removing the lead must not bring hidden rows back");
+}
+
+#[test]
+fn clearing_filter_text_waits_for_fresh_rows_before_grouping_again() {
+    let (store, _, _) = store_with_conversation();
+    let mut s = MailState::new(store);
+    s.set_quick_filter(rustle_storage::QuickFilter { text: "plan".into(), ..Default::default() });
+    s.select_message(0);
+    let lead = s.messages[0].id;
+    assert_eq!(s.messages.len(), 3);
+
+    s.set_quick_filter_text_pending(String::new());
+    assert!((0..3).all(|i| s.thread_row(i) == ThreadRow::Single));
+    assert_eq!(s.selection(), vec![lead]);
+
+    // An explicit Clear can arrive before the text query and cancel its timer.
+    s.set_quick_filter(Default::default());
+    assert!(matches!(s.thread_row(0), ThreadRow::Lead { count: 3, open: false, .. }));
+    assert_eq!(s.selection().len(), 3);
+}
+
+#[test]
 fn folded_actions_include_mail_past_the_page_boundary() {
     let (store, inbox, _) = store_with_conversation();
     // A page and a bit more mails in the same conversation, older than everything else.

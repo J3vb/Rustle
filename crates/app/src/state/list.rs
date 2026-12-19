@@ -91,6 +91,7 @@ impl MailState {
     /// Put a freshly read list on screen: at most `limit` messages, one more tells there are more.
     pub(super) fn show_messages(&mut self, mut found: Vec<MessageSummary>) {
         self.list_error = None;
+        self.quick_pending = false;
         // A refreshed list may include mail the user never saw when clicking Empty.
         if let Some((_, warning)) = self.confirm_empty.take()
             && warning == self.status

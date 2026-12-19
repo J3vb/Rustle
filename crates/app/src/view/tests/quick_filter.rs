@@ -45,6 +45,28 @@ fn typed_words_filter_and_ctrl_shift_k_goes_to_the_box(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn delete_during_the_filter_delay_only_takes_the_mail_shown(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_conversation());
+    click(cx, "message-0");
+    let lead = view.read_with(cx, |v, _| v.state.messages[0].id);
+    assert!(cx.debug_bounds("thread-note").is_some());
+
+    cx.simulate_keystrokes("ctrl-shift-k");
+    cx.simulate_input("Plan");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("thread-note").is_none());
+    assert_eq!(subjects(&view, cx).len(), 31, "still waiting for the filter");
+    click(cx, "message-0");
+    cx.simulate_keystrokes("delete");
+
+    cx.executor().advance_clock(crate::view::quick_filter::QUICK_FILTER_DELAY);
+    cx.run_until_parked();
+    assert_eq!(subjects(&view, cx), ["Re: Plan", "Plan"]);
+    undo_time_passes(cx);
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![lead])]);
+}
+
+#[gpui::test]
 fn nothing_matching_says_so(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
     click(cx, "quick-flagged");

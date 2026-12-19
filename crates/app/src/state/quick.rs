@@ -19,7 +19,7 @@ impl MailState {
 
     /// Show only the folder's mail that passes `filter`.
     pub fn set_quick_filter(&mut self, filter: QuickFilter) {
-        if filter == self.quick {
+        if filter == self.quick && !self.quick_pending {
             return;
         }
         debug!(
@@ -47,6 +47,11 @@ impl MailState {
     /// ensures folder switches, sort clicks, or chip toggles during the debounce preserve the text.
     pub fn set_quick_filter_text_pending(&mut self, text: String) {
         self.quick.text = text;
+        // The old rows now stand for individual messages. Drop hidden action targets
+        // immediately, even when the user clears the text before the query runs.
+        self.quick_pending = true;
+        self.folded.clear();
+        self.opened.clear();
     }
 
     /// Apply matching rows that were queried off the UI thread for `filter`.
@@ -165,7 +170,11 @@ impl MailState {
     /// Mail is grouped by conversation in a folder, not in search results, and only in
     /// the plain view: newest first, no filter.
     pub(super) fn grouping(&self) -> bool {
-        self.conversations && self.search.is_none() && self.quick.is_empty() && self.list_order == ListOrder::default()
+        self.conversations
+            && self.search.is_none()
+            && !self.quick_pending
+            && self.quick.is_empty()
+            && self.list_order == ListOrder::default()
     }
 }
 

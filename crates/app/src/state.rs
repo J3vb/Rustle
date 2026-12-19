@@ -164,6 +164,8 @@ pub struct MailState {
     /// While set, the list shows search results from all folders instead of one folder.
     pub search: Option<String>,
     quick: rustle_storage::QuickFilter, // see state/quick.rs
+    /// The filter text changed but the rows still belong to the previous query.
+    quick_pending: bool,
     search_place: search_place::SearchPlace,
     search_order: rustle_storage::SearchOrder,
     list_order: rustle_storage::ListOrder,
@@ -304,6 +306,7 @@ impl MailState {
             auto_read: None,
             search: None,
             quick: Default::default(),
+            quick_pending: false,
             search_place: Default::default(),
             search_order: Default::default(),
             list_order: Default::default(),
