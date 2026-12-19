@@ -335,3 +335,85 @@ fn a_downloaded_forward_restores_only_the_source_after_a_change_of_files() {
     assert_eq!(store.draft_attachments(&opened.content.saved_attachments).unwrap(), [part(1)]);
     assert!(store.server_draft_jobs(account).unwrap().is_empty());
 }
+
+#[test]
+fn an_unchanged_pre_upgrade_draft_keeps_its_complete_upload() {
+    let conn = old_database(52);
+    let content = DraftContent {
+        server_token: Some("pending1".into()),
+        server_account: Some(AccountId(1)),
+        files: vec!["missing.pdf".into()],
+        ..Default::default()
+    };
+    let old = serde_json::to_string(&content).unwrap();
+    assert!(!old.contains("file_selection"));
+    conn.execute("INSERT INTO drafts (id, account_id, data, updated_at) VALUES (1, 1, ?1, 1)", [old]).unwrap();
+    conn.execute("INSERT INTO server_draft_jobs (account_id, token, raw) VALUES (1, 'pending1', x'01')", []).unwrap();
+    let store = Store::init(conn).unwrap();
+    let draft = store.list_drafts().unwrap().remove(0);
+    store.save_draft(Some(draft.id), draft.account, &draft.content).unwrap();
+    let job = store.server_draft_jobs(draft.account).unwrap()[0];
+    assert_eq!(store.server_draft_job(draft.account, job).unwrap().unwrap().1, Some(vec![1]));
+}
+
+#[test]
+fn a_pre_upgrade_copy_with_duplicate_names_can_only_supply_the_original() {
+    let conn = old_database(52);
+    conn.execute_batch(
+        r#"INSERT INTO drafts (id, account_id, data, updated_at, local_only) VALUES
+               (1, 1, '{"attachments_from":42,"attachment_names":["quote.pdf"],"files":["new/quote.pdf"]}', 1, 1);
+           INSERT INTO server_draft_jobs (account_id, token, raw, retired_for) VALUES (1, 'pending1', x'01', 1);"#,
+    )
+    .unwrap();
+    let store = Store::init(conn).unwrap();
+    let id = store.list_drafts().unwrap()[0].id;
+    let part = |n| OutgoingAttachment { filename: "quote.pdf".into(), mime: "application/pdf".into(), data: vec![n] };
+    let opened = store.resume_draft(id, |_| vec![part(1), part(2)]).unwrap().unwrap();
+    assert_eq!(opened.content.files, [std::path::PathBuf::from("new/quote.pdf")]);
+    assert_eq!(store.draft_attachments(&opened.content.saved_attachments).unwrap(), [part(1)]);
+    assert!(store.local_only_drafts().unwrap().contains(&id));
+    assert!(store.server_draft_jobs(opened.account).unwrap().is_empty());
+}
+
+#[test]
+fn recovering_a_forward_keeps_saved_references_between_original_and_disk_parts() {
+    use rustle_domain::DraftAttachment;
+
+    let (store, account, inbox) = setup();
+    let source = store.upsert_messages(inbox, &[msg(1, 100, false)]).unwrap()[0].1;
+    let mut content = DraftContent {
+        attachments_from: Some(source),
+        attachment_names: vec!["same.pdf".into()],
+        server_token: Some("mixed123".into()),
+        files: vec!["same.pdf".into()],
+        ..Default::default()
+    };
+    let id = store.save_draft(None, account, &content).unwrap();
+    store
+        .conn()
+        .execute(
+            "INSERT INTO draft_attachments (draft_id, position, filename, mime, data)
+             VALUES (?1, 0, 'same.pdf', 'application/pdf', x'02')",
+            [id.0],
+        )
+        .unwrap();
+    let saved = DraftAttachment { draft: id, position: 0, filename: "same.pdf".into() };
+    content.saved_attachments.push(saved.clone());
+    store.save_draft(Some(id), account, &content).unwrap();
+    let draft = OutgoingDraft {
+        attachments_from: Some(source),
+        saved_attachments: content.saved_attachments,
+        files: content.files,
+        ..Default::default()
+    };
+    store.queue_draft_copy(account, "mixed123", &draft, b"complete").unwrap().unwrap();
+    let mut cfg = store.get_account(account).unwrap().config;
+    cfg.imap.port += 1;
+    store.set_servers(account, &cfg.imap, &cfg.smtp).unwrap();
+    let part = |n| OutgoingAttachment { filename: "same.pdf".into(), mime: "application/pdf".into(), data: vec![n] };
+    let parts = vec![part(1), part(2), part(3)];
+    let opened = store.resume_draft(id, |_| parts.clone()).unwrap().unwrap();
+    assert!(opened.content.files.is_empty());
+    assert_eq!(opened.content.saved_attachments[1], saved);
+    assert_eq!(store.draft_attachments(&opened.content.saved_attachments).unwrap(), parts);
+}

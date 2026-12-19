@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use rustle_domain::{
     AccountId, DraftAttachment, DraftContent, DraftId, MessageId, OutgoingAttachment, OutgoingDraft, SavedDraft,
 };
@@ -53,41 +53,40 @@ pub(super) fn keep_cross_account_copies(conn: &Connection, account: AccountId) -
 /// The MIME order is original, saved copies, then files. Always keep existing
 /// immutable references. A disk file can become a saved copy only when the
 /// complete selection still matches, including an explicit same-path reattach.
+/// Return the number of disk parts to recover, or None for an unverified snapshot.
 fn recoverable(content: &DraftContent, parts: &[OutgoingAttachment], encoded: Option<&str>) -> Option<usize> {
     let count = content.attachment_names.len();
     let (original, tail) = parts.split_at_checked(count)?;
     if count == 0 || !original.iter().map(|a| &a.filename).eq(&content.attachment_names) {
         return None;
     }
-    let Some(encoded) = encoded else {
-        // Older jobs have no path or selection evidence. Never infer a disk
-        // attachment's identity from its basename.
-        return tail.is_empty().then_some(count);
+    let layout = encoded.map(serde_json::from_str::<Layout>).transpose().ok()?;
+    let (saved, files) = match &layout {
+        Some(layout) if Some(layout.source) == content.attachments_from => (&layout.saved, &layout.files),
+        Some(_) => return None,
+        // A pre-upgrade job can validate the original prefix, but cannot
+        // prove a disk file is still the one the user selected.
+        None => (&content.saved_attachments, &content.files),
     };
-    let layout: Layout = serde_json::from_str(encoded).ok()?;
-    if Some(layout.source) != content.attachments_from {
-        return None;
-    }
-    let names = layout
-        .saved
+    let names = saved
         .iter()
         .map(|a| a.filename.as_str())
-        .chain(layout.files.iter().map(|p| p.file_name().and_then(|n| n.to_str()).unwrap_or_default()));
+        .chain(files.iter().map(|p| p.file_name().and_then(|n| n.to_str()).unwrap_or_default()));
     if !tail.iter().map(|a| a.filename.as_str()).eq(names) {
         return None;
     }
-    if layout.saved.is_empty()
-        && content.saved_attachments.is_empty()
-        && layout.files == content.files
-        && layout.selection == content.file_selection
-    {
-        Some(parts.len())
-    } else {
-        Some(count)
-    }
+    let unchanged = layout.as_ref().is_some_and(|l| l.selection == content.file_selection)
+        && *saved == content.saved_attachments
+        && *files == content.files;
+    Some(if unchanged { files.len() } else { 0 })
 }
 
-fn restore_parts(conn: &Connection, draft: &mut SavedDraft, parts: &[OutgoingAttachment]) -> Result<()> {
+fn restore_parts(
+    conn: &Connection,
+    draft: &mut SavedDraft,
+    parts: &[OutgoingAttachment],
+    disk_count: usize,
+) -> Result<()> {
     let id = draft.id;
     let content = &mut draft.content;
     // Open editors may still refer to older positions. Never reuse them for different bytes.
@@ -96,19 +95,21 @@ fn restore_parts(conn: &Connection, draft: &mut SavedDraft, parts: &[OutgoingAtt
         [id.0],
         |r| r.get(0),
     )?;
-    let mut restored = Vec::with_capacity(parts.len());
+    let originals = content.attachment_names.len();
+    let mut restored = Vec::with_capacity(originals + content.saved_attachments.len() + disk_count);
     let mut insert = conn.prepare(
         "INSERT INTO draft_attachments (draft_id, position, filename, mime, data) VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
-    for (offset, part) in parts.iter().enumerate() {
+    let selected = parts[..originals].iter().chain(&parts[parts.len() - disk_count..]);
+    for (offset, part) in selected.enumerate() {
         let position = first + offset as i64;
         insert.execute(params![id.0, position, part.filename, part.mime, part.data])?;
         restored.push(DraftAttachment { draft: id, position, filename: part.filename.clone() });
     }
-    if parts.len() > content.attachment_names.len() {
+    if disk_count != 0 {
         content.files.clear();
     }
-    restored.append(&mut content.saved_attachments);
+    restored.splice(originals..originals, content.saved_attachments.drain(..));
     content.saved_attachments = restored;
     content.attachment_names.clear();
     content.attachments_from = None;
@@ -130,7 +131,8 @@ impl Store {
         decode: impl FnOnce(&[u8]) -> Vec<OutgoingAttachment>,
     ) -> Result<Option<SavedDraft>> {
         self.durable(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            // An upload can finish on a different connection during MIME decoding.
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let row = tx
                 .query_row("SELECT id, account_id, updated_at, data FROM drafts WHERE id = ?1", [id.0], super::read_row)
                 .optional()?;
@@ -146,10 +148,12 @@ impl Store {
                 .query_row(
                     "SELECT raw, forward_layout FROM draft_forward_copies WHERE draft_id = ?1
                      UNION ALL
-                     SELECT raw, forward_layout FROM server_draft_jobs
-                      WHERE raw IS NOT NULL AND (retired_for = ?1 OR
-                         (retired_for IS NULL AND account_id = ?2 AND token = ?3))
-                     LIMIT 1",
+                     SELECT raw, forward_layout FROM (
+                         SELECT raw, forward_layout FROM server_draft_jobs
+                          WHERE raw IS NOT NULL AND (retired_for = ?1 OR
+                             (retired_for IS NULL AND account_id = ?2 AND token = ?3))
+                          ORDER BY id DESC LIMIT 1
+                     ) LIMIT 1",
                     params![id.0, owner.0, draft.content.server_token],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -157,9 +161,9 @@ impl Store {
             if let Some((raw, layout)) = copy {
                 let parts = decode(&raw);
                 if let Some(n) = recoverable(&draft.content, &parts, layout.as_deref()) {
-                    restore_parts(&tx, &mut draft, &parts[..n])?;
+                    restore_parts(&tx, &mut draft, &parts, n)?;
                     tx.commit()?;
-                    debug!(draft = id.0, count = n, "restored forwarded attachments from local draft");
+                    debug!(draft = id.0, disk_count = n, "restored forwarded attachments from local draft");
                     return Ok(Some(draft));
                 }
             }

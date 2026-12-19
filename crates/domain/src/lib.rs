@@ -33,6 +33,12 @@ pub struct DraftAttachment {
     pub filename: String,
 }
 
+// An unchanged draft from before file selection tracking must serialize
+// identically: changing its stored JSON would cancel its pending upload.
+fn initial_selection(value: &u64) -> bool {
+    *value == 0
+}
+
 /// A message that is still being written, as the compose screen holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -57,6 +63,7 @@ pub struct DraftContent {
     /// Files from disk to attach.
     pub files: Vec<std::path::PathBuf>,
     /// Changes on explicit selection, even when reattaching a file at the same path.
+    #[serde(skip_serializing_if = "initial_selection")]
     pub file_selection: u64,
     /// Bold, italic and underlined parts of the body: (start, end, marks) in
     /// bytes, marks 1 bold + 2 italic + 4 underline.
@@ -770,6 +777,7 @@ pub struct OutgoingDraft {
     /// Files from disk to attach. The engine reads them when queuing.
     pub files: Vec<std::path::PathBuf>,
     /// Changes on explicit selection, even when reattaching a file at the same path.
+    #[serde(skip_serializing_if = "initial_selection")]
     pub file_selection: u64,
     /// The answer to a meeting invitation, sent next to the text so the
     /// organizer's calendar program can read it.
