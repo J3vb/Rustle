@@ -253,9 +253,8 @@ async fn replacing_a_draft_job_during_select_prevents_a_stale_append_or_delete()
         };
         s.store.save_draft(None, account, &content).unwrap();
         s.pool.save_draft_on_server(account, draft("Original"), token.into()).await.unwrap();
-        let compose = |subject| {
-            rustle_protocol::smtp::compose_draft("Me", "me@telenet.be", &draft(subject), &[], token).unwrap()
-        };
+        let compose =
+            |subject| rustle_protocol::smtp::compose_draft("Me", "me@telenet.be", &draft(subject), &[], token).unwrap();
         let old = compose("Old");
         let raw = if deleting { None } else { Some(old.as_slice()) };
         let stale = s.store.queue_server_draft(account, token, raw).unwrap().unwrap();
