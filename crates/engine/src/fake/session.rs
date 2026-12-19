@@ -344,7 +344,7 @@ impl MailSession for FakeSession {
 
     async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), EngineError> {
         let mut st = self.state.lock().unwrap();
-        if st.fail_actions {
+        if st.fail_actions || st.refuse_rename {
             return Err(st.failure("simulated folder failure"));
         }
         if !st.folders.contains_key(from) {
@@ -378,7 +378,7 @@ impl MailSession for FakeSession {
             return Err(EngineError::Server("the selected folder cannot be deleted".into()));
         }
         let inside = format!("{path}/");
-        if st.folders.keys().any(|p| p.starts_with(&inside)) {
+        if !st.allow_parent_delete && st.folders.keys().any(|p| p.starts_with(&inside)) {
             return Err(EngineError::Server(format!("folder {path} has subfolders")));
         }
         st.folders.remove(path).map(|_| ()).ok_or_else(|| EngineError::Server(format!("no folder {path}")))?;

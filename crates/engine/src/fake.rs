@@ -74,6 +74,8 @@ struct State {
     arrives_after_copy: Option<(String, String)>,
     refuse_moves_from: Option<String>,
     refuse_delete: bool,
+    refuse_rename: bool,
+    allow_parent_delete: bool,
     refuse_flags: bool,
     refuse_idle: bool,
     /// Opening this folder loses the connection, this many times more.
@@ -577,6 +579,16 @@ impl FakeBackend {
 
     pub fn refuse_folder_delete(&self) {
         self.state.lock().unwrap().refuse_delete = true;
+    }
+
+    /// Simulate a server that allows MOVE and DELETE but denies RENAME.
+    pub fn refuse_folder_rename(&self) {
+        self.state.lock().unwrap().refuse_rename = true;
+    }
+
+    /// DELETE removes only the parent, leaving its children in the namespace.
+    pub fn allow_parent_delete(&self) {
+        self.state.lock().unwrap().allow_parent_delete = true;
     }
 
     pub fn refuse_next_flag_fetch(&self) {

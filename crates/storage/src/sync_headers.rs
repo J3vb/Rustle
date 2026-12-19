@@ -10,7 +10,7 @@ use crate::{LOCAL_FLAGS_WIN, Result, Store, StoreError, threads, write_tx};
 pub(crate) fn recovering_folder(tx: &rusqlite::Transaction<'_>, account: AccountId) -> Result<bool> {
     Ok(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM pending_folder_renames p
-         JOIN folders f ON f.id = p.folder_id WHERE f.account_id = ?1)",
+         JOIN folders f ON f.id = p.folder_id WHERE f.account_id = ?1 AND NOT p.retry_later)",
         [account.0],
         |r| r.get(0),
     )?)
@@ -109,6 +109,19 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// A refusal to inspect a mailbox is safe to retry later. Reclaim the
+    /// marker before sending a restoring RENAME, in case the server changed.
+    pub fn set_rename_deferred(&self, id: FolderId, temporary: &str, defer: bool) -> Result<()> {
+        let changed = self.conn().execute(
+            "UPDATE pending_folder_renames SET retry_later = ?3 WHERE folder_id = ?1 AND temporary = ?2",
+            params![id.0, temporary, defer],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::InvalidInput("Folder recovery changed. Sync and try again."));
+        }
+        Ok(())
+    }
+
     /// If another mailbox now owns the original name, follow the verified
     /// mailbox locally. Changing its path also clears the marker via trigger.
     pub fn finish_folder_rename(&self, id: FolderId, temporary: &str, keep_temporary: bool) -> Result<()> {
@@ -145,11 +158,28 @@ impl Store {
         if recovering_folder(&tx, account.id)? {
             return Ok(0);
         }
+        // A refused EXAMINE proves nothing about either name. Keep the
+        // original row and its rules even if someone reused the old name.
+        let mut reserved = std::collections::HashSet::new();
+        let mut pending = tx.prepare(
+            "SELECT f.path, p.temporary FROM pending_folder_renames p
+             JOIN folders f ON f.id = p.folder_id WHERE f.account_id = ?1",
+        )?;
+        for pair in pending.query_map([id], |r| Ok([r.get::<_, String>(0)?, r.get::<_, String>(1)?]))? {
+            reserved.extend(pair?);
+        }
+        drop(pending);
         let mut old = tx
             .prepare("SELECT path, id FROM folders WHERE account_id = ?1")?
             .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
             .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+        for path in &reserved {
+            old.remove(path);
+        }
         for (path, delimiter, role, selectable) in folders {
+            if reserved.contains(path) {
+                continue;
+            }
             old.remove(path);
             tx.execute(
                 "INSERT INTO folders (id, account_id, path, delimiter, role, selectable)

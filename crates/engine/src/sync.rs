@@ -28,6 +28,7 @@ use rustle_storage::Store;
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::EngineError;
+use crate::actions::folders::{RECOVERY_DEFERRED, recover_folder_renames};
 use crate::backend::{MailBackend, MailSession};
 
 use std::sync::{Arc, PoisonError};
@@ -379,8 +380,13 @@ async fn sync_folders(
     opts: &SyncOptions,
 ) -> Result<(SyncReport, bool), EngineError> {
     let mut report = SyncReport::default();
-    let seen = crate::actions::folders::recover_folder_renames(session.as_mut(), store, account, &opts.leaving).await?;
-    let remote = session.list_folders().await?;
+    let mut deferred = Vec::new();
+    let seen = recover_folder_renames(session.as_mut(), store, account, &opts.leaving, &mut deferred).await?;
+    let mut remote = session.list_folders().await?;
+    for (original, temporary) in deferred {
+        remote.retain(|f| f.path != original && f.path != temporary);
+        report.folder_errors.push((original, RECOVERY_DEFERRED.into()));
+    }
 
     let applied = opts.leaving.apply_folder_list(account.id, seen, || {
         store.apply_folder_listing(

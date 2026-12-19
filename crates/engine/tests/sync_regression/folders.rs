@@ -386,6 +386,71 @@ async fn deleting_to_trash_stops_if_trash_disappeared_before_confirmation() {
 }
 
 #[tokio::test]
+async fn deleting_a_parent_checks_for_children_created_since_sync() {
+    for permanent in [true, false] {
+        let s = setup();
+        s.server.allow_parent_delete();
+        if !permanent {
+            s.server.add_folder("Trash", Some(FolderRole::Trash));
+        }
+        s.server.add_folder("Work", None);
+        s.server.deliver("Work", "parent", "x@example.com", 1);
+        s.sync().await;
+        s.server.add_folder("Work/New", None);
+        s.server.deliver("Work/New", "child", "x@example.com", 2);
+        let work = folder_id(&s, "Work");
+        let err = s.pool().delete_folder_confirmed(work, permanent).await.unwrap_err();
+        assert!(err.to_string().contains("folders inside it first"), "{err}");
+        assert_eq!(s.server.uids("Work"), [1]);
+        assert_eq!(s.server.uids("Work/New"), [1]);
+        assert!(s.store.pending_folder_renames(s.account.id).unwrap().is_empty());
+        if !permanent {
+            assert!(s.server.uids("Trash").is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_child_created_during_the_move_is_restored_with_its_parent() {
+    let s = setup();
+    s.server.allow_parent_delete();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Work", None);
+    s.server.deliver("Work", "parent", "x@example.com", 1);
+    s.sync().await;
+    let (server, store, account) = (s.server.clone(), s.store.clone(), s.account.id);
+    // The second UID list checks the renamed mailbox after the move.
+    s.server.after_next_uid_list(move || {
+        let other = server.clone();
+        server.after_next_uid_list(move || {
+            let temporary = store.pending_folder_renames(account).unwrap().remove(0).1;
+            other.add_container(&format!("{temporary}/New"));
+        });
+    });
+    assert!(s.pool().delete_folder(folder_id(&s, "Work")).await.is_err());
+    assert!(s.server.has_folder("Work"));
+    assert!(s.server.has_folder("Work/New"));
+    assert_eq!(s.server.uids("Trash"), [1]);
+    assert!(s.store.pending_folder_renames(account).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_rename_leaves_the_folder_and_mail_in_place() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Work", None);
+    s.server.deliver("Work", "keep", "x@example.com", 1);
+    s.sync().await;
+    s.server.refuse_folder_rename();
+    let work = folder_id(&s, "Work");
+    assert!(s.pool().delete_folder(work).await.is_err());
+    assert_eq!(s.server.uids("Work"), [1]);
+    assert!(s.server.uids("Trash").is_empty());
+    assert_eq!(s.store.count_messages(work).unwrap(), 1);
+    assert!(s.store.pending_folder_renames(s.account.id).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn mail_arriving_during_a_folder_delete_is_safe() {
     let s = setup();
     s.server.add_folder("Trash", Some(FolderRole::Trash));
@@ -457,6 +522,80 @@ async fn losing_the_connection_after_rename_restores_the_original_folder_and_rul
         assert_eq!(s.store.rules(s.account.id).unwrap()[0].id, Some(saved));
         assert!(s.store.pending_folder_renames(s.account.id).unwrap().is_empty());
     }
+}
+
+async fn interrupt_removal(s: &Setup) -> (rustle_domain::FolderId, String) {
+    s.server.add_folder("Work", None);
+    s.server.deliver("Work", "original", "x@example.com", 1);
+    s.sync().await;
+    let work = folder_id(s, "Work");
+    s.server.disconnect_after_rename(true);
+    assert!(s.pool().delete_folder_confirmed(work, true).await.is_err());
+    let temporary = s.store.pending_folder_renames(s.account.id).unwrap().remove(0).1;
+    s.server.unreachable(false);
+    s.server.fail_folder(Some(&temporary));
+    (work, temporary)
+}
+
+#[tokio::test]
+async fn a_refused_recovery_keeps_syncing_and_protects_both_folder_names() {
+    use rustle_domain::{Rule, RuleAction, RuleField};
+    let s = setup();
+    let (work, temporary) = interrupt_removal(&s).await;
+    let original = s.store.list_messages(work, 10, 0).unwrap().remove(0);
+    s.store.save_body(original.id, b"saved").unwrap();
+    let rule = Rule {
+        id: None,
+        account: s.account.id,
+        field: RuleField::Subject,
+        contains: "plan".into(),
+        action: RuleAction::Move(work),
+        enabled: true,
+    };
+    let saved = s.store.save_rule(&rule).unwrap();
+    s.server.add_folder("New", None);
+    s.server.deliver("New", "new folder", "x@example.com", 2);
+    for bad in [false, true] {
+        s.server.fail_as_not_understood(bad);
+        s.server.deliver("INBOX", "arrived", "x@example.com", 3);
+        let report = s.sync().await;
+        assert_eq!(report.folder_errors.len(), 1);
+        assert_eq!(report.folder_errors[0].0, "Work");
+        assert_eq!(report.new_mail.len(), 1);
+        assert_eq!(s.store.count_messages(folder_id(&s, "New")).unwrap(), 1);
+        assert_eq!(folder_paths(&s), ["INBOX", "New", "Sent", "Work"]);
+        assert_eq!(folder_id(&s, "Work"), work);
+        assert_eq!(s.store.pending_folder_renames(s.account.id).unwrap().len(), 1);
+        // The original name can be taken between failed recovery attempts.
+        s.server.add_folder("Work", None);
+        s.server.reset_uid_validity("Work");
+    }
+    let report = s.pool().refresh_folders(s.account.id, &[work], &SyncOptions::default()).await.unwrap();
+    assert_eq!(report.folder_errors.len(), 1);
+    assert!(s.store.get_body(original.id).unwrap().is_some());
+    s.server.fail_folder(None);
+    s.sync().await;
+    assert_eq!(folder_id(&s, &temporary), work);
+    assert_ne!(folder_id(&s, "Work"), work);
+    assert!(s.store.get_body(original.id).unwrap().is_some());
+    assert_eq!(s.store.rules(s.account.id).unwrap()[0].id, Some(saved));
+    assert!(s.store.pending_folder_renames(s.account.id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_deferred_recovery_does_not_block_an_explicit_server_change() {
+    let s = setup();
+    let (_, temporary) = interrupt_removal(&s).await;
+    let account = s.account.id;
+    let mut imap = s.account.config.imap.clone();
+    imap.host = "new.example.org".into();
+    let switch = || s.store.set_servers(account, &imap, &s.account.config.smtp);
+    assert!(switch().is_err(), "recovery has not inspected the old server yet");
+    assert_eq!(s.sync().await.folder_errors.len(), 1);
+    switch().unwrap();
+    assert!(s.store.pending_folder_renames(account).unwrap().is_empty());
+    assert!(s.store.list_folders(account).unwrap().is_empty());
+    assert_eq!(s.server.uids(&temporary), [1]);
 }
 
 #[tokio::test]

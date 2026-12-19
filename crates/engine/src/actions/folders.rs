@@ -343,6 +343,9 @@ impl SessionPool {
                     Ok(Recovery::Kept) => {
                         outcome = Err(EngineError::Invalid("The folder kept its temporary Rustle name.".into()));
                     }
+                    Ok(Recovery::Deferred) => {
+                        outcome = Err(EngineError::Invalid(RECOVERY_DEFERRED.into()));
+                    }
                     Ok(Recovery::Missing | Recovery::Changed) => {}
                     Err(e) => {
                         warn!(error = %e, "folder recovery will resume on the next sync");
@@ -404,19 +407,20 @@ impl Removal {
             // The old path may already belong to another mailbox.
             return Err(EngineError::Invalid("Could not confirm folder deletion. Sync and check the folder.".into()));
         }
-        if self.moving.load(Ordering::SeqCst) {
-            // On servers without MOVE a COPY may already have succeeded.
-            return Err(EngineError::Invalid("Could not confirm a move to Trash.".into()));
-        }
         if let Some(trash) = &self.trash {
             same_mailbox(trash.uid_validity, s.examine(&trash.path).await?.uid_validity)?;
         }
         same_mailbox(self.source.uid_validity, s.select(path).await?.uid_validity)?;
         let uids = s.all_uids().await?;
+
+        // Some servers permit MOVE but refuse RENAME. Acquire the temporary
+        // name before the first move, and never retry a move after a lost reply.
+        self.rename_for_removal(s, store).await?;
         if let Some(trash) = &self.trash {
-            // The search can take a while. Check both ends again before moving any UID.
+            // RENAME can carry a new child with it. Check before moving any mail.
+            self.require_leaf(s, &self.temporary).await?;
             same_mailbox(trash.uid_validity, s.examine(&trash.path).await?.uid_validity)?;
-            same_mailbox(self.source.uid_validity, s.select(path).await?.uid_validity)?;
+            same_mailbox(self.source.uid_validity, s.select(&self.temporary).await?.uid_validity)?;
             for chunk in uids.chunks(UIDS_PER_COMMAND) {
                 self.moving.store(true, Ordering::SeqCst);
                 s.move_messages(chunk, &trash.path).await?;
@@ -426,24 +430,37 @@ impl Removal {
             if !s.all_uids().await?.is_empty() {
                 return Err(EngineError::Invalid("New mail arrived. The folder was kept.".into()));
             }
-            self.remove_checked(s, store, &[]).await
+            self.delete_temporary(s, &[]).await
         } else {
             // Only reached after explicit confirmation of permanent deletion.
             self.count.store(uids.len(), Ordering::SeqCst);
-            self.remove_checked(s, store, &uids).await
+            self.delete_temporary(s, &uids).await
         }
+    }
+
+    /// A remote child, even a non-selectable container, may have appeared
+    /// since the last sync. DELETE need not fail on a parent mailbox.
+    async fn require_leaf(&self, s: &mut dyn MailSession, path: &str) -> Result<(), EngineError> {
+        let folders = s.list_folders().await?;
+        let candidate = folders.iter().find(|f| f.path == path && f.role.is_none() && f.selectable);
+        if candidate.is_none_or(|f| f.delimiter != self.source.delimiter) {
+            return Err(EngineError::Invalid("The folder changed on the server. Sync and try again.".into()));
+        }
+        if let Some(delimiter) = self.source.delimiter.as_deref().filter(|d| !d.is_empty()) {
+            let prefix = format!("{path}{delimiter}");
+            if folders.iter().any(|f| f.path.starts_with(&prefix)) {
+                return Err(EngineError::Invalid("Delete or move the folders inside it first.".into()));
+            }
+        }
+        Ok(())
     }
 
     /// IMAP has no conditional DELETE. Take the old name out of service and
     /// recheck the mailbox and its contents before deleting the temporary path.
-    async fn remove_checked(
-        &self,
-        s: &mut dyn MailSession,
-        store: &Store,
-        expected: &[u32],
-    ) -> Result<(), EngineError> {
+    async fn rename_for_removal(&self, s: &mut dyn MailSession, store: &Store) -> Result<(), EngineError> {
         same_mailbox(self.source.uid_validity, s.examine(&self.source.path).await?.uid_validity)?;
         s.examine(&self.inbox).await?;
+        self.require_leaf(s, &self.source.path).await?;
         store.begin_folder_rename(&self.source, &self.temporary)?;
         self.renaming.store(true, Ordering::SeqCst);
         if let Err(e) = s.rename_folder(&self.source.path, &self.temporary).await {
@@ -453,10 +470,11 @@ impl Removal {
             }
             return Err(e);
         }
-        self.delete_temporary(s, expected).await
+        Ok(())
     }
 
     async fn delete_temporary(&self, s: &mut dyn MailSession, expected: &[u32]) -> Result<(), EngineError> {
+        self.require_leaf(s, &self.temporary).await?;
         let status = s.examine(&self.temporary).await?;
         let unchanged = Some(status.uid_validity) == self.source.uid_validity
             && status.exists as usize == expected.len()
@@ -472,11 +490,14 @@ impl Removal {
     }
 }
 
+pub(crate) const RECOVERY_DEFERRED: &str = "Cannot inspect the folder. Sync will retry recovery.";
+
 enum Recovery {
     Missing,
     Restored,
     Kept,
     Changed,
+    Deferred,
 }
 
 /// After a disconnect, never replay the deletion or guess from a name suffix.
@@ -493,10 +514,23 @@ async fn recover_rename(
         store.finish_folder_rename(source.id, temporary, false)?;
         return Ok(Recovery::Missing);
     };
-    if !candidate.selectable
-        || candidate.role.is_some()
-        || same_mailbox(source.uid_validity, s.examine(temporary).await?.uid_validity).is_err()
-    {
+    let verified = if candidate.selectable && candidate.role.is_none() {
+        match s.examine(temporary).await {
+            Ok(status) => same_mailbox(source.uid_validity, status.uid_validity).is_ok(),
+            Err(e @ (EngineError::Server(_) | EngineError::NotUnderstood(_))) => {
+                if !s.is_alive().await {
+                    return Err(e.into_lost());
+                }
+                warn!(folder = %source.id, error = %e, "could not check temporary mailbox, will retry");
+                store.set_rename_deferred(source.id, temporary, true)?;
+                return Ok(Recovery::Deferred);
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        false
+    };
+    if !verified {
         warn!(folder = %source.id, "temporary mailbox changed, leaving it untouched");
         store.finish_folder_rename(source.id, temporary, false)?;
         return Ok(Recovery::Changed);
@@ -506,6 +540,7 @@ async fn recover_rename(
         let inbox = folders.iter().find(|f| f.role == Some(FolderRole::Inbox)).map_or("INBOX", |f| f.path.as_str());
         s.examine(inbox).await?;
         check_source(store, source)?;
+        store.set_rename_deferred(source.id, temporary, false)?;
         match s.rename_folder(temporary, &source.path).await {
             Ok(()) => info!(folder = %source.id, "restored interrupted folder removal"),
             Err(e) if e.connection_lost() || e.is_auth() => return Err(e),
@@ -525,6 +560,7 @@ pub(crate) async fn recover_folder_renames(
     store: &Store,
     account: &rustle_domain::Account,
     leaving: &Arc<crate::Leaving>,
+    deferred: &mut Vec<(String, String)>,
 ) -> Result<u64, EngineError> {
     let seen = leaving.folder_edits_seen(account.id);
     let Some(pending) = leaving.apply_folder_list(account.id, seen, || store.pending_folder_renames(account.id)) else {
@@ -540,7 +576,9 @@ pub(crate) async fn recover_folder_renames(
         if source.account_id != account.id || store.get_account(account.id)?.config.imap != account.config.imap {
             return Err(EngineError::Invalid("Incoming server changed during recovery.".into()));
         }
-        recover_rename(s, store, &source, &temporary).await?;
+        if matches!(recover_rename(s, store, &source, &temporary).await?, Recovery::Deferred) {
+            deferred.push((source.path, temporary));
+        }
     }
     Ok(leaving.folder_edits_seen(account.id))
 }

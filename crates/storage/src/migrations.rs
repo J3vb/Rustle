@@ -737,4 +737,8 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (job, position)
     ) WITHOUT ROWID;
     "#,
+    // 48: A refused EXAMINE leaves both names reserved, without blocking a server change.
+    r#"
+    ALTER TABLE pending_folder_renames ADD COLUMN retry_later INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];

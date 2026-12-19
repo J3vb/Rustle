@@ -394,8 +394,17 @@ impl Store {
     pub fn set_uid_validity(&self, folder: FolderId, uid_validity: u32) -> Result<bool> {
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
-        let old: Option<i64> =
-            tx.query_row("SELECT uid_validity FROM folders WHERE id = ?1", [folder.0], |r| r.get(0))?;
+        // A targeted refresh can bypass LIST. A reused name must not reset
+        // the cached mailbox before its temporary name has been checked.
+        let (old, pending): (Option<i64>, bool) = tx.query_row(
+            "SELECT uid_validity, EXISTS(SELECT 1 FROM pending_folder_renames WHERE folder_id = ?1)
+             FROM folders WHERE id = ?1",
+            [folder.0],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if pending {
+            return Err(StoreError::InvalidInput("Folder recovery pending. Sync and try again."));
+        }
         let reset = matches!(old, Some(v) if v as u32 != uid_validity);
         if reset {
             // Only renumbering needs restoration. An ordinary removal (including a
