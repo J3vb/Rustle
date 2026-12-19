@@ -222,6 +222,10 @@ impl MailState {
             return Vec::new();
         };
         let id = *id;
+        // "Always show pictures from this sender" trusts the From line, which a forger can
+        // write too: not when the receiving server could not confirm who sent it.
+        let sender_unconfirmed =
+            body.scam.iter().any(|s| matches!(s, rustle_domain::ScamSign::SenderNotVerified { .. }));
         let mut seen_srcs = HashSet::new();
         let mut srcs = Vec::new();
         for src in body.lines.iter().filter_map(|l| l.image.as_ref().map(|i| &i.src)) {
@@ -248,10 +252,18 @@ impl MailState {
         }
         let web_allowed = self.pictures_unblocked == Some(id) || {
             let m = self.messages.iter().find(|m| m.id == id);
-            let in_junk = m.is_some_and(|m| self.in_junk(m));
+            // A mail not in the list (moved meanwhile): where it is now decides; unknown is junk.
+            let in_junk = match m {
+                Some(m) => self.in_junk(m),
+                None => self
+                    .store
+                    .message_location(id)
+                    .map_or(true, |loc| self.folder(loc.folder).is_none_or(|f| f.role == Some(FolderRole::Junk))),
+            };
             let trusted = || {
-                m.and_then(|m| m.from.as_ref())
-                    .is_some_and(|a| self.store.pictures_allowed_from(&a.email).unwrap_or(false))
+                !sender_unconfirmed
+                    && m.and_then(|m| m.from.as_ref())
+                        .is_some_and(|a| self.store.pictures_allowed_from(&a.email).unwrap_or(false))
             };
             !in_junk && (!self.ask_before_web_pictures || trusted())
         };
