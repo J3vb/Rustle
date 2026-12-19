@@ -527,6 +527,38 @@ pub(crate) fn is_oauth_sign_in_error(e: &rustle_accounts::AccountsError) -> bool
     )
 }
 
+/// A multiget can return a successful row with a truncated file. Check the
+/// component boundaries before replacing any cached files. An undated
+/// cancellation or a task can still be a complete calendar resource.
+fn complete_calendar_file(ics: &str) -> bool {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut has_component = false;
+    for line in rustle_calendar::unfold_lines(ics.trim_start_matches('\u{feff}')) {
+        let Some((name, value)) = rustle_calendar::name_and_value(&line) else { continue };
+        match name.as_str() {
+            "BEGIN" => {
+                let kind = value.trim().to_ascii_uppercase();
+                if kind.is_empty() || blocks.is_empty() != (kind == "VCALENDAR") {
+                    return false;
+                }
+                if blocks.len() == 1 && kind != "VTIMEZONE" {
+                    has_component = true;
+                }
+                blocks.push(kind);
+            }
+            "END" => {
+                let Some(kind) = blocks.pop() else { return false };
+                if !kind.eq_ignore_ascii_case(value.trim()) {
+                    return false;
+                }
+            }
+            _ if blocks.is_empty() => return false,
+            _ => {}
+        }
+    }
+    has_component && blocks.is_empty()
+}
+
 /// Bring one calendar up to date. Returns `Ok(None)` if the manual address changed mid-sync,
 /// or `Ok(Some((downloaded, removed)))`. The ctag is only stored when everything worked.
 #[instrument(skip_all, fields(calendar = %folder_label(&cal.name)))]
@@ -566,8 +598,9 @@ async fn sync_one_calendar(
         let mut wanted: std::collections::HashSet<_> = changed.iter().map(String::as_str).collect();
         if events.len() != changed.len()
             || events.iter().any(|o| {
-                let empty = o.ics.as_ref().is_none_or(|s| s.trim().is_empty());
-                !wanted.remove(o.url.as_str()) || o.etag.trim().is_empty() || empty
+                !wanted.remove(o.url.as_str())
+                    || o.etag.trim().is_empty()
+                    || !o.ics.as_deref().is_some_and(complete_calendar_file)
             })
         {
             return Err(EngineError::Server("incomplete calendar download".into()));

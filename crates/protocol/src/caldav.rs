@@ -165,7 +165,8 @@ impl DavClient {
             if status == StatusCode::UNAUTHORIZED {
                 return Err(ProtocolError::Auth(format!("calendar server said {}", status.as_u16())));
             }
-            if !status.is_success() {
+            // A 206 response can contain well-formed XML and still omit resources.
+            if !matches!(status, StatusCode::OK | StatusCode::MULTI_STATUS) {
                 return Err(ProtocolError::HttpStatus(status.as_u16()));
             }
             let text = crate::answer::text_up_to(resp, crate::answer::MAX_ANSWER).await?;
@@ -186,7 +187,7 @@ impl DavClient {
             .header(header::CONTENT_TYPE, "text/calendar; charset=utf-8")
             .body(ics.to_string());
         req = match etag {
-            Some("" | "*") => return Err(incomplete_calendar()),
+            Some(tag) if matches!(tag.trim(), "" | "*") => return Err(incomplete_calendar()),
             Some(tag) => req.header(header::IF_MATCH, tag),
             None => req.header(header::IF_NONE_MATCH, "*"),
         };
@@ -272,8 +273,8 @@ impl DavClient {
             "c:supported-calendar-component-set",
         ]);
         let (base, text) = self.request("PROPFIND", home, 1, body).await?;
-        let rows = parse_rows(&text, &base, true)?;
-        if rows.iter().any(|r| !r.has_resource_type) {
+        let rows = collection_rows(&text, &base, incomplete_calendar)?;
+        if rows.iter().any(|r| r.is_calendar && r.components.as_ref().is_some_and(Vec::is_empty)) {
             return Err(incomplete_calendar());
         }
         Ok(rows
@@ -343,7 +344,7 @@ impl DavClient {
     #[instrument(skip_all)]
     pub async fn list_addressbooks(&self, home: &str) -> Result<Vec<String>, ProtocolError> {
         let (base, text) = self.request("PROPFIND", home, 1, propfind(&["d:resourcetype"])).await?;
-        let rows = address_book_rows(&text, &base)?;
+        let rows = collection_rows(&text, &base, incomplete_book)?;
         Ok(rows.into_iter().filter(|r| r.is_addressbook).map(|r| r.url).collect())
     }
 
@@ -351,7 +352,7 @@ impl DavClient {
     #[instrument(skip_all)]
     pub async fn list_cards(&self, book: &str) -> Result<Vec<DavObject>, ProtocolError> {
         let (base, text) = self.request("PROPFIND", book, 1, propfind(&["d:getetag", "d:resourcetype"])).await?;
-        address_book_rows(&text, &base)?
+        collection_rows(&text, &base, incomplete_book)?
             .into_iter()
             .filter(|r| !r.is_addressbook && r.url.trim_end_matches('/') != base.as_str().trim_end_matches('/'))
             .map(|r| Ok(DavObject { etag: r.etag.ok_or_else(incomplete_book)?, url: r.url, ics: None }))
@@ -423,6 +424,7 @@ struct DavResponse {
     display_name: Option<String>,
     is_calendar: bool,
     has_resource_type: bool,
+    is_collection: bool,
     components: Option<Vec<String>>,
     principal: Option<String>,
     calendar_home: Option<String>,
@@ -444,11 +446,29 @@ fn incomplete_book() -> ProtocolError {
     ProtocolError::Http("incomplete address book response, sync again".into())
 }
 
-fn address_book_rows(xml: &str, base: &Url) -> Result<Vec<DavResponse>, ProtocolError> {
+/// Even for an empty collection, Depth:1 PROPFIND must describe the collection itself.
+/// A calendar-query REPORT, in contrast, can legitimately contain no responses.
+fn collection_rows(
+    xml: &str,
+    base: &Url,
+    incomplete: fn() -> ProtocolError,
+) -> Result<Vec<DavResponse>, ProtocolError> {
     let rows = parse_rows(xml, base, true)?;
-    // Even an empty Depth:1 PROPFIND must include the collection itself.
-    if rows.is_empty() || rows.iter().any(|r| !r.has_resource_type) {
-        return Err(incomplete_book());
+    let mut seen = std::collections::HashSet::new();
+    let mut found = false;
+    for row in &rows {
+        if !row.has_resource_type || !seen.insert(row.url.as_str()) {
+            return Err(incomplete());
+        }
+        if row.url.trim_end_matches('/') == base.as_str().trim_end_matches('/') {
+            if found || !(row.is_collection || row.is_calendar || row.is_addressbook) {
+                return Err(incomplete());
+            }
+            found = true;
+        }
+    }
+    if !found {
+        return Err(incomplete());
     }
     Ok(rows)
 }
@@ -526,6 +546,7 @@ fn parse_rows(xml: &str, base: &Url, strict: bool) -> Result<Vec<DavResponse>, P
                     (Some(DAV), "displayname") => r.display_name = text(),
                     (Some(DAV), "resourcetype") => {
                         r.has_resource_type = true;
+                        r.is_collection = p.children().any(|c| is(&c, DAV, "collection"));
                         r.is_calendar = p.children().any(|c| is(&c, CALDAV, "calendar"));
                         r.is_addressbook = p.children().any(|c| is(&c, CARDDAV, "addressbook"));
                     }
@@ -563,8 +584,25 @@ mod tests {
     }
 
     #[test]
+    fn propfind_needs_the_requested_collection_even_if_there_are_children() {
+        let home = "<response><href>/dav/calendars/me</href><propstat><prop>
+                    <resourcetype><collection/></resourcetype></prop>
+                    <status>HTTP/1.1 200 OK</status></propstat></response>";
+        let child = home.replace("/me", "/me/work/");
+        let xml = |body: &str| format!(r#"<multistatus xmlns="DAV:">{body}</multistatus>"#);
+        for error in [incomplete_book as fn() -> ProtocolError, incomplete_calendar] {
+            assert!(collection_rows(&xml(""), &base(), error).is_err());
+            assert!(collection_rows(&xml(&child), &base(), error).is_err());
+            assert!(collection_rows(&xml(&format!("{home}{child}{child}")), &base(), error).is_err());
+            assert_eq!(collection_rows(&xml(home), &base(), error).unwrap().len(), 1);
+            assert_eq!(collection_rows(&xml(&format!("{child}{home}")), &base(), error).unwrap().len(), 2);
+        }
+    }
+
+    #[test]
     fn a_partial_address_book_is_not_a_complete_listing() {
-        let good = "<d:response><d:href>/home/</d:href><d:propstat><d:prop><d:resourcetype/></d:prop>
+        let good = "<d:response><d:href>/dav/calendars/me/</d:href><d:propstat><d:prop>
+                    <d:resourcetype><d:collection/></d:resourcetype></d:prop>
                     <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>";
         for bad in [
             "<d:response><d:href>/book/</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response>",
@@ -572,7 +610,7 @@ mod tests {
              <d:status>HTTP/1.1 500 Error</d:status></d:propstat></d:response>",
         ] {
             let xml = format!(r#"<d:multistatus xmlns:d="DAV:">{good}{bad}</d:multistatus>"#);
-            assert!(address_book_rows(&xml, &base()).is_err());
+            assert!(collection_rows(&xml, &base(), incomplete_book).is_err());
         }
     }
 

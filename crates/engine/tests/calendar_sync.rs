@@ -69,10 +69,44 @@ async fn a_partial_download_keeps_existing_events_and_the_last_good_ctag() {
     let previous = s.work_events();
     let tag = s.store.calendar_ctag(s.work_id()).unwrap();
     s.server.delete_event(WORK, old);
-    s.server.put_event(WORK, "https://dav.example.org/cal/me/work/2.ics", "");
-    assert_eq!(s.sync_at(1100).await.unwrap().failed, 1);
-    assert_eq!(s.work_events(), previous);
-    assert_eq!(s.store.calendar_ctag(s.work_id()).unwrap(), tag);
+    let new = "https://dav.example.org/cal/me/work/2.ics";
+    for broken in [
+        "",
+        "<html>Unavailable</html>",
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:2\nDTSTART:20261214T090000Z\nEND:VEVENT",
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:2\nEND:VCALENDAR",
+        "BEGIN:VCALENDAR\nEND:VCALENDAR",
+    ] {
+        s.server.put_event(WORK, new, broken);
+        assert_eq!(s.sync_at(1100).await.unwrap().failed, 1);
+        assert_eq!(s.work_events(), previous);
+        assert_eq!(s.store.calendar_ctag(s.work_id()).unwrap(), tag);
+    }
+    s.server.put_event(WORK, new, &ics("2", "Review"));
+    let report = s.sync_at(1200).await.unwrap();
+    assert_eq!((report.fetched, report.removed), (1, 1));
+    assert_eq!(s.work_events(), vec![ics("2", "Review")]);
+}
+
+#[tokio::test]
+async fn complete_calendar_files_need_not_contain_a_dated_event() {
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    for (index, body) in [
+        "BEGIN:VTODO\nUID:task\nSUMMARY:Call\nEND:VTODO",
+        "METHOD:CANCEL\nBEGIN:VEVENT\nUID:cancel\nSTATUS:CANCELLED\nEND:VEVENT",
+        "BEGIN:VTIMEZONE\nTZID:Europe/Brussels\nBEGIN:STANDARD\nTZOFFSETTO:+0100\nEND:STANDARD\nEND:VTIMEZONE\n\
+         BEGIN:VEVENT\nUID:local\nDTSTART;TZID=Europe/Brussels:20261214T100000\nEND:VEVENT",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let file = format!("BEGIN:VCALENDAR\nVERSION:2.0\n{body}\nEND:VCALENDAR\n");
+        s.server.put_event(WORK, &format!("{WORK}{index}.ics"), &file);
+    }
+    let report = s.sync_at(1000).await.unwrap();
+    assert_eq!((report.fetched, report.failed), (3, 0));
 }
 
 #[tokio::test]
