@@ -145,6 +145,13 @@ impl MailState {
                     m.flags = *flags;
                 }
                 self.refresh_counts();
+                if self.search.is_some()
+                    || self.quick.unread
+                    || self.quick.flagged
+                    || matches!(self.list_order.by, rustle_storage::SortBy::Flag | rustle_storage::SortBy::Read)
+                {
+                    self.reload_messages();
+                }
             }
             Event::ActionFailed { error, .. } => {
                 self.status = Status::Error(error.clone());
@@ -268,6 +275,10 @@ impl MailState {
                     FolderEdit::Renamed { folder, .. } => Some(*folder),
                     _ => None,
                 });
+                if matches!(edit, FolderEdit::Renamed { .. }) {
+                    // The new path now has its predecessor's place in the saved order.
+                    self.reload();
+                }
                 // A new name can be one that is hidden by default (Sync Issues).
                 self.leave_hidden_folder();
             }

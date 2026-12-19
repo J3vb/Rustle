@@ -33,6 +33,8 @@ pub(super) enum MenuItem {
     Delete,
     OpenWindow,
     CopyText,
+    Print,
+    ReadAloud,
     SaveEml,
     ViewSource,
     ToggleColumn(Column),
@@ -101,6 +103,12 @@ impl MailView {
                     }
                     items.push((MenuItem::SaveEml, "menu-save-eml", "Save as .eml…"));
                     items.push((MenuItem::ViewSource, "menu-view-source", "View source"));
+                    if let Some(b) = self.print_button() {
+                        items.push((MenuItem::Print, "menu-print", b.label));
+                    }
+                    if let Some(b) = self.read_aloud_button() {
+                        items.push((MenuItem::ReadAloud, "menu-read-aloud", b.label));
+                    }
                 }
                 let all_read = self.state.selection_all(|m| m.flags.seen);
                 let all_flagged = self.state.selection_all(|m| m.flags.flagged);
@@ -191,6 +199,8 @@ impl MailView {
             MenuItem::Move => self.move_menu = true,
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
             MenuItem::OpenWindow => self.pop_out_selected(cx),
+            MenuItem::Print => self.print_open_mail(cx),
+            MenuItem::ReadAloud => self.toggle_read_aloud(cx),
             MenuItem::CopyText => self.copy_text(&CopyText, window, cx),
             MenuItem::SaveEml | MenuItem::ViewSource => {
                 if let Some(id) = self.state.selected().map(|m| m.id).filter(|_| self.state.selection_len() == 1) {

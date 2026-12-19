@@ -42,6 +42,15 @@ fn keys_that_change_mail_do_nothing_on_the_other_screens(cx: &mut TestAppContext
         view.update(cx, |v, cx| v.show_screen(screen, cx));
         cx.run_until_parked();
         rec.take();
+        cx.simulate_keystrokes("u f shift-u n");
+        let sent = rec.take();
+        assert!(
+            !sent.iter().any(|c| matches!(
+                c,
+                Command::SetFlags { .. } | Command::SetFlagsMany { .. } | Command::MarkFolderRead(_)
+            )),
+            "{screen:?}"
+        );
         cx.simulate_keystrokes("e a r c m delete ctrl-d");
         assert_eq!(moves_and_deletes(&rec), vec![], "{screen:?}");
         view.read_with(cx, |v, _| {

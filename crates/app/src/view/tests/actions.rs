@@ -145,6 +145,9 @@ fn in_the_narrowest_window_more_opens_everything_that_can_be_done(cx: &mut TestA
         "menu-move",
     ];
     assert_eq!(drawn(cx, &all), all);
+    let (print, aloud) = view.read_with(cx, |v, _| (v.print_button().is_some(), v.read_aloud_button().is_some()));
+    assert_eq!(cx.debug_bounds("menu-print").is_some(), print);
+    assert_eq!(cx.debug_bounds("menu-read-aloud").is_some(), aloud);
     click(cx, "menu-archive");
     assert_eq!(moves_and_deletes(&rec), vec![Command::Move { messages: vec![store_id], to: archive.unwrap() }]);
 

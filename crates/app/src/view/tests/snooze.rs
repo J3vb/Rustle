@@ -107,6 +107,8 @@ fn the_back_notice_hides_sender_and_subject_when_details_are_hidden(cx: &mut Tes
     let later = center(cx, "snooze-choice-0");
     cx.simulate_click(later, Modifiers::none());
 
+    // A sync can replace the cached id before the reminder fires.
+    view.update(cx, |v, _| v.snoozed.clear());
     set_clock(&view, cx, 15, 13);
     cx.executor().advance_clock(Duration::from_secs(21));
     cx.run_until_parked();

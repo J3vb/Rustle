@@ -90,6 +90,7 @@ impl MailState {
         }
         let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
         found.truncate(self.limit as usize);
+        self.complete_threads(&mut found);
         self.add_own_replies(&mut found);
         if !self.held.is_empty() {
             // Own answers come from other folders: one of them can be held too.

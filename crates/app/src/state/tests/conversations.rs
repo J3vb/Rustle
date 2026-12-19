@@ -224,7 +224,7 @@ fn search_results_and_the_setting_off_show_one_row_per_mail() {
 }
 
 #[test]
-fn paging_counts_messages_not_rows() {
+fn folded_actions_include_mail_past_the_page_boundary() {
     let (store, inbox, _) = store_with_conversation();
     // A page and a bit more mails in the same conversation, older than everything else.
     let extra = MESSAGE_PAGE + 100;
@@ -232,10 +232,11 @@ fn paging_counts_messages_not_rows() {
         (10..10 + extra).map(|uid| talk(uid, -(uid as i64), "Re: Plan", &format!("<m{uid}@x>"), &["<a@x>"])).collect();
     store.upsert_messages(inbox, &many).unwrap();
     let mut s = MailState::new(store);
-    assert_eq!(s.loaded_len(), MESSAGE_PAGE as usize);
+    s.select_message(0);
+    assert_eq!(s.selection().len(), extra as usize + 3);
     assert_eq!(s.messages.len(), 3);
-    assert_eq!(s.footer(), ListFooter::MoreHere);
-    assert!(s.show_more(), "the conversation grew, though no row was added");
+    s.show_more();
+    assert_eq!(s.selection().len(), extra as usize + 3);
     assert_eq!(s.messages.len(), 3);
     assert_eq!(s.loaded_len(), extra as usize + 5);
     assert!(matches!(s.thread_row(0), ThreadRow::Lead { count, .. } if count == extra as usize + 3));

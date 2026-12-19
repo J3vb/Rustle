@@ -13,6 +13,9 @@ fn opening_uncached_unread_message_fetches_and_marks_read() {
     assert_eq!(s.body, BodyView::Loading(id));
     assert_eq!(s.read_later, Some(id), "read after a moment, not right away");
     assert!(!s.selected().unwrap().flags.seen);
+    assert!(s.mark_read_if_still_open(id).is_empty(), "still downloading");
+    s.store().save_body(id, b"Subject: s2\r\n\r\nHello there\r\n").unwrap();
+    s.apply_event(&Event::BodyReady { message: id });
     let cmds = s.mark_read_if_still_open(id);
     assert!(matches!(cmds[..], [Command::SetFlags { change: FlagChange { seen: Some(true), .. }, .. }]));
     assert!(s.selected().unwrap().flags.seen);

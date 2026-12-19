@@ -266,3 +266,21 @@ fn leaving_the_folder_cancels_the_empty_question() {
     assert!(s.empty_folder().is_empty(), "it asks again");
     assert_eq!(s.messages.len(), 1);
 }
+
+#[test]
+fn changing_a_single_flag_refreshes_a_filtered_list_and_search() {
+    let (mut s, store, ..) = five();
+    let message = s.messages[0].id;
+    let marked = Flags { flagged: true, ..Default::default() };
+    store.set_message_flags(message, marked).unwrap();
+    s.set_quick_filter(rustle_storage::QuickFilter { flagged: true, ..Default::default() });
+    assert_eq!(s.messages.len(), 1);
+    let flags = Flags::default();
+    store.set_message_flags(message, flags).unwrap();
+    s.apply_event(&Event::FlagsUpdated { message, flags });
+    assert!(s.messages.is_empty());
+    s.set_search("is:flagged");
+    store.set_message_flags(message, marked).unwrap();
+    s.apply_event(&Event::FlagsUpdated { message, flags: marked });
+    assert_eq!(s.messages[0].id, message);
+}

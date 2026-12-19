@@ -7,6 +7,23 @@ use tracing::{debug, error};
 use super::MailState;
 
 impl MailState {
+    /// Paging may cut through a conversation. Complete those groups before calculating
+    /// action targets, using only the folders actually represented on screen.
+    pub(super) fn complete_threads(&self, found: &mut Vec<MessageSummary>) {
+        if !self.has_more || !self.grouping() || self.single.is_some() {
+            return;
+        }
+        let mut ids: std::collections::HashSet<_> = found.iter().map(|m| m.id).collect();
+        for folder in self.active_folder_ids() {
+            let threads: Vec<_> = found.iter().filter(|m| m.folder_id == folder).map(|m| m.thread).collect();
+            match self.store.folder_in_threads(folder, &threads) {
+                Ok(mail) => found.extend(mail.into_iter().filter(|m| ids.insert(m.id))),
+                Err(e) => error!(error = %e, "could not load the rest of the conversations"),
+            }
+        }
+        self.sort_rows(found);
+    }
+
     /// In a conversation, the answers the user sent are shown too, from the Sent folder,
     /// like Outlook and Gmail do. Not when the open folder is Sent itself.
     pub(super) fn add_own_replies(&self, found: &mut Vec<MessageSummary>) {
@@ -77,6 +94,26 @@ mod tests {
         assert_eq!(before.len(), 3);
         s.set_quick_filter_text_pending("plan".into());
         assert_eq!(s.selection(), before);
+    }
+
+    #[test]
+    fn sent_replies_are_skipped_by_range_and_unread_navigation_and_stay_snoozed() {
+        let (store, _, sent) = store_with_conversation();
+        store.upsert_messages(sent, &[talk(1, 60, "Re: Plan", "<me@x>", &["<a@x>"])]).unwrap();
+        let reply = store.list_messages(sent, 1, 0).unwrap()[0].id;
+        let mut s = MailState::new(store.clone());
+        for m in s.loaded_mut() {
+            m.flags.seen = m.id != reply;
+        }
+        assert_eq!(s.select_next_unread(), None);
+        s.set_thread_open(0, true);
+        s.select_message(0);
+        assert_eq!(s.extend_selection(1), Some(2));
+        assert_eq!(s.selection_len(), 2);
+        assert_eq!(s.select_next_unread(), None);
+        store.snooze(&[reply], i64::MAX).unwrap();
+        s.reload();
+        assert!(s.loaded().all(|m| m.id != reply));
     }
 
     /// Feature list: "Own replies shown inside conversations".

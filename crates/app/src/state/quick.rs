@@ -152,7 +152,7 @@ impl MailState {
         let moves = matches!(self.list_order.by, SortBy::Flag | SortBy::Read) && self.quick.is_empty();
         let Some(open) = self.selected().map(|m| m.id).filter(|_| moves && page > 0) else { return };
         // Everything is loaded and it is not there: it left the folder.
-        if found.len() <= page || found.iter().any(|m| m.id == open) {
+        if found.len() <= page || found[..page].iter().any(|m| m.id == open) {
             return;
         }
         let hidden = self.store.snoozed().is_ok_and(|all| all.iter().any(|(m, _)| m.id == open));

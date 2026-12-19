@@ -13,6 +13,7 @@ impl MailState {
     /// Drop any open body and its unpacked pictures/HTML so buffers don't stay resident.
     pub(super) fn clear_body(&mut self) {
         self.body = BodyView::Nothing;
+        self.read_later = None;
         self.pictures.clear();
         self.sent_pictures.clear();
         self.original = None;
@@ -92,6 +93,9 @@ impl MailState {
         let Some(ix) = self.selected_message.filter(|ix| self.messages.get(*ix).is_some_and(|m| m.id == id)) else {
             return Vec::new();
         };
+        if !matches!(&self.body, BodyView::Ready(open, _) if *open == id) || self.selection_len() != 1 {
+            return Vec::new();
+        }
         if self.read_later == Some(id) {
             self.read_later = None;
         }

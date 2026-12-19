@@ -199,23 +199,23 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("f5", SyncAll, ctx),
         KeyBinding::new("ctrl-`", ToggleActivity, ctx),
         KeyBinding::new("ctrl-,", OpenSettings, ctx),
-        KeyBinding::new("down", SelectNext, letters),
-        KeyBinding::new("j", SelectNext, letters),
-        KeyBinding::new("up", SelectPrev, letters),
-        KeyBinding::new("k", SelectPrev, letters),
-        KeyBinding::new("right", OpenThread, letters),
-        KeyBinding::new("left", CloseThread, letters),
-        KeyBinding::new("shift-down", ExtendDown, letters),
-        KeyBinding::new("shift-up", ExtendUp, letters),
-        KeyBinding::new("ctrl-a", SelectAll, letters),
-        KeyBinding::new("home", SelectFirst, letters),
-        KeyBinding::new("end", SelectLast, letters),
-        KeyBinding::new("alt-down", NextFolder, ctx),
-        KeyBinding::new("alt-up", PrevFolder, ctx),
-        KeyBinding::new("u", ToggleRead, letters),
-        KeyBinding::new("shift-u", MarkAllRead, letters),
-        KeyBinding::new("f", ToggleFlag, letters),
-        KeyBinding::new("n", NextUnread, letters),
+        KeyBinding::new("down", SelectNext, mail),
+        KeyBinding::new("j", SelectNext, mail),
+        KeyBinding::new("up", SelectPrev, mail),
+        KeyBinding::new("k", SelectPrev, mail),
+        KeyBinding::new("right", OpenThread, mail),
+        KeyBinding::new("left", CloseThread, mail),
+        KeyBinding::new("shift-down", ExtendDown, mail),
+        KeyBinding::new("shift-up", ExtendUp, mail),
+        KeyBinding::new("ctrl-a", SelectAll, mail),
+        KeyBinding::new("home", SelectFirst, mail),
+        KeyBinding::new("end", SelectLast, mail),
+        KeyBinding::new("alt-down", NextFolder, mail_ctrl),
+        KeyBinding::new("alt-up", PrevFolder, mail_ctrl),
+        KeyBinding::new("u", ToggleRead, mail),
+        KeyBinding::new("shift-u", MarkAllRead, mail),
+        KeyBinding::new("f", ToggleFlag, mail),
+        KeyBinding::new("n", NextUnread, mail),
         KeyBinding::new("shift-/", ShowKeys, letters),
         KeyBinding::new("?", ShowKeys, letters),
         KeyBinding::new("f1", ShowKeys, ctx),
@@ -236,7 +236,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("r", Reply, mail),
         KeyBinding::new("ctrl-shift-r", ReplyAll, mail_ctrl),
         KeyBinding::new("ctrl-f", Forward, mail_ctrl),
-        KeyBinding::new("ctrl-z", UndoDelete, letters),
+        KeyBinding::new("ctrl-z", UndoDelete, mail),
         KeyBinding::new("delete", DeleteMessage, mail),
         KeyBinding::new("ctrl-d", DeleteMessage, mail),
         KeyBinding::new("a", ArchiveMessage, mail),
@@ -246,7 +246,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("m", OpenMoveMenu, mail),
         KeyBinding::new("b", OpenSnoozeMenu, mail),
         KeyBinding::new("escape", CloseMenu, letters),
-        KeyBinding::new("ctrl-c", CopyText, letters),
+        KeyBinding::new("ctrl-c", CopyText, mail),
         KeyBinding::new("ctrl-e", FocusSearch, ctx),
         KeyBinding::new("ctrl-shift-k", quick_filter::FocusQuickFilter, mail_ctrl),
         KeyBinding::new("/", FocusSearch, letters),
@@ -342,6 +342,7 @@ pub struct MailView {
     reading_scroll: gpui::ScrollHandle,
     /// The message the reading pane showed last, to start a new one at its top.
     reading_shown: Option<MessageId>,
+    read_timer: Option<(MessageId, gpui::Task<()>)>,
     /// Decoded pictures of the open message, with their size in pixels.
     pictures: HashMap<String, (Arc<gpui::Image>, (f32, f32))>,
     /// Pictures already checked and found undrawable (SVG, bomb, bad bytes), keyed by bytes Arc.
@@ -586,6 +587,7 @@ impl MailView {
             draw_all_lines: std::env::var_os("RUSTLE_DRAW_ALL_LINES").is_some(),
             reading_scroll: gpui::ScrollHandle::new(),
             reading_shown: None,
+            read_timer: None,
             pictures: HashMap::new(),
             undrawable_pictures: HashMap::new(),
             picture_checks: HashMap::new(),
@@ -684,12 +686,10 @@ impl MailView {
                         _ => {}
                     }
                     let edited = matches!(event, rustle_engine::Event::FolderEdited { .. })
-                        .then(|| (view.state.hidden.clone(), view.state.selected_folder));
+                        .then_some(view.state.selected_folder);
                     view.state.apply_event(&event);
-                    if let Some((hidden, open)) = edited {
-                        if hidden != view.state.hidden {
-                            view.remember_sidebar(cx);
-                        }
+                    if let Some(open) = edited {
+                        view.remember_sidebar(cx);
                         view.top_of_list_if_moved(open);
                     }
                     let cmds = view.state.take_pending();
@@ -792,6 +792,11 @@ impl Render for MailView {
         self.check_pdf_big();
         self.state.settle_delete_question();
         self.body_layouts.borrow_mut().clear();
+        // A refresh or filter can reduce a multi-selection to one without a click.
+        if self.screen == Screen::Mail && self.state.selection_len() == 1 && self.state.body == BodyView::Nothing {
+            let cmds = self.state.open_selected();
+            self.send_all(cmds);
+        }
         // Problems the view itself put on the status line (an attachment that would
         // not save, a link that would not open) go in the notice list too.
         self.state.note_problem();
@@ -800,6 +805,7 @@ impl Render for MailView {
             BodyView::Ready(id, _) | BodyView::Loading(id) | BodyView::Failed(id, _) => Some(*id),
             BodyView::Nothing => None,
         };
+        self.sync_read_timer(cx);
         self.sync_reading(shown, cx);
         if shown != self.reading_shown {
             self.reading_shown = shown;
@@ -840,7 +846,7 @@ impl Render for MailView {
         let main = Self::tag_actions(div(), cx)
             .id("mail-view")
             .role(gpui::Role::Application)
-            .aria_label("Rustle")
+            .aria_label(self.mail_focus_label())
             .key_context(self.key_context())
             .on_action(cx.listener(Self::answer_delete_yes))
             .on_action(cx.listener(Self::answer_delete_no))

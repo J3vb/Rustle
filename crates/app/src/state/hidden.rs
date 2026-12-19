@@ -55,7 +55,13 @@ impl MailState {
         let Some(next) = next else { return };
         info!(from = %open, to = %next, "the open folder was hidden, another one opens");
         if self.all_inboxes || self.search.is_some() {
+            let scope = self.search_scope();
             self.selected_folder = Some(next);
+            if self.search.is_some() && self.search_scope() != scope {
+                self.selected_message = None;
+                self.clear_marks();
+                self.reload_messages();
+            }
         } else {
             self.select_folder(next);
         }
@@ -127,6 +133,33 @@ impl MailState {
         self.folder_edits.insert(folder, note);
     }
 
+    /// Folder preferences use account and path so they survive a fresh download.
+    fn move_folder_preferences(&mut self, note: &EditNote, new: Option<&str>) {
+        let prefix = format!("{}\n", note.email);
+        let under = format!("{}{}", note.path, note.delimiter);
+        let changed = |path: &str| {
+            if path == note.path || (!note.delimiter.is_empty() && path.starts_with(&under)) {
+                new.map(|p| format!("{p}{}", &path[note.path.len()..]))
+            } else {
+                Some(path.to_string())
+            }
+        };
+        let key = |k: String| match k.strip_prefix(&prefix) {
+            Some(path) => changed(path).map(|p| format!("{prefix}{p}")),
+            None => Some(k),
+        };
+        self.collapsed.folders = std::mem::take(&mut self.collapsed.folders).into_iter().filter_map(key).collect();
+        self.order.folders = std::mem::take(&mut self.order.folders)
+            .into_iter()
+            .filter_map(|(k, paths)| {
+                if !k.starts_with(&prefix) {
+                    return Some((k, paths));
+                }
+                Some((key(k)?, paths.iter().filter_map(|p| changed(p)).collect()))
+            })
+            .collect();
+    }
+
     /// After a folder edit: a renamed folder (`renamed`, its id) stays hidden under its
     /// new name, and a deleted one is forgotten, so a new folder with its name is not
     /// hidden at once. Notes of other edits wait for their own answer.
@@ -135,6 +168,7 @@ impl MailState {
             && let Some(mut note) = self.folder_edits.remove(&folder)
             && let Some(f) = self.folder(folder).cloned()
         {
+            self.move_folder_preferences(&note, Some(&f.path));
             let mut moved = self.hidden.rename(&note.email, &note.path, Some(&f.path), &note.delimiter);
             if note.hidden {
                 // Hidden by default under its old name, maybe not under the new one.
@@ -152,10 +186,11 @@ impl MailState {
         }
         let gone: Vec<FolderId> = self.folder_edits.keys().filter(|id| self.folder(**id).is_none()).copied().collect();
         for folder in gone {
-            if let Some(note) = self.folder_edits.remove(&folder)
-                && self.hidden.rename(&note.email, &note.path, None, &note.delimiter)
-            {
-                info!(%folder, "a deleted folder's hidden settings forgotten");
+            if let Some(note) = self.folder_edits.remove(&folder) {
+                self.move_folder_preferences(&note, None);
+                if self.hidden.rename(&note.email, &note.path, None, &note.delimiter) {
+                    info!(%folder, "a deleted folder's hidden settings forgotten");
+                }
             }
         }
     }

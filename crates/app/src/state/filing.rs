@@ -43,7 +43,8 @@ impl MailState {
             return Vec::new();
         }
         let Some((folder, name)) = self.open_folder().map(|f| (f.id, f.display_name())) else { return Vec::new() };
-        let warning = Status::Error(format!("All mail in {name} will be lost for good. Click Empty again to confirm."));
+        let warning =
+            Status::Error(format!("This deletes everything in {name} for good. Click Empty again to confirm."));
         if self.confirm_empty.as_ref().map(|(id, _)| *id) != Some(folder) || self.status != warning {
             self.confirm_empty = Some((folder, warning.clone()));
             self.status = warning;

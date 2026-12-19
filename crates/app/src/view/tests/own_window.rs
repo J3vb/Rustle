@@ -27,6 +27,11 @@ fn a_double_click_opens_the_mail_in_its_own_window(cx: &mut TestAppContext) {
     assert_eq!(drawn(own, &["reader", "reading", "reply", "delete"]), vec!["reader", "reading", "reply", "delete"]);
     assert!(drawn(own, &["sidebar", "message-0", "screen-calendar", "new-message"]).is_empty(), "no lists, no tabs");
 
+    own.simulate_keystrokes("b");
+    assert!(reader.read_with(own, |r, _| r.snooze_menu));
+    own.simulate_keystrokes("escape");
+    assert!(!reader.read_with(own, |r, _| r.snooze_menu));
+
     // The main window is free to go to another mail; the own window keeps its mail.
     cx.simulate_keystrokes("down");
     view.read_with(cx, |v, _| assert_eq!(v.state.selected().unwrap().id, second));
@@ -212,4 +217,16 @@ fn own_windows_follow_the_settings_and_close_with_the_main_window(cx: &mut TestA
     view.update(cx, |v, cx| v.close_readers(cx));
     cx.run_until_parked();
     assert_eq!(cx.windows().len(), 1, "they close together with the main window");
+}
+
+#[gpui::test]
+fn snooze_in_a_reader_updates_the_main_window(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (id, reader, own) = &mut windows[0];
+    let when = chrono::NaiveDate::from_ymd_opt(2099, 1, 1).unwrap().and_hms_opt(9, 0, 0).unwrap();
+    reader.update(own, |r, cx| r.snooze_until(when, cx));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert_eq!(v.snoozed[0].0.id, *id));
 }

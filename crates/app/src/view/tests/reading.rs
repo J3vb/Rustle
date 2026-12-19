@@ -94,19 +94,18 @@ fn uncached_message_is_downloaded_from_the_server(cx: &mut TestAppContext) {
     cx.executor().advance_clock(READ_DELAY);
     cx.run_until_parked();
 
-    // Play the engine's part on this thread.
+    // Only the download is requested while the message cannot be read.
+    let id = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
+    assert_eq!(rec.take(), vec![Command::FetchBody(id)]);
+    rt.block_on(pool.fetch_body(id)).unwrap();
+    rec.events.try_send(Event::BodyReady { message: id }).unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(READ_DELAY);
+    cx.run_until_parked();
     for cmd in rec.take() {
-        match cmd {
-            Command::FetchBody(id) => {
-                rt.block_on(pool.fetch_body(id)).unwrap();
-                rec.events.try_send(Event::BodyReady { message: id }).unwrap();
-            }
-            Command::SetFlags { message, change } => {
-                let flags = rt.block_on(pool.set_flags(message, change)).unwrap();
-                rec.events.try_send(Event::FlagsUpdated { message, flags }).unwrap();
-            }
-            other => panic!("unexpected command {other:?}"),
-        }
+        let Command::SetFlags { message, change } = cmd else { panic!("unexpected command {cmd:?}") };
+        let flags = rt.block_on(pool.set_flags(message, change)).unwrap();
+        rec.events.try_send(Event::FlagsUpdated { message, flags }).unwrap();
     }
     cx.run_until_parked();
     view.read_with(cx, |v, _| match &v.state.body {
@@ -124,6 +123,11 @@ fn uncached_message_is_downloaded_from_the_server(cx: &mut TestAppContext) {
 fn messages_become_read_only_after_staying_open(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail());
     let unread = |v: &MailView, ix: usize| !v.state.messages[ix].flags.seen;
+    view.read_with(cx, |v, _| {
+        for ix in [1, 3] {
+            v.state.store().save_body(v.state.messages[ix].id, b"Subject: test\r\n\r\nHello").unwrap();
+        }
+    });
     // Rows 1 and 3 are unread (odd UIDs, newest first). Arrow past 1, stop on 3.
     cx.simulate_keystrokes("down down down down");
     cx.executor().advance_clock(READ_DELAY / 2);
@@ -157,4 +161,25 @@ fn sizes_are_human_readable() {
     assert_eq!(human_size(512), "512 B");
     assert_eq!(human_size(2048), "2 KB");
     assert_eq!(human_size(3 * 1_048_576), "3.0 MB");
+}
+
+#[gpui::test]
+fn reading_requires_one_continuous_interval_with_the_message_visible(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let id = view.read_with(cx, |v, _| v.state.messages[1].id);
+    view.read_with(cx, |v, _| v.state.store().save_body(id, b"Subject: test\r\n\r\nHello").unwrap());
+    cx.simulate_keystrokes("down down");
+    cx.executor().advance_clock(READ_DELAY / 2);
+    cx.simulate_keystrokes("up down");
+    cx.executor().advance_clock(READ_DELAY / 2);
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(!v.state.messages[1].flags.seen));
+    cx.simulate_keystrokes("ctrl-2");
+    cx.executor().advance_clock(READ_DELAY);
+    cx.run_until_parked();
+    assert!(rec.take().iter().all(|cmd| !matches!(cmd, Command::SetFlags { .. })));
+    cx.simulate_keystrokes("ctrl-1");
+    cx.executor().advance_clock(READ_DELAY);
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(v.state.messages[1].flags.seen));
 }

@@ -156,3 +156,14 @@ fn switching_folders_during_debounce_preserves_pending_filter_text(cx: &mut Test
         assert!(v.state.messages.iter().all(|m| m.subject == "Deleted 1"));
     });
 }
+
+#[gpui::test]
+fn filtering_a_selection_down_to_one_opens_the_remaining_mail(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("down shift-down");
+    let id = view.read_with(cx, |v, _| v.state.messages[1].id);
+    rec.take();
+    click(cx, "quick-unread");
+    assert!(rec.take().contains(&Command::FetchBody(id)));
+    view.read_with(cx, |v, _| assert_eq!(v.state.body, BodyView::Loading(id)));
+}

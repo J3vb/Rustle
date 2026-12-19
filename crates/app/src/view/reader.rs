@@ -314,6 +314,8 @@ impl MailView {
         let (Some(main), Some(id)) = (self.main.clone(), self.state.single_id()) else { return };
         cx.defer(move |cx| {
             let _ = main.update(cx, |main, cx| {
+                main.refresh_snoozed();
+                cx.notify();
                 if main.state.removed_elsewhere(&[id]) {
                     main.after_selection(main.state.selected_message, cx);
                 }
@@ -369,6 +371,11 @@ impl MailView {
             .on_action(cx.listener(Self::delete_message))
             .on_action(cx.listener(Self::archive_message))
             .on_action(cx.listener(Self::open_move_menu))
+            .on_action(cx.listener(Self::open_snooze_menu))
+            .on_action(cx.listener(Self::view_source))
+            .on_action(cx.listener(Self::zoom_in))
+            .on_action(cx.listener(Self::zoom_out))
+            .on_action(cx.listener(Self::zoom_reset))
             .on_action(cx.listener(Self::reader_escape))
             .on_action(cx.listener(Self::copy_text))
             .on_action(cx.listener(Self::read_aloud_key))

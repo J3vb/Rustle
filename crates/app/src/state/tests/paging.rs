@@ -115,3 +115,38 @@ fn search_results_do_not_offer_older_mail_of_the_folder() {
 }
 
 // ---- Selecting several messages ----
+
+#[test]
+fn next_unread_loads_the_next_page_before_wrapping() {
+    let (store, inbox, _) = store_with_many(MESSAGE_PAGE + 1);
+    let read = Flags { seen: true, ..Default::default() };
+    let flags: Vec<_> = (2..=MESSAGE_PAGE + 1).map(|uid| (uid, read)).collect();
+    store.update_flags(inbox, &flags, i64::MAX).unwrap();
+    let mut s = MailState::new(store);
+    assert!(s.select_next_unread().is_some());
+    assert_eq!(s.selected().unwrap().uid, 1);
+}
+
+#[test]
+fn the_open_mail_at_the_extra_row_is_kept() {
+    let (store, _, _) = store_with_many(MESSAGE_PAGE + 1);
+    let mut s = MailState::new(store.clone());
+    s.sort_by(rustle_storage::SortBy::Read);
+    s.select_message(0);
+    let message = s.selected().unwrap().id;
+    let flags = Flags { seen: true, ..Default::default() };
+    store.set_message_flags(message, flags).unwrap();
+    s.apply_event(&Event::FlagsUpdated { message, flags });
+    assert_eq!(s.selected().unwrap().id, message);
+    assert_eq!(s.selected_message, Some(MESSAGE_PAGE as usize - 1));
+}
+
+#[test]
+fn a_notice_can_reach_beyond_ten_pages_in_its_own_folder() {
+    let (store, inbox, _) = store_with_many(MESSAGE_PAGE * 12);
+    let wanted = store.list_messages(inbox, 1, 0).unwrap()[0].id;
+    let mut s = MailState::new(store);
+    s.sort_by(rustle_storage::SortBy::Date);
+    assert!(s.show_message(inbox, wanted));
+    assert_eq!(s.selected().unwrap().id, wanted);
+}

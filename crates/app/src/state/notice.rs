@@ -64,14 +64,18 @@ impl MailState {
         if self.find_row(message, true) {
             return true;
         }
-        if !from_all_inboxes {
-            // Most likely moved to a folder this window does not know yet.
-            self.status = Status::Ok("That mail was moved or deleted".into());
+        // A known local message may be beyond the extra pages, particularly with oldest first.
+        if self.has_more
+            && let Ok(count) = self.store.count_messages(folder)
+            && count > self.limit
+        {
+            self.limit = count;
+            self.reload_messages();
+            if self.find_row(message, true) {
+                return true;
+            }
         }
-        if from_all_inboxes {
-            self.status =
-                Status::Ok("That mail is too old to open from the notice: it is further down this Inbox".into());
-        }
+        self.status = Status::Ok("That mail is outside the current list. Check the folder and filters.".into());
         false
     }
 }

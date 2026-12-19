@@ -80,7 +80,8 @@ impl MailView {
     }
 
     fn bring_back(&mut self, ids: Vec<MessageId>, notice: bool, cx: &mut Context<Self>) {
-        let back: Vec<_> = self.snoozed.iter().filter(|(m, _)| ids.contains(&m.id)).map(|(m, _)| m.clone()).collect();
+        // A sync may have reassigned the row id, or another window snoozed this message.
+        let back: Vec<_> = ids.iter().filter_map(|id| self.state.store().message_summary(*id).ok().flatten()).collect();
         self.send_all(vec![Command::SetFlagsMany {
             messages: ids,
             change: FlagChange { seen: Some(false), flagged: None, answered: None, tag: None },
