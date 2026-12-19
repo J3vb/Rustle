@@ -204,3 +204,16 @@ async fn servers_and_password_change_together_or_not_at_all() {
     assert_eq!((cfg.imap, cfg.smtp), (own.imap, own.smtp), "the old servers stay");
     assert_eq!(w.secrets.get(id, SecretKind::Password).unwrap().as_deref(), Some("old-pw"));
 }
+
+#[tokio::test]
+async fn smtp_must_accept_add_and_password_only_sign_in_before_any_secret_is_saved() {
+    use rustle_accounts::{SecretKind, SecretStore};
+    let w = world();
+    let refusing = RefusingSmtp(&w.server);
+    let setup = AccountSetup { backend: &refusing, ..w.setup() };
+    assert!(setup.add(telenet(), Some(Secret::new("bad"))).await.is_err());
+    assert!(w.store.list_accounts().unwrap().is_empty());
+    let id = w.setup().add(telenet(), Some(Secret::new("old"))).await.unwrap();
+    assert!(setup.sign_in(id, Some(Secret::new("bad")), None).await.is_err());
+    assert_eq!(w.secrets.get(id, SecretKind::Password).unwrap().as_deref(), Some("old"));
+}

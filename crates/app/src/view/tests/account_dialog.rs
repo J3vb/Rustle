@@ -241,3 +241,28 @@ fn switching_from_gmail_app_password_to_imap_keeps_spaces(cx: &mut TestAppContex
         other => panic!("expected AddAccount with unstripped IMAP password, got {other:?}"),
     }
 }
+
+#[gpui::test]
+fn cancelling_rejects_late_results_even_for_a_second_add_dialog(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| v.open_form(Mode::Add, cx));
+    cx.run_until_parked();
+    cx.simulate_input("one@outlook.com");
+    cx.simulate_keystrokes("enter");
+    let old = view.read_with(cx, |v, _| v.form_attempt.clone().unwrap());
+    cx.simulate_keystrokes("escape");
+    assert!(form_of(&view, cx).is_none());
+    view.update(cx, |v, cx| v.open_form(Mode::Add, cx));
+    cx.run_until_parked();
+    cx.simulate_input("two@outlook.com");
+    cx.simulate_keystrokes("enter");
+    for event in [
+        Event::AccountSetupFailed { account: None, error: "old error".into() },
+        Event::AccountAdded { account: rustle_domain::AccountId(9) },
+    ] {
+        rec.events.try_send(Event::SetupFinished { attempt: old.clone(), result: Box::new(event) }).unwrap();
+    }
+    cx.run_until_parked();
+    let form = form_of(&view, cx).expect("the second dialog stays open");
+    form.read_with(cx, |f, _| assert!(f.error.is_none() && f.busy));
+}

@@ -10,8 +10,10 @@ use crate::{Result, Store, StoreError};
 impl Store {
     /// The name put in front of the address in mail from this account.
     pub fn set_display_name(&self, id: AccountId, name: &str) -> Result<()> {
-        let n =
-            self.conn().execute("UPDATE accounts SET display_name = ?2 WHERE id = ?1", params![id.0, name.trim()])?;
+        let n = self.conn().execute(
+            "UPDATE accounts SET display_name = coalesce(nullif(?2, ''), email) WHERE id = ?1",
+            params![id.0, name.trim()],
+        )?;
         if n == 0 {
             return Err(StoreError::NotFound(id.to_string()));
         }
@@ -59,6 +61,30 @@ impl Store {
         save_password()?;
         tx.commit().map_err(StoreError::from)?;
         info!(reset_mail_cache = changed, "servers saved");
+        Ok(())
+    }
+
+    /// Keep a Gmail account, its cached folders and its ID when switching away from
+    /// an app password. Failed token storage rolls back the auth change.
+    pub fn enable_google_with<E: From<StoreError>>(
+        &self,
+        id: AccountId,
+        save_token: impl FnOnce() -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        use rustle_domain::{AuthKind, Provider};
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn).map_err(StoreError::from)?;
+        let changed = tx
+            .execute(
+                "UPDATE accounts SET auth = ?2 WHERE id = ?1 AND provider = ?3 AND auth = ?4",
+                params![id.0, AuthKind::OAuth2.as_str(), Provider::Gmail.as_str(), AuthKind::Password.as_str()],
+            )
+            .map_err(StoreError::from)?;
+        if changed != 1 {
+            return Err(StoreError::NotFound(id.to_string()).into());
+        }
+        save_token()?;
+        tx.commit().map_err(StoreError::from)?;
         Ok(())
     }
 

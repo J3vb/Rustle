@@ -180,7 +180,29 @@ impl Store {
 
     #[instrument(skip_all, fields(email = %cfg.email))]
     pub fn insert_account(&self, cfg: &AccountConfig) -> Result<AccountId> {
-        let conn = self.conn();
+        Self::insert_account_on(&self.conn(), cfg)
+    }
+
+    /// The CLI and UI may finish signing in at the same time. Recheck under SQLite's
+    /// write lock, using the same Unicode case folding as the initial form check.
+    pub fn insert_account_once(&self, cfg: &AccountConfig) -> Result<Option<AccountId>> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        let wanted = cfg.email.trim().to_lowercase();
+        {
+            let mut stmt = tx.prepare("SELECT email FROM accounts")?;
+            for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
+                if row?.trim().to_lowercase() == wanted {
+                    return Ok(None);
+                }
+            }
+        }
+        let id = Self::insert_account_on(&tx, cfg)?;
+        tx.commit()?;
+        Ok(Some(id))
+    }
+
+    fn insert_account_on(conn: &Connection, cfg: &AccountConfig) -> Result<AccountId> {
         conn.execute(
             // Never the id of a removed account (migration 34).
             "INSERT INTO accounts (id, display_name, email, provider, username, auth,
@@ -188,7 +210,7 @@ impl Store {
              VALUES ((SELECT max(coalesce((SELECT max(id) FROM accounts), 0), last) + 1 FROM id_floors
                 WHERE name = 'accounts'), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
-                cfg.display_name,
+                if cfg.display_name.trim().is_empty() { &cfg.email } else { &cfg.display_name },
                 cfg.email,
                 cfg.provider.as_str(),
                 cfg.username,

@@ -94,7 +94,7 @@ impl ContactSession for CardDavSession {
         let mut out = Vec::new();
         for (book, urls) in by_book {
             for card in self.client.fetch_cards(&book, &urls).await? {
-                let Some((name, emails)) = card.ics.as_deref().and_then(parse_vcard) else { continue };
+                let (name, emails) = card.ics.as_deref().and_then(parse_vcard).ok_or_else(incomplete)?;
                 out.push(RemoteContact { source: card.url, etag: card.etag, name, emails });
             }
         }
@@ -173,16 +173,7 @@ pub async fn sync_contacts_at(
     account: &Account,
     now: i64,
 ) -> Result<Option<ContactReport>, EngineError> {
-    if let Some(last) = store.dav_endpoint(account.id, SYNCED)?
-        && now >= last.checked_at
-        && now - last.checked_at < CONTACTS_EVERY_SECS
-    {
-        return Ok(None);
-    }
-    if let Some(failed) = store.dav_endpoint(account.id, FAILED)?
-        && now >= failed.checked_at
-        && now - failed.checked_at < FAILURE_RETRY_SECS
-    {
+    if recently_checked(store, account, now)? {
         return Ok(None);
     }
     let known = store.dav_endpoint(account.id, CARDDAV)?;
@@ -203,6 +194,7 @@ pub async fn sync_contacts_at(
         Err(e) => return Err(e.into()),
     };
     let session = backend.contacts(account, creds).await?;
+    let cached = known.as_ref().is_some_and(|e| e.url.is_some());
     let home = match known.and_then(|e| e.url) {
         Some(url) => url,
         None => match session.find_home(&start).await {
@@ -242,33 +234,70 @@ pub async fn sync_contacts_at(
         },
     };
 
-    let listed = match session.contact_versions(&home).await {
-        Ok(v) => v,
-        Err(e) => {
-            if e.is_auth() {
-                credentials.invalidate(account.id);
+    let result = async {
+        let listed = match session.contact_versions(&home).await {
+            Err(e) if cached && !oauth && !e.is_auth() => {
+                let Some(moved) = session.find_home(&start).await? else { return Err(e) };
+                if moved == home {
+                    return Err(e);
+                }
+                let versions = session.contact_versions(&moved).await?;
+                store.set_dav_endpoint(account.id, CARDDAV, Some(&moved), now)?;
+                info!("address book moved");
+                versions
             }
-            let _ = store.set_dav_endpoint(account.id, FAILED, None, now);
-            return Err(e);
+            other => other?,
+        };
+        apply_listing(store, account, session.as_ref(), listed, now).await
+    }
+    .await;
+    if let Err(e) = &result {
+        if e.is_auth() {
+            credentials.invalidate(account.id);
         }
-    };
+        let _ = store.set_dav_endpoint(account.id, FAILED, None, now);
+    }
+    result
+}
+
+fn recently_checked(store: &Store, account: &Account, now: i64) -> Result<bool, EngineError> {
+    for (key, interval) in [(SYNCED, CONTACTS_EVERY_SECS), (FAILED, FAILURE_RETRY_SECS)] {
+        if let Some(last) = store.dav_endpoint(account.id, key)?
+            && now >= last.checked_at
+            && now - last.checked_at < interval
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn incomplete() -> EngineError {
+    EngineError::Server("incomplete contact download, sync again".into())
+}
+
+async fn apply_listing(
+    store: &Store,
+    account: &Account,
+    session: &dyn ContactSession,
+    listed: Vec<(String, String)>,
+    now: i64,
+) -> Result<Option<ContactReport>, EngineError> {
     let local = store.contact_etags(account.id)?;
-    let changed: Vec<String> =
-        listed.iter().filter(|(s, etag)| local.get(s) != Some(etag)).map(|(s, _)| s.clone()).collect();
+    let changed: Vec<String> = listed
+        .iter()
+        .filter(|(s, etag)| etag.trim().is_empty() || local.get(s) != Some(etag))
+        .map(|(s, _)| s.clone())
+        .collect();
     let listed_sources: std::collections::HashSet<&str> = listed.iter().map(|(l, _)| l.as_str()).collect();
     let gone: Vec<String> = local.keys().filter(|s| !listed_sources.contains(s.as_str())).cloned().collect();
     let mut report = ContactReport::default();
     if !changed.is_empty() {
-        let fetched = match session.fetch_contacts(&changed).await {
-            Ok(c) => c,
-            Err(e) => {
-                if e.is_auth() {
-                    credentials.invalidate(account.id);
-                }
-                let _ = store.set_dav_endpoint(account.id, FAILED, None, now);
-                return Err(e);
-            }
-        };
+        let fetched = session.fetch_contacts(&changed).await?;
+        let mut missing: std::collections::HashSet<_> = changed.iter().map(String::as_str).collect();
+        if fetched.iter().any(|c| !missing.remove(c.source.as_str())) || !missing.is_empty() {
+            return Err(incomplete());
+        }
         for c in fetched {
             store.upsert_contact(account.id, &c.source, &c.etag, &c.name, &c.emails)?;
             report.fetched += 1;
@@ -285,6 +314,29 @@ pub async fn sync_contacts_at(
 mod tests {
     use super::*;
     use rustle_accounts::preset;
+
+    #[tokio::test]
+    async fn a_missing_card_prevents_pruning_and_empty_versions_are_refetched() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.insert_account(&preset(Provider::Gmail, "me@gmail.com", "Me")).unwrap();
+        let account = store.get_account(id).unwrap();
+        store.upsert_contact(id, "old", "", "Ann", &["old@example.org".into()]).unwrap();
+        let session = ListedContacts::new(|| Box::pin(async { Ok(Vec::new()) }));
+        let missing = vec![("unavailable".into(), "c1".into())];
+        assert!(apply_listing(&store, &account, &session, missing, 1).await.is_err());
+        assert!(store.contact_etags(id).unwrap().contains_key("old"));
+        assert!(store.dav_endpoint(id, SYNCED).unwrap().is_none());
+
+        let contact = RemoteContact {
+            source: "old".into(),
+            emails: vec!["new@example.org".into()],
+            ..Default::default()
+        };
+        session.cache.lock().unwrap().insert("old".into(), contact);
+        let listed = vec![("old".into(), String::new())];
+        assert_eq!(apply_listing(&store, &account, &session, listed, 2).await.unwrap().unwrap().fetched, 1);
+        assert_eq!(store.suggest_addresses("new").unwrap()[0].email, "new@example.org");
+    }
 
     #[test]
     fn where_contacts_come_from() {

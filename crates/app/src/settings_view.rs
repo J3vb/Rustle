@@ -77,6 +77,7 @@ pub fn fonts_to_offer(cx: &App) -> Vec<String> {
 
 pub struct SettingsView {
     pub settings: Settings,
+    pub save_failed: bool,
     fonts: Vec<String>,
     /// How many senders are on the "always show pictures" list.
     picture_senders: usize,
@@ -160,6 +161,7 @@ impl SettingsView {
         });
         Self {
             settings,
+            save_failed: false,
             fonts,
             picture_senders,
             lock: None,
@@ -841,7 +843,15 @@ impl Render for SettingsView {
                             .child(self.search.clone()),
                     )
                     .child(div().flex_1())
-                    .child(div().text_xs().text_color(Theme::muted()).child("Changes apply right away."))
+                    .child(if self.save_failed {
+                        div()
+                            .debug_selector(|| "settings-save-failed".into())
+                            .text_xs()
+                            .text_color(Theme::error())
+                            .child("Save failed. Changes apply only until you quit.")
+                    } else {
+                        div().text_xs().text_color(Theme::muted()).child("Changes apply right away.")
+                    })
                     .child(
                         crate::account_form::button("settings-close", "Close", true)
                             .on_click(cx.listener(|t, _, w, cx| t.close(&CloseSettings, w, cx))),

@@ -120,6 +120,24 @@ impl MailView {
         cx.notify();
     }
 
+    pub(super) fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let failed = match self.settings_file.save(&self.settings) {
+            Ok(()) => false,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not save settings");
+                self.state.status = Status::Error("Save failed. Settings apply only until you quit.".into());
+                true
+            }
+        };
+        if let Some(view) = &self.settings_view {
+            view.update(cx, |v, cx| {
+                v.save_failed = failed;
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
     /// Put new settings to work and save them.
     pub fn apply_settings(&mut self, new: Settings, cx: &mut Context<Self>) {
         if new == self.settings {
@@ -141,7 +159,6 @@ impl MailView {
         self.send_all(cmds);
         self.state.set_conversations(new.conversations);
         self.state.set_list_order(new.list_order);
-        self.settings_file.save(&new);
         crate::spellcheck::use_language(&new.spell_language);
         let reminders_on = new.calendar_reminders && !self.settings.calendar_reminders;
         let week_numbers = new.calendar_week_numbers;
@@ -151,6 +168,7 @@ impl MailView {
             self.look_choice = None;
         }
         self.settings = new;
+        self.save_settings(cx);
         if reminders_on {
             self.plan_reminders(cx);
             self.check_reminders(cx);

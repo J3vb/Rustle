@@ -136,14 +136,16 @@ impl GraphClient {
     /// The user's Outlook contacts that have an email address.
     #[instrument(skip_all)]
     pub async fn list_contacts(&self) -> Result<Vec<crate::contacts::RemoteContact>, ProtocolError> {
-        let first =
-            self.url(&["me", "contacts"], &[("$select", "id,changeKey,displayName,emailAddresses"), ("$top", "500")]);
+        let fields = &[("$select", "id,changeKey,displayName,emailAddresses"), ("$top", "500")];
+        let first = self.url(&["me", "contacts"], fields);
         let map_contact = |c: &Value| {
             let emails: Vec<String> = c
                 .get("emailAddresses")?
                 .as_array()?
                 .iter()
-                .filter_map(|e| e.get("address").and_then(Value::as_str).map(|a| a.trim().to_string()))
+                .map(|e| e.get("address")?.as_str().map(|a| a.trim().to_string()))
+                .collect::<Option<Vec<_>>>()?
+                .into_iter()
                 .filter(|a| a.contains('@'))
                 .collect();
             if emails.is_empty() {
@@ -156,7 +158,28 @@ impl GraphClient {
                 emails,
             }))
         };
-        Ok(self.each_page(first, map_contact).await?.into_iter().flatten().collect())
+        let mut contacts: Vec<_> = self.each_page(first, map_contact).await?.into_iter().flatten().collect();
+        let folders = &[("$select", "id"), ("$top", "100")];
+        let folder_id = |row: &Value| Some(row.get("id")?.as_str()?.to_owned());
+        let root = self.url(&["me", "contactFolders"], folders);
+        let mut pending = self.each_page(root, folder_id).await?;
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if seen.len() > MAX_PAGES || matches!(id.as_str(), "." | "..") {
+                return Err(incomplete());
+            }
+            let url = self.url(&["me", "contactFolders", &id, "contacts"], fields);
+            contacts.extend(self.each_page(url, map_contact).await?.into_iter().flatten());
+            let children = self.url(&["me", "contactFolders", &id, "childFolders"], folders);
+            pending.extend(self.each_page(children, folder_id).await?);
+        }
+        // Some tenants include the default folder in contactFolders.
+        seen.clear();
+        contacts.retain(|c| seen.insert(c.source.clone()));
+        Ok(contacts)
     }
 
     /// Where the user's calendars live; stored like a CalDAV calendar home.

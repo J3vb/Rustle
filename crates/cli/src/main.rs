@@ -8,14 +8,16 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use rustle_accounts::oauth::{self, OAuthClients};
+use rustle_accounts::oauth::{OAuthClients, OAuthSource};
 use rustle_accounts::presets::guess_provider;
 use rustle_accounts::{
-    CredentialSource, KeyringSecrets, MemorySecrets, SecretKind, SecretStore, StoredCredentials, preset,
+    BrowserAuthorizer, CredentialSource, KeyringSecrets, MemorySecrets, SecretKind, SecretStore, StoredCredentials,
+    preset,
 };
 use rustle_domain::{AccountId, AuthKind, FolderId, Provider, Security};
 use rustle_engine::fake::FakeBackend;
-use rustle_engine::{ImapBackend, MailBackend, SyncOptions, sync_account};
+use rustle_engine::setup::AccountSetup;
+use rustle_engine::{ImapBackend, MailBackend, SyncOptions, SyncReport, sync_account};
 use rustle_storage::paths::AppPaths;
 use rustle_storage::{Store, StoreError, Vault};
 use rustle_telemetry::TelemetryOptions;
@@ -178,18 +180,19 @@ async fn main() -> Result<()> {
     }
     let store = open_store(&paths)?;
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecrets);
-    let load_oauth = || OAuthClients::load(&paths.oauth_clients()).context("loading oauth_clients.toml");
+    let oauth = OAuthSource::File(paths.oauth_clients());
 
     match cli.command {
         Cmd::Paths | Cmd::Demo => unreachable!(),
         Cmd::Accounts(cmd) => accounts(cmd, &store, secrets, &paths.oauth_clients()).await?,
         Cmd::Sync { account } => {
-            let oauth_clients = load_oauth()?;
-            let creds = StoredCredentials::new(secrets, oauth_clients);
             let list = select_accounts(&store, account)?;
+            // Read oauth_clients.toml only when a selected account needs a token.
+            let creds = StoredCredentials::new(secrets, oauth);
             let mut failed = 0usize;
             for acc in list {
                 let r = sync_account(&store, &ImapBackend, &creds, &acc, &SyncOptions::default()).await;
+                failed += usize::from(!complete_sync(&r));
                 match r {
                     Ok(r) => writeln!(
                         std::io::stdout(),
@@ -203,7 +206,6 @@ async fn main() -> Result<()> {
                         r.duration.as_secs_f32()
                     )?,
                     Err(e) => {
-                        failed += 1;
                         // The server's words can hold terminal escape codes.
                         writeln!(
                             std::io::stdout(),
@@ -246,9 +248,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Send { account, to, subject, body } => {
             let acc = store.get_account(AccountId(account))?;
-            let oauth_clients =
-                if acc.config.auth == AuthKind::OAuth2 { load_oauth()? } else { OAuthClients::default() };
-            let creds = StoredCredentials::new(secrets, oauth_clients).credentials(&acc).await?;
+            let creds = StoredCredentials::new(secrets, oauth).credentials(&acc).await?;
             let msg = rustle_protocol::smtp::build(&rustle_protocol::smtp::Draft {
                 from: &acc.config.email,
                 to: &[to.as_str()],
@@ -260,6 +260,10 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn complete_sync(report: &Result<SyncReport, rustle_engine::EngineError>) -> bool {
+    report.as_ref().is_ok_and(|r| r.folder_errors.is_empty())
 }
 
 fn select_accounts(store: &Store, account: Option<i64>) -> Result<Vec<rustle_domain::Account>> {
@@ -275,6 +279,16 @@ async fn accounts(
     secrets: Arc<dyn SecretStore>,
     oauth_path: &std::path::Path,
 ) -> Result<()> {
+    let oauth = OAuthSource::File(oauth_path.to_owned());
+    let creds = StoredCredentials::new(secrets.clone(), oauth.clone());
+    let authorizer = BrowserAuthorizer::new(oauth);
+    let setup = AccountSetup {
+        store,
+        backend: &ImapBackend,
+        secrets: secrets.as_ref(),
+        authorizer: &authorizer,
+        credentials: &creds,
+    };
     match cmd {
         AccountsCmd::List => {
             for a in store.list_accounts()? {
@@ -335,21 +349,14 @@ async fn accounts(
             can_add(store, &cfg)?;
             let placeholder = (cfg.auth == AuthKind::Password).then(|| rustle_domain::Secret::new(cfg.email.clone()));
             rustle_engine::setup::validate(&cfg, placeholder.as_ref()).map_err(|e| anyhow::anyhow!("{e}"))?;
-            // Obtain credentials before creating the DB row so a cancelled or failed sign-in
-            // never leaves a half-added account behind.
-            let (kind, secret) = obtain_secret(&cfg, oauth_path).await?;
-            let id = store.insert_account(&cfg)?;
-            if let Err(e) = secrets.set(id, kind, &secret) {
-                let _ = store.delete_account(id);
-                return Err(e.into());
-            }
+            let password = prompt(&cfg)?;
+            let id = setup.add(cfg, password).await?;
             println!("credentials saved to the system keychain");
             println!("account {} added; run `rustle-cli sync --account {}`", id.0, id.0);
         }
         AccountsCmd::Signin { id } => {
             let acc = store.get_account(AccountId(id))?;
-            let (kind, secret) = obtain_secret(&acc.config, oauth_path).await?;
-            secrets.set(acc.id, kind, &secret)?;
+            setup.sign_in(acc.id, prompt(&acc.config)?, None).await?;
             println!("credentials saved to the system keychain");
         }
         AccountsCmd::Remove { id } => {
@@ -375,32 +382,20 @@ fn can_add(store: &Store, cfg: &rustle_domain::AccountConfig) -> Result<()> {
     Ok(())
 }
 
-async fn obtain_secret(
-    cfg: &rustle_domain::AccountConfig,
-    oauth_path: &std::path::Path,
-) -> Result<(SecretKind, zeroize::Zeroizing<String>)> {
-    match cfg.auth {
-        AuthKind::Password => {
-            let pw = zeroize::Zeroizing::new(match std::env::var("RUSTLE_PASSWORD") {
-                Ok(pw) => pw,
-                Err(_) => rpassword::prompt_password(format!("Password for {}: ", cfg.email))?,
-            });
-            if pw.trim().is_empty() {
-                bail!("the password is empty");
-            }
-            Ok((SecretKind::Password, pw))
-        }
-        AuthKind::OAuth2 => {
-            let clients = OAuthClients::load(oauth_path).context("loading oauth_clients.toml")?;
-            let provider = clients.provider(cfg.provider)?;
-            println!("A browser window opens for {} sign-in...", provider.name);
-            let tokens = oauth::authorize_interactive(&provider, &cfg.email).await?;
-            let rt = zeroize::Zeroizing::new(
-                tokens.refresh_token.clone().context("provider did not return a refresh token")?,
-            );
-            Ok((SecretKind::RefreshToken, rt))
-        }
+fn prompt(cfg: &rustle_domain::AccountConfig) -> Result<Option<rustle_domain::Secret>> {
+    let email = clean_terminal_text(&cfg.email);
+    if cfg.auth == AuthKind::OAuth2 {
+        println!("A browser window opens for {email} sign-in...");
+        return Ok(None);
     }
+    let pw = rustle_domain::Secret::new(match std::env::var("RUSTLE_PASSWORD") {
+        Ok(pw) => pw,
+        Err(_) => rpassword::prompt_password(format!("Password for {email}: "))?,
+    });
+    if pw.expose().trim().is_empty() {
+        bail!("the password is empty");
+    }
+    Ok(Some(pw))
 }
 
 #[cfg(test)]
@@ -418,6 +413,29 @@ mod tests {
         store.insert_account(&cfg).unwrap();
         cfg.email = " Me@Example.org ".into();
         assert!(can_add(&store, &cfg).is_err());
+    }
+
+    #[test]
+    fn a_partial_sync_is_a_failed_command() {
+        let mut report = SyncReport::default();
+        assert!(complete_sync(&Ok(report.clone())));
+        report.folder_errors.push(("INBOX".into(), "interrupted".into()));
+        assert!(!complete_sync(&Ok(report)));
+        assert!(!complete_sync(&Err(rustle_engine::EngineError::Server("offline".into()))));
+    }
+
+    #[tokio::test]
+    async fn a_password_account_ignores_a_broken_oauth_source() {
+        let account = rustle_domain::Account {
+            id: AccountId(1),
+            config: preset(Provider::Telenet, "me@telenet.be", "Me"),
+        };
+        let secrets = Arc::new(MemorySecrets::default());
+        secrets.set(account.id, SecretKind::Password, &std::process::id().to_string()).unwrap();
+        let broken = OAuthSource::File(".".into());
+        assert!(broken.clients().is_err());
+        let creds = StoredCredentials::new(secrets, broken);
+        assert!(creds.credentials(&account).await.is_ok());
     }
 
     #[test]

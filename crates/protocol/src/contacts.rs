@@ -86,6 +86,7 @@ fn valid_vcard_email(s: &str) -> bool {
 /// Name and email addresses from vCard text (version 3 or 4). The first card counts.
 pub fn parse_vcard(text: &str) -> Option<(String, Vec<String>)> {
     let mut in_card = false;
+    let mut complete = false;
     let (mut full, mut structured, mut org) = (None, None, None);
     let mut emails = Vec::new();
     for line in unfold(text) {
@@ -93,7 +94,10 @@ pub fn parse_vcard(text: &str) -> Option<(String, Vec<String>)> {
         let name = key.split(';').next().unwrap_or("").rsplit('.').next().unwrap_or("").to_ascii_uppercase();
         match name.as_str() {
             "BEGIN" if value.trim().eq_ignore_ascii_case("VCARD") => in_card = true,
-            "END" if value.trim().eq_ignore_ascii_case("VCARD") => break,
+            "END" if value.trim().eq_ignore_ascii_case("VCARD") => {
+                complete = in_card;
+                break;
+            }
             _ if !in_card => {}
             "FN" => full = Some(crate::headers::one_line(&unescape(value))),
             "N" => {
@@ -124,7 +128,7 @@ pub fn parse_vcard(text: &str) -> Option<(String, Vec<String>)> {
             _ => {}
         }
     }
-    if !in_card {
+    if !complete {
         return None;
     }
     let name = [full, structured, org].into_iter().flatten().find(|n| !n.is_empty()).unwrap_or_default();
@@ -151,6 +155,7 @@ mod tests {
         let org = "BEGIN:VCARD\nFN:\nORG:Bakkerij De Molen\\, Gent;Sales\nEMAIL:info@example.be\nEND:VCARD";
         assert_eq!(parse_vcard(org).unwrap(), ("Bakkerij De Molen, Gent".into(), vec!["info@example.be".into()]));
         assert_eq!(parse_vcard("not a card"), None);
+        assert_eq!(parse_vcard("BEGIN:VCARD\nFN:Truncated\n"), None);
     }
 
     #[test]

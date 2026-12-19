@@ -383,7 +383,53 @@ pub enum PasswordDialogEvent {
     Close,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveState {
+    Pending,
+    Cancelled,
+    Saved,
+}
+
+/// A lock can interrupt the expensive password check. Serialize only the actual keyring write
+/// against the lock, so the unlock screen always describes the key the vault will read.
+struct PasswordSlot {
+    slot: Arc<dyn KeySlot>,
+    state: std::sync::Mutex<SaveState>,
+}
+
+impl PasswordSlot {
+    fn new(slot: Arc<dyn KeySlot>) -> Self {
+        Self { slot, state: std::sync::Mutex::new(SaveState::Pending) }
+    }
+
+    fn cancel_or_saved(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *state == SaveState::Saved {
+            return true;
+        }
+        *state = SaveState::Cancelled;
+        false
+    }
+}
+
+impl KeySlot for PasswordSlot {
+    fn load(&self) -> Result<Option<String>, String> {
+        self.slot.load()
+    }
+
+    fn save(&self, value: &str) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *state != SaveState::Pending {
+            return Err("Password change cancelled by lock.".into());
+        }
+        self.slot.save(value)?;
+        *state = SaveState::Saved;
+        Ok(())
+    }
+}
+
 pub struct PasswordDialog {
+    pending: Option<Arc<PasswordSlot>>,
     ask: PasswordAsk,
     security: Security,
     current: Entity<TextInput>,
@@ -400,6 +446,7 @@ impl PasswordDialog {
     pub fn new(ask: PasswordAsk, security: Security, cx: &mut Context<Self>) -> Self {
         Self {
             ask,
+            pending: None,
             security,
             current: cx.new(|cx| TextInput::new("Current password", 1, cx).password()),
             new: cx.new(|cx| TextInput::new("New password", 2, cx).password()),
@@ -426,7 +473,10 @@ impl PasswordDialog {
             new: Zeroizing::new(self.new.read(cx).text().to_string()),
             repeat: Zeroizing::new(self.repeat.read(cx).text().to_string()),
         };
-        let (ask, security) = (self.ask, self.security.clone());
+        let ask = self.ask;
+        let pending = Arc::new(PasswordSlot::new(self.security.slot.clone()));
+        self.pending = Some(pending.clone());
+        let security = Security { slot: pending, key: self.security.key.clone() };
         self.busy = true;
         self.problem = None;
         cx.notify();
@@ -444,6 +494,11 @@ impl PasswordDialog {
             });
         })
         .detach();
+    }
+
+    /// Stop a pending change. If the write already finished, the new password is active.
+    pub fn saved_before_lock(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.cancel_or_saved())
     }
 
     fn cancel(&mut self, _: &CancelDialog, _: &mut Window, cx: &mut Context<Self>) {
@@ -558,6 +613,19 @@ mod tests {
             new: Zeroizing::new(new.into()),
             repeat: Zeroizing::new(repeat.into()),
         }
+    }
+
+    #[test]
+    fn locking_wins_before_a_keyring_write_and_observes_a_completed_write() {
+        let memory = Arc::new(MemorySlot::default());
+        let first = PasswordSlot::new(memory.clone());
+        let saved = made_up();
+        first.save(&saved).unwrap();
+        assert!(first.cancel_or_saved());
+        let late = PasswordSlot::new(memory.clone());
+        assert!(!late.cancel_or_saved());
+        assert!(late.save(&made_up()).is_err());
+        assert_eq!(memory.raw(), Some(saved));
     }
 
     #[test]

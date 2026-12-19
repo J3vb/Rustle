@@ -95,3 +95,15 @@ async fn a_refusing_server_is_no_address_book_but_gmail_without_a_token_must_sig
     assert!(err.is_auth(), "{err}");
     assert_eq!(s.store.dav_endpoint(id, CARDDAV).unwrap(), None, "not remembered as 'no address book'");
 }
+
+#[tokio::test]
+async fn a_moved_address_book_is_discovered_again() {
+    let s = setup();
+    s.server.serve_contacts("https://dav.example.org/old/");
+    s.sync_at(1000).await.unwrap();
+    let new = "https://dav.example.org/new/";
+    s.server.serve_contacts(new);
+    s.server.put_contact("1", "Ann", &["ann@example.net"]);
+    assert_eq!(s.sync_at(1000 + CONTACTS_EVERY_SECS).await.unwrap().unwrap().fetched, 1);
+    assert_eq!(s.store.dav_endpoint(s.account.id, CARDDAV).unwrap().unwrap().url.as_deref(), Some(new));
+}

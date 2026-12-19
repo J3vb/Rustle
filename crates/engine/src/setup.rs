@@ -11,6 +11,9 @@ use tracing::{Instrument, info, info_span, warn};
 use crate::EngineError;
 use crate::backend::MailBackend;
 
+mod attempt;
+pub use attempt::SetupAttempt;
+
 pub struct AccountSetup<'a> {
     pub store: &'a Store,
     pub backend: &'a dyn MailBackend,
@@ -61,17 +64,30 @@ fn is_this_computer(host: &str) -> bool {
 impl AccountSetup<'_> {
     /// Sign in, check the login works, then save the account and its secret.
     pub async fn add(&self, cfg: AccountConfig, password: Option<Secret>) -> Result<AccountId, EngineError> {
+        self.add_inner(cfg, password, &SetupAttempt::default()).await
+    }
+
+    pub(crate) async fn add_inner(
+        &self,
+        cfg: AccountConfig,
+        password: Option<Secret>,
+        attempt: &SetupAttempt,
+    ) -> Result<AccountId, EngineError> {
         let span = info_span!("add_account", provider = cfg.provider.as_str(), auth = ?cfg.auth);
         async {
             validate(&cfg, password.as_ref()).map_err(EngineError::Invalid)?;
             let wanted = cfg.email.trim().to_lowercase();
-            if self.store.list_accounts()?.iter().any(|a| a.config.email.to_lowercase() == wanted) {
+            if self.store.list_accounts()?.iter().any(|a| a.config.email.trim().to_lowercase() == wanted) {
                 return Err(EngineError::Invalid(format!("{} is already added.", cfg.email.trim())));
             }
             let (creds, kind, secret) = self.obtain(&cfg, password).await?;
             self.verify(&cfg, &creds).await?;
 
-            let id = self.store.insert_account(&cfg)?;
+            attempt.commit()?;
+            let id = self
+                .store
+                .insert_account_once(&cfg)?
+                .ok_or_else(|| EngineError::Invalid(format!("{} is already added.", cfg.email.trim())))?;
             if let Err(e) = self.secrets.set(id, kind, secret.expose()) {
                 warn!(error = %e, "could not save secret; account not added");
                 self.store.delete_account(id)?;
@@ -92,31 +108,36 @@ impl AccountSetup<'_> {
         password: Option<Secret>,
         servers: Option<(ServerConfig, ServerConfig)>,
     ) -> Result<(), EngineError> {
-        self.sign_in_inner(account, password, servers, None).await
+        self.sign_in_inner(account, password, servers, false, None, &SetupAttempt::default()).await
     }
 
-    /// Like [`Self::sign_in`], holding `commit_lock` around the final DB + secret commit so a
-    /// concurrent account removal cannot delete the row between `get_account` and `secrets.set`.
-    pub(crate) async fn sign_in_serialized(
+    /// Hold the engine's setup lock around the final write only. Removal may happen
+    /// while the browser is open, but never between confirming the row and saving its secret.
+    pub(crate) async fn sign_in_inner(
         &self,
         account: AccountId,
         password: Option<Secret>,
         servers: Option<(ServerConfig, ServerConfig)>,
-        commit_lock: &tokio::sync::Mutex<()>,
-    ) -> Result<(), EngineError> {
-        self.sign_in_inner(account, password, servers, Some(commit_lock)).await
-    }
-
-    async fn sign_in_inner(
-        &self,
-        account: AccountId,
-        password: Option<Secret>,
-        servers: Option<(ServerConfig, ServerConfig)>,
+        use_google: bool,
         commit_lock: Option<&tokio::sync::Mutex<()>>,
+        attempt: &SetupAttempt,
     ) -> Result<(), EngineError> {
         let span = info_span!("sign_in", %account, new_servers = servers.is_some());
         async {
-            let mut cfg = self.store.get_account(account)?.config;
+            let original = self.store.get_account(account)?.config;
+            let mut cfg = original.clone();
+            if use_google {
+                let gmail = rustle_accounts::preset(Provider::Gmail, &cfg.email, &cfg.display_name);
+                if cfg.provider != Provider::Gmail
+                    || cfg.auth != AuthKind::Password
+                    || cfg.imap != gmail.imap
+                    || cfg.smtp != gmail.smtp
+                    || cfg.username != gmail.username
+                {
+                    return Err(EngineError::Invalid("Use the standard Gmail servers to sign in with Google.".into()));
+                }
+                cfg.auth = AuthKind::OAuth2;
+            }
             if cfg.auth == AuthKind::Password && password.as_ref().is_none_or(|p| p.expose().is_empty()) {
                 return Err(EngineError::Invalid("Enter your password.".into()));
             }
@@ -126,15 +147,10 @@ impl AccountSetup<'_> {
                 }
                 cfg.imap = imap.clone();
                 cfg.smtp = smtp.clone();
-                validate(&cfg, password.as_ref()).map_err(EngineError::Invalid)?;
             }
+            validate(&cfg, password.as_ref()).map_err(EngineError::Invalid)?;
             let (creds, kind, secret) = self.obtain(&cfg, password).await?;
             self.verify(&cfg, &creds).await?;
-            if servers.is_some() {
-                // The password goes to the outgoing server at each send: it must take it now.
-                let probe = Account { id: account, config: cfg.clone() };
-                self.backend.check_send(&probe, &creds).await?;
-            }
             let _guard = match commit_lock {
                 Some(lock) => Some(lock.lock().await),
                 None => None,
@@ -143,21 +159,31 @@ impl AccountSetup<'_> {
             // old servers, nor the new servers with the old password.
             // Re-verify the account still exists under `commit_lock` so a concurrent removal
             // never leaves an orphaned secret in the OS credential store.
-            self.store.get_account(account)?;
+            let current = self.store.get_account(account)?.config;
+            if current.auth != original.auth || current.imap != original.imap || current.smtp != original.smtp {
+                return Err(EngineError::Invalid("The account changed. Open it again before signing in.".into()));
+            }
+            attempt.commit()?;
             self.credentials.invalidate(account);
             let save = || self.secrets.set(account, kind, secret.expose()).map_err(EngineError::from);
-            if servers.is_some() {
+            if use_google {
+                self.store.enable_google_with(account, save)?;
+                if let Err(e) = self.secrets.delete(account, SecretKind::Password) {
+                    warn!(error = %e, "could not remove the old Gmail app password");
+                }
+            } else if servers.is_some() {
                 self.store.set_servers_with(account, &cfg.imap, &cfg.smtp, save)?;
             } else {
                 save()?;
             }
-            if servers.is_some() {
+            if servers.is_some() || use_google {
                 // Custom host changed: forget auto-discovered DAV endpoints so they rediscover
                 // against the new host (leaving any manual caldav address untouched).
                 let _ = self.store.forget_dav_endpoint(account, "caldav");
                 let _ = self.store.forget_dav_endpoint(account, "carddav");
                 let _ = self.store.forget_dav_endpoint(account, "contacts_failed");
-                info!("servers changed");
+                let _ = self.store.forget_dav_endpoint(account, "contacts-synced");
+                info!("account connection changed");
             }
             self.credentials.invalidate(account);
             info!("signed in");
@@ -207,7 +233,8 @@ impl AccountSetup<'_> {
         let probe = Account { id: AccountId(0), config: cfg.clone() };
         let session = self.backend.connect(&probe, creds).await?;
         session.logout().await;
-        info!(host = %cfg.imap.host, "login accepted");
+        self.backend.check_send(&probe, creds).await?;
+        info!(host = %cfg.imap.host, "incoming and outgoing login accepted");
         Ok(())
     }
 }

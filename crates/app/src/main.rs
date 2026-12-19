@@ -362,9 +362,9 @@ fn open_main(
     back: Option<Back>,
     cx: &mut App,
 ) -> gpui::Task<anyhow::Result<gpui::WindowHandle<MailView>>> {
-    let settings_file = SettingsFile(Some(paths.config_dir.join("settings.json")));
     // Only the demo has no key (its store is in memory); it keeps its own quick sync time.
     let demo = security.is_none();
+    let settings_file = SettingsFile::for_profile(&paths.config_dir, demo);
     if !demo {
         engine_cfg.sync_interval = settings_file.load().sync_interval();
     }

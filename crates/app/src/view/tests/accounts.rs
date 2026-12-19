@@ -38,6 +38,14 @@ fn the_name_of_an_account_can_be_changed(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("form-name-saved").is_some());
     assert!(rec.take().is_empty(), "nothing goes to the server");
     view.read_with(cx, |v, _| assert_eq!(v.state.accounts[0].account.config.display_name, "Jeroen V."));
+    form.update(cx, |f, cx| f.set_name_for_test("   ", cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("form-name-saved").is_none());
+    cx.simulate_click(save, Modifiers::none());
+    view.read_with(cx, |v, _| {
+        let cfg = &v.state.accounts[0].account.config;
+        assert_eq!(cfg.display_name, cfg.email);
+    });
 }
 
 #[gpui::test]
@@ -83,4 +91,37 @@ fn removing_an_account_warns_about_local_mail_before_sending_the_command(cx: &mu
         assert!(warning.contains("drafts") && warning.contains("Outbox") && warning.contains("scheduled"));
     });
     assert!(rec.take().is_empty());
+}
+
+#[gpui::test]
+fn an_existing_gmail_account_can_switch_from_an_app_password(cx: &mut TestAppContext) {
+    let store = Store::open_in_memory().unwrap();
+    let mut cfg = preset(Provider::Gmail, "me@gmail.com", "Me");
+    cfg.auth = rustle_domain::AuthKind::Password;
+    let account = store.insert_account(&cfg).unwrap();
+    store.upsert_folder(account, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    let (_view, rec, cx) = open_with(cx, store);
+    open_account_dialog(cx);
+    let browser = center(cx, "gmail-browser");
+    cx.simulate_click(browser, Modifiers::none());
+    let submit = center(cx, "form-submit");
+    cx.simulate_click(submit, Modifiers::none());
+    assert_eq!(rec.take(), vec![Command::UseGoogle(account)]);
+}
+
+#[gpui::test]
+fn the_calendar_and_contacts_hints_point_to_account_settings(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    for event in [
+        Event::CalendarFailed { account, error: "expired".into(), needs_sign_in: true },
+        Event::ContactsFailed { account, error: "expired".into(), needs_sign_in: true },
+    ] {
+        view.update(cx, |v, _| {
+            v.state.apply_event(&event);
+            assert!(matches!(&v.state.status, Status::Error(s) if s.contains("gear")));
+        });
+    }
+    open_account_dialog(cx);
+    assert!(view.read_with(cx, |v, _| v.form.is_some()));
 }

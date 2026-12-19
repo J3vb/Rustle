@@ -2,14 +2,42 @@
 //! accounts with their own servers, the servers.
 
 use gpui::prelude::*;
-use gpui::{Context, div};
+use gpui::{Context, div, px};
 use rustle_domain::{AccountConfig, AuthKind, Provider};
 
-use super::parts::{button, label};
-use super::{AccountForm, FormEvent, Mode};
+use super::parts::{button, label, tab};
+use super::{AccountForm, FormEvent, GMAIL_APP_PASSWORDS, Mode};
 use crate::theme::{Theme, scaled};
 
 impl AccountForm {
+    pub(super) fn gmail_controls(&self, mut body: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        body = body.child(
+            div()
+                .flex()
+                .gap(px(6.))
+                .child(
+                    tab("gmail-browser", "Sign in with Google", !self.app_password)
+                        .on_click(cx.listener(|t, _, _, cx| t.set_app_password(false, cx))),
+                )
+                .child(
+                    tab("gmail-app-password", "Use an app password", self.app_password)
+                        .on_click(cx.listener(|t, _, _, cx| t.set_app_password(true, cx))),
+                ),
+        );
+        if self.app_password {
+            body = body.child(label("App password", self.password.clone())).child(
+                div().text_xs().text_color(Theme::muted()).child(format!(
+                    "Create one at {GMAIL_APP_PASSWORDS} (needs 2-step verification). Rustle connects to imap.gmail.com and smtp.gmail.com."
+                )),
+            );
+        } else {
+            body = body.child(div().text_xs().text_color(Theme::muted()).child(
+                "Your browser opens so you can sign in with Google. Rustle never sees your password.",
+            ));
+        }
+        body
+    }
+
     /// Fill the fields of an existing account with how it is set up now.
     pub fn set_current(&mut self, cfg: &AccountConfig, cx: &mut Context<Self>) {
         self.name.update(cx, |i, cx| i.set_text(cfg.display_name.clone(), cx));

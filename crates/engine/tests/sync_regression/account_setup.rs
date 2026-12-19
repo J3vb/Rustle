@@ -189,3 +189,67 @@ fn engine_adds_account_then_syncs_it() {
     }
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn two_browser_callbacks_can_add_a_mailbox_only_once() {
+    struct Both(tokio::sync::Barrier);
+
+    #[async_trait::async_trait]
+    impl rustle_accounts::Authorizer for Both {
+        async fn sign_in(
+            &self,
+            provider: Provider,
+            email: &str,
+        ) -> Result<rustle_accounts::TokenSet, rustle_accounts::AccountsError> {
+            self.0.wait().await;
+            rustle_accounts::Authorizer::sign_in(&FakeAuthorizer { refuse: false }, provider, email).await
+        }
+    }
+
+    let w = world();
+    let auth = Both(tokio::sync::Barrier::new(2));
+    let setup = AccountSetup { authorizer: &auth, ..w.setup() };
+    let gmail = |email| preset(Provider::Gmail, email, "Me");
+    let (a, b) = tokio::join!(setup.add(gmail("me@gmail.com"), None), setup.add(gmail("Me@gmail.com"), None));
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert_eq!(w.store.list_accounts().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_cancelled_add_is_discarded_and_gmail_can_change_auth_in_place() {
+    use rustle_domain::AuthKind;
+    use rustle_engine::setup::SetupAttempt;
+
+    let w = world();
+    let mut gmail = preset(Provider::Gmail, "me@gmail.com", "Me");
+    gmail.auth = AuthKind::Password;
+    let id = w.setup().add(gmail, Some(Secret::new("original"))).await.unwrap();
+    let handle = Engine::start(EngineConfig {
+        store: w.store.clone(),
+        backend: Arc::new(w.server.clone()),
+        credentials: Arc::new(StoredCredentials::new(w.secrets.clone(), OAuthClients::default())),
+        secrets: w.secrets.clone(),
+        authorizer: Arc::new(FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+        outbox: Default::default(),
+        watch: None,
+    });
+    let old = SetupAttempt::default();
+    assert!(old.cancel());
+    let add = Command::AddAccount { config: telenet(), password: Some(Secret::new("pw")) };
+    assert!(handle.offer_with_attempt(add, Some(old)));
+    let request = SetupAttempt::default();
+    assert!(handle.offer_with_attempt(Command::UseGoogle(id), Some(request.clone())));
+    let reply = tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        reply,
+        Event::SetupFinished { attempt: request, result: Box::new(Event::SignedIn { account: id }) }
+    );
+    handle.shutdown();
+    assert_eq!(w.store.list_accounts().unwrap().len(), 1);
+    assert_eq!(w.store.get_account(id).unwrap().config.auth, AuthKind::OAuth2);
+    assert!(w.secrets.get(id, SecretKind::RefreshToken).unwrap().is_some());
+    assert!(w.secrets.get(id, SecretKind::Password).unwrap().is_none());
+}

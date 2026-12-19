@@ -69,6 +69,8 @@ pub enum Command {
         /// New incoming and outgoing server, for an account with its own servers.
         servers: Option<(ServerConfig, ServerConfig)>,
     },
+    /// Switch an existing Gmail app-password account to browser sign-in.
+    UseGoogle(AccountId),
     RemoveAccount(AccountId),
     /// Check a written message and put it in the outbox; it is sent from there.
     /// `source`: the compose screen as it was, to change the message again later.
@@ -163,6 +165,7 @@ impl Command {
             Command::ExpungeFolder(f) => format!("ExpungeFolder folder={f}"),
             Command::AddAccount { .. } => "AddAccount".into(),
             Command::SignIn { account, servers, .. } => format!("SignIn {account} new_servers={}", servers.is_some()),
+            Command::UseGoogle(a) => format!("UseGoogle {a}"),
             Command::RemoveAccount(a) => format!("RemoveAccount {a}"),
             Command::SendOutbox => "SendOutbox".into(),
             Command::SaveDraftOnServer { account, draft, .. } => {
@@ -267,6 +270,11 @@ pub enum Event {
     FlagsChanged {
         changed: usize,
         error: Option<String>,
+    },
+    /// Results for a particular form request. Unscoped engine callers receive the inner event.
+    SetupFinished {
+        attempt: crate::setup::SetupAttempt,
+        result: Box<Event>,
     },
     AccountAdded {
         account: AccountId,

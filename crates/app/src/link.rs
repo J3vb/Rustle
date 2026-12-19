@@ -37,6 +37,10 @@ impl EngineLink {
 
     /// Like [`Self::send`], and says if the engine took the command.
     pub fn offer(&self, cmd: Command) -> bool {
+        self.offer_with_attempt(cmd, None)
+    }
+
+    pub fn offer_with_attempt(&self, cmd: Command, attempt: Option<rustle_engine::setup::SetupAttempt>) -> bool {
         #[cfg(test)]
         if let Some(sent) = &self.sent {
             if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
@@ -46,7 +50,7 @@ impl EngineLink {
         }
         match &self.handle {
             Some(h) => match h.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                Some(engine) => engine.offer(cmd),
+                Some(engine) => engine.offer_with_attempt(cmd, attempt),
                 None => {
                     tracing::debug!("engine is stopped; command dropped");
                     false

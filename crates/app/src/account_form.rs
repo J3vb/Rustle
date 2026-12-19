@@ -242,7 +242,11 @@ impl AccountForm {
                 cx.notify();
             }));
         }
-        for field in [&name, &password, &imap_port, &smtp_port] {
+        subs.push(cx.subscribe(&name, |this: &mut Self, _, _: &Changed, cx| {
+            this.name_saved = false;
+            cx.notify();
+        }));
+        for field in [&password, &imap_port, &smtp_port] {
             subs.push(cx.subscribe(field, |_: &mut Self, _, _: &Changed, cx| cx.notify()));
         }
         subs.push(cx.subscribe(&calendar_address, |this: &mut Self, field, _: &Changed, cx| {
@@ -261,6 +265,7 @@ impl AccountForm {
             this.aliases_saved = false;
             cx.notify();
         }));
+        let app_password = matches!(mode, Mode::Existing { provider: Provider::Gmail, auth: AuthKind::Password, .. });
         let kind = match &mode {
             Mode::Existing { auth: AuthKind::OAuth2, email, .. } => kind_for(email),
             _ => Kind::Imap,
@@ -290,7 +295,7 @@ impl AccountForm {
             error_details: None,
             details_open: false,
             browser_help_open: false,
-            app_password: false,
+            app_password,
             confirm_remove: false,
             servers_touched: false,
             current: None,
@@ -481,6 +486,7 @@ impl AccountForm {
     fn uses_password(&self) -> bool {
         match &self.mode {
             Mode::Add => self.kind == Kind::Imap || (self.kind == Kind::Gmail && self.app_password),
+            Mode::Existing { provider: Provider::Gmail, auth: AuthKind::Password, .. } => self.app_password,
             Mode::Existing { auth, .. } => *auth == AuthKind::Password,
         }
     }
@@ -501,13 +507,18 @@ impl AccountForm {
                 Ok(config) => Command::AddAccount { config, password },
                 Err(e) => return self.set_error(e, cx),
             },
+            Mode::Existing { account, provider: Provider::Gmail, auth: AuthKind::Password, .. }
+                if !self.app_password =>
+            {
+                Command::UseGoogle(*account)
+            }
             Mode::Existing { account, .. } => {
                 if password.as_ref().is_some_and(|p| p.expose().is_empty()) {
                     return self.set_error("Enter your password.".into(), cx);
                 }
                 // Changed servers are tried with this sign-in and only kept when it works.
                 let servers = match self.current.as_ref().filter(|_| self.servers_editable()) {
-                    Some(cur) => match custom_servers(&v) {
+                    Some(cur) => match servers::edited_servers(&v, Some(cur)) {
                         Ok(new) if (&new.0, &new.1) != (&cur.imap, &cur.smtp) => Some(new),
                         Ok(_) => None,
                         Err(e) => return self.set_error(e, cx),
@@ -729,32 +740,7 @@ impl Render for AccountForm {
                             }
                         }
                     }
-                    Kind::Gmail => {
-                        body = body.child(
-                            div()
-                                .flex()
-                                .gap(px(6.))
-                                .child(
-                                    tab("gmail-browser", "Sign in with Google", !self.app_password)
-                                        .on_click(cx.listener(|t, _, _, cx| t.set_app_password(false, cx))),
-                                )
-                                .child(
-                                    tab("gmail-app-password", "Use an app password", self.app_password)
-                                        .on_click(cx.listener(|t, _, _, cx| t.set_app_password(true, cx))),
-                                ),
-                        );
-                        if self.app_password {
-                            body = body.child(label("App password", self.password.clone())).child(
-                                div().text_xs().text_color(Theme::muted()).child(format!(
-                                    "Create one at {GMAIL_APP_PASSWORDS} (needs 2-step verification). Rustle connects to imap.gmail.com and smtp.gmail.com."
-                                )),
-                            );
-                        } else {
-                            body = body.child(div().text_xs().text_color(Theme::muted()).child(
-                                "Your browser opens so you can sign in with Google. Rustle never sees your password.",
-                            ));
-                        }
-                    }
+                    Kind::Gmail => body = self.gmail_controls(body, cx),
                     Kind::Outlook => {
                         body = body.child(div().text_xs().text_color(Theme::muted()).child(
                             "Your browser opens so you can sign in with Microsoft. Rustle never sees your password.",
@@ -762,11 +748,13 @@ impl Render for AccountForm {
                     }
                 }
             }
-            Mode::Existing { auth, .. } => {
+            Mode::Existing { provider, auth, .. } => {
                 body = body.child(div().text_xs().text_color(Theme::muted()).child(
                     "Removing this account deletes drafts on this PC and all unsent mail. Server copies stay there.",
                 ));
-                if *auth == AuthKind::Password {
+                if *auth == AuthKind::Password && *provider == Provider::Gmail {
+                    body = self.gmail_controls(body, cx);
+                } else if *auth == AuthKind::Password {
                     body = body.child(label("Password", self.password.clone()));
                 }
                 body = self.render_name_and_servers(body, cx);

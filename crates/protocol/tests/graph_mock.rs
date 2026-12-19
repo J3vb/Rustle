@@ -202,3 +202,22 @@ async fn reads_outlook_contacts_with_an_address() {
     assert_eq!(contacts[0].emails, vec!["ann@example.net"]);
     assert!(seen.lock().unwrap()[0].to_lowercase().contains("authorization: bearer tok"));
 }
+
+#[tokio::test]
+async fn outlook_contacts_include_nested_folders_and_stop_on_incomplete_pages() {
+    let nested = r#"{"value":[{"id":"c","emailAddresses":[{"address":"c@example.org"}]}]}"#;
+    for (reply, success) in [(nested, true), ("{}", false)] {
+        let (base, _) = serve(vec![
+            ("/v1.0/me/contactFolders/top/childFolders", r#"{"value":[{"id":"sub"}]}"#.into()),
+            ("/v1.0/me/contactFolders/sub/contacts", reply.into()),
+            ("/v1.0/me/contactFolders?", r#"{"value":[{"id":"top"}]}"#.into()),
+        ])
+        .await;
+        let result = GraphClient::new("tok", &base).unwrap().list_contacts().await;
+        if success {
+            assert_eq!(result.unwrap()[0].emails, vec!["c@example.org"]);
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}

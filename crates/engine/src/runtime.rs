@@ -13,11 +13,12 @@ use rustle_domain::{AccountId, FolderId, FolderRole};
 use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
 
+mod account_setup;
 mod after;
 
 use crate::actions::SessionPool;
 use crate::backend::MailBackend;
-use crate::setup::AccountSetup;
+use crate::setup::{AccountSetup, SetupAttempt};
 use crate::sync::{SyncOptions, sync_account_kept};
 
 mod calendars;
@@ -47,7 +48,7 @@ pub struct EngineConfig {
 }
 
 pub struct EngineHandle {
-    commands: Sender<Command>,
+    commands: Sender<(Command, Option<SetupAttempt>)>,
     pub events: Receiver<Event>,
     thread: Option<JoinHandle<()>>,
 }
@@ -60,7 +61,12 @@ impl EngineHandle {
     /// Like [`Self::send`], and says if the engine took the command. `false`: it was
     /// dropped (the engine stopped or is swamped).
     pub fn offer(&self, cmd: Command) -> bool {
-        let taken = self.commands.try_send(cmd).is_ok();
+        self.offer_with_attempt(cmd, None)
+    }
+
+    /// The account form keeps its copy of the attempt to cancel and identify the response.
+    pub fn offer_with_attempt(&self, cmd: Command, attempt: Option<SetupAttempt>) -> bool {
+        let taken = self.commands.try_send((cmd, attempt)).is_ok();
         if !taken {
             warn!("engine is not running; command dropped");
         }
@@ -73,7 +79,7 @@ impl EngineHandle {
     }
 
     fn stop(&mut self) {
-        let _ = self.commands.try_send(Command::Shutdown);
+        let _ = self.commands.try_send((Command::Shutdown, None));
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -202,7 +208,7 @@ impl Engine {
     }
 
     #[expect(clippy::too_many_lines, reason = "one match over every command; each arm is short")]
-    async fn run(self: Arc<Self>, commands: Receiver<Command>) {
+    async fn run(self: Arc<Self>, commands: Receiver<(Command, Option<SetupAttempt>)>) {
         info!(interval = ?self.cfg.sync_interval, "engine started");
         if let Err(e) = self.cfg.store.clear_pending_moves() {
             warn!(error = %e, "could not recover moves interrupted by shutdown");
@@ -233,15 +239,15 @@ impl Engine {
         loop {
             while busy.try_join_next().is_some() {}
             let mut scheduled = false;
-            let cmd = match &mut ticker {
+            let (cmd, form) = match &mut ticker {
                 Some(t) => tokio::select! {
                     _ = t.tick() => {
                         scheduled = true;
-                        Command::SyncAll
+                        (Command::SyncAll, None)
                     },
-                    c = commands.recv() => c.unwrap_or(Command::Shutdown),
+                    c = commands.recv() => c.unwrap_or((Command::Shutdown, None)),
                 },
-                None => commands.recv().await.unwrap_or(Command::Shutdown),
+                None => commands.recv().await.unwrap_or((Command::Shutdown, None)),
             };
             debug!(cmd = %cmd.summary(), "engine command");
             let permanent = matches!(cmd, Command::Expunge(_) | Command::ExpungeFolder(_));
@@ -315,57 +321,8 @@ impl Engine {
                         let _ = me.events.send(ev).await;
                     });
                 }
-                Command::AddAccount { config, password } => {
-                    let me = self.clone();
-                    let attempt = self.next_setup_attempt();
-                    self.spawn_reading(async move {
-                        let result = me.setup().add(config, password).await;
-                        match result {
-                            Ok(account) => {
-                                let _ = me.events.send(Event::AccountAdded { account }).await;
-                                me.clone().spawn_sync(account);
-                            }
-                            Err(e) if !me.is_newest_setup_attempt(attempt) => {
-                                info!(error = %e, "an older sign-in attempt ended; a newer one is running");
-                            }
-                            Err(e) => {
-                                warn!(error = %e, "adding account failed");
-                                let _ = me
-                                    .events
-                                    .send(Event::AccountSetupFailed { account: None, error: e.to_string() })
-                                    .await;
-                            }
-                        }
-                    });
-                }
-                Command::SignIn { account, password, servers } => {
-                    let me = self.clone();
-                    let attempt = self.next_setup_attempt();
-                    self.spawn_reading(async move {
-                        let result = me.setup().sign_in_serialized(account, password, servers, &me.setup_lock).await;
-                        match result {
-                            Ok(()) => {
-                                me.forget_connections(account).await;
-                                // The watch may have given up on the old sign-in; the sync below starts a new one.
-                                me.stop_watching(account);
-                                let _ = me.events.send(Event::SignedIn { account }).await;
-                                me.hurry_outbox(account, true);
-                                // Ensure a fresh sync runs AFTER the new credentials are saved even if an
-                                // earlier sync with stale credentials is currently finishing.
-                                me.clone().sync_after_now(account);
-                            }
-                            Err(e) if !me.is_newest_setup_attempt(attempt) => {
-                                info!(%account, error = %e, "an older sign-in attempt ended; a newer one is running");
-                            }
-                            Err(e) => {
-                                warn!(%account, error = %e, "sign-in failed");
-                                let _ = me
-                                    .events
-                                    .send(Event::AccountSetupFailed { account: Some(account), error: e.to_string() })
-                                    .await;
-                            }
-                        }
-                    });
+                Command::AddAccount { .. } | Command::SignIn { .. } | Command::UseGoogle(_) => {
+                    self.spawn_setup(cmd, form);
                 }
                 Command::RemoveAccount(account) => {
                     self.stop_watching(account);
@@ -388,7 +345,7 @@ impl Engine {
                             }
                         });
                     }
-                    let _ = self.events.send(ev).await;
+                    self.setup_result(form, ev).await;
                 }
                 Command::Send { account, mut draft, source } => {
                     let me = self.clone();

@@ -294,6 +294,7 @@ pub struct MailView {
     list_scroll: UniformListScrollHandle,
     focus: FocusHandle,
     form: Option<Open<AccountForm>>,
+    form_attempt: Option<rustle_engine::setup::SetupAttempt>,
     compose: Option<Open<ComposeView>>,
     /// Messages written in windows of their own.
     popped: Vec<compose_window::Popped>,
@@ -534,9 +535,9 @@ impl MailView {
             }
         });
         // Month or week: remembered for the next time.
-        let calendar_mode_sub = cx.subscribe(&calendar, |this: &mut Self, _, ev: &ModeChanged, _| {
+        let calendar_mode_sub = cx.subscribe(&calendar, |this: &mut Self, _, ev: &ModeChanged, cx| {
             this.settings.calendar_mode = ev.0;
-            this.settings_file.save(&this.settings);
+            this.save_settings(cx);
         });
         let web_request_sub = cx.subscribe(&calendar, |this: &mut Self, _, ev, cx| this.web_calendar_request(ev, cx));
         let (state, last_folder, can_save) = match only {
@@ -563,6 +564,7 @@ impl MailView {
             list_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             form: None,
+            form_attempt: None,
             compose: None,
             popped: Vec::new(),
             move_menu: false,
@@ -684,6 +686,7 @@ impl MailView {
                     if view.away.away.locking {
                         return;
                     }
+                    let Some(event) = view.current_event(event, cx) else { return };
                     match &event {
                         rustle_engine::Event::Relocated { .. } => view.a_delete_ended(&[]),
                         rustle_engine::Event::RelocateFailed { messages, .. } => view.a_delete_ended(messages),

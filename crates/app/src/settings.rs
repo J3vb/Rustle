@@ -259,17 +259,16 @@ impl Settings {
         }
     }
 
-    pub fn save(&self, path: &Path) {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        match serde_json::to_string_pretty(self) {
-            Ok(json) => match std::fs::write(path, json) {
-                Ok(()) => debug!(?self, "settings saved"),
-                Err(e) => warn!(error = %e, "could not save settings"),
-            },
-            Err(e) => warn!(error = %e, "could not encode settings"),
-        }
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        // Write and flush a sibling first. A full disk must leave the previous settings intact.
+        let mut pending = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer_pretty(pending.as_file_mut(), self).map_err(std::io::Error::other)?;
+        pending.as_file().sync_all()?;
+        pending.persist(path).map_err(|e| e.error)?;
+        debug!("settings saved");
+        Ok(())
     }
 }
 
@@ -278,14 +277,16 @@ impl Settings {
 pub struct SettingsFile(pub Option<PathBuf>);
 
 impl SettingsFile {
+    pub fn for_profile(dir: &Path, demo: bool) -> Self {
+        Self((!demo).then(|| dir.join("settings.json")))
+    }
+
     pub fn load(&self) -> Settings {
         self.0.as_deref().map(Settings::load).unwrap_or_default()
     }
 
-    pub fn save(&self, settings: &Settings) {
-        if let Some(path) = &self.0 {
-            settings.save(path);
-        }
+    pub fn save(&self, settings: &Settings) -> std::io::Result<()> {
+        self.0.as_deref().map_or(Ok(()), |path| settings.save(path))
     }
 }
 
@@ -376,7 +377,7 @@ mod tests {
             spell_language: "nl-BE".into(),
             check_updates: false,
         };
-        file.save(&s);
+        file.save(&s).unwrap();
         assert_eq!(file.load(), s);
         assert_eq!(s.sync_interval(), None);
 
@@ -392,9 +393,23 @@ mod tests {
     }
 
     #[test]
+    fn the_demo_cannot_read_or_change_a_real_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = SettingsFile::for_profile(dir.path(), false);
+        let demo = SettingsFile::for_profile(dir.path(), true);
+        let real = Settings { sync_minutes: 77, ..Default::default() };
+        file.save(&real).unwrap();
+        assert_eq!(demo.load(), Settings::default());
+        demo.save(&Settings::default()).unwrap();
+        assert_eq!(file.load(), real);
+        file.save(&Settings::default()).unwrap();
+        assert_eq!(file.load(), Settings::default());
+    }
+
+    #[test]
     fn without_a_file_nothing_is_written() {
         let file = SettingsFile(None);
-        file.save(&Settings::default());
+        file.save(&Settings::default()).unwrap();
         assert_eq!(file.load(), Settings::default());
     }
 

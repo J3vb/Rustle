@@ -85,3 +85,24 @@ fn tab_follows_the_address() {
     assert_eq!(kind_for("a@telenet.be"), Kind::Imap);
     assert_eq!(suggested_servers("nope"), (String::new(), String::new()));
 }
+
+#[test]
+fn password_edits_preserve_explicit_modes_including_a_local_imap_143() {
+    let mut cfg = preset(Provider::Custom, "me@example.org", "Me");
+    cfg.imap.host = "127.0.0.1".into();
+    cfg.imap.port = 143;
+    cfg.imap.security = Security::Plain;
+    cfg.smtp.host = "mail.example.org".into();
+    cfg.smtp.security = Security::Tls;
+    let mut v = values("me@example.org", "pw");
+    v.imap_host = cfg.imap.host.clone();
+    v.imap_port = "143".into();
+    v.smtp_host = cfg.smtp.host.clone();
+    let (imap, smtp) = servers::edited_servers(&v, Some(&cfg)).unwrap();
+    assert_eq!(imap, cfg.imap);
+    assert_eq!(smtp, cfg.smtp);
+    v.smtp_port = "2525".into();
+    let (imap, smtp) = servers::edited_servers(&v, Some(&cfg)).unwrap();
+    assert_eq!(imap, cfg.imap);
+    assert_eq!(smtp.security, Security::StartTls);
+}

@@ -176,10 +176,13 @@ impl crate::contacts::ContactSession for FakeBackend {
         Ok(st.contacts.home.clone())
     }
 
-    async fn contact_versions(&self, _home: &str) -> Result<Vec<(String, String)>, EngineError> {
+    async fn contact_versions(&self, home: &str) -> Result<Vec<(String, String)>, EngineError> {
         let st = self.state.lock().unwrap();
         if st.contacts.reject {
             return Err(EngineError::Auth("fake address book said 403".into()));
+        }
+        if st.contacts.home.as_deref() != Some(home) {
+            return Err(EngineError::Server("404: address book moved".into()));
         }
         Ok(st.contacts.cards.values().map(|c| (c.source.clone(), c.etag.clone())).collect())
     }

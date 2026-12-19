@@ -143,7 +143,7 @@ impl MailView {
         self.quick_filter_round = self.quick_filter_round.wrapping_add(1);
         self.state.sort_by(by);
         self.settings.list_order = self.state.list_order();
-        self.settings_file.save(&self.settings);
+        self.save_settings(cx);
         self.after_list_change(cx);
     }
 

@@ -76,7 +76,7 @@ impl MailState {
                 self.status = Status::Error(if let Some(advice) = self.permission_advice(*account, error) {
                     format!("{email} contacts: {advice}")
                 } else if *needs_sign_in {
-                    format!("{email}: contacts need you to sign in again (click the account)")
+                    format!("{email}: contacts need you to sign in again (open the gear beside the account)")
                 } else {
                     format!("{email} contacts: {error}")
                 });
@@ -89,7 +89,7 @@ impl MailState {
                     .map(|t| t.account.config.email.clone())
                     .unwrap_or_default();
                 self.status = Status::Error(if *needs_sign_in {
-                    format!("{email}: calendar needs you to sign in again (click the account)")
+                    format!("{email}: calendar needs you to sign in again (open the gear beside the account)")
                 } else {
                     format!("{email} calendar: {error}")
                 });
@@ -165,6 +165,7 @@ impl MailState {
                 // The store has the truth now, also for rows the server refused.
                 self.reload();
             }
+            Event::SetupFinished { result, .. } => self.apply_event(result),
             Event::AccountAdded { .. } => {
                 self.status = Status::Ok("Account added".into());
                 self.reload();

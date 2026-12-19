@@ -90,15 +90,8 @@ impl PeopleClient {
             if let Some(t) = &token {
                 url.query_pairs_mut().append_pair("pageToken", t);
             }
-            let mut page = self.get_json(url).await?;
-            if let Some(items) = page.get_mut(list_key).and_then(Value::as_array_mut) {
-                for item in std::mem::take(items) {
-                    if let Some(contact) = to_contact(&item) {
-                        out.push(contact);
-                    }
-                }
-            }
-            token = page.get("nextPageToken").and_then(Value::as_str).map(str::to_string);
+            let page = self.get_json(url).await?;
+            token = read_page(&page, list_key, &mut out)?;
             match &token {
                 None => break,
                 // A list that is not read to its end must not count as the whole list: the
@@ -134,6 +127,35 @@ impl PeopleClient {
         )?;
         people.extend(other);
         Ok(people)
+    }
+}
+
+fn read_page(page: &Value, key: &str, out: &mut Vec<RemoteContact>) -> Result<Option<String>, ProtocolError> {
+    let incomplete = || ProtocolError::Http("incomplete Google contacts response, sync again".into());
+    let items = match page.get(key) {
+        Some(Value::Array(items)) => items.as_slice(),
+        // Google may omit an empty repeated field. Require an explicit zero count in that case.
+        None if page.get("totalItems").or_else(|| page.get("totalPeople")).and_then(Value::as_u64) == Some(0) => &[],
+        _ => return Err(incomplete()),
+    };
+    for person in items {
+        if person.get("resourceName").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
+            return Err(incomplete());
+        }
+        if let Some(addresses) = person.get("emailAddresses") {
+            let entries = addresses.as_array().ok_or_else(incomplete)?;
+            if entries.iter().any(|e| e.get("value").and_then(Value::as_str).is_none()) {
+                return Err(incomplete());
+            }
+        }
+        if let Some(contact) = to_contact(person) {
+            out.push(contact);
+        }
+    }
+    match page.get("nextPageToken") {
+        None => Ok(None),
+        Some(Value::String(t)) if !t.trim().is_empty() => Ok(Some(t.clone())),
+        _ => Err(incomplete()),
     }
 }
 
@@ -181,6 +203,21 @@ mod tests {
         let none: Value =
             serde_json::from_str(r#"{"resourceName":"people/c2","names":[{"displayName":"X"}]}"#).unwrap();
         assert_eq!(to_contact(&none), None);
+    }
+
+    #[test]
+    fn incomplete_pages_cannot_be_used_to_remove_contacts() {
+        for page in [
+            r#"{}"#,
+            r#"{"connections":{}}"#,
+            r#"{"connections":[{}]}"#,
+            r#"{"connections":[{"resourceName":"people/1","emailAddresses":[{}]}]}"#,
+            r#"{"connections":[],"nextPageToken":2}"#,
+        ] {
+            assert!(read_page(&serde_json::from_str(page).unwrap(), "connections", &mut vec![]).is_err());
+        }
+        let empty = serde_json::json!({"totalItems":0});
+        assert!(read_page(&empty, "connections", &mut vec![]).is_ok());
     }
 
     #[test]

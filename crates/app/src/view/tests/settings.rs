@@ -276,6 +276,9 @@ fn own_sign_in_ids_are_saved_from_settings_into_the_file(cx: &mut TestAppContext
     let note = dialog.read_with(cx, |d, _| d.sign_in.as_ref().unwrap().note.clone());
     assert!(matches!(&note, Some(Ok(text)) if text.starts_with("Saved")), "{note:?}");
     assert!(cx.debug_bounds("sign-in-note").is_some());
+    dialog.update(cx, |d, cx| d.fill_sign_in(["changed", ""], "", cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sign-in-note").is_none());
 }
 
 /// The arrow keys move the cursor in a sign-in box; they must not jump to another tab.
@@ -302,4 +305,20 @@ fn no_sign_in_boxes_without_a_file(cx: &mut TestAppContext) {
     pick(cx, "account-order-is-standard");
     assert!(cx.debug_bounds("sign-in-ids").is_none());
     assert!(settings_dialog(&view, cx).read_with(cx, |d, _| d.sign_in.is_none()));
+}
+
+#[gpui::test]
+fn an_unwritable_settings_file_is_visible_in_the_dialog(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("not-a-directory");
+    std::fs::write(&blocker, "keep").unwrap();
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.use_settings(crate::settings::SettingsFile::for_profile(&blocker, false), cx);
+    });
+    cx.simulate_resize(gpui::size(px(1300.), px(900.)));
+    open_settings_dialog(&view, cx);
+    pick(cx, "notify-off");
+    assert!(cx.debug_bounds("settings-save-failed").is_some());
+    assert_eq!(std::fs::read_to_string(blocker).unwrap(), "keep");
 }

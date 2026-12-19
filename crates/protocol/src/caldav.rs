@@ -343,18 +343,19 @@ impl DavClient {
     #[instrument(skip_all)]
     pub async fn list_addressbooks(&self, home: &str) -> Result<Vec<String>, ProtocolError> {
         let (base, text) = self.request("PROPFIND", home, 1, propfind(&["d:resourcetype"])).await?;
-        Ok(parse_multistatus(&text, &base)?.into_iter().filter(|r| r.is_addressbook).map(|r| r.url).collect())
+        let rows = address_book_rows(&text, &base)?;
+        Ok(rows.into_iter().filter(|r| r.is_addressbook).map(|r| r.url).collect())
     }
 
     /// Every card in an address book, with its version tag but not its content.
     #[instrument(skip_all)]
     pub async fn list_cards(&self, book: &str) -> Result<Vec<DavObject>, ProtocolError> {
         let (base, text) = self.request("PROPFIND", book, 1, propfind(&["d:getetag", "d:resourcetype"])).await?;
-        Ok(parse_multistatus(&text, &base)?
+        address_book_rows(&text, &base)?
             .into_iter()
-            .filter(|r| !r.is_addressbook && r.url.trim_end_matches('/') != book.trim_end_matches('/'))
-            .filter_map(|r| Some(DavObject { etag: r.etag?, url: r.url, ics: None }))
-            .collect())
+            .filter(|r| !r.is_addressbook && r.url.trim_end_matches('/') != base.as_str().trim_end_matches('/'))
+            .map(|r| Ok(DavObject { etag: r.etag.ok_or_else(incomplete_book)?, url: r.url, ics: None }))
+            .collect()
     }
 
     /// Download these cards; the vCard text comes in `DavObject::ics`.
@@ -372,11 +373,17 @@ impl DavClient {
 </card:addressbook-multiget>"#
             );
             let (base, text) = self.request("REPORT", book, 1, body).await?;
-            out.extend(
-                parse_multistatus(&text, &base)?
-                    .into_iter()
-                    .filter_map(|r| Some(DavObject { etag: r.etag?, url: r.url, ics: r.address_data })),
-            );
+            let mut missing: std::collections::HashSet<_> = chunk.iter().map(String::as_str).collect();
+            for r in parse_rows(&text, &base, true)? {
+                if !missing.remove(r.url.as_str()) {
+                    return Err(incomplete_book());
+                }
+                let data = r.address_data.filter(|s| !s.trim().is_empty()).ok_or_else(incomplete_book)?;
+                out.push(DavObject { etag: r.etag.ok_or_else(incomplete_book)?, url: r.url, ics: Some(data) });
+            }
+            if !missing.is_empty() {
+                return Err(incomplete_book());
+            }
         }
         Ok(out)
     }
@@ -432,6 +439,19 @@ struct DavResponse {
 /// event in the list of all events is about 20 nodes, so this allows some 50,000 events;
 /// the answer itself is also capped at 20 MB.
 const MAX_DAV_XML_NODES: u32 = 1_000_000;
+
+fn incomplete_book() -> ProtocolError {
+    ProtocolError::Http("incomplete address book response, sync again".into())
+}
+
+fn address_book_rows(xml: &str, base: &Url) -> Result<Vec<DavResponse>, ProtocolError> {
+    let rows = parse_rows(xml, base, true)?;
+    // Even an empty Depth:1 PROPFIND must include the collection itself.
+    if rows.is_empty() || rows.iter().any(|r| !r.has_resource_type) {
+        return Err(incomplete_book());
+    }
+    Ok(rows)
+}
 
 fn incomplete_calendar() -> ProtocolError {
     ProtocolError::Http("incomplete calendar listing, sync again".into())
@@ -540,6 +560,20 @@ mod tests {
 
     fn base() -> Url {
         Url::parse("https://dav.example.org/dav/calendars/me/").unwrap()
+    }
+
+    #[test]
+    fn a_partial_address_book_is_not_a_complete_listing() {
+        let good = "<d:response><d:href>/home/</d:href><d:propstat><d:prop><d:resourcetype/></d:prop>
+                    <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>";
+        for bad in [
+            "<d:response><d:href>/book/</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response>",
+            "<d:response><d:href>/book/</d:href><d:propstat><d:prop><d:resourcetype/></d:prop>
+             <d:status>HTTP/1.1 500 Error</d:status></d:propstat></d:response>",
+        ] {
+            let xml = format!(r#"<d:multistatus xmlns:d="DAV:">{good}{bad}</d:multistatus>"#);
+            assert!(address_book_rows(&xml, &base()).is_err());
+        }
     }
 
     #[test]
