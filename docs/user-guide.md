@@ -92,6 +92,8 @@ Above an open mail sits one row of buttons, each with an icon, in three groups: 
 
 Rules sort new mail in the Inbox by themselves. Right-click a mail and pick **Make a rule…** (the sender is filled in), or right-click an account and pick **Mail rules…**. A rule says: if the sender, the receiver or the subject has some text, then mark it read, flag it, move it to Trash or move it to a folder. Upper and lower case do not matter. Rules run top to bottom after each sync; a rule that moves a mail is the last one for that mail. Mail a rule moves away or marks read gives no new-mail notice. **Run on Inbox now** runs the rules on what is already in the Inbox. **Turn off** keeps a rule without using it. A rule that moves to a folder goes away when that folder is deleted.
 
+If Rustle is recovering a folder after an interrupted deletion, rules targeting that folder wait until the destination is known again. When a server cannot tell a message moved back to the Inbox apart from a new delivery, Rustle skips automatic rules for both copies. You may see a notification for each. You can still run the rules manually.
+
 ## Empty Trash and Junk
 
 In Trash and Junk, the **Empty** button above the list deletes everything in the folder for good. It asks first.
@@ -159,6 +161,8 @@ The **Contacts** tab at the top (Ctrl+3) lists the people in your Gmail, Outlook
 After an upgrade, Rustle may ask you to check addresses saved by an older version before you can write to the group. Choose **Keep fixed address** to keep using that address, or **Follow** beside a matching local contact to use future changes to their address. Remove any outdated address with ✕. Check every member so nobody is silently left out.
 
 To enter a name containing `@` or a semicolon, put it in quotes, as in `"Shop @ Work" <shop@example.org>`. If an address already follows a contact, typing it again keeps the link. To use it as a fixed address, remove the group member first and add the address again.
+
+If a contact changes to an address already entered separately in the same group, the group keeps one entry that follows the contact. Rustle asks you to check the group first if that address follows another person or still needs review.
 
 Right-click: a message (or a selection of several) gives a menu with reply, forward, mark read, flag, archive, spam, move and delete. A folder gives **Mark all read**, **New folder inside…**, **Rename…** and **Delete…**. An account name gives **New folder…** and **Sync now**. Esc or a click next to the menu closes it.
 ## Folders
@@ -256,7 +260,7 @@ Click the small wheel behind an account's name. There you can change **Your name
 
 If you change the incoming IMAP server or port, Rustle asks you to confirm first. The change clears cached mail and permanently removes local snoozes. Rustle downloads the mail again. Move rules remain paused until you choose their destination folders on the new server. If a folder deletion was interrupted, sync the account first so Rustle can try to recover the folder.
 
-Pending drafts stay on this PC when you switch servers. A copy may remain on your previous server. Open and close a draft to upload a copy to the new server.
+Pending drafts stay on this PC when you switch servers. A copy may remain on your previous server. When you reopen a forwarded draft, Rustle can recover its attachments from a complete local copy if the file names and order match. Wait for the attachment check to finish. If a file is unavailable, check the original message or the old server for a copy before removing the unavailable entry. Close the reviewed draft to queue a copy for the new server.
 
 ## Signature
 
