@@ -228,7 +228,9 @@ impl Visit for FieldCollector {
         if field.name() == "message" {
             let _ = write!(self.message, "{value:?}");
         } else {
-            let _ = write!(self.fields, "{}={:?} ", field.name(), value);
+            // `%value` arrives here too, unquoted: quote it like a string, so the scrubber
+            // sees the whole value and not only its first word.
+            self.record_str(field, &format!("{value:?}"));
         }
     }
 }
@@ -627,13 +629,18 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(BufferLayer::new(buf.clone()));
         with_default(subscriber, || {
             tracing::info!(subject = "Top Secret Invoice 42", calendar = "Family Holidays", "loaded");
+            let name = String::from("Medical Appointments");
+            tracing::info!(calendar = %name, "loaded");
         });
         let snap = buf.snapshot();
-        assert_eq!(snap.len(), 1);
-        let line = format!("{} {}", snap[0].message, snap[0].fields);
+        assert_eq!(snap.len(), 2);
+        let line = format!("{} {} {}", snap[0].message, snap[0].fields, snap[1].fields);
         let scrubbed = crate::scrub::Scrubber::new().scrub(&line);
         assert!(
-            !scrubbed.contains("Secret") && !scrubbed.contains("Invoice") && !scrubbed.contains("Holidays"),
+            !scrubbed.contains("Secret")
+                && !scrubbed.contains("Invoice")
+                && !scrubbed.contains("Holidays")
+                && !scrubbed.contains("Appointments"),
             "multi-word sensitive values must not leak: raw={line} scrubbed={scrubbed}"
         );
     }

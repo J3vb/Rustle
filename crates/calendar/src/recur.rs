@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Duration, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, NaiveDateTime, NaiveTime, Offset, TimeZone, Utc};
 use rrule::{RRule, Tz as RTz, Unvalidated};
 use tracing::debug;
 
@@ -155,9 +155,15 @@ fn frame_of(t: &EventTime) -> Frame {
 
 fn resolve_local_in_zone(local: NaiveDateTime, zone: chrono_tz::Tz) -> DateTime<RTz> {
     let rz = RTz::Tz(zone);
+    // A time the clock skips is read with the offset from before the jump (RFC 5545
+    // §3.3.5), so it moves on by the real jump: 02:30 becomes 03:30 when 02:00 jumps to 03:00.
     rz.from_local_datetime(&local)
         .earliest()
-        .or_else(|| local.checked_add_signed(Duration::hours(1)).and_then(|t| rz.from_local_datetime(&t).earliest()))
+        .or_else(|| {
+            let before = zone.from_local_datetime(&(local - Duration::hours(6))).earliest()?;
+            let offset = Duration::seconds(i64::from(before.offset().fix().local_minus_utc()));
+            local.checked_sub_signed(offset).map(|utc| rz.from_utc_datetime(&utc))
+        })
         .unwrap_or_else(|| rz.from_utc_datetime(&local))
 }
 
@@ -569,29 +575,29 @@ fn repeat(
         return Ok(Vec::new());
     };
     let rule_before = until.map_or(max_before, |u| u.min(max_before));
-    let in_any_window = |dt: DateTime<RTz>| windows.iter().any(|&(after, before)| dt >= after && dt <= before);
-
+    // Each window has its own budget, so one window full of times leaves room for the others.
+    let cap = usize::from(MAX_PER_EVENT);
+    let mut used = vec![0usize; windows.len()];
+    let mut room_for = |dt: DateTime<RTz>| {
+        let open: Vec<usize> =
+            (0..windows.len()).filter(|&i| windows[i].0 <= dt && dt <= windows[i].1 && used[i] < cap).collect();
+        open.iter().for_each(|&i| used[i] += 1);
+        (!open.is_empty(), used.iter().all(|n| *n >= cap))
+    };
     let mut dates = Vec::new();
-    if rule_before >= start {
-        for dt in set.into_iter().take(MAX_STEPS) {
-            if dt > rule_before {
-                break;
-            }
-            if in_any_window(dt) {
-                dates.push(dt);
-                if dates.len() >= usize::from(MAX_PER_EVENT) {
-                    break;
-                }
-            }
+    for dt in set.into_iter().take(MAX_STEPS).take_while(|dt| rule_before >= start && *dt <= rule_before) {
+        let (room, full) = room_for(dt);
+        if room {
+            dates.push(dt);
+        }
+        if full {
+            break;
         }
     }
     // RFC 5545 §3.8.5.2: UNTIL bounds RRULE only, never explicit RDATE entries.
     for d in &ev.rdates {
-        if dates.len() >= usize::from(MAX_PER_EVENT) {
-            break;
-        }
         let dt = in_frame(d, frame);
-        if in_any_window(dt) && !exdates.contains(&dt) && !dates.contains(&dt) {
+        if !exdates.contains(&dt) && !dates.contains(&dt) && room_for(dt).0 {
             dates.push(dt);
         }
     }
@@ -626,365 +632,5 @@ fn parse_until(value: &str, frame: Frame) -> Option<DateTime<RTz>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ics::parse;
-    use chrono::NaiveDate;
-
-    const BRUSSELS: DisplayZone = DisplayZone::Zone(chrono_tz::Europe::Brussels);
-
-    fn at(y: i32, m: u32, d: u32, h: u32, min: u32) -> NaiveDateTime {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, min, 0).unwrap()
-    }
-
-    fn month(y: i32, m: u32) -> (NaiveDateTime, NaiveDateTime) {
-        let next = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-        (at(y, m, 1, 0, 0), at(next.0, next.1, 1, 0, 0))
-    }
-
-    fn cal(body: &str) -> Vec<VEvent> {
-        parse(&format!("BEGIN:VCALENDAR\n{body}\nEND:VCALENDAR"))
-    }
-
-    #[test]
-    fn each_time_a_repeating_event_happens_has_its_own_reminder() {
-        let evs = cal("BEGIN:VEVENT\nUID:w\nSUMMARY:Standup\nDTSTART;TZID=Europe/Brussels:20261207T093000\n\
-DTEND;TZID=Europe/Brussels:20261207T100000\nRRULE:FREQ=WEEKLY;COUNT=3\n\
-BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT15M\nEND:VALARM\n\
-BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER;RELATED=END:-PT5M\nEND:VALARM\n\
-BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER;VALUE=DATE-TIME:20261207T070000Z\nEND:VALARM\nEND:VEVENT");
-        let (from, to) = month(2026, 12);
-        let found = expand(&evs, from, to, &BRUSSELS);
-        let reminders: Vec<_> = found.iter().map(|o| o.reminders.clone()).collect();
-        assert_eq!(
-            reminders,
-            vec![
-                vec![at(2026, 12, 7, 9, 15), at(2026, 12, 7, 9, 55)],
-                vec![at(2026, 12, 14, 9, 15), at(2026, 12, 14, 9, 55)],
-                vec![at(2026, 12, 21, 9, 15), at(2026, 12, 21, 9, 55)],
-            ],
-            "the fixed moment is left out: it cannot belong to all three"
-        );
-    }
-
-    #[test]
-    fn a_reminder_is_shown_in_the_zone_of_the_screen() {
-        // 09:00 in New York is 15:00 in Brussels. One day before an all-day event is the day before at midnight.
-        let evs = cal("BEGIN:VEVENT\nUID:ny\nSUMMARY:Call\nDTSTART;TZID=America/New_York:20261210T090000\n\
-DTEND;TZID=America/New_York:20261210T100000\nBEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT30M\nEND:VALARM\n\
-BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER;VALUE=DATE-TIME:20261210T120000Z\nEND:VALARM\nEND:VEVENT\n\
-BEGIN:VEVENT\nUID:day\nSUMMARY:Birthday\nDTSTART;VALUE=DATE:20261220\n\
-BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT9H\nEND:VALARM\nEND:VEVENT\n\
-BEGIN:VEVENT\nUID:none\nSUMMARY:Quiet\nDTSTART:20261222T100000Z\nEND:VEVENT");
-        let (from, to) = month(2026, 12);
-        let found = expand(&evs, from, to, &BRUSSELS);
-        let of = |name: &str| found.iter().find(|o| o.summary == name).unwrap().reminders.clone();
-        assert_eq!(of("Call"), vec![at(2026, 12, 10, 13, 0), at(2026, 12, 10, 14, 30)]);
-        assert_eq!(of("Birthday"), vec![at(2026, 12, 19, 15, 0)]);
-        assert!(of("Quiet").is_empty());
-    }
-
-    #[test]
-    fn weekly_meeting_with_a_skipped_week() {
-        let evs = cal("BEGIN:VEVENT\nUID:w\nSUMMARY:Standup\nDTSTART;TZID=Europe/Brussels:20261207T093000\n\
-DTEND;TZID=Europe/Brussels:20261207T100000\nRRULE:FREQ=WEEKLY;COUNT=4\n\
-EXDATE;TZID=Europe/Brussels:20261214T093000\nEND:VEVENT");
-        let (from, to) = month(2026, 12);
-        let days: Vec<u32> =
-            expand(&evs, from, to, &BRUSSELS).iter().map(|o| chrono::Datelike::day(&o.start)).collect();
-        assert_eq!(days, vec![7, 21, 28]);
-        let first = &expand(&evs, from, to, &BRUSSELS)[0];
-        assert_eq!((first.start, first.end), (at(2026, 12, 7, 9, 30), at(2026, 12, 7, 10, 0)));
-    }
-
-    #[test]
-    fn times_move_to_the_display_zone_and_follow_summer_time() {
-        // 09:00 in New York is 15:00 in Brussels in winter...
-        let evs = cal(
-            "BEGIN:VEVENT\nUID:ny\nDTSTART;TZID=America/New_York:20261201T090000\nDTEND;TZID=America/New_York:20261201T100000\nEND:VEVENT",
-        );
-        let (from, to) = month(2026, 12);
-        assert_eq!(expand(&evs, from, to, &BRUSSELS)[0].start, at(2026, 12, 1, 15, 0));
-        // ...and a weekly Brussels event stays at 09:00 across the switch to summer time.
-        let evs = cal(
-            "BEGIN:VEVENT\nUID:b\nDTSTART;TZID=Europe/Brussels:20270322T090000\nDTEND;TZID=Europe/Brussels:20270322T093000\nRRULE:FREQ=WEEKLY;COUNT=3\nEND:VEVENT",
-        );
-        let (from, to) = month(2027, 3);
-        let mut got = expand(&evs, from, to, &BRUSSELS);
-        got.extend(expand(&evs, month(2027, 4).0, month(2027, 4).1, &BRUSSELS));
-        assert!(got.iter().all(|o| o.start.format("%H:%M").to_string() == "09:00"), "{got:?}");
-        assert_eq!(got.len(), 3);
-    }
-
-    #[test]
-    fn utc_and_windows_zone_names() {
-        let evs = cal("BEGIN:VEVENT\nUID:u\nDTSTART:20261201T080000Z\nDTEND:20261201T090000Z\nEND:VEVENT\n\
-BEGIN:VEVENT\nUID:o\nDTSTART;TZID=Romance Standard Time:20261202T140000\nDTEND;TZID=Romance Standard Time:20261202T150000\nEND:VEVENT");
-        let (from, to) = month(2026, 12);
-        let got = expand(&evs, from, to, &BRUSSELS);
-        assert_eq!(got[0].start, at(2026, 12, 1, 9, 0));
-        assert_eq!(got[1].start, at(2026, 12, 2, 14, 0));
-    }
-
-    #[test]
-    fn all_day_events_come_first_and_span_days() {
-        let evs = cal(
-            "BEGIN:VEVENT\nUID:t\nSUMMARY:Trip\nDTSTART;VALUE=DATE:20261230\nDTEND;VALUE=DATE:20270102\nEND:VEVENT\n\
-BEGIN:VEVENT\nUID:m\nSUMMARY:Morning\nDTSTART:20261231T070000Z\nDTEND:20261231T080000Z\nEND:VEVENT",
-        );
-        let got = expand(&evs, at(2026, 12, 31, 0, 0), at(2027, 1, 1, 0, 0), &BRUSSELS);
-        assert_eq!(got.iter().map(|o| o.summary.as_str()).collect::<Vec<_>>(), vec!["Trip", "Morning"]);
-        assert!(got[0].all_day);
-        assert!(
-            expand(&evs, at(2027, 1, 2, 0, 0), at(2027, 1, 3, 0, 0), &BRUSSELS).is_empty(),
-            "end date is not included"
-        );
-    }
-
-    #[test]
-    fn a_moved_instance_replaces_the_original() {
-        let evs = cal(
-            "BEGIN:VEVENT\nUID:r\nSUMMARY:Gym\nDTSTART;TZID=Europe/Brussels:20261201T180000\nDTEND;TZID=Europe/Brussels:20261201T190000\nRRULE:FREQ=DAILY;COUNT=3\nEND:VEVENT\n\
-BEGIN:VEVENT\nUID:r\nRECURRENCE-ID;TZID=Europe/Brussels:20261202T180000\nSUMMARY:Gym (late)\nDTSTART;TZID=Europe/Brussels:20261202T200000\nDTEND;TZID=Europe/Brussels:20261202T210000\nEND:VEVENT",
-        );
-        let (from, to) = month(2026, 12);
-        let got: Vec<(String, NaiveDateTime)> =
-            expand(&evs, from, to, &BRUSSELS).into_iter().map(|o| (o.summary, o.start)).collect();
-        assert_eq!(
-            got,
-            vec![
-                ("Gym".into(), at(2026, 12, 1, 18, 0)),
-                ("Gym (late)".into(), at(2026, 12, 2, 20, 0)),
-                ("Gym".into(), at(2026, 12, 3, 18, 0)),
-            ]
-        );
-    }
-
-    #[test]
-    fn until_and_long_running_rules() {
-        let evs = cal(
-            "BEGIN:VEVENT\nUID:d\nDTSTART;TZID=Europe/Brussels:20200101T080000\nDTEND;TZID=Europe/Brussels:20200101T081500\nRRULE:FREQ=DAILY;UNTIL=20261203T225959Z\nEND:VEVENT",
-        );
-        let (from, to) = month(2026, 12);
-        assert_eq!(expand(&evs, from, to, &BRUSSELS).len(), 3, "daily since 2020, ends on the 3rd");
-        let evs =
-            cal("BEGIN:VEVENT\nUID:y\nSUMMARY:Birthday\nDTSTART;VALUE=DATE:19900315\nRRULE:FREQ=YEARLY\nEND:VEVENT");
-        let got = expand(&evs, month(2027, 3).0, month(2027, 3).1, &BRUSSELS);
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].start, at(2027, 3, 15, 0, 0));
-    }
-
-    #[test]
-    fn bad_rules_and_cancelled_events() {
-        let evs = cal("BEGIN:VEVENT\nUID:x\nSUMMARY:Odd\nDTSTART:20261205T100000Z\nRRULE:FREQ=SOMETIMES\nEND:VEVENT\n\
-BEGIN:VEVENT\nUID:c\nSTATUS:CANCELLED\nDTSTART:20261206T100000Z\nEND:VEVENT");
-        let (from, to) = month(2026, 12);
-        let got = expand(&evs, from, to, &BRUSSELS);
-        assert_eq!(got.len(), 1, "a rule we can't read still shows the first time");
-        assert_eq!(got[0].summary, "Odd");
-    }
-
-    #[test]
-    fn extreme_dates_and_huge_intervals_do_not_panic() {
-        let evs = cal("BEGIN:VEVENT\nUID:max\nSUMMARY:HugeInterval\nDTSTART:20261205T100000Z\n\
-RRULE:FREQ=DAILY;INTERVAL=999999999\nEND:VEVENT\n\
-BEGIN:VEVENT\nUID:y9999\nSUMMARY:LastDay\nDTSTART;VALUE=DATE:99991231\nEND:VEVENT");
-        let (from, to) = month(2026, 12);
-        let got = expand(&evs, from, to, &BRUSSELS);
-        assert_eq!(got.len(), 1, "huge INTERVAL falls back safely to the first instance");
-        let far = expand(&evs, at(9999, 12, 1, 0, 0), at(9999, 12, 31, 23, 59), &BRUSSELS);
-        assert_eq!(far.len(), 1);
-    }
-
-    #[test]
-    fn utc_recurrence_id_suppresses_zoned_instance() {
-        let evs = cal(
-            "BEGIN:VEVENT\nUID:series\nSUMMARY:Weekly\nDTSTART;TZID=Europe/Brussels:20261208T093000\nDTEND;TZID=Europe/Brussels:20261208T100000\nRRULE:FREQ=WEEKLY;COUNT=3\nEND:VEVENT\n\
-BEGIN:VEVENT\nUID:series\nRECURRENCE-ID:20261215T083000Z\nSUMMARY:Weekly (moved)\nDTSTART;TZID=Europe/Brussels:20261215T110000\nDTEND;TZID=Europe/Brussels:20261215T113000\nEND:VEVENT\n\
-BEGIN:VEVENT\nUID:series\nRECURRENCE-ID:20261222T083000Z\nDTSTART:20261222T083000Z\nSTATUS:CANCELLED\nEND:VEVENT",
-        );
-        let (from, to) = month(2026, 12);
-        let got: Vec<(String, NaiveDateTime)> =
-            expand(&evs, from, to, &BRUSSELS).into_iter().map(|o| (o.summary, o.start)).collect();
-        assert_eq!(
-            got,
-            vec![("Weekly".into(), at(2026, 12, 8, 9, 30)), ("Weekly (moved)".into(), at(2026, 12, 15, 11, 0)),]
-        );
-    }
-
-    #[test]
-    fn exdate_without_rrule_invalid_until_rdate_past_until_and_step_cap() {
-        let evs = cal("BEGIN:VEVENT\nUID:e1\nDTSTART:20261205T100000Z\nEXDATE:20261205T100000Z\nEND:VEVENT");
-        assert!(expand(&evs, month(2026, 12).0, month(2026, 12).1, &BRUSSELS).is_empty());
-
-        let bad_until =
-            cal("BEGIN:VEVENT\nUID:e2\nDTSTART:20261201T100000Z\nRRULE:FREQ=DAILY;UNTIL=notadate\nEND:VEVENT");
-        assert_eq!(
-            expand(&bad_until, month(2026, 12).0, month(2026, 12).1, &BRUSSELS).len(),
-            1,
-            "unparseable UNTIL falls back to single instance rather than infinite series"
-        );
-
-        let rdate_after_until = cal(
-            "BEGIN:VEVENT\nUID:e3\nDTSTART:20261201T100000Z\nRRULE:FREQ=DAILY;UNTIL=20261202T100000Z\nRDATE:20261210T100000Z\nEND:VEVENT",
-        );
-        assert_eq!(expand(&rdate_after_until, month(2026, 12).0, month(2026, 12).1, &BRUSSELS).len(), 3);
-
-        let ancient = cal("BEGIN:VEVENT\nUID:e4\nDTSTART:00010101T000000Z\nRRULE:FREQ=DAILY\nEND:VEVENT");
-        let _ = expand(&ancient, month(2026, 12).0, month(2026, 12).1, &BRUSSELS);
-    }
-
-    #[test]
-    fn all_day_and_thisandfuture_overrides_and_dst_duration_work() {
-        // All-day master suppressed by a RECURRENCE-ID override on one date.
-        let all_day = cal(
-            "BEGIN:VEVENT\nUID:ad\nSUMMARY:Standup\nDTSTART;VALUE=DATE:20261201\nRRULE:FREQ=DAILY;COUNT=3\nEND:VEVENT\n\
-BEGIN:VEVENT\nUID:ad\nRECURRENCE-ID;VALUE=DATE:20261202\nSUMMARY:Moved\nDTSTART;VALUE=DATE:20261202\nEND:VEVENT",
-        );
-        let got: Vec<String> =
-            expand(&all_day, month(2026, 12).0, month(2026, 12).1, &BRUSSELS).into_iter().map(|o| o.summary).collect();
-        assert_eq!(got, vec!["Standup", "Moved", "Standup"]);
-
-        // Non-cancelled RANGE=THISANDFUTURE reschedules the target date AND subsequent master instances.
-        let future = cal(
-            "BEGIN:VEVENT\nUID:fut\nSUMMARY:Old\nDTSTART:20261201T090000Z\nDTEND:20261201T100000Z\nRRULE:FREQ=DAILY;COUNT=4\nEND:VEVENT\n\
-BEGIN:VEVENT\nUID:fut\nRECURRENCE-ID;RANGE=THISANDFUTURE:20261203T090000Z\nSUMMARY:New\nDTSTART:20261203T110000Z\nDTEND:20261203T123000Z\nEND:VEVENT",
-        );
-        let got: Vec<(String, NaiveDateTime, NaiveDateTime)> =
-            expand(&future, month(2026, 12).0, month(2026, 12).1, &BRUSSELS)
-                .into_iter()
-                .map(|o| (o.summary, o.start, o.end))
-                .collect();
-        assert_eq!(
-            got,
-            vec![
-                ("Old".into(), at(2026, 12, 1, 10, 0), at(2026, 12, 1, 11, 0)),
-                ("Old".into(), at(2026, 12, 2, 10, 0), at(2026, 12, 2, 11, 0)),
-                ("New".into(), at(2026, 12, 3, 12, 0), at(2026, 12, 3, 13, 30)),
-                ("New".into(), at(2026, 12, 4, 12, 0), at(2026, 12, 4, 13, 30)),
-            ]
-        );
-
-        // Backward RANGE=THISANDFUTURE shift: moving Dec 3 -> Dec 2 must also move Dec 4 -> Dec 3
-        // without dropping Dec 4 just because Dec 3 was the original RECURRENCE-ID.
-        let backward_future = cal(
-            "BEGIN:VEVENT\nUID:bfut\nSUMMARY:Old\nDTSTART:20261201T090000Z\nDTEND:20261201T100000Z\nRRULE:FREQ=DAILY;COUNT=4\nEND:VEVENT\n\
-BEGIN:VEVENT\nUID:bfut\nRECURRENCE-ID;RANGE=THISANDFUTURE:20261203T090000Z\nSUMMARY:Earlier\nDTSTART:20261202T090000Z\nDTEND:20261202T100000Z\nEND:VEVENT",
-        );
-        let got: Vec<(String, NaiveDateTime)> =
-            expand(&backward_future, month(2026, 12).0, month(2026, 12).1, &BRUSSELS)
-                .into_iter()
-                .map(|o| (o.summary, o.start))
-                .collect();
-        assert_eq!(
-            got,
-            vec![
-                ("Old".into(), at(2026, 12, 1, 10, 0)),
-                ("Earlier".into(), at(2026, 12, 2, 10, 0)),
-                ("Old".into(), at(2026, 12, 2, 10, 0)),
-                ("Earlier".into(), at(2026, 12, 3, 10, 0)),
-            ]
-        );
-
-        // Large (> 31 day) forward RANGE=THISANDFUTURE shift: Jan 1-4 with Jan 2 moved +60d to Mar 3
-        // must still emit Mar 3, Mar 4, and Mar 5 when expanding March.
-        let far_forward = cal(
-            "BEGIN:VEVENT\nUID:ff60\nSUMMARY:Jan\nDTSTART:20260101T090000Z\nDTEND:20260101T100000Z\nRRULE:FREQ=DAILY;COUNT=4\nEND:VEVENT\n\
-BEGIN:VEVENT\nUID:ff60\nRECURRENCE-ID;RANGE=THISANDFUTURE:20260102T090000Z\nSUMMARY:Mar\nDTSTART:20260303T090000Z\nDTEND:20260303T100000Z\nEND:VEVENT",
-        );
-        let got: Vec<(String, NaiveDateTime)> = expand(&far_forward, month(2026, 3).0, month(2026, 3).1, &BRUSSELS)
-            .into_iter()
-            .map(|o| (o.summary, o.start))
-            .collect();
-        assert_eq!(
-            got,
-            vec![
-                ("Mar".into(), at(2026, 3, 3, 10, 0)),
-                ("Mar".into(), at(2026, 3, 4, 10, 0)),
-                ("Mar".into(), at(2026, 3, 5, 10, 0)),
-            ]
-        );
-
-        // Large (> 31 day) backward RANGE=THISANDFUTURE shift: Mar 1-4 with Mar 2 moved -60d to Jan 1
-        // must emit Jan 1, Jan 2, and Jan 3 when expanding January.
-        let far_backward = cal(
-            "BEGIN:VEVENT\nUID:fb60\nSUMMARY:Mar\nDTSTART:20260301T090000Z\nDTEND:20260301T100000Z\nRRULE:FREQ=DAILY;COUNT=4\nEND:VEVENT\n\
-BEGIN:VEVENT\nUID:fb60\nRECURRENCE-ID;RANGE=THISANDFUTURE:20260302T090000Z\nSUMMARY:Jan\nDTSTART:20260101T090000Z\nDTEND:20260101T100000Z\nEND:VEVENT",
-        );
-        let got: Vec<(String, NaiveDateTime)> = expand(&far_backward, month(2026, 1).0, month(2026, 1).1, &BRUSSELS)
-            .into_iter()
-            .map(|o| (o.summary, o.start))
-            .collect();
-        assert_eq!(
-            got,
-            vec![
-                ("Jan".into(), at(2026, 1, 1, 10, 0)),
-                ("Jan".into(), at(2026, 1, 2, 10, 0)),
-                ("Jan".into(), at(2026, 1, 3, 10, 0)),
-            ]
-        );
-
-        // Cancelled RANGE=THISANDFUTURE suppresses the target date and all later master instances.
-        let cancelled_future = cal(
-            "BEGIN:VEVENT\nUID:cfut\nSUMMARY:Old\nDTSTART:20261201T090000Z\nRRULE:FREQ=DAILY;COUNT=4\nEND:VEVENT\n\
-BEGIN:VEVENT\nUID:cfut\nRECURRENCE-ID;RANGE=THISANDFUTURE:20261203T090000Z\nDTSTART:20261203T090000Z\nSTATUS:CANCELLED\nEND:VEVENT",
-        );
-        let got: Vec<NaiveDateTime> = expand(&cancelled_future, month(2026, 12).0, month(2026, 12).1, &BRUSSELS)
-            .into_iter()
-            .map(|o| o.start)
-            .collect();
-        assert_eq!(got, vec![at(2026, 12, 1, 10, 0), at(2026, 12, 2, 10, 0)]);
-
-        // Sub-day DURATION across Europe/Brussels DST fall-back:
-        // 1) PT2H ends outside the ambiguous hour (02:30 CEST + 2h = 03:30 CET).
-        let dst2 = cal(
-            "BEGIN:VEVENT\nUID:dst2\nSUMMARY:FallBack2h\nDTSTART;TZID=Europe/Brussels:20261025T023000\nDURATION:PT2H\nEND:VEVENT",
-        );
-        let got = expand(&dst2, at(2026, 10, 25, 0, 0), at(2026, 10, 25, 23, 59), &BRUSSELS);
-        assert_eq!(got.len(), 1);
-        assert_eq!((got[0].start, got[0].end), (at(2026, 10, 25, 2, 30), at(2026, 10, 25, 3, 30)));
-
-        // 2) PT1H ends in the SECOND occurrence of the ambiguous hour (02:30 CEST + 1h = 02:30 CET).
-        // Must preserve 1h real duration so overlap with [02:45, 03:00] and end-relative alarms work.
-        let dst1 = cal(
-            "BEGIN:VEVENT\nUID:dst1\nSUMMARY:FallBack1h\nDTSTART;TZID=Europe/Brussels:20261025T023000\nDURATION:PT1H\n\
-BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER;RELATED=END:-PT45M\nEND:VALARM\nEND:VEVENT",
-        );
-        let got = expand(&dst1, at(2026, 10, 25, 2, 45), at(2026, 10, 25, 3, 0), &BRUSSELS);
-        assert_eq!(got.len(), 1, "1-hour event from 02:30 CEST to 02:30 CET must overlap [02:45, 03:00]");
-        assert_eq!((got[0].start, got[0].end), (at(2026, 10, 25, 2, 30), at(2026, 10, 25, 2, 30)));
-        assert_eq!(
-            got[0].reminders,
-            vec![at(2026, 10, 25, 2, 45)],
-            "45m before 02:30 CET (01:30Z) is 02:45 CEST (00:45Z)"
-        );
-        let utc_zone = DisplayZone::Zone(chrono_tz::UTC);
-        let got_utc = expand(&dst1, at(2026, 10, 25, 0, 0), at(2026, 10, 25, 6, 0), &utc_zone);
-        assert_eq!((got_utc[0].start, got_utc[0].end), (at(2026, 10, 25, 0, 30), at(2026, 10, 25, 1, 30)));
-        // Verify the UTC event stored by EventTime::plus_ics itself also keeps 1h when duration is cleared.
-        let mut without_dur = dst1.clone();
-        without_dur[0].duration = None;
-        let got_via_end = expand(&without_dur, at(2026, 10, 25, 2, 45), at(2026, 10, 25, 3, 0), &BRUSSELS);
-        assert_eq!(
-            got_via_end.len(),
-            1,
-            "EventTime::plus_ics preserves the second-fold UTC instant even without duration"
-        );
-        assert_eq!(got_via_end[0].reminders, vec![at(2026, 10, 25, 2, 45)]);
-
-        // 3) Mixed nominal-day + hour duration across Europe/Brussels spring-forward (2026-03-29):
-        // RFC 5545 §3.3.6 adds 1 nominal day first (Mar 28 12:00 -> Mar 29 12:00 CEST), then +1 exact hour -> 13:00 CEST.
-        let mixed = cal(
-            "BEGIN:VEVENT\nUID:mix\nSUMMARY:Mixed\nDTSTART;TZID=Europe/Brussels:20260328T120000\nDURATION:P1DT1H\n\
-BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER;RELATED=END:-PT15M\nEND:VALARM\nEND:VEVENT\n\
-BEGIN:VEVENT\nUID:p1d\nSUMMARY:OneDay\nDTSTART;TZID=Europe/Brussels:20260328T120000\nDURATION:P1D\nEND:VEVENT\n\
-BEGIN:VEVENT\nUID:pt24h\nSUMMARY:Exact24h\nDTSTART;TZID=Europe/Brussels:20260328T120000\nDURATION:PT24H\nEND:VEVENT",
-        );
-        let got = expand(&mixed, at(2026, 3, 28, 0, 0), at(2026, 3, 30, 0, 0), &BRUSSELS);
-        let by_name = |n: &str| got.iter().find(|o| o.summary == n).unwrap();
-        assert_eq!(by_name("Mixed").end, at(2026, 3, 29, 13, 0), "P1DT1H ends at 13:00 CEST, not 14:00");
-        assert_eq!(by_name("Mixed").reminders, vec![at(2026, 3, 29, 12, 45)]);
-        assert_eq!(by_name("OneDay").end, at(2026, 3, 29, 12, 0), "P1D ends at nominal 12:00 CEST");
-        assert_eq!(by_name("Exact24h").end, at(2026, 3, 29, 13, 0), "PT24H is 24 exact hours -> 13:00 CEST");
-    }
-}
+#[path = "recur_tests.rs"]
+mod tests;

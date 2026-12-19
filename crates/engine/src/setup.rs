@@ -148,6 +148,8 @@ impl AccountSetup<'_> {
             if servers.is_some() {
                 self.store.set_servers(account, &cfg.imap, &cfg.smtp)?;
             }
+            // First: a token refresh still running then cannot write an older token over this one.
+            self.credentials.invalidate(account);
             if let Err(e) = self.secrets.set(account, kind, secret.expose()) {
                 if servers.is_some() {
                     warn!(error = %e, "could not save the password; the old servers stay");
@@ -174,6 +176,8 @@ impl AccountSetup<'_> {
     /// Delete the account, its mail cache and its secrets.
     pub fn remove(&self, account: AccountId) -> Result<(), EngineError> {
         let _ = self.store.get_account(account)?;
+        // First: a token refresh still running then cannot put a secret back after the delete.
+        self.credentials.invalidate(account);
         self.secrets.delete_all(account)?;
         self.store.delete_account(account)?;
         self.credentials.invalidate(account);

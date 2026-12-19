@@ -188,6 +188,9 @@ pub struct Reminders {
     /// Event → the reminder time that was already on screen before a lock: it comes back
     /// on screen without a second notice.
     quiet: HashMap<String, NaiveDateTime>,
+    /// Tags of every notice shown since the start: a line can leave `showing` (its event
+    /// ended, moved or was deleted) while its notice stays in the Windows notification list.
+    pub notified: HashSet<String>,
 }
 
 /// What a lock keeps of the reminders: only event ids and times, never titles or places.
@@ -267,6 +270,7 @@ impl Reminders {
             if self.quiet.remove(&r.event).is_some_and(|at| at >= r.at) {
                 continue;
             }
+            self.notified.insert(r.tag());
             fresh.push(r.clone());
         }
         fresh

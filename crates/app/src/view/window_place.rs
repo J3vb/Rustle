@@ -30,6 +30,20 @@ impl MailView {
         self.save_folder_list();
     }
 
+    /// The main window closes for good: what is being written in it (or in a window of its
+    /// own) is kept as a draft now, not after the next pause in typing that never comes.
+    pub fn keep_drafts_before_closing(&mut self, cx: &mut Context<Self>) {
+        let mut composes: Vec<_> = self.compose.as_deref().cloned().into_iter().collect();
+        composes.extend(self.popped.iter().map(|p| p.compose.clone()));
+        for compose in composes {
+            compose.update(cx, |c, cx| {
+                if !c.busy {
+                    c.save_draft(cx);
+                }
+            });
+        }
+    }
+
     pub(super) fn window_moved(&mut self, place: Option<WindowPlace>) {
         if place.is_some() && self.layout.window != place {
             self.layout.window = place;

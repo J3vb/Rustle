@@ -494,3 +494,37 @@ fn a_forward_still_being_checked_waits(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-enter");
     assert_eq!(rec.take().len(), 1, "sent once the check passed");
 }
+
+/// Audit, Dec 2026: another mail in the outbox failing again (it will be tried again) took
+/// the Undo bar away before this mail was even in the outbox.
+#[gpui::test]
+fn a_retry_of_another_mail_failing_keeps_the_undo_bar(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, _| v.settings.undo_send_seconds = 10);
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    cx.simulate_keystrokes("ctrl-enter");
+    cx.run_until_parked();
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    let other = Event::SendFailed { account, error: "no connection".into(), kept: rustle_engine::Kept::WillRetry };
+    rec.events.try_send(other).unwrap();
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.undo_send.is_some()), "still waiting for this mail");
+    queue_sent(&view, &rec, cx);
+    assert!(cx.debug_bounds("undo-send").is_some());
+}
+
+/// Audit, Dec 2026: closing the main window (not to the tray) lost what was typed since the
+/// last automatic save.
+#[gpui::test]
+fn closing_the_main_window_keeps_what_is_being_written(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    let compose = view.read_with(cx, |v, _| v.compose.as_deref().cloned().unwrap());
+    compose.update(cx, |c, cx| c.set_body_for_test("Typed just now", cx));
+    view.update(cx, |v, cx| v.keep_drafts_before_closing(cx));
+    let store = view.read_with(cx, |v, _| v.state.store().clone());
+    let drafts = store.list_drafts().unwrap();
+    assert!(drafts.iter().any(|d| d.content.body.contains("Typed just now")), "{drafts:?}");
+}

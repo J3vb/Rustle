@@ -103,6 +103,9 @@ pub struct ImapConnection {
     changed_since_refused: bool,
     /// The folder this connection has open, so opening it again can be skipped.
     open: Option<OpenFolder>,
+    /// A folder was opened on this connection once. The server then stays in the Selected
+    /// state (also after RENAME or DELETE), where ENABLE is not allowed (RFC 5161 §3.1).
+    ever_selected: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -186,6 +189,10 @@ pub(crate) fn validate_search_key(key: &str) -> Result<(), ProtocolError> {
         match b {
             b'\\' if in_quotes => escaped = true,
             b'"' => in_quotes = !in_quotes,
+            // `{N}` starts a literal: the server would read the next command as its text.
+            b'{' | b'}' if !in_quotes => {
+                return Err(ProtocolError::Imap(async_imap::error::Error::Bad("literal in IMAP search key".into())));
+            }
             b'(' if !in_quotes => depth += 1,
             b')' if !in_quotes => {
                 depth -= 1;
@@ -290,6 +297,7 @@ impl ImapConnection {
             utf8_enabled: false,
             changed_since_refused: false,
             open: None,
+            ever_selected: false,
         })
     }
 
@@ -298,7 +306,7 @@ impl ImapConnection {
     }
 
     async fn wire_mailbox<'a>(&mut self, path: &'a str) -> std::borrow::Cow<'a, str> {
-        if !path.is_ascii() && !self.utf8_enabled && self.open.is_none() {
+        if !path.is_ascii() && !self.utf8_enabled && !self.ever_selected {
             let _ = self.caps().await;
         }
         encode_wire_mailbox(path, self.utf8_enabled)
@@ -341,6 +349,7 @@ impl ImapConnection {
         self.open = None;
         let wire = self.wire_mailbox(path).await.into_owned();
         self.reset_budget();
+        self.ever_selected = true;
         let mb = self.session.examine(&wire).await?;
         let status = RemoteFolderStatus::of(&mb);
         debug!(?status, "examined");
@@ -564,6 +573,7 @@ impl ImapConnection {
         self.open = None;
         let wire = self.wire_mailbox(path).await.into_owned();
         self.reset_budget();
+        self.ever_selected = true;
         let mb = self.session.select(&wire).await?;
         let status = RemoteFolderStatus::of(&mb);
         self.open = Some(OpenFolder { path: path.to_string(), writable: true, status });
@@ -673,7 +683,7 @@ impl ImapConnection {
         }
         // RFC 5161 §3.1-3.2: ENABLE is only valid in the Authenticated state (before selecting a
         // mailbox), and only takes effect if the server confirms UTF8=ACCEPT in an ENABLED response.
-        if c.utf8_accept && c.enable && !self.utf8_enabled && self.open.is_none() {
+        if c.utf8_accept && c.enable && !self.utf8_enabled && !self.ever_selected {
             let mut confirmed = false;
             if self
                 .ask("ENABLE UTF8=ACCEPT", |line| {
@@ -732,7 +742,7 @@ impl ImapConnection {
     /// it cannot be used again, which is why this takes the connection and hands it back.
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn idle(self, max: Duration) -> Result<(Self, IdleEnd), ProtocolError> {
-        let Self { mut session, host, caps, utf8_enabled, changed_since_refused, open } = self;
+        let Self { mut session, host, caps, utf8_enabled, changed_since_refused, open, ever_selected } = self;
         session.as_mut().set_read_budget(Some(COMMAND_READ_BUDGET));
         let mut handle = session.idle();
         handle.init().await?;
@@ -753,7 +763,7 @@ impl ImapConnection {
         let mut session = handle.done().await?;
         session.as_mut().set_read_budget(Some(COMMAND_READ_BUDGET));
         debug!(?end, "wait for news ended");
-        Ok((Self { session, host, caps, utf8_enabled, changed_since_refused, open }, end))
+        Ok((Self { session, host, caps, utf8_enabled, changed_since_refused, open, ever_selected }, end))
     }
 
     /// Move messages from the selected folder to `dest`. Uses MOVE when the

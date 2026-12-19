@@ -496,6 +496,9 @@ fn imap_flag_search_validation_and_wire_mailbox_encoding() {
     assert!(validate_search_key("UNSEEN\r\nA2 EXPUNGE").is_err());
     assert!(validate_search_key("OR (UNSEEN").is_err());
     assert!(validate_search_key("HEADER X \"unterminated").is_err());
+    assert!(validate_search_key("TEXT {10+}").is_err(), "a literal would swallow the next command");
+    assert!(validate_search_key("TEXT {10}").is_err());
+    assert!(validate_search_key("HEADER X \"{1}\"").is_ok(), "inside quotes it is only text");
 
     assert_eq!(encode_wire_mailbox("INBOX", false), "INBOX");
     assert_eq!(encode_wire_mailbox("Café", true), "Café");
@@ -634,4 +637,18 @@ async fn capability_and_noop_errors_are_not_treated_as_ok() {
     assert!(conn.caps().await.is_err(), "CAPABILITY NO must return Err instead of caching uidplus=false");
     assert!(conn.noop().await.is_err(), "NOOP NO must return Err");
     assert!(!conn.is_alive().await, "is_alive must return false when NOOP returns NO");
+}
+
+/// RFC 5161 §3.1: ENABLE is only allowed before a folder is opened; the server stays in a
+/// folder after RENAME and DELETE too.
+#[tokio::test]
+async fn utf8_is_never_enabled_once_a_folder_was_opened() {
+    let (server, seen) = recording_server_with("IMAP4rev1 ENABLE UTF8=ACCEPT", "").await;
+    let creds = Credentials::Password("pw".into());
+    let mut conn =
+        ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5)).await.unwrap();
+    conn.examine("INBOX").await.unwrap();
+    let _ = conn.rename_folder("Old", "Nieuw").await;
+    let _ = conn.examine("Café").await;
+    assert_eq!(recorded(&seen, "ENABLE").await, 0, "{:?}", seen.lock().unwrap());
 }

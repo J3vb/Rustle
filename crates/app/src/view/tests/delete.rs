@@ -587,7 +587,8 @@ fn a_new_mail_that_gets_the_row_number_of_a_deleted_one_shows(cx: &mut TestAppCo
         };
         store.upsert_messages(inbox, &[headers]).unwrap()[0].1
     });
-    assert_eq!(new, newest.id, "the store gave the new mail the deleted mail's row number");
+    // The store no longer gives out a deleted mail's row number (audit C2); the rest still holds.
+    assert_ne!(new, newest.id, "a new mail gets a new row number");
     view.update(cx, |v, _| v.state.reload());
     view.read_with(cx, |v, _| {
         assert_eq!(v.state.messages[0].subject, "Brand new", "the new mail shows");
@@ -664,7 +665,7 @@ fn a_held_delete_does_not_take_a_new_mail_with_the_same_row_number(cx: &mut Test
         };
         store.upsert_messages(inbox, &[headers]).unwrap()[0].1
     });
-    assert_eq!(new, newest.id);
+    assert_ne!(new, newest.id, "a new mail gets a new row number");
     view.update(cx, |v, _| v.state.reload());
     undo_time_passes(cx);
     assert_eq!(moves_and_deletes(&rec), vec![], "nothing left to delete");

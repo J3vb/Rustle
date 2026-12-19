@@ -41,8 +41,16 @@ pub(crate) fn signs_with(
         let domain = domain_of(&from.email);
         if !domain.is_empty() {
             let ascii_domain = ascii_domain_of(&domain);
-            let auth_headers = crate::headers::fields_in_first_hop(fields, "Authentication-Results");
-            if auth_failed_any(&auth_headers, Some(&ascii_domain)) {
+            // Fields above the first Received are all the receiving server's own: every mail
+            // server stamps a Received (RFC 5321 §4.4) above what the sender wrote. Fields
+            // below one may hold a copy the sender wrote.
+            let name = "Authentication-Results";
+            let has_received = fields
+                .iter()
+                .any(|f| f.split_once(':').is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("Received")));
+            let all_ours = has_received && !crate::headers::fields_before_received(fields, name).is_empty();
+            let auth_headers = crate::headers::fields_in_first_hop(fields, name);
+            if auth_failed_any(&auth_headers, Some(&ascii_domain), all_ours) {
                 out.push(ScamSign::SenderNotVerified { domain: domain.clone() });
             }
             if let Some(shown) = from.name.as_deref().and_then(|name| name_shows_other(name, &ascii_domain)) {
@@ -80,25 +88,42 @@ fn ascii_domain_of(domain: &str) -> String {
 /// True when the receiving server's `Authentication-Results` field(s) say the sender failed:
 /// `dmarc=fail`, or `spf=fail` with no aligned `dkim=pass`.
 pub fn auth_failed(value: &str) -> bool {
-    auth_failed_any(&[value.to_string()], None)
+    auth_failed_any(&[value.to_string()], None, true)
 }
 
-fn auth_failed_any(headers: &[String], from_domain: Option<&str>) -> bool {
+fn auth_failed_any(headers: &[String], from_domain: Option<&str>, all_ours: bool) -> bool {
     let mut dmarc: Option<String> = None;
     let mut spf: Option<String> = None;
     let mut dkim_pass = false;
-    for value in headers {
+    // Only the receiving server's own results count: a field a sender put in the mail
+    // names another server (RFC 8601 §5). A sender can also copy the receiving server's
+    // name, so unless all fields are the server's own, only the topmost one can say
+    // "pass"; a field further down with the same name can only add a failure.
+    let server_of = |value: &str| {
+        auth_results_parts(value)
+            .first()
+            .and_then(|id| id.split_whitespace().next())
+            .map(|id| id.trim_end_matches('.').to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let ours = headers.first().map(|v| server_of(v)).unwrap_or_default();
+    for (n, value) in headers.iter().filter(|v| server_of(v) == ours).enumerate() {
+        let trusted = all_ours || n == 0;
         for part in auth_results_parts(value).into_iter().skip(1) {
             let Some((method, rest)) = part.trim().split_once('=') else { continue };
             let method = method.trim().split('/').next().unwrap_or_default().trim().to_ascii_lowercase();
             let result = rest.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+            let failed = result == "fail";
             match method.as_str() {
-                "dmarc" if dmarc.is_none() => dmarc = Some(result),
-                "spf" if spf.is_none() => spf = Some(result),
-                "dkim" if result == "pass" => {
+                // A failure always counts; otherwise the first trusted answer stands.
+                "dmarc" if failed || (trusted && dmarc.is_none()) => dmarc = Some(result),
+                "spf" if failed || (trusted && spf.is_none()) => spf = Some(result),
+                "dkim" if trusted && result == "pass" => {
+                    // A pass that does not say for which domain cannot vouch for the sender.
                     let aligned = match (from_domain, dkim_clause_domain(rest)) {
                         (Some(from), Some(dkim_dom)) => safelink::same_site(&ascii_domain_of(&dkim_dom), from),
-                        _ => true,
+                        (Some(_), None) => false,
+                        (None, _) => true,
                     };
                     dkim_pass |= aligned;
                 }
@@ -116,7 +141,15 @@ fn auth_failed_any(headers: &[String], from_domain: Option<&str>) -> bool {
 /// Extract the signing domain from `header.d=...` or `header.i=...` inside a `dkim=pass ...` clause.
 fn dkim_clause_domain(rest: &str) -> Option<String> {
     let mut header_i: Option<String> = None;
-    for token in rest.split_whitespace().skip(1) {
+    // `header.d = example.org` is allowed too (RFC 8601 lets space sit around `=`).
+    let mut joined = String::with_capacity(rest.len());
+    for word in rest.split_whitespace() {
+        if !(joined.is_empty() || joined.ends_with('=') || word.starts_with('=')) {
+            joined.push(' ');
+        }
+        joined.push_str(word);
+    }
+    for token in joined.split_whitespace().skip(1) {
         let Some((k, v)) = token.split_once('=') else { continue };
         let v = v.trim_matches(['"', '\'', '<', '>']).trim_end_matches('.');
         if k.eq_ignore_ascii_case("header.d") && !v.is_empty() {

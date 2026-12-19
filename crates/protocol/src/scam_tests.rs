@@ -210,3 +210,99 @@ fn unaligned_dkim_below_top_received_empty_wrapper_and_prefixed_name_are_caught(
         parse_body(&prefixed).scam
     );
 }
+
+#[test]
+fn a_result_the_sender_wrote_or_a_dkim_pass_for_no_domain_does_not_clear_a_failure() {
+    // The sender's own field sits right under the receiving server's, with no Received between.
+    let forged = mail(
+        "Received: from attacker.example by mx.victim.example\r\n\
+         Authentication-Results: mx.victim.example; spf=fail smtp.mailfrom=bank.example\r\n\
+         Authentication-Results: forged.invalid; dmarc=pass header.from=bank.example\r\n\
+         From: Bank <alerts@bank.example>",
+        "<p>Hi</p>",
+    );
+    assert_eq!(parse_body(&forged).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
+    // The same, with the receiving server's own name copied into the sender's field.
+    let copied = mail(
+        "Received: from attacker.example by mx.victim.example\r\n\
+         Authentication-Results: mx.victim.example; spf=fail smtp.mailfrom=bank.example\r\n\
+         Authentication-Results: mx.victim.example; dmarc=pass header.from=bank.example; dkim=pass header.d=bank.example\r\n\
+         From: Bank <alerts@bank.example>",
+        "<p>Hi</p>",
+    );
+    assert_eq!(parse_body(&copied).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
+    // Fields above the first Received are all the server's own (one per mail filter):
+    // a DKIM pass in the second one still clears the SPF failure in the first.
+    let milters = mail(
+        "Authentication-Results: mx.victim.example; spf=fail smtp.mailfrom=bank.example\r\n\
+         Authentication-Results: mx.victim.example; dkim=pass header.d=bank.example\r\n\
+         Received: from relay.example by mx.victim.example\r\n\
+         From: Bank <alerts@bank.example>",
+        "<p>Hi</p>",
+    );
+    assert!(parse_body(&milters).scam.is_empty(), "{:?}", parse_body(&milters).scam);
+    // A failure in a later field of the server's still counts.
+    let later_fail = mail(
+        "Authentication-Results: mx.victim.example; dmarc=none\r\n\
+         Authentication-Results: mx.victim.example; dmarc=fail header.from=bank.example\r\n\
+         Received: from relay.example by mx.victim.example\r\n\
+         From: Bank <alerts@bank.example>",
+        "<p>Hi</p>",
+    );
+    assert_eq!(parse_body(&later_fail).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
+    // With no Received line at all, nothing shows which fields are the server's.
+    let no_received = mail(
+        "Authentication-Results: mx.victim.example; spf=fail smtp.mailfrom=bank.example\r\n\
+         Authentication-Results: mx.victim.example; dkim=pass header.d=bank.example\r\n\
+         From: Bank <alerts@bank.example>",
+        "<p>Hi</p>",
+    );
+    assert_eq!(parse_body(&no_received).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
+    // Other fields the server adds between its results do not matter.
+    let interleaved = mail(
+        "Return-Path: <alerts@bank.example>\r\n\
+         Authentication-Results: mx.victim.example; spf=fail smtp.mailfrom=bank.example\r\n\
+         X-Spam-Status: No\r\n\
+         Authentication-Results: mx.victim.example; dkim=pass header.d=bank.example\r\n\
+         Received: from relay.example by mx.victim.example\r\n\
+         From: Bank <alerts@bank.example>",
+        "<p>Hi</p>",
+    );
+    assert!(parse_body(&interleaved).scam.is_empty(), "{:?}", parse_body(&interleaved).scam);
+
+    let no_domain = mail(
+        "Authentication-Results: mx.example.org; spf=fail; dkim=pass\r\nFrom: Bank <alerts@bank.example>",
+        "<p>Hi</p>",
+    );
+    assert_eq!(parse_body(&no_domain).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
+
+    // Space around `=` is allowed: an aligned pass written that way still counts, an unaligned one not.
+    let spaced = |d: &str| {
+        mail(
+            &format!(
+                "Authentication-Results: mx.example.org; spf=fail; dkim=pass header.d = {d}\r\nFrom: Bank <alerts@bank.example>"
+            ),
+            "<p>Hi</p>",
+        )
+    };
+    assert!(parse_body(&spaced("bank.example")).scam.is_empty());
+    assert!(!parse_body(&spaced("attacker.example")).scam.is_empty());
+}
+
+#[test]
+fn a_tab_in_the_scheme_or_a_dot_after_the_site_does_not_hide_a_link() {
+    let tab = mail(
+        &format!("{GOOD_AUTH}From: Bank <news@bank.example>"),
+        r#"<p><a href="ht&#9;tp://203.0.113.7/pay">Pay here</a></p>"#,
+    );
+    assert!(parse_body(&tab).scam.iter().any(|s| matches!(s, ScamSign::IpLink { .. })), "{:?}", parse_body(&tab).scam);
+    let dot = mail(
+        &format!("{GOOD_AUTH}From: Bank <news@bank.example>"),
+        r#"<p><a href="https://evil.example/login">https://www.bank.example./login</a></p>"#,
+    );
+    assert!(
+        parse_body(&dot).scam.iter().any(|s| matches!(s, ScamSign::LinkMismatch { .. })),
+        "{:?}",
+        parse_body(&dot).scam
+    );
+}

@@ -424,6 +424,7 @@ fn open_main(
             // Not while a web view is being made: then the window closes right after.
             main.update(cx, |view, cx| {
                 view.save_before_closing();
+                view.keep_drafts_before_closing(cx);
                 // A delete that still waits for an undo goes to the server before the window is gone.
                 view.send_held_delete();
                 view.close_readers(cx);

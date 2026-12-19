@@ -95,9 +95,12 @@ impl DavClient {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("Rustle");
-        if !allows_loopback {
-            builder = builder.dns_resolver(std::sync::Arc::new(crate::net::PublicOnly));
-        }
+        // Names are always checked: only `localhost` may be this computer, never the local network.
+        builder = if allows_loopback {
+            builder.dns_resolver(std::sync::Arc::new(crate::net::PublicOrLocalhost))
+        } else {
+            builder.dns_resolver(std::sync::Arc::new(crate::net::PublicOnly))
+        };
         let http = builder.build().map_err(|e| ProtocolError::Http(e.to_string()))?;
         Ok(Self { http, username: username.to_string(), creds, trusted, allows_loopback })
     }
@@ -147,6 +150,10 @@ impl DavClient {
                 if next.scheme() != "https" && url.scheme() == "https" {
                     return Err(ProtocolError::Http("server redirected to an insecure address".into()));
                 }
+                // A server elsewhere never sends us (and the login) to a port on this computer.
+                if is_loopback(&next) && !is_loopback(&url) {
+                    return Err(ProtocolError::Http("server redirected to this computer".into()));
+                }
                 self.check_url(&next)?;
                 url = next;
                 continue;
@@ -179,6 +186,8 @@ impl DavClient {
             .header(header::CONTENT_TYPE, "text/calendar; charset=utf-8")
             .body(ics.to_string());
         req = match etag {
+            // The server gave no etag last time: "it must be there" is all that can be asked.
+            Some("") => req.header(header::IF_MATCH, "*"),
             Some(tag) => req.header(header::IF_MATCH, tag),
             None => req.header(header::IF_NONE_MATCH, "*"),
         };
@@ -422,8 +431,10 @@ struct DavResponse {
     address_data: Option<String>,
 }
 
-/// Cap XML DOM nodes in a single DAV multistatus reply to prevent CPU/memory bombs.
-const MAX_DAV_XML_NODES: u32 = 50_000;
+/// Cap XML DOM nodes in a single DAV multistatus reply to prevent CPU/memory bombs. One
+/// event in the list of all events is about 20 nodes, so this allows some 50,000 events;
+/// the answer itself is also capped at 20 MB.
+const MAX_DAV_XML_NODES: u32 = 1_000_000;
 
 fn parse_multistatus(xml: &str, base: &Url) -> Result<Vec<DavResponse>, ProtocolError> {
     let opts = roxmltree::ParsingOptions { nodes_limit: MAX_DAV_XML_NODES, ..Default::default() };
@@ -432,13 +443,20 @@ fn parse_multistatus(xml: &str, base: &Url) -> Result<Vec<DavResponse>, Protocol
     let is = |n: &roxmltree::Node, ns: &str, name: &str| {
         n.is_element() && n.tag_name().name() == name && n.tag_name().namespace() == Some(ns)
     };
-    let resolve =
-        |href: &str| base.join(href.trim()).map(|u| u.to_string()).unwrap_or_else(|_| href.trim().to_string());
-    let child_href = |n: roxmltree::Node| n.children().find(|c| is(c, DAV, "href")).and_then(|h| h.text()).map(resolve);
+    // An address on this computer only counts in an answer from this computer: a server
+    // elsewhere must not point the next request (and the login) at a local port.
+    let resolve = |href: &str| match base.join(href.trim()) {
+        Ok(u) if is_loopback(&u) && !is_loopback(base) => None,
+        Ok(u) => Some(u.to_string()),
+        Err(_) => Some(href.trim().to_string()),
+    };
+    let child_href =
+        |n: roxmltree::Node| n.children().find(|c| is(c, DAV, "href")).and_then(|h| h.text()).and_then(resolve);
     let mut out = Vec::new();
     for resp in doc.descendants().filter(|n| is(n, DAV, "response")) {
         let Some(href) = resp.children().find(|c| is(c, DAV, "href")).and_then(|h| h.text()) else { continue };
-        let mut r = DavResponse { url: resolve(href), ..Default::default() };
+        let Some(url) = resolve(href) else { continue };
+        let mut r = DavResponse { url, ..Default::default() };
         for propstat in resp.children().filter(|c| is(c, DAV, "propstat")) {
             let ok = propstat
                 .children()
@@ -488,6 +506,26 @@ mod tests {
 
     fn base() -> Url {
         Url::parse("https://dav.example.org/dav/calendars/me/").unwrap()
+    }
+
+    #[test]
+    fn a_server_elsewhere_cannot_point_discovery_at_this_computer() {
+        let xml = r#"<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+ <d:response><d:href>/.well-known/caldav</d:href>
+  <d:propstat><d:prop><d:current-user-principal><d:href>http://127.0.0.1:9999/capture</d:href></d:current-user-principal>
+   <c:calendar-home-set><d:href>http://localhost:1/home/</d:href></c:calendar-home-set></d:prop>
+   <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+ <d:response><d:href>http://[::1]:8080/x/</d:href>
+  <d:propstat><d:prop><d:displayname>Local</d:displayname></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>"#;
+        let from_web = parse_multistatus(xml, &Url::parse("https://example.org/.well-known/caldav").unwrap()).unwrap();
+        assert_eq!(from_web.len(), 1);
+        assert!(from_web[0].principal.is_none() && from_web[0].calendar_home.is_none(), "{:?}", from_web[0]);
+        // A calendar server on this computer may name addresses on this computer.
+        let local = parse_multistatus(xml, &Url::parse("http://127.0.0.1:1080/").unwrap()).unwrap();
+        assert_eq!(local.len(), 2);
+        assert_eq!(local[0].principal.as_deref(), Some("http://127.0.0.1:9999/capture"));
     }
 
     #[test]
@@ -597,7 +635,7 @@ END:VCARD</card:address-data></d:prop></d:propstat></d:response></d:multistatus>
         );
         assert_eq!(href_from_url("/plain/path?x=1"), "/plain/path?x=1");
         let mut huge = String::from(r#"<d:multistatus xmlns:d="DAV:">"#);
-        for _ in 0..50_010 {
+        for _ in 0..MAX_DAV_XML_NODES + 10 {
             huge.push_str("<x/>");
         }
         huge.push_str("</d:multistatus>");

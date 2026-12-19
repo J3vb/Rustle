@@ -154,6 +154,14 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
         }
         i += 1;
     }
+    // A file with only one changed time of a repeating meeting (an invitation to that one
+    // time) has no main event: then that one event is the one to change.
+    let start = start.or_else(|| {
+        let begins: Vec<usize> = (0..lines.len()).filter(|&j| is_tag(&lines[j], "BEGIN", "VEVENT")).collect();
+        let [only] = begins[..] else { return None };
+        let end = (only..lines.len()).find(|&j| is_tag(&lines[j], "END", "VEVENT"))?;
+        Some((only, end))
+    });
     let Some((b, e)) = start else {
         return existing.to_string();
     };
@@ -385,5 +393,18 @@ BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Its own\r\nTRIGGER:-PT45M\r\nEND:V
             DTSTART:20261215T090000Z\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let updated = update_event_ics(old, &fields("Safe"), true, now());
         assert!(updated.contains("SEQUENCE:4294967295"));
+    }
+
+    /// Audit: an invitation to one time of a repeating meeting has only that one event (with
+    /// RECURRENCE-ID). Changing it returned the file unchanged, so the edit was lost.
+    #[test]
+    fn changing_a_lone_changed_time_of_a_repeating_meeting_is_kept() {
+        let existing = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:one\r\n\
+RECURRENCE-ID:20261215T090000Z\r\nDTSTART:20261215T090000Z\r\nDTEND:20261215T100000Z\r\n\
+SUMMARY:Old\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let ics = update_event_ics(existing, &fields("New"), false, now());
+        let ev = &parse(&ics)[0];
+        assert_eq!(ev.summary, "New");
+        assert!(ev.recurrence_id.is_some(), "still that one time");
     }
 }

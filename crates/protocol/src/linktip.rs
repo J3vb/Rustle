@@ -45,11 +45,26 @@ pub fn link_tip(url: &str, shown: &[String]) -> Option<LinkTip> {
         return None;
     }
     let address = cut_middle(&crate::headers::one_line(url), MAX_ADDRESS);
+    // A very long site name loses its start, never its end: the end is the real site.
+    let site = keep_end(&check.site, MAX_SITE);
     if check.is_fine() {
-        return Some(LinkTip { title: plain_site(&check.site), warning: None, address });
+        return Some(LinkTip { title: plain_site(&site), warning: None, address });
     }
-    let reasons: Vec<String> = check.concerns.iter().map(|c| explain_short(c, &check.site)).collect();
-    Some(LinkTip { title: format!("Careful: goes to {}", check.site), warning: Some(reasons.join(" ")), address })
+    let reasons: Vec<String> = check.concerns.iter().map(|c| explain_short(c, &site)).collect();
+    Some(LinkTip { title: format!("Careful: goes to {site}"), warning: Some(reasons.join(" ")), address })
+}
+
+/// The longest site name the box's first line shows (Windows cuts a tooltip title at 99).
+const MAX_SITE: usize = 80;
+
+/// `text` with its start left out when it is longer than `max` characters.
+fn keep_end(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let end: String = text.chars().skip(count - (max - 1)).collect();
+    format!("…{end}")
 }
 
 /// The site as people write it: without a leading `www.`.
@@ -172,5 +187,23 @@ mod tests {
         let tip = link_tip("mailto:real@bank.be%00@evil.example", &[]).unwrap();
         assert!(!tip.title.contains('\0'));
         assert!(tip.title.contains("evil.example"), "NUL cannot truncate the shown address: {}", tip.title);
+    }
+
+    #[test]
+    fn a_very_long_site_name_keeps_its_end_in_the_title() {
+        let host = format!(
+            "www.bank.be.{}.evil.example",
+            "x".repeat(60)
+                .chars()
+                .collect::<Vec<_>>()
+                .chunks(20)
+                .map(|c| c.iter().collect::<String>())
+                .collect::<Vec<_>>()
+                .join(".")
+        );
+        let url = format!("https://{host}/login?{}", "q".repeat(120));
+        let tip = link_tip(&url, &[]).unwrap();
+        assert!(tip.title.ends_with("evil.example"), "{}", tip.title);
+        assert!(tip.title.chars().count() <= 99, "{}", tip.title);
     }
 }

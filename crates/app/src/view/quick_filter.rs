@@ -78,11 +78,12 @@ impl MailView {
     /// chip toggles, or sorts during the debounce never lose it), wait for a pause in typing,
     /// then run the SQLite query off the UI thread so large folders never stall keystrokes.
     fn quick_filter_typed(&mut self, text: String, cx: &mut Context<Self>) {
-        self.quick_filter_round = self.quick_filter_round.wrapping_add(1);
-        let round = self.quick_filter_round;
+        // The same text again (an edit that changed nothing) keeps the search under way.
         if text == self.state.quick_filter().text {
             return;
         }
+        self.quick_filter_round = self.quick_filter_round.wrapping_add(1);
+        let round = self.quick_filter_round;
         self.state.set_quick_filter_text_pending(text);
         cx.notify();
         let store = self.state.store().clone();

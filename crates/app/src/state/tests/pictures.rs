@@ -294,3 +294,19 @@ fn the_setting_always_show_loads_web_pictures_at_once_except_in_junk() {
     assert_eq!(j.blocked_pictures_sender(), None, "no 'always show' offer for junk");
     assert!(j.always_show_pictures_from_sender() == banner(junk_id), "a click still shows this one message");
 }
+
+#[test]
+fn always_show_from_a_sender_does_not_trust_a_from_line_the_server_could_not_confirm() {
+    let (store, _, inbox, _) = store_with_mail();
+    let (mut s, id) = open_with_pictures(&store, inbox);
+    let mut forged =
+        b"Authentication-Results: mx.example.org; dmarc=fail header.from=b.c\r\nFrom: A <a@b.c>\r\n".to_vec();
+    forged.extend_from_slice(WITH_PICTURES);
+    store.save_body(id, &forged).unwrap();
+    store.allow_pictures_from("a@b.c").unwrap();
+    let cmds = s.open_selected();
+    assert!(!cmds.iter().any(|c| matches!(c, Command::FetchImages { .. })), "{cmds:?}");
+    assert!(s.pictures_blocked);
+    // A click still shows them for this one mail.
+    assert_eq!(s.always_show_pictures_from_sender(), banner(id));
+}

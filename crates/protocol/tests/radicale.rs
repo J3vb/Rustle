@@ -105,6 +105,7 @@ DTSTART:20261215T100000Z\r\nDTEND:20261215T110000Z\r\nSUMMARY:{summary}\r\nEND:V
 
     let got = dav.fetch_events(&cal, std::slice::from_ref(&url)).await.unwrap();
     assert!(got[0].ics.as_deref().unwrap().contains("SUMMARY:Lunch with Anna"));
+    dav.put_event(&url, &ics("No etag known"), Some("")).await.unwrap();
 
     dav.delete_event(&url, None).await.unwrap();
     dav.delete_event(&url, None).await.unwrap();

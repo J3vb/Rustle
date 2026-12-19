@@ -60,7 +60,12 @@ impl SessionPool {
             let mut attachments = match draft.attachments_from {
                 Some(src) => {
                     self.fetch_body(src).await?;
-                    let raw = self.store.get_body(src)?.unwrap_or_default();
+                    // Never a copy on the server without the files the draft says it forwards.
+                    let Some(raw) = self.store.get_body(src)? else {
+                        return Err(EngineError::Invalid(
+                            "The original message whose attachments were forwarded is no longer available.".into(),
+                        ));
+                    };
                     rustle_protocol::mime::all_attachments(&raw)
                 }
                 None => Vec::new(),
