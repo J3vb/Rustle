@@ -51,6 +51,26 @@ fn a_kept_draft_goes_to_the_server_and_its_copy_goes_when_sent(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn a_failed_server_copy_shows_how_to_retry_in_drafts(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    cx.simulate_keystrokes("escape");
+    let (account, token) = server_token(&rec.take());
+    view.read_with(cx, |v, _| v.state.store().cancel_server_upload(account, &token).unwrap());
+    rec.events.try_send(Event::DraftCopyFailed).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(matches!(&v.state.status, Status::Error(m) if m.contains("Reopen") && m.contains("retry")));
+    });
+    click(cx, "drafts-button");
+    assert!(cx.debug_bounds("draft-copy-warning").is_some());
+    click(cx, "draft-0");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(server_token(&rec.take()), (account, token));
+}
+
+#[gpui::test]
 fn discarding_or_deleting_a_draft_removes_its_server_copy(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail());
     for to in ["anna@example.be", "bart@example.be"] {

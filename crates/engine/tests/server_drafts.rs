@@ -170,6 +170,70 @@ async fn offline_draft_upload_and_delete_retry_without_reviving_a_discarded_copy
     assert!(subjects(&s).is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn switching_imap_during_select_retires_uploads_deletes_and_offline_forwards() {
+    use std::time::Duration;
+
+    use rustle_domain::{DraftContent, MessageId, OutgoingAttachment};
+
+    let s = setup(true).await;
+    let account = s.account.id;
+    let token = "offline123";
+    let content = DraftContent {
+        subject: "Private".into(),
+        server_account: Some(account),
+        server_token: Some(token.into()),
+        ..Default::default()
+    };
+    let local = s.store.save_draft(None, account, &content).unwrap();
+    let parts = [OutgoingAttachment { filename: "a.pdf".into(), mime: "application/pdf".into(), data: vec![42] }];
+    let raw = rustle_protocol::smtp::compose_draft("Me", "me@telenet.be", &draft("Private"), &parts, token).unwrap();
+    let upload = s.store.queue_server_draft(account, token, Some(&raw)).unwrap().unwrap();
+    let forward = DraftContent { server_token: Some("forward123".into()), ..content.clone() };
+    s.store.save_draft(None, account, &forward).unwrap();
+    let message = OutgoingDraft { attachments_from: Some(MessageId(42)), ..draft("Private") };
+    let waiting = s.store.queue_server_forward(account, "forward123", message, &parts).unwrap().unwrap();
+    let delete = s.store.queue_server_draft(account, "discard123", None).unwrap().unwrap();
+
+    let mut cfg = s.account.config.clone();
+    cfg.imap.host.make_ascii_uppercase();
+    cfg.smtp.port += 1;
+    s.store.set_servers(account, &cfg.imap, &cfg.smtp).unwrap();
+    assert_eq!(s.store.server_draft_jobs(account).unwrap(), [upload, waiting, delete]);
+
+    s.server.slow_open(Some(Duration::from_secs(5)));
+    let apply = s.pool.apply_draft_job(account, upload);
+    tokio::pin!(apply);
+    tokio::select! {
+        biased;
+        result = &mut apply => panic!("expected SELECT to be waiting, got {result:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+    }
+    cfg.imap.host = "new.example.org".into();
+    s.store.set_servers(account, &cfg.imap, &cfg.smtp).unwrap();
+    s.store.upsert_folder(account, "Drafts", None, Some(FolderRole::Drafts)).unwrap();
+    assert!(!apply.await.unwrap());
+    assert!(s.store.server_draft_jobs(account).unwrap().is_empty());
+    assert!(s.store.queued_server_delete(account, "discard123").unwrap().is_none());
+    s.store.finish_server_forward(account, waiting, &raw).unwrap();
+    for job in [upload, waiting, delete] {
+        assert!(!s.pool.apply_draft_job(account, job).await.unwrap());
+    }
+    assert!(subjects(&s).is_empty());
+
+    // A close waiting for local files and an editor left open on the old
+    // account both carry the retired mark. Neither can queue it again.
+    assert!(s.store.queue_server_draft(account, token, Some(&raw)).unwrap().is_none());
+    s.store.save_draft(Some(local), account, &content).unwrap();
+    assert!(s.store.queue_server_draft(account, token, Some(&raw)).unwrap().is_none());
+    let saved = s.store.get_draft(local).unwrap().unwrap();
+    assert_eq!(saved.content.subject, "Private");
+    assert!(saved.content.server_token.is_none());
+    assert!(s.store.local_only_drafts().unwrap().contains(&local));
+    s.store.delete_draft(local).unwrap();
+    assert!(s.store.server_draft_jobs(account).unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn change_preserves_the_original_copies_for_server_drafts_and_delivery() {
     use rustle_domain::{DraftContent, MessageId, OutgoingAttachment};

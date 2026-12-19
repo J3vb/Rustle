@@ -318,6 +318,7 @@ pub struct MailView {
     more_scheduled: bool,
     /// Messages started and not sent, newest first.
     drafts: Vec<SavedDraft>,
+    local_only_drafts: std::collections::HashSet<DraftId>,
     /// The reading pane shows the list of drafts.
     show_drafts: bool,
     /// The draft whose delete button was clicked once.
@@ -580,6 +581,7 @@ impl MailView {
             show_snoozed: false,
             more_scheduled: false,
             drafts: store.list_drafts().unwrap_or_default(),
+            local_only_drafts: store.local_only_drafts().unwrap_or_default(),
             show_drafts: false,
             confirm_draft_delete: None,
             outbox: store.outbox_list().unwrap_or_default(),

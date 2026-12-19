@@ -2,7 +2,7 @@
 //! addresses it can send as.
 
 use rusqlite::{OptionalExtension, params};
-use rustle_domain::{AccountId, Address, ServerConfig};
+use rustle_domain::{AccountConfig, AccountId, Address, ServerConfig};
 use tracing::info;
 
 use crate::{Result, Store, StoreError};
@@ -23,14 +23,16 @@ impl Store {
 
     /// Move an account to other servers. The engine calls this only after a sign-in there worked.
     pub fn set_servers(&self, id: AccountId, imap: &ServerConfig, smtp: &ServerConfig) -> Result<()> {
-        self.set_servers_with(id, imap, smtp, || Ok(|| Ok(())))
+        self.set_servers_with(id, &self.get_account(id)?.config, imap, smtp, || Ok(|| Ok(())))
     }
 
+    /// Check the settings used for sign-in under the database writer lock, even across processes.
     /// The credential callback must not re-enter the store.
     /// The vault write returns its undo operation. Keep the writer lock through compensation.
     pub fn set_servers_with<E, Undo>(
         &self,
         id: AccountId,
+        expected: &AccountConfig,
         imap: &ServerConfig,
         smtp: &ServerConfig,
         save_password: impl FnOnce() -> std::result::Result<Undo, E>,
@@ -41,16 +43,25 @@ impl Store {
     {
         let mut conn = self.conn();
         let tx = crate::write_tx(&mut conn).map_err(StoreError::from)?;
-        let changed = tx
+        let current = tx
             .query_row(
-                "SELECT imap_host != ?2 COLLATE NOCASE OR imap_port != ?3 OR imap_security != ?4
+                "SELECT id, display_name, email, provider, username, auth,
+                        imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security
                  FROM accounts WHERE id = ?1",
-                params![id.0, imap.host, imap.port, imap.security.as_str()],
-                |r| r.get::<_, bool>(0),
+                [id.0],
+                crate::read_account_row,
             )
             .optional()
             .map_err(StoreError::from)?
-            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))??
+            .config;
+        if current.auth != expected.auth || current.imap != expected.imap || current.smtp != expected.smtp {
+            let message = "The account changed. Open it again before signing in.";
+            return Err(StoreError::InvalidInput(message).into());
+        }
+        let changed = !current.imap.host.eq_ignore_ascii_case(&imap.host)
+            || current.imap.port != imap.port
+            || current.imap.security != imap.security;
         if changed && crate::sync_headers::recovering_folder(&tx, id)? {
             let message = "Sync to recover the interrupted folder change before switching IMAP servers.";
             return Err(StoreError::InvalidInput(message).into());
@@ -62,6 +73,7 @@ impl Store {
         )
         .map_err(StoreError::from)?;
         if changed {
+            crate::drafts::detach_server_drafts(&tx, id)?;
             // UIDs, even with matching UIDVALIDITY, are meaningful only on their own server.
             // Preserve the local rule, never the live destination or a server-specific snooze.
             tx.execute(
@@ -136,6 +148,37 @@ mod tests {
     use super::*;
     use crate::tests::sample_config;
     use rustle_domain::{Rule, RuleAction, RuleField};
+
+    #[test]
+    fn stale_sign_in_cannot_restore_servers_or_reset_the_cache_from_another_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rustle.db");
+        let key = crate::DbKey::generate().unwrap();
+        let app = Store::open(&db, &key).unwrap();
+        let cli = Store::open(&db, &key).unwrap();
+        let id = app.insert_account(&sample_config("me@example.org")).unwrap();
+        for incoming in [true, false] {
+            let stale = cli.get_account(id).unwrap().config;
+            let mut fresh = stale.clone();
+            if incoming {
+                fresh.imap.port += 1;
+            } else {
+                fresh.smtp.port += 1;
+            }
+            app.set_servers(id, &fresh.imap, &fresh.smtp).unwrap();
+            let folder = app.upsert_folder(id, "Work", None, None).unwrap();
+            let written = std::cell::Cell::new(false);
+            let result: Result<()> = cli.set_servers_with(id, &stale, &stale.imap, &stale.smtp, || {
+                written.set(true);
+                Ok(|| Ok(()))
+            });
+            assert!(!written.get(), "a stale login must never touch the keyring");
+            assert!(matches!(result, Err(StoreError::InvalidInput(_))));
+            let current = cli.get_account(id).unwrap().config;
+            assert_eq!((current.imap, current.smtp), (fresh.imap, fresh.smtp));
+            assert!(cli.folder(folder).is_ok());
+        }
+    }
 
     #[test]
     fn only_a_switch_of_the_affected_incoming_server_must_wait_for_folder_recovery() {
@@ -241,8 +284,9 @@ mod tests {
                     END;";
         store.conn().execute_batch(fail).unwrap();
         let writes = &std::cell::Cell::new(0);
+        let before_change = cfg.clone();
         cfg.imap.host = "alias.example.org".into();
-        let result: Result<()> = store.set_servers_with(account, &cfg.imap, &cfg.smtp, || {
+        let result: Result<()> = store.set_servers_with(account, &before_change, &cfg.imap, &cfg.smtp, || {
             writes.set(1);
             Ok(move || {
                 writes.set(2);

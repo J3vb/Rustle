@@ -10,7 +10,7 @@ use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::actions::{MAX_ATTACHMENTS, SessionPool, read_files};
 use crate::backend::MailSession;
-use crate::{Engine, EngineError};
+use crate::{Engine, EngineError, Event};
 
 /// Tokens are made by Rustle itself; anything else never reaches an IMAP command.
 pub fn valid_token(token: &str) -> bool {
@@ -23,6 +23,15 @@ fn attachments_too_big() -> EngineError {
 
 fn search_key(token: &str) -> String {
     format!("HEADER Message-ID \"{}\"", rustle_protocol::smtp::draft_message_id(token))
+}
+
+/// Bound the wait on slow local files without ever queuing paths for a retry.
+async fn snapshot(
+    parts: impl Future<Output = Result<Vec<OutgoingAttachment>, EngineError>>,
+) -> Result<Vec<OutgoingAttachment>, EngineError> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), parts)
+        .await
+        .map_err(|_| EngineError::Invalid("Reading the draft attachments timed out.".into()))?
 }
 
 /// Only queued operations can be superseded while awaiting an IMAP reply.
@@ -142,6 +151,9 @@ impl SessionPool {
             .run_once(account, |s| {
                 let (path, raw, key, job) = (path.clone(), raw.clone(), key.clone(), job.clone());
                 Box::pin(async move {
+                    if !still_current(job.as_ref())? {
+                        return Ok(None);
+                    }
                     let selected = s.select(&path).await?;
                     let old = s.search_uids(&key).await?;
                     // A newer close may have replaced this job during SELECT or SEARCH.
@@ -189,6 +201,9 @@ impl SessionPool {
                 .run(account, |s| {
                     let (path, key, job) = (path.clone(), key.clone(), job.clone());
                     Box::pin(async move {
+                        if !still_current(job.as_ref())? {
+                            return Ok(None);
+                        }
                         s.select(&path).await?;
                         let old = s.search_uids(&key).await?;
                         if !old.is_empty() && !remove(&mut *s, &old, job.as_ref()).await? {
@@ -217,11 +232,9 @@ impl SessionPool {
         if !valid_token(token) {
             return Err(EngineError::Invalid("bad draft mark".into()));
         }
-        let Some(draft) = draft else { return Ok(self.store.queue_server_draft(account, token, None)?) };
+        let Some(draft) = draft else { return Ok(self.store.queued_server_delete(account, token)?) };
         self.store.cancel_server_upload(account, token)?;
-        let local = tokio::time::timeout(std::time::Duration::from_secs(5), self.local_draft_parts(&draft))
-            .await
-            .map_err(|_| EngineError::Invalid("Reading the draft attachments timed out.".into()))??;
+        let local = snapshot(self.local_draft_parts(&draft)).await?;
         if let Some(src) = draft.attachments_from
             && !self.store.has_body(src)?
         {
@@ -272,10 +285,17 @@ impl Engine {
         draft: Option<OutgoingDraft>,
         busy: &mut tokio::task::JoinSet<()>,
     ) {
+        let uploading = draft.is_some();
         let id = match self.pool.queue_draft_change(account, &token, draft).await {
             Ok(Some(id)) => id,
             Ok(None) => return,
-            Err(e) => return warn!(%account, error = %e, "could not queue the draft change"),
+            Err(e) => {
+                warn!(%account, error = %e, "could not queue the draft change");
+                if uploading {
+                    let _ = self.events.send(Event::DraftCopyFailed).await;
+                }
+                return;
+            }
         };
         let turn = self.pool.draft_line.next(account);
         busy.spawn(async move {
@@ -391,6 +411,18 @@ mod tests {
             assert!(!valid_token(bad), "{bad}");
         }
         assert_eq!(search_key("abcdef12"), "HEADER Message-ID \"<abcdef12@rustle.invalid>\"");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_local_file_times_out_before_shutdown_can_wait_on_it() {
+        let late = async {
+            tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+            Ok(Vec::new())
+        };
+        let started = tokio::time::Instant::now();
+        let error = snapshot(late).await.unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(5));
     }
 
     #[tokio::test]

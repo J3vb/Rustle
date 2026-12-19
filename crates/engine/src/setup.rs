@@ -112,6 +112,21 @@ impl AccountSetup<'_> {
         self.sign_in_inner(account, password, servers, false, None, &SetupAttempt::default()).await
     }
 
+    /// The CLI may have been waiting at the password prompt while the account changed.
+    pub async fn sign_in_existing(&self, account: &Account, password: Option<Secret>) -> Result<(), EngineError> {
+        self.ensure_unchanged(account)?;
+        self.sign_in_checked(account, password, None, false, None, &SetupAttempt::default()).await
+    }
+
+    fn ensure_unchanged(&self, account: &Account) -> Result<(), EngineError> {
+        let current = self.store.get_account(account.id)?.config;
+        let original = &account.config;
+        if current.auth != original.auth || current.imap != original.imap || current.smtp != original.smtp {
+            return Err(EngineError::Invalid("The account changed. Open it again before signing in.".into()));
+        }
+        Ok(())
+    }
+
     /// Hold the engine's setup lock around the final write only. Removal may happen
     /// while the browser is open, but never between confirming the row and saving its secret.
     pub(crate) async fn sign_in_inner(
@@ -123,10 +138,23 @@ impl AccountSetup<'_> {
         commit_lock: Option<&tokio::sync::Mutex<()>>,
         attempt: &SetupAttempt,
     ) -> Result<(), EngineError> {
+        let existing = self.store.get_account(account)?;
+        self.sign_in_checked(&existing, password, servers, use_google, commit_lock, attempt).await
+    }
+
+    async fn sign_in_checked(
+        &self,
+        existing: &Account,
+        password: Option<Secret>,
+        servers: Option<(ServerConfig, ServerConfig)>,
+        use_google: bool,
+        commit_lock: Option<&tokio::sync::Mutex<()>>,
+        attempt: &SetupAttempt,
+    ) -> Result<(), EngineError> {
+        let account = existing.id;
         let span = info_span!("sign_in", %account, new_servers = servers.is_some());
         async {
-            let original = self.store.get_account(account)?.config;
-            let mut cfg = original.clone();
+            let mut cfg = existing.config.clone();
             if use_google {
                 let gmail = rustle_accounts::preset(Provider::Gmail, &cfg.email, &cfg.display_name);
                 if cfg.provider != Provider::Gmail
@@ -160,10 +188,7 @@ impl AccountSetup<'_> {
             // old servers, nor the new servers with the old password.
             // Re-verify the account still exists under `commit_lock` so a concurrent removal
             // never leaves an orphaned secret in the OS credential store.
-            let current = self.store.get_account(account)?.config;
-            if current.auth != original.auth || current.imap != original.imap || current.smtp != original.smtp {
-                return Err(EngineError::Invalid("The account changed. Open it again before signing in.".into()));
-            }
+            self.ensure_unchanged(existing)?;
             attempt.commit()?;
             self.credentials.invalidate(account);
             let save = || self.secrets.set(account, kind, secret.expose()).map_err(EngineError::from);
@@ -173,7 +198,7 @@ impl AccountSetup<'_> {
                     warn!(error = %e, "could not remove the old Gmail app password");
                 }
             } else if cfg.provider == Provider::Custom && kind == SecretKind::Password {
-                self.store.set_servers_with(account, &cfg.imap, &cfg.smtp, || {
+                self.store.set_servers_with(account, &existing.config, &cfg.imap, &cfg.smtp, || {
                     password::stage(self.secrets, account, &cfg, &secret)
                 })?;
             } else {

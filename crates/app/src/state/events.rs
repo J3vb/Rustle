@@ -206,6 +206,11 @@ impl MailState {
             Event::AccountSetupFailed { error, .. } => {
                 self.status = Status::Error(error.clone());
             }
+            Event::DraftCopyFailed => {
+                self.status = Status::Error(
+                    "Saved locally only. Reopen the draft, check attachments and close it to retry.".into(),
+                );
+            }
             Event::EventSaved { deleted, .. } => {
                 self.status = Status::Ok(if *deleted { "Event deleted".into() } else { "Event saved".into() });
             }

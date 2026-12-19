@@ -74,7 +74,9 @@ impl AccountForm {
         self.set_error(
             format!(
                 "Changing IMAP to {}:{} clears cached mail and permanently removes local snoozes. \
-                 Rustle will download mail again and pause move rules until you choose their destinations.",
+                 Rustle will download mail again and pause move rules until you choose their destinations. \
+                 Queued drafts stay local. Reopening and closing a draft uploads it to the new server. \
+                 Copies on the previous server may remain there.",
                 servers.0.host, servers.0.port
             ),
             cx,

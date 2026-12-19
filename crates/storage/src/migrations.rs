@@ -756,4 +756,41 @@ pub const MIGRATIONS: &[&str] = &[
         DELETE FROM inbox_returns WHERE folder_id = OLD.id;
     END;
     "#,
+    // 50: Keep old snapshots local after an IMAP change and flag incomplete copies in Drafts.
+    r#"
+    ALTER TABLE drafts ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE drafts ADD COLUMN retired_token TEXT;
+    ALTER TABLE server_draft_jobs ADD COLUMN retired_for INTEGER REFERENCES drafts(id) ON DELETE CASCADE;
+    CREATE VIEW queued_server_drafts AS SELECT * FROM server_draft_jobs WHERE retired_for IS NULL;
+
+    -- A delayed delete command must only wake a durable delete. Record changes of
+    -- sender just like discards, in the same transaction as the local save.
+    CREATE TRIGGER drafts_move_copy AFTER UPDATE OF data ON drafts
+    WHEN CASE WHEN json_valid(OLD.data) AND json_valid(NEW.data) THEN
+        coalesce(json_extract(OLD.data, '$.server_account'), OLD.account_id) !=
+        coalesce(json_extract(NEW.data, '$.server_account'), NEW.account_id) AND
+        json_extract(OLD.data, '$.server_token') = json_extract(NEW.data, '$.server_token')
+    ELSE 0 END BEGIN
+        DELETE FROM server_draft_jobs
+         WHERE account_id = coalesce(json_extract(OLD.data, '$.server_account'), OLD.account_id)
+           AND token = json_extract(OLD.data, '$.server_token');
+        INSERT INTO server_draft_jobs (account_id, token)
+        SELECT id, json_extract(OLD.data, '$.server_token') FROM accounts
+         WHERE id = coalesce(json_extract(OLD.data, '$.server_account'), OLD.account_id);
+    END;
+
+    -- Only a new, complete local snapshot supersedes the retained copy.
+    CREATE TRIGGER drafts_snapshot_ready AFTER INSERT ON server_draft_jobs
+    WHEN NEW.raw IS NOT NULL OR NEW.pending_forward IS NOT NULL BEGIN
+        UPDATE drafts SET local_only = 0
+         WHERE CASE WHEN json_valid(data) THEN
+            json_extract(data, '$.server_token') = NEW.token AND
+            coalesce(json_extract(data, '$.server_account'), account_id) = NEW.account_id
+         ELSE 0 END;
+    END;
+    CREATE TRIGGER drafts_replace_snapshot AFTER UPDATE OF local_only ON drafts
+    WHEN OLD.local_only = 1 AND NEW.local_only = 0 BEGIN
+        DELETE FROM server_draft_jobs WHERE retired_for = NEW.id;
+    END;
+    "#,
 ];

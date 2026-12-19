@@ -16,6 +16,33 @@ fn to_draft((id, account, updated_at, data): (i64, i64, i64, String)) -> Result<
     Ok(SavedDraft { id: DraftId(id), account: AccountId(account), updated_at, content })
 }
 
+/// An account id survives an IMAP switch. Its marks and queued work must not.
+/// Keep any immutable attachment snapshots with the local draft until the user
+/// replaces or discards it. Run under the same writer lock as the server edit.
+pub(crate) fn detach_server_drafts(conn: &rusqlite::Connection, account: AccountId) -> Result<()> {
+    conn.execute(
+        "UPDATE server_draft_jobs SET retired_for = (
+            SELECT id FROM drafts WHERE CASE WHEN json_valid(data) THEN
+                json_extract(data, '$.server_token') = server_draft_jobs.token AND
+                coalesce(json_extract(data, '$.server_account'), account_id) = ?1
+            ELSE 0 END
+         ) WHERE account_id = ?1 AND retired_for IS NULL AND (raw IS NOT NULL OR pending_forward IS NOT NULL)",
+        [account.0],
+    )?;
+    // Delete requests and orphaned jobs have no owner. Never replay them on the new server.
+    conn.execute("DELETE FROM server_draft_jobs WHERE account_id = ?1 AND retired_for IS NULL", [account.0])?;
+    conn.execute(
+        "UPDATE drafts SET local_only = 1, retired_token = json_extract(data, '$.server_token'),
+                           data = json_remove(data, '$.server_token', '$.server_account')
+         WHERE CASE WHEN json_valid(data) THEN
+            json_type(data, '$.server_token') = 'text' AND
+            coalesce(json_extract(data, '$.server_account'), account_id) = ?1
+         ELSE 0 END",
+        [account.0],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn write_draft(
     conn: &rusqlite::Connection,
     id: Option<DraftId>,
@@ -29,7 +56,7 @@ pub(crate) fn write_draft(
     if let (Some(previous), Some(token)) = (id, &content.server_token) {
         conn.execute(
             "DELETE FROM server_draft_jobs WHERE account_id = ?1 AND token = ?2
-              AND (raw IS NOT NULL OR pending_forward IS NOT NULL)
+              AND retired_for IS NULL AND (raw IS NOT NULL OR pending_forward IS NOT NULL)
               AND EXISTS (SELECT 1 FROM drafts WHERE id = ?3 AND data <> ?4)",
             params![content.server_account.unwrap_or(account).0, token, previous.0, data],
         )?;
@@ -39,7 +66,11 @@ pub(crate) fn write_draft(
          VALUES (coalesce(?1, (SELECT max(coalesce((SELECT max(id) FROM drafts), 0), last) + 1
                                FROM id_floors WHERE name = 'drafts')), ?2, ?3, unixepoch())
          ON CONFLICT (id) DO UPDATE SET
-            account_id = excluded.account_id, data = excluded.data, updated_at = excluded.updated_at
+            account_id = excluded.account_id, updated_at = excluded.updated_at,
+            -- An editor still open during a server change must not restore its previous mark.
+            data = CASE WHEN retired_token = json_extract(excluded.data, '$.server_token')
+                   THEN json_remove(excluded.data, '$.server_token', '$.server_account')
+                   ELSE excluded.data END
          RETURNING id",
         params![id.map(|d| d.0), account.0, data],
         |r| r.get(0),
@@ -154,6 +185,19 @@ impl Store {
         self.durable(|conn| queue_job(conn, account, token, raw, None))
     }
 
+    /// A delayed command after an IMAP change must not recreate a cancelled delete.
+    pub fn queued_server_delete(&self, account: AccountId, token: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id FROM queued_server_drafts
+                  WHERE account_id = ?1 AND token = ?2 AND raw IS NULL AND pending_forward IS NULL",
+                params![account.0, token],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// The original of an offline forward may still need downloading. Keep
     /// the editor fields and all other attachment bytes together until then.
     pub fn queue_server_forward(
@@ -185,7 +229,7 @@ impl Store {
         let conn = self.conn();
         let row: Option<(String, String)> = conn
             .query_row(
-                "SELECT token, pending_forward FROM server_draft_jobs
+                "SELECT token, pending_forward FROM queued_server_drafts
                   WHERE account_id = ?1 AND id = ?2 AND pending_forward IS NOT NULL",
                 params![account.0, id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -212,7 +256,7 @@ impl Store {
             let tx = conn.unchecked_transaction()?;
             let changed = tx.execute(
                 "UPDATE server_draft_jobs SET raw = ?3, pending_forward = NULL
-                  WHERE account_id = ?1 AND id = ?2 AND pending_forward IS NOT NULL",
+                  WHERE account_id = ?1 AND id = ?2 AND pending_forward IS NOT NULL AND retired_for IS NULL",
                 params![account.0, id, raw],
             )?;
             if changed > 0 {
@@ -226,19 +270,37 @@ impl Store {
     /// A failed local snapshot must not leave the previous version ready to replay.
     pub fn cancel_server_upload(&self, account: AccountId, token: &str) -> Result<()> {
         self.durable(|conn| {
-            conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
                 "DELETE FROM server_draft_jobs WHERE account_id = ?1 AND token = ?2
-                  AND (raw IS NOT NULL OR pending_forward IS NOT NULL)",
+                  AND retired_for IS NULL AND (raw IS NOT NULL OR pending_forward IS NOT NULL)",
                 params![account.0, token],
             )?;
+            // If reading files fails or shutdown interrupts the close, the user
+            // still sees which copy needs attention after restarting.
+            tx.execute(
+                "UPDATE drafts SET local_only = 1 WHERE CASE WHEN json_valid(data) THEN
+                    json_extract(data, '$.server_token') = ?2 AND
+                    coalesce(json_extract(data, '$.server_account'), account_id) = ?1
+                 ELSE 0 END",
+                params![account.0, token],
+            )?;
+            tx.commit()?;
             Ok(())
         })
+    }
+
+    /// Local copies awaiting an explicit close to take a new snapshot.
+    pub fn local_only_drafts(&self) -> Result<std::collections::HashSet<DraftId>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id FROM drafts WHERE local_only = 1")?;
+        Ok(stmt.query_map([], |r| Ok(DraftId(r.get(0)?)))?.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Keep large attachments out of the list. Only one job is loaded at a time.
     pub fn server_draft_jobs(&self, account: AccountId) -> Result<Vec<i64>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT id FROM server_draft_jobs WHERE account_id = ?1 ORDER BY id")?;
+        let mut stmt = conn.prepare("SELECT id FROM queued_server_drafts WHERE account_id = ?1 ORDER BY id")?;
         Ok(stmt.query_map([account.0], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -246,7 +308,7 @@ impl Store {
         Ok(self
             .conn()
             .query_row(
-                "SELECT token, raw FROM server_draft_jobs
+                "SELECT token, raw FROM queued_server_drafts
                   WHERE account_id = ?1 AND id = ?2 AND pending_forward IS NULL",
                 params![account.0, id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -257,7 +319,7 @@ impl Store {
     /// Check again after waiting for IMAP, without reloading the MIME bytes.
     pub fn server_draft_job_is_current(&self, account: AccountId, id: i64, token: &str) -> Result<bool> {
         Ok(self.conn().query_row(
-            "SELECT EXISTS(SELECT 1 FROM server_draft_jobs
+            "SELECT EXISTS(SELECT 1 FROM queued_server_drafts
              WHERE account_id = ?1 AND id = ?2 AND token = ?3 AND pending_forward IS NULL)",
             params![account.0, id, token],
             |r| r.get(0),
@@ -267,8 +329,81 @@ impl Store {
     /// A newer request for the same draft has another id and must survive.
     pub fn finish_server_draft_job(&self, account: AccountId, id: i64) -> Result<()> {
         self.durable(|conn| {
-            conn.execute("DELETE FROM server_draft_jobs WHERE account_id = ?1 AND id = ?2", params![account.0, id])?;
+            conn.execute(
+                "DELETE FROM server_draft_jobs WHERE account_id = ?1 AND id = ?2 AND retired_for IS NULL",
+                params![account.0, id],
+            )?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::sample_config;
+
+    #[test]
+    fn retired_snapshots_stay_local_across_restart_until_a_new_close_or_discard() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rustle.db");
+        let key = crate::DbKey::generate().unwrap();
+        let store = Store::open(&db, &key).unwrap();
+        let mut cfg = sample_config("me@example.org");
+        let account = store.insert_account(&cfg).unwrap();
+        let content = DraftContent {
+            server_account: Some(account),
+            server_token: Some("private1".into()),
+            body: "Unfinished".into(),
+            ..Default::default()
+        };
+        let local = store.save_draft(None, account, &content).unwrap();
+        let snapshot = b"immutable";
+        let job = store.queue_server_draft(account, "private1", Some(snapshot)).unwrap().unwrap();
+        cfg.imap.port += 1;
+        store.set_servers(account, &cfg.imap, &cfg.smtp).unwrap();
+        store.finish_server_draft_job(account, job).unwrap();
+        drop(store);
+
+        let store = Store::open(&db, &key).unwrap();
+        assert!(store.server_draft_jobs(account).unwrap().is_empty());
+        assert!(store.local_only_drafts().unwrap().contains(&local));
+        let sql = "SELECT raw FROM server_draft_jobs WHERE retired_for = ?1";
+        let retained = || store.conn().query_row(sql, [local.0], |r| r.get::<_, Vec<u8>>(0)).optional().unwrap();
+        assert_eq!(retained().as_deref(), Some(snapshot.as_slice()));
+        let mut current = store.get_draft(local).unwrap().unwrap().content;
+        assert_eq!(current.body, "Unfinished");
+        assert!(current.server_token.is_none());
+        current.server_token = Some("reviewed1".into());
+        store.save_draft(Some(local), account, &current).unwrap();
+        store.cancel_server_upload(account, "reviewed1").unwrap();
+        assert!(retained().is_some(), "a failed replacement keeps the last snapshot");
+        store.queue_server_draft(account, "reviewed1", Some(b"new snapshot")).unwrap();
+        assert!(store.local_only_drafts().unwrap().is_empty());
+        assert!(retained().is_none());
+        cfg.imap.port += 1;
+        store.set_servers(account, &cfg.imap, &cfg.smtp).unwrap();
+        assert!(retained().is_some());
+        store.delete_draft(local).unwrap();
+        assert!(retained().is_none());
+        assert!(store.server_draft_jobs(account).unwrap().is_empty());
+    }
+
+    #[test]
+    fn changing_sender_durably_replaces_the_old_upload_with_a_delete() {
+        let store = Store::open_in_memory().unwrap();
+        let first = store.insert_account(&sample_config("one@example.org")).unwrap();
+        let other = store.insert_account(&sample_config("two@example.org")).unwrap();
+        let token = "sender123";
+        let mut content = DraftContent { server_token: Some(token.into()), ..Default::default() };
+        let local = store.save_draft(None, first, &content).unwrap();
+        let upload = store.queue_server_draft(first, token, Some(b"old")).unwrap().unwrap();
+        content.server_account = Some(other);
+        store.save_draft(Some(local), other, &content).unwrap();
+        let delete = store.queued_server_delete(first, token).unwrap().unwrap();
+        assert_ne!(delete, upload);
+        assert!(store.server_draft_job(first, upload).unwrap().is_none());
+        assert!(store.queue_server_draft(other, token, Some(b"new")).unwrap().is_some());
+        assert_eq!(store.queued_server_delete(first, token).unwrap(), Some(delete));
     }
 }

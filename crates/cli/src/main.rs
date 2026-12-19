@@ -356,7 +356,7 @@ async fn accounts(
         }
         AccountsCmd::Signin { id } => {
             let acc = store.get_account(AccountId(id))?;
-            setup.sign_in(acc.id, prompt(&acc.config)?, None).await?;
+            setup.sign_in_existing(&acc, prompt(&acc.config)?).await?;
             println!("credentials saved to the system keychain");
         }
         AccountsCmd::Remove { id } => {

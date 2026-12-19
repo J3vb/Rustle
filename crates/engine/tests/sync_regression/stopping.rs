@@ -95,6 +95,51 @@ fn closing_aborts_in_flight_sync_promptly() {
 }
 
 #[test]
+fn a_failed_snapshot_reports_the_local_copy_and_an_explicit_retry_freezes_new_bytes() {
+    use rustle_domain::{DraftContent, OutgoingDraft};
+
+    let s = setup();
+    let account = s.account.id;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("quote.pdf");
+    let token = "retry123";
+    let content = DraftContent {
+        server_account: Some(account),
+        server_token: Some(token.into()),
+        files: vec![file.clone()],
+        ..Default::default()
+    };
+    let local = s.store.save_draft(None, account, &content).unwrap();
+    s.store.queue_server_draft(account, token, Some(b"stale")).unwrap();
+    let handle = Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+        outbox: Default::default(),
+        watch: None,
+    });
+    let draft = OutgoingDraft { files: content.files, ..Default::default() };
+    let close = Command::SaveDraftOnServer { account, token: token.into(), draft: Box::new(draft) };
+    handle.send(close.clone());
+    events_until(&handle, |e| matches!(e, Event::DraftCopyFailed));
+    assert!(s.store.local_only_drafts().unwrap().contains(&local));
+    assert!(s.store.server_draft_jobs(account).unwrap().is_empty());
+    std::fs::write(&file, b"before").unwrap();
+    handle.send(close);
+    handle.shutdown();
+    std::fs::write(&file, b"after").unwrap();
+    assert!(s.store.local_only_drafts().unwrap().is_empty());
+    let job = s.store.server_draft_jobs(account).unwrap()[0];
+    let (_, raw) = s.store.server_draft_job(account, job).unwrap().unwrap();
+    assert_eq!(rustle_protocol::mime::all_attachments(&raw.unwrap())[0].data, b"before");
+}
+
+#[test]
 fn shutdown_during_a_slow_draft_delete_replays_only_the_latest_closed_versions() {
     use rustle_domain::{DraftContent, OutgoingDraft};
 
@@ -124,6 +169,7 @@ fn shutdown_during_a_slow_draft_delete_replays_only_the_latest_closed_versions()
         outbox: rustle_engine::OutboxOptions { finish_on_close: Duration::ZERO, ..Default::default() },
         watch: None,
     });
+    s.store.queue_server_draft(account, "older123", None).unwrap();
     handle.send(Command::DeleteDraftOnServer { account, token: "older123".into() });
     let mut stale = Vec::new();
     for (token, source, subject) in [("plain123", None, "Latest"), ("forward123", Some(original), "Forward")] {

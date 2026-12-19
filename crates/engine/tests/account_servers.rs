@@ -230,6 +230,8 @@ async fn a_server_change_binds_the_password_and_later_password_edits_to_those_se
     cfg.imap.port += 1;
     w.setup().sign_in(id, Some(Secret::new("second")), Some((cfg.imap, cfg.smtp))).await.unwrap();
     let updated = w.store.get_account(id).unwrap();
+    let stale_prompt = w.setup().sign_in_existing(&original, Some(Secret::new("stale"))).await;
+    assert!(stale_prompt.unwrap_err().to_string().contains("account changed"));
     assert!(w.creds.credentials(&original).await.is_err(), "a stale reader cannot use the new password");
     assert_eq!(w.creds.credentials(&updated).await.unwrap(), Credentials::Password("second".into()));
     assert!(w.secrets.get(id, SecretKind::Password).unwrap().is_none());

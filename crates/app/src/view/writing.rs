@@ -14,6 +14,7 @@ impl MailView {
             tracing::error!(error = %e, "could not read the drafts");
             Vec::new()
         });
+        self.local_only_drafts = self.state.store().local_only_drafts().unwrap_or_default();
         if self.drafts.is_empty() {
             self.show_drafts = false;
         }
@@ -216,6 +217,9 @@ impl MailView {
 
     pub(super) fn compose_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
         use rustle_engine::Event;
+        if matches!(event, Event::DraftCopyFailed | Event::SignedIn { .. }) {
+            self.refresh_drafts(cx);
+        }
         if !matches!(event, Event::SendQueued { .. } | Event::SendFailed { kept: rustle_engine::Kept::No, .. }) {
             return;
         }
@@ -283,6 +287,18 @@ impl MailView {
                     .text_color(Theme::muted())
                     .child("Saved on this computer. A copy may also be saved in your account’s Drafts folder."),
             );
+        if !self.local_only_drafts.is_empty() {
+            pane = pane.child(
+                div()
+                    .debug_selector(|| "draft-copy-warning".into())
+                    .text_xs()
+                    .text_color(Theme::error())
+                    .child(
+                        "Drafts marked ‘Local only’ may be out of date on the server. To upload to your current \
+                         server, reopen the draft, check the attachments and close it again.",
+                    ),
+            );
+        }
         for (ix, draft) in self.drafts.iter().enumerate() {
             let id = draft.id;
             let c = &draft.content;
@@ -305,6 +321,9 @@ impl MailView {
                     .cursor_pointer()
                     .hover(|s| s.bg(Theme::hover()))
                     .on_click(cx.listener(move |this, _, _, cx| this.resume_draft(id, cx)))
+                    .when(self.local_only_drafts.contains(&id), |d| {
+                        d.child(div().text_xs().text_color(Theme::error()).child("Local only"))
+                    })
                     .child(
                         div()
                             .flex()

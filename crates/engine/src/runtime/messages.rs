@@ -292,6 +292,8 @@ pub enum Event {
         account: Option<AccountId>,
         error: String,
     },
+    /// A locally saved draft could not be prepared for upload. Reopen it to retry.
+    DraftCopyFailed,
     /// The message passed the checks and is in the outbox. It is sent in the background.
     SendQueued {
         account: AccountId,

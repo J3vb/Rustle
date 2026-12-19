@@ -74,6 +74,7 @@ fn changed_servers_go_along_with_the_sign_in(cx: &mut TestAppContext) {
     form.read_with(cx, |f, _| {
         let warning = f.error.as_deref().unwrap();
         assert!(warning.contains("snoozes") && warning.contains("move rules"));
+        assert!(warning.contains("drafts stay local") && warning.contains("previous server"));
     });
     cx.simulate_keystrokes("escape");
     assert!(cx.debug_bounds("form-servers").is_some());
