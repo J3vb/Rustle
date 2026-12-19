@@ -194,7 +194,12 @@ fn a_message_menu_cannot_delete_a_different_selection(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
     right_click(cx, "message-0");
     rec.take();
-    view.update(cx, |v, _| v.state.select_all());
+    view.update(cx, |v, cx| {
+        v.state.select_all();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(v.state.selection_len() > 1));
     pick(cx, "menu-delete");
     assert!(moves_and_deletes(&rec).is_empty());
     view.read_with(cx, |v, _| assert!(v.menu.is_none() && v.state.selection_len() > 1));

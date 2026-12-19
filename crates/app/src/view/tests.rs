@@ -272,6 +272,13 @@ pub(super) fn search_text(view: &Entity<MailView>, cx: &mut VisualTestContext) -
     view.read_with(cx, |v, cx| v.search.read(cx).text().to_string())
 }
 
+/// Simulate a completed download before testing reading, replying or the read timer.
+fn cache_for_reading(view: &Entity<MailView>, cx: &mut VisualTestContext, row: usize) {
+    view.read_with(cx, |v, _| {
+        v.state.store().save_body(v.state.messages[row].id, b"Subject: Test\r\n\r\nHello").unwrap();
+    });
+}
+
 /// Open the first message with a stored body and return its id.
 fn open_first_with_body(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext, raw: &[u8]) -> MessageId {
     let id = view.read_with(cx, |v, _| v.state.messages[0].id);

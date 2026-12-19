@@ -452,6 +452,8 @@ impl ComposeView {
                     .hover(|s| s.bg(Theme::hover()))
                     .child(div().text_color(Theme::bright()).child(a.name.clone().unwrap_or_default()))
                     .child(div().text_color(Theme::muted()).child(a.email.clone()))
+                    // Keep the address field focused until the click accepts this suggestion.
+                    .on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.prevent_default())
                     .on_click(cx.listener(move |t, _, window, cx| t.accept_suggestion(ix, window, cx))),
             );
         }
@@ -673,7 +675,7 @@ impl ComposeView {
     }
 
     fn next_sender(&mut self, cx: &mut Context<Self>) {
-        if self.senders.is_empty() {
+        if self.busy || self.senders.is_empty() {
             return;
         }
         let old = self.senders.get(self.sender_ix).map(|s| s.signature.clone()).unwrap_or_default();

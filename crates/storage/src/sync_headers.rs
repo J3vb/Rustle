@@ -66,7 +66,7 @@ impl Store {
     pub fn visible_mail_ids(&self, folder: FolderId) -> Result<Vec<(u32, MessageId)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT uid, id FROM messages WHERE folder_id = ?1 AND id NOT IN (SELECT message_id FROM pending_moves)",
+            "SELECT uid, id FROM messages WHERE folder_id = ?1 AND id NOT IN (SELECT message_id FROM hidden_messages)",
         )?;
         let rows = stmt.query_map([folder.0], |r| Ok((r.get(0)?, MessageId(r.get(1)?))))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

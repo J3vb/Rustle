@@ -326,6 +326,7 @@ fn a_junk_click_on_another_row_leaves_the_open_mail_unread(cx: &mut TestAppConte
     let (store, ..) = store_with_archive_and_junk();
     let columns = ListColumns { read: true, junk: true, ..ListColumns::default() };
     let (view, rec, cx) = open_wide_with(cx, store, columns);
+    cache_for_reading(&view, cx, 1);
     click(cx, "message-1");
     cx.executor().advance_clock(READ_DELAY * 2);
     cx.run_until_parked();
@@ -516,6 +517,8 @@ fn a_mail_marked_unread_by_hand_is_not_marked_read_by_the_clock(cx: &mut TestApp
     let seen = |view: &Entity<MailView>, cx: &mut VisualTestContext, row: usize| {
         view.read_with(cx, |v, _| v.state.messages[row].flags.seen)
     };
+    cache_for_reading(&view, cx, 1);
+    cache_for_reading(&view, cx, 3);
     // Row 1 is unread. Open it and, before the clock runs out, click its dot twice.
     click(cx, "message-1");
     click(cx, "read-1");

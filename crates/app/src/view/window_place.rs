@@ -63,13 +63,11 @@ impl MailView {
         let mut editors: Vec<_> = self.compose.as_deref().cloned().into_iter().collect();
         editors.extend(self.popped.iter().map(|p| p.compose.clone()));
         if !self.reader {
-            // Include readers even between window creation and registration in self.readers.
-            let me = cx.entity();
-            for window in cx.windows() {
-                if let Some(reader) = window.downcast::<MailView>()
-                    && let Ok(view) = reader.entity(cx)
-                    && view != me
-                    && let Some(compose) = view.read(cx).compose.as_deref()
+            // The main window is on GPUI's stack while deciding whether to close.
+            // Query only its registered readers, never re-enter the closing window.
+            for (_, reader) in &self.readers {
+                if let Ok(view) = reader.read(cx)
+                    && let Some(compose) = view.compose.as_deref()
                 {
                     editors.push(compose.clone());
                 }

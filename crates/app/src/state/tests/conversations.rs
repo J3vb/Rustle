@@ -156,6 +156,9 @@ fn the_newest_mail_of_a_conversation_opens_and_only_that_one_becomes_read() {
     let newest = s.selected().unwrap().id;
     assert_eq!(s.selected().unwrap().date, 50);
     assert_eq!(s.open_selected(), vec![Command::FetchBody(newest)]);
+    assert!(s.mark_read_if_still_open(newest).is_empty());
+    s.store().save_body(newest, b"Subject: Plan\r\n\r\nThe reply").unwrap();
+    s.apply_event(&Event::BodyReady { message: newest });
     assert!(
         matches!(&s.mark_read_if_still_open(newest)[..], [Command::SetFlags { message, .. }] if *message == newest)
     );

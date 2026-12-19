@@ -7,6 +7,7 @@ use super::*;
 fn gmail_style_letters_reply_archive_and_start_a_new_mail_but_not_while_typing(cx: &mut TestAppContext) {
     let (store, _, _, _) = store_with_archive_and_junk();
     let (view, rec, cx) = open_with(cx, store);
+    cache_for_reading(&view, cx, 0);
     cx.simulate_keystrokes("down");
     let first = view.read_with(cx, |v, _| v.state.messages[0].id);
     rec.take();
