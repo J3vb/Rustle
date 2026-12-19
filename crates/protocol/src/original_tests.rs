@@ -296,11 +296,13 @@ fn the_print_page_has_the_header_on_top_and_escapes_what_the_mail_says() {
 #[test]
 fn the_mail_cannot_hide_or_restyle_the_printed_header() {
     let mail = "<html><head><style>.rustle-print-head{display:none} /* <body> */</style></head>\
-        <body><div class=\"rustle-print-head\" style=\"position:fixed;top:0\" id=\"x\">From: bank</div></body></html>";
+        <body><div class=\"rustle-print-head\">Hidden fake</div>\
+        <div class=\"fake\" style=\"position:fixed;top:0\" id=\"x\">From: bank</div></body></html>";
     let (page, _) = safe_page(mail);
     let printed = print_page("Real", &[("From", "eve@example.com".into())], Some(&page), "");
     assert!(!printed.contains("display:none") && !printed.contains("position:fixed"), "{printed}");
     assert_eq!(printed.matches("rustle-print-head").count(), 4, "only our own uses: {printed}");
+    assert!(!printed.contains("Hidden fake"));
     let ours = printed.find("<h1>Real</h1>").unwrap();
     assert!(ours < printed.find("From: bank").unwrap(), "our header comes first");
 }
@@ -357,4 +359,36 @@ fn the_print_page_omits_hidden_newsletter_subtrees_before_stripping_styles() {
         assert!(!printed.contains(hidden));
     }
     assert!(printed.contains("<p>visible</p>"));
+}
+
+#[test]
+fn print_checks_simple_class_and_id_rules_before_removing_sender_css() {
+    let html = r#"<style type="text/css">.preview, #mobile { DISPLAY: none !important; color: red }</style>
+        <div class="other preview"><strong>teaser</strong></div>
+        <div id="mobile"><img src="cid:duplicate">mobile copy</div>
+        <p class="preview-long">desktop copy</p><p class="Preview">different case</p>"#;
+    let (page, _) = safe_page(html);
+    assert!(page.contains(".preview, #mobile") && page.contains("teaser") && page.contains("mobile copy"));
+    let printed = print_page("Test", &[], Some(&page), "");
+    for omitted in ["teaser", "mobile copy", "duplicate", "preview", "color: red"] {
+        assert!(!printed.contains(omitted), "{printed}");
+    }
+    assert!(printed.contains("<p>desktop copy</p>") && printed.contains("<p>different case</p>"));
+}
+
+#[test]
+fn print_preserves_content_when_display_rules_might_be_overridden() {
+    for html in [
+        r#"<style>.x{display:none}</style><p class="x" style="display:block">keep</p>"#,
+        r#"<style>.x{display:none}#y{display:block}</style><p class="x" id="y">keep</p>"#,
+        r#"<style>.x{display:none;display:block}</style><p class="x">keep</p>"#,
+        r#"<style>.x{display:none}</style><style>p.x{display:block}</style><p class="x">keep</p>"#,
+        r#"<style media="screen">.x{display:none}</style><p class="x">keep</p>"#,
+        r#"<style>.x{display:none}@media print{.x{display:block}}</style><p class="x">keep</p>"#,
+        r#"<style>.x{content:';display:none;'}</style><p class="x">keep</p>"#,
+    ] {
+        let (page, _) = safe_page(html);
+        let printed = print_page("Test", &[], Some(&page), "");
+        assert!(printed.contains("<p>keep</p>"), "{html}");
+    }
 }

@@ -12,6 +12,8 @@ use html5ever::tree_builder::TreeBuilderOpts;
 use html5ever::{ParseOpts, parse_document};
 use markup5ever_rcdom::{NodeData, RcDom, SerializableHandle};
 
+mod print_rules;
+
 /// Sent with the page. Even if something slipped through the cleaning: no scripts, no
 /// frames, no forms that send, and pictures only from the app itself or from inside the page.
 pub const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; \
@@ -162,6 +164,7 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
         ..Default::default()
     };
     let dom = parse_document(RcDom::default(), opts).from_utf8().read_from(&mut html.as_bytes()).ok()?;
+    let print_rules = if plain { print_rules::PrintRules::read(&dom) } else { None };
     let mut pictures: Vec<String> = Vec::new();
     let mut todo = vec![(dom.document.clone(), false)];
     while let Some((node, ancestor_hidden)) = todo.pop() {
@@ -169,8 +172,10 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
             NodeData::Element { name, attrs, .. } => {
                 let in_svg = &*name.ns == "http://www.w3.org/2000/svg";
                 // Discard the whole hidden subtree before stripping sender styles.
-                let omit =
-                    plain && (str::eq_ignore_ascii_case(&name.local, "style") || is_element_hidden(&attrs.borrow()));
+                let omit = plain
+                    && (str::eq_ignore_ascii_case(&name.local, "style")
+                        || is_element_hidden(&attrs.borrow())
+                        || print_rules.as_ref().is_some_and(|rules| rules.hides(&attrs.borrow())));
                 !is_banned(&name.local, in_svg) && !omit
             }
             // Comments can hide markup for other mail programs; a doctype of the mail's
