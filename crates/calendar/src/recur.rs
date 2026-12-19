@@ -259,11 +259,37 @@ impl FutureRule<'_> {
         })
     }
 
-    fn max_shift_abs(&self) -> Duration {
-        let a = if self.local_shift < Duration::zero() { -self.local_shift } else { self.local_shift };
-        let b = if self.utc_shift < Duration::zero() { -self.utc_shift } else { self.utc_shift };
-        a.max(b).min(Duration::days(31))
+    fn shift_bounds(&self) -> (Duration, Duration) {
+        (self.local_shift.min(self.utc_shift), self.local_shift.max(self.utc_shift))
     }
+}
+
+fn make_repeat_window(
+    from: NaiveDateTime,
+    to: NaiveDateTime,
+    min_shift: Duration,
+    max_shift: Duration,
+    len: Duration,
+    frame: Frame,
+) -> Option<(DateTime<RTz>, DateTime<RTz>)> {
+    let min_dt = chrono::NaiveDate::from_ymd_opt(1, 1, 1)?.and_time(NaiveTime::MIN);
+    let max_dt = chrono::NaiveDate::from_ymd_opt(9999, 12, 31)?.and_hms_opt(23, 59, 59)?;
+    let base_after = from.checked_sub_signed(Duration::days(1)).unwrap_or(min_dt);
+    let after_naive = match base_after.checked_sub_signed(max_shift) {
+        Some(t) => t.clamp(min_dt, max_dt),
+        None if max_shift > Duration::zero() => min_dt,
+        None => return None,
+    };
+    let after = window_in_frame(after_naive, frame);
+    let after = after.checked_sub_signed(len).unwrap_or(after);
+    let base_before = to.checked_add_signed(Duration::days(1)).unwrap_or(max_dt);
+    let before_naive = match base_before.checked_sub_signed(min_shift) {
+        Some(t) => t.clamp(min_dt, max_dt),
+        None if min_shift < Duration::zero() => max_dt,
+        None => return None,
+    };
+    let before = window_in_frame(before_naive, frame);
+    (after <= before).then_some((after, before))
 }
 
 struct Overrides<'a> {
@@ -328,33 +354,46 @@ impl<'a> Overrides<'a> {
         out
     }
 
-    fn shift_slack(&self, uid: &str, frame: Frame) -> Duration {
-        match frame {
-            Frame::Real(_) => self
-                .future_utc
-                .get(uid)
-                .and_then(|l| l.iter().map(|(_, r)| r.max_shift_abs()).max())
-                .unwrap_or_else(Duration::zero),
-            Frame::Clock => self
-                .future_clock
-                .get(uid)
-                .and_then(|l| l.iter().map(|(_, r)| r.max_shift_abs()).max())
-                .unwrap_or_else(Duration::zero),
+    /// Original-time windows that can produce occurrences overlapping `[from, to)`:
+    /// the unshifted window plus one inverse-shifted window per non-cancelled `THISANDFUTURE` rule.
+    fn repeat_windows(
+        &self,
+        uid: &str,
+        frame: Frame,
+        master_len: Duration,
+        from: NaiveDateTime,
+        to: NaiveDateTime,
+    ) -> Vec<(DateTime<RTz>, DateTime<RTz>)> {
+        let mut windows = Vec::new();
+        if let Some(w) = make_repeat_window(from, to, Duration::zero(), Duration::zero(), master_len, frame) {
+            windows.push(w);
         }
-    }
-    fn max_length(&self, uid: &str, frame: Frame) -> Duration {
+        let push_rule = |windows: &mut Vec<_>, rule: &FutureRule<'_>| {
+            if !rule.ev.cancelled {
+                let (min_s, max_s) = rule.shift_bounds();
+                let len = rule.length.unwrap_or(master_len);
+                if let Some(w) = make_repeat_window(from, to, min_s, max_s, len, frame) {
+                    windows.push(w);
+                }
+            }
+        };
         match frame {
-            Frame::Real(_) => self
-                .future_utc
-                .get(uid)
-                .and_then(|l| l.iter().filter_map(|(_, r)| r.length).max())
-                .unwrap_or_else(Duration::zero),
-            Frame::Clock => self
-                .future_clock
-                .get(uid)
-                .and_then(|l| l.iter().filter_map(|(_, r)| r.length).max())
-                .unwrap_or_else(Duration::zero),
+            Frame::Real(_) => {
+                if let Some(list) = self.future_utc.get(uid) {
+                    for (_, rule) in list {
+                        push_rule(&mut windows, rule);
+                    }
+                }
+            }
+            Frame::Clock => {
+                if let Some(list) = self.future_clock.get(uid) {
+                    for (_, rule) in list {
+                        push_rule(&mut windows, rule);
+                    }
+                }
+            }
         }
+        windows
     }
 }
 
@@ -371,18 +410,15 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
         let start_f = in_frame(&start, frame);
         let length = event_length(ev, &start, start_f, &end, frame);
         let all_day = start.is_date();
-        let (shift_slack, repeat_length) = if ev.recurrence_id.is_none() {
-            (overrides.shift_slack(ev.uid.as_str(), frame), length.max(overrides.max_length(ev.uid.as_str(), frame)))
-        } else {
-            (Duration::zero(), length)
-        };
 
         let starts: Vec<DateTime<RTz>> = match (&ev.rrule, &ev.recurrence_id) {
-            (Some(rule), None) => repeat(ev, rule, start_f, repeat_length, shift_slack, frame, (from, to))
-                .unwrap_or_else(|e| {
+            (Some(rule), None) => {
+                let windows = overrides.repeat_windows(ev.uid.as_str(), frame, length, from, to);
+                repeat(ev, rule, start_f, frame, &windows).unwrap_or_else(|e| {
                     debug!(uid = %ev.uid, error = %e, "repeat rule not understood; showing the first time only");
                     vec![start_f]
-                }),
+                })
+            }
             _ => {
                 let exdates: HashSet<DateTime<RTz>> = ev.exdates.iter().map(|d| in_frame(d, frame)).collect();
                 let mut v = Vec::with_capacity(1 + ev.rdates.len());
@@ -487,10 +523,8 @@ fn repeat(
     ev: &VEvent,
     rule: &str,
     start: DateTime<RTz>,
-    length: Duration,
-    shift_slack: Duration,
     frame: Frame,
-    (from, to): (NaiveDateTime, NaiveDateTime),
+    windows: &[(DateTime<RTz>, DateTime<RTz>)],
 ) -> Result<Vec<DateTime<RTz>>, String> {
     // UNTIL is applied here, so its zone can never clash with DTSTART's.
     let mut until = None;
@@ -516,13 +550,11 @@ fn repeat(
     for d in &exdates {
         set = set.exdate(*d);
     }
-    let pad = Duration::days(1) + shift_slack;
-    let after_naive = from.checked_sub_signed(pad).unwrap_or(from);
-    let after = window_in_frame(after_naive, frame);
-    let after = after.checked_sub_signed(length).unwrap_or(after);
-    let before_naive = to.checked_add_signed(pad).unwrap_or(to);
-    let before = window_in_frame(before_naive, frame);
-    let rule_before = until.map_or(before, |u| u.min(before));
+    let Some(max_before) = windows.iter().map(|&(_, b)| b).max() else {
+        return Ok(Vec::new());
+    };
+    let rule_before = until.map_or(max_before, |u| u.min(max_before));
+    let in_any_window = |dt: DateTime<RTz>| windows.iter().any(|&(after, before)| dt >= after && dt <= before);
 
     let mut dates = Vec::new();
     if rule_before >= start {
@@ -530,7 +562,7 @@ fn repeat(
             if dt > rule_before {
                 break;
             }
-            if dt >= after {
+            if in_any_window(dt) {
                 dates.push(dt);
                 if dates.len() >= usize::from(MAX_PER_EVENT) {
                     break;
@@ -544,7 +576,7 @@ fn repeat(
             break;
         }
         let dt = in_frame(d, frame);
-        if dt >= after && dt <= before && !exdates.contains(&dt) && !dates.contains(&dt) {
+        if in_any_window(dt) && !exdates.contains(&dt) && !dates.contains(&dt) {
             dates.push(dt);
         }
     }
@@ -836,6 +868,44 @@ BEGIN:VEVENT\nUID:bfut\nRECURRENCE-ID;RANGE=THISANDFUTURE:20261203T090000Z\nSUMM
                 ("Earlier".into(), at(2026, 12, 2, 10, 0)),
                 ("Old".into(), at(2026, 12, 2, 10, 0)),
                 ("Earlier".into(), at(2026, 12, 3, 10, 0)),
+            ]
+        );
+
+        // Large (> 31 day) forward RANGE=THISANDFUTURE shift: Jan 1-4 with Jan 2 moved +60d to Mar 3
+        // must still emit Mar 3, Mar 4, and Mar 5 when expanding March.
+        let far_forward = cal(
+            "BEGIN:VEVENT\nUID:ff60\nSUMMARY:Jan\nDTSTART:20260101T090000Z\nDTEND:20260101T100000Z\nRRULE:FREQ=DAILY;COUNT=4\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:ff60\nRECURRENCE-ID;RANGE=THISANDFUTURE:20260102T090000Z\nSUMMARY:Mar\nDTSTART:20260303T090000Z\nDTEND:20260303T100000Z\nEND:VEVENT",
+        );
+        let got: Vec<(String, NaiveDateTime)> = expand(&far_forward, month(2026, 3).0, month(2026, 3).1, &BRUSSELS)
+            .into_iter()
+            .map(|o| (o.summary, o.start))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("Mar".into(), at(2026, 3, 3, 10, 0)),
+                ("Mar".into(), at(2026, 3, 4, 10, 0)),
+                ("Mar".into(), at(2026, 3, 5, 10, 0)),
+            ]
+        );
+
+        // Large (> 31 day) backward RANGE=THISANDFUTURE shift: Mar 1-4 with Mar 2 moved -60d to Jan 1
+        // must emit Jan 1, Jan 2, and Jan 3 when expanding January.
+        let far_backward = cal(
+            "BEGIN:VEVENT\nUID:fb60\nSUMMARY:Mar\nDTSTART:20260301T090000Z\nDTEND:20260301T100000Z\nRRULE:FREQ=DAILY;COUNT=4\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:fb60\nRECURRENCE-ID;RANGE=THISANDFUTURE:20260302T090000Z\nSUMMARY:Jan\nDTSTART:20260101T090000Z\nDTEND:20260101T100000Z\nEND:VEVENT",
+        );
+        let got: Vec<(String, NaiveDateTime)> = expand(&far_backward, month(2026, 1).0, month(2026, 1).1, &BRUSSELS)
+            .into_iter()
+            .map(|o| (o.summary, o.start))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("Jan".into(), at(2026, 1, 1, 10, 0)),
+                ("Jan".into(), at(2026, 1, 2, 10, 0)),
+                ("Jan".into(), at(2026, 1, 3, 10, 0)),
             ]
         );
 
