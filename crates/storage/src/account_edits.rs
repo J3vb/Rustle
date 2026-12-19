@@ -56,7 +56,6 @@ impl Store {
         if changed {
             // UIDs, even with matching UIDVALIDITY, are meaningful only on their own server.
             tx.execute("DELETE FROM folders WHERE account_id = ?1", [id.0]).map_err(StoreError::from)?;
-            tx.execute("DELETE FROM snoozed_kept WHERE account_id = ?1", [id.0]).map_err(StoreError::from)?;
         }
         save_password()?;
         tx.commit().map_err(StoreError::from)?;
