@@ -179,6 +179,13 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
         if let NodeData::Element { name, attrs, .. } = &node.data {
             let tag = str::to_ascii_lowercase(&name.local);
             let mut attrs = attrs.borrow_mut();
+            // MathML can make any element a link the checks below never see; and an SVG link
+            // with both `href` and `xlink:href` goes where `href` says, so the other one goes.
+            let in_mathml = &*name.ns == "http://www.w3.org/1998/Math/MathML";
+            let has_plain_href = attrs.iter().any(|a| &*a.name.local == "href" && a.name.ns.is_empty());
+            attrs.retain(|a| {
+                &*a.name.local != "href" || !(in_mathml || (has_plain_href && !a.name.ns.is_empty()))
+            });
             attrs.retain(|a| {
                 let key = str::to_ascii_lowercase(&a.name.local);
                 let bad_link_href =
@@ -679,7 +686,12 @@ fn extract_links_from_dom(dom: &RcDom) -> std::collections::HashMap<String, Vec<
         {
             let (href, alt) = {
                 let attrs = attrs.borrow();
-                let href = attrs.iter().find(|a| &*a.name.local == "href").map(|a| a.value.trim().to_string());
+                // The plain `href` wins over `xlink:href`, as in the browser.
+                let href = attrs
+                    .iter()
+                    .filter(|a| &*a.name.local == "href")
+                    .min_by_key(|a| !a.name.ns.is_empty())
+                    .map(|a| a.value.trim().to_string());
                 let alt = attrs.iter().find(|a| &*a.name.local == "alt").map(|a| a.value.to_string());
                 (href, alt)
             };

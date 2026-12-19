@@ -322,3 +322,16 @@ fn an_escaped_quote_or_slash_outside_a_string_does_not_switch_off_the_css_checks
     let (_, pictures) = safe_page(html);
     assert!(pictures.is_empty(), "{pictures:?}");
 }
+
+#[test]
+fn mathml_links_are_taken_out_and_an_svg_link_is_checked_where_it_goes() {
+    let html = "<p><math href=\"https://evil.example/\"><mtext href=\"https://evil.example/\">www.bank.be</mtext></math></p>";
+    let (page, _) = safe_page(html);
+    assert!(!page.contains("evil.example"), "{page}");
+
+    let svg = "<svg><a xlink:href=\"https://www.bank.be/\" href=\"https://evil.example/\"><text>www.bank.be</text></a></svg>";
+    let (page, _, links) = safe_page_with_links(svg);
+    assert!(!page.contains("https://www.bank.be/"), "only the address the browser follows stays: {page}");
+    assert_eq!(links.get("https://evil.example/").map(Vec::as_slice), Some(&["www.bank.be".to_string()][..]));
+    assert!(!links.contains_key("https://www.bank.be/"), "{links:?}");
+}
