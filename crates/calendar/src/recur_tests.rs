@@ -492,9 +492,8 @@ fn half_hourly_occurrences_match_the_day_view_through_the_last_day_of_the_grid()
     let from = at(2026, 12, 1, 0, 0);
     let to = from + Duration::days(42);
     for rule in ["FREQ=MINUTELY;INTERVAL=30", "FREQ=HOURLY;BYMINUTE=0,30"] {
-        let events = cal(&format!(
-            "BEGIN:VEVENT\nUID:h\nDTSTART:20261101T000000\nDURATION:PT15M\nRRULE:{rule}\nEND:VEVENT"
-        ));
+        let events =
+            cal(&format!("BEGIN:VEVENT\nUID:h\nDTSTART:20261101T000000\nDURATION:PT15M\nRRULE:{rule}\nEND:VEVENT"));
         let grid = expand(&events, from, to, &BRUSSELS);
         assert_eq!(grid.len(), 42 * 48, "{rule}");
         for (slot, event) in grid.iter().enumerate() {
