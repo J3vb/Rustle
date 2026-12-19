@@ -671,14 +671,26 @@ impl ImapConnection {
         if !saw_list {
             return Err(async_imap::error::Error::No("server returned no CAPABILITY list".into()).into());
         }
-        // RFC 5161 §3.1: ENABLE is only valid in the Authenticated state, before selecting a mailbox.
-        if c.utf8_accept
-            && c.enable
-            && !self.utf8_enabled
-            && self.open.is_none()
-            && self.ask("ENABLE UTF8=ACCEPT", |_| {}).await.is_ok()
-        {
-            self.utf8_enabled = true;
+        // RFC 5161 §3.1-3.2: ENABLE is only valid in the Authenticated state (before selecting a
+        // mailbox), and only takes effect if the server confirms UTF8=ACCEPT in an ENABLED response.
+        if c.utf8_accept && c.enable && !self.utf8_enabled && self.open.is_none() {
+            let mut confirmed = false;
+            if self
+                .ask("ENABLE UTF8=ACCEPT", |line| {
+                    if let Response::Capabilities(list) = line
+                        && list.iter().any(
+                            |cap| matches!(cap, Capability::Atom(atom) if atom.eq_ignore_ascii_case("UTF8=ACCEPT")),
+                        )
+                    {
+                        confirmed = true;
+                    }
+                })
+                .await
+                .is_ok()
+                && confirmed
+            {
+                self.utf8_enabled = true;
+            }
         }
         debug!(
             r#move = c.has_move,

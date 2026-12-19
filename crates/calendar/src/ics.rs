@@ -187,7 +187,7 @@ pub fn parse(text: &str) -> Vec<VEvent> {
                         ev.duration = Some(d);
                         ev.end = start.plus(d);
                     }
-                    if ev.start.is_some() {
+                    if ev.start.is_some() || (ev.cancelled && ev.recurrence_id.is_some()) {
                         events.push(ev);
                     }
                 }

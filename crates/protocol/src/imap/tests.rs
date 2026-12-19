@@ -562,6 +562,48 @@ async fn utf8_enabled_roundtrips_stored_mutf7_paths_over_wire() {
 }
 
 #[tokio::test]
+async fn enable_ok_without_enabled_response_stays_in_mutf7_mode() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        write.write_all(b"* OK ready\r\n").await.unwrap();
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut parts = line.splitn(2, ' ');
+            let tag = parts.next().unwrap_or("");
+            let rest = parts.next().unwrap_or("");
+            seen_srv.lock().unwrap().push(rest.to_string());
+            let verb = rest.split(' ').next().unwrap_or_default().to_ascii_uppercase();
+            let reply = match verb.as_str() {
+                "LOGIN" => format!("{tag} OK logged in\r\n"),
+                "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 ENABLE UTF8=ACCEPT IDLE\r\n{tag} OK caps\r\n"),
+                // RFC 5161 §3.2: OK without `* ENABLED UTF8=ACCEPT` means UTF8=ACCEPT was NOT enabled.
+                "ENABLE" => format!("{tag} OK ignored\r\n"),
+                "EXAMINE" => format!(
+                    "* 0 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n* OK [UIDNEXT 1] ok\r\n{tag} OK [READ-ONLY] examine\r\n"
+                ),
+                _ => format!("{tag} OK done\r\n"),
+            };
+            let _ = write.write_all(reply.as_bytes()).await;
+        }
+    });
+    let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
+    let creds = Credentials::Password("pw".into());
+    let mut conn =
+        ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5)).await.unwrap();
+    assert!(conn.can_idle().await.unwrap());
+    conn.examine("Caf&AOk-").await.unwrap();
+    let commands = seen.lock().unwrap().clone();
+    assert!(commands.iter().any(|c| c == "EXAMINE \"Caf&AOk-\""), "expected Modified UTF-7 on wire: {commands:?}");
+}
+
+#[tokio::test]
 async fn capability_and_noop_errors_are_not_treated_as_ok() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

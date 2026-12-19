@@ -342,6 +342,20 @@ impl<'a> Overrides<'a> {
                 .unwrap_or_else(Duration::zero),
         }
     }
+    fn max_length(&self, uid: &str, frame: Frame) -> Duration {
+        match frame {
+            Frame::Real(_) => self
+                .future_utc
+                .get(uid)
+                .and_then(|l| l.iter().filter_map(|(_, r)| r.length).max())
+                .unwrap_or_else(Duration::zero),
+            Frame::Clock => self
+                .future_clock
+                .get(uid)
+                .and_then(|l| l.iter().filter_map(|(_, r)| r.length).max())
+                .unwrap_or_else(Duration::zero),
+        }
+    }
 }
 
 /// Every occurrence that overlaps `[from, to)` in the display zone, sorted by start.
@@ -357,16 +371,18 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
         let start_f = in_frame(&start, frame);
         let length = event_length(ev, &start, start_f, &end, frame);
         let all_day = start.is_date();
-        let shift_slack =
-            if ev.recurrence_id.is_none() { overrides.shift_slack(ev.uid.as_str(), frame) } else { Duration::zero() };
+        let (shift_slack, repeat_length) = if ev.recurrence_id.is_none() {
+            (overrides.shift_slack(ev.uid.as_str(), frame), length.max(overrides.max_length(ev.uid.as_str(), frame)))
+        } else {
+            (Duration::zero(), length)
+        };
 
         let starts: Vec<DateTime<RTz>> = match (&ev.rrule, &ev.recurrence_id) {
-            (Some(rule), None) => {
-                repeat(ev, rule, start_f, length, shift_slack, frame, (from, to)).unwrap_or_else(|e| {
+            (Some(rule), None) => repeat(ev, rule, start_f, repeat_length, shift_slack, frame, (from, to))
+                .unwrap_or_else(|e| {
                     debug!(uid = %ev.uid, error = %e, "repeat rule not understood; showing the first time only");
                     vec![start_f]
-                })
-            }
+                }),
             _ => {
                 let exdates: HashSet<DateTime<RTz>> = ev.exdates.iter().map(|d| in_frame(d, frame)).collect();
                 let mut v = Vec::with_capacity(1 + ev.rdates.len());
