@@ -124,6 +124,31 @@ impl Resolve for PublicOnly {
     }
 }
 
+/// Like [`PublicOnly`], but the name `localhost` may resolve to this computer (and only to
+/// it), for a calendar server that runs here, such as a mail bridge. Every other name must
+/// still resolve to public addresses, so DNS rebinding cannot reach the local network.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PublicOrLocalhost;
+
+impl Resolve for PublicOrLocalhost {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let local = name.as_str().trim_end_matches('.').eq_ignore_ascii_case("localhost");
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            let fine = |a: &SocketAddr| if local { a.ip().is_loopback() } else { is_public_ip(a.ip()) };
+            if addrs.is_empty() || !addrs.iter().all(fine) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "host resolves to a non-public address",
+                )
+                .into());
+            }
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
