@@ -67,7 +67,8 @@ impl PeopleClient {
         if status == StatusCode::UNAUTHORIZED {
             return Err(ProtocolError::Auth(format!("Google contacts said {}", status.as_u16())));
         }
-        if !status.is_success() {
+        // Even valid JSON in a partial response cannot establish which contacts were removed.
+        if status != StatusCode::OK {
             return Err(ProtocolError::HttpStatus(status.as_u16()));
         }
         let text = crate::answer::text_up_to(resp, crate::answer::MAX_ANSWER).await?;

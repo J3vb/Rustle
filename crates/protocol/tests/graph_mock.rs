@@ -1,11 +1,13 @@
-//! The Graph client against a tiny local stand-in for Microsoft Graph.
+//! The Graph and Google People clients against a tiny local HTTP server.
 
 #![expect(clippy::unwrap_used, reason = "test helpers: a panic is the failure message")]
 
 use std::sync::{Arc, Mutex};
 
 use chrono::{TimeZone, Utc};
+use rustle_protocol::ProtocolError;
 use rustle_protocol::graph::GraphClient;
+use rustle_protocol::people::PeopleClient;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -196,6 +198,64 @@ async fn partial_or_miscounted_graph_lists_never_replace_cached_data() {
         assert!(g.list_contacts().await.is_err(), "{reply}");
         let now = Utc::now();
         assert!(g.list_events(&format!("{base}/me/calendars/cal1"), now, now).await.is_err(), "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn duplicate_graph_ids_cannot_fill_in_for_a_missing_row() {
+    // Valid as a calendar, an event and a contact, so only the repeated id can fail the list.
+    let row = serde_json::json!({
+        "id": "a", "changeKey": "ck", "emailAddresses": [{"address": "a@example.org"}],
+        "start": {"dateTime": "2026-12-15T11:00:00"}, "end": {"dateTime": "2026-12-15T12:00:00"}
+    });
+    let last = serde_json::json!({"value": [row]});
+    for first in [
+        serde_json::json!({"value": [row, row], "@odata.count": 2}),
+        serde_json::json!({"value": [row], "total": 2, "@odata.nextLink": "{SELF}/next"}),
+        serde_json::json!({"value": [row], "@odata.nextLink": "{SELF}/next"}),
+    ] {
+        let (base, _) = serve(vec![
+            ("/v1.0/me/calendars", first.to_string()),
+            ("/v1.0/me/contacts", first.to_string()),
+            ("/v1.0/next", last.to_string()),
+        ])
+        .await;
+        let g = GraphClient::new("tok", &base).unwrap();
+        assert!(g.list_calendars().await.is_err(), "{first}");
+        assert!(g.list_contacts().await.is_err(), "{first}");
+        let now = Utc::now();
+        assert!(g.list_events(&format!("{base}/me/calendars/cal1"), now, now).await.is_err(), "{first}");
+    }
+}
+
+#[tokio::test]
+async fn the_same_contact_can_appear_in_two_graph_lists() {
+    let page = r#"{"value":[{"id":"a","emailAddresses":[{"address":"a@example.org"}]}],"total":1}"#;
+    let (base, _) = serve(vec![
+        ("/v1.0/me/contacts", page.into()),
+        ("/v1.0/me/contactFolders?", r#"{"value":[{"id":"default"}]}"#.into()),
+        ("/v1.0/me/contactFolders/default/contacts", page.into()),
+    ])
+    .await;
+    let contacts = GraphClient::new("tok", &base).unwrap().list_contacts().await.unwrap();
+    assert_eq!(contacts.len(), 1);
+    assert_eq!(contacts[0].source, "a");
+}
+
+#[tokio::test]
+async fn a_partial_google_people_page_cannot_clear_contacts() {
+    for (connections, other) in [(206, 200), (200, 206), (200, 200)] {
+        let (base, _) = serve(vec![
+            ("/v1.0/people/me/connections", format!("!{connections}\n{{\"connections\":[]}}")),
+            ("/v1.0/otherContacts", format!("!{other}\n{{\"otherContacts\":[]}}")),
+        ])
+        .await;
+        let result = PeopleClient::new("tok", &base).unwrap().list_contacts().await;
+        if connections == 200 && other == 200 {
+            assert!(result.unwrap().is_empty());
+        } else {
+            assert!(matches!(result, Err(ProtocolError::HttpStatus(206))));
+        }
     }
 }
 

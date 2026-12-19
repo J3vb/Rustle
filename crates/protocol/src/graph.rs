@@ -93,14 +93,17 @@ impl GraphClient {
         mut map: impl FnMut(&Value) -> Option<T>,
     ) -> Result<Vec<T>, ProtocolError> {
         let mut out = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen_urls = std::collections::HashSet::new();
+        // A repeated id can hide a missing row even when the total matches.
+        // Track ids across pages, separately for each folder or calendar.
+        let mut seen_ids = std::collections::HashSet::new();
         let mut next = Some(first);
         let mut expected = None;
         for _ in 0..MAX_PAGES {
             let Some(url) = next.take() else { break };
             // A list that is not read to its end must not count as the whole list: the
             // callers delete what is missing from it.
-            if !seen.insert(url.clone()) {
+            if !seen_urls.insert(url.clone()) {
                 tracing::warn!("graph list repeated nextLink; not using a partial list");
                 return Err(ProtocolError::Http("the server's list never ended".into()));
             }
@@ -114,7 +117,8 @@ impl GraphClient {
             }
             let items = page.get("value").and_then(Value::as_array).ok_or_else(incomplete)?;
             for item in items {
-                if item.get("id").and_then(Value::as_str).is_none_or(|id| id.trim().is_empty()) {
+                let id = item.get("id").and_then(Value::as_str).ok_or_else(incomplete)?;
+                if id.trim().is_empty() || !seen_ids.insert(id.to_owned()) {
                     return Err(incomplete());
                 }
                 out.push(map(item).ok_or_else(incomplete)?);
@@ -130,7 +134,7 @@ impl GraphClient {
             return Err(ProtocolError::Http("the server's list is too long".into()));
         }
         // Count before callers filter entries such as contacts without mail.
-        if expected.is_some_and(|total| total != out.len() as u64) {
+        if expected.is_some_and(|total| total != seen_ids.len() as u64) {
             return Err(incomplete());
         }
         Ok(out)
