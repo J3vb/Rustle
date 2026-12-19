@@ -266,9 +266,13 @@ impl MailView {
             .gap_1()
             .text_sm()
             .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child("Drafts"))
-            .child(div().pb_2().text_xs().text_color(Theme::muted()).child(
-                "Saved on this computer. A copy may also be saved in your account’s Drafts folder.",
-            ));
+            .child(
+                div()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(Theme::muted())
+                    .child("Saved on this computer. A copy may also be saved in your account’s Drafts folder."),
+            );
         for (ix, draft) in self.drafts.iter().enumerate() {
             let id = draft.id;
             let c = &draft.content;

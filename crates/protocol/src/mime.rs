@@ -180,9 +180,10 @@ fn from_lines(lines: Vec<BodyLine>, from_html: bool, attachments: Vec<Attachment
 /// the RFC 8621 body lists, so append those parts exactly once. Every reader,
 /// preview, scanner and forward must use this same sequence.
 fn file_parts<'a>(msg: &'a Message<'a>) -> impl Iterator<Item = MessagePart<'a>> + use<'a> {
-    let media = msg.html_body().chain(msg.text_body().filter(|p| !p.in_html_body())).filter(|p| {
-        !p.is_attachment() && p.content_type().is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("image"))
-    });
+    let media = msg
+        .html_body()
+        .chain(msg.text_body().filter(|p| !p.in_html_body()))
+        .filter(|p| !p.is_attachment() && p.content_type().is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("image")));
     msg.attachments().chain(media)
 }
 

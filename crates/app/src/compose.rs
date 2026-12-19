@@ -342,10 +342,8 @@ impl ComposeView {
     pub fn prefer_sender(mut self, email: Option<&str>) -> Self {
         if let Some(email) = email
             && let Some(account) = self.sender().map(|s| s.account)
-            && let Some(ix) = self
-                .senders
-                .iter()
-                .position(|s| s.account == account && s.alias && s.email.eq_ignore_ascii_case(email))
+            && let Some(ix) =
+                self.senders.iter().position(|s| s.account == account && s.alias && s.email.eq_ignore_ascii_case(email))
         {
             self.sender_ix = ix;
         }

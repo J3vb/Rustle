@@ -256,9 +256,9 @@ impl MailView {
     /// A draft that is open in its own window comes to the front instead of opening twice.
     pub(super) fn raise_popped(&mut self, draft: DraftId, cx: &mut Context<Self>) -> bool {
         for (_, reader) in &self.readers {
-            let open = reader.read(cx).is_ok_and(|r| {
-                r.compose.as_deref().is_some_and(|compose| compose.read(cx).draft_id() == Some(draft))
-            });
+            let open = reader
+                .read(cx)
+                .is_ok_and(|r| r.compose.as_deref().is_some_and(|compose| compose.read(cx).draft_id() == Some(draft)));
             if open {
                 let _ = reader.update(cx, |_, window, _| window.activate_window());
                 self.show_drafts = false;
