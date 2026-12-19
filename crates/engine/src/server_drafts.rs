@@ -25,16 +25,35 @@ fn search_key(token: &str) -> String {
     format!("HEADER Message-ID \"{}\"", rustle_protocol::smtp::draft_message_id(token))
 }
 
+/// Only queued operations can be superseded while awaiting an IMAP reply.
+#[derive(Clone)]
+struct DraftJob {
+    store: rustle_storage::Store,
+    account: AccountId,
+    id: i64,
+    token: String,
+}
+
+fn still_current(job: Option<&DraftJob>) -> Result<bool, EngineError> {
+    let Some(job) = job else { return Ok(true) };
+    Ok(job.store.server_draft_job_is_current(job.account, job.id, &job.token)?)
+}
+
 /// Remove old copies from the open folder. A server without UIDPLUS can only expunge
 /// the whole folder, which would also wipe mail other programs marked deleted, so
 /// there the old copy is only marked deleted.
-async fn remove(s: &mut dyn MailSession, uids: &[u32]) -> Result<(), EngineError> {
-    if s.can_expunge_some().await? {
-        s.expunge_messages(uids).await
+async fn remove(s: &mut dyn MailSession, uids: &[u32], job: Option<&DraftJob>) -> Result<bool, EngineError> {
+    let uidplus = s.can_expunge_some().await?;
+    if !still_current(job)? {
+        return Ok(false);
+    }
+    if uidplus {
+        s.expunge_messages(uids).await?;
     } else {
         debug!("no UIDPLUS: the old copy is only marked deleted");
-        s.store_flags(uids, &["\\Deleted"], &[]).await
+        s.store_flags(uids, &["\\Deleted"], &[]).await?;
     }
+    Ok(true)
 }
 
 impl SessionPool {
@@ -65,7 +84,7 @@ impl SessionPool {
             }
             let local = self.local_draft_parts(&draft).await?;
             let raw = self.compose_draft_copy(account, &draft, &token, local)?;
-            self.upload_draft_copy(account, path, raw, &token).await
+            self.upload_draft_copy(account, path, raw, &token, None).await.map(|_| ())
         }
         .instrument(span)
         .await
@@ -116,54 +135,72 @@ impl SessionPool {
         path: String,
         raw: Vec<u8>,
         token: &str,
-    ) -> Result<(), EngineError> {
+        job: Option<DraftJob>,
+    ) -> Result<bool, EngineError> {
         let key = search_key(token);
         let replaced = self
             .run_once(account, |s| {
-                let (path, raw, key) = (path.clone(), raw.clone(), key.clone());
+                let (path, raw, key, job) = (path.clone(), raw.clone(), key.clone(), job.clone());
                 Box::pin(async move {
                     let selected = s.select(&path).await?;
                     let old = s.search_uids(&key).await?;
+                    // A newer close may have replaced this job during SELECT or SEARCH.
+                    if !still_current(job.as_ref())? {
+                        return Ok(None);
+                    }
                     s.append(&path, &raw, &["\\Draft", "\\Seen"]).await?;
                     if !old.is_empty() {
                         let current = s.open_write(&path).await?;
                         if current.uid_validity != selected.uid_validity {
                             return Err(EngineError::Server("Drafts was renumbered during the upload".into()));
                         }
-                        remove(&mut *s, &old).await?;
+                        if !remove(&mut *s, &old, job.as_ref()).await? {
+                            return Ok(None);
+                        }
                     }
-                    Ok(old.len())
+                    Ok(Some(old.len()))
                 })
             })
             .await?;
+        let Some(replaced) = replaced else { return Ok(false) };
         info!(bytes = raw.len(), replaced, "draft saved on the server");
-        Ok(())
+        Ok(true)
     }
 
     /// Remove the draft's copy from the server's Drafts folder: it was sent or thrown away.
     pub async fn delete_draft_on_server(&self, account: AccountId, token: String) -> Result<(), EngineError> {
+        self.delete_draft_copy(account, token, None).await.map(|_| ())
+    }
+
+    async fn delete_draft_copy(
+        &self,
+        account: AccountId,
+        token: String,
+        job: Option<DraftJob>,
+    ) -> Result<bool, EngineError> {
         if !valid_token(&token) {
             return Err(EngineError::Invalid("bad draft mark".into()));
         }
         let span = info_span!("delete_draft_on_server", %account);
         async {
-            let Some(path) = self.drafts_folder(account)? else { return Ok(()) };
+            let Some(path) = self.drafts_folder(account)? else { return Ok(false) };
             let key = search_key(&token);
             let removed = self
                 .run(account, |s| {
-                    let (path, key) = (path.clone(), key.clone());
+                    let (path, key, job) = (path.clone(), key.clone(), job.clone());
                     Box::pin(async move {
                         s.select(&path).await?;
                         let old = s.search_uids(&key).await?;
-                        if !old.is_empty() {
-                            remove(&mut *s, &old).await?;
+                        if !old.is_empty() && !remove(&mut *s, &old, job.as_ref()).await? {
+                            return Ok(None);
                         }
-                        Ok(old.len())
+                        Ok(Some(old.len()))
                     })
                 })
                 .await?;
+            let Some(removed) = removed else { return Ok(false) };
             debug!(removed, "draft removed from the server");
-            Ok(())
+            Ok(true)
         }
         .instrument(span)
         .await
@@ -212,9 +249,13 @@ impl SessionPool {
         if !valid_token(&token) {
             return Err(EngineError::Invalid("bad draft mark".into()));
         }
-        match raw {
-            Some(raw) => self.upload_draft_copy(account, path, raw, &token).await?,
-            None => self.delete_draft_on_server(account, token).await?,
+        let job = Some(DraftJob { store: self.store.clone(), account, id, token: token.clone() });
+        let applied = match raw {
+            Some(raw) => self.upload_draft_copy(account, path, raw, &token, job).await?,
+            None => self.delete_draft_copy(account, token, job).await?,
+        };
+        if !applied {
+            return Ok(false);
         }
         self.store.finish_server_draft_job(account, id)?;
         Ok(true)

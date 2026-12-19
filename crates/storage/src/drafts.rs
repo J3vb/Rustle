@@ -254,6 +254,16 @@ impl Store {
             .optional()?)
     }
 
+    /// Check again after waiting for IMAP, without reloading the MIME bytes.
+    pub fn server_draft_job_is_current(&self, account: AccountId, id: i64, token: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM server_draft_jobs
+             WHERE account_id = ?1 AND id = ?2 AND token = ?3 AND pending_forward IS NULL)",
+            params![account.0, id, token],
+            |r| r.get(0),
+        )?)
+    }
+
     /// A newer request for the same draft has another id and must survive.
     pub fn finish_server_draft_job(&self, account: AccountId, id: i64) -> Result<()> {
         self.durable(|conn| {

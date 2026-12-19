@@ -234,3 +234,48 @@ async fn closing_with_a_missing_file_invalidates_the_old_upload_but_preserves_a_
     assert_eq!(s.store.server_draft_jobs(account).unwrap(), [delete]);
     assert!(s.pool.apply_draft_job(account, delete).await.unwrap());
 }
+
+#[tokio::test(start_paused = true)]
+async fn replacing_a_draft_job_during_select_prevents_a_stale_append_or_delete() {
+    use std::time::Duration;
+
+    use rustle_domain::DraftContent;
+
+    for deleting in [false, true] {
+        let s = setup(true).await;
+        let account = s.account.id;
+        let token = "offline123";
+        let content = DraftContent {
+            subject: "Old".into(),
+            server_account: Some(account),
+            server_token: Some(token.into()),
+            ..Default::default()
+        };
+        s.store.save_draft(None, account, &content).unwrap();
+        s.pool.save_draft_on_server(account, draft("Original"), token.into()).await.unwrap();
+        let compose = |subject| {
+            rustle_protocol::smtp::compose_draft("Me", "me@telenet.be", &draft(subject), &[], token).unwrap()
+        };
+        let old = compose("Old");
+        let raw = if deleting { None } else { Some(old.as_slice()) };
+        let stale = s.store.queue_server_draft(account, token, raw).unwrap().unwrap();
+
+        // The worker has read the old job but is still waiting for SELECT.
+        s.server.slow_open(Some(Duration::from_secs(5)));
+        let apply = s.pool.apply_draft_job(account, stale);
+        tokio::pin!(apply);
+        tokio::select! {
+            biased;
+            result = &mut apply => panic!("expected SELECT to be waiting, got {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        let latest = s.store.queue_server_draft(account, token, Some(&compose("Latest"))).unwrap().unwrap();
+        assert!(!apply.await.unwrap());
+        assert_eq!(subjects(&s), ["Original"]);
+        assert_eq!(s.store.server_draft_jobs(account).unwrap(), [latest]);
+        s.server.slow_open(None);
+        assert!(s.pool.apply_draft_job(account, latest).await.unwrap());
+        assert_eq!(subjects(&s), ["Latest"]);
+        assert!(s.store.server_draft_jobs(account).unwrap().is_empty());
+    }
+}
