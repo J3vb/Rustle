@@ -16,12 +16,14 @@ mod migrations;
 mod outbox;
 mod own_contacts;
 pub mod paths;
+mod queue_invite;
 mod recent_searches;
 mod reminders;
 mod rules;
 mod saved_searches;
 mod search;
 mod snooze;
+mod sync_headers;
 mod tasks;
 mod templates;
 mod threads;
@@ -33,8 +35,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use rustle_domain::{
-    Account, AccountConfig, AccountId, Address, AuthKind, Flags, Folder, FolderId, FolderRole, MessageHeaders,
-    MessageId, MessageLocation, MessageSummary, Provider, Security, ServerConfig,
+    Account, AccountConfig, AccountId, Address, AuthKind, Flags, Folder, FolderId, FolderRole, MessageId,
+    MessageLocation, MessageSummary, Provider, Security, ServerConfig,
 };
 use tracing::{debug, info, instrument};
 
@@ -137,8 +139,7 @@ impl Store {
     fn init(mut conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "temp_store", "MEMORY")?; // Sorting never spills plain text to disk.
-        let from = migrate(&mut conn)?;
-        invites::backfill_calendar_uids(&mut conn, from)?;
+        migrate(&mut conn)?;
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
     }
 
@@ -267,7 +268,9 @@ impl Store {
     ) -> Result<FolderId> {
         let conn = self.conn();
         let id = conn.query_row(
-            "INSERT INTO folders (account_id, path, delimiter, role) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO folders (id, account_id, path, delimiter, role)
+             VALUES ((SELECT max(coalesce((SELECT max(id) FROM folders), 0), last) + 1
+                      FROM id_floors WHERE name = 'folders'), ?1, ?2, ?3, ?4)
              ON CONFLICT (account_id, path) DO UPDATE SET delimiter = excluded.delimiter, role = excluded.role
              RETURNING id",
             params![account.0, path, delimiter, role.map(|r| r.as_str())],
@@ -367,7 +370,8 @@ impl Store {
         if reset {
             let n = tx.execute("DELETE FROM messages WHERE folder_id = ?1", [folder.0])?;
             tx.execute(
-                "UPDATE folders SET uid_validity = ?2, last_synced = NULL, sync_mark = NULL, older_on_server = 0 WHERE id = ?1",
+                "UPDATE folders SET uid_validity = ?2, highest_seen_uid = NULL, last_synced = NULL,
+                    sync_mark = NULL, older_on_server = 0 WHERE id = ?1",
                 params![folder.0, uid_validity as i64],
             )?;
             info!(old = ?old, new = uid_validity, dropped = n, "UIDVALIDITY changed, folder cache reset");
@@ -423,80 +427,6 @@ impl Store {
     }
 
     // ---- messages ----
-
-    /// Insert or update message headers in one transaction.
-    /// Returns the messages that were not in the folder before, as (UID, id).
-    pub fn upsert_messages(&self, folder: FolderId, msgs: &[MessageHeaders]) -> Result<Vec<(u32, MessageId)>> {
-        let mut conn = self.conn();
-        let tx = write_tx(&mut conn)?;
-        let mut added = Vec::new();
-        {
-            let (account, sent): (i64, bool) = tx
-                .query_row("SELECT account_id, role IS 'sent' FROM folders WHERE id = ?1", [folder.0], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
-                .optional()?
-                .ok_or_else(|| StoreError::NotFound(folder.to_string()))?;
-            // People seen in new mail, for suggestions: who wrote it, and who you wrote to.
-            let mut person = tx.prepare(
-                "INSERT INTO known_addresses (account_id, email, name, score)
-                 SELECT ?1, lower(?2), NULLIF(trim(?3), ''), ?4 WHERE ?2 LIKE '%@%'
-                 ON CONFLICT (account_id, email) DO UPDATE SET
-                    score = score + excluded.score, name = COALESCE(excluded.name, name)",
-            )?;
-            let mut known = tx.prepare("SELECT 1 FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
-            let mut stmt = tx.prepare(
-                // Never the id of a deleted mail (migration 34).
-                "INSERT INTO messages (id, folder_id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header, has_attachments)
-                 VALUES ((SELECT max(coalesce((SELECT max(id) FROM messages), 0), last) + 1 FROM id_floors WHERE name = 'messages'),
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                 ON CONFLICT (folder_id, uid) DO UPDATE SET
-                    subject = excluded.subject, from_name = excluded.from_name,
-                    from_email = excluded.from_email, to_json = excluded.to_json,
-                    date = excluded.date,
-                    flags = CASE
-                        WHEN messages.flags_changed_at > unixepoch() - ?12 THEN messages.flags
-                        ELSE excluded.flags END,
-                    size = excluded.size,
-                    message_id_header = excluded.message_id_header,
-                    -- Once the message was downloaded the mark is exact; headers are only a guess.
-                    has_attachments = CASE
-                        WHEN EXISTS (SELECT 1 FROM message_bodies b WHERE b.message_id = messages.id)
-                        THEN messages.has_attachments ELSE excluded.has_attachments END",
-            )?;
-            for m in msgs {
-                let is_new = !known.exists(params![folder.0, m.uid as i64])?;
-                let to_json = serde_json::to_string(&m.to).unwrap_or_else(|_| "[]".into());
-                stmt.execute(params![
-                    folder.0,
-                    m.uid as i64,
-                    m.subject,
-                    m.from.as_ref().and_then(|a| a.name.clone()),
-                    m.from.as_ref().map(|a| a.email.clone()),
-                    to_json,
-                    m.date,
-                    m.flags.to_bits(),
-                    m.size as i64,
-                    m.message_id_header,
-                    m.has_attachments,
-                    LOCAL_FLAGS_WIN,
-                ])?;
-                if is_new {
-                    let row = tx.last_insert_rowid();
-                    added.push((m.uid, MessageId(row)));
-                    threads::join_thread(&tx, account, row, &m.subject, m.message_id_header.as_deref(), &m.references)?;
-                    if let Some(from) = &m.from {
-                        person.execute(params![account, from.email, from.name, 1])?;
-                    }
-                    for to in m.to.iter().filter(|_| sent) {
-                        person.execute(params![account, to.email, to.name, 3])?;
-                    }
-                }
-            }
-        }
-        tx.commit()?;
-        Ok(added)
-    }
 
     pub fn delete_uids(&self, folder: FolderId, uids: &[u32]) -> Result<usize> {
         let mut conn = self.conn();
@@ -924,8 +854,7 @@ fn write_tx(conn: &mut Connection) -> rusqlite::Result<rusqlite::Transaction<'_>
     conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
 }
 
-/// Returns the version the database had before.
-fn migrate(conn: &mut Connection) -> Result<u32> {
+fn migrate(conn: &mut Connection) -> Result<()> {
     let current: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if current as usize > MIGRATIONS.len() {
         return Err(StoreError::Io(format!(
@@ -934,7 +863,7 @@ fn migrate(conn: &mut Connection) -> Result<u32> {
         )));
     }
     if current as usize == MIGRATIONS.len() {
-        return Ok(current);
+        return Ok(());
     }
     let tx = write_tx(conn)?;
     let current: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -950,8 +879,10 @@ fn migrate(conn: &mut Connection) -> Result<u32> {
         tx.pragma_update(None, "user_version", version)?;
         info!(version, "database migrated");
     }
+    // Also repair databases that reached version 35 before the old backfill finished.
+    invites::backfill_calendar_uids(&tx)?;
     tx.commit()?;
-    Ok(current)
+    Ok(())
 }
 
 fn read_account_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Account>> {

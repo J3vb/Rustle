@@ -2,8 +2,10 @@
 //! taken out when the mail server has it, so nothing is lost when the
 //! connection is down or the program is closed.
 
-use rusqlite::{OptionalExtension, params};
-use rustle_domain::{AccountId, DraftContent, OutboxId, OutboxItem, OutboxState, OutgoingDraft};
+use rusqlite::{Connection, OptionalExtension, params};
+use rustle_domain::{
+    AccountId, DraftContent, DraftId, OutboxId, OutboxItem, OutboxState, OutgoingAttachment, OutgoingDraft,
+};
 use tracing::debug;
 
 use crate::{Result, Store, StoreError};
@@ -41,35 +43,126 @@ fn to_item(
     })
 }
 
+/// The caller commits the message and all its parts together.
+pub(crate) fn insert_outbox(
+    conn: &Connection,
+    account: AccountId,
+    draft: &OutgoingDraft,
+    source: Option<&DraftContent>,
+    attachments: &[OutgoingAttachment],
+) -> Result<OutboxId> {
+    let json = |e: serde_json::Error| StoreError::Corrupt { column: "outbox.draft", value: e.to_string() };
+    let send_at = draft.send_at.unwrap_or(0).max(0);
+    let draft = serde_json::to_string(draft).map_err(json)?;
+    let source = source.map(serde_json::to_string).transpose().map_err(json)?;
+    conn.execute(
+        "INSERT INTO outbox (id, account_id, draft, source, send_at, attachment_count)
+         VALUES ((SELECT max(coalesce((SELECT max(id) FROM outbox), 0), last) + 1
+                  FROM id_floors WHERE name = 'outbox'), ?1, ?2, ?3, ?4, ?5)",
+        params![account.0, draft, source, send_at, attachments.len() as i64],
+    )?;
+    let id = OutboxId(conn.last_insert_rowid());
+    if !attachments.is_empty() {
+        let mut stmt = conn.prepare(
+            "INSERT INTO outbox_attachments (outbox_id, position, filename, mime, data) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (i, part) in attachments.iter().enumerate() {
+            stmt.execute(params![id.0, i as i64, part.filename, part.mime, part.data])?;
+        }
+    }
+    Ok(id)
+}
+
+fn take(conn: &Connection, id: OutboxId) -> Result<Option<OutboxItem>> {
+    conn.query_row(
+        &format!("DELETE FROM outbox WHERE id = ?1 AND state <> 'sending' RETURNING {COLUMNS}"),
+        [id.0],
+        read_row,
+    )
+    .optional()?
+    .map(to_item)
+    .transpose()
+}
+
 impl Store {
-    /// Put a message in the outbox, to be sent right away or at `draft.send_at`.
+    /// Queue a message without attachment copies. Never send mutable references.
     pub fn outbox_add(
         &self,
         account: AccountId,
         draft: &OutgoingDraft,
         source: Option<&DraftContent>,
     ) -> Result<OutboxId> {
-        let json = |e: serde_json::Error| StoreError::Corrupt { column: "outbox.draft", value: e.to_string() };
-        let send_at = draft.send_at.unwrap_or(0).max(0);
-        let draft = serde_json::to_string(draft).map_err(json)?;
-        let source = source.map(serde_json::to_string).transpose().map_err(json)?;
+        self.outbox_add_with_attachments(account, draft, source, &[])
+    }
+
+    /// The files and forwarded parts are stored in the encrypted database.
+    pub fn outbox_add_with_attachments(
+        &self,
+        account: AccountId,
+        draft: &OutgoingDraft,
+        source: Option<&DraftContent>,
+        attachments: &[OutgoingAttachment],
+    ) -> Result<OutboxId> {
         let id = self.durable(|conn| {
-            conn.execute(
-                "INSERT INTO outbox (account_id, draft, source, send_at) VALUES (?1, ?2, ?3, ?4)",
-                params![account.0, draft, source, send_at],
-            )?;
-            Ok(OutboxId(conn.last_insert_rowid()))
+            let tx = conn.unchecked_transaction()?;
+            let id = insert_outbox(&tx, account, draft, source, attachments)?;
+            tx.commit()?;
+            Ok(id)
         })?;
         debug!(outbox = id.0, "message put in the outbox");
         Ok(id)
     }
 
+    /// Read only the claimed message's bytes. A missing or incomplete snapshot
+    /// must stop the send instead of falling back to the original path or mail.
+    pub fn outbox_attachments(&self, id: OutboxId) -> Result<Option<Vec<OutgoingAttachment>>> {
+        let conn = self.conn();
+        let count: Option<i64> = conn
+            .query_row("SELECT attachment_count FROM outbox WHERE id = ?1", [id.0], |r| r.get(0))
+            .optional()?
+            .flatten();
+        let Some(count) = count else { return Ok(None) };
+        let query = "SELECT filename, mime, data FROM outbox_attachments WHERE outbox_id = ?1 ORDER BY position";
+        let mut stmt = conn.prepare(query)?;
+        let parts = stmt
+            .query_map([id.0], |r| Ok(OutgoingAttachment { filename: r.get(0)?, mime: r.get(1)?, data: r.get(2)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((count == parts.len() as i64).then_some(parts))
+    }
+
     /// Everything in the outbox, oldest first.
     pub fn outbox_list(&self) -> Result<Vec<OutboxItem>> {
+        self.outbox_items(None)
+    }
+
+    fn outbox_items(&self, due: Option<i64>) -> Result<Vec<OutboxItem>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM outbox ORDER BY id"))?;
-        let rows = stmt.query_map([], read_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.into_iter().map(to_item).collect()
+        let mut items = Vec::new();
+        let mut bad = Vec::new();
+        {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {COLUMNS} FROM outbox
+                 WHERE ?1 IS NULL OR (state = 'waiting' AND max(next_try_at, send_at) <= ?1) ORDER BY id"
+            ))?;
+            let mut rows = stmt.query([due])?;
+            while let Some(row) = rows.next()? {
+                match read_row(row).map_err(StoreError::from).and_then(to_item) {
+                    Ok(item) => items.push(item),
+                    Err(_) => bad.push(row.get::<_, i64>(0)?),
+                }
+            }
+        }
+        for id in bad {
+            tracing::error!(outbox = id, "unreadable message kept for recovery");
+            if due.is_some() {
+                conn.execute(
+                    "UPDATE outbox SET state = 'stopped', last_error = 'Unreadable message'
+                     WHERE id = ?1 AND state = 'waiting'",
+                    [id],
+                )?;
+            }
+        }
+        Ok(items)
     }
 
     pub fn outbox_get(&self, id: OutboxId) -> Result<Option<OutboxItem>> {
@@ -86,12 +179,7 @@ impl Store {
 
     /// The messages whose turn it is at `now` (Unix time), oldest first.
     pub fn outbox_due(&self, now: i64) -> Result<Vec<OutboxItem>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM outbox WHERE state = 'waiting' AND max(next_try_at, send_at) <= ?1 ORDER BY id"
-        ))?;
-        let rows = stmt.query_map([now], read_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.into_iter().map(to_item).collect()
+        self.outbox_items(Some(now))
     }
 
     /// When the next waiting message is due, if any.
@@ -137,16 +225,31 @@ impl Store {
     /// Take a message out of the outbox to delete it or to change it. Returns it,
     /// or `None` when it is gone or being sent this very moment.
     pub fn outbox_take(&self, id: OutboxId) -> Result<Option<OutboxItem>> {
-        let row = self.durable(|conn| {
-            Ok(conn
-                .query_row(
-                    &format!("DELETE FROM outbox WHERE id = ?1 AND state <> 'sending' RETURNING {COLUMNS}"),
-                    [id.0],
-                    read_row,
-                )
-                .optional()?)
-        })?;
-        row.map(to_item).transpose()
+        self.durable(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let item = take(&tx, id)?;
+            tx.commit()?;
+            Ok(item)
+        })
+    }
+
+    /// Change and Undo transfer ownership in one write transaction. Decoding,
+    /// validation or draft write failures roll back the delete and all its parts.
+    pub fn outbox_to_draft(
+        &self,
+        id: OutboxId,
+        make: impl FnOnce(&OutboxItem) -> DraftContent,
+    ) -> Result<Option<DraftId>> {
+        self.durable(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let Some(item) = take(&tx, id)? else { return Ok(None) };
+            if item.draft.calendar.is_some() {
+                return Ok(None);
+            }
+            let draft = crate::drafts::write_draft(&tx, None, item.account, &make(&item))?;
+            tx.commit()?;
+            Ok(Some(draft))
+        })
     }
 
     /// "Send now": the message is due at once, also one that was stopped.

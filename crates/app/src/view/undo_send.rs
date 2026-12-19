@@ -5,19 +5,24 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{Context, div, px};
-use rustle_domain::OutboxId;
+use rustle_domain::{AccountId, OutboxId};
 use rustle_engine::{Command, Event};
 
 use super::MailView;
 use crate::account_form::button;
 use crate::theme::{Theme, scaled};
 
-/// A message that can still be taken back.
+/// A new send can still be checked while other Undo buttons are counting down.
+#[derive(Default)]
 pub(super) struct UndoSend {
-    /// Known once the engine has put it in the Outbox.
-    id: Option<OutboxId>,
-    /// When it goes out (Unix milliseconds).
-    until: i64,
+    pending: Option<(AccountId, i64, String)>,
+    ready: Vec<(OutboxId, String)>,
+}
+
+impl UndoSend {
+    fn forget(&mut self, id: OutboxId) {
+        self.ready.retain(|(queued, _)| *queued != id);
+    }
 }
 
 impl MailView {
@@ -25,42 +30,53 @@ impl MailView {
     /// seconds of the "Undo send" setting before it goes out.
     pub(super) fn with_undo_delay(&mut self, mut cmd: Command) -> Command {
         let seconds = self.settings.undo_send_seconds;
-        if let Command::Send { draft, .. } = &mut cmd
+        if let Command::Send { account, draft, .. } = &mut cmd
             && draft.send_at.is_none()
             && seconds > 0
         {
             let until = chrono::Utc::now().timestamp_millis() + i64::from(seconds) * 1000;
             draft.send_at = Some(until);
-            self.undo_send = Some(UndoSend { id: None, until });
+            let name = if draft.subject.trim().is_empty() { draft.to.join(", ") } else { draft.subject.clone() };
+            self.undo_send.get_or_insert_default().pending = Some((*account, until, name));
         }
         cmd
     }
 
+    fn expire_undo(&mut self, id: OutboxId, cx: &mut Context<Self>) {
+        if let Some(undo) = self.undo_send.as_mut() {
+            undo.forget(id);
+            if undo.ready.is_empty() && undo.pending.is_none() {
+                self.undo_send = None;
+            }
+            cx.notify();
+        }
+    }
+
     pub(super) fn undo_send_sees(&mut self, event: &Event, cx: &mut Context<Self>) {
         let Some(undo) = self.undo_send.as_mut() else { return };
+        let Some((owner, _, _)) = undo.pending.as_ref() else { return };
         match event {
-            Event::SendQueued { id, .. } if undo.id.is_none() => {
-                undo.id = Some(*id);
+            Event::SendQueued { account, id } if account == owner => {
+                let Some((_, until, name)) = undo.pending.take() else { return };
+                undo.ready.push((*id, name));
                 // Not "sends at 17:18": the wait is only there to undo it.
                 self.state.status = crate::state::Status::Ok("Sending…".into());
-                let left = (undo.until - chrono::Utc::now().timestamp_millis()).max(0) as u64;
+                let left = (until - chrono::Utc::now().timestamp_millis()).max(0) as u64;
                 let id = *id;
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(Duration::from_millis(left)).await;
-                    let _ = this.update(cx, |v, cx| {
-                        if v.undo_send.as_ref().is_some_and(|u| u.id == Some(id)) {
-                            v.undo_send = None;
-                            cx.notify();
-                        }
-                    });
+                    let _ = this.update(cx, |v, cx| v.expire_undo(id, cx));
                 })
                 .detach();
                 cx.notify();
             }
             // It did not pass the checks: the compose screen is still open.
             // (An outbox retry of another mail failing says nothing about this one.)
-            Event::SendFailed { kept: rustle_engine::Kept::No, .. } if undo.id.is_none() => {
-                self.undo_send = None;
+            Event::SendFailed { account, kept: rustle_engine::Kept::No, .. } if account == owner => {
+                undo.pending = None;
+                if undo.ready.is_empty() {
+                    self.undo_send = None;
+                }
                 cx.notify();
             }
             _ => {}
@@ -68,7 +84,7 @@ impl MailView {
     }
 
     /// The Undo button: the message leaves the Outbox and opens again to change it.
-    pub(super) fn undo_send(&mut self, cx: &mut Context<Self>) {
+    fn undo_send(&mut self, id: OutboxId, cx: &mut Context<Self>) {
         if self.compose.is_some() {
             // Only one message can be open to write: the bar stays until the time is up.
             self.state.status =
@@ -76,10 +92,13 @@ impl MailView {
             cx.notify();
             return;
         }
-        let Some(id) = self.undo_send.take().and_then(|u| u.id) else { return };
-        tracing::info!(outbox = id.0, "send undone");
-        self.outbox_edit(id, cx);
+        if !self.undo_send.as_ref().is_some_and(|u| u.ready.iter().any(|(queued, _)| *queued == id)) {
+            return;
+        }
+        self.take_as_draft(id, true, cx);
         if let Some(compose) = self.compose.as_deref().cloned() {
+            tracing::info!(outbox = id.0, "send undone");
+            self.expire_undo(id, cx);
             // The wait was only there to undo it: sending again starts a new one.
             compose.update(cx, |c, _| c.forget_schedule());
             self.state.status = crate::state::Status::Ok("Not sent. You can change it and send it again.".into());
@@ -88,31 +107,52 @@ impl MailView {
     }
 
     pub(super) fn undo_send_showing(&self) -> bool {
-        self.undo_send.as_ref().is_some_and(|u| u.id.is_some())
+        self.undo_send.as_ref().is_some_and(|u| !u.ready.is_empty())
     }
 
     pub(super) fn render_undo_send(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        self.undo_send.as_ref().filter(|u| u.id.is_some())?;
-        Some(
-            div()
-                .debug_selector(|| "undo-send".into())
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_3()
-                .h(scaled(36.))
-                .px(px(14.))
-                .border_t_1()
-                .border_color(Theme::border())
-                .bg(Theme::accent_soft())
-                .text_sm()
-                .text_color(Theme::bright())
-                .child(div().flex_1().child("Sending in a moment…"))
-                .child(
-                    button("undo-send-button", "Undo", true)
-                        .debug_selector(|| "undo-send-button".into())
-                        .on_click(cx.listener(|this, _, _, cx| this.undo_send(cx))),
-                ),
-        )
+        let undo = self.undo_send.as_ref().filter(|u| !u.ready.is_empty())?;
+        let mut bars = div().debug_selector(|| "undo-send".into()).flex().flex_none().flex_col();
+        for (id, name) in &undo.ready {
+            let id = *id;
+            bars = bars.child(
+                div()
+                    .id(gpui::SharedString::from(format!("undo-row-{}", id.0)))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_3()
+                    .h(scaled(36.))
+                    .px(px(14.))
+                    .border_t_1()
+                    .border_color(Theme::border())
+                    .bg(Theme::accent_soft())
+                    .text_sm()
+                    .text_color(Theme::bright())
+                    .child(div().flex_1().truncate().child(format!("Sending in a moment… {name}")))
+                    .child(
+                        button("undo-send-button", "Undo", true)
+                            .on_click(cx.listener(move |this, _, _, cx| this.undo_send(id, cx))),
+                    ),
+            );
+        }
+        Some(bars)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_timer_cannot_discard_another_button_or_a_pending_check() {
+        let mut undo = UndoSend {
+            pending: Some((AccountId(1), 100, "Third".into())),
+            ready: vec![(OutboxId(1), "First".into()), (OutboxId(2), "Second".into())],
+        };
+        undo.forget(OutboxId(1));
+        undo.forget(OutboxId(1));
+        assert_eq!(undo.ready, [(OutboxId(2), "Second".to_string())]);
+        assert!(undo.pending.is_some());
     }
 }

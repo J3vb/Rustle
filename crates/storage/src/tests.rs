@@ -1,6 +1,9 @@
 //! Tests for the store: accounts, folders, messages, search, encryption and migrations.
 
 use super::*;
+use rustle_domain::MessageHeaders;
+
+mod delivery;
 
 fn test_key() -> DbKey {
     DbKey::from_bytes([7; vault::KEY_LEN])

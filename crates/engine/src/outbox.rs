@@ -80,10 +80,17 @@ impl Engine {
             Err(e) => error!(error = %e, "could not read the outbox"),
         }
         loop {
-            let due = store.outbox_due(now_ms()).unwrap_or_else(|e| {
-                error!(error = %e, "could not read the outbox");
-                Vec::new()
-            });
+            let due = match store.outbox_due(now_ms()) {
+                Ok(items) => items,
+                Err(e) => {
+                    error!(error = %e, "could not read the outbox");
+                    tokio::select! {
+                        _ = self.outbox_wake.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    }
+                    continue;
+                }
+            };
             for item in due {
                 let _busy = self.outbox_busy.lock().await;
                 if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
@@ -123,13 +130,15 @@ impl Engine {
                 error!(error = %e, "sent, but the message could not be taken out of the outbox");
             }
         };
-        let sent = match self.check_sender(account, &item.draft) {
-            Ok(()) => self.pool.send_then(account, item.draft, gone_out).await,
-            Err(e) => {
-                warn!(%account, outbox = id.0, error = %e, "sender address check refused the mail");
-                Err(e)
-            }
-        };
+        let sent = async {
+            self.check_sender(account, &item.draft)?;
+            let expected = item.draft.files.len() + usize::from(item.draft.attachments_from.is_some());
+            let parts = store.outbox_attachments(id)?.filter(|a| a.len() >= expected).ok_or_else(|| {
+                EngineError::Invalid("Missing attachment copies. Choose Change and check the attachments.".into())
+            })?;
+            self.pool.send_prepared(account, item.draft, parts, gone_out).await
+        }
+        .await;
         match sent {
             Ok(report) => {
                 info!(%account, outbox = id.0, "message left the outbox");

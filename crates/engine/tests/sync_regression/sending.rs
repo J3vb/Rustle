@@ -454,3 +454,59 @@ fn a_working_sync_sends_waiting_mail_without_waiting_for_its_turn() {
     assert!(s.store.outbox_list().unwrap().is_empty());
     handle.shutdown();
 }
+
+#[test]
+fn queued_and_retried_mail_keeps_local_and_forwarded_attachment_bytes() {
+    let s = setup();
+    let raw = b"From: billing@example.com\r\nSubject: Invoice\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nSee attached\r\n--b\r\nContent-Type: application/pdf; name=\"inv.pdf\"\r\nContent-Disposition: attachment; filename=\"inv.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b--\r\n";
+    s.server.deliver_with_raw("INBOX", "Invoice", "billing@example.com", 100, raw.to_vec());
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(s.sync());
+    let original = s.first_inbox_message();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("quote.pdf");
+    std::fs::write(&file, b"before").unwrap();
+    let mut later = draft("anna@example.be");
+    later.send_at = Some(i64::MAX);
+    later.attachments_from = Some(original.id);
+    later.files.push(file.clone());
+
+    let handle = outbox_engine(&s, 60_000);
+    handle.send(Command::Send { account: s.account.id, draft: later, source: None });
+    wait_for(&handle, |e| matches!(e, Event::SendQueued { .. }));
+    let id = s.store.outbox_list().unwrap()[0].id;
+    std::fs::write(&file, b"change").unwrap();
+    let loc = s.store.message_location(original.id).unwrap();
+    s.store.delete_uids(loc.folder, &[loc.uid]).unwrap();
+    s.server.fail_send(true);
+    assert!(s.store.outbox_retry_now(id).unwrap());
+    handle.send(Command::SendOutbox);
+    wait_for(&handle, |e| matches!(e, Event::SendFailed { .. }));
+    std::fs::remove_file(file).unwrap();
+    s.server.fail_send(false);
+    assert!(s.store.outbox_retry_now(id).unwrap());
+    handle.send(Command::SendOutbox);
+    wait_for(&handle, |e| matches!(e, Event::MessageSent { .. }));
+    handle.shutdown();
+
+    let sent = s.server.sent();
+    assert_eq!(sent.len(), 1);
+    let parts = rustle_protocol::mime::all_attachments(&sent[0]);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].data, b"%PDF-1.4\n");
+    assert_eq!(parts[1].data, b"before");
+    assert!(s.store.outbox_attachments(id).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn an_append_that_lost_its_acknowledgement_is_never_replayed() {
+    let s = setup();
+    s.sync().await;
+    let pool = s.pool();
+    let first = pool.send(s.account.id, draft("first@example.be")).await.unwrap();
+    assert!(first.saved_copy);
+    s.server.lose_answer_of_next_append();
+    let next = pool.send(s.account.id, draft("second@example.be")).await.unwrap();
+    assert!(next.copy_failed);
+    assert_eq!(s.server.sent().len(), 2);
+    assert_eq!(s.server.uids("Sent").len(), 2);
+}

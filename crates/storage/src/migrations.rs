@@ -519,4 +519,84 @@ pub const MIGRATIONS: &[&str] = &[
     -- Event UIDs are read again (by Store::open): a reminder's own UID no longer counts.
     UPDATE calendar_objects SET uid = NULL WHERE uid = char(0);
     "#,
+    // 36: a window or a running job can still have an id after the row is gone.
+    // Use the same allocation rule as accounts and messages in migration 34.
+    r#"
+    INSERT INTO id_floors (name, last) VALUES
+        ('outbox', (SELECT coalesce(max(id), 0) FROM outbox)),
+        ('drafts', (SELECT coalesce(max(id), 0) FROM drafts)),
+        ('folders', (SELECT coalesce(max(id), 0) FROM folders)),
+        ('calendars', (SELECT coalesce(max(id), 0) FROM calendars));
+    CREATE TRIGGER outbox_id_floor AFTER DELETE ON outbox BEGIN
+        UPDATE id_floors SET last = OLD.id WHERE name = 'outbox' AND last < OLD.id;
+    END;
+    CREATE TRIGGER drafts_id_floor AFTER DELETE ON drafts BEGIN
+        UPDATE id_floors SET last = OLD.id WHERE name = 'drafts' AND last < OLD.id;
+    END;
+    CREATE TRIGGER folders_id_floor AFTER DELETE ON folders BEGIN
+        UPDATE id_floors SET last = OLD.id WHERE name = 'folders' AND last < OLD.id;
+    END;
+    CREATE TRIGGER calendars_id_floor AFTER DELETE ON calendars BEGIN
+        UPDATE id_floors SET last = OLD.id WHERE name = 'calendars' AND last < OLD.id;
+    END;
+
+    -- A deleted message could still be referenced in 0.2.0. Include those ids
+    -- when upgrading, even if they are higher than every surviving message.
+    WITH documents(body) AS (
+        SELECT draft FROM outbox UNION ALL SELECT source FROM outbox UNION ALL SELECT data FROM drafts
+    )
+    UPDATE id_floors SET last = max(last, coalesce((
+        SELECT max(field.value) FROM documents,
+               json_each(CASE WHEN json_valid(body) THEN body ELSE '{}' END) AS field
+        WHERE field.key IN ('attachments_from', 'replying_to') AND field.type = 'integer'
+    ), 0)) WHERE name = 'messages';
+
+    -- Rows queued before stable Message-IDs existed get one permanent value.
+    UPDATE outbox SET draft = json_set(draft, '$.message_id', '<' || lower(hex(randomblob(16))) || '@rustle.invalid>')
+    WHERE CASE WHEN json_valid(draft) THEN json_type(draft) = 'object'
+        AND coalesce(json_extract(draft, '$.message_id'), '') = '' ELSE 0 END;
+
+    -- NULL means the old version retained a reference but no attachment bytes.
+    ALTER TABLE outbox ADD COLUMN attachment_count INTEGER;
+    UPDATE outbox SET attachment_count = 0
+    WHERE CASE WHEN json_valid(draft) THEN json_extract(draft, '$.attachments_from') IS NULL
+        AND coalesce(json_array_length(draft, '$.files'), 0) = 0 ELSE 0 END;
+    UPDATE outbox SET state = 'stopped',
+        last_error = 'This older message has no saved attachment copies. Choose Change and check its attachments.'
+    WHERE attachment_count IS NULL AND state IN ('waiting', 'sign_in') AND json_valid(draft);
+    CREATE TABLE outbox_attachments (
+        outbox_id INTEGER NOT NULL REFERENCES outbox(id) ON DELETE CASCADE,
+        position  INTEGER NOT NULL,
+        filename  TEXT NOT NULL,
+        mime      TEXT NOT NULL,
+        data      BLOB NOT NULL,
+        PRIMARY KEY (outbox_id, position)
+    ) WITHOUT ROWID;
+    ALTER TABLE outbox ADD COLUMN invite_key TEXT;
+
+    ALTER TABLE folders ADD COLUMN highest_seen_uid INTEGER;
+    UPDATE folders SET highest_seen_uid = (SELECT max(uid) FROM messages WHERE folder_id = folders.id);
+    "#,
+    // 37: Follow local contacts in groups and avoid counting the same mail again after a move.
+    r#"
+    ALTER TABLE contact_group_members ADD COLUMN contact_id INTEGER REFERENCES own_contacts(id) ON DELETE CASCADE;
+    UPDATE contact_group_members AS m SET contact_id = (
+        SELECT min(e.contact_id) FROM own_contact_emails e
+         WHERE e.email = m.email HAVING count(DISTINCT e.contact_id) = 1
+    ) WHERE NOT EXISTS (SELECT 1 FROM contact_emails c WHERE lower(c.email) = m.email);
+    CREATE INDEX contact_group_members_contact ON contact_group_members(contact_id);
+
+    CREATE TABLE scored_mail (
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        msg_id TEXT NOT NULL,
+        sent INTEGER NOT NULL,
+        PRIMARY KEY (account_id, msg_id, sent)
+    ) WITHOUT ROWID;
+    INSERT OR IGNORE INTO scored_mail (account_id, msg_id, sent)
+      SELECT f.account_id, m.message_id_header, 0 FROM messages m JOIN folders f ON m.folder_id = f.id
+       WHERE trim(m.message_id_header) <> '';
+    INSERT OR IGNORE INTO scored_mail (account_id, msg_id, sent)
+      SELECT f.account_id, m.message_id_header, 1 FROM messages m JOIN folders f ON m.folder_id = f.id
+       WHERE trim(m.message_id_header) <> '' AND f.role = 'sent';
+    "#,
 ];

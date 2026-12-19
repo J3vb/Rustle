@@ -44,7 +44,9 @@ impl Store {
         let mut conn = self.conn();
         let tx = crate::write_tx(&mut conn)?;
         tx.execute(
-            "INSERT INTO calendars (account_id, url, name, color) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO calendars (id, account_id, url, name, color)
+             VALUES ((SELECT max(coalesce((SELECT max(id) FROM calendars), 0), last) + 1
+                      FROM id_floors WHERE name = 'calendars'), ?1, ?2, ?3, ?4)
              ON CONFLICT (account_id, url) DO UPDATE SET name = excluded.name, color = excluded.color
              WHERE calendars.source = 'dav'",
             params![account.0, url, name, color],
@@ -200,7 +202,9 @@ impl Store {
     pub fn add_web_calendar(&self, account: AccountId, url: &str, name: &str) -> Result<CalendarId> {
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO calendars (account_id, url, name, source) VALUES (?1, ?2, ?3, 'web')",
+            "INSERT INTO calendars (id, account_id, url, name, source)
+             VALUES ((SELECT max(coalesce((SELECT max(id) FROM calendars), 0), last) + 1
+                      FROM id_floors WHERE name = 'calendars'), ?1, ?2, ?3, 'web')",
             params![account.0, url, name],
         )?;
         Ok(CalendarId(conn.last_insert_rowid()))

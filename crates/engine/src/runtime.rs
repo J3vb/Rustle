@@ -392,10 +392,10 @@ impl Engine {
                     busy.spawn(async move {
                         let queued = match me.check_sender(account, &draft) {
                             Err(e) => Err(e),
-                            Ok(()) => me.pool.check_outgoing(account, &draft).await,
+                            Ok(()) => me.pool.prepare_outgoing(account, &draft).await,
                         };
                         let queued = match queued {
-                            Ok(()) => {
+                            Ok(attachments) => {
                                 if draft.message_id.is_none() {
                                     let sender_email = draft
                                         .from
@@ -407,7 +407,10 @@ impl Engine {
                                         .unwrap_or_else(|| "x@rustle.invalid".into());
                                     draft.message_id = Some(rustle_protocol::smtp::message_id_for(&sender_email));
                                 }
-                                me.cfg.store.outbox_add(account, &draft, source.as_deref()).map_err(Into::into)
+                                me.cfg
+                                    .store
+                                    .outbox_add_with_attachments(account, &draft, source.as_deref(), &attachments)
+                                    .map_err(Into::into)
                             }
                             Err(e) => Err(e),
                         };

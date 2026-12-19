@@ -106,28 +106,24 @@ pub(crate) fn extract_ics_uid(ics: &str) -> String {
     found.unwrap_or_default()
 }
 
-/// Populate `calendar_objects.uid` for existing rows, once: after migration 33 added the
-/// column and after 35 cleared the ones a reminder's UID had spoiled. `from` is the
-/// version the database had before it was opened.
-pub(crate) fn backfill_calendar_uids(conn: &mut rusqlite::Connection, from: u32) -> Result<()> {
-    if from >= 35 {
-        return Ok(());
-    }
-    let missing: Vec<(i64, String)> = {
-        let mut stmt = conn.prepare("SELECT id, ics FROM calendar_objects WHERE uid IS NULL")?;
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
-    };
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let tx = crate::write_tx(conn)?;
-    {
-        let mut upd = tx.prepare("UPDATE calendar_objects SET uid = ?2 WHERE id = ?1 AND uid IS NULL")?;
-        for (id, ics) in &missing {
-            upd.execute(params![id, extract_ics_uid(ics)])?;
+/// Backfill in the migration transaction so a crash cannot advance the schema
+/// version without its index data. Bound memory even on a large calendar.
+pub(crate) fn backfill_calendar_uids(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let query = "SELECT id, ics FROM calendar_objects WHERE uid IS NULL AND id > ?1 ORDER BY id LIMIT 128";
+    let mut read = tx.prepare(query)?;
+    let mut update = tx.prepare("UPDATE calendar_objects SET uid = ?2 WHERE id = ?1")?;
+    let mut last = i64::MIN;
+    loop {
+        let batch: Vec<(i64, String)> =
+            read.query_map([last], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        if batch.is_empty() {
+            break;
+        }
+        for (id, ics) in batch {
+            update.execute(params![id, extract_ics_uid(&ics)])?;
+            last = id;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 

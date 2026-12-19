@@ -623,33 +623,59 @@ pub(crate) async fn read_files(
 }
 
 impl SessionPool {
-    /// The checks that need no network, done before a message goes into the
-    /// outbox: the addresses can be read, the files are there and not too big.
+    /// Validate the addresses and attachments before accepting the message.
     pub async fn check_outgoing(&self, account: AccountId, draft: &OutgoingDraft) -> Result<(), EngineError> {
+        self.prepare_outgoing(account, draft).await.map(|_| ())
+    }
+
+    /// Take a bounded copy before acknowledging the send. A scheduled message
+    /// and every retry use these bytes even if a file or the original mail moves.
+    pub(crate) async fn prepare_outgoing(
+        &self,
+        account: AccountId,
+        draft: &OutgoingDraft,
+    ) -> Result<Vec<OutgoingAttachment>, EngineError> {
         let acc = self.store.get_account(account)?;
         rustle_protocol::smtp::compose(&acc.config.display_name, &acc.config.email, draft, &[])
             .map_err(|e| EngineError::Invalid(e.to_string().replace("smtp: ", "")))?;
-        let mut total = 0u64;
-        if let Some(src) = draft.attachments_from
-            && let Some(raw) = self.store.get_body(src)?
-        {
-            total += rustle_protocol::mime::all_attachments(&raw).iter().map(|a| a.data.len() as u64).sum::<u64>();
-        }
-        for path in &draft.files {
-            let name =
-                path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "attachment".into());
-            let meta = tokio::fs::metadata(path)
-                .await
-                .map_err(|e| EngineError::Invalid(format!("Could not read {name}: {e}")))?;
-            total += meta.len();
-        }
-        if total > MAX_ATTACHMENTS as u64 {
+        let mut attachments = match draft.attachments_from {
+            Some(src) => {
+                match self.fetch_body(src).await {
+                    Ok(()) => {}
+                    Err(EngineError::Store(rustle_storage::StoreError::NotFound(_))) => {
+                        return Err(EngineError::Invalid(
+                            "The original message whose attachments were forwarded was deleted.".into(),
+                        ));
+                    }
+                    Err(EngineError::Server(msg)) if msg.contains("no longer on the server") => {
+                        return Err(EngineError::Invalid(
+                            "The original message whose attachments were forwarded is no longer on the server.".into(),
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                }
+                let Some(raw) = self.store.get_body(src)? else {
+                    return Err(EngineError::Invalid(
+                        "The original message whose attachments were forwarded is no longer available.".into(),
+                    ));
+                };
+                let parts = rustle_protocol::mime::all_attachments(&raw);
+                if parts.is_empty() {
+                    return Err(EngineError::Invalid("The original attachments could not be read.".into()));
+                }
+                parts
+            }
+            None => Vec::new(),
+        };
+        let existing: usize = attachments.iter().map(|a| a.data.len()).sum();
+        if existing > MAX_ATTACHMENTS {
             return Err(EngineError::Invalid(format!(
                 "The attachments are {} MB together. Most mail servers take at most 25 MB.",
-                total.div_ceil(1_048_576)
+                existing.div_ceil(1_048_576)
             )));
         }
-        Ok(())
+        attachments.extend(read_files(&draft.files, MAX_ATTACHMENTS - existing).await?);
+        Ok(attachments)
     }
 
     /// Send a message, keep a copy in Sent, and mark the original as answered.
@@ -666,50 +692,20 @@ impl SessionPool {
         draft: OutgoingDraft,
         gone_out: impl FnOnce() + Send,
     ) -> Result<SendReport, EngineError> {
+        let attachments = self.prepare_outgoing(account, &draft).await?;
+        self.send_prepared(account, draft, attachments, gone_out).await
+    }
+
+    pub(crate) async fn send_prepared(
+        &self,
+        account: AccountId,
+        draft: OutgoingDraft,
+        attachments: Vec<OutgoingAttachment>,
+        gone_out: impl FnOnce() + Send,
+    ) -> Result<SendReport, EngineError> {
         let span = info_span!("send", %account, to = draft.to.len(), cc = draft.cc.len(), bcc = draft.bcc.len());
         async {
             let acc = self.store.get_account(account)?;
-            let mut attachments = match draft.attachments_from {
-                Some(src) => {
-                    match self.fetch_body(src).await {
-                        Ok(()) => {}
-                        Err(EngineError::Store(rustle_storage::StoreError::NotFound(_))) => {
-                            return Err(EngineError::Invalid(
-                                "The original message whose attachments were forwarded was deleted.".into(),
-                            ));
-                        }
-                        Err(EngineError::Server(msg)) if msg.contains("no longer on the server") => {
-                            return Err(EngineError::Invalid(
-                                "The original message whose attachments were forwarded is no longer on the server."
-                                    .into(),
-                            ));
-                        }
-                        Err(e) => return Err(e),
-                    }
-                    let Some(raw) = self.store.get_body(src)? else {
-                        return Err(EngineError::Invalid(
-                            "The original message whose attachments were forwarded is no longer available.".into(),
-                        ));
-                    };
-                    rustle_protocol::mime::all_attachments(&raw)
-                }
-                None => Vec::new(),
-            };
-            let existing: usize = attachments.iter().map(|a| a.data.len()).sum();
-            if existing > MAX_ATTACHMENTS {
-                return Err(EngineError::Invalid(format!(
-                    "The attachments are {} MB together. Most mail servers take at most 25 MB.",
-                    existing.div_ceil(1_048_576)
-                )));
-            }
-            attachments.extend(read_files(&draft.files, MAX_ATTACHMENTS - existing).await?);
-            let total: usize = attachments.iter().map(|a| a.data.len()).sum();
-            if total > MAX_ATTACHMENTS {
-                return Err(EngineError::Invalid(format!(
-                    "The attachments are {} MB together. Most mail servers take at most 25 MB.",
-                    total.div_ceil(1_048_576)
-                )));
-            }
             let composed =
                 rustle_protocol::smtp::compose(&acc.config.display_name, &acc.config.email, &draft, &attachments)
                     .map_err(|e| EngineError::Invalid(e.to_string().replace("smtp: ", "")))?;
@@ -739,7 +735,7 @@ impl SessionPool {
             let saved_copy = match (provider_saves, sent_folder) {
                 (false, Some(path)) => {
                     let result = self
-                        .run(account, |s| {
+                        .run_once(account, |s| {
                             let (path, raw) = (path.clone(), raw.clone());
                             Box::pin(async move { s.append(&path, &raw, &["\\Seen"]).await })
                         })

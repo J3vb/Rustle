@@ -119,28 +119,29 @@ impl MailView {
         if self.compose.is_some() {
             return;
         }
-        // The writing window cannot hold the calendar part of an invitation answer.
-        if self.outbox.iter().any(|item| item.id == id && item.draft.calendar.is_some()) {
-            return;
-        }
-        if let Some(item) = self.take_from_outbox(id) {
-            match self.state.store().save_draft(None, item.account, &as_draft(&item)) {
-                Ok(draft) => {
-                    tracing::info!(outbox = id.0, draft = draft.0, "message taken back to change it");
-                    self.refresh_drafts(cx);
-                    self.resume_draft(draft, cx);
-                }
-                Err(e) => {
-                    // Nothing may get lost: back into the outbox it goes, parked.
-                    tracing::error!(error = %e, "could not make a draft of an outbox message");
-                    let store = self.state.store();
-                    if let Ok(back) = store.outbox_add(item.account, &item.draft, item.source.as_ref()) {
-                        let _ = store.outbox_claim(back);
-                        let _ =
-                            store.outbox_failed(back, OutboxState::Stopped, "It could not be opened as a draft.", 0);
-                    }
-                    self.state.status = Status::Error(format!("Could not open it as a draft: {e}"));
-                }
+        self.take_as_draft(id, false, cx);
+    }
+
+    pub(super) fn take_as_draft(&mut self, id: OutboxId, undo: bool, cx: &mut Context<Self>) {
+        let result = self.state.store().outbox_to_draft(id, |item| {
+            let mut draft = as_draft(item);
+            if undo {
+                draft.send_at = None;
+            }
+            draft
+        });
+        match result {
+            Ok(Some(draft)) => {
+                tracing::info!(outbox = id.0, draft = draft.0, "message taken back to change it");
+                self.refresh_drafts(cx);
+                self.resume_draft(draft, cx);
+            }
+            Ok(None) => {
+                self.state.status = Status::Error("That message is no longer available to change.".into());
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "could not make a draft of an outbox message");
+                self.state.status = Status::Error(format!("Could not open it as a draft: {e}"));
             }
         }
         self.refresh_outbox(cx);
