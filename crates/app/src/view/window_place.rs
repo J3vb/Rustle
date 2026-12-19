@@ -9,19 +9,48 @@ use crate::window_place::WindowPlace;
 impl MailView {
     /// Keep the window's place in the layout whenever it moves or changes size.
     pub fn remember_window_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.observe_window_bounds(window, |view, window, _| {
-            // Minimizing moves the window out of sight and reads as "not maximized": keep what was there.
-            if !WindowPlace::is_minimized_spot(window.bounds()) {
-                view.window_moved(WindowPlace::from_bounds(window.window_bounds()));
-            }
-        })
-        .detach();
+        self.observe_mail_window(window, cx);
         // A move or a folder change just before quitting is not lost to the save timer.
         cx.on_app_quit(|view, _| {
             view.save_before_closing();
             async {}
         })
         .detach();
+    }
+
+    /// A minimized window may not render another frame. Cancel its timer on the move
+    /// itself. Activation also covers a restore without a change in client size.
+    pub(super) fn observe_mail_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.minimized = Self::is_minimized(window);
+        cx.observe_window_bounds(window, |view, window, cx| {
+            view.set_minimized(Self::is_minimized(window), cx);
+            if !view.reader && !view.minimized {
+                view.window_moved(WindowPlace::from_bounds(window.window_bounds()));
+            }
+        })
+        .detach();
+        cx.observe_window_activation(window, |view, window, cx| {
+            view.set_minimized(Self::is_minimized(window), cx);
+        })
+        .detach();
+    }
+
+    pub(super) fn is_minimized(window: &Window) -> bool {
+        #[cfg(windows)]
+        if let Ok(handle) = rustle_webpane::HasWindowHandle::window_handle(window)
+            && rustle_winshell::tray::is_minimized(handle.as_raw())
+        {
+            return true;
+        }
+        WindowPlace::is_minimized_spot(window.bounds())
+    }
+
+    pub(super) fn set_minimized(&mut self, minimized: bool, cx: &mut Context<Self>) {
+        if self.minimized != minimized {
+            self.minimized = minimized;
+            self.read_timer = None;
+            cx.notify();
+        }
     }
 
     /// Save everything, and try once more a folder list save that failed.

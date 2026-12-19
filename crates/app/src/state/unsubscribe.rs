@@ -9,14 +9,17 @@ impl MailState {
         if !self.pending_unsubscribe.insert(message) {
             return false;
         }
-        if let Some((id, old)) = &self.unsubscribe_error
-            && *id == message
-            && matches!(&self.status, Status::Error(text) if text == old)
-        {
-            self.status = Status::Idle;
-            self.unsubscribe_error = None;
-        }
+        self.clear_unsubscribe_error(message);
         true
+    }
+
+    /// A retry can finish in another window. Keep newer problems and the notice history.
+    pub(super) fn clear_unsubscribe_error(&mut self, message: MessageId) {
+        if let Some((_, old)) = self.unsubscribe_error.take_if(|(id, _)| *id == message)
+            && matches!(&self.status, Status::Error(text) if *text == old)
+        {
+            self.status = Status::Ok("Ready".into());
+        }
     }
 }
 

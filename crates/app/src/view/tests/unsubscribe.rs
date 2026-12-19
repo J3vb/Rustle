@@ -222,3 +222,55 @@ fn refused_unsubscribe_mail_in_a_reader_can_be_retried(cx: &mut TestAppContext) 
     assert!(matches!(unsubscribes(&rec).as_slice(), [Command::Send { .. }]));
     reader.read_with(own, |r, _| assert!(matches!(&r.state.status, Status::Ok(s) if s.contains("outbox"))));
 }
+
+#[gpui::test]
+fn two_windows_share_one_unsubscribe_and_a_retry_clears_both_failures(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let id = open_first_with_body(&view, cx, list_mail(ONE_CLICK).as_bytes());
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    click(own, "unsubscribe");
+    click(cx, "unsubscribe");
+    click(own, "unsubscribe-go");
+    click(cx, "unsubscribe-go");
+    assert_eq!(unsubscribes(&rec).len(), 1);
+    assert!(cx.debug_bounds("unsubscribe-wait").is_some());
+    assert!(own.debug_bounds("unsubscribe-wait").is_some());
+
+    rec.events.try_send(Event::Unsubscribed { message: id, error: Some("offline".into()) }).unwrap();
+    cx.run_until_parked();
+    reader.read_with(own, |r, _| assert!(matches!(&r.state.status, Status::Error(s) if s.contains("offline"))));
+    view.read_with(cx, |v, _| assert!(matches!(&v.state.status, Status::Error(s) if s.contains("offline"))));
+
+    click(own, "unsubscribe");
+    click(own, "unsubscribe-go");
+    assert_eq!(unsubscribes(&rec).len(), 1);
+    rec.events.try_send(Event::Unsubscribed { message: id, error: None }).unwrap();
+    cx.run_until_parked();
+    reader.read_with(own, |r, _| assert!(matches!(&r.state.status, Status::Ok(s) if s.starts_with("Unsubscribed"))));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.status, Status::Ok("Ready".into()));
+        assert!(v.state.notices.iter().any(|n| n.text.contains("offline")));
+    });
+}
+
+#[gpui::test]
+fn leaving_a_retried_unsubscribe_for_cached_mail_does_not_restore_starting(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let id = open_first_with_body(&view, cx, list_mail(ONE_CLICK).as_bytes());
+    cache_for_reading(&view, cx, 2);
+    click(cx, "unsubscribe");
+    click(cx, "unsubscribe-go");
+    rec.events.try_send(Event::Unsubscribed { message: id, error: Some("offline".into()) }).unwrap();
+    cx.run_until_parked();
+    click(cx, "unsubscribe");
+    click(cx, "unsubscribe-go");
+    click(cx, "message-2");
+    rec.events.try_send(Event::Unsubscribed { message: id, error: None }).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.status, Status::Ok("Ready".into()));
+        assert!(!v.state.pending_unsubscribe.contains(&id));
+    });
+}

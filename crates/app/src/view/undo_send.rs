@@ -68,12 +68,9 @@ impl MailView {
             Event::SendQueued { account, id } if account == owner => {
                 let Some((_, until, name)) = undo.pending.take() else { return };
                 undo.ready.push((*id, name));
-                // Only this queue acknowledgement belongs to the reader. Delivery events
-                // have no message id. The Undo bar itself shows how long sending can wait.
+                // The reader handles its own admission with or without an Undo delay.
                 if !self.reader {
                     self.state.status = Status::Ok("Sending…".into());
-                } else if !matches!(self.state.status, Status::Error(_)) && self.before_print.is_none() {
-                    self.state.status = Status::Ok("Your message was queued.".into());
                 }
                 let left = (until - chrono::Utc::now().timestamp_millis()).max(0) as u64;
                 let id = *id;

@@ -344,3 +344,73 @@ fn refused_reader_invitation_answer_can_be_retried(cx: &mut TestAppContext) {
     cx.run_until_parked();
     reader.read_with(own, |r, _| assert_eq!(r.state.status, Status::Ok("Your answer was queued.".into())));
 }
+
+#[gpui::test]
+fn retrying_a_rejected_reply_updates_only_its_reader(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cache_for_reading(&view, cx, 0);
+    cache_for_reading(&view, cx, 2);
+    double_click(cx, "message-0");
+    double_click(cx, "message-2");
+    let mut windows = own_windows(&view, cx);
+    let [(_, reader, own), (_, other, second)] = windows.as_mut_slice() else { panic!("expected two readers") };
+    let untouched = Status::Ok("Different mail".into());
+    other.update(second, |v, _| v.state.status = untouched.clone());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, "notes").unwrap();
+    own.simulate_keystrokes("ctrl-r");
+    own.simulate_input("Thanks!");
+    let editor = compose_of(reader, own).unwrap();
+    editor.update(own, |c, cx| c.add_files([path.clone()], cx));
+    std::fs::remove_file(&path).unwrap();
+    rec.take();
+    own.simulate_keystrokes("ctrl-enter");
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    assert!(matches!(rec.take().as_slice(), [Command::Send { draft, .. }] if draft.files == [path]));
+    let kept = rustle_engine::Kept::No;
+    rec.events.try_send(Event::SendFailed { account, kept, error: "missing file".into() }).unwrap();
+    cx.run_until_parked();
+    reader.read_with(own, |r, _| assert_eq!(r.state.status, Status::Error("Not sent: missing file".into())));
+    other.read_with(second, |r, _| assert_eq!(r.state.status, untouched));
+
+    click(own, "compose-remove-file-0");
+    own.simulate_keystrokes("ctrl-enter");
+    assert!(matches!(rec.take().as_slice(), [Command::Send { draft, .. }] if draft.files.is_empty()));
+    rec.events.try_send(Event::SendQueued { account, id: rustle_domain::OutboxId(1) }).unwrap();
+    cx.run_until_parked();
+    assert!(compose_of(reader, own).is_none());
+    reader.read_with(own, |r, _| assert_eq!(r.state.status, Status::Ok("Your message was queued.".into())));
+    other.read_with(second, |r, _| assert_eq!(r.state.status, untouched));
+}
+
+#[gpui::test]
+fn sending_later_after_undo_replaces_the_readers_not_sent_status(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cache_for_reading(&view, cx, 0);
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    rec.take();
+    own.simulate_keystrokes("ctrl-r");
+    own.simulate_input("Thanks!");
+    own.simulate_keystrokes("ctrl-enter");
+    let Some(Command::Send { account, draft, source }) = rec.take().pop() else { panic!("no reply") };
+    let store = view.read_with(cx, |v, _| v.state.store().clone());
+    let id = store.outbox_add(account, &draft, source.as_deref()).unwrap();
+    rec.events.try_send(Event::SendQueued { account, id }).unwrap();
+    cx.run_until_parked();
+    click(own, "undo-send-button");
+    reader.read_with(own, |r, _| assert!(matches!(&r.state.status, Status::Ok(s) if s.starts_with("Not sent"))));
+    click(own, "compose-later");
+    click(own, "compose-later-1");
+    let Some(Command::Send { account, draft, source }) = rec.take().pop() else { panic!("no scheduled reply") };
+    let at = draft.send_at.unwrap();
+    let id = store.outbox_add(account, &draft, source.as_deref()).unwrap();
+    rec.events.try_send(Event::SendQueued { account, id }).unwrap();
+    cx.run_until_parked();
+    let when = crate::compose_logic::local_time(at);
+    reader.read_with(own, |r, _| assert_eq!(r.state.status, Status::Ok(format!("In the Outbox, sends {when}"))));
+    assert!(own.debug_bounds("undo-send").is_none());
+}

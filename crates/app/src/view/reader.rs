@@ -14,6 +14,13 @@ struct MainWindow(gpui::WeakEntity<MailView>);
 
 impl gpui::Global for MainWindow {}
 
+pub(super) enum Submission {
+    /// The chosen Send later time, before adding any automatic Undo delay.
+    Reply(Option<i64>),
+    /// Invitation answers and unsubscribe mail have their own success text.
+    Direct,
+}
+
 pub fn set_main_window(view: &Entity<MailView>, cx: &mut gpui::App) {
     cx.set_global(MainWindow(view.downgrade()));
 }
@@ -102,6 +109,7 @@ impl MailView {
                 move |window, cx| {
                     let view = cx.new(|cx| {
                         let mut view = MailView::reader(store, engine, logs, message, settings, main, cx);
+                        view.observe_mail_window(window, cx);
                         view.scam_dismissed = dismissed;
                         if let Some(maker) = web_maker {
                             view.use_web(maker, cx);
@@ -215,8 +223,6 @@ impl MailView {
     /// window; one that is being made at this moment is waited for, a fraction of a second.
     pub fn quit_app(&mut self, cx: &mut Context<Self>) {
         self.quit_wanted = true;
-        // A delete that still waits for an undo goes to the engine before it stops.
-        self.send_held_delete();
         self.quit_if_ready(cx);
     }
 
@@ -228,6 +234,8 @@ impl MailView {
             self.quit_wanted = false;
             return;
         }
+        // Like closing with X, a veto leaves the delete and its Undo timer intact.
+        self.send_held_delete();
         self.close_readers(cx);
         if self.readers.is_empty() && self.print_windows.is_empty() && self.ready_to_close(cx) {
             self.save_before_closing();
@@ -296,14 +304,48 @@ impl MailView {
         saved && !compose.read(cx).busy
     }
 
-    fn reader_sees(&mut self, event: &Event, window: &mut Window, cx: &mut Context<Self>) {
-        // Engine events are broadcast. Keep feedback about this window's own actions
-        // (e.g. waiting for pictures to print) instead of showing another window's success.
-        let previous = self.state.status.clone();
-        self.state.apply_event(event);
-        if matches!(self.state.status, Status::Ok(_)) && !matches!(event, Event::Unsubscribed { .. }) {
-            self.state.status = previous;
+    /// Only one submission can await admission across all windows. A later delivery
+    /// or Outbox retry has no such owner and belongs on the main window's status line.
+    fn apply_reader_event(&mut self, event: &Event) {
+        match event {
+            Event::SendQueued { account, .. } => {
+                let sent = self.reader_send.take_if(|(owner, _)| *owner == *account);
+                let Some((_, Submission::Reply(at))) = sent else { return };
+                let rejection = self.reader_rejection.take();
+                if matches!(self.state.status, Status::Error(_)) && rejection.as_ref() != Some(&self.state.status) {
+                    return;
+                }
+                let queued = Status::Ok(match at {
+                    Some(at) => format!("In the Outbox, sends {}", crate::compose_logic::local_time(at)),
+                    None => "Your message was queued.".into(),
+                });
+                if let Some(previous) = &mut self.before_print
+                    && !matches!(self.state.status, Status::Error(_))
+                {
+                    *previous = queued;
+                } else {
+                    self.state.status = queued;
+                }
+            }
+            Event::SendFailed { account, kept: rustle_engine::Kept::No, .. } => {
+                if self.reader_send.take_if(|(owner, _)| *owner == *account).is_some() {
+                    self.state.apply_event(event);
+                    self.reader_rejection = Some(self.state.status.clone());
+                }
+            }
+            Event::MessageSent { .. } | Event::SendFailed { .. } => {}
+            _ => {
+                let previous = self.state.status.clone();
+                self.state.apply_event(event);
+                if matches!(self.state.status, Status::Ok(_)) && !matches!(event, Event::Unsubscribed { .. }) {
+                    self.state.status = previous;
+                }
+            }
         }
+    }
+
+    fn reader_sees(&mut self, event: &Event, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_reader_event(event);
         // Not every event reads the list again, and this window must notice when its mail is gone.
         self.state.look_for_single_again();
         let cmds = self.state.take_pending();

@@ -1,7 +1,7 @@
 //! The view's connection to the engine. Tests swap the real engine for a
 //! recorder, because GPUI's test scheduler must not see work from other threads.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_channel::Receiver;
@@ -17,6 +17,8 @@ pub struct EngineLink {
     events: Receiver<Event>,
     /// Each accepted FetchImages produces one ImagesReady, also across readers of the same mail.
     downloads: Arc<Mutex<HashMap<MessageId, usize>>>,
+    /// Unsubscribed identifies only the message. Two windows can wait for the same POST.
+    unsubscribing: Arc<Mutex<HashSet<MessageId>>>,
     #[cfg(test)]
     sent: Option<std::sync::Arc<std::sync::Mutex<Vec<Command>>>>,
     /// Tests: the engine takes no command, as when it has stopped.
@@ -31,6 +33,7 @@ impl EngineLink {
             handle: Some(std::sync::Arc::new(std::sync::Mutex::new(Some(handle)))),
             events,
             downloads: Default::default(),
+            unsubscribing: Default::default(),
             #[cfg(test)]
             sent: None,
             #[cfg(test)]
@@ -74,6 +77,23 @@ impl EngineLink {
             *downloads.entry(message).or_default() += 1;
         }
         accepted
+    }
+
+    /// Join an accepted request for the same message, even if its first window has closed.
+    pub fn unsubscribe(&self, message: MessageId, url: String) -> bool {
+        let mut pending = self.unsubscribing.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.contains(&message) {
+            return true;
+        }
+        if !self.offer(Command::Unsubscribe { message, url }) {
+            return false;
+        }
+        pending.insert(message);
+        true
+    }
+
+    pub fn unsubscribed(&self, message: MessageId) {
+        self.unsubscribing.lock().unwrap_or_else(|e| e.into_inner()).remove(&message);
     }
 
     /// Called once in the main window, before the event is shared with the readers.
@@ -131,6 +151,7 @@ impl EngineLink {
             handle: self.handle.clone(),
             events: never,
             downloads: self.downloads.clone(),
+            unsubscribing: self.unsubscribing.clone(),
             #[cfg(test)]
             sent: self.sent.clone(),
             #[cfg(test)]
@@ -179,6 +200,7 @@ impl EngineLink {
                 handle: None,
                 events: rx,
                 downloads: Default::default(),
+                unsubscribing: Default::default(),
                 sent: Some(sent.clone()),
                 refuse: refuse.clone(),
             },

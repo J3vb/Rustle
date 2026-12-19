@@ -273,6 +273,9 @@ impl MailState {
             }
             Event::RulesRan { acted, error, .. } => self.rules_ran(*acted, error.as_deref()),
             Event::Unsubscribed { message, error } => {
+                if error.is_none() {
+                    self.clear_unsubscribe_error(*message);
+                }
                 let result = unsubscribe::status(error.as_deref());
                 if self.pending_unsubscribe.remove(message)
                     && matches!(&self.body, BodyView::Ready(id, _) if id == message)

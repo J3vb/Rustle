@@ -87,10 +87,17 @@ impl MailView {
             cx.notify();
             return false;
         }
+        let sender = match &cmd {
+            Command::Send { account, .. } | Command::WriteInviteAnswer { account, .. } => Some(*account),
+            _ => None,
+        };
         if !self.engine.offer(cmd) {
             self.state.status = Status::Error(SEND_REFUSED.into());
             cx.notify();
             return false;
+        }
+        if self.reader {
+            self.reader_send = sender.map(|account| (account, reader::Submission::Direct));
         }
         set_sending(true, cx);
         true
@@ -132,6 +139,11 @@ impl MailView {
                     return;
                 }
                 if self.offer_with_undo_delay((**cmd).clone()) {
+                    if self.reader
+                        && let Command::Send { account, draft, .. } = &**cmd
+                    {
+                        self.reader_send = Some((*account, reader::Submission::Reply(draft.send_at)));
+                    }
                     cx.set_global(SendingNow { pending: true, editor: Some(from.downgrade()) });
                 } else {
                     from.update(cx, |c, cx| c.set_error(SEND_REFUSED.into(), cx));

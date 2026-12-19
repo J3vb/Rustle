@@ -115,6 +115,12 @@ fn copy_tooltip(text: &str, buf: &mut [u16]) {
     }
 }
 
+/// Windows can stop drawing a minimized window before its last move is reported.
+#[cfg(windows)]
+pub fn is_minimized(window: RawWindowHandle) -> bool {
+    windows_impl::is_minimized(window)
+}
+
 /// Show a window that [`hide_window`] hid (and make it the active one). The show is
 /// posted, not done at once. True when the window was hidden and not minimized: then
 /// it is shown, and draws again, only after this.
@@ -429,6 +435,13 @@ mod windows_impl {
                 LRESULT(0)
             }
         }
+    }
+
+    pub fn is_minimized(window: RawWindowHandle) -> bool {
+        let RawWindowHandle::Win32(handle) = window else { return false };
+        let hwnd = HWND(handle.hwnd.get() as *mut _);
+        // SAFETY: IsIconic only queries the supplied window handle and retains nothing.
+        unsafe { IsIconic(hwnd).as_bool() }
     }
 
     /// Whether the window was visible before, and whether it is minimized; `None` when

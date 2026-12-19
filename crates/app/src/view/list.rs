@@ -43,7 +43,7 @@ impl MailView {
 
     fn visible_unread(&self) -> Option<MessageId> {
         let id = self.state.read_later?;
-        if !self.reader && crate::tray::hidden() {
+        if self.minimized || (!self.reader && crate::tray::hidden()) {
             return None;
         }
         if self.away.away.locking || self.page_is_covered(id) || self.state.selection_len() != 1 {
@@ -53,16 +53,19 @@ impl MailView {
     }
 
     /// Dropping the task cancels it. Returning to the same mail starts a fresh interval.
-    pub(super) fn sync_read_timer(&mut self, cx: &mut Context<Self>) {
-        let next = self.visible_unread();
+    pub(super) fn sync_read_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.visible_unread().filter(|_| !Self::is_minimized(window));
         if self.read_timer.as_ref().map(|(id, _)| *id) == next {
             return;
         }
         self.read_timer = next.map(|id| {
-            let timer = cx.spawn(async move |this, cx| {
+            let timer = cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(READ_DELAY).await;
-                let _ = this.update(cx, |view, cx| {
-                    if view.visible_unread() == Some(id) {
+                let _ = this.update_in(cx, |view, window, cx| {
+                    // A native minimize may have preceded GPUI's move notification.
+                    if Self::is_minimized(window) {
+                        view.set_minimized(true, cx);
+                    } else if view.visible_unread() == Some(id) {
                         let cmds = view.state.mark_read_if_still_open(id);
                         view.send_all(cmds);
                         cx.notify();

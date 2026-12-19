@@ -330,6 +330,9 @@ pub struct MailView {
     /// Rustle draws the title bar and the window buttons itself (Windows).
     own_title_bar: bool,
     undo_send: Option<undo_send::UndoSend>,
+    /// Admission to the Outbox belongs to one window, even when Undo is off.
+    reader_send: Option<(AccountId, reader::Submission)>,
+    reader_rejection: Option<Status>,
     confirm_outbox_delete: Option<rustle_domain::OutboxId>,
     /// Text marked with the mouse in the open message.
     text_sel: Option<(MessageId, TextSelection)>,
@@ -345,6 +348,7 @@ pub struct MailView {
     /// The message the reading pane showed last, to start a new one at its top.
     reading_shown: Option<MessageId>,
     read_timer: Option<(MessageId, gpui::Task<()>)>,
+    minimized: bool,
     /// Decoded pictures of the open message, with their size in pixels.
     pictures: HashMap<String, (Arc<gpui::Image>, (f32, f32))>,
     /// Pictures already checked and found undrawable (SVG, bomb, bad bytes), keyed by bytes Arc.
@@ -588,6 +592,8 @@ impl MailView {
             show_outbox: false,
             own_title_bar: top_bar::OWN_TITLE_BAR,
             undo_send: None,
+            reader_send: None,
+            reader_rejection: None,
             confirm_outbox_delete: None,
             text_sel: None,
             text_dragging: false,
@@ -597,6 +603,7 @@ impl MailView {
             reading_scroll: gpui::ScrollHandle::new(),
             reading_shown: None,
             read_timer: None,
+            minimized: false,
             pictures: HashMap::new(),
             undrawable_pictures: HashMap::new(),
             picture_checks: HashMap::new(),
@@ -695,6 +702,7 @@ impl MailView {
                     let Some(event) = view.current_event(event, cx) else { return };
                     match &event {
                         rustle_engine::Event::ImagesReady { message } => view.engine.images_ready(*message),
+                        rustle_engine::Event::Unsubscribed { message, .. } => view.engine.unsubscribed(*message),
                         rustle_engine::Event::Relocated { .. } => view.a_delete_ended(&[]),
                         rustle_engine::Event::RelocateFailed { messages, .. } => view.a_delete_ended(messages),
                         _ => {}
@@ -822,7 +830,7 @@ impl Render for MailView {
             BodyView::Ready(id, _) | BodyView::Loading(id) | BodyView::Failed(id, _) => Some(*id),
             BodyView::Nothing => None,
         };
-        self.sync_read_timer(cx);
+        self.sync_read_timer(window, cx);
         self.sync_reading(shown, cx);
         if shown != self.reading_shown {
             self.reading_shown = shown;

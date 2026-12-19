@@ -139,7 +139,7 @@ impl MailView {
                 if !self.state.begin_unsubscribe(id) {
                     return;
                 }
-                if !self.engine.offer(Command::Unsubscribe { message: id, url }) {
+                if !self.engine.unsubscribe(id, url) {
                     self.state.apply_event(&rustle_engine::Event::Unsubscribed {
                         message: id,
                         error: Some("could not start the request".into()),
