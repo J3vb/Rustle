@@ -427,13 +427,6 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
                     continue;
                 }
                 let Some(shifted) = rule.shift_start(s, frame) else { continue };
-                let shifted_overridden = match frame {
-                    Frame::Real(_) => skip_utc.is_some_and(|set| set.contains(&shifted.with_timezone(&Utc))),
-                    Frame::Clock => skip_clock.is_some_and(|set| set.contains(&shifted.naive_local())),
-                };
-                if shifted_overridden {
-                    continue;
-                }
                 (shifted, rule.length.unwrap_or(length), rule.all_day.unwrap_or(all_day), rule.ev)
             } else {
                 (s, length, all_day, ev)
@@ -822,6 +815,27 @@ BEGIN:VEVENT\nUID:fut\nRECURRENCE-ID;RANGE=THISANDFUTURE:20261203T090000Z\nSUMMA
                 ("Old".into(), at(2026, 12, 2, 10, 0), at(2026, 12, 2, 11, 0)),
                 ("New".into(), at(2026, 12, 3, 12, 0), at(2026, 12, 3, 13, 30)),
                 ("New".into(), at(2026, 12, 4, 12, 0), at(2026, 12, 4, 13, 30)),
+            ]
+        );
+
+        // Backward RANGE=THISANDFUTURE shift: moving Dec 3 -> Dec 2 must also move Dec 4 -> Dec 3
+        // without dropping Dec 4 just because Dec 3 was the original RECURRENCE-ID.
+        let backward_future = cal(
+            "BEGIN:VEVENT\nUID:bfut\nSUMMARY:Old\nDTSTART:20261201T090000Z\nDTEND:20261201T100000Z\nRRULE:FREQ=DAILY;COUNT=4\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:bfut\nRECURRENCE-ID;RANGE=THISANDFUTURE:20261203T090000Z\nSUMMARY:Earlier\nDTSTART:20261202T090000Z\nDTEND:20261202T100000Z\nEND:VEVENT",
+        );
+        let got: Vec<(String, NaiveDateTime)> =
+            expand(&backward_future, month(2026, 12).0, month(2026, 12).1, &BRUSSELS)
+                .into_iter()
+                .map(|o| (o.summary, o.start))
+                .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("Old".into(), at(2026, 12, 1, 10, 0)),
+                ("Earlier".into(), at(2026, 12, 2, 10, 0)),
+                ("Old".into(), at(2026, 12, 2, 10, 0)),
+                ("Earlier".into(), at(2026, 12, 3, 10, 0)),
             ]
         );
 
