@@ -126,6 +126,7 @@ fn mailto_text_goes_above_the_signature(cx: &mut TestAppContext) {
     let account = store.list_accounts().unwrap()[0].id;
     store.set_signature(account, "Jan").unwrap();
     let (view, _rec, cx) = open_with(cx, store);
+    open_first_with_body(&view, cx, b"Subject: Link\r\n\r\nmailto:anna@example.be?body=Hallo%0D%0AAnna");
     view.update(cx, |v, cx| v.open_link("mailto:anna@example.be?body=Hallo%0D%0AAnna", cx));
     let compose = compose_of(&view, cx).unwrap();
     assert_eq!(compose.read_with(cx, |c, cx| c.fields(cx).3), "Hallo\nAnna\n\n-- \nJan");

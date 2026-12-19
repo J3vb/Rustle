@@ -66,7 +66,7 @@ impl MailView {
             self.office_task = None;
         }
         // Mail in Junk is not read by itself (as with its pictures); the file can still be opened.
-        if self.state.selected().is_some_and(|m| m.id == id && self.state.in_junk(m)) {
+        if self.state.reading_in_junk(id) {
             self.office.clear();
             self.office_task = None;
             return;

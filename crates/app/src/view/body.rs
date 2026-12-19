@@ -260,7 +260,7 @@ impl MailView {
         }
         if self.state.pictures_blocked {
             let sender = self.state.blocked_pictures_sender();
-            let junk = self.state.messages.iter().find(|m| m.id == id).is_some_and(|m| self.state.in_junk(m));
+            let junk = self.state.reading_in_junk(id);
             col = col.child(
                 div()
                     .debug_selector(|| "pictures-bar".into())
@@ -525,8 +525,7 @@ impl MailView {
                 cx.notify();
                 return;
             };
-            tracing::info!("mail link opened in compose");
-            self.start_seeded(ComposeKind::New, Some(seed), cx);
+            self.start_mailto(seed, cx);
         } else if (lower.starts_with("https://") || lower.starts_with("http://"))
             && let Some(open) = self.checked_link(url, cx)
         {

@@ -197,8 +197,7 @@ impl MailView {
             && !self.show_drafts
             && !self.show_outbox
             && !self.show_snoozed
-            && self.state.selection_len() == 1
-            && self.state.selected().is_some_and(|mail| mail.id == id)
+            && self.state.reading().is_some_and(|mail| mail.id == id)
     }
 
     /// Called on every draw: stop when the mail that is read is no longer on screen.
@@ -210,20 +209,25 @@ impl MailView {
         }
     }
 
+    pub(super) fn voice_text(&self) -> Option<String> {
+        let BodyView::Ready(id, body) = &self.state.body else { return None };
+        if !self.voice_can_read(*id) {
+            return None;
+        }
+        let m = self.state.reading()?;
+        let from = m.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default();
+        Some(mail_text(&from, &m.subject, &body.text))
+    }
+
     pub(super) fn toggle_read_aloud(&mut self, cx: &mut Context<Self>) {
-        let BodyView::Ready(id, body) = &self.state.body else { return };
+        let BodyView::Ready(id, _) = &self.state.body else { return };
         let id = *id;
         if READING.with_borrow(|r| r.reads(id)) {
             stop_reading();
             cx.notify();
             return;
         }
-        if !self.voice_can_read(id) {
-            return;
-        }
-        let Some(m) = self.state.selected() else { return };
-        let from = m.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default();
-        let text = mail_text(&from, &m.subject, &body.text);
+        let Some(text) = self.voice_text() else { return };
         match READING.with_borrow_mut(|r| r.start(cx.entity_id(), id, &text, Voice::new)) {
             Ok(round) => {
                 tracing::info!(chars = text.len(), "reading a mail aloud");

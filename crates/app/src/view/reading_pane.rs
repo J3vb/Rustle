@@ -19,10 +19,23 @@ impl MailView {
         if self.state.selected().is_some() {
             return self.render_actions("message-actions", cx).into_any_element();
         }
-        // The unread filter removed this row. Its actions are available in a dedicated reader.
-        hint_button("open-filtered-mail", "Open in its own window", "")
-            .debug_selector(|| "open-filtered-mail".into())
-            .on_click(cx.listener(move |this, _, _, cx| this.pop_out(id, cx)))
+        // The voice follows the visible body. Row actions are available in the dedicated reader.
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                hint_button("open-filtered-mail", "Open in its own window", "")
+                    .debug_selector(|| "open-filtered-mail".into())
+                    .on_click(cx.listener(move |this, _, _, cx| this.pop_out(id, cx))),
+            )
+            .when_some(self.read_aloud_button(), |row, button| {
+                row.child(
+                    hint_button(button.name, button.label, "Ctrl Shift U")
+                        .debug_selector(move || button.name.into())
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_read_aloud(cx))),
+                )
+            })
             .into_any_element()
     }
 

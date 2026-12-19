@@ -121,13 +121,22 @@ impl MailView {
         self.open_editor(kind, initial, from, cx);
     }
 
-    pub(super) fn start_seeded(
-        &mut self,
-        kind: ComposeKind,
-        initial: Option<crate::compose_logic::Seed>,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_editor(kind, initial, None, cx);
+    /// A link belongs to the message on screen, even in All inboxes with its row filtered out.
+    /// Check the stored location on click so a stale link cannot fall back to another account.
+    fn mailto_account(&self) -> Option<AccountId> {
+        let BodyView::Ready(id, _) = &self.state.body else { return None };
+        let mail = self.state.reading().filter(|m| m.id == *id)?;
+        let at = self.state.store().message_location(*id).ok()?;
+        (at.folder == mail.folder_id && at.uid == mail.uid).then_some(at.account)
+    }
+
+    pub(super) fn start_mailto(&mut self, seed: crate::compose_logic::Seed, cx: &mut Context<Self>) {
+        let Some(account) = self.mailto_account() else {
+            self.state.status = Status::Error("Could not find the account of this message.".into());
+            cx.notify();
+            return;
+        };
+        self.open_editor(ComposeKind::New, Some(seed), Some(account), cx);
     }
 
     fn open_editor(

@@ -23,6 +23,9 @@ pub(super) struct AutoRead {
 impl MailState {
     /// What the reading pane displays. Row actions always use the selection instead.
     pub fn reading(&self) -> Option<&MessageSummary> {
+        if !self.marked.is_empty() {
+            return None;
+        }
         self.selected().or_else(|| {
             let mail = &self.auto_read.as_ref()?.mail;
             matches!(&self.body, BodyView::Ready(id, _) if *id == mail.id).then_some(mail)
@@ -65,9 +68,10 @@ impl MailState {
     /// Returns the commands to send to the engine.
     pub fn open_selected(&mut self) -> Vec<Command> {
         let Some(ix) = self.selected_message.filter(|_| self.marked.is_empty()) else {
-            // Nothing or several rows selected: there is no single message to show.
-            self.clear_body();
-            self.read_later = None;
+            // Row shortcuts can get here with no selection after the unread filter drops the row.
+            if !self.keep_reading() {
+                self.clear_body();
+            }
             return Vec::new();
         };
         let (id, seen) = {
@@ -198,7 +202,7 @@ impl MailState {
     /// can be offered: pictures are waiting and the mail is not in Junk.
     pub fn blocked_pictures_sender(&self) -> Option<String> {
         let BodyView::Ready(id, _) = &self.body else { return None };
-        let m = self.messages.iter().find(|m| m.id == *id)?;
+        let m = self.reading().filter(|m| m.id == *id)?;
         if !self.pictures_blocked || self.in_junk(m) {
             return None;
         }
@@ -255,8 +259,14 @@ impl MailState {
         self.load_pictures(false)
     }
 
+    /// Apply Junk restrictions to the body on screen, even after its row disappears.
+    /// If its header or folder is missing, skip automatic previews.
+    pub(crate) fn reading_in_junk(&self, id: MessageId) -> bool {
+        self.reading().filter(|m| m.id == id).is_none_or(|m| self.in_junk(m))
+    }
+
     pub(crate) fn in_junk(&self, m: &MessageSummary) -> bool {
-        self.folder(m.folder_id).is_some_and(|f| f.role == Some(FolderRole::Junk))
+        self.folder(m.folder_id).is_none_or(|f| f.role == Some(FolderRole::Junk))
     }
 
     /// The header-only guess can be wrong; once the mail is downloaded we know for sure.

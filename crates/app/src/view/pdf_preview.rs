@@ -54,7 +54,7 @@ impl MailView {
             return;
         };
         let id = *id;
-        if self.state.messages.iter().find(|m| m.id == id).is_some_and(|m| self.state.in_junk(m)) {
+        if self.state.reading_in_junk(id) {
             self.pdfs.clear();
             self.pdf_big = None;
             return;

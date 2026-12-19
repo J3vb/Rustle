@@ -205,19 +205,13 @@ fn hiding_to_the_tray_interrupts_reading_even_before_the_next_frame(cx: &mut Tes
     view.read_with(cx, |v, _| assert!(v.state.messages[1].flags.seen));
 }
 
-#[gpui::test]
-fn the_unread_filter_drops_the_row_but_keeps_the_mail_on_screen(cx: &mut TestAppContext) {
-    let (view, rec, cx) = open_with(cx, store_with_mail());
-    view.update(cx, |v, cx| {
-        v.set_quick_filter(rustle_storage::QuickFilter { unread: true, ..Default::default() }, cx);
-    });
-    cx.run_until_parked();
-    let message = open_first_with_body(&view, cx, b"Subject: Test\r\n\r\nKeep this text");
+fn acknowledge_read(view: &Entity<MailView>, rec: &crate::link::Recorder, cx: &mut VisualTestContext) {
+    let message = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
     cx.executor().advance_clock(READ_DELAY);
     cx.run_until_parked();
     let flags = Flags { seen: true, ..Default::default() };
     view.read_with(cx, |v, _| {
-        assert!(v.state.messages[0].flags.seen);
+        assert!(v.state.selected().unwrap().flags.seen);
         v.state.store().set_message_flags(message, flags).unwrap();
     });
     rec.events.try_send(Event::FlagsUpdated { message, flags }).unwrap();
@@ -230,9 +224,134 @@ fn the_unread_filter_drops_the_row_but_keeps_the_mail_on_screen(cx: &mut TestApp
         assert!(v.state.selection().is_empty());
         assert_eq!(v.state.reading().unwrap().id, message);
     });
+}
+
+#[gpui::test]
+fn the_unread_filter_drops_the_row_but_keeps_the_mail_on_screen(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.set_quick_filter(rustle_storage::QuickFilter { unread: true, ..Default::default() }, cx);
+    });
+    cx.run_until_parked();
+    let message = open_first_with_body(&view, cx, b"Subject: Test\r\n\r\nKeep this text");
+    acknowledge_read(&view, &rec, cx);
     click(cx, "open-filtered-mail");
     let windows = own_windows(&view, cx);
     assert_eq!(windows[0].0, message);
     click(cx, "message-0");
     view.read_with(cx, |v, _| assert_eq!(v.state.reading().unwrap().id, v.state.messages[0].id));
+}
+
+#[gpui::test]
+fn read_aloud_follows_the_open_mail_after_the_unread_row_disappears(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    click(cx, "quick-unread");
+    let message = open_first_with_body(&view, cx, b"Subject: Test\r\n\r\nKeep reading this text");
+    let text = view.read_with(cx, |v, _| v.voice_text().unwrap());
+    assert!(text.contains("Keep reading this text"));
+    acknowledge_read(&view, &rec, cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.voice_can_read(message));
+        assert_eq!(v.voice_text().unwrap(), text);
+        assert!(!v.voice_can_read(v.state.messages[0].id));
+    });
+    assert_eq!(cx.debug_bounds("read-aloud").is_some(), rustle_winshell::speech::AVAILABLE);
+    click(cx, "message-0");
+    assert!(!view.read_with(cx, |v, _| v.voice_can_read(message)));
+}
+
+#[gpui::test]
+fn row_shortcuts_leave_filtered_mail_and_its_neighbours_alone(cx: &mut TestAppContext) {
+    let (store, ..) = store_with_archive_and_junk();
+    let (view, rec, cx) = open_with(cx, store);
+    click(cx, "quick-unread");
+    let message = open_first_with_body(&view, cx, b"Subject: Test\r\n\r\nStay open");
+    acknowledge_read(&view, &rec, cx);
+    let next = view.read_with(cx, |v, _| v.state.messages[0].id);
+    for key in ["delete", "a"] {
+        cx.simulate_keystrokes(key);
+        undo_time_passes(cx);
+        assert!(moves_and_deletes(&rec).is_empty());
+        assert!(cx.debug_bounds("body").is_some());
+        view.read_with(cx, |v, _| {
+            assert!(v.state.selection().is_empty());
+            assert!(v.state.delete_question().is_none());
+            assert_eq!(v.state.reading().unwrap().id, message);
+            assert_eq!(v.state.messages[0].id, next);
+        });
+    }
+}
+
+#[gpui::test]
+fn junk_stays_blocked_after_the_unread_row_disappears(cx: &mut TestAppContext) {
+    let (store, _, _, junk) = store_with_archive_and_junk();
+    let mut mail = store_headers(3).pop().unwrap();
+    mail.flags.seen = false;
+    mail.from = Some(Address { name: None, email: "sender@example.be".into() });
+    store.upsert_messages(junk, &[mail]).unwrap();
+    let (view, rec, cx) = open_with(cx, store);
+    view.update(cx, |v, cx| {
+        v.state.select_folder(junk);
+        v.state.ask_before_web_pictures = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "quick-unread");
+    let raw = b"Subject: Files\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+        --b\r\nContent-Type: text/html\r\n\r\n<p>Hello</p><img src=\"https://img.example.be/banner.png\">\r\n\
+        --b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=test.pdf\r\n\r\n%PDF-1.4\r\n\
+        --b\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=test.docx\r\n\r\n\
+        document\r\n--b--\r\n";
+    let message = open_first_with_body(&view, cx, raw);
+    acknowledge_read(&view, &rec, cx);
+    assert!(cx.debug_bounds("attachment-0").is_some());
+    assert!(cx.debug_bounds("attachment-1").is_some());
+    assert!(cx.debug_bounds("pictures-bar").is_some());
+    assert!(cx.debug_bounds("always-show-pictures").is_none());
+    assert!(fetches(&rec).is_empty());
+    view.read_with(cx, |v, _| {
+        assert!(v.state.reading_in_junk(message));
+        assert!(v.pdfs.is_empty());
+        assert!(v.office.is_empty());
+    });
+}
+
+#[gpui::test]
+fn mailto_keeps_the_work_account_after_the_unread_row_disappears(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let work = store.insert_account(&preset(Provider::Custom, "work@example.com", "Work")).unwrap();
+    let inbox = store.upsert_folder(work, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    let mut mail = store_headers(1).pop().unwrap();
+    mail.flags.seen = false;
+    mail.date = 1_798_000_000;
+    store.upsert_messages(inbox, &[mail]).unwrap();
+    let (view, rec, cx) = open_with(cx, store);
+    click(cx, "all-inboxes");
+    click(cx, "quick-unread");
+    open_first_with_body(&view, cx, b"Subject: Work\r\n\r\nmailto:help@example.org");
+    view.read_with(cx, |v, _| {
+        assert_ne!(v.state.accounts[0].account.id, work);
+        assert_eq!(v.state.selected().unwrap().folder_id, inbox);
+    });
+    acknowledge_read(&view, &rec, cx);
+    view.update(cx, |v, cx| v.open_link("mailto:help@example.org?subject=Work", cx));
+    let compose = compose_of(&view, cx).unwrap();
+    compose.read_with(cx, |c, cx| {
+        assert_eq!(c.sender().unwrap().account, work);
+        assert_eq!(c.to_text(cx), "help@example.org");
+        assert_eq!(c.typed(cx).subject, "Work");
+    });
+}
+
+#[gpui::test]
+fn a_link_in_a_removed_message_cannot_pick_another_sender(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    click(cx, "quick-unread");
+    let message = open_first_with_body(&view, cx, b"Subject: Work\r\n\r\nmailto:help@example.org");
+    acknowledge_read(&view, &rec, cx);
+    let at = store.message_location(message).unwrap();
+    store.delete_uids(at.folder, &[at.uid]).unwrap();
+    view.update(cx, |v, cx| v.open_link("mailto:help@example.org", cx));
+    assert!(compose_of(&view, cx).is_none());
 }
