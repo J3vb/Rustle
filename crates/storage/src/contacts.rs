@@ -449,7 +449,7 @@ impl Store {
               ORDER BY score DESC, email LIMIT ?2",
         )?;
         let rows = stmt
-            .query_map(params![like, MAX_SUGGESTIONS], |r| {
+            .query_map(params![like, MAX_SUGGESTIONS as i64], |r| {
                 let book: Option<String> = r.get(0)?;
                 let any: Option<String> = r.get(1)?;
                 Ok(Address {
