@@ -171,11 +171,9 @@ impl MailView {
                     body: parts.body,
                     ..Default::default()
                 };
-                if !self.may_send_now(cx) {
-                    return;
+                if self.offer_direct_send(Command::Send { account, draft, source: None }, cx) {
+                    self.state.status = Status::Ok("Unsubscribe mail is in the outbox.".into());
                 }
-                self.send_all(vec![Command::Send { account, draft, source: None }]);
-                self.state.status = Status::Ok("Unsubscribe mail is in the outbox.".into());
             }
             Way::Web { url, .. } => self.open_link(&url, cx),
         }

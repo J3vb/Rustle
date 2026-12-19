@@ -7,6 +7,8 @@ use gpui::{
 
 use super::*;
 
+const SEND_REFUSED: &str = "The mail engine did not accept the message. Please try again.";
+
 /// When a message was handed to the engine and its answer has not come yet, in any window.
 /// The answer does not say which message it is about, so one goes at a time.
 struct SendingNow {
@@ -78,11 +80,15 @@ impl MailView {
                 .any(|c| Some(c) != except && c.read(cx).busy)
     }
 
-    /// For a Send that does not come from a compose screen (an invitation answer, an
-    /// unsubscribe mail): false, with a word to the user, while another one waits.
-    pub(super) fn may_send_now(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Send an invitation answer or unsubscribe mail. Only an accepted command will get a reply.
+    pub(super) fn offer_direct_send(&mut self, cmd: Command, cx: &mut Context<Self>) -> bool {
         if self.a_send_is_waiting(None, cx) {
             self.state.status = Status::Error("Another message is being sent. Try again in a moment.".into());
+            cx.notify();
+            return false;
+        }
+        if !self.engine.offer(cmd) {
+            self.state.status = Status::Error(SEND_REFUSED.into());
             cx.notify();
             return false;
         }
@@ -125,9 +131,11 @@ impl MailView {
                     from.update(cx, |c, cx| c.set_error(why, cx));
                     return;
                 }
-                cx.set_global(SendingNow { pending: true, editor: Some(from.downgrade()) });
-                let cmd = self.with_undo_delay((**cmd).clone());
-                self.engine.send(cmd)
+                if self.offer_with_undo_delay((**cmd).clone()) {
+                    cx.set_global(SendingNow { pending: true, editor: Some(from.downgrade()) });
+                } else {
+                    from.update(cx, |c, cx| c.set_error(SEND_REFUSED.into(), cx));
+                }
             }
             ComposeEvent::Close { kept } => {
                 if *kept {

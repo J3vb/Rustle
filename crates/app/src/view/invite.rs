@@ -214,16 +214,16 @@ impl MailView {
         let name = alias.as_ref().and_then(|a| a.name.as_deref()).unwrap_or(&config.display_name);
         let Some(mut draft) = answer_draft(invite, email, name, answer, id, chrono::Utc::now()) else { return };
         draft.from = alias;
-        if !self.may_send_now(cx) {
-            return;
-        }
-        tracing::info!(account = account.id.0, answer = answer.as_str(), "queueing invitation answer");
-        self.engine.send(Command::WriteInviteAnswer {
+        let cmd = Command::WriteInviteAnswer {
             account: account.id,
             invite: invite.ics.clone(),
             answer,
             draft: Box::new(draft),
-        });
+        };
+        if !self.offer_direct_send(cmd, cx) {
+            return;
+        }
+        tracing::info!(account = account.id.0, answer = answer.as_str(), "queueing invitation answer");
         self.invite_confirm.submitting = Some(account.id);
         self.state.status = Status::Ok(ADDING_ANSWER.into());
         self.invite_confirm.clear();

@@ -202,3 +202,23 @@ fn a_rejected_unsubscribe_request_can_be_retried(cx: &mut TestAppContext) {
     click(cx, "unsubscribe-go");
     assert_eq!(unsubscribes(&rec).len(), 1);
 }
+
+#[gpui::test]
+fn refused_unsubscribe_mail_in_a_reader_can_be_retried(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let raw = list_mail("List-Unsubscribe: <mailto:leave@shop.example>\r\n");
+    open_first_with_body(&view, cx, raw.as_bytes());
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    rec.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    click(own, "unsubscribe");
+    click(own, "unsubscribe-go");
+    assert!(unsubscribes(&rec).is_empty());
+    reader.read_with(own, |r, _| assert!(matches!(&r.state.status, Status::Error(s) if s.contains("did not accept"))));
+    rec.refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+    click(own, "unsubscribe");
+    click(own, "unsubscribe-go");
+    assert!(matches!(unsubscribes(&rec).as_slice(), [Command::Send { .. }]));
+    reader.read_with(own, |r, _| assert!(matches!(&r.state.status, Status::Ok(s) if s.contains("outbox"))));
+}

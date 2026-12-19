@@ -285,3 +285,62 @@ fn a_reader_finishes_adding_its_own_invitation_answer(cx: &mut TestAppContext) {
     cx.run_until_parked();
     reader.read_with(own, |r, _| assert_eq!(r.state.status, Status::Ok("Your answer was queued.".into())));
 }
+
+#[gpui::test]
+fn refused_reader_reply_keeps_the_editor_and_the_earlier_undo_timer(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cache_for_reading(&view, cx, 0);
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    reader.update(own, |r, _| r.settings.undo_send_seconds = 10);
+    own.simulate_keystrokes("ctrl-r");
+    own.simulate_input("First reply");
+    own.simulate_keystrokes("ctrl-enter");
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    rec.events.try_send(Event::SendQueued { account, id: rustle_domain::OutboxId(1) }).unwrap();
+    cx.run_until_parked();
+    assert!(own.debug_bounds("undo-send").is_some());
+
+    own.simulate_keystrokes("ctrl-r");
+    own.simulate_input("Second reply");
+    rec.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    own.simulate_keystrokes("ctrl-enter");
+    compose_of(reader, own).unwrap().read_with(own, |c, cx| {
+        assert!(!c.busy);
+        assert!(c.error.as_deref().is_some_and(|e| e.contains("did not accept")));
+        assert!(c.typed(cx).body.starts_with("Second reply"));
+    });
+    cx.update(|_, cx| assert!(!super::super::compose_window::sending_now(cx)));
+    assert!(reader.read_with(own, |r, _| r.undo_send_showing()));
+    cx.executor().advance_clock(Duration::from_secs(11));
+    cx.run_until_parked();
+    assert!(reader.read_with(own, |r, _| r.undo_send.is_none()));
+
+    rec.take();
+    rec.refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+    own.simulate_keystrokes("ctrl-enter");
+    let commands = rec.take();
+    let [Command::Send { draft, .. }] = commands.as_slice() else { panic!("no retry") };
+    assert!(draft.body.starts_with("Second reply"));
+}
+
+#[gpui::test]
+fn refused_reader_invitation_answer_can_be_retried(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_invites());
+    open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    rec.take();
+    rec.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    click(own, "invite-accept");
+    reader.read_with(own, |r, _| assert!(matches!(&r.state.status, Status::Error(s) if s.contains("did not accept"))));
+    rec.refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+    click(own, "invite-accept");
+    assert!(matches!(rec.take().as_slice(), [Command::WriteInviteAnswer { .. }]));
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    rec.events.try_send(Event::SendQueued { account, id: rustle_domain::OutboxId(1) }).unwrap();
+    cx.run_until_parked();
+    reader.read_with(own, |r, _| assert_eq!(r.state.status, Status::Ok("Your answer was queued.".into())));
+}

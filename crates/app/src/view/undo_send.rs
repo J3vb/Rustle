@@ -29,8 +29,9 @@ impl UndoSend {
 impl MailView {
     /// A message from the compose screen: unless it was sent for later, it waits the
     /// seconds of the "Undo send" setting before it goes out.
-    pub(super) fn with_undo_delay(&mut self, mut cmd: Command) -> Command {
+    pub(super) fn offer_with_undo_delay(&mut self, mut cmd: Command) -> bool {
         let seconds = self.settings.undo_send_seconds;
+        let mut pending = None;
         if let Command::Send { account, draft, .. } = &mut cmd
             && draft.send_at.is_none()
             && seconds > 0
@@ -38,9 +39,16 @@ impl MailView {
             let until = chrono::Utc::now().timestamp_millis() + i64::from(seconds) * 1000;
             draft.send_at = Some(until);
             let name = if draft.subject.trim().is_empty() { draft.to.join(", ") } else { draft.subject.clone() };
-            self.undo_send.get_or_insert_default().pending = Some((*account, until, name));
+            pending = Some((*account, until, name));
         }
-        cmd
+        // A refusal has no queue acknowledgement. Leave earlier Undo buttons and their timers alone.
+        if !self.engine.offer(cmd) {
+            return false;
+        }
+        if pending.is_some() {
+            self.undo_send.get_or_insert_default().pending = pending;
+        }
+        true
     }
 
     fn expire_undo(&mut self, id: OutboxId, cx: &mut Context<Self>) {
