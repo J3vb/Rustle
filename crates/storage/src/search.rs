@@ -305,6 +305,31 @@ mod tests {
     }
 
     #[test]
+    fn show_mail_compares_unicode_addresses_in_both_headers() {
+        use rustle_domain::{Address, FolderRole, MessageHeaders};
+
+        let store = crate::Store::open_in_memory().unwrap();
+        let acc = store.insert_account(&crate::tests::sample_config("me@example.org")).unwrap();
+        let inbox = store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let mail = MessageHeaders {
+            uid: 1,
+            subject: "From info@example.org".into(),
+            from: Some(Address { name: None, email: "info@MÜLLER.de".into() }),
+            to: vec![Address { name: None, email: "info@ÉCOLE.fr".into() }],
+            date: 1,
+            flags: Default::default(),
+            size: 10,
+            message_id_header: None,
+            has_attachments: false,
+            references: Vec::new(),
+        };
+        store.upsert_messages(inbox, &[mail]).unwrap();
+        assert_eq!(store.search("with:info@müller.de", 2).unwrap().len(), 1);
+        assert_eq!(store.search("with:info@École.fr", 2).unwrap().len(), 1);
+        assert!(store.search("with:info@example.org", 2).unwrap().is_empty());
+    }
+
+    #[test]
     fn filters_are_taken_out_of_the_words() {
         let q = SearchQuery::parse("factuur has:attachment IS:Unread is:starred").unwrap();
         assert_eq!(q.words.as_deref(), Some(r#""factuur"*"#));

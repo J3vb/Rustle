@@ -663,8 +663,8 @@ impl Store {
         }
         for address in q.correspondents {
             conds.push(
-                "(lower(m.from_email) = ? OR EXISTS (
-                    SELECT 1 FROM json_each(m.to_json) j WHERE lower(j.value ->> 'email') = ?
+                "(rustle_lower(m.from_email) = ? OR EXISTS (
+                    SELECT 1 FROM json_each(m.to_json) j WHERE rustle_lower(j.value ->> 'email') = ?
                 ))",
             );
             args.extend([address.clone().into(), address.into()]);

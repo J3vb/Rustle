@@ -58,23 +58,22 @@ pub fn parse_emails(text: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Accept delimiters inside a single quoted name without swallowing
-/// another recipient before or after it.
+/// A display name can contain quoted words. Delimiters outside quotes
+/// must never swallow a second recipient.
 fn member_name(raw: &str) -> Option<String> {
     let raw = raw.trim();
-    if let Some(quoted) = raw.strip_prefix('"') {
-        let mut chars = quoted.strip_suffix('"')?.chars();
-        let mut name = String::new();
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => return None,
-                '\\' => name.push(chars.next()?),
-                _ => name.push(c),
-            }
+    let mut quoted = false;
+    let mut chars = raw.chars();
+    let mut name = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '\\' if quoted => name.push(chars.next()?),
+            '<' | '>' | '@' | ';' if !quoted => return None,
+            _ => name.push(c),
         }
-        return Some(name.trim().to_string());
     }
-    (!raw.contains(['<', '>', '@', ';', '"'])).then(|| raw.to_string())
+    (!quoted).then(|| name.trim().to_string())
 }
 
 /// A member typed as `Name <address>` or only an address.
@@ -824,6 +823,15 @@ mod tests {
         assert_eq!(parse_member(r#""Shop @ Work" <a@example.org>, "Bob" <b@example.org>"#), None);
         assert_eq!(parse_member(r#""Shop @ Work" a@example.org; "Bob" <b@example.org>"#), None);
         assert_eq!(parse_member(r#""Unclosed @ name <b@example.org>"#), None);
+    }
+
+    #[test]
+    fn one_group_member_can_have_a_quoted_nickname() {
+        let member = parse_member(r#"Jan "JJ" Janssens <jan@example.org>"#);
+        assert_eq!(member, Some(("Jan JJ Janssens".into(), "jan@example.org".into())));
+        assert!(parse_member(r#"Jan "JJ Janssens <jan@example.org>"#).is_none());
+        assert!(parse_member(r#"Jan "JJ" a@example.org, Bob <b@example.org>"#).is_none());
+        assert!(parse_member(r#"Jan "JJ" <a@example.org>; Bob <b@example.org>"#).is_none());
     }
 
     #[test]

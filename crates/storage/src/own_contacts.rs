@@ -70,6 +70,25 @@ fn update_memberships(tx: &rusqlite::Transaction<'_>, id: i64, name: &str, kept:
         if added.is_empty() {
             tx.execute("DELETE FROM contact_group_members WHERE contact_id = ?1 AND email = ?2", params![id, email])?;
         } else if removed.len() == 1 && added.len() == 1 {
+            // A linked contact can catch up with an address already typed into the same group.
+            // Keep one following entry. Never take over another card or decide a legacy link.
+            let conflict: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM contact_group_members
+                 WHERE email = ?3 AND (contact_id IS NOT NULL OR needs_review != 0)
+                   AND group_id IN (SELECT group_id FROM contact_group_members WHERE contact_id = ?1 AND email = ?2))",
+                params![id, email, added[0]],
+                |r| r.get(0),
+            )?;
+            if conflict {
+                return Err(crate::StoreError::InvalidInput(
+                    "The new address already belongs to a group member. Check its link in Groups first.",
+                ));
+            }
+            tx.execute(
+                "DELETE FROM contact_group_members WHERE email = ?3 AND contact_id IS NULL AND needs_review = 0
+                 AND group_id IN (SELECT group_id FROM contact_group_members WHERE contact_id = ?1 AND email = ?2)",
+                params![id, email, added[0]],
+            )?;
             tx.execute(
                 "UPDATE contact_group_members SET email = ?3 WHERE contact_id = ?1 AND email = ?2",
                 params![id, email, added[0]],
@@ -429,6 +448,40 @@ mod tests {
         assert_eq!(s.groups().unwrap()[0].members[0].1, "new@example.org");
         s.delete_own_contact(card).unwrap();
         assert!(s.groups().unwrap()[0].members.is_empty());
+    }
+
+    #[test]
+    fn updating_a_grouped_address_merges_only_a_duplicate_in_the_same_group() {
+        let s = Store::open_in_memory().unwrap();
+        let card = s.save_own_contact(None, "Ann", &["old@example.org".into()], 1).unwrap();
+        let friends = s.add_group("Friends").unwrap().unwrap();
+        let work = s.add_group("Work").unwrap().unwrap();
+        assert!(s.add_contact_to_group(friends, card, "old@example.org").unwrap());
+        for group in [friends, work] {
+            assert!(s.add_to_group(group, "Fixed", "new@example.org").unwrap());
+        }
+        s.save_own_contact(Some(card), "Ann", &["new@example.org".into()], 2).unwrap();
+        let groups = s.groups().unwrap();
+        assert_eq!(groups[0].members, [("Ann".to_string(), "new@example.org".to_string())]);
+        s.save_own_contact(Some(card), "Ann", &["last@example.org".into()], 3).unwrap();
+        let groups = s.groups().unwrap();
+        assert_eq!(groups[0].members[0].1, "last@example.org");
+        assert_eq!(groups[1].members, [("Fixed".to_string(), "new@example.org".to_string())]);
+    }
+
+    #[test]
+    fn changing_an_address_cannot_take_over_another_linked_card() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.save_own_contact(None, "Ann", &["a@example.org".into()], 1).unwrap();
+        let b = s.save_own_contact(None, "Bob", &["b@example.org".into()], 2).unwrap();
+        let group = s.add_group("Friends").unwrap().unwrap();
+        assert!(s.add_contact_to_group(group, a, "a@example.org").unwrap());
+        assert!(s.add_contact_to_group(group, b, "b@example.org").unwrap());
+        let before = s.groups().unwrap();
+        let err = s.save_own_contact(Some(a), "Ann", &["b@example.org".into()], 3).unwrap_err();
+        assert!(matches!(err, crate::StoreError::InvalidInput(_)));
+        assert_eq!(s.groups().unwrap(), before);
+        assert_eq!(s.own_contact(a).unwrap().unwrap().1, ["a@example.org"]);
     }
 
     #[test]
