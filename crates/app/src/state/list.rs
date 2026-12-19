@@ -133,7 +133,9 @@ impl MailState {
             self.marked.retain(|id| present.contains(id));
             self.settle_marks();
         }
-        if self.selected_message.is_none() && !self.keep_reading() {
+        if self.selected_message.is_some() {
+            self.remember_pending_read();
+        } else if !self.keep_reading() {
             self.clear_body();
         }
     }

@@ -141,6 +141,12 @@ mod tests {
         assert!(page.html.contains(png));
         let print = crate::original::print_page("Ticket", &[], Some(&page.html), &opened.body.text);
         assert!(print.contains(png));
+
+        let restored = raw.replace("<img ", "<img style='display:none;display:block' ");
+        let opened = open_mail(restored.as_bytes(), 0);
+        let page = opened.original.unwrap();
+        let print = crate::original::print_page("Ticket", &[], Some(&page.html), &opened.body.text);
+        assert!(print.contains(png));
     }
 
     #[test]
@@ -149,6 +155,7 @@ mod tests {
             "<img src='data:image/svg+xml;base64,AAAA'>",
             "<img src='data:image/png;base64,'>",
             "<img width=1 src='data:image/png;base64,AAAA'>",
+            "<img style='display:none!important;display:block' src='data:image/png;base64,AAAA'>",
             "<div hidden><img src='data:image/png;base64,AAAA'></div>",
             "<style>.x{display:none}</style><img class=x src='data:image/png;base64,AAAA'>",
         ] {

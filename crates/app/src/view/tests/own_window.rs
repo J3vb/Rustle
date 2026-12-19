@@ -445,6 +445,16 @@ fn reader_marks_first(cx: &mut TestAppContext, search: bool) {
     view.read_with(cx, |v, _| assert!(!v.state.selected().unwrap().flags.seen));
     assert!(matches!(rec.take().as_slice(), [Command::SetFlags { message: id, .. }] if *id == message));
     store.set_message_flags(message, flags).unwrap();
+    // The local store changes before the server answers the flag request.
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    rec.events.try_send(Event::FoldersRefreshed { account }).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.state.selection().is_empty());
+        assert_eq!(v.state.read_later, None);
+        assert_eq!(v.state.reading().map(|m| (m.id, m.flags.seen)), Some((message, true)));
+        assert!(matches!(&v.state.body, BodyView::Ready(id, b) if *id == message && b.text.contains("Hello")));
+    });
     rec.events.try_send(Event::FlagsUpdated { message, flags }).unwrap();
     cx.run_until_parked();
     cx.executor().advance_clock(READ_DELAY);

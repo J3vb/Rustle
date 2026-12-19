@@ -221,6 +221,12 @@ impl MailState {
 
     /// Update the list and the folder's unread count right away, before the server answers.
     pub(super) fn set_seen_locally(&mut self, id: MessageId, seen: bool) {
+        // An explicit read or unread replaces the pending timer. Only an automatic
+        // read reinstates the header after setting the local flag.
+        if self.selected().is_some_and(|m| m.id == id) {
+            self.auto_read = None;
+            self.read_later = None;
+        }
         let Some(m) = self.loaded_mut().find(|m| m.id == id) else { return };
         if m.flags.seen == seen {
             return;

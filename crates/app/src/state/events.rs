@@ -164,16 +164,11 @@ impl MailState {
                 }
             }
             Event::FlagsUpdated { message, flags } => {
-                let read_elsewhere = flags.seen
-                    && self.read_later == Some(*message)
-                    && self.left_unread != Some(*message)
-                    && self.selected().is_some_and(|m| m.id == *message && !m.flags.seen);
                 if let Some(m) = self.loaded_mut().find(|m| m.id == *message) {
                     m.flags = *flags;
                 }
-                if read_elsewhere {
+                if flags.seen && self.read_later == Some(*message) {
                     self.read_later = None;
-                    self.remember_auto_read();
                 }
                 self.refresh_counts();
                 if self.search.is_some()

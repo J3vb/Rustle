@@ -439,7 +439,11 @@ mod tests {
             .resume_draft(local, |raw| {
                 assert_eq!(raw, b"complete");
                 vec![
-                    OutgoingAttachment { filename: "original.pdf".into(), mime: "application/pdf".into(), data: vec![1] },
+                    OutgoingAttachment {
+                        filename: "original.pdf".into(),
+                        mime: "application/pdf".into(),
+                        data: vec![1],
+                    },
                     OutgoingAttachment { filename: "gone.pdf".into(), mime: "application/pdf".into(), data: vec![2] },
                 ]
             })
@@ -450,6 +454,49 @@ mod tests {
         assert_eq!(parts[0].data, [1]);
         assert_eq!(parts[1].data, [2]);
         assert!(opened.content.files.is_empty());
+    }
+
+    #[test]
+    fn only_a_complete_replacement_supersedes_the_local_forward_backup() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store.insert_account(&sample_config("me@example.org")).unwrap();
+        let token = "offline1";
+        let content = DraftContent {
+            attachments_from: Some(rustle_domain::MessageId(42)),
+            attachment_names: vec!["original.pdf".into()],
+            server_account: Some(account),
+            server_token: Some(token.into()),
+            ..Default::default()
+        };
+        let local = store.save_draft(None, account, &content).unwrap();
+        store.queue_server_draft(account, token, Some(b"old")).unwrap().unwrap();
+        store.save_draft_with_revision(Some(local), account, &content, Some("next")).unwrap();
+        let retained = || {
+            let sql = "SELECT EXISTS(SELECT 1 FROM draft_forward_copies WHERE draft_id = ?1)";
+            store.conn().query_row(sql, [local.0], |row| row.get::<_, bool>(0)).unwrap()
+        };
+        assert!(retained());
+        let next = OutgoingDraft {
+            attachments_from: content.attachments_from,
+            upload_revision: Some("next".into()),
+            ..Default::default()
+        };
+        let id = store.queue_server_forward(account, token, next, &[]).unwrap().unwrap();
+        assert!(retained());
+        store.finish_server_forward(account, id, b"new").unwrap();
+        assert!(!retained());
+        let opened = store
+            .resume_draft(local, |raw| {
+                assert_eq!(raw, b"new");
+                vec![OutgoingAttachment {
+                    filename: "original.pdf".into(),
+                    mime: "application/pdf".into(),
+                    data: vec![3],
+                }]
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.draft_attachments(&opened.content.saved_attachments).unwrap()[0].data, [3]);
     }
 
     #[test]

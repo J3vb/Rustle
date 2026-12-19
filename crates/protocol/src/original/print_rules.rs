@@ -10,7 +10,8 @@ const LAST_CHILD: &str = ":last-child";
 
 // display:none, visibility, opacity, max-height, overflow-y, min-height, height, display with a sized box.
 // Each declaration records !important and the condition tested in visibility().
-const PROPERTIES: usize = 8;
+// Also track zero percentages and whether the parent supplies a definite height.
+const PROPERTIES: usize = 12;
 type Declarations = [Option<(bool, bool)>; PROPERTIES];
 type Specificity = (usize, usize, usize);
 type Priority = (bool, bool, Specificity, usize);
@@ -18,6 +19,12 @@ type Element = HashSet<String>;
 
 /// Consecutive elements joined by '>'. Each element must match all its names.
 type Chain = Vec<Vec<String>>;
+
+#[derive(Clone, Copy)]
+struct Visibility {
+    visible: bool,
+    definite_height: bool,
+}
 
 struct Rule {
     target: Vec<String>,
@@ -74,8 +81,9 @@ pub(super) fn prune_screen(dom: &RcDom) {
 fn prune_for(dom: &RcDom, medium: &str) {
     let rules = PrintRules::read(dom, medium);
     let mut ancestors = Vec::new();
-    let mut todo = vec![(dom.document.clone(), 0, Element::new(), true)];
-    while let Some((node, depth, keys, visible)) = todo.pop() {
+    let root = Visibility { visible: true, definite_height: false };
+    let mut todo = vec![(dom.document.clone(), 0, Element::new(), root)];
+    while let Some((node, depth, keys, parent)) = todo.pop() {
         ancestors.truncate(depth);
         ancestors.push(keys);
         // Count elements before pruning: hidden siblings count, text and comments do not.
@@ -83,7 +91,7 @@ fn prune_for(dom: &RcDom, medium: &str) {
         let count = children.iter().filter(|child| matches!(child.data, NodeData::Element { .. })).count();
         let mut position = 0;
         children.retain(|child| {
-            let NodeData::Element { name, attrs, .. } = &child.data else { return visible };
+            let NodeData::Element { name, attrs, .. } = &child.data else { return parent.visible };
             position += 1;
             let attrs = attrs.borrow();
             if attr(&attrs, "hidden").is_some() {
@@ -103,10 +111,10 @@ fn prune_for(dom: &RcDom, medium: &str) {
                 keys.extend(names.split_ascii_whitespace().map(|name| format!(".{name}")));
             }
             let inline_css = attr(&attrs, "style");
-            let Some(show) = rules.visibility(&name.local, &keys, &ancestors, inline_css, visible) else {
+            let Some(show) = rules.visibility(&name.local, &keys, &ancestors, inline_css, parent) else {
                 return false;
             };
-            if !show && child.children.borrow().is_empty() {
+            if !show.visible && child.children.borrow().is_empty() {
                 return false;
             }
             todo.push((child.clone(), ancestors.len(), keys, show));
@@ -255,8 +263,8 @@ impl PrintRules {
         keys: &Element,
         ancestors: &[Element],
         inline: Option<&str>,
-        parent: bool,
-    ) -> Option<bool> {
+        parent: Visibility,
+    ) -> Option<Visibility> {
         let mut winners: [Option<(Priority, bool)>; PROPERTIES] = [None; PROPERTIES];
         let mut apply = |values: Declarations, inline, specificity, order| {
             for (slot, value) in winners.iter_mut().zip(values) {
@@ -276,16 +284,19 @@ impl PrintRules {
             apply(declarations(&mask_values(css)), true, (0, 0, 0), 0);
         }
         let chosen = winners.map(|winner| winner.map(|(_, value)| value));
-        let [display_none, visibility, opacity, zero_max, clips_y, has_min, zero_height, sized] = chosen;
-        // A positive minimum keeps the box open. Ordinary inline text ignores height constraints.
-        let collapsed = clips_y == Some(true)
-            && (zero_height == Some(true) || zero_max == Some(true))
-            && has_min != Some(true)
-            && sized.unwrap_or_else(|| sized_by_default(tag));
-        if display_none == Some(true) || opacity == Some(true) || collapsed {
+        let [none, hidden, clear, max, crop, min, height, sized, max_pct, height_pct, fixed, relative] = chosen;
+        let sized = sized.unwrap_or_else(|| sized_by_default(tag));
+        // A percentage height needs a definite containing block. Otherwise a
+        // zero percentage may still leave the whole paragraph visible.
+        let zero_percent = parent.definite_height && (max_pct == Some(true) || height_pct == Some(true));
+        let zero = max == Some(true) || height == Some(true) || zero_percent;
+        let collapsed = sized && zero && crop == Some(true) && min != Some(true);
+        if none == Some(true) || clear == Some(true) || collapsed {
             return None;
         }
-        Some(visibility.map_or(parent, |hidden| !hidden))
+        let definite = fixed == Some(true) || parent.definite_height && relative == Some(true);
+        let visible = hidden.map_or(parent.visible, |hide| !hide);
+        Some(Visibility { visible, definite_height: sized && definite })
     }
 }
 
@@ -387,11 +398,16 @@ fn mask_values(css: &str) -> String {
     result
 }
 
-fn zero_length(value: &str) -> bool {
+fn length(value: &str) -> Option<f64> {
     let number = value.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     let unit = &value[number.len()..];
-    matches!(unit, "" | "px" | "pt" | "em" | "rem" | "ex" | "ch" | "cm" | "mm" | "in" | "pc" | "vw" | "vh")
-        && number.parse::<f64>() == Ok(0.0)
+    let n = number.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0)?;
+    let known = matches!(unit, "px" | "pt" | "em" | "rem" | "ex" | "ch" | "cm" | "mm" | "in" | "pc" | "vw" | "vh");
+    (known || unit.is_empty() && n == 0.0).then_some(n)
+}
+
+fn percentage(value: &str) -> Option<f64> {
+    value.strip_suffix('%')?.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0)
 }
 
 fn declarations(css: &str) -> Declarations {
@@ -432,7 +448,10 @@ fn declarations(css: &str) -> Declarations {
                 let n = value.strip_suffix('%').unwrap_or(value).parse::<f32>();
                 set(2, n.is_ok_and(|v| v.is_finite() && v <= 0.0));
             }
-            "max-height" => set(3, zero_length(value)),
+            "max-height" => {
+                set(3, length(value) == Some(0.0));
+                set(8, percentage(value) == Some(0.0));
+            }
             "overflow" => {
                 let mut axes = value.split_ascii_whitespace();
                 let first = axes.next();
@@ -442,10 +461,17 @@ fn declarations(css: &str) -> Declarations {
             "overflow-y" => set(4, matches!(value, "hidden" | "clip")),
             "min-height" => {
                 // A zero percentage imposes no minimum, even with a definite parent height.
-                let zero_percent = value.strip_suffix('%').is_some_and(|n| n.parse::<f64>() == Ok(0.0));
-                set(5, !matches!(value, "auto" | "initial" | "unset") && !zero_length(value) && !zero_percent);
+                let zero = length(value) == Some(0.0) || percentage(value) == Some(0.0);
+                set(5, !matches!(value, "auto" | "initial" | "unset") && !zero);
             }
-            "height" => set(6, zero_length(value)),
+            "height" => {
+                let height = length(value);
+                let percent = percentage(value);
+                set(6, height == Some(0.0));
+                set(9, percent == Some(0.0));
+                set(10, height.is_some());
+                set(11, percent.is_some());
+            }
             "all" => {
                 for index in 0..PROPERTIES {
                     set(index, false);

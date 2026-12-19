@@ -28,11 +28,11 @@ impl MailState {
         }
         self.selected().or_else(|| {
             let mail = &self.auto_read.as_ref()?.mail;
-            matches!(&self.body, BodyView::Ready(id, _) if *id == mail.id).then_some(mail)
+            (mail.flags.seen && matches!(&self.body, BodyView::Ready(id, _) if *id == mail.id)).then_some(mail)
         })
     }
 
-    pub(super) fn keep_reading(&self) -> bool {
+    pub(super) fn keep_reading(&mut self) -> bool {
         let Some(open) = &self.auto_read else { return false };
         if !self.marked.is_empty()
             || self.selected_folder != open.folder
@@ -45,11 +45,18 @@ impl MailState {
             return false;
         }
         let Ok(Some(mail)) = self.store.message_summary(open.mail.id) else { return false };
-        mail.folder_id == open.mail.folder_id
+        let keep = mail.folder_id == open.mail.folder_id
             && mail.uid == open.mail.uid
             && mail.flags.seen
             && !self.is_held(&mail)
-            && self.store.snoozed().is_ok_and(|all| !all.iter().any(|(m, _)| m.id == mail.id))
+            && self.store.snoozed().is_ok_and(|all| !all.iter().any(|(m, _)| m.id == mail.id));
+        if keep {
+            self.read_later = None;
+            if let Some(open) = &mut self.auto_read {
+                open.mail = mail;
+            }
+        }
+        keep
     }
 
     /// Drop any open body and its unpacked pictures/HTML so buffers don't stay resident.
@@ -92,6 +99,7 @@ impl MailState {
             }
         }
         self.read_later = (!seen).then_some(id);
+        self.remember_pending_read();
         cmds
     }
 
@@ -153,9 +161,19 @@ impl MailState {
         vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(true), ..Default::default() } }]
     }
 
-    /// The other window may have finished reading this very mail first. Keep its header
-    /// before the confirmed read removes it from the list, without sending a second command.
-    pub(super) fn remember_auto_read(&mut self) {
+    /// A refresh can see another window's read in the store before FlagsUpdated arrives.
+    /// Record the filters while the unread row is still present. Only keep_reading can
+    /// promote this header after the row leaves the list.
+    pub(super) fn remember_pending_read(&mut self) {
+        if let Some(id) = self.read_later
+            && self.left_unread != Some(id)
+            && self.selected().is_some_and(|m| m.id == id && !m.flags.seen)
+        {
+            self.remember_auto_read();
+        }
+    }
+
+    fn remember_auto_read(&mut self) {
         let Some(mail) = self.selected() else { return };
         let unread_only = match &self.search {
             Some(q) => rustle_storage::SearchQuery::parse(q).is_some_and(|query| query.unread == Some(true)),

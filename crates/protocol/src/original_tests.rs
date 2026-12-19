@@ -586,6 +586,9 @@ fn print_omits_clipped_zero_height_even_with_a_zero_percent_minimum() {
     let html = r#"<style>.preview { height:0!important } .crop { overflow-y:clip }</style>
         <div style="height:120px">
         <div style="height:0;overflow:hidden">Hidden preview</div>
+        <div style="height:0%;overflow:hidden">Hidden percent</div>
+        <div style="max-height:0%;overflow:hidden">Hidden maximum</div>
+        <div style="height:auto"><div style="height:0%;overflow:hidden">Natural height</div></div>
         <div style="max-height:0;overflow:hidden;min-height:0%">Hidden summary</div>
         <div class="preview crop" style="height:20px;max-height:none">Hidden teaser</div>
         <div style="height:0;overflow:hidden;min-height:20%">Total</div>
@@ -594,10 +597,10 @@ fn print_omits_clipped_zero_height_even_with_a_zero_percent_minimum() {
         </div>"#;
     let (page, _) = safe_page(html);
     let printed = print_page("Test", &[], Some(&page), "");
-    for omitted in ["Hidden preview", "Hidden summary", "Hidden teaser"] {
+    for omitted in ["Hidden preview", "Hidden summary", "Hidden teaser", "Hidden percent", "Hidden maximum"] {
         assert!(!printed.contains(omitted), "{printed}");
     }
-    for visible in ["Total", "Restored", "Unclipped"] {
+    for visible in ["Total", "Restored", "Unclipped", "Natural height"] {
         assert!(printed.contains(visible), "{printed}");
     }
 }

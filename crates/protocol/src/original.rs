@@ -164,20 +164,26 @@ pub(crate) fn image_info(html: &str) -> ImageInfo {
 
 fn inspect_images(dom: &RcDom) -> ImageInfo {
     let mut found = ImageInfo::default();
-    let mut todo = vec![(dom.document.clone(), false)];
-    while let Some((node, ancestor_hidden)) = todo.pop() {
+    let mut todo = vec![(dom.document.clone(), false, false)];
+    while let Some((node, ancestor_hidden, mut banned)) = todo.pop() {
         let mut this_hidden = ancestor_hidden;
         if let NodeData::Element { name, attrs, .. } = &node.data {
             let attrs = attrs.borrow();
-            let banned = is_banned(&name.local, &*name.ns == "http://www.w3.org/2000/svg");
+            banned |= is_banned(&name.local, &*name.ns == "http://www.w3.org/2000/svg");
             this_hidden = ancestor_hidden || banned || is_element_hidden(&attrs);
             if str::eq_ignore_ascii_case(&name.local, "img")
                 && let Some(src) = attrs.iter().find(|a| &*a.name.local == "src").map(|a| a.value.trim())
                 && !src.is_empty()
             {
-                if this_hidden || is_not_meant_to_be_seen(&attrs) {
+                let tiny = is_tiny_picture(&attrs);
+                if this_hidden || tiny {
                     found.hidden.insert(src.to_string());
-                } else if src.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+                }
+                // The conservative remote-image filter can see a superseded
+                // display:none. Only the screen cascade decides embedded visibility.
+                if !banned
+                    && !tiny
+                    && src.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:"))
                     && is_safe_raster_data_image(&src.to_ascii_lowercase())
                     && src.split_once(',').is_some_and(|(_, data)| !data.trim().is_empty())
                 {
@@ -185,7 +191,7 @@ fn inspect_images(dom: &RcDom) -> ImageInfo {
                 }
             }
         }
-        todo.extend(node.children.borrow().iter().rev().cloned().map(|c| (c, this_hidden)));
+        todo.extend(node.children.borrow().iter().rev().cloned().map(|c| (c, this_hidden, banned)));
     }
     found
 }
@@ -267,7 +273,7 @@ fn cleaned(html: &str, view: View) -> Option<(RcDom, Vec<String>)> {
             let mut attrs = attrs.borrow_mut();
             // Check tracking dimensions before stripping inline styles from a mixed part.
             this_hidden = ancestor_hidden || is_element_hidden(&attrs);
-            let unseen = tag == "img" && (this_hidden || is_not_meant_to_be_seen(&attrs));
+            let unseen = tag == "img" && (this_hidden || is_tiny_picture(&attrs));
             // MathML can make any element a link the checks below never see; and an SVG link
             // with both `href` and `xlink:href` goes where `href` says, so the other one goes.
             let in_mathml = &*name.ns == "http://www.w3.org/1998/Math/MathML";
@@ -642,12 +648,8 @@ fn is_tiny_css_length(v: &str) -> bool {
     !num.is_empty() && num.parse::<f32>().ok().is_some_and(|n| n <= 0.0)
 }
 
-/// A tracking pixel or a hidden picture: at most 3 pixels wide or high, or hidden by its
-/// own style. Its place in the page stays, but it is never downloaded (as in the clean view).
-fn is_not_meant_to_be_seen(attrs: &[html5ever::Attribute]) -> bool {
-    if is_element_hidden(attrs) {
-        return true;
-    }
+/// A tracking pixel is at most 3 pixels wide or high.
+fn is_tiny_picture(attrs: &[html5ever::Attribute]) -> bool {
     let value = |name: &str| {
         attrs.iter().find(|a| str::eq_ignore_ascii_case(&a.name.local, name)).map(|a| a.value.to_ascii_lowercase())
     };
