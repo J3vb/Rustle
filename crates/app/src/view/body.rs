@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod mailto;
+
 /// Where the text lines of the open message are on screen: (line number, layout).
 pub(super) type BodyLayouts = Rc<RefCell<Vec<(usize, gpui::TextLayout)>>>;
 
@@ -258,6 +260,7 @@ impl MailView {
         }
         if self.state.pictures_blocked {
             let sender = self.state.blocked_pictures_sender();
+            let junk = self.state.messages.iter().find(|m| m.id == id).is_some_and(|m| self.state.in_junk(m));
             col = col.child(
                 div()
                     .debug_selector(|| "pictures-bar".into())
@@ -268,10 +271,10 @@ impl MailView {
                     .mb_3()
                     .text_xs()
                     .text_color(Theme::muted())
-                    .child(if sender.is_some() {
-                        "Pictures from the web are not loaded yet."
-                    } else {
+                    .child(if junk {
                         "Pictures from the web are not loaded for mail in Junk."
+                    } else {
+                        "Pictures from the web are not loaded yet."
                     })
                     .child(
                         hint_button("show-pictures", "Show pictures", "")
@@ -517,9 +520,13 @@ impl MailView {
     pub(crate) fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
         let lower = url.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("mailto:").map(|_| &url[7..]) {
-            let address = rest.split('?').next().unwrap_or("").to_string();
+            let Some(seed) = mailto::prefill(rest) else {
+                self.state.status = Status::Error("This email link contains an invalid address or header.".into());
+                cx.notify();
+                return;
+            };
             tracing::info!("mail link opened in compose");
-            self.start_compose_to(ComposeKind::New, Some(address), cx);
+            self.start_seeded(ComposeKind::New, Some(seed), cx);
         } else if (lower.starts_with("https://") || lower.starts_with("http://"))
             && let Some(open) = self.checked_link(url, cx)
         {

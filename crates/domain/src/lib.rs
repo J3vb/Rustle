@@ -655,6 +655,8 @@ impl BodyLine {
 /// The readable content of a message.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MessageBody {
+    /// Visible copy recipients, available after the message is downloaded.
+    pub cc: Vec<Address>,
     /// Plain text version, for quoting in replies and for search. Quoted lines start with "> ".
     pub text: String,
     /// What the reading pane draws: paragraphs with bold, italic, links and quote depth.

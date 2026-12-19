@@ -65,11 +65,23 @@ impl MailView {
             .find(|t| t.folders.iter().any(|f| f.id == m.folder_id))
             .map(|t| t.account.config.display_name.clone())
             .unwrap_or_default();
-        let to = if m.to.is_empty() {
-            "to (no recipients)".to_string()
-        } else {
-            format!("to {}", one_line(&m.to.iter().map(|a| a.display().to_string()).collect::<Vec<_>>().join(", ")))
+        let mut recipients = Vec::new();
+        let names = |list: &[rustle_domain::Address]| {
+            one_line(&list.iter().map(|a| a.display().to_string()).collect::<Vec<_>>().join(", "))
         };
+        if !m.to.is_empty() {
+            recipients.push(format!("to {}", names(&m.to)));
+        }
+        if let BodyView::Ready(id, body) = &self.state.body
+            && *id == m.id
+            && !body.cc.is_empty()
+        {
+            recipients.push(format!("cc {}", names(&body.cc)));
+        }
+        if recipients.is_empty() {
+            recipients.push("no visible recipients".to_string());
+        }
+        let to = recipients.join(" · ");
 
         let head = div()
             .flex()

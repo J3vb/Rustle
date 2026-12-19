@@ -8,6 +8,7 @@ use html2text::render::RichAnnotation;
 use mail_parser::{Message, MessageParser, MessagePart, PartKind};
 use rustle_domain::{Address, AttachmentInfo, BodyImage, BodyLine, MessageBody, OutgoingAttachment, Span};
 
+mod body;
 mod file;
 mod text;
 pub use file::{eml_as_text, every_file_part, shown_name};
@@ -19,10 +20,7 @@ const NO_WRAP: usize = 4000;
 /// Parse a full message. Never fails: unreadable input gives the raw bytes as text.
 pub fn parse_body(raw: &[u8]) -> MessageBody {
     match MessageParser::default().parse(raw) {
-        Some(msg) => {
-            let html = html_part(&msg);
-            with_header_checks(raw, &msg, body_of_with_html(&msg, html.as_deref()))
-        }
+        Some(msg) => with_header_checks(raw, &msg, body_of(&msg)),
         None => unreadable(raw),
     }
 }
@@ -65,8 +63,8 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
     let Some(msg) = MessageParser::default().parse(raw) else {
         return OpenedMail { body: unreadable(raw), ..OpenedMail::default() };
     };
-    let html = html_part(&msg);
-    let mut body = with_header_checks(raw, &msg, body_of_with_html(&msg, html.as_deref()));
+    let (body, html) = body::read(&msg);
+    let mut body = with_header_checks(raw, &msg, body);
     let mut inline: Vec<(String, String, Vec<u8>)> = Vec::new();
     let mut seen_srcs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut alias_counts: HashMap<String, usize> = HashMap::new();
@@ -92,7 +90,7 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
         collect_inline(src);
     }
     // Previews of attached pictures: a few, within a total, and each part found in one pass.
-    let parts: Vec<_> = msg.attachments().collect();
+    let parts: Vec<_> = file_parts(&msg).collect();
     let mut attached_total = 0usize;
     let attached = body
         .attachments
@@ -119,15 +117,6 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
     OpenedMail { body, inline, attached, original }
 }
 
-/// The text of the mail's HTML part, if it has one.
-fn html_part(msg: &Message<'_>) -> Option<String> {
-    let part = msg.html_body().find(|p| matches!(p.kind(), PartKind::Html)).or_else(|| {
-        // A mail that is HTML only, sent as its one text part.
-        msg.text_body().next().filter(|p| matches!(p.kind(), PartKind::Html))
-    })?;
-    Some(part.text().unwrap_or_default().into_owned())
-}
-
 /// Adds what the top headers say: how to unsubscribe, and the scam checks (which also
 /// look at the links of the finished body).
 fn with_header_checks(raw: &[u8], msg: &Message<'_>, body: MessageBody) -> MessageBody {
@@ -135,7 +124,16 @@ fn with_header_checks(raw: &[u8], msg: &Message<'_>, body: MessageBody) -> Messa
     let from = msg.from().and_then(|list| list.mailboxes().next()).and_then(|m| {
         Some(Address { name: m.name().map(crate::headers::one_line), email: crate::headers::one_line(m.address()?) })
     });
-    let mut body = MessageBody { unsubscribe: crate::unsubscribe::from_fields(&fields), ..body };
+    let cc = msg
+        .cc()
+        .into_iter()
+        .flat_map(|list| list.mailboxes())
+        .filter_map(|m| {
+            let email = crate::headers::one_line(m.address()?);
+            (!email.is_empty()).then(|| Address { name: m.name().map(crate::headers::one_line), email })
+        })
+        .collect();
+    let mut body = MessageBody { cc, unsubscribe: crate::unsubscribe::from_fields(&fields), ..body };
     body.scam = crate::scam::signs_with(&fields, from.as_ref(), &body);
     body
 }
@@ -145,25 +143,7 @@ fn unreadable(raw: &[u8]) -> MessageBody {
 }
 
 fn body_of(msg: &Message<'_>) -> MessageBody {
-    let html = html_part(msg);
-    body_of_with_html(msg, html.as_deref())
-}
-
-fn body_of_with_html(msg: &Message<'_>, html: Option<&str>) -> MessageBody {
-    // Prefer the HTML part: senders often put junk in the text part (raw tags,
-    // tracking links, the message twice), and the HTML is what webmail shows.
-    let (lines, from_html) = match html {
-        Some(html) => (html_lines(html), true),
-        None => match msg.text_body().next() {
-            Some(part) if matches!(part.kind(), PartKind::Text) => {
-                (plain_lines(&part.text().unwrap_or_default()), false)
-            }
-            _ => (Vec::new(), false),
-        },
-    };
-    let mut body = from_lines(lines, from_html, attachment_list(msg));
-    body.invite = invite_in(msg);
-    body
+    body::read(msg).0
 }
 
 /// The calendar text of a meeting invitation, answer or cancellation in the mail.
@@ -193,20 +173,30 @@ fn from_lines(lines: Vec<BodyLine>, from_html: bool, attachments: Vec<Attachment
         })
         .collect::<Vec<_>>()
         .join("\n");
-    MessageBody { text, lines, from_html, attachments, invite: None, unsubscribe: None, scam: Vec::new() }
+    MessageBody { text, lines, from_html, attachments, ..Default::default() }
 }
 
-/// Parts shown as attachment chips, with their position in `msg.attachments()`.
-/// Images placed inside the HTML (logos, banners) are left out.
+/// Keep attachment indices stable. Media in multipart/mixed can belong only to
+/// the RFC 8621 body lists, so append those parts exactly once. Every reader,
+/// preview, scanner and forward must use this same sequence.
+fn file_parts<'a>(msg: &'a Message<'a>) -> impl Iterator<Item = MessagePart<'a>> + use<'a> {
+    let media = msg.html_body().chain(msg.text_body().filter(|p| !p.in_html_body())).filter(|p| {
+        !p.is_attachment() && p.content_type().is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("image"))
+    });
+    msg.attachments().chain(media)
+}
+
 fn real_attachments<'a>(msg: &'a Message<'a>) -> impl Iterator<Item = (usize, MessagePart<'a>)> + use<'a> {
-    msg.attachments().enumerate().filter(|(_, p)| !is_inline_image(p))
+    file_parts(msg).enumerate().filter(|(_, p)| !is_inline_image(p))
 }
 
 fn is_inline_image(part: &MessagePart<'_>) -> bool {
-    let is_image = part.content_type().is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("image"));
-    let disposition = part.content_disposition().map(|d| d.ctype().to_ascii_lowercase());
-    let explicit_attachment = disposition.as_deref() == Some("attachment") && part.attachment_name().is_some();
-    is_image && !explicit_attachment && (part.content_id().is_some() || disposition.as_deref() == Some("inline"))
+    // Related resources are part of the HTML. A Content-ID alone does not turn
+    // a separate photograph into a decoration, even when it has no filename.
+    part.content_type().is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("image"))
+        && part.parent().is_some_and(|p| p.is_content_type("multipart", "related"))
+        && !part.content_disposition().is_some_and(|d| d.ctype().eq_ignore_ascii_case("attachment"))
+        && (part.content_id().is_some() || part.is_inline())
 }
 
 fn mime_of(part: &MessagePart<'_>) -> String {
@@ -451,10 +441,10 @@ fn is_web_link(url: &str) -> bool {
 /// The decoded bytes of attachment number `index`.
 pub fn attachment_bytes(raw: &[u8], index: usize) -> Option<Vec<u8>> {
     let msg = MessageParser::default().parse(raw)?;
-    msg.attachments().nth(index).map(|p| p.decoded().into_owned())
+    file_parts(&msg).nth(index).map(|p| p.decoded().into_owned())
 }
 
-/// The real attachments with their bytes, for forwarding. Inline images are left out.
+/// The real attachments with their bytes, for forwarding. Related HTML resources are left out.
 pub fn all_attachments(raw: &[u8]) -> Vec<OutgoingAttachment> {
     let Some(msg) = MessageParser::default().parse(raw) else { return Vec::new() };
     let infos = attachment_list(&msg);

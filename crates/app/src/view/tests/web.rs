@@ -22,6 +22,7 @@ struct Seen {
     placed: Option<(f32, f32, f32, f32)>,
     zoom: f64,
     prints: usize,
+    clears: usize,
     /// A click on a link in the page, or the link the mouse rests on, arrives here.
     links: Option<async_channel::Sender<FromPage>>,
     /// Every box under the mouse that was shown (`None`: taken away).
@@ -65,6 +66,11 @@ impl WebPane for FakePane {
 
     fn hide(&mut self) {
         self.seen.borrow_mut().visible = false;
+    }
+
+    fn clear(&mut self) {
+        self.hide();
+        self.seen.borrow_mut().clears += 1;
     }
 
     fn set_zoom(&mut self, factor: f64) {
@@ -508,6 +514,11 @@ fn a_click_on_a_link_in_the_page_is_handled_by_rustle(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let compose = compose_of(&view, cx).expect("a mail link starts a new message");
     assert_eq!(compose.read_with(cx, |c, cx| c.to_text(cx)), "help@soup.example");
+    assert_eq!(compose.read_with(cx, |c, cx| c.typed(cx).subject), "Order");
+    let clears = seen.borrow().clears;
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().clears, clears);
     assert!(!seen.borrow().visible);
 }
 
