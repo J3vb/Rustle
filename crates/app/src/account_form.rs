@@ -317,7 +317,7 @@ impl AccountForm {
     pub fn first_field(&self, cx: &App) -> FocusHandle {
         match self.mode {
             Mode::Add => self.email.read(cx).focus_handle(cx),
-            Mode::Existing { .. } => self.password.read(cx).focus_handle(cx),
+            Mode::Existing { .. } => self.password_focus(cx),
         }
     }
 
@@ -337,6 +337,10 @@ impl AccountForm {
 
     pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.busy = false;
+        self.show_error(error, cx);
+    }
+
+    fn show_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.confirm_reset = None;
         self.error = Some(error);
         self.error_steps.clear();
@@ -513,7 +517,7 @@ impl AccountForm {
         let cmd = match &self.mode {
             Mode::Add => match build_config(self.kind, &v) {
                 Ok(config) => Command::AddAccount { config, password },
-                Err(e) => return self.set_error(e, cx),
+                Err(e) => return self.show_error(e, cx),
             },
             Mode::Existing { account, provider: Provider::Gmail, auth: AuthKind::Password, .. }
                 if !self.app_password =>
@@ -522,7 +526,7 @@ impl AccountForm {
             }
             Mode::Existing { account, .. } => {
                 if password.as_ref().is_some_and(|p| p.expose().is_empty()) {
-                    return self.set_error("Enter your password.".into(), cx);
+                    return self.show_error("Enter your password.".into(), cx);
                 }
                 // Changed servers are tried with this sign-in and only kept when it works.
                 let servers = match self.current.as_ref().filter(|_| self.servers_editable()) {
@@ -535,7 +539,7 @@ impl AccountForm {
                         }
                         Ok(new) if (&new.0, &new.1) != (&cur.imap, &cur.smtp) => Some(new),
                         Ok(_) => None,
-                        Err(e) => return self.set_error(e, cx),
+                        Err(e) => return self.show_error(e, cx),
                     },
                     None => None,
                 };
@@ -551,7 +555,7 @@ impl AccountForm {
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
         if self.confirm_reset.is_some() {
             self.clear_error();
-            window.focus(&self.password.read(cx).focus_handle(cx), cx);
+            window.focus(&self.password_focus(cx), cx);
             cx.notify();
             return;
         }

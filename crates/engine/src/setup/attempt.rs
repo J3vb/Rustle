@@ -84,7 +84,9 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_google_after_verification_preserves_the_app_password() {
-        use rustle_accounts::{FakeAuthorizer, MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials};
+        use rustle_accounts::{
+            FakeAuthorizer, MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials,
+        };
         use rustle_domain::{AuthKind, Provider};
         use rustle_storage::Store;
 

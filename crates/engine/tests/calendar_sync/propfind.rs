@@ -6,7 +6,7 @@ use tokio::net::TcpListener;
 
 use super::*;
 
-async fn partial_listing(server: TcpListener) {
+async fn partial_listing(server: TcpListener, properties: &str) {
     let (stream, _) = server.accept().await.unwrap();
     let mut request = BufReader::new(stream);
     let mut line = String::new();
@@ -29,17 +29,16 @@ async fn partial_listing(server: TcpListener) {
     request.read_exact(&mut body).await.unwrap();
     assert!(String::from_utf8(body).unwrap().contains("supported-calendar-component-set"));
 
-    let xml = r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+    let xml = format!(
+        r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
       <response><href>/home/</href><propstat><prop>
        <resourcetype><collection/></resourcetype>
       </prop><status>HTTP/1.1 200 OK</status></propstat></response>
       <response><href>/home/work/</href><propstat><prop>
-       <resourcetype><collection/><c:calendar/></resourcetype>
-       <c:supported-calendar-component-set>
-        <c:comp name="VTODO"/><c:comp/>
-       </c:supported-calendar-component-set>
+       {properties}
       </prop><status>HTTP/1.1 200 OK</status></propstat></response>
-    </multistatus>"#;
+    </multistatus>"#
+    );
     let len = xml.len();
     let reply = format!("HTTP/1.1 207 Multi-Status\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{xml}");
     request.get_mut().write_all(reply.as_bytes()).await.unwrap();
@@ -47,6 +46,21 @@ async fn partial_listing(server: TcpListener) {
 
 #[tokio::test]
 async fn incomplete_component_set_preserves_the_calendar_and_its_events() {
+    let calendar = "<resourcetype><collection/><c:calendar/></resourcetype>";
+    for malformed in ["<c:comp/>", r#"<c:comp c:name="VEVENT"/>"#] {
+        let properties = format!(
+            r#"{calendar}<c:supported-calendar-component-set>
+                <c:comp name="VTODO"/>{malformed}
+            </c:supported-calendar-component-set>"#
+        );
+        check_preserved(&properties).await;
+    }
+    // Reading only the first prop would turn an existing calendar into an ordinary collection.
+    let split = format!("<resourcetype><collection/></resourcetype></prop><prop>{calendar}");
+    check_preserved(&split).await;
+}
+
+async fn check_preserved(properties: &str) {
     let mut s = setup();
     s.account.config.imap.host = "127.0.0.1".into();
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -62,7 +76,7 @@ async fn incomplete_component_set_preserves_the_calendar_and_its_events() {
     let before = s.store.list_calendars(account).unwrap();
 
     let sync = sync_calendars_at(&s.store, &ImapBackend, s.creds.as_ref(), &s.account, 1100);
-    let run = async { tokio::join!(sync, partial_listing(server)) };
+    let run = async { tokio::join!(sync, partial_listing(server, properties)) };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(10), run).await.unwrap();
     assert!(matches!(result, Err(EngineError::Server(s)) if s.contains("incomplete calendar listing")));
     assert_eq!(s.store.list_calendars(account).unwrap(), before);

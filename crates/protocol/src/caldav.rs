@@ -494,11 +494,14 @@ fn supports_events(set: roxmltree::Node<'_, '_>) -> Result<bool, ProtocolError> 
         if !comp.has_tag_name((CALDAV, "comp")) || comp.children().any(content) {
             return Err(incomplete_calendar());
         }
-        let name = comp.attribute("name").ok_or_else(incomplete_calendar)?.trim();
-        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        // A lookup by local name alone can also match a namespaced attribute.
+        let mut names = comp.attributes().filter(|a| a.name().eq_ignore_ascii_case("name"));
+        let attr = names.next().ok_or_else(incomplete_calendar)?;
+        if attr.namespace().is_some() || attr.name() != "name" || names.next().is_some() {
             return Err(incomplete_calendar());
         }
-        if comp.attributes().filter(|a| a.name().eq_ignore_ascii_case("name")).count() != 1 {
+        let name = attr.value().trim();
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err(incomplete_calendar());
         }
         seen = true;
@@ -522,6 +525,21 @@ fn calendar_objects(xml: &str, base: &Url) -> Result<Vec<DavObject>, ProtocolErr
 
 fn parse_multistatus(xml: &str, base: &Url) -> Result<Vec<DavResponse>, ProtocolError> {
     parse_rows(xml, base, false)
+}
+
+/// During reconciliation a second href, status or property block can contradict
+/// the first one. Discovery is allowed to be more lenient than a destructive sync.
+fn dav_child<'a, 'input>(
+    parent: roxmltree::Node<'a, 'input>,
+    name: &str,
+    strict: bool,
+) -> Result<Option<roxmltree::Node<'a, 'input>>, ProtocolError> {
+    let mut matching = parent.children().filter(|n| n.has_tag_name((DAV, name)));
+    let child = matching.next();
+    if strict && (child.is_none() || matching.next().is_some()) {
+        return Err(incomplete_calendar());
+    }
+    Ok(child)
 }
 
 fn parse_rows(xml: &str, base: &Url, strict: bool) -> Result<Vec<DavResponse>, ProtocolError> {
@@ -552,7 +570,7 @@ fn parse_rows(xml: &str, base: &Url, strict: bool) -> Result<Vec<DavResponse>, P
             }
             continue;
         }
-        let href = resp.children().find(|c| is(c, DAV, "href")).and_then(|h| h.text()).unwrap_or("").trim();
+        let href = dav_child(resp, "href", strict)?.and_then(|h| h.text()).unwrap_or("").trim();
         if strict && (href.is_empty() || base.join(href).is_err() || resp.children().any(|c| is(&c, DAV, "status"))) {
             return Err(incomplete_calendar());
         }
@@ -565,15 +583,13 @@ fn parse_rows(xml: &str, base: &Url, strict: bool) -> Result<Vec<DavResponse>, P
         let mut r = DavResponse { url, ..Default::default() };
         let mut component_sets = Vec::new();
         for propstat in resp.children().filter(|c| is(c, DAV, "propstat")) {
-            let ok = propstat
-                .children()
-                .find(|c| is(c, DAV, "status"))
+            let ok = dav_child(propstat, "status", strict)?
                 .and_then(|s| s.text())
                 .map_or(!strict, |s| s.split_whitespace().nth(1) == Some("200"));
             if !ok {
                 continue;
             }
-            let Some(prop) = propstat.children().find(|c| is(c, DAV, "prop")) else { continue };
+            let Some(prop) = dav_child(propstat, "prop", strict)? else { continue };
             for p in prop.children().filter(|c| c.is_element()) {
                 let text = || p.text().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
                 match (p.tag_name().namespace(), p.tag_name().name()) {
@@ -745,6 +761,9 @@ mod tests {
         let conflicting = "<resourcetype><collection/></resourcetype>";
         let partial = component_set(r#"<c:comp name="VTODO"/><c:comp/>"#);
         assert!(calendar_with(&format!("{partial}{conflicting}")).is_err());
+        assert!(calendar_with(&format!("</prop><prop>{conflicting}{partial}")).is_err());
+        assert!(calendar_with("</prop><status>HTTP/1.1 404 Missing</status><prop>").is_err());
+        assert!(calendar_with("</prop><prop>").is_err());
     }
 
     #[test]

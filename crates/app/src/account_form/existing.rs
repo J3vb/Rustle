@@ -2,7 +2,7 @@
 //! accounts with their own servers, the servers.
 
 use gpui::prelude::*;
-use gpui::{Context, Focusable, Window, div, px};
+use gpui::{App, Context, FocusHandle, Focusable, Window, div, px};
 use rustle_domain::{AccountConfig, AuthKind, Provider, ServerConfig};
 use rustle_engine::Command;
 
@@ -11,10 +11,14 @@ use super::{AccountForm, FormEvent, GMAIL_APP_PASSWORDS, Mode};
 use crate::theme::{Theme, scaled};
 
 impl AccountForm {
+    pub fn password_focus(&self, cx: &App) -> FocusHandle {
+        self.password.read(cx).focus_handle(cx)
+    }
+
     fn choose_gmail_login(&mut self, app_password: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.set_app_password(app_password, cx);
         if app_password && self.app_password {
-            window.focus(&self.password.read(cx).focus_handle(cx), cx);
+            window.focus(&self.password_focus(cx), cx);
         } else {
             // Escape still belongs to the dialog when the password field disappears.
             window.focus(&self.focus, cx);
@@ -73,7 +77,7 @@ impl AccountForm {
         let warning = "Removal permanently deletes local drafts and all Outbox mail, including scheduled messages.";
         if !self.confirm_remove || self.error.as_deref() != Some(warning) {
             self.confirm_remove = true;
-            self.set_error(warning.into(), cx);
+            self.show_error(warning.into(), cx);
             return;
         }
         self.busy = true;
@@ -81,7 +85,7 @@ impl AccountForm {
     }
 
     pub(super) fn warn_about_reset(&mut self, servers: (ServerConfig, ServerConfig), cx: &mut Context<Self>) {
-        self.set_error(
+        self.show_error(
             format!(
                 "Changing IMAP to {}:{} clears cached mail and permanently removes local snoozes. \
                  Rustle will download mail again and pause move rules until you choose their destinations. \

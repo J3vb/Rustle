@@ -195,6 +195,40 @@ fn the_dialog_lists_browser_errors_and_the_browser_can_be_opened_again(cx: &mut 
 }
 
 #[gpui::test]
+fn an_invalid_browser_retry_still_allows_switching_to_an_app_password(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| v.open_form(Mode::Add, cx));
+    cx.run_until_parked();
+    cx.simulate_input("me@gmail.com");
+    cx.simulate_keystrokes("enter");
+    assert!(matches!(&rec.take()[..], [Command::AddAccount { password: None, .. }]));
+    let attempt = view.read_with(cx, |v, _| v.form_attempt.clone().unwrap());
+
+    // A local validation error on retry cannot finish the browser request already in flight.
+    cx.simulate_keystrokes("ctrl-a backspace");
+    let retry = center(cx, "form-submit");
+    cx.simulate_click(retry, Modifiers::none());
+    assert!(rec.take().is_empty());
+    assert!(cx.debug_bounds("form-error").is_some());
+    assert!(cx.debug_bounds("form-busy").is_some());
+    assert_eq!(view.read_with(cx, |v, _| v.form_attempt.clone()), Some(attempt.clone()));
+
+    let choice = center(cx, "gmail-app-password");
+    cx.simulate_click(choice, Modifiers::none());
+    assert!(view.read_with(cx, |v, _| v.form_attempt.is_none()));
+    assert!(cx.debug_bounds("form-busy").is_none());
+    assert!(cx.debug_bounds("form-error").is_none());
+    cx.simulate_input("new app password");
+    let result = Box::new(Event::AccountAdded { account: rustle_domain::AccountId(9) });
+    rec.events.try_send(Event::SetupFinished { attempt, result }).unwrap();
+    cx.run_until_parked();
+    let form = form_of(&view, cx).expect("a late browser response must not close the dialog");
+    let values = form.read_with(cx, |f, cx| f.values(cx));
+    assert!(values.app_password && values.email.is_empty());
+    assert_eq!(values.password, "new app password");
+}
+
+#[gpui::test]
 fn account_dialog_signs_in_again_or_removes(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail());
     let id = view.read_with(cx, |v, _| v.state.accounts[0].account.id);

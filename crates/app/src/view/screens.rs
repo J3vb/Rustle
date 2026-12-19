@@ -47,8 +47,8 @@ impl MailView {
                         f.busy = false;
                         f.set_sign_in(*kind, *app_password, cx);
                     });
-                    if *app_password && matches!(form.read(cx).mode, Mode::Existing { .. }) {
-                        this.pending_focus = Some(form.read(cx).first_field(cx));
+                    if *app_password {
+                        this.pending_focus = Some(form.read(cx).password_focus(cx));
                         cx.notify();
                     }
                 }
