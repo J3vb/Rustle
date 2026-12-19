@@ -403,6 +403,20 @@ fn ics_text(s: &str) -> String {
     cleaned.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace('\n', "\\n")
 }
 
+/// Old Graph reminders used the resource id as UID. The event URL still
+/// carries that id, even in cached files whose UID is now the iCalUId.
+pub fn previous_uid(file: &str, ics: &str) -> Option<String> {
+    let (_, encoded) = file.rsplit_once("/me/events/")?;
+    if encoded.is_empty() || !ics.lines().any(|line| line == "PRODID:-//Rustle//Graph//EN") {
+        return None;
+    }
+    // A path segment has literal '+' and '&'. Protect them before using
+    // the URL form decoder to undo percent escaping, e.g. %2F in an id.
+    let pair = format!("id={}", encoded.replace('+', "%2B").replace('&', "%26"));
+    let (_, id) = url::form_urlencoded::parse(pair.as_bytes()).next()?;
+    Some(ics_text(&id))
+}
+
 /// One Graph event as a minimal iCalendar text. `None` if it has no usable times.
 pub fn event_to_ics(e: &Value) -> Option<String> {
     let id = e.get("id")?.as_str()?;
@@ -457,6 +471,14 @@ pub fn event_to_ics(e: &Value) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn earlier_graph_files_still_identify_the_previous_reminder_uid() {
+        let file = "https://graph.microsoft.com/v1.0/me/events/A+b%2Fc=";
+        let ics = "BEGIN:VCALENDAR\r\nPRODID:-//Rustle//Graph//EN\r\nBEGIN:VEVENT\r\nUID:new\r\nEND:VEVENT\r\n";
+        assert_eq!(previous_uid(file, ics).as_deref(), Some("A+b/c="));
+        assert_eq!(previous_uid(file, &ics.replace("Graph", "CalDAV")), None);
+    }
 
     #[test]
     fn timed_event_becomes_ics() {

@@ -28,6 +28,8 @@ pub const ACTION_DISMISS: &str = "dismiss";
 pub struct Reminder {
     /// Calendar, event and start. The same for every reminder of that one time.
     pub event: String,
+    /// The matching occurrence under the old Graph ID, if the UID changed.
+    previous_event: Option<String>,
     pub calendar: CalendarId,
     pub title: String,
     pub location: String,
@@ -57,8 +59,12 @@ fn day_name(day: NaiveDate, today: NaiveDate) -> String {
 impl Reminder {
     /// What the store remembers once this one is dismissed.
     pub fn key(&self) -> String {
+        self.key_for(&self.event)
+    }
+
+    fn key_for(&self, event: &str) -> String {
         let pass = if self.second_pass { "#2" } else { "" };
-        format!("{}|{}{pass}", self.event, self.at.format("%Y%m%dT%H%M"))
+        format!("{event}|{}{pass}", self.at.format("%Y%m%dT%H%M"))
     }
 
     /// Short and safe for the system: Windows limits how long a tag may be.
@@ -175,19 +181,27 @@ pub fn find(store: &Store, zone: &DisplayZone, now: NaiveDateTime) -> Vec<Remind
             }
         };
         // Keep cancellations and alarm-less overrides with their series when expanding it.
-        let mut series: HashMap<String, Vec<VEvent>> = HashMap::new();
-        for event in files.iter().flat_map(|(_, ics)| rustle_calendar::parse(ics)) {
-            series.entry(event.uid.clone()).or_default().push(event);
-        }
-        let alarmed = series.values().filter(|events| events.iter().any(|e| !e.alarms.is_empty()));
-        for occ in alarmed.flat_map(|events| rustle_calendar::expand(events, from, horizon(events, now), zone)) {
-            let mut event = format!("{}|{}|{}", cal.id.0, occ.uid, occ.start.format("%Y%m%dT%H%M"));
-            if occ.utc_bounds.is_some_and(|(start, _)| Some(start) != zone.to_utc(occ.start)) {
-                event.push_str("#2");
+        let mut series: HashMap<_, Vec<VEvent>> = HashMap::new();
+        for (file, ics) in &files {
+            for event in rustle_calendar::parse(ics) {
+                // Graph expands each occurrence into a separate resource.
+                let old = rustle_protocol::graph::previous_uid(file, ics).filter(|id| id != &event.uid);
+                series.entry((event.uid.clone(), old)).or_default().push(event);
             }
+        }
+        let alarmed = series.iter().filter(|(_, events)| events.iter().any(|e| !e.alarms.is_empty()));
+        for (old, occ) in alarmed.flat_map(|((_, old), events)| {
+            rustle_calendar::expand(events, from, horizon(events, now), zone).into_iter().map(move |occ| (old, occ))
+        }) {
+            let second = occ.utc_bounds.is_some_and(|(start, _)| Some(start) != zone.to_utc(occ.start));
+            let pass = if second { "#2" } else { "" };
+            let key = |uid: &str| format!("{}|{uid}|{}{pass}", cal.id.0, occ.start.format("%Y%m%dT%H%M"));
+            let event = key(&occ.uid);
+            let previous_event = old.as_deref().map(key);
             for (at, at_utc) in occ.reminders.into_iter().zip(occ.reminder_utc) {
                 let r = Reminder {
                     event: event.clone(),
+                    previous_event: previous_event.clone(),
                     calendar: cal.id,
                     title: occ.summary.clone(),
                     location: occ.location.clone(),
@@ -264,6 +278,18 @@ impl Reminders {
     /// Take a fresh list from the calendar. A line on screen leaves with its
     /// event: when the event is over, was deleted or was moved.
     pub fn plan(&mut self, found: Vec<Reminder>) {
+        // A refresh can switch a Graph event from its resource id to iCalUId.
+        // Match the exact occurrence and alarm so another reminder still fires.
+        for r in &found {
+            if let Some(old) = &r.previous_event {
+                if self.done.contains(&r.key_for(old)) {
+                    self.done.insert(r.key());
+                }
+                if let Some(until) = self.snoozed.remove(old) {
+                    self.snoozed.entry(r.event.clone()).or_insert(until);
+                }
+            }
+        }
         self.showing.retain_mut(|shown| {
             let same = |r: &&Reminder| r.event == shown.event && r.at == shown.at && r.at_utc == shown.at_utc;
             let Some(updated) = found.iter().find(same) else { return false };
@@ -596,6 +622,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn outlook_dismissal_survives_the_switch_to_ical_uid_but_a_new_alarm_can_ring() {
+        use rustle_protocol::graph::event_to_ics;
+        let (store, cal, _) = crate::calendar_state::tests::store_with_events();
+        let file = "https://graph.microsoft.com/v1.0/me/events/A+b%2Fc=";
+        let mut appointment = serde_json::json!({
+            "id": "A+b/c=", "subject": "Dentist", "isReminderOn": true, "reminderMinutesBeforeStart": 15,
+            "start": {"dateTime": "2026-12-14T09:00:00", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-12-14T09:30:00", "timeZone": "UTC"}
+        });
+        let old = event_to_ics(&appointment).unwrap();
+        store.upsert_calendar_object(cal, file, "1", &old).unwrap();
+        let now = at(14, 9, 45);
+        let mut before = Reminders::default();
+        before.plan(find(&store, &BRUSSELS, now));
+        let event = before.tick(now)[0].event.clone();
+        let keys = before.dismiss(&event);
+        assert!(keys[0].contains("|A+b/c=|"));
+        store.reminders_mark_done(&keys, now.and_utc().timestamp()).unwrap();
+
+        appointment["iCalUId"] = "meeting@example.org".into();
+        let new = event_to_ics(&appointment).unwrap();
+        store.upsert_calendar_object(cal, file, "2", &new).unwrap();
+        let later = at(14, 10, 5);
+        let mut after = Reminders::with_done(store.reminders_done().unwrap());
+        for r in [&mut before, &mut after] {
+            r.plan(find(&store, &BRUSSELS, later));
+            assert!(r.planned[0].event.contains("|meeting@example.org|"));
+            assert!(r.tick(later).is_empty());
+        }
+        appointment["reminderMinutesBeforeStart"] = 5.into();
+        let changed = event_to_ics(&appointment).unwrap();
+        store.upsert_calendar_object(cal, file, "3", &changed).unwrap();
+        after.plan(find(&store, &BRUSSELS, later));
+        assert_eq!(titles(&after.tick(later)), vec!["Dentist"]);
+    }
+
+    #[test]
     fn moving_the_alarm_later_removes_the_line_until_the_new_time() {
         let store = store();
         let mut reminders = Reminders::default();
@@ -613,6 +676,7 @@ pub(crate) mod tests {
     fn the_text_says_how_far_away_it_is() {
         let r = |start: NaiveDateTime, end: NaiveDateTime, all_day: bool| Reminder {
             event: "1|a|x".into(),
+            previous_event: None,
             calendar: CalendarId(1),
             title: "  ".into(),
             location: " Room 2 ".into(),
