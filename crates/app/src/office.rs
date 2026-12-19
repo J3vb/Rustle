@@ -7,6 +7,8 @@ use std::io::{Cursor, Read};
 
 use roxmltree::{Document, Node, ParsingOptions};
 
+mod spreadsheet;
+
 /// Bigger attachments get no preview.
 pub const MAX_BYTES: usize = 25 * 1024 * 1024;
 /// At most this much of one part of the file is unpacked (a small zip can unpack to gigabytes).
@@ -112,8 +114,17 @@ fn word(zip: &mut Zip) -> Result<Preview, String> {
         }
         outer = Some(p.range());
         let mut line = String::new();
+        let mut equation = None;
         for n in p.descendants() {
-            if is(&n, "t") {
+            if within(&n, equation.clone()) {
+                continue;
+            }
+            if is(&n, "oMath") || is(&n, "oMathPara") || is(&n, "f") {
+                // A fraction must not collapse to the digits of its numerator and denominator.
+                equation = Some(n.range());
+                line.push_str("[equation]");
+                more = true;
+            } else if is(&n, "t") {
                 line.push_str(n.text().unwrap_or(""));
             } else if is(&n, "tab") {
                 line.push('\t');
@@ -124,6 +135,7 @@ fn word(zip: &mut Zip) -> Result<Preview, String> {
                 break;
             }
         }
+        more |= line.chars().nth(MAX_PARAGRAPH).is_some();
         let line = short(line, MAX_PARAGRAPH);
         if paragraphs.len() == MAX_PARAGRAPHS {
             more = true;
@@ -151,28 +163,8 @@ fn column(reference: &str) -> Option<usize> {
 fn excel(zip: &mut Zip) -> Result<Preview, String> {
     let book = part(zip, "xl/workbook.xml")?.ok_or("this is not an Excel file")?;
     let book = xml(&book)?;
-    let first = book.descendants().find(|n| is(n, "sheet")).ok_or("the workbook has no sheets")?;
-    let raw_name = first.attribute("name").unwrap_or("Sheet 1");
-    let name = short(crate::attachments::display_name(raw_name), 100);
-    let rel = first
-        .attributes()
-        .find(|a| a.name() == "id" && a.namespace().is_some_and(|ns| ns.contains("relationships")))
-        .map(|a| a.value().to_string());
-    let mut path = "xl/worksheets/sheet1.xml".to_string();
-    if let (Some(rel), Some(rels)) = (rel, part(zip, "xl/_rels/workbook.xml.rels")?) {
-        let rels = xml(&rels)?;
-        if let Some(target) = rels
-            .descendants()
-            .find(|n| is(n, "Relationship") && n.attribute("Id") == Some(&rel))
-            .and_then(|n| n.attribute("Target"))
-        {
-            // Only a place inside the workbook's own folder.
-            let target = target.trim_start_matches('/').trim_start_matches("xl/");
-            if !target.contains("..") {
-                path = format!("xl/{target}");
-            }
-        }
-    }
+    let (name, path) = spreadsheet::visible_sheet(zip, &book)?;
+    let formats = spreadsheet::Formats::new(zip, &book)?;
     let shared: Vec<String> = match part(zip, "xl/sharedStrings.xml")? {
         Some(text) => {
             let doc = xml(&text)?;
@@ -201,15 +193,17 @@ fn excel(zip: &mut Zip) -> Result<Preview, String> {
     };
     let sheet = part(zip, &path)?.ok_or("the first sheet is missing")?;
     let sheet = xml(&sheet)?;
+    let hidden = spreadsheet::hidden_columns(&sheet)?;
     let mut rows: Vec<Vec<String>> = Vec::new();
     let (mut more_rows, mut more_cols) = (false, false);
     let mut outer_row = None;
+    let mut next_row = 1;
     for row in sheet.descendants().filter(|n| is(n, "row")) {
         if within(&row, outer_row.clone()) {
             continue;
         }
         outer_row = Some(row.range());
-        let number: usize = row.attribute("r").and_then(|r| r.parse().ok()).unwrap_or(rows.len() + 1);
+        let number: usize = row.attribute("r").and_then(|r| r.parse().ok()).unwrap_or(next_row);
         if number == 0 {
             continue;
         }
@@ -217,18 +211,29 @@ fn excel(zip: &mut Zip) -> Result<Preview, String> {
             more_rows = true;
             break;
         }
+        next_row = number + 1;
+        if spreadsheet::hidden(row) {
+            continue;
+        }
         while rows.len() < number {
             rows.push(Vec::new());
         }
         let cells = &mut rows[number - 1];
+        let mut next_column = 0;
         for c in row.children().filter(|n| is(n, "c")) {
-            let col = c.attribute("r").and_then(column).unwrap_or(cells.len());
+            let col = c.attribute("r").and_then(column).unwrap_or(next_column);
+            next_column = col + 1;
             if col >= MAX_COLS {
                 more_cols = true;
                 continue;
             }
+            if hidden[col] {
+                continue;
+            }
             let value = c.children().find(|n| is(n, "v")).and_then(|v| v.text()).unwrap_or("");
             let text = match c.attribute("t") {
+                _ if value.is_empty() && c.children().any(|n| is(&n, "f")) => "[no result]".to_string(),
+                None | Some("n") => formats.number(c, value),
                 Some("s") => value.parse::<usize>().ok().and_then(|i| shared.get(i)).cloned().unwrap_or_default(),
                 Some("inlineStr") => {
                     let mut text = String::new();
@@ -428,11 +433,19 @@ pub mod tests {
             "<w:document {W}><w:body><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:body></w:document>",
             "a".repeat(100_000)
         );
-        let Ok(Preview::Document { paragraphs, .. }) = preview(&zip_of(&[("word/document.xml", &doc)]), Kind::Word)
-        else {
-            panic!()
-        };
+        let data = zip_of(&[("word/document.xml", &doc)]);
+        let Preview::Document { paragraphs, more } = preview(&data, Kind::Word).unwrap() else { panic!() };
         assert_eq!(paragraphs[0].chars().count(), MAX_PARAGRAPH);
+        assert!(more);
+    }
+
+    #[test]
+    fn math_is_marked_instead_of_joining_numerator_and_denominator() {
+        let doc = r#"<document><p><oMath><f><num><t>1</t></num><den><t>2</t></den></f></oMath></p></document>"#;
+        let data = zip_of(&[("word/document.xml", doc)]);
+        let Preview::Document { paragraphs, more } = preview(&data, Kind::Word).unwrap() else { panic!() };
+        assert_eq!(paragraphs, ["[equation]"]);
+        assert!(more);
     }
 
     #[test]

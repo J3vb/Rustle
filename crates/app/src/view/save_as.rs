@@ -6,6 +6,42 @@ use rustle_domain::{AttachmentInfo, MessageId};
 use super::MailView;
 use crate::state::Status;
 
+/// Preview detection can use MIME type. Opening a file on disk depends on its
+/// final extension. A missing or mismatched extension must never imply Open.
+#[derive(Clone, Copy)]
+pub(super) enum PreviewAction {
+    Open(&'static str),
+    Save,
+}
+
+impl PreviewAction {
+    pub(super) fn for_name(filename: &str, extension: &str, label: &'static str) -> Self {
+        let name = crate::attachments::safe_file_name(filename);
+        let path = std::path::Path::new(&name);
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+            && crate::attachments::safe_to_open(path)
+        {
+            Self::Open(label)
+        } else {
+            Self::Save
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Open(label) => label,
+            Self::Save => "Save as…",
+        }
+    }
+
+    pub(super) fn run(self, view: &mut MailView, id: MessageId, att: AttachmentInfo, cx: &mut Context<MailView>) {
+        match self {
+            Self::Open(_) => view.open_attachment(id, att, cx),
+            Self::Save => view.save_attachment_as(id, att, cx),
+        }
+    }
+}
+
 impl MailView {
     /// Ask where to save an attachment, then write it there. The file is not opened.
     pub(super) fn save_attachment_as(&mut self, message: MessageId, att: AttachmentInfo, cx: &mut Context<Self>) {
@@ -74,5 +110,19 @@ impl MailView {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PreviewAction;
+
+    #[test]
+    fn a_preview_does_not_authorize_opening_a_file_by_mime_alone() {
+        let pdf = |name| PreviewAction::for_name(name, "pdf", "Open in PDF app").label();
+        assert_eq!(pdf("offer.PDF"), "Open in PDF app");
+        assert_eq!(pdf("offer"), "Save as…");
+        assert_eq!(pdf("offer.pdf.exe"), "Save as…");
+        assert_eq!(pdf("offer.xlsx"), "Save as…");
     }
 }

@@ -118,11 +118,12 @@ impl MailView {
             };
             // Drop the Store before scanning/parsing so locking releases the DB connection promptly.
             drop(store);
+            let files = rustle_protocol::mime::AttachmentSource::parse(raw);
             for (index, kind, name) in wanted {
                 if worker_cancel.load(Ordering::SeqCst) {
                     break;
                 }
-                let result = match rustle_protocol::mime::attachment_bytes(&raw, index) {
+                let result = match files.as_ref().and_then(|files| files.bytes(index)) {
                     None => Err(failed("attachment not found")),
                     Some(data) => {
                         let limit = crate::scan::limit_for(data.len());
@@ -187,18 +188,19 @@ impl MailView {
         let state = self.office.get(&(id, att.index))?;
         let ix = att.index;
         let a = att.clone();
-        let app = match kind(&att.filename, &att.mime) {
-            Some(Kind::Excel) => "Open in Excel",
-            _ => "Open in Word",
+        let (extension, label) = match kind(&att.filename, &att.mime) {
+            Some(Kind::Excel) => ("xlsx", "Open in Excel"),
+            _ => ("docx", "Open in Word"),
         };
+        let action = super::save_as::PreviewAction::for_name(&att.filename, extension, label);
         let note = match state {
             OfficeView::Flagged(by) => return Some(super::pdf_preview::flagged_warning(ix, &att.filename, by)),
             OfficeView::Loading => "Checking and reading…".to_string(),
             OfficeView::Failed(e) => format!("No preview: {e}"),
             OfficeView::Ready(preview, checked) => {
                 let what = match preview {
-                    Preview::Document { more: true, .. } => "The start of the document.".to_string(),
-                    Preview::Document { .. } => "The whole document, as text.".to_string(),
+                    Preview::Document { more: true, .. } => "Partial text. Some content was omitted.".to_string(),
+                    Preview::Document { .. } => "Document text preview.".to_string(),
                     Preview::Sheet { name, more_rows, more_cols, .. } => {
                         let more = if *more_rows || *more_cols { ", the top left part" } else { "" };
                         format!("Sheet \"{name}\"{more}.")
@@ -215,9 +217,9 @@ impl MailView {
             .child(div().text_color(Theme::bright()).child(crate::attachments::display_name(&att.filename)))
             .child(div().flex_1().min_w_0().truncate().text_color(Theme::muted()).child(note))
             .child(
-                hint_button(("open-office", ix), app, "")
+                hint_button(("open-office", ix), action.label(), "")
                     .debug_selector(move || format!("open-office-{ix}"))
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_attachment(id, a.clone(), cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| action.run(this, id, a.clone(), cx))),
             );
         let mut col = div()
             .id(("office-preview", ix))
@@ -239,16 +241,32 @@ impl MailView {
                 col = col.child(text);
             }
             OfficeView::Ready(Preview::Sheet { rows, .. }, _) if !rows.is_empty() => {
-                let mut table = card().flex().flex_col().text_xs().overflow_hidden();
+                let mut table = card()
+                    .id(("office-sheet", ix))
+                    .debug_selector(move || format!("office-sheet-{ix}"))
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .text_xs()
+                    .overflow_x_scroll();
                 for (r, row) in rows.iter().enumerate() {
-                    let mut line = div().flex().when(r > 0, |d| d.border_t_1().border_color(Theme::row_border()));
+                    let mut line = div()
+                        .flex()
+                        .w(px(144. * row.len() as f32))
+                        .when(r > 0, |d| d.border_t_1().border_color(Theme::row_border()));
                     for cell in row {
-                        line =
-                            line.child(div().w(px(96.)).flex_none().px_1().py(px(2.)).truncate().child(cell.clone()));
+                        line = line.child(div().w(px(144.)).flex_none().px_1().py(px(2.)).child(cell.clone()));
                     }
                     table = table.child(line);
                 }
-                col = col.child(table);
+                col = col
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(Theme::muted())
+                            .child("Scroll sideways for more columns. Raw values lack Excel formatting."),
+                    )
+                    .child(table);
             }
             _ => {}
         }

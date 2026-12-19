@@ -11,7 +11,7 @@ use rustle_domain::{Address, AttachmentInfo, BodyImage, BodyLine, MessageBody, O
 mod body;
 mod file;
 mod text;
-pub use file::{eml_as_text, every_file_part, shown_name};
+pub use file::{AttachmentSource, eml_as_text, every_file_part, shown_name};
 use text::{clean, plain_lines, push_span, strip_prefixes, tidy};
 
 /// Wide enough that html2text never wraps: the reading pane wraps to its own width.

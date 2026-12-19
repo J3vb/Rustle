@@ -38,6 +38,7 @@ fn word_and_excel_attachments_show_a_preview(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("office-preview-0").is_some(), "Word preview drawn");
     assert!(cx.debug_bounds("open-office-0").is_some(), "open-in-Word button is there");
     assert!(cx.debug_bounds("office-preview-1").is_some(), "Excel preview drawn");
+    assert!(cx.debug_bounds("office-sheet-1").is_some(), "the sheet has its own horizontal scroll area");
     assert!(cx.debug_bounds("office-preview-2").is_some(), "a broken file still gets its bar");
     view.read_with(cx, |v, _| {
         match v.office.get(&(id, 0)) {
