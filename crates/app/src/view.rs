@@ -461,6 +461,7 @@ pub struct MailView {
     /// Waiting for an approved picture download or scan before taking the print snapshot.
     pending_print: Option<MessageId>,
     before_print: Option<Status>,
+    print_timer: Option<gpui::Task<()>>,
     /// Open print preview windows, closed on quit or lock.
     print_windows: Vec<gpui::WindowHandle<print::PrintView>>,
     /// In a one-mail window: the main window, to tell it when the mail was deleted or moved here.
@@ -665,6 +666,7 @@ impl MailView {
             text_windows: Vec::new(),
             pending_print: None,
             before_print: None,
+            print_timer: None,
             print_windows: Vec::new(),
             main: None,
             told_main: false,
@@ -798,6 +800,7 @@ impl Render for MailView {
         if self.away.away.locking {
             self.pending_print = None;
             self.before_print = None;
+            self.print_timer = None;
             self.clear_web_for_lock();
             return div().size_full().bg(Theme::bg()).into_any_element();
         }

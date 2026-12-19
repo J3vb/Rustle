@@ -923,3 +923,49 @@ fn printing_waits_for_a_scheduled_scan_retry(cx: &mut TestAppContext) {
     assert_eq!(seen.borrow().asked, 2);
     assert_eq!(seen.borrow().loads.last().unwrap().1, vec![rustle_protocol::original::picture_address(LOGO)]);
 }
+
+#[gpui::test]
+fn repeated_scan_timeouts_still_print_the_text_once_without_the_picture(cx: &mut TestAppContext) {
+    use super::super::picture_check::Check;
+
+    let (view, rec, cx, seen, first, _) = open_shop_mail(cx);
+    click(cx, "show-pictures");
+    view.read_with(cx, |v, _| v.state.store().save_web_image(LOGO, "image/png", TINY_PNG).unwrap());
+    rec.events.try_send(Event::ImagesReady { message: first }).unwrap();
+    cx.run_until_parked();
+    let data = view.read_with(cx, |v, _| v.state.pictures[LOGO].data.clone());
+    view.update(cx, |v, cx| v.picture_answered((LOGO.into(), data.clone(), Some(Check::Refused(None))), cx));
+    cx.run_until_parked();
+    click(cx, "print");
+    // Simulate a slow retry instead of letting the synchronous test scanner answer it.
+    view.update(cx, |v, cx| v.picture_answered((LOGO.into(), data.clone(), Some(Check::Running)), cx));
+    cx.executor().advance_clock(Duration::from_secs(12));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 1);
+    view.update(cx, |v, cx| v.picture_answered((LOGO.into(), data, Some(Check::Refused(None))), cx));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(9));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 2);
+    assert!(seen.borrow().html.contains("Thanks for your order"));
+    assert!(seen.borrow().loads.last().unwrap().1.is_empty());
+    view.read_with(cx, |v, _| assert_eq!(v.pending_print, None));
+    cx.executor().advance_clock(Duration::from_secs(12));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 2, "a later successful retry cannot print again");
+}
+
+#[gpui::test]
+fn leaving_the_mail_cancels_the_print_deadline(cx: &mut TestAppContext) {
+    let (view, _rec, cx, seen, _, second) = open_shop_mail(cx);
+    click(cx, "show-pictures");
+    click(cx, "print");
+    click(cx, "message-1");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.reading().unwrap().id, second);
+        assert!(v.pending_print.is_none() && v.print_timer.is_none());
+    });
+    cx.executor().advance_clock(Duration::from_secs(30));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 1);
+}

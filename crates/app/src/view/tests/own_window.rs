@@ -245,3 +245,43 @@ fn sending_in_the_main_window_does_not_report_success_in_a_reader(cx: &mut TestA
     reader.read_with(own, |r, _| assert!(!matches!(r.state.status, Status::Ok(_))));
     assert!(own.debug_bounds("reader-status").is_none());
 }
+
+#[gpui::test]
+fn the_reader_finishes_its_own_reply_without_claiming_another_delivery(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    view.read_with(cx, |v, _| v.state.store().save_body(first, RAW_WITH_ATTACHMENT).unwrap());
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    reader.update(own, |r, _| r.settings.undo_send_seconds = 10);
+    own.simulate_keystrokes("ctrl-r");
+    own.simulate_input("Thanks!");
+    own.simulate_keystrokes("ctrl-enter");
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    rec.events.try_send(Event::SendQueued { account, id: rustle_domain::OutboxId(1) }).unwrap();
+    cx.run_until_parked();
+    assert!(own.debug_bounds("undo-send").is_some());
+    cx.executor().advance_clock(Duration::from_secs(11));
+    cx.run_until_parked();
+    assert!(own.debug_bounds("undo-send").is_none());
+    rec.events.try_send(Event::MessageSent { account, saved_copy: true, copy_failed: false }).unwrap();
+    cx.run_until_parked();
+    reader.read_with(own, |r, _| assert_eq!(r.state.status, Status::Ok("Your message was queued.".into())));
+}
+
+#[gpui::test]
+fn a_reader_finishes_adding_its_own_invitation_answer(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_invites());
+    open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    click(own, "invite-accept");
+    reader.read_with(own, |r, _| assert!(matches!(&r.state.status, Status::Ok(s) if s.starts_with("Adding"))));
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    rec.events.try_send(Event::SendQueued { account, id: rustle_domain::OutboxId(1) }).unwrap();
+    rec.events.try_send(Event::MessageSent { account, saved_copy: false, copy_failed: false }).unwrap();
+    cx.run_until_parked();
+    reader.read_with(own, |r, _| assert_eq!(r.state.status, Status::Ok("Your answer was queued.".into())));
+}

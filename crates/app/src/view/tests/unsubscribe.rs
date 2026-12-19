@@ -153,3 +153,52 @@ fn a_reader_unsubscribe_error_is_kept_in_the_main_notice_list(cx: &mut TestAppCo
         assert!(v.state.notices.iter().any(|n| n.text.contains("Could not unsubscribe (offline)")));
     });
 }
+
+#[gpui::test]
+fn retrying_unsubscribe_replaces_only_the_same_messages_failure(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let id = open_first_with_body(&view, cx, list_mail(ONE_CLICK).as_bytes());
+    click(cx, "unsubscribe");
+    click(cx, "unsubscribe-go");
+    rec.events.try_send(Event::Unsubscribed { message: id, error: Some("offline".into()) }).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(matches!(&v.state.status, Status::Error(t) if t.contains("offline"))));
+
+    click(cx, "unsubscribe");
+    click(cx, "unsubscribe-go");
+    view.read_with(cx, |v, _| assert!(!matches!(v.state.status, Status::Error(_))));
+    rec.events.try_send(Event::Unsubscribed { message: id, error: None }).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(matches!(&v.state.status, Status::Ok(t) if t.starts_with("Unsubscribed")));
+        assert!(v.state.notices.iter().any(|n| n.text.contains("offline")));
+    });
+
+    click(cx, "unsubscribe");
+    click(cx, "unsubscribe-go");
+    rec.events.try_send(Event::Unsubscribed { message: id, error: Some("offline".into()) }).unwrap();
+    cx.run_until_parked();
+    view.update(cx, |v, _| v.state.status = Status::Error("Draft not saved".into()));
+    click(cx, "unsubscribe");
+    click(cx, "unsubscribe-go");
+    rec.events.try_send(Event::Unsubscribed { message: id, error: None }).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Error("Draft not saved".into())));
+}
+
+#[gpui::test]
+fn a_rejected_unsubscribe_request_can_be_retried(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let id = open_first_with_body(&view, cx, list_mail(ONE_CLICK).as_bytes());
+    rec.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    click(cx, "unsubscribe");
+    click(cx, "unsubscribe-go");
+    view.read_with(cx, |v, _| {
+        assert!(!v.state.pending_unsubscribe.contains(&id));
+        assert!(matches!(&v.state.status, Status::Error(t) if t.contains("could not start")));
+    });
+    rec.refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+    click(cx, "unsubscribe");
+    click(cx, "unsubscribe-go");
+    assert_eq!(unsubscribes(&rec).len(), 1);
+}

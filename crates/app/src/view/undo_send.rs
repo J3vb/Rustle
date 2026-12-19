@@ -10,6 +10,7 @@ use rustle_engine::{Command, Event};
 
 use super::MailView;
 use crate::account_form::button;
+use crate::state::Status;
 use crate::theme::{Theme, scaled};
 
 /// A new send can still be checked while other Undo buttons are counting down.
@@ -59,8 +60,13 @@ impl MailView {
             Event::SendQueued { account, id } if account == owner => {
                 let Some((_, until, name)) = undo.pending.take() else { return };
                 undo.ready.push((*id, name));
-                // Not "sends at 17:18": the wait is only there to undo it.
-                self.state.status = crate::state::Status::Ok("Sending…".into());
+                // Only this queue acknowledgement belongs to the reader. Delivery events
+                // have no message id. The Undo bar itself shows how long sending can wait.
+                if !self.reader {
+                    self.state.status = Status::Ok("Sending…".into());
+                } else if !matches!(self.state.status, Status::Error(_)) && self.before_print.is_none() {
+                    self.state.status = Status::Ok("Your message was queued.".into());
+                }
                 let left = (until - chrono::Utc::now().timestamp_millis()).max(0) as u64;
                 let id = *id;
                 cx.spawn(async move |this, cx| {
@@ -87,8 +93,7 @@ impl MailView {
     fn undo_send(&mut self, id: OutboxId, cx: &mut Context<Self>) {
         if self.compose.is_some() {
             // Only one message can be open to write: the bar stays until the time is up.
-            self.state.status =
-                crate::state::Status::Error("Close the message you are writing first, then press Undo.".into());
+            self.state.status = Status::Error("Close the message you are writing first, then press Undo.".into());
             cx.notify();
             return;
         }
@@ -101,7 +106,7 @@ impl MailView {
             self.expire_undo(id, cx);
             // The wait was only there to undo it: sending again starts a new one.
             compose.update(cx, |c, _| c.forget_schedule());
-            self.state.status = crate::state::Status::Ok("Not sent. You can change it and send it again.".into());
+            self.state.status = Status::Ok("Not sent. You can change it and send it again.".into());
         }
         cx.notify();
     }

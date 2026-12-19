@@ -273,6 +273,10 @@ impl MailState {
                     && matches!(&self.body, BodyView::Ready(id, _) if id == message)
                     && !matches!(self.status, Status::Error(_))
                 {
+                    self.unsubscribe_error = match &result {
+                        Status::Error(text) => Some((*message, text.clone())),
+                        _ => None,
+                    };
                     self.status = result;
                 } else if self.single.is_none()
                     && let Status::Error(text) = result

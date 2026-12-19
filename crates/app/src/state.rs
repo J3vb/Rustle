@@ -157,6 +157,8 @@ pub struct MailState {
     pub status: Status,
     /// Only the window requesting an unsubscribe may display its result.
     pub pending_unsubscribe: HashSet<MessageId>,
+    /// A retry can clear this specific failure while preserving a newer problem.
+    unsubscribe_error: Option<(MessageId, String)>,
     pub last_sync: Option<chrono::DateTime<chrono::Local>>,
     pub body: BodyView,
     /// The mail that reading took out of this window's unread results.
@@ -301,6 +303,7 @@ impl MailState {
             selected_message: None,
             status: Status::Idle,
             pending_unsubscribe: HashSet::new(),
+            unsubscribe_error: None,
             last_sync: None,
             body: BodyView::Nothing,
             auto_read: None,

@@ -11,11 +11,41 @@ type Specificity = (usize, usize, usize);
 type Priority = (bool, bool, Specificity, usize);
 type Element = HashSet<String>;
 
+/// Consecutive elements joined by '>'. Each element must match all its names.
+type Chain = Vec<Vec<String>>;
+
 struct Rule {
-    selector: Vec<Vec<String>>,
+    target: Vec<String>,
+    parents: Chain,
+    ancestors: Vec<Chain>,
     specificity: Specificity,
     order: usize,
     declarations: Declarations,
+}
+
+impl Rule {
+    fn matches(&self, keys: &Element, ancestors: &[Element]) -> bool {
+        if !self.target.iter().all(|key| keys.contains(key)) || self.parents.len() > ancestors.len() {
+            return false;
+        }
+        let (mut above, parents) = ancestors.split_at(ancestors.len() - self.parents.len());
+        if !matches_chain(&self.parents, parents) {
+            return false;
+        }
+        // A space allows a gap. Find the nearest complete chain, since a
+        // closer match for just its last element may have the wrong parent.
+        for chain in self.ancestors.iter().rev() {
+            let Some(start) = above.windows(chain.len()).rposition(|nodes| matches_chain(chain, nodes)) else {
+                return false;
+            };
+            above = &above[..start];
+        }
+        true
+    }
+}
+
+fn matches_chain(chain: &[Vec<String>], nodes: &[Element]) -> bool {
+    chain.iter().zip(nodes).all(|(names, node)| names.iter().all(|key| node.contains(key)))
 }
 
 #[derive(Default)]
@@ -132,9 +162,22 @@ impl PrintRules {
 
     /// Tags, classes, ids and their combinations, optionally scoped by ancestors.
     fn add_selector(&mut self, selector: &str, declarations: Declarations) {
-        let mut parts = Vec::new();
+        let mut ancestors = Vec::new();
+        let mut parents = Chain::new();
+        let mut child = false;
         let mut specificity = (0, 0, 0);
-        for mut part in selector.split_ascii_whitespace() {
+        for mut part in selector.replace('>', " > ").split_ascii_whitespace() {
+            if part == ">" {
+                if child || parents.is_empty() {
+                    return;
+                }
+                child = true;
+                continue;
+            }
+            if !child && !parents.is_empty() {
+                ancestors.push(std::mem::take(&mut parents));
+            }
+            child = false;
             let mut names = Vec::new();
             while !part.is_empty() {
                 let prefix = part.starts_with(['.', '#']);
@@ -161,10 +204,14 @@ impl PrintRules {
                 }
                 part = &part[end..];
             }
-            parts.push(names);
+            parents.push(names);
         }
-        let Some(key) = parts.last().and_then(|names| names.last()).cloned() else { return };
-        let rule = Rule { selector: parts, specificity, order: self.order, declarations };
+        if child {
+            return;
+        }
+        let Some(target) = parents.pop() else { return };
+        let Some(key) = target.last().cloned() else { return };
+        let rule = Rule { target, parents, ancestors, specificity, order: self.order, declarations };
         self.rules.entry(key).or_default().push(rule);
     }
 
@@ -181,11 +228,7 @@ impl PrintRules {
             }
         };
         for rule in keys.iter().filter_map(|key| self.rules.get(key)).flatten() {
-            let Some((target, parents)) = rule.selector.split_last() else { continue };
-            let mut above = ancestors.iter().rev();
-            if target.iter().all(|key| keys.contains(key))
-                && parents.iter().rev().all(|part| above.any(|node| part.iter().all(|key| node.contains(key))))
-            {
+            if rule.matches(keys, ancestors) {
                 apply(rule.declarations, false, rule.specificity, rule.order);
             }
         }

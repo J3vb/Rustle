@@ -461,3 +461,35 @@ fn print_keeps_a_visible_child_inside_a_visibility_hidden_container() {
         assert!(!printed.contains(omitted), "{printed}");
     }
 }
+
+#[test]
+fn print_resolves_direct_child_rules_without_hiding_grandchildren() {
+    for selector in ["div > .x", "div>.x", "div> .x", "div >.x"] {
+        let html = format!(
+            r#"<style>{selector} {{ display:none }}</style>
+            <div><p class="x">Hidden teaser</p><section><p class="x">Grandchild</p></section>
+            <p class="x" style="display:block">Inline</p></div>"#
+        );
+        let (page, _) = safe_page(&html);
+        let printed = print_page("Test", &[], Some(&page), "");
+        assert!(!printed.contains("Hidden teaser"), "{selector}");
+        assert!(printed.contains("<p>Grandchild</p>") && printed.contains("<p>Inline</p>"), "{selector}");
+    }
+}
+
+#[test]
+fn print_honours_a_more_specific_child_rule_that_restores_the_amount() {
+    let html = r#"<style>.x{display:none} div > .x{display:block}
+        .letter > section p > .preview {display:none!important}
+        div >> .other, > .other, .other > {display:none}
+        </style>
+        <div class="letter"><p class="x">Amount due</p><p class="other">Visible text</p>
+        <section><section><p><span class="preview" style="display:block">Hidden extra</span></p></section></section>
+        </div><p class="x">Outside</p>"#;
+    let (page, _) = safe_page(html);
+    let printed = print_page("Test", &[], Some(&page), "");
+    assert!(printed.contains("<p>Amount due</p>") && printed.contains("<p>Visible text</p>"));
+    for hidden in ["Outside", "Hidden extra", ".letter", "display:block"] {
+        assert!(!printed.contains(hidden), "{printed}");
+    }
+}

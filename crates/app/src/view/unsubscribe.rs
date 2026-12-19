@@ -136,8 +136,14 @@ impl MailView {
         tracing::info!(mail = id.0, way = way.kind(), "unsubscribe asked");
         match way {
             Way::OneClick { url, .. } => {
-                if self.state.pending_unsubscribe.insert(id) {
-                    self.send_all(vec![Command::Unsubscribe { message: id, url }]);
+                if !self.state.begin_unsubscribe(id) {
+                    return;
+                }
+                if !self.engine.offer(Command::Unsubscribe { message: id, url }) {
+                    self.state.apply_event(&rustle_engine::Event::Unsubscribed {
+                        message: id,
+                        error: Some("could not start the request".into()),
+                    });
                 }
             }
             Way::Mail(parts) => {

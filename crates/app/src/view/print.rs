@@ -22,6 +22,8 @@ use crate::theme::Theme;
 
 /// The print window opens when the page had a moment to load.
 const SETTLE: Duration = Duration::from_millis(700);
+/// Allow a scanner retry, but a stalled scanner or download must not prevent printing the text.
+const PICTURE_WAIT: Duration = Duration::from_secs(20);
 const WAITING: &str = "Waiting for pictures before printing…";
 
 impl MailView {
@@ -45,20 +47,36 @@ impl MailView {
         }
     }
 
-    /// Take one snapshot after the requested pictures have arrived and passed
-    /// their checks. Never fetch blocked pictures just because Print was pressed.
+    /// Wait once per request. A retry or another click must not restart the clock.
     pub(super) fn sync_print(&mut self, cx: &mut Context<Self>) {
+        self.try_print(false, cx);
+        if self.pending_print.is_some() && self.print_timer.is_none() {
+            self.print_timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(PICTURE_WAIT).await;
+                let _ = this.update(cx, |view, cx| {
+                    view.try_print(true, cx);
+                    cx.notify();
+                });
+            }));
+        }
+    }
+
+    /// Take one snapshot with only the pictures that have passed their checks,
+    /// even at the deadline. Never fetch blocked pictures just because Print was pressed.
+    fn try_print(&mut self, expired: bool, cx: &mut Context<Self>) {
         let Some(id) = self.pending_print else { return };
         let current = matches!(&self.state.body, BodyView::Ready(open, _) if *open == id)
             && self.state.reading().is_some_and(|m| m.id == id)
             && !self.is_locked(cx);
         if current
+            && !expired
             && (self.engine.images_pending(id)
                 || self.state.page_picture_names().iter().any(|src| self.print_picture_waiting(src)))
         {
             return;
         }
         self.pending_print = None;
+        self.print_timer = None;
         if let Some(previous) = self.before_print.take()
             && matches!(&self.state.status, Status::Ok(text) if text == WAITING)
         {
