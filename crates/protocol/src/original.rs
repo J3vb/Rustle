@@ -164,18 +164,17 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
         ..Default::default()
     };
     let dom = parse_document(RcDom::default(), opts).from_utf8().read_from(&mut html.as_bytes()).ok()?;
-    let print_rules = if plain { print_rules::PrintRules::read(&dom) } else { None };
+    if plain {
+        print_rules::prune(&dom);
+    }
     let mut pictures: Vec<String> = Vec::new();
     let mut todo = vec![(dom.document.clone(), false)];
     while let Some((node, ancestor_hidden)) = todo.pop() {
         node.children.borrow_mut().retain(|child| match &child.data {
             NodeData::Element { name, attrs, .. } => {
                 let in_svg = &*name.ns == "http://www.w3.org/2000/svg";
-                // Discard the whole hidden subtree before stripping sender styles.
-                let omit = plain
-                    && (str::eq_ignore_ascii_case(&name.local, "style")
-                        || is_element_hidden(&attrs.borrow())
-                        || print_rules.as_ref().is_some_and(|rules| rules.hides(&attrs.borrow())));
+                // Print visibility has been resolved. No sender styles may affect the print header.
+                let omit = plain && str::eq_ignore_ascii_case(&name.local, "style");
                 !is_banned(&name.local, in_svg) && !omit
             }
             // Comments can hide markup for other mail programs; a doctype of the mail's

@@ -392,3 +392,72 @@ fn print_preserves_content_when_display_rules_might_be_overridden() {
         assert!(printed.contains("<p>keep</p>"), "{html}");
     }
 }
+
+#[test]
+fn print_resolves_conflicting_inline_visibility_in_order_and_by_importance() {
+    for style in [
+        "display:none;display:block",
+        "visibility:hidden;VISIBILITY:visible",
+        "opacity:0;opacity:1",
+        "display:block !important; display:none",
+        "display:none !important;display:block ! important",
+        "display:none;all:initial",
+        "--note:';display:none;';color:green",
+        "--display:none;color:green",
+    ] {
+        let html = format!(r#"<p style="{style}">Amount due</p>"#);
+        let (page, _) = safe_page(&html);
+        let printed = print_page("Test", &[], Some(&page), "");
+        assert!(printed.contains("<p>Amount due</p>"), "{style}: {printed}");
+    }
+    for style in [
+        "display:block;display:none",
+        "display:none !important;display:block",
+        "opacity:1;opacity:0%",
+        "display:none;display:block;visibility:hidden",
+        "font-family:'Some Font';background:rgb(1,2,3);display:none",
+    ] {
+        let html = format!(r#"<p style="{style}">preview only</p>"#);
+        let (page, _) = safe_page(&html);
+        let printed = print_page("Test", &[], Some(&page), "");
+        assert!(!printed.contains("preview only"), "{style}: {printed}");
+    }
+}
+
+#[test]
+fn print_applies_newsletter_visibility_without_copying_sender_styles() {
+    let html = r#"<style>
+        .letter { color:rgb(4,5,6); font-family:"Example" }
+        .letter p.preview { display:none !important }
+        .phone { display:none }
+        @media only screen and (max-width:480px) { .phone { display:block } }
+        @media print { .paperless { visibility:hidden } }
+        #teaser { opacity:0 }
+        .amount { display:none }
+    </style>
+    <style>.amount { display:table-cell }</style>
+    <div class="letter"><p class="preview" style="display:block">Hidden preview</p>
+        <p class="phone">Mobile duplicate</p><p id="teaser">Extra teaser</p>
+        <p class="paperless">Screen only</p><p class="amount">Amount due</p></div>
+    <p class="preview">Other preview</p>"#;
+    let (page, _) = safe_page(html);
+    let printed = print_page("Invoice", &[], Some(&page), "");
+    for hidden in ["Hidden preview", "Mobile duplicate", "Extra teaser", "Screen only", "Example", ".letter"] {
+        assert!(!printed.contains(hidden), "{printed}");
+    }
+    assert!(printed.contains("<p>Amount due</p>"));
+    assert!(printed.contains("<p>Other preview</p>"));
+}
+
+#[test]
+fn print_keeps_a_visible_child_inside_a_visibility_hidden_container() {
+    let html = r#"<div style="visibility:hidden">teaser
+        <span>duplicate</span><strong style="visibility:visible">Total</strong>
+        <img src="cid:hidden-preview"></div>"#;
+    let (page, _) = safe_page(html);
+    let printed = print_page("Test", &[], Some(&page), "");
+    assert!(printed.contains("<strong>Total</strong>"), "{printed}");
+    for omitted in ["teaser", "duplicate", "hidden-preview"] {
+        assert!(!printed.contains(omitted), "{printed}");
+    }
+}
