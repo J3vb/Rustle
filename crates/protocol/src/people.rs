@@ -14,7 +14,7 @@ use crate::contacts::RemoteContact;
 
 pub const PEOPLE_BASE: &str = "https://people.googleapis.com/v1";
 /// Pages followed at most per list (1000 contacts each).
-const MAX_PAGES: usize = 50;
+const MAX_PAGES: usize = 1000;
 
 pub struct PeopleClient {
     http: reqwest::Client,

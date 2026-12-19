@@ -88,7 +88,9 @@ fn auth_failed_any(headers: &[String], from_domain: Option<&str>) -> bool {
     let mut spf: Option<String> = None;
     let mut dkim_pass = false;
     // Only the receiving server's own results count: a field a sender put in the mail
-    // beforehand names another server (RFC 8601 §5), and must not outvote it.
+    // names another server (RFC 8601 §5). A sender can also copy the receiving server's
+    // name, so only the topmost field (added last, by the server) can say "pass"; a field
+    // further down with the same name can only add a failure.
     let server_of = |value: &str| {
         auth_results_parts(value)
             .first()
@@ -97,15 +99,19 @@ fn auth_failed_any(headers: &[String], from_domain: Option<&str>) -> bool {
             .unwrap_or_default()
     };
     let ours = headers.first().map(|v| server_of(v)).unwrap_or_default();
-    for value in headers.iter().filter(|v| server_of(v) == ours) {
+    for (n, value) in headers.iter().filter(|v| server_of(v) == ours).enumerate() {
+        let trusted = n == 0;
         for part in auth_results_parts(value).into_iter().skip(1) {
             let Some((method, rest)) = part.trim().split_once('=') else { continue };
             let method = method.trim().split('/').next().unwrap_or_default().trim().to_ascii_lowercase();
             let result = rest.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+            let failed = result == "fail";
             match method.as_str() {
-                "dmarc" if dmarc.is_none() => dmarc = Some(result),
-                "spf" if spf.is_none() => spf = Some(result),
-                "dkim" if result == "pass" => {
+                "dmarc" if failed && !trusted => dmarc = Some(result),
+                "dmarc" if trusted && dmarc.is_none() => dmarc = Some(result),
+                "spf" if failed && !trusted => spf = Some(result),
+                "spf" if trusted && spf.is_none() => spf = Some(result),
+                "dkim" if trusted && result == "pass" => {
                     // A pass that does not say for which domain cannot vouch for the sender.
                     let aligned = match (from_domain, dkim_clause_domain(rest)) {
                         (Some(from), Some(dkim_dom)) => safelink::same_site(&ascii_domain_of(&dkim_dom), from),

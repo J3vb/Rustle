@@ -349,7 +349,7 @@ BEGIN:VEVENT\nUID:pt24h\nSUMMARY:Exact24h\nDTSTART;TZID=Europe/Brussels:20260328
 #[test]
 fn each_window_has_its_own_budget() {
     let evs = cal("BEGIN:VEVENT\nUID:m\nSUMMARY:Tick\nDTSTART:20261201T000000Z\nDTEND:20261201T000100Z\n\
-RRULE:FREQ=MINUTELY\nEND:VEVENT");
+RRULE:FREQ=MINUTELY\nRDATE:20261203T003030Z\nEND:VEVENT");
     let ev = &evs[0];
     let start = ev.start.clone().unwrap();
     let frame = frame_of(&start);
@@ -358,17 +358,21 @@ RRULE:FREQ=MINUTELY\nEND:VEVENT");
     let windows = [(day(1, 0, 0), day(1, 23, 59)), (day(3, 0, 0), day(3, 1, 0))];
     let found = repeat(ev, ev.rrule.as_deref().unwrap(), start_f, frame, &windows).unwrap();
     assert_eq!(found.iter().filter(|t| **t <= windows[0].1).count(), usize::from(MAX_PER_EVENT));
-    assert_eq!(found.iter().filter(|t| **t >= windows[1].0).count(), 61, "the later window still gets its times");
+    assert_eq!(found.iter().filter(|t| **t >= windows[1].0).count(), 62, "the later window still gets its times");
 }
 
-/// Audit: a time the clock skips was always moved by one hour. On Lord Howe Island the
-/// clock jumps by half an hour, so 02:00 becomes 02:30, not 03:00.
+/// Audit: a time the clock skips was always moved by one hour. It is read with the offset
+/// from before the jump (RFC 5545), so it moves by the real jump: half an hour on Lord Howe.
 #[test]
 fn a_skipped_time_moves_by_the_real_jump() {
-    let lord_howe = DisplayZone::Zone(chrono_tz::Australia::Lord_Howe);
-    let evs = cal("BEGIN:VEVENT\nUID:lh\nSUMMARY:Early\nDTSTART;TZID=Australia/Lord_Howe:20261004T020000\n\
-DTEND;TZID=Australia/Lord_Howe:20261004T040000\nEND:VEVENT");
-    let found = expand(&evs, at(2026, 9, 1, 0, 0), at(2026, 11, 1, 0, 0), &lord_howe);
-    let starts: Vec<_> = found.iter().map(|o| o.start).collect();
-    assert_eq!(starts, vec![at(2026, 10, 4, 2, 30)]);
+    let one = |zone: &str, day: &str, time: &str, shown: DisplayZone| {
+        let evs = cal(&format!(
+            "BEGIN:VEVENT\nUID:x\nSUMMARY:Early\nDTSTART;TZID={zone}:{day}T{time}\nDURATION:PT10M\nEND:VEVENT"
+        ));
+        expand(&evs, at(2026, 3, 1, 0, 0), at(2026, 11, 1, 0, 0), &shown).iter().map(|o| o.start).collect::<Vec<_>>()
+    };
+    let lord_howe = || DisplayZone::Zone(chrono_tz::Australia::Lord_Howe);
+    assert_eq!(one("Australia/Lord_Howe", "20261004", "020000", lord_howe()), vec![at(2026, 10, 4, 2, 30)]);
+    assert_eq!(one("Australia/Lord_Howe", "20261004", "021500", lord_howe()), vec![at(2026, 10, 4, 2, 45)]);
+    assert_eq!(one("Europe/Brussels", "20260329", "023000", BRUSSELS), vec![at(2026, 3, 29, 3, 30)]);
 }

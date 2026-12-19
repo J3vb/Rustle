@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Duration, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, NaiveDateTime, NaiveTime, Offset, TimeZone, Utc};
 use rrule::{RRule, Tz as RTz, Unvalidated};
 use tracing::debug;
 
@@ -155,13 +155,14 @@ fn frame_of(t: &EventTime) -> Frame {
 
 fn resolve_local_in_zone(local: NaiveDateTime, zone: chrono_tz::Tz) -> DateTime<RTz> {
     let rz = RTz::Tz(zone);
-    // A time skipped by the clock moves to the first quarter hour that exists (not always +1h).
+    // A time the clock skips is read with the offset from before the jump (RFC 5545
+    // §3.3.5), so it moves on by the real jump: 02:30 becomes 03:30 when 02:00 jumps to 03:00.
     rz.from_local_datetime(&local)
         .earliest()
         .or_else(|| {
-            (1..=16).find_map(|q| {
-                local.checked_add_signed(Duration::minutes(15 * q)).and_then(|t| rz.from_local_datetime(&t).earliest())
-            })
+            let before = zone.from_local_datetime(&(local - Duration::hours(6))).earliest()?;
+            let offset = Duration::seconds(i64::from(before.offset().fix().local_minus_utc()));
+            local.checked_sub_signed(offset).map(|utc| rz.from_utc_datetime(&utc))
         })
         .unwrap_or_else(|| rz.from_utc_datetime(&local))
 }
@@ -574,30 +575,29 @@ fn repeat(
         return Ok(Vec::new());
     };
     let rule_before = until.map_or(max_before, |u| u.min(max_before));
-    let in_any_window = |dt: DateTime<RTz>| windows.iter().any(|&(after, before)| dt >= after && dt <= before);
-
     // Each window has its own budget, so one window full of times leaves room for the others.
     let cap = usize::from(MAX_PER_EVENT);
     let mut used = vec![0usize; windows.len()];
+    let mut room_for = |dt: DateTime<RTz>| {
+        let open: Vec<usize> =
+            (0..windows.len()).filter(|&i| windows[i].0 <= dt && dt <= windows[i].1 && used[i] < cap).collect();
+        open.iter().for_each(|&i| used[i] += 1);
+        (!open.is_empty(), used.iter().all(|n| *n >= cap))
+    };
     let mut dates = Vec::new();
     for dt in set.into_iter().take(MAX_STEPS).take_while(|dt| rule_before >= start && *dt <= rule_before) {
-        let open = (0..windows.len()).filter(|&i| windows[i].0 <= dt && dt <= windows[i].1 && used[i] < cap);
-        let open: Vec<usize> = open.collect();
-        open.iter().for_each(|&i| used[i] += 1);
-        if !open.is_empty() {
+        let (room, full) = room_for(dt);
+        if room {
             dates.push(dt);
         }
-        if used.iter().all(|n| *n >= cap) {
+        if full {
             break;
         }
     }
     // RFC 5545 §3.8.5.2: UNTIL bounds RRULE only, never explicit RDATE entries.
     for d in &ev.rdates {
-        if dates.len() >= usize::from(MAX_PER_EVENT) {
-            break;
-        }
         let dt = in_frame(d, frame);
-        if in_any_window(dt) && !exdates.contains(&dt) && !dates.contains(&dt) {
+        if !exdates.contains(&dt) && !dates.contains(&dt) && room_for(dt).0 {
             dates.push(dt);
         }
     }

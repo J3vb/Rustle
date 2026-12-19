@@ -222,6 +222,15 @@ fn a_result_the_sender_wrote_or_a_dkim_pass_for_no_domain_does_not_clear_a_failu
         "<p>Hi</p>",
     );
     assert_eq!(parse_body(&forged).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
+    // The same, with the receiving server's own name copied into the sender's field.
+    let copied = mail(
+        "Received: from attacker.example by mx.victim.example\r\n\
+         Authentication-Results: mx.victim.example; spf=fail smtp.mailfrom=bank.example\r\n\
+         Authentication-Results: mx.victim.example; dmarc=pass header.from=bank.example; dkim=pass header.d=bank.example\r\n\
+         From: Bank <alerts@bank.example>",
+        "<p>Hi</p>",
+    );
+    assert_eq!(parse_body(&copied).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
 
     let no_domain = mail(
         "Authentication-Results: mx.example.org; spf=fail; dkim=pass\r\nFrom: Bank <alerts@bank.example>",

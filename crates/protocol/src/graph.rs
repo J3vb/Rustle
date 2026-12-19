@@ -17,7 +17,7 @@ use rustle_calendar::{EventFields, ReminderChoice, When};
 
 pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Graph pages are followed at most this many times per list.
-const MAX_PAGES: usize = 100;
+const MAX_PAGES: usize = 4000;
 
 pub struct GraphClient {
     http: reqwest::Client,
