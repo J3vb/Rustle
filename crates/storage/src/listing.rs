@@ -151,6 +151,20 @@ fn folder_where(folder: FolderId, filter: &QuickFilter, args: &mut Vec<Value>) -
 }
 
 impl Store {
+    /// Does one of the account's folders have this role? Cheaper than [`Store::list_folders`],
+    /// which counts the mail in every folder.
+    pub fn has_folder_with_role(
+        &self,
+        account: rustle_domain::AccountId,
+        role: rustle_domain::FolderRole,
+    ) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM folders WHERE account_id = ?1 AND role = ?2)",
+            rusqlite::params![account.0, role.as_str()],
+            |r| r.get(0),
+        )?)
+    }
+
     /// The messages of a folder that pass `filter`, in `order`.
     pub fn list_messages_filtered(
         &self,
@@ -217,6 +231,7 @@ mod tests {
     use super::*;
     use crate::tests::sample_config;
     use crate::{ListOrder, QuickFilter, SortBy};
+    use rustle_domain::FolderRole;
 
     fn folder_with_mail() -> (Store, FolderId) {
         let store = Store::open_in_memory().unwrap();
@@ -498,5 +513,16 @@ mod tests {
         let joined = plans.join("\n");
         assert!(joined.contains("messages_folder_date_uid_id"), "{joined}");
         assert!(!joined.contains("TEMP B-TREE"), "{joined}");
+    }
+
+    #[test]
+    fn a_folder_role_is_found_without_listing_every_folder() {
+        let store = Store::open_in_memory().unwrap();
+        let acc = store.insert_account(&sample_config("me@example.com")).unwrap();
+        store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        assert!(store.has_folder_with_role(acc, FolderRole::Inbox).unwrap());
+        assert!(!store.has_folder_with_role(acc, FolderRole::All).unwrap());
+        store.upsert_folder(acc, "[Gmail]/All Mail", Some("/"), Some(FolderRole::All)).unwrap();
+        assert!(store.has_folder_with_role(acc, FolderRole::All).unwrap());
     }
 }

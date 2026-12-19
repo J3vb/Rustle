@@ -437,7 +437,7 @@ impl SessionPool {
                     after
                 };
                 on_its_way.forget_local(&[message]);
-                let gmail_like = self.store.list_folders(loc.account)?.iter().any(|f| f.role == Some(FolderRole::All));
+                let gmail_like = self.store.has_folder_with_role(loc.account, FolderRole::All)?;
                 let copies = if gmail_like { self.store.copy_flags_to_label_copies(message)? } else { 0 };
                 debug!(message_id = message.0, ?after, copies, "flags updated");
                 Ok(after)
@@ -726,8 +726,7 @@ impl SessionPool {
             }
             OnItsWay::remove_in_flight_locked(&mut all, on_its_way.number, &ids);
         }
-        let gmail_like =
-            self.store.list_folders(loc.account).is_ok_and(|fs| fs.iter().any(|f| f.role == Some(FolderRole::All)));
+        let gmail_like = self.store.has_folder_with_role(loc.account, FolderRole::All).unwrap_or(false);
         if gmail_like {
             let _ = self.store.copy_flags_to_label_copies_many(&ids);
         }

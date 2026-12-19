@@ -449,7 +449,8 @@ impl SessionPool {
 
     /// Download and cache the full message. Does nothing if it is cached already.
     pub async fn fetch_body(&self, message: MessageId) -> Result<(), EngineError> {
-        if self.store.get_body(message)?.is_some() {
+        // Only whether it is there: the stored mail can be big and is encrypted.
+        if self.store.has_body(message)? {
             return Ok(());
         }
         let loc = self.store.message_location(message)?;
