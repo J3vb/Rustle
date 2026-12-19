@@ -483,10 +483,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let keys = key(KeyAlgorithm::Ed25519);
         let cfg = cfg(dir.path(), "0.1.0", &keys);
-        for (latest, expected) in [
-            ("v0.1.0", crate::Event::UpToDate),
-            ("v0.3.0", crate::Event::UpdateAvailable { version: "0.3.0".into() }),
-        ] {
+        for (latest, expected) in
+            [("v0.1.0", crate::Event::UpToDate), ("v0.3.0", crate::Event::UpdateAvailable { version: "0.3.0".into() })]
+        {
             let w = web(latest, b"x", &keys, b"x", "rustle 0.3.0");
             assert_eq!(download(&w, &cfg, "0.2.0").await, expected);
             assert_eq!(*w.asked.lock().unwrap(), [cfg.releases_url.as_str()]);

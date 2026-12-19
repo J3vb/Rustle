@@ -29,9 +29,7 @@ impl Engine {
                 match cmd {
                     Command::AddAccount { config, password } => setup.add_inner(config, password, &attempt).await,
                     Command::SignIn { account, password, servers } => {
-                        setup
-                            .sign_in_inner(account, password, servers, false, Some(&me.setup_lock), &attempt)
-                            .await?;
+                        setup.sign_in_inner(account, password, servers, false, Some(&me.setup_lock), &attempt).await?;
                         Ok(account)
                     }
                     Command::UseGoogle(account) => {
@@ -62,8 +60,7 @@ impl Engine {
                 }
                 Err(e) => {
                     warn!(error = %e, "account sign-in failed");
-                    me.setup_result(form, Event::AccountSetupFailed { account: existing, error: e.to_string() })
-                        .await;
+                    me.setup_result(form, Event::AccountSetupFailed { account: existing, error: e.to_string() }).await;
                 }
             }
         });

@@ -31,9 +31,12 @@ impl AccountForm {
                 )),
             );
         } else {
-            body = body.child(div().text_xs().text_color(Theme::muted()).child(
-                "Your browser opens so you can sign in with Google. Rustle never sees your password.",
-            ));
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(Theme::muted())
+                    .child("Your browser opens so you can sign in with Google. Rustle never sees your password."),
+            );
         }
         body
     }

@@ -426,10 +426,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_password_account_ignores_a_broken_oauth_source() {
-        let account = rustle_domain::Account {
-            id: AccountId(1),
-            config: preset(Provider::Telenet, "me@telenet.be", "Me"),
-        };
+        let account =
+            rustle_domain::Account { id: AccountId(1), config: preset(Provider::Telenet, "me@telenet.be", "Me") };
         let secrets = Arc::new(MemorySecrets::default());
         secrets.set(account.id, SecretKind::Password, &std::process::id().to_string()).unwrap();
         let broken = OAuthSource::File(".".into());

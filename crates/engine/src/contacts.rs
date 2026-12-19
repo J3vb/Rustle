@@ -327,11 +327,8 @@ mod tests {
         assert!(store.contact_etags(id).unwrap().contains_key("old"));
         assert!(store.dav_endpoint(id, SYNCED).unwrap().is_none());
 
-        let contact = RemoteContact {
-            source: "old".into(),
-            emails: vec!["new@example.org".into()],
-            ..Default::default()
-        };
+        let contact =
+            RemoteContact { source: "old".into(), emails: vec!["new@example.org".into()], ..Default::default() };
         session.cache.lock().unwrap().insert("old".into(), contact);
         let listed = vec![("old".into(), String::new())];
         assert_eq!(apply_listing(&store, &account, &session, listed, 2).await.unwrap().unwrap().fetched, 1);

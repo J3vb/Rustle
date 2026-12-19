@@ -243,10 +243,7 @@ async fn a_cancelled_add_is_discarded_and_gmail_can_change_auth_in_place() {
     let request = SetupAttempt::default();
     assert!(handle.offer_with_attempt(Command::UseGoogle(id), Some(request.clone())));
     let reply = tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap();
-    assert_eq!(
-        reply,
-        Event::SetupFinished { attempt: request, result: Box::new(Event::SignedIn { account: id }) }
-    );
+    assert_eq!(reply, Event::SetupFinished { attempt: request, result: Box::new(Event::SignedIn { account: id }) });
     handle.shutdown();
     assert_eq!(w.store.list_accounts().unwrap().len(), 1);
     assert_eq!(w.store.get_account(id).unwrap().config.auth, AuthKind::OAuth2);
