@@ -29,7 +29,8 @@ impl Store {
     ) -> Result<()> {
         self.conn().execute(
             "INSERT INTO invite_answers (account_id, uid, sequence, answer, answered_at) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (account_id, uid) DO UPDATE SET sequence = ?3, answer = ?4, answered_at = ?5",
+             ON CONFLICT (account_id, uid) DO UPDATE SET sequence = ?3, answer = ?4, answered_at = ?5
+             WHERE invite_answers.sequence <= excluded.sequence",
             params![account.0, uid, sequence, answer, now],
         )?;
         Ok(())

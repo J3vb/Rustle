@@ -1484,6 +1484,7 @@ fn the_answer_to_an_invitation_is_kept_per_account_and_meeting() {
     assert_eq!(s.invite_answer(a, "meet-1").unwrap(), None);
     s.set_invite_answer(a, "meet-1", 0, "tentative", 100).unwrap();
     s.set_invite_answer(a, "meet-1", 1, "accepted", 200).unwrap();
+    s.set_invite_answer(a, "meet-1", 0, "declined", 300).unwrap();
     let got = s.invite_answer(a, "meet-1").unwrap().unwrap();
     assert_eq!((got.answer.as_str(), got.sequence, got.answered_at), ("accepted", 1, 200), "the newer answer wins");
     assert_eq!(s.invite_answer(b, "meet-1").unwrap(), None, "another account did not answer");
