@@ -427,7 +427,7 @@ pub struct MailView {
     /// The Unsubscribe card: for which mail, and how.
     unsubscribe_ask: Option<(MessageId, unsubscribe::Way)>,
     /// Mail whose scam warning the user hid with "Not a scam" (until Rustle restarts).
-    scam_dismissed: std::collections::HashSet<MessageId>,
+    scam_dismissed: Rc<RefCell<std::collections::HashSet<MessageId>>>,
     rules_dialog: Option<Open<crate::rules_dialog::RulesDialog>>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
@@ -457,6 +457,8 @@ pub struct MailView {
     readers: Vec<(MessageId, gpui::WindowHandle<MailView>)>,
     /// Windows that show a mail's source or an opened mail file.
     text_windows: Vec<gpui::WindowHandle<mail_file::TextWindow>>,
+    /// Waiting for an approved picture download or scan before taking the print snapshot.
+    pending_print: Option<MessageId>,
     /// Open print preview windows, closed on quit or lock.
     print_windows: Vec<gpui::WindowHandle<print::PrintView>>,
     /// In a one-mail window: the main window, to tell it when the mail was deleted or moved here.
@@ -657,6 +659,7 @@ impl MailView {
             reader: only.is_some(),
             readers: Vec::new(),
             text_windows: Vec::new(),
+            pending_print: None,
             print_windows: Vec::new(),
             main: None,
             told_main: false,
@@ -786,6 +789,7 @@ impl Focusable for MailView {
 impl Render for MailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.away.away.locking {
+            self.pending_print = None;
             self.clear_web_for_lock();
             return div().size_full().bg(Theme::bg()).into_any_element();
         }
@@ -818,6 +822,7 @@ impl Render for MailView {
         // Pictures first: their checks decide what the web view may show.
         self.sync_page_pictures();
         self.sync_pictures(cx);
+        self.sync_print(cx);
         self.sync_web(window, cx);
         self.sync_pdfs(cx);
         self.sync_office(cx);

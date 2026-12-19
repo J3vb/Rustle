@@ -22,6 +22,7 @@ use crate::theme::Theme;
 
 /// The print window opens when the page had a moment to load.
 const SETTLE: Duration = Duration::from_millis(700);
+const WAITING: &str = "Waiting for pictures before printing…";
 
 impl MailView {
     /// The Print button for the open mail.
@@ -32,7 +33,33 @@ impl MailView {
 
     pub(super) fn print_open_mail(&mut self, cx: &mut Context<Self>) {
         if let BodyView::Ready(id, _) = &self.state.body {
-            let id = *id;
+            self.pending_print = Some(*id);
+            self.sync_print(cx);
+            if self.pending_print.is_some() {
+                self.state.status = crate::state::Status::Ok(WAITING.into());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Take one snapshot after the requested pictures have arrived and passed
+    /// their checks. Never fetch blocked pictures just because Print was pressed.
+    pub(super) fn sync_print(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.pending_print else { return };
+        let current = matches!(&self.state.body, BodyView::Ready(open, _) if *open == id)
+            && self.state.selected().is_some_and(|m| m.id == id)
+            && !self.is_locked(cx);
+        if current
+            && (self.state.downloading_pictures == Some(id)
+                || self.state.page_picture_names().iter().any(|src| self.picture_waiting(src)))
+        {
+            return;
+        }
+        self.pending_print = None;
+        if matches!(&self.state.status, crate::state::Status::Ok(text) if text == WAITING) {
+            self.state.status = crate::state::Status::Idle;
+        }
+        if current {
             self.print_mail(id, cx);
         }
     }
@@ -48,6 +75,7 @@ impl MailView {
         let header = [
             ("From", m.from.as_ref().map(address).unwrap_or_default()),
             ("To", m.to.iter().map(address).collect::<Vec<_>>().join(", ")),
+            ("Cc", body.cc.iter().map(address).collect::<Vec<_>>().join(", ")),
             ("Date", format_date_long(m.date)),
         ];
         let subject = if m.subject.trim().is_empty() { "(no subject)" } else { m.subject.trim() };

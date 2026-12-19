@@ -115,3 +115,16 @@ fn the_best_way_comes_first_and_unsafe_one_click_is_not_offered() {
     assert!(matches!(way_of(&body(web)), Some(Way::Web { site, .. }) if site == "list.shop.example"));
     assert_eq!(way_of(&MessageBody::default()), None);
 }
+
+#[gpui::test]
+fn a_late_unsubscribe_cannot_replace_another_messages_status(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let id = open_first_with_body(&view, cx, list_mail(ONE_CLICK).as_bytes());
+    click(cx, "unsubscribe");
+    click(cx, "unsubscribe-go");
+    click(cx, "message-1");
+    view.update(cx, |v, _| v.state.status = Status::Ok("Different message".into()));
+    rec.events.try_send(rustle_engine::Event::Unsubscribed { message: id, error: Some("late".into()) }).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(matches!(&v.state.status, Status::Ok(t) if t == "Different message")));
+}

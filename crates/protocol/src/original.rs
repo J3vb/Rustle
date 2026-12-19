@@ -166,9 +166,12 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
     let mut todo = vec![(dom.document.clone(), false)];
     while let Some((node, ancestor_hidden)) = todo.pop() {
         node.children.borrow_mut().retain(|child| match &child.data {
-            NodeData::Element { name, .. } => {
+            NodeData::Element { name, attrs, .. } => {
                 let in_svg = &*name.ns == "http://www.w3.org/2000/svg";
-                !is_banned(&name.local, in_svg) && !(plain && str::eq_ignore_ascii_case(&name.local, "style"))
+                // Discard the whole hidden subtree before stripping sender styles.
+                let omit = plain
+                    && (str::eq_ignore_ascii_case(&name.local, "style") || is_element_hidden(&attrs.borrow()));
+                !is_banned(&name.local, in_svg) && !omit
             }
             // Comments can hide markup for other mail programs; a doctype of the mail's
             // own choosing can switch the web view to an old layout mode.

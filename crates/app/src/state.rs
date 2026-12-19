@@ -153,6 +153,10 @@ pub struct MailState {
     pub messages: Vec<MessageSummary>,
     pub selected_message: Option<usize>,
     pub status: Status,
+    /// Only the window requesting an unsubscribe may display its result.
+    pub pending_unsubscribe: Option<MessageId>,
+    /// A remote picture request can still change this message's print preview.
+    pub downloading_pictures: Option<MessageId>,
     pub last_sync: Option<chrono::DateTime<chrono::Local>>,
     pub body: BodyView,
     /// While set, the list shows search results from all folders instead of one folder.
@@ -291,6 +295,8 @@ impl MailState {
             messages: Vec::new(),
             selected_message: None,
             status: Status::Idle,
+            pending_unsubscribe: None,
+            downloading_pictures: None,
             last_sync: None,
             body: BodyView::Nothing,
             search: None,

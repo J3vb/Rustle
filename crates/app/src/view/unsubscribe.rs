@@ -6,7 +6,7 @@
 
 use gpui::prelude::*;
 use gpui::{Context, FontWeight, div, px};
-use rustle_domain::{FolderRole, MessageBody, MessageId, OutgoingDraft};
+use rustle_domain::{Address, FolderRole, MessageBody, MessageId, OutgoingDraft};
 use rustle_engine::Command;
 use rustle_protocol::unsubscribe::{MailtoParts, mailto, one_click_target};
 
@@ -73,6 +73,13 @@ impl Way {
     }
 }
 
+fn delivery_alias(aliases: &[Address], to: &[Address], cc: &[Address]) -> Option<Address> {
+    to.iter()
+        .chain(cc)
+        .find_map(|r| aliases.iter().find(|a| a.email.eq_ignore_ascii_case(&r.email)))
+        .cloned()
+}
+
 impl MailView {
     fn in_junk(&self, id: MessageId) -> bool {
         let folder = self.state.messages.iter().find(|m| m.id == id).map(|m| m.folder_id);
@@ -120,6 +127,7 @@ impl MailView {
         tracing::info!(mail = id.0, way = way.kind(), "unsubscribe asked");
         match way {
             Way::OneClick { url, site } => {
+                self.state.pending_unsubscribe = Some(id);
                 self.state.status = Status::Ok(format!("Asking {site} to unsubscribe you…"));
                 self.send_all(vec![Command::Unsubscribe { message: id, url }]);
             }
@@ -129,7 +137,20 @@ impl MailView {
                         Status::Error("Could not unsubscribe: the account of this mail is gone.".into());
                     return;
                 };
+                let Some(message) = self.state.messages.iter().find(|m| m.id == id) else { return };
+                let aliases = match self.state.store().aliases(account) {
+                    Ok(aliases) => aliases,
+                    Err(e) => {
+                        self.state.status = Status::Error(format!("Could not read send-as addresses: {e}"));
+                        return;
+                    }
+                };
+                let cc = match &self.state.body {
+                    crate::state::BodyView::Ready(open, body) if *open == id => body.cc.as_slice(),
+                    _ => &[],
+                };
                 let draft = OutgoingDraft {
+                    from: delivery_alias(&aliases, &message.to, cc),
                     to: vec![parts.to],
                     subject: parts.subject,
                     body: parts.body,
@@ -197,5 +218,20 @@ impl MailView {
                 .child(card)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsubscribe_uses_only_configured_aliases_and_prefers_to_over_cc() {
+        let addr = |email: &str| Address { name: None, email: email.to_string() };
+        let aliases = [addr("shop@example.org"), addr("info@example.org")];
+        let cc = [addr("SHOP@example.org")];
+        assert_eq!(delivery_alias(&aliases, &[], &cc), Some(aliases[0].clone()));
+        assert_eq!(delivery_alias(&aliases, &aliases[1..], &cc), Some(aliases[1].clone()));
+        assert_eq!(delivery_alias(&aliases, &[addr("other@example.org")], &[]), None);
     }
 }

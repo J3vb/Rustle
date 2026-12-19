@@ -8,9 +8,9 @@ fn is_invisible(c: char) -> bool {
         c,
         '\u{034F}'
             | '\u{00AD}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'
-            | '\u{2029}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
             | '\u{2060}'..='\u{2064}'
             | '\u{FEFF}'
             | '\u{180E}'
@@ -20,7 +20,11 @@ fn is_invisible(c: char) -> bool {
 pub(super) fn clean(text: &str) -> String {
     text.chars()
         .filter(|c| !is_invisible(*c))
-        .map(|c| if c == '\u{00A0}' || c == '\u{2007}' || c == '\t' { ' ' } else { c })
+        .map(|c| match c {
+            '\u{00A0}' | '\u{2007}' | '\t' => ' ',
+            '\u{2028}' | '\u{2029}' => '\n',
+            _ => c,
+        })
         .collect()
 }
 
@@ -70,7 +74,7 @@ pub(super) fn strip_prefixes(mut spans: Vec<Span>) -> BodyLine {
 
 /// Plain text: quote depth from leading ">", and web addresses made clickable.
 pub(super) fn plain_lines(text: &str) -> Vec<BodyLine> {
-    text.replace("\r\n", "\n")
+    text.replace(['\u{2028}', '\u{2029}'], "\n")
         .lines()
         .map(|raw| {
             let mut rest = raw;
@@ -118,7 +122,16 @@ pub(super) fn linkify(text: &str) -> Vec<Span> {
         }
         let tail = &text[i..];
         let mut end = tail.find(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '"').unwrap_or(tail.len());
-        while end > 0 && tail[..end].ends_with(['.', ',', ')', ';', ':', '!', '?', ']']) {
+        let candidate = &tail[..end];
+        let mut round = candidate.matches(')').count().saturating_sub(candidate.matches('(').count());
+        let mut square = candidate.matches(']').count().saturating_sub(candidate.matches('[').count());
+        while end > 0 {
+            match bytes[i + end - 1] {
+                b')' if round > 0 => round -= 1,
+                b']' if square > 0 => square -= 1,
+                b'.' | b',' | b';' | b':' | b'!' | b'?' => {}
+                _ => break,
+            }
             end -= 1;
         }
         let url = &tail[..end];
@@ -174,6 +187,16 @@ pub(super) fn tidy(lines: Vec<BodyLine>) -> Vec<BodyLine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_joiners_and_line_breaks_and_balanced_link_delimiters() {
+        let lines = plain_lines("می\u{200c}روم\u{2028}👩\u{200d}💻\u{2029}end");
+        assert_eq!(lines[0].text(), "می\u{200c}روم");
+        assert_eq!(lines[1].text(), "👩\u{200d}💻");
+        assert_eq!(lines[2].text(), "end");
+        let spans = linkify("(https://example.org/wiki/City_(State)).");
+        assert_eq!(spans[1].link.as_deref(), Some("https://example.org/wiki/City_(State)"));
+    }
 
     #[test]
     fn linkifies_urls_and_handles_large_text_in_linear_time() {

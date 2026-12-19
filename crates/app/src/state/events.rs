@@ -243,10 +243,22 @@ impl MailState {
                 self.refresh_counts();
             }
             Event::RulesRan { acted, error, .. } => self.rules_ran(*acted, error.as_deref()),
-            Event::Unsubscribed { error, .. } => self.status = unsubscribe::status(error.as_deref()),
+            Event::Unsubscribed { message, error } => {
+                if self.pending_unsubscribe == Some(*message) {
+                    self.pending_unsubscribe = None;
+                    if matches!(&self.body, BodyView::Ready(id, _) if id == message)
+                        && !matches!(self.status, Status::Error(_))
+                    {
+                        self.status = unsubscribe::status(error.as_deref());
+                    }
+                }
+            }
             Event::ImagesReady { message } => {
                 if matches!(&self.body, BodyView::Ready(id, _) if id == message) {
                     self.load_pictures(false);
+                }
+                if self.downloading_pictures == Some(*message) {
+                    self.downloading_pictures = None;
                 }
             }
             Event::RelocateFailed { error, .. } => {

@@ -861,3 +861,16 @@ fn short_window_with_update_card_keeps_page_slot_usable(cx: &mut TestAppContext)
     let (_, _, _, h) = seen.borrow().placed.expect("still placed in short window");
     assert!(h >= 80.0, "page-slot must keep at least 80px height in short windows, got {h}");
 }
+
+#[gpui::test]
+fn print_waits_for_an_approved_download_before_making_its_snapshot(cx: &mut TestAppContext) {
+    let (view, rec, cx, seen, first, _) = open_shop_mail(cx);
+    click(cx, "show-pictures");
+    click(cx, "print");
+    assert_eq!(seen.borrow().asked, 1);
+    view.read_with(cx, |v, _| assert_eq!(v.pending_print, Some(first)));
+    rec.events.try_send(Event::ImagesReady { message: first }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 2);
+    view.read_with(cx, |v, _| assert_eq!(v.pending_print, None));
+}

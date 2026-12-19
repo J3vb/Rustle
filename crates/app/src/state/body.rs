@@ -14,6 +14,7 @@ impl MailState {
     pub(super) fn clear_body(&mut self) {
         self.body = BodyView::Nothing;
         self.read_later = None;
+        self.downloading_pictures = None;
         self.pictures.clear();
         self.sent_pictures.clear();
         self.original = None;
@@ -315,6 +316,7 @@ impl MailState {
         if missing.is_empty() {
             Vec::new()
         } else {
+            self.downloading_pictures = Some(id);
             debug!(count = missing.len(), "asking for web pictures");
             vec![Command::FetchImages { message: id, urls: missing }]
         }

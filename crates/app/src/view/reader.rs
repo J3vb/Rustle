@@ -75,6 +75,7 @@ impl MailView {
         let title: SharedString = format!("{subject} - Rustle").into();
         let (store, engine) = (self.state.store().clone(), self.engine.commands_only());
         let (logs, settings, web_maker) = (self.logs.clone(), self.settings.clone(), self.web_maker());
+        let dismissed = self.scam_dismissed.clone();
         let bounds = Bounds::centered(None, size(px(900.), px(720.)), cx);
         // The window is made after this click is done, not in the middle of it.
         cx.spawn(async move |this, cx| {
@@ -88,6 +89,7 @@ impl MailView {
                 move |window, cx| {
                     let view = cx.new(|cx| {
                         let mut view = MailView::reader(store, engine, logs, message, settings, main, cx);
+                        view.scam_dismissed = dismissed;
                         if let Some(maker) = web_maker {
                             view.use_web(maker, cx);
                         }

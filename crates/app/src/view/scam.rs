@@ -37,7 +37,7 @@ impl MailView {
         body: &MessageBody,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
-        if body.scam.is_empty() || self.scam_dismissed.contains(&id) || !self.state.warns_about_scam(id) {
+        if body.scam.is_empty() || self.scam_dismissed.borrow().contains(&id) || !self.state.warns_about_scam(id) {
             return None;
         }
         let mut reasons = div().flex().flex_col().gap_1();
@@ -69,8 +69,9 @@ impl MailView {
             })
             .child(banner_button("scam-not", "Not a scam", false).on_click(cx.listener(move |this, _, _, cx| {
                 tracing::info!(mail = id.0, "scam warning hidden by the user");
-                this.scam_dismissed.insert(id);
+                this.scam_dismissed.borrow_mut().insert(id);
                 cx.notify();
+                cx.defer(|cx| cx.refresh_windows());
             })));
         Some(
             div()

@@ -98,3 +98,18 @@ fn text_window_is_read_only(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(win.read_with(cx, |w, cx| w.text(cx)), "Subject: hi");
 }
+
+#[gpui::test]
+fn saved_file_status_is_visible_in_a_separate_reader(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    reader.update(own, |v, cx| {
+        v.state.status = Status::Ok("Saved in Downloads".into());
+        cx.notify();
+    });
+    own.run_until_parked();
+    assert!(own.debug_bounds("reader-status").is_some());
+}

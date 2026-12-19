@@ -32,7 +32,12 @@ fn a_flagged_mail_shows_every_reason_until_not_a_scam(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("scam-banner").is_none());
     assert!(moves(&rec).is_empty());
-    view.read_with(cx, |v, _| assert!(v.scam_dismissed.contains(&id)));
+    view.read_with(cx, |v, _| assert!(v.scam_dismissed.borrow().contains(&id)));
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    reader.read_with(own, |v, _| assert!(v.scam_dismissed.borrow().contains(&id)));
+    assert!(own.debug_bounds("scam-banner").is_none());
 }
 
 #[gpui::test]

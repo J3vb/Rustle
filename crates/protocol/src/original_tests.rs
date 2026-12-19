@@ -346,3 +346,15 @@ fn icon_data_pictures_are_dropped_like_the_web_view_does() {
     assert!(!page.contains("x-icon"), "{page}");
     assert!(page.contains("src=\"data:image/gif;base64,R0lG\""), "{page}");
 }
+
+#[test]
+fn the_print_page_omits_hidden_newsletter_subtrees_before_stripping_styles() {
+    let html = r#"<div style="DISPLAY: none !important"><strong>preheader</strong></div>
+        <span hidden>duplicate</span><p style="visibility: hidden">secret</p><p>visible</p>"#;
+    let (page, _) = safe_page(html);
+    let printed = print_page("Test", &[], Some(&page), "");
+    for hidden in ["preheader", "duplicate", "secret"] {
+        assert!(!printed.contains(hidden));
+    }
+    assert!(printed.contains("<p>visible</p>"));
+}

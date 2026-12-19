@@ -293,12 +293,17 @@ fn permanent_fetch_error(e: &EngineError) -> bool {
 /// Most remote pictures fetched for one message so a hostile HTML email cannot trigger thousands of requests.
 const MAX_IMAGES_PER_MESSAGE: usize = 100;
 
+fn web_picture_url(url: &str) -> bool {
+    url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+}
+
 /// Download the pictures that are not stored yet. Returns how many new ones can be shown.
 pub async fn fetch_all(store: &Store, backend: &dyn MailBackend, urls: &[String]) -> usize {
     let mut seen = std::collections::HashSet::new();
     let todo: Vec<String> = urls
         .iter()
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .filter(|u| web_picture_url(u))
         .filter(|u| seen.insert(u.as_str()))
         .take(MAX_IMAGES_PER_MESSAGE)
         .filter(|u| !matches!(store.web_image(u), Ok(Some(_))))
@@ -340,6 +345,14 @@ pub async fn fetch_all(store: &Store, backend: &dyn MailBackend, urls: &[String]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_images_accept_mixed_case_schemes_only_for_http_and_https() {
+        assert!(web_picture_url("HTTPS://shop.example/Logo.png"));
+        assert!(web_picture_url("HtTp://shop.example/Logo.png"));
+        assert!(!web_picture_url("file:///Logo.png"));
+        assert!(!web_picture_url("CID:Logo"));
+    }
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     /// A web server on a local port: `/sized` says how big the body is, `/unsized`
