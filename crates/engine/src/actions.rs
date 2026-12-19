@@ -846,19 +846,18 @@ impl SessionPool {
                     let (store, leaving) = (self.store.clone(), self.leaving.clone());
                     let (group, uids, target) = (group.clone(), uids.clone(), target.clone());
                     Box::pin(async move {
-                        let loc = &group.source;
-                        let status = s.open_write(&loc.folder_path).await?;
-                        check_validity(loc, status.uid_validity)?;
-                        let current = store.folder(loc.folder)?;
-                        if current.account_id != account || current.path != loc.folder_path {
-                            return Err(EngineError::Invalid("Source folder changed. Sync and try again.".into()));
-                        }
                         match target {
                             Target::Folder(dest) if dest.role == Some(FolderRole::Inbox) => {
                                 group.return_to_inbox(s, &store, &leaving, &dest).await
                             }
-                            Target::Folder(dest) => s.move_messages(&uids, &dest.path).await,
-                            Target::Expunge => s.expunge_messages(&uids).await,
+                            Target::Folder(dest) => {
+                                group.open_source(s, &store, Some(&dest)).await?;
+                                s.move_messages(&uids, &dest.path).await
+                            }
+                            Target::Expunge => {
+                                group.open_source(s, &store, None).await?;
+                                s.expunge_messages(&uids).await
+                            }
                         }
                     })
                 })
@@ -880,6 +879,35 @@ struct MoveGroup {
 }
 
 impl MoveGroup {
+    /// Recheck both names after waiting for the session. A pending RENAME means
+    /// that another client may already have taken over the old path.
+    async fn open_source(
+        &self,
+        s: &mut dyn MailSession,
+        store: &Store,
+        dest: Option<&rustle_domain::Folder>,
+    ) -> Result<(), EngineError> {
+        let loc = &self.source;
+        let status = s.open_write(&loc.folder_path).await?;
+        check_validity(loc, status.uid_validity)?;
+        for (pending, _) in store.pending_folder_renames(loc.account)? {
+            if pending == loc.folder || dest.is_some_and(|d| d.id == pending) {
+                return Err(EngineError::Invalid(folders::RECOVERY_DEFERRED.into()));
+            }
+        }
+        let current = store.folder(loc.folder)?;
+        if current.account_id != loc.account
+            || current.path != loc.folder_path
+            || current.uid_validity != loc.uid_validity
+        {
+            return Err(EngineError::Invalid("Source folder changed. Sync and try again.".into()));
+        }
+        if let Some(dest) = dest {
+            folders::check_source(store, dest)?;
+        }
+        Ok(())
+    }
+
     /// Persist each command's returns before another Inbox sync or shutdown.
     /// A later refusal must leave earlier successful batches intact.
     async fn return_to_inbox(
@@ -889,8 +917,21 @@ impl MoveGroup {
         leaving: &crate::Leaving,
         dest: &rustle_domain::Folder,
     ) -> Result<(), EngineError> {
+        let uidplus = s.can_expunge_some().await?;
         for batch in self.messages.chunks(UIDS_PER_COMMAND) {
             let _guard = leaving.returns.lock(dest.id).await;
+            // Without COPYUID, keep already delivered mail out of the fallback,
+            // even if its headers are identical to the message being returned.
+            let after = if uidplus {
+                0
+            } else {
+                let status = s.examine(&dest.path).await?;
+                if Some(status.uid_validity) != dest.uid_validity {
+                    return Err(EngineError::Invalid("Inbox changed. Sync and try again.".into()));
+                }
+                status.uid_next.unwrap_or(1).saturating_sub(1)
+            };
+            self.open_source(s, store, Some(dest)).await?;
             let mut rows = Vec::with_capacity(batch.len());
             for &(_, id) in batch {
                 if let Some(row) = store.message_summary(id)? {
@@ -898,14 +939,12 @@ impl MoveGroup {
                 }
             }
             let uids: Vec<_> = batch.iter().map(|m| m.0).collect();
+            let markers = store.begin_inbox_return(dest, after, &rows)?;
             let mut copied = Vec::new();
             let result = s.move_with_uids(&uids, &dest.path, &mut copied).await;
-            if result.is_ok() || result.as_ref().is_err_and(|e| e.move_may_have_applied()) || !copied.is_empty() {
-                // A lost reply alone cannot identify mail without a Message-ID.
-                if result.as_ref().is_err_and(|e| e.connection_lost()) {
-                    rows.retain(|m| m.message_id_header.as_ref().is_some_and(|id| !id.trim().is_empty()));
-                }
-                store.record_inbox_returns(dest, &copied, &rows)?;
+            if !copied.is_empty() || !result.as_ref().is_err_and(|e| e.connection_lost()) {
+                let applied = result.is_ok() || result.as_ref().is_err_and(|e| e.move_may_have_applied());
+                store.finish_inbox_return(dest, &markers, &copied, applied)?;
             }
             result?;
         }

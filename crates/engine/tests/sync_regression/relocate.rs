@@ -550,9 +550,14 @@ fn closing_during_a_return_keeps_the_exact_inbox_uid_across_restart() {
 }
 
 #[tokio::test]
-async fn without_copyuid_only_an_unambiguous_return_skips_the_rules() {
+async fn without_copyuid_ambiguous_returns_keep_notices_but_skip_automatic_rules() {
     for identical_delivery in [false, true] {
-        let s = with_trash();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-copyuid.db");
+        let key = rustle_storage::DbKey::generate().unwrap();
+        let mut s = with_trash();
+        s.store = Store::open(&path, &key).unwrap();
+        assert_eq!(s.store.insert_account(&s.account.config).unwrap(), s.account.id);
         s.server.without_uidplus(true);
         s.server.deliver_without_id("Trash", "Offer", "shop@example.org", 1);
         s.sync().await;
@@ -561,9 +566,105 @@ async fn without_copyuid_only_an_unambiguous_return_skips_the_rules() {
         if identical_delivery {
             s.server.deliver_without_id("INBOX", "Offer", "shop@example.org", 1);
         }
+        move_offers_to_archive(&s);
+        drop(s.store);
+        s.store = Store::open(&path, &key).unwrap();
         let report = s.sync().await;
-        assert_eq!(report.new_mail.len(), if identical_delivery { 2 } else { 0 });
+        let pool = s.pool();
+        let run = |mail| rustle_engine::rules::on_new_mail(&s.store, &pool, s.account.id, mail);
+        let (notices, rules) = run(report.new_mail).await;
+        assert_eq!(notices.len(), if identical_delivery { 2 } else { 0 });
+        assert!(rules.moved.is_empty());
+        assert!(s.server.uids("Archive").is_empty());
         s.server.deliver_without_id("INBOX", "Offer", "shop@example.org", 1);
-        assert_eq!(s.sync().await.new_mail.len(), 1, "the fallback was consumed once");
+        let next = s.sync().await.new_mail;
+        assert_eq!(next.len(), 1, "the fallback was consumed once");
+        assert_eq!(run(next).await.1.moved.len(), 1);
     }
+}
+
+fn move_offers_to_archive(s: &Setup) {
+    use rustle_domain::{Rule, RuleAction, RuleField};
+    s.store
+        .save_rule(&Rule {
+            id: None,
+            account: s.account.id,
+            field: RuleField::Subject,
+            contains: "Offer".into(),
+            action: RuleAction::Move(folder_id(s, "Archive")),
+            enabled: true,
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_after_move_before_the_reply_protects_the_return_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("interrupted.db");
+    let key = rustle_storage::DbKey::generate().unwrap();
+    let mut s = with_trash();
+    s.store = Store::open(&path, &key).unwrap();
+    assert_eq!(s.store.insert_account(&s.account.config).unwrap(), s.account.id);
+    s.server.deliver("Trash", "Offer", "shop@example.org", 1);
+    s.sync().await;
+    move_offers_to_archive(&s);
+
+    {
+        let pool = s.pool();
+        let inbox = s.inbox().id;
+        let ids = [s.store.list_messages(folder_id(&s, "Trash"), 1, 0).unwrap()[0].id];
+        let applied = s.server.stall_next_move_reply();
+        tokio::select! {
+            result = pool.move_messages(&ids, inbox) => panic!("unexpected reply: {result:?}"),
+            ready = applied => ready.unwrap(),
+        }
+    }
+    assert!(s.server.uids("Trash").is_empty());
+    assert_eq!(s.server.uids("INBOX"), [1]);
+    drop(s.store);
+    s.store = Store::open(&path, &key).unwrap();
+    s.store.clear_pending_moves().unwrap();
+    s.server.deliver("INBOX", "News", "friend@example.org", 2);
+    let report = s.sync().await;
+    let (notices, rules) = rustle_engine::rules::on_new_mail(&s.store, &s.pool(), s.account.id, report.new_mail).await;
+    assert!(rules.moved.is_empty());
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].subject, "News");
+    assert_eq!(s.server.uids("INBOX"), [1, 2]);
+}
+
+#[tokio::test]
+async fn a_delivery_before_a_move_without_copyuid_still_runs_rules() {
+    let s = with_trash();
+    s.server.without_uidplus(true);
+    s.server.deliver_without_id("Trash", "Offer", "shop@example.org", 1);
+    s.sync().await;
+    move_offers_to_archive(&s);
+    let back = s.store.list_messages(folder_id(&s, "Trash"), 1, 0).unwrap()[0].id;
+    let fresh = s.server.deliver_without_id("INBOX", "Offer", "shop@example.org", 1);
+    s.pool().move_messages(&[back], s.inbox().id).await.unwrap();
+    let report = s.sync().await;
+    assert_eq!(report.new_mail.len(), 1);
+    let delivery = report.new_mail[0].message;
+    assert_eq!(s.store.message_location(delivery).unwrap().uid, fresh);
+    let (_, rules) = rustle_engine::rules::on_new_mail(&s.store, &s.pool(), s.account.id, report.new_mail).await;
+    assert_eq!(rules.moved, [delivery]);
+    assert_eq!(s.server.uids("INBOX"), [fresh + 1]);
+}
+
+#[tokio::test]
+async fn a_lost_copy_reply_without_a_message_id_preserves_the_notice_and_blocks_automatic_rules() {
+    let s = with_trash();
+    s.server.deliver_without_id("Trash", "Offer", "shop@example.org", 1);
+    s.sync().await;
+    move_offers_to_archive(&s);
+    let back = s.store.list_messages(folder_id(&s, "Trash"), 1, 0).unwrap()[0].id;
+    let pool = s.pool();
+    s.server.lose_answer_of_next_copy();
+    assert!(pool.move_messages(&[back], s.inbox().id).await.is_err());
+    let report = s.sync().await;
+    let (notices, rules) = rustle_engine::rules::on_new_mail(&s.store, &pool, s.account.id, report.new_mail).await;
+    assert_eq!(notices.len(), 1);
+    assert!(rules.moved.is_empty());
+    assert_eq!(s.server.uids("INBOX"), [1]);
 }

@@ -70,7 +70,7 @@ fn same_mailbox(expected: Option<u32>, actual: u32) -> Result<(), EngineError> {
     Ok(())
 }
 
-fn check_source(store: &rustle_storage::Store, expected: &rustle_domain::Folder) -> Result<(), EngineError> {
+pub(super) fn check_source(store: &Store, expected: &Folder) -> Result<(), EngineError> {
     let current = store.folder(expected.id)?;
     if current.account_id != expected.account_id
         || current.path != expected.path
@@ -412,6 +412,11 @@ impl Removal {
         }
         same_mailbox(self.source.uid_validity, s.select(path).await?.uid_validity)?;
         let uids = s.all_uids().await?;
+
+        // Even a RENAME that we undo can change the user's subscriptions.
+        if self.trash.is_some() && !uids.is_empty() && !s.can_move_messages().await? {
+            return Err(EngineError::Invalid("Moving mail to Trash safely requires MOVE or UIDPLUS.".into()));
+        }
 
         // Some servers permit MOVE but refuse RENAME. Acquire the temporary
         // name before the first move, and never retry a move after a lost reply.

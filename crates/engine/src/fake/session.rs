@@ -17,6 +17,61 @@ impl FakeSession {
         }
     }
 
+    fn apply_move(&self, uids: &[u32], dest: &str, copied: &mut Vec<(u32, u32)>) -> Result<(), EngineError> {
+        let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
+        let mut st = self.state.lock().unwrap();
+        if st.no_move && st.no_uidplus {
+            return Err(EngineError::Server("moving mail safely requires MOVE or UIDPLUS".into()));
+        }
+        if let Some((subject, from)) = st.arrives_on_failed_move.take() {
+            super::insert_mail(&mut st, "INBOX", &subject, &from, 900, super::plain_mail(&subject, &from));
+            return Err(st.failure("simulated move failure"));
+        }
+        if st.fail_actions || st.refuse_moves_from.as_ref() == Some(&path) {
+            return Err(st.failure("simulated move failure"));
+        }
+        if !st.folders.contains_key(dest) {
+            return Err(EngineError::Server(format!("no folder {dest}")));
+        }
+        let arrival = st.arrives_after_copy.take();
+        let lost = std::mem::take(&mut st.lose_copy_answer);
+        let copy_only = lost || arrival.is_some();
+        let uidplus = !st.no_uidplus && !lost;
+        let mut moving = Vec::new();
+        {
+            let src = st.folders.get_mut(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
+            for uid in uids {
+                if copy_only {
+                    if let Some(m) = src.messages.get(uid) {
+                        moving.push((m.clone(), src.raw.get(uid).cloned()));
+                    }
+                } else if let Some(m) = src.messages.remove(uid) {
+                    moving.push((m, src.raw.remove(uid)));
+                }
+            }
+        }
+        let dst = st.folders.get_mut(dest).expect("checked above");
+        for (mut m, raw) in moving {
+            m.uid = dst.next_uid;
+            dst.next_uid += 1;
+            if uidplus {
+                copied.push((dst.uid_validity, m.uid));
+            }
+            if let Some(raw) = raw {
+                dst.raw.insert(m.uid, raw);
+            }
+            dst.messages.insert(m.uid, m);
+        }
+        if let Some((subject, from)) = arrival {
+            super::insert_mail(&mut st, "INBOX", &subject, &from, 900, super::plain_mail(&subject, &from));
+            return Err(rustle_protocol::ProtocolError::Copied("STORE refused".into()).into());
+        }
+        if copy_only {
+            return Err(EngineError::Lost("COPY answer lost".into()));
+        }
+        Ok(())
+    }
+
     fn with_selected<T>(&self, f: impl FnOnce(&FakeFolder) -> T) -> Result<T, EngineError> {
         let st = self.state.lock().unwrap();
         let path = self.selected.as_ref().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
@@ -257,6 +312,11 @@ impl MailSession for FakeSession {
         Ok(())
     }
 
+    async fn can_move_messages(&mut self) -> Result<bool, EngineError> {
+        let st = self.state.lock().unwrap();
+        Ok(!st.no_move || !st.no_uidplus)
+    }
+
     async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), EngineError> {
         self.move_with_uids(uids, dest, &mut Vec::new()).await
     }
@@ -268,53 +328,11 @@ impl MailSession for FakeSession {
         copied: &mut Vec<(u32, u32)>,
     ) -> Result<(), EngineError> {
         self.wait_if_held().await;
-        let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
-        let mut st = self.state.lock().unwrap();
-        if let Some((subject, from)) = st.arrives_on_failed_move.take() {
-            super::insert_mail(&mut st, "INBOX", &subject, &from, 900, super::plain_mail(&subject, &from));
-            return Err(st.failure("simulated move failure"));
-        }
-        if st.fail_actions || st.refuse_moves_from.as_ref() == Some(&path) {
-            return Err(st.failure("simulated move failure"));
-        }
-        if !st.folders.contains_key(dest) {
-            return Err(EngineError::Server(format!("no folder {dest}")));
-        }
-        let arrival = st.arrives_after_copy.take();
-        let lost = std::mem::take(&mut st.lose_copy_answer);
-        let copy_only = lost || arrival.is_some();
-        let uidplus = !st.no_uidplus && !lost;
-        let mut moving = Vec::new();
-        {
-            let src = st.folders.get_mut(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
-            for uid in uids {
-                if copy_only {
-                    if let Some(m) = src.messages.get(uid) {
-                        moving.push((m.clone(), src.raw.get(uid).cloned()));
-                    }
-                } else if let Some(m) = src.messages.remove(uid) {
-                    moving.push((m, src.raw.remove(uid)));
-                }
-            }
-        }
-        let dst = st.folders.get_mut(dest).expect("checked above");
-        for (mut m, raw) in moving {
-            m.uid = dst.next_uid;
-            dst.next_uid += 1;
-            if uidplus {
-                copied.push((dst.uid_validity, m.uid));
-            }
-            if let Some(raw) = raw {
-                dst.raw.insert(m.uid, raw);
-            }
-            dst.messages.insert(m.uid, m);
-        }
-        if let Some((subject, from)) = arrival {
-            super::insert_mail(&mut st, "INBOX", &subject, &from, 900, super::plain_mail(&subject, &from));
-            return Err(rustle_protocol::ProtocolError::Copied("STORE refused".into()).into());
-        }
-        if copy_only {
-            return Err(EngineError::Lost("COPY answer lost".into()));
+        self.apply_move(uids, dest, copied)?;
+        let signal = self.state.lock().unwrap().move_applied.take();
+        if let Some(signal) = signal {
+            let _ = signal.send(());
+            std::future::pending::<()>().await;
         }
         Ok(())
     }
@@ -359,6 +377,7 @@ impl MailSession for FakeSession {
 
     async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), EngineError> {
         let mut st = self.state.lock().unwrap();
+        st.renames += 1;
         if st.fail_actions || st.refuse_rename {
             return Err(st.failure("simulated folder failure"));
         }

@@ -6,6 +6,12 @@ use async_imap::imap_proto::{Response, ResponseCode, Status};
 use super::*;
 
 impl ImapConnection {
+    /// Check before a destructive folder operation, using the same capabilities as MOVE.
+    pub async fn can_move_messages(&mut self) -> Result<bool, ProtocolError> {
+        let caps = self.caps().await?;
+        Ok(caps.has_move || caps.uidplus)
+    }
+
     /// Move messages from the selected folder to `dest`.
     pub async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), ProtocolError> {
         self.move_with_uids(uids, dest, &mut Vec::new()).await
@@ -22,11 +28,10 @@ impl ImapConnection {
         if uids.is_empty() {
             return Ok(());
         }
-        let caps = self.caps().await?;
-        let has_move = caps.has_move;
-        if !has_move && !caps.uidplus {
+        if !self.can_move_messages().await? {
             return Err(ProtocolError::Unsupported("moving mail safely requires MOVE or UIDPLUS"));
         }
+        let has_move = self.caps().await?.has_move;
         let wire = self.wire_mailbox(dest).await;
         if wire.contains(['\0', '\r', '\n']) {
             return Err(ProtocolError::Unsupported("invalid destination folder"));

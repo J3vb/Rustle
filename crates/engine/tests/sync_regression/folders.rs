@@ -669,3 +669,72 @@ async fn an_unreadable_new_folder_is_visible_but_has_no_trusted_generation() {
     assert_eq!(folder_id(&s, "Work"), folder);
     assert!(s.store.folder(folder).unwrap().uid_validity.is_some());
 }
+
+#[tokio::test]
+async fn deleting_a_nonempty_folder_without_a_safe_move_stops_before_rename() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Work", None);
+    s.server.add_folder("Empty", None);
+    s.server.without_move(true);
+    s.server.without_uidplus(true);
+    s.sync().await;
+    // The local count still says zero. The server's contents decide.
+    s.server.deliver("Work", "keep", "x@example.com", 1);
+    let pool = s.pool();
+    let work = folder_id(&s, "Work");
+    let err = pool.delete_folder(work).await.unwrap_err().to_string();
+    assert!(err.contains("MOVE or UIDPLUS"), "{err}");
+    assert_eq!(s.server.rename_count(), 0, "even a reverted rename can change subscriptions");
+    assert!(s.store.pending_folder_renames(s.account.id).unwrap().is_empty());
+    assert_eq!(s.server.uids("Work"), [1]);
+    assert!(s.server.uids("Trash").is_empty());
+
+    pool.delete_folder(folder_id(&s, "Empty")).await.unwrap();
+    assert!(!s.server.has_folder("Empty"));
+    s.server.without_uidplus(false);
+    pool.delete_folder(work).await.unwrap();
+    assert_eq!(s.server.uids("Trash"), [1]);
+}
+
+#[tokio::test]
+async fn an_unverified_rename_cannot_redirect_a_rule_or_a_manual_move() {
+    use rustle_domain::{Rule, RuleAction, RuleField};
+    let s = setup();
+    let (work, temporary) = interrupt_removal(&s).await;
+    s.store
+        .save_rule(&Rule {
+            id: None,
+            account: s.account.id,
+            field: RuleField::Subject,
+            contains: "plan".into(),
+            action: RuleAction::Move(work),
+            enabled: true,
+        })
+        .unwrap();
+    // Another client reused the old name before the temporary mailbox could be verified.
+    s.server.add_folder("Work", None);
+    s.server.deliver("Work", "replacement", "x@example.com", 2);
+    let uid = s.server.deliver("INBOX", "plan", "friend@example.com", 3);
+    let report = s.sync().await;
+    assert_eq!(report.folder_errors.len(), 1);
+    let pool = s.pool();
+    let (notices, rules) = rustle_engine::rules::on_new_mail(&s.store, &pool, s.account.id, report.new_mail).await;
+    assert_eq!(notices.len(), 1);
+    assert!(rules.moved.is_empty());
+    let inbox = s.inbox().id;
+    let manual = rustle_engine::rules::on_folder(&s.store, &pool, inbox).await.unwrap();
+    assert!(manual.moved.is_empty());
+    assert!(pool.move_messages(&[notices[0].message], work).await.is_err());
+    assert_eq!(s.server.uids("INBOX"), [uid]);
+    assert_eq!(s.server.uids("Work"), [1]);
+    assert_eq!(s.server.uids(&temporary), [1]);
+
+    s.server.fail_folder(None);
+    s.sync().await;
+    assert_eq!(folder_id(&s, &temporary), work);
+    let manual = rustle_engine::rules::on_folder(&s.store, &pool, inbox).await.unwrap();
+    assert_eq!(manual.moved, [notices[0].message]);
+    assert_eq!(s.server.uids("Work"), [1]);
+    assert_eq!(s.server.uids(&temporary), [1, 2]);
+}

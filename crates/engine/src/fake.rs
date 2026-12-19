@@ -71,6 +71,7 @@ struct State {
     disconnect_after_rename: Option<bool>,
     lose_append_answer: bool,
     lose_copy_answer: bool,
+    move_applied: Option<tokio::sync::oneshot::Sender<()>>,
     arrives_after_copy: Option<(String, String)>,
     refuse_moves_from: Option<String>,
     refuse_delete: bool,
@@ -107,6 +108,8 @@ struct State {
     no_idle: bool,
     /// The server cannot expunge just some messages (no UIDPLUS).
     no_uidplus: bool,
+    no_move: bool,
+    renames: usize,
     /// Waits for news started so far, and how many are going on right now.
     idles: u32,
     idling: u32,
@@ -555,6 +558,10 @@ impl FakeBackend {
         self.state.lock().unwrap().lose_delete_answer = true;
     }
 
+    pub fn rename_count(&self) -> usize {
+        self.state.lock().unwrap().renames
+    }
+
     /// Cut the line right before the next EXAMINE after a successful RENAME.
     pub fn disconnect_after_rename(&self, stay_offline: bool) {
         self.state.lock().unwrap().disconnect_after_rename = Some(stay_offline);
@@ -562,6 +569,13 @@ impl FakeBackend {
 
     pub fn lose_answer_of_next_append(&self) {
         self.state.lock().unwrap().lose_append_answer = true;
+    }
+
+    /// Signal that MOVE took effect, then leave the command waiting for its reply.
+    pub fn stall_next_move_reply(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (send, ready) = tokio::sync::oneshot::channel();
+        self.state.lock().unwrap().move_applied = Some(send);
+        ready
     }
 
     pub fn lose_answer_of_next_copy(&self) {

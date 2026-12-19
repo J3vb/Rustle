@@ -479,7 +479,7 @@ async fn sync_folders(
 }
 
 /// Up to this many stored messages, a server without a change counter is asked for all their
-/// flags in one go; above it, for the unread and the flagged ones only.
+/// flags in one go. Larger folders use searches, except for Drafts.
 const FLAGS_IN_ONE_QUESTION: usize = 500;
 
 pub(crate) async fn sync_folder(
@@ -545,8 +545,10 @@ async fn sync_folder_locked(
             // (An empty folder has no flags to ask for.)
             let keep_after = unix_now() - opts.local_flags_seconds;
             let local = store.list_uids(folder)?;
-            report.flag_changes = if local.len() <= FLAGS_IN_ONE_QUESTION {
-                // One question instead of two: the flags of the mail stored here.
+            // Old draft copies can acquire or lose \Deleted without a change to UIDNEXT.
+            // Fetch all their flags, in batches, even when the folder is large.
+            let drafts = expected.role == Some(rustle_domain::FolderRole::Drafts);
+            report.flag_changes = if drafts || local.len() <= FLAGS_IN_ONE_QUESTION {
                 let flags = session.fetch_flags(&local).await?;
                 store.update_flags(folder, &flags, keep_after)?
             } else {

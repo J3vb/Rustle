@@ -70,6 +70,8 @@ pub trait MailSession: Send {
     /// Flag names are IMAP system flags like `\Seen`.
     async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), EngineError>;
     async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), EngineError>;
+    /// Can the server move mail without expunging unrelated messages?
+    async fn can_move_messages(&mut self) -> Result<bool, EngineError>;
     /// Move messages from the selected folder to `dest`.
     async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), EngineError>;
     /// Also report destination (UIDVALIDITY, UID) pairs when the server supports COPYUID.
@@ -224,6 +226,9 @@ impl MailSession for ImapConnection {
     }
     async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), EngineError> {
         Ok(ImapConnection::append(self, path, raw, flags).await?)
+    }
+    async fn can_move_messages(&mut self) -> Result<bool, EngineError> {
+        Ok(ImapConnection::can_move_messages(self).await?)
     }
     async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), EngineError> {
         Ok(ImapConnection::move_messages(self, uids, dest).await?)

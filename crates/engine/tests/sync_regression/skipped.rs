@@ -264,3 +264,29 @@ async fn skipping_unchanged_folders_can_be_turned_off() {
     assert_eq!(s.sync().await.unchanged_folders, 0);
     assert_eq!(s.sync().await.unchanged_folders, 2);
 }
+
+#[tokio::test]
+async fn a_large_drafts_folder_without_modseq_tracks_late_deletions_and_restores() {
+    let s = setup();
+    s.server.add_folder("Drafts", Some(FolderRole::Drafts));
+    s.server.without_modseq(true);
+    s.server.without_uidplus(true);
+    let old = s.server.deliver("Drafts", "Old copy", "me@example.com", 0);
+    for date in 1..=500 {
+        s.server.deliver("Drafts", "Other draft", "me@example.com", date);
+    }
+    s.sync().await;
+    let drafts = folder_id(&s, "Drafts");
+    assert_eq!(s.store.count_messages(drafts).unwrap(), 501);
+    s.server.take_sync_work();
+
+    s.server.set_flags("Drafts", old, Flags { deleted: true, ..Default::default() });
+    assert_eq!(s.sync().await.flag_changes, 1);
+    assert_eq!(s.store.count_messages(drafts).unwrap(), 500);
+    assert!(s.store.list_uids(drafts).unwrap().contains(&old), "keep tracking the UID");
+    assert_eq!(s.server.take_sync_work().0, 0, "no UID rescan");
+
+    s.server.set_flags("Drafts", old, Flags::default());
+    assert_eq!(s.sync().await.flag_changes, 1);
+    assert_eq!(s.store.count_messages(drafts).unwrap(), 501);
+}

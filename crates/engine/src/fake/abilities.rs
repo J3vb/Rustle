@@ -8,6 +8,11 @@ impl FakeBackend {
         self.state.lock().unwrap().no_idle = off;
     }
 
+    /// Disable native MOVE. UIDPLUS can still provide COPY and selective expunge.
+    pub fn without_move(&self, off: bool) {
+        self.state.lock().unwrap().no_move = off;
+    }
+
     /// Behave like a server without UIDPLUS.
     pub fn without_uidplus(&self, off: bool) {
         self.state.lock().unwrap().no_uidplus = off;

@@ -70,6 +70,12 @@ fn active_rules(store: &Store, account: AccountId) -> rustle_storage::Result<Vec
             info!(%account, "skipped Trash rules because the account has no selectable Trash folder");
         }
     }
+    // A deferred rename preserves the rule's folder id. Until recovery verifies
+    // the mailbox, its old name might already belong to someone else's folder.
+    if rules.iter().any(|r| matches!(r.action, RuleAction::Move(_))) {
+        let pending = store.pending_folder_renames(account)?;
+        rules.retain(|r| !matches!(r.action, RuleAction::Move(id) if pending.iter().any(|p| p.0 == id)));
+    }
     Ok(rules)
 }
 
@@ -168,11 +174,18 @@ pub async fn on_new_mail(
     account: AccountId,
     new: Vec<NewMail>,
 ) -> (Vec<NewMail>, RulesReport) {
-    let mail: Vec<MessageSummary> =
+    let mut mail: Vec<MessageSummary> =
         new.iter().filter_map(|n| store.message_summary(n.message).ok().flatten()).collect();
     let unread: std::collections::HashSet<_> =
         mail.iter().filter(|m| !m.flags.seen && !m.flags.deleted).map(|m| m.id).collect();
-    let report = match active_rules(store, account) {
+    let automatic = active_rules(store, account).and_then(|rules| {
+        if !rules.is_empty() {
+            let ambiguous = store.ambiguous_returns(account)?;
+            mail.retain(|m| !ambiguous.contains(&m.id));
+        }
+        Ok(rules)
+    });
+    let report = match automatic {
         Ok(rules) => run(pool, account, &rules, &mail).await,
         Err(e) => {
             warn!(%account, error = %e, "could not read the mail rules");
