@@ -56,6 +56,8 @@ pub struct DraftContent {
     pub saved_attachments: Vec<DraftAttachment>,
     /// Files from disk to attach.
     pub files: Vec<std::path::PathBuf>,
+    /// Changes on explicit selection, even when reattaching a file at the same path.
+    pub file_selection: u64,
     /// Bold, italic and underlined parts of the body: (start, end, marks) in
     /// bytes, marks 1 bold + 2 italic + 4 underline.
     pub marks: Vec<(usize, usize, u8)>,
@@ -767,6 +769,8 @@ pub struct OutgoingDraft {
     pub saved_attachments: Vec<DraftAttachment>,
     /// Files from disk to attach. The engine reads them when queuing.
     pub files: Vec<std::path::PathBuf>,
+    /// Changes on explicit selection, even when reattaching a file at the same path.
+    pub file_selection: u64,
     /// The answer to a meeting invitation, sent next to the text so the
     /// organizer's calendar program can read it.
     pub calendar: Option<CalendarPart>,

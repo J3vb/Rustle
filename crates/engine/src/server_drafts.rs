@@ -244,7 +244,7 @@ impl SessionPool {
             return Ok(self.store.queue_server_forward(account, token, draft, &local)?);
         }
         let raw = self.compose_draft_copy(account, &draft, token, local)?;
-        Ok(self.store.queue_server_draft(account, token, Some(&raw))?)
+        Ok(self.store.queue_draft_copy(account, token, &draft, &raw)?)
     }
 
     /// No Drafts folder yet (for example during startup): wait for another sync.
@@ -385,6 +385,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_reopened_offline_forward_can_replace_its_copy_after_imap_changes() {
+        reopen_forward(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_forward_sends_the_replacement_and_never_its_same_named_predecessor() {
+        reopen_forward(true).await;
+    }
+
+    async fn reopen_forward(replace: bool) {
         use rustle_accounts::{MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials, preset};
         use rustle_domain::{DraftContent, Provider};
         use rustle_protocol::{mime::all_attachments, smtp::compose_draft};
@@ -400,7 +409,7 @@ mod tests {
         let server = FakeBackend::new();
         server.add_folder("INBOX", Some(FolderRole::Inbox));
         server.add_folder("Drafts", Some(FolderRole::Drafts));
-        let parts = [
+        let mut parts = [
             OutgoingAttachment { filename: "invoice.pdf".into(), mime: "application/pdf".into(), data: vec![1] },
             OutgoingAttachment { filename: "note.pdf".into(), mime: "application/pdf".into(), data: vec![2] },
         ];
@@ -413,7 +422,9 @@ mod tests {
         store.save_body(src, &raw).unwrap();
         let pool = SessionPool::new(store.clone(), Arc::new(server.clone()), creds);
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("note.pdf");
+        let old = dir.path().join("old");
+        std::fs::create_dir(&old).unwrap();
+        let file = old.join("note.pdf");
         std::fs::write(&file, [2]).unwrap();
         let content = DraftContent {
             kind: "forward".into(),
@@ -434,15 +445,32 @@ mod tests {
         cfg.imap.host = "new.example.org".into();
         store.set_servers(account, &cfg.imap, &cfg.smtp).unwrap();
         store.upsert_folder(account, "Drafts", None, Some(FolderRole::Drafts)).unwrap();
-        std::fs::remove_file(file).unwrap();
+        let replacement = dir.path().join("note.pdf");
+        if replace {
+            // The editor stayed open during the IMAP switch and still has the old token.
+            std::fs::write(&replacement, [3]).unwrap();
+            let mut editor = content;
+            editor.files = vec![replacement.clone()];
+            store.save_draft(Some(local), account, &editor).unwrap();
+            parts[1].data = vec![3];
+        } else {
+            std::fs::remove_file(file).unwrap();
+        }
         assert!(!store.has_body(src).unwrap());
-        let stale = OutgoingDraft { attachments_from: Some(src), ..Default::default() };
+        let files = if replace { vec![replacement.clone()] } else { Vec::new() };
+        let stale = OutgoingDraft { attachments_from: Some(src), files, ..Default::default() };
         assert!(pool.queue_draft_change(account, "offline1", Some(stale)).await.is_err());
         let mut opened = store.resume_draft(local, all_attachments).unwrap().unwrap().content;
         assert!(opened.server_token.is_none());
         assert!(opened.attachments_from.is_none());
-        assert!(opened.files.is_empty() && opened.attachment_names.is_empty());
-        assert_eq!(store.draft_attachments(&opened.saved_attachments).unwrap(), parts);
+        assert!(opened.attachment_names.is_empty());
+        if replace {
+            assert_eq!(opened.files, [replacement]);
+            assert_eq!(store.draft_attachments(&opened.saved_attachments).unwrap(), parts[..1]);
+        } else {
+            assert!(opened.files.is_empty());
+            assert_eq!(store.draft_attachments(&opened.saved_attachments).unwrap(), parts);
+        }
         assert_eq!(store.resume_draft(local, all_attachments).unwrap().unwrap().content, opened);
         assert!(store.local_only_drafts().unwrap().contains(&local));
         assert!(store.server_draft_jobs(account).unwrap().is_empty());
@@ -451,8 +479,13 @@ mod tests {
         opened.server_token = Some("reviewed1".into());
         opened.server_account = Some(account);
         store.save_draft(Some(local), account, &opened).unwrap();
-        let edited = OutgoingDraft { saved_attachments: opened.saved_attachments, ..Default::default() };
-        let next = pool.queue_draft_change(account, "reviewed1", Some(edited)).await.unwrap().unwrap();
+        let edited = OutgoingDraft {
+            to: vec!["anna@example.be".into()],
+            saved_attachments: opened.saved_attachments,
+            files: opened.files,
+            ..Default::default()
+        };
+        let next = pool.queue_draft_change(account, "reviewed1", Some(edited.clone())).await.unwrap().unwrap();
         assert!(!store.local_only_drafts().unwrap().contains(&local));
         assert!(store.pending_server_forward(account, next).unwrap().is_none());
         server.fail_actions(false);
@@ -460,6 +493,8 @@ mod tests {
         let uids = server.uids("Drafts");
         assert_eq!(uids.len(), 1);
         assert_eq!(all_attachments(&server.raw("Drafts", uids[0]).unwrap()), parts);
+        pool.send(account, edited).await.unwrap();
+        assert_eq!(all_attachments(&server.sent()[0]), parts);
     }
 
     #[tokio::test]

@@ -6,6 +6,8 @@ use tracing::debug;
 
 use crate::{Result, Store, StoreError};
 
+mod recovery;
+
 fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, i64, i64, String)> {
     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
 }
@@ -20,6 +22,7 @@ fn to_draft((id, account, updated_at, data): (i64, i64, i64, String)) -> Result<
 /// Keep any immutable attachment snapshots with the local draft until the user
 /// replaces or discards it. Run under the same writer lock as the server edit.
 pub(crate) fn detach_server_drafts(conn: &rusqlite::Connection, account: AccountId) -> Result<()> {
+    recovery::keep_cross_account_copies(conn, account)?;
     conn.execute(
         "UPDATE server_draft_jobs SET retired_for = (
             SELECT id FROM drafts WHERE CASE WHEN json_valid(data) THEN
@@ -78,46 +81,6 @@ pub(crate) fn write_draft(
     Ok(DraftId(row))
 }
 
-/// A retained MIME contains forwarded files first, followed by saved copies and disk
-/// files. Recover the whole set once, only when it matches the editor's inventory.
-fn matches_snapshot(content: &DraftContent, parts: &[OutgoingAttachment]) -> bool {
-    if content.attachment_names.is_empty() {
-        return false;
-    }
-    let names = content
-        .attachment_names
-        .iter()
-        .map(String::as_str)
-        .chain(content.saved_attachments.iter().map(|a| a.filename.as_str()))
-        .chain(content.files.iter().map(|path| path.file_name().and_then(|n| n.to_str()).unwrap_or_default()));
-    parts.iter().map(|a| a.filename.as_str()).eq(names)
-}
-
-fn restore_parts(conn: &rusqlite::Connection, draft: &mut SavedDraft, parts: &[OutgoingAttachment]) -> Result<()> {
-    let id = draft.id;
-    let content = &mut draft.content;
-    // Open editors may still refer to older positions. Never reuse them for different bytes.
-    let first: i64 = conn.query_row(
-        "SELECT coalesce(max(position), -1) + 1 FROM draft_attachments WHERE draft_id = ?1",
-        [id.0],
-        |r| r.get(0),
-    )?;
-    content.saved_attachments.clear();
-    let mut insert = conn.prepare(
-        "INSERT INTO draft_attachments (draft_id, position, filename, mime, data) VALUES (?1, ?2, ?3, ?4, ?5)",
-    )?;
-    for (offset, part) in parts.iter().enumerate() {
-        let position = first + offset as i64;
-        insert.execute(params![id.0, position, part.filename, part.mime, part.data])?;
-        content.saved_attachments.push(DraftAttachment { draft: id, position, filename: part.filename.clone() });
-    }
-    content.attachment_names.clear();
-    content.files.clear();
-    content.kind = "forward".into();
-    write_draft(conn, Some(id), draft.account, content)?;
-    Ok(())
-}
-
 impl Store {
     /// Keep a draft. Without an id a new one is made; with an id that one is
     /// replaced (or made again, if it was deleted in the meantime).
@@ -157,50 +120,6 @@ impl Store {
             .query_row("SELECT id, account_id, updated_at, data FROM drafts WHERE id = ?1", [id.0], read_row)
             .optional()?;
         row.map(to_draft).transpose()
-    }
-
-    /// Opening a detached forward never schedules an upload. Resolve its parts while
-    /// the editor, snapshot and source still belong to the same database transaction.
-    pub fn resume_draft(
-        &self,
-        id: DraftId,
-        decode: impl FnOnce(&[u8]) -> Vec<OutgoingAttachment>,
-    ) -> Result<Option<SavedDraft>> {
-        self.durable(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            let row = tx
-                .query_row("SELECT id, account_id, updated_at, data FROM drafts WHERE id = ?1", [id.0], read_row)
-                .optional()?;
-            let Some(mut draft) = row.map(to_draft).transpose()? else { return Ok(None) };
-            let Some(src) = draft.content.attachments_from else { return Ok(Some(draft)) };
-            // A live original in another account can still be fetched normally.
-            let snapshot: Option<Option<Vec<u8>>> = tx
-                .query_row(
-                    "SELECT (SELECT raw FROM server_draft_jobs WHERE retired_for = drafts.id AND raw IS NOT NULL
-                             ORDER BY id DESC LIMIT 1)
-                       FROM drafts WHERE id = ?1 AND local_only = 1
-                        AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?2)",
-                    params![id.0, src.0],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(raw) = snapshot else { return Ok(Some(draft)) };
-            let parts = raw.as_deref().map(decode).unwrap_or_default();
-            draft.content.attachments_from = None;
-            if matches_snapshot(&draft.content, &parts) {
-                restore_parts(&tx, &mut draft, &parts)?;
-                tx.commit()?;
-                debug!(draft = id.0, count = parts.len(), "restored forwarded attachments from local draft");
-            } else {
-                // Keep the original snapshot. The editor requires explicit removal
-                // of unavailable entries before either sending or uploading.
-                if draft.content.attachment_names.is_empty() {
-                    draft.content.attachment_names.push("Forwarded attachment".into());
-                }
-                tracing::warn!(draft = id.0, "could not match the retained draft attachments");
-            }
-            Ok(Some(draft))
-        })
     }
 
     /// Resolve only the retained parts, in compose order. Never fall back to
@@ -248,11 +167,12 @@ fn queue_job(
     token: &str,
     raw: Option<&[u8]>,
     pending: Option<&str>,
+    layout: Option<&str>,
 ) -> Result<Option<i64>> {
     Ok(conn
         .query_row(
-            "INSERT OR REPLACE INTO server_draft_jobs (account_id, token, raw, pending_forward)
-             SELECT id, ?2, ?3, ?4 FROM accounts WHERE id = ?1 AND NOT EXISTS (
+            "INSERT OR REPLACE INTO server_draft_jobs (account_id, token, raw, pending_forward, forward_layout)
+             SELECT id, ?2, ?3, ?4, ?5 FROM accounts WHERE id = ?1 AND NOT EXISTS (
                 SELECT 1 FROM server_draft_jobs WHERE account_id = ?1 AND token = ?2 AND retired_for IS NOT NULL
              ) AND ((?3 IS NULL AND ?4 IS NULL) OR EXISTS (
                 SELECT 1 FROM drafts WHERE CASE WHEN json_valid(data) THEN
@@ -260,7 +180,7 @@ fn queue_job(
                     coalesce(json_extract(data, '$.server_account'), account_id) = ?1
                 ELSE 0 END
              )) RETURNING id",
-            params![account.0, token, raw, pending],
+            params![account.0, token, raw, pending, layout],
             |r| r.get(0),
         )
         .optional()?)
@@ -268,7 +188,20 @@ fn queue_job(
 
 impl Store {
     pub fn queue_server_draft(&self, account: AccountId, token: &str, raw: Option<&[u8]>) -> Result<Option<i64>> {
-        self.durable(|conn| queue_job(conn, account, token, raw, None))
+        self.durable(|conn| queue_job(conn, account, token, raw, None, None))
+    }
+
+    /// The attachment layout belongs to the command that supplied the bytes.
+    /// The editor may already have saved a different selection by now.
+    pub fn queue_draft_copy(
+        &self,
+        account: AccountId,
+        token: &str,
+        draft: &OutgoingDraft,
+        raw: &[u8],
+    ) -> Result<Option<i64>> {
+        let layout = recovery::layout(draft)?;
+        self.durable(|conn| queue_job(conn, account, token, Some(raw), None, layout.as_deref()))
     }
 
     /// A delayed command after an IMAP change must not recreate a cancelled delete.
@@ -293,13 +226,16 @@ impl Store {
         mut draft: OutgoingDraft,
         parts: &[OutgoingAttachment],
     ) -> Result<Option<i64>> {
+        let layout = recovery::layout(&draft)?;
         draft.files.clear();
         draft.saved_attachments.clear();
         let data =
             serde_json::to_string(&(draft, parts.len())).map_err(|_| StoreError::InvalidInput("Invalid forward."))?;
         self.durable(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let Some(id) = queue_job(&tx, account, token, None, Some(&data))? else { return Ok(None) };
+            let Some(id) = queue_job(&tx, account, token, None, Some(&data), layout.as_deref())? else {
+                return Ok(None);
+            };
             for (position, part) in parts.iter().enumerate() {
                 tx.execute(
                     "INSERT INTO server_draft_parts (job, position, filename, mime, data) VALUES (?1, ?2, ?3, ?4, ?5)",

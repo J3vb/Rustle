@@ -99,6 +99,7 @@ impl ComposeView {
         for path in paths {
             match std::fs::metadata(&path) {
                 Ok(meta) if meta.is_file() => {
+                    self.file_selection = self.file_selection.wrapping_add(1);
                     if let Some((_, size)) = self.files.iter_mut().find(|(p, _)| *p == path) {
                         *size = Some(meta.len());
                     } else {
@@ -116,6 +117,7 @@ impl ComposeView {
     pub fn remove_file(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.files.len() {
             self.files.remove(ix);
+            self.file_selection = self.file_selection.wrapping_add(1);
             self.touched(cx);
         }
     }

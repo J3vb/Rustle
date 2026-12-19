@@ -105,6 +105,66 @@ fn recovered_forwarded_files_still_need_the_virus_check(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn reattaching_a_rewritten_file_at_the_same_path_survives_forward_recovery(cx: &mut TestAppContext) {
+    use rustle_domain::{DraftContent, OutgoingAttachment, OutgoingDraft};
+    use rustle_protocol::{mime::all_attachments, smtp::compose_draft};
+
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap().remove(0);
+    let mut cfg = account.config;
+    let inbox = store.list_folders(account.id).unwrap().into_iter().find(|f| f.path == "INBOX").unwrap();
+    let src = store.list_messages(inbox.id, 1, 0).unwrap()[0].id;
+    store.save_body(src, RAW_WITH_ATTACHMENT).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("quote.pdf");
+    std::fs::write(&path, b"old").unwrap();
+    let content = DraftContent {
+        kind: "forward".into(),
+        to: "anna@example.be".into(),
+        attachments_from: Some(src),
+        attachment_names: vec!["factuur.pdf".into()],
+        server_token: Some("offline1".into()),
+        files: vec![path.clone()],
+        ..Default::default()
+    };
+    let id = store.save_draft(None, account.id, &content).unwrap();
+    let draft = OutgoingDraft { attachments_from: Some(src), files: vec![path.clone()], ..Default::default() };
+    let mut parts = all_attachments(RAW_WITH_ATTACHMENT);
+    parts.push(OutgoingAttachment {
+        filename: "quote.pdf".into(),
+        mime: "application/pdf".into(),
+        data: b"old".to_vec(),
+    });
+    let raw = compose_draft("Me", "me@example.org", &draft, &parts, "offline1").unwrap();
+    store.queue_draft_copy(account.id, "offline1", &draft, &raw).unwrap().unwrap();
+
+    let (view, rec, cx) = open_with(cx, store.clone());
+    view.update(cx, |v, cx| v.resume_draft(id, cx));
+    cx.run_until_parked();
+    cfg.imap.port += 1;
+    store.set_servers(account.id, &cfg.imap, &cfg.smtp).unwrap();
+    store.upsert_folder(account.id, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    click(cx, "compose-remove-file-0");
+    std::fs::write(&path, b"new").unwrap();
+    compose_of(&view, cx).unwrap().update(cx, |c, cx| c.add_files([path.clone()], cx));
+    cx.simulate_keystrokes("escape");
+    rec.take();
+
+    view.update(cx, |v, cx| v.resume_draft(id, cx));
+    cx.run_until_parked();
+    assert!(rec.take().is_empty());
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => {
+            assert!(draft.attachments_from.is_none());
+            assert_eq!(draft.files, [path]);
+            assert_eq!(store.draft_attachments(&draft.saved_attachments).unwrap(), parts[..1]);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[gpui::test]
 fn a_kept_draft_goes_to_the_server_and_its_copy_goes_when_sent(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail());
     cx.simulate_keystrokes("ctrl-n");

@@ -26,6 +26,7 @@ impl ComposeView {
         let mut draft = to_server_draft(&self.seed, &self.typed(cx));
         draft.files = self.files.iter().map(|(p, _)| p.clone()).collect();
         draft.saved_attachments = self.saved_attachments.clone();
+        draft.file_selection = self.file_selection;
         draft.from = sender.alias_address();
         debug!(account = %sender.account, "draft goes to the server's Drafts folder");
         out.push(Command::SaveDraftOnServer { account: sender.account, draft: Box::new(draft), token });

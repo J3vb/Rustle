@@ -265,3 +265,73 @@ fn taking_a_queued_version_back_cannot_delete_the_edited_versions_server_copy() 
     assert_eq!(store.get_draft(edited).unwrap().unwrap().content, source);
     assert_eq!(store.server_draft_jobs(account).unwrap(), [job]);
 }
+
+#[test]
+fn switching_the_source_account_preserves_another_accounts_forward_even_after_upload() {
+    for completed in [false, true] {
+        let (store, a, inbox) = setup();
+        let b = store.insert_account(&sample_config("other@example.org")).unwrap();
+        let src = store.upsert_messages(inbox, &[msg(1, 100, false)]).unwrap()[0].1;
+        let content = DraftContent {
+            attachments_from: Some(src),
+            attachment_names: vec!["a.pdf".into()],
+            server_account: Some(b),
+            server_token: Some("forward1".into()),
+            ..Default::default()
+        };
+        let local = store.save_draft(None, b, &content).unwrap();
+        let draft = OutgoingDraft { attachments_from: Some(src), ..Default::default() };
+        let job = store.queue_draft_copy(b, "forward1", &draft, b"complete").unwrap().unwrap();
+        let mut cfg = store.get_account(a).unwrap().config;
+        cfg.imap.port += 1;
+        store.set_servers(a, &cfg.imap, &cfg.smtp).unwrap();
+        assert_eq!(store.server_draft_jobs(b).unwrap(), [job]);
+        if completed {
+            store.finish_server_draft_job(b, job).unwrap();
+        }
+        let opened = store
+            .resume_draft(local, |raw| {
+                assert_eq!(raw, b"complete");
+                vec![OutgoingAttachment { filename: "a.pdf".into(), mime: "application/pdf".into(), data: vec![5] }]
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened.content.kind, "forward");
+        assert!(opened.content.attachments_from.is_none());
+        assert_eq!(opened.content.server_account, Some(b));
+        assert_eq!(opened.content.server_token.as_deref(), Some("forward1"));
+        assert!(store.server_draft_jobs(a).unwrap().is_empty());
+        assert_eq!(store.server_draft_job(b, job).unwrap().is_some(), !completed);
+        store.cancel_server_upload(b, "forward1").unwrap();
+        assert_eq!(store.draft_attachments(&opened.content.saved_attachments).unwrap()[0].data, [5]);
+        store.delete_draft(local).unwrap();
+        assert!(store.queued_server_delete(b, "forward1").unwrap().is_some());
+    }
+}
+
+#[test]
+fn a_downloaded_forward_restores_only_the_source_after_a_change_of_files() {
+    let (store, account, inbox) = setup();
+    let src = store.upsert_messages(inbox, &[msg(1, 100, false)]).unwrap()[0].1;
+    let mut content = DraftContent {
+        attachments_from: Some(src),
+        attachment_names: vec!["quote.pdf".into()],
+        server_token: Some("forward1".into()),
+        files: vec!["old/quote.pdf".into()],
+        ..Default::default()
+    };
+    let id = store.save_draft(None, account, &content).unwrap();
+    let draft = OutgoingDraft { attachments_from: Some(src), files: content.files.clone(), ..Default::default() };
+    let part = |n| OutgoingAttachment { filename: "quote.pdf".into(), mime: "application/pdf".into(), data: vec![n] };
+    let job = store.queue_server_forward(account, "forward1", draft, &[part(2)]).unwrap().unwrap();
+    store.finish_server_forward(account, job, b"complete").unwrap();
+    let mut cfg = store.get_account(account).unwrap().config;
+    cfg.imap.port += 1;
+    store.set_servers(account, &cfg.imap, &cfg.smtp).unwrap();
+    content.files = vec!["new/quote.pdf".into(), "extra.pdf".into()];
+    store.save_draft(Some(id), account, &content).unwrap();
+    let opened = store.resume_draft(id, |_| vec![part(1), part(2)]).unwrap().unwrap();
+    assert_eq!(opened.content.files, content.files);
+    assert_eq!(store.draft_attachments(&opened.content.saved_attachments).unwrap(), [part(1)]);
+    assert!(store.server_draft_jobs(account).unwrap().is_empty());
+}

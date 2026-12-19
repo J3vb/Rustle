@@ -825,4 +825,16 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE TABLE ambiguous_returns (message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE);
     ALTER TABLE inbox_returns ADD COLUMN uncertain INTEGER NOT NULL DEFAULT 0;
     "#,
+    // 53: Bind forwarded files to the attachment selection that produced the MIME.
+    r#"
+    ALTER TABLE server_draft_jobs ADD COLUMN forward_layout TEXT;
+
+    -- A forward can be queued on a different account from its source. Its
+    -- live upload must be free to finish without losing the last local copy.
+    CREATE TABLE draft_forward_copies (
+        draft_id INTEGER PRIMARY KEY REFERENCES drafts(id) ON DELETE CASCADE,
+        raw BLOB NOT NULL,
+        forward_layout TEXT
+    );
+    "#,
 ];

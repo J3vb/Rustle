@@ -112,6 +112,7 @@ pub struct ComposeView {
     tail: String,
     /// Files from disk to attach, with their size in bytes.
     files: Vec<(PathBuf, Option<u64>)>,
+    file_selection: u64,
     saved_attachments: Vec<DraftAttachment>,
     saved_check: saved_forward::Check,
     pub busy: bool,
@@ -201,6 +202,7 @@ impl ComposeView {
         view.body.update(cx, |a, cx| a.set_spans(marks, cx));
         view.draft_id = Some(draft.id);
         view.saved_attachments = c.saved_attachments.clone();
+        view.file_selection = c.file_selection;
         view.scheduled = c.send_at;
         view.server_token = c.server_token.clone();
         view.server_account = c.server_token.as_ref().map(|_| c.server_account.unwrap_or(draft.account));
@@ -288,6 +290,7 @@ impl ComposeView {
             body,
             tail,
             files: Vec::new(),
+            file_selection: 0,
             saved_attachments: Vec::new(),
             saved_check: saved_forward::Check::Waiting,
             busy: false,
@@ -342,6 +345,7 @@ impl ComposeView {
             attachment_names: s.attachment_names.clone(),
             saved_attachments: self.saved_attachments.clone(),
             files: self.files.iter().map(|(p, _)| p.clone()).collect(),
+            file_selection: self.file_selection,
             marks: t.marks.to_saved(),
             from: match &self.missing_sender {
                 Some((_, address)) => address.clone(),
@@ -623,6 +627,7 @@ impl ComposeView {
             Ok(mut draft) => {
                 draft.files = self.files.iter().map(|(p, _)| p.clone()).collect();
                 draft.saved_attachments = self.saved_attachments.clone();
+                draft.file_selection = self.file_selection;
                 draft.send_at = at;
                 draft.from = sender.alias_address();
                 if at.is_some() {
