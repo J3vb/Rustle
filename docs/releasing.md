@@ -13,7 +13,7 @@
    git push origin v0.4.0
    ```
 
-The **Release** workflow builds `rustle.exe` on Windows, runs the tests, signs it, and publishes a GitHub Release with three files: `rustle.exe`, `rustle.exe.minisig` (the signature) and `rustle.exe.sha256` (for copies from before signing). It stops if the tag doesn't match `Cargo.toml`. No Gmail or Outlook sign-in ids go in: every user brings their own ([oauth-setup.md](oauth-setup.md)).
+The **Release** workflow builds `rustle.exe` on Windows, runs the tests, signs it, and publishes a GitHub Release with `rustle.exe`, `rustle.exe.minisig` (the signature) and `rustle.exe.sha256` (for copies from before signing). It also publishes `Rustle-LICENSE.txt`, `AtkinsonHyperlegible-LICENSE.txt` and `OpenDyslexic-LICENSE.txt` as separate downloads. The Windows test archive includes these three files alongside the executables. It stops if the tag doesn't match `Cargo.toml`. No Gmail or Outlook sign-in ids go in: every user brings their own ([oauth-setup.md](oauth-setup.md)).
 
 The standalone executable includes Rustle’s MIT license and both bundled fonts’ SIL Open Font License texts, including their copyright notices. Check **Settings → About → Show licenses** offline in the release build.
 
