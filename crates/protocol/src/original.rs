@@ -171,7 +171,7 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
     let mut todo = vec![(dom.document.clone(), false)];
     while let Some((node, ancestor_hidden)) = todo.pop() {
         node.children.borrow_mut().retain(|child| match &child.data {
-            NodeData::Element { name, attrs, .. } => {
+            NodeData::Element { name, .. } => {
                 let in_svg = &*name.ns == "http://www.w3.org/2000/svg";
                 // Print visibility has been resolved. No sender styles may affect the print header.
                 let omit = plain && str::eq_ignore_ascii_case(&name.local, "style");
