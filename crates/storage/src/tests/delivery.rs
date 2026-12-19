@@ -55,14 +55,14 @@ fn failed_draft_insert_keeps_the_message_and_its_attachment_snapshot() {
     assert!(store.outbox_to_draft(id, |_| DraftContent::default()).is_err());
     assert!(store.list_drafts().unwrap().is_empty());
     assert_eq!(store.outbox_get(id).unwrap().unwrap().draft, draft);
-    assert_eq!(store.outbox_attachments(id).unwrap().unwrap(), [part.clone()]);
+    assert_eq!(store.outbox_attachments(id).unwrap().unwrap(), std::slice::from_ref(&part));
     store.conn().execute_batch("DROP TRIGGER reject_draft").unwrap();
 
     let fail = "CREATE TRIGGER reject_copy BEFORE INSERT ON draft_attachments BEGIN SELECT raise(ABORT, 'full'); END;";
     store.conn().execute_batch(fail).unwrap();
     assert!(store.outbox_to_draft(id, |_| DraftContent::default()).is_err());
     assert!(store.list_drafts().unwrap().is_empty());
-    assert_eq!(store.outbox_attachments(id).unwrap().unwrap(), [part.clone()]);
+    assert_eq!(store.outbox_attachments(id).unwrap().unwrap(), std::slice::from_ref(&part));
     store.conn().execute_batch("DROP TRIGGER reject_copy").unwrap();
 
     let mut content = DraftContent { subject: "Returned".into(), ..Default::default() };
