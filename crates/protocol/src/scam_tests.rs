@@ -239,3 +239,21 @@ fn a_result_the_sender_wrote_or_a_dkim_pass_for_no_domain_does_not_clear_a_failu
     assert!(parse_body(&spaced("bank.example")).scam.is_empty());
     assert!(!parse_body(&spaced("attacker.example")).scam.is_empty());
 }
+
+#[test]
+fn a_tab_in_the_scheme_or_a_dot_after_the_site_does_not_hide_a_link() {
+    let tab = mail(
+        &format!("{GOOD_AUTH}From: Bank <news@bank.example>"),
+        r#"<p><a href="ht&#9;tp://203.0.113.7/pay">Pay here</a></p>"#,
+    );
+    assert!(parse_body(&tab).scam.iter().any(|s| matches!(s, ScamSign::IpLink { .. })), "{:?}", parse_body(&tab).scam);
+    let dot = mail(
+        &format!("{GOOD_AUTH}From: Bank <news@bank.example>"),
+        r#"<p><a href="https://evil.example/login">https://www.bank.example./login</a></p>"#,
+    );
+    assert!(
+        parse_body(&dot).scam.iter().any(|s| matches!(s, ScamSign::LinkMismatch { .. })),
+        "{:?}",
+        parse_body(&dot).scam
+    );
+}

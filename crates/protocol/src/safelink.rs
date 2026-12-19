@@ -271,7 +271,8 @@ pub fn shown_site(text: &str) -> Option<String> {
         return None;
     }
     let host = match parsed.host()? {
-        Host::Domain(d) => d.to_ascii_lowercase(),
+        // `www.bank.be.` (with the dot at the end) is the same site as `www.bank.be`.
+        Host::Domain(d) => d.trim_end_matches('.').to_ascii_lowercase(),
         // "3.50" reads as an IP address too: only an address written out in full counts.
         Host::Ipv4(ip) => return (has_scheme || lower.starts_with(&ip.to_string())).then(|| ip.to_string()),
         Host::Ipv6(ip) => return has_scheme.then(|| format!("[{ip}]")),

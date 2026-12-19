@@ -428,7 +428,9 @@ fn inline_image_in_capped(msg: &Message<'_>, want_lower: &str, max_bytes: usize)
 }
 
 fn is_web_link(url: &str) -> bool {
-    let u = url.trim().to_ascii_lowercase();
+    // A browser drops tabs and line breaks inside an address (`ht&#9;tp:`), so the checks do too.
+    let u: String = url.trim().chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+    let u = u.to_ascii_lowercase();
     u.starts_with("http://") || u.starts_with("https://") || u.starts_with("mailto:")
 }
 
