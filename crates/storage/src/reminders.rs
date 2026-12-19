@@ -52,8 +52,35 @@ impl Store {
         Ok(rows)
     }
 
-    /// Forget reminders dismissed before `before` (Unix seconds). Returns how many.
+    /// Forget a dismissal only after both it and its occurrence have aged out.
+    /// Older installations already recorded the local start in the key, including
+    /// reminders dismissed months before the event. The UID itself can contain '|'.
     pub fn reminders_forget_before(&self, before: i64) -> Result<usize> {
-        Ok(self.conn().execute("DELETE FROM reminders_done WHERE done_at < ?1", params![before])?)
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn)?;
+        let expired = {
+            let mut query = tx.prepare("SELECT key FROM reminders_done WHERE done_at < ?1")?;
+            let rows = query.query_map([before], |r| r.get::<_, String>(0))?;
+            let mut keys = Vec::new();
+            for row in rows {
+                let key = row?;
+                let start = key.rsplit('|').nth(1).and_then(|s| {
+                    let local = s.strip_suffix("#2").unwrap_or(s);
+                    chrono::NaiveDateTime::parse_from_str(local, "%Y%m%dT%H%M").ok()
+                });
+                if start.is_none_or(|t| t.and_utc().timestamp() < before) {
+                    keys.push(key);
+                }
+            }
+            keys
+        };
+        {
+            let mut delete = tx.prepare("DELETE FROM reminders_done WHERE key = ?1")?;
+            for key in &expired {
+                delete.execute([key])?;
+            }
+        }
+        tx.commit()?;
+        Ok(expired.len())
     }
 }

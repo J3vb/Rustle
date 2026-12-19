@@ -16,7 +16,7 @@ pub const SNOOZE_MINUTES: i64 = 10;
 const LOOK_AHEAD_DAYS: i64 = 31;
 /// An event counts as going on for at least this long, so a reminder "at the start" is not lost.
 const SHORTEST_EVENT: i64 = 15;
-/// Dismissed reminders are forgotten after this many days; their events are long over by then.
+/// Keep dismissals for at least this many days after the event starts.
 pub const KEEP_DONE_DAYS: i64 = 60;
 
 pub const TAG_PREFIX: &str = "reminder-";
@@ -566,6 +566,33 @@ pub(crate) mod tests {
         let mut reminders = Reminders::default();
         reminders.plan(find(&store, &BRUSSELS, at(14, 9, 59)));
         assert_eq!(titles(&reminders.tick(at(14, 10, 0))), vec!["Far"]);
+    }
+
+    #[test]
+    fn a_dismissal_ninety_days_before_a_meeting_survives_startup_cleanup() {
+        let (store, ..) = crate::calendar_state::tests::store_with_events();
+        let now = at(14, 10, 0);
+        let start = now + Duration::days(90);
+        let stamp = |t: NaiveDateTime| t.format("%Y%m%dT%H%M%S").to_string();
+        let alarm = ALARM_DAY.replace("-P1D", "-P90D");
+        add_event(&store, "trip|abroad", "Trip", &stamp(start), &stamp(start + Duration::hours(1)), &alarm);
+        let mut r = Reminders::default();
+        r.plan(find(&store, &BRUSSELS, now));
+        let event = r.tick(now)[0].event.clone();
+        let done = r.dismiss(&event);
+        store.reminders_mark_done(&done, now.and_utc().timestamp()).unwrap();
+
+        let restart = now + Duration::days(61);
+        let clean = |t: NaiveDateTime| {
+            let cutoff = t - Duration::days(KEEP_DONE_DAYS);
+            store.reminders_forget_before(cutoff.and_utc().timestamp())
+        };
+        assert_eq!(clean(restart).unwrap(), 0);
+        let mut again = Reminders::with_done(store.reminders_done().unwrap());
+        again.plan(find(&store, &BRUSSELS, restart));
+        assert_eq!(again.planned.len(), 1);
+        assert!(again.tick(restart).is_empty());
+        assert_eq!(clean(start + Duration::days(KEEP_DONE_DAYS + 1)).unwrap(), 1);
     }
 
     #[test]
