@@ -470,12 +470,9 @@ impl ContactsView {
                                 .text_color(Theme::text())
                                 .child(email.clone()),
                         )
-                        .child(
-                            card_button(format!("contact-write-{n}"), Icon::Drafts, "Write mail", n == 0)
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.emit(ContactsEvent::Write(to.clone(), account))
-                                })),
-                        )
+                        .child(card_button(format!("contact-write-{n}"), Icon::Drafts, "Write mail", n == 0).on_click(
+                            cx.listener(move |_, _, _, cx| cx.emit(ContactsEvent::Write(to.clone(), account))),
+                        ))
                         .child(card_button(format!("contact-mail-{n}"), Icon::Inbox, "Show mail", false).on_click(
                             cx.listener(move |_, _, _, cx| cx.emit(ContactsEvent::ShowMail(for_mail.clone()))),
                         ))
