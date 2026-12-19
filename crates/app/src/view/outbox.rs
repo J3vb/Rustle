@@ -57,18 +57,35 @@ pub fn as_draft(item: &OutboxItem) -> DraftContent {
 impl MailView {
     /// Read the outbox again after something in it changed.
     pub(super) fn refresh_outbox(&mut self, cx: &mut Context<Self>) {
-        let items = match self.state.store().outbox_list() {
-            Ok(items) => items,
-            Err(e) => {
-                // A failed read cannot confirm that any scheduled reply was removed.
-                tracing::error!(error = %e, "could not read the outbox");
-                self.confirm_outbox_delete = None;
-                cx.notify();
-                return;
-            }
-        };
+        self.refresh_after_change(None, cx);
+    }
+
+    fn refresh_after_change(&mut self, changed: Option<OutboxId>, cx: &mut Context<Self>) {
+        let items = self.state.store().outbox_list().inspect_err(|e| {
+            tracing::error!(error = %e, "could not read the outbox");
+        });
+        self.update_schedules(items.as_deref().ok(), changed, cx);
+        if let Ok(items) = items {
+            self.outbox = items;
+        } else if let Some(id) = changed {
+            // The action succeeded. Drop the obsolete row even when the list cannot be reloaded.
+            self.outbox.retain(|item| item.id != id);
+        }
+        if self.outbox.is_empty() {
+            self.show_outbox = false;
+        }
+        self.confirm_outbox_delete = None;
+        cx.notify();
+    }
+
+    pub(super) fn update_schedules(
+        &mut self,
+        items: Option<&[OutboxItem]>,
+        changed: Option<OutboxId>,
+        cx: &mut Context<Self>,
+    ) {
         let check = |view: &mut Self, cx: &mut Context<Self>| {
-            if let Some(old) = view.state.retire_schedule(&items) {
+            if let Some(old) = view.state.retire_schedule(items, changed) {
                 if view.before_print.as_ref() == Some(&old) {
                     view.before_print = Some(Status::Idle);
                 }
@@ -79,12 +96,6 @@ impl MailView {
         for (_, reader) in &self.readers {
             let _ = reader.update(cx, |view, _, cx| check(view, cx));
         }
-        self.outbox = items;
-        if self.outbox.is_empty() {
-            self.show_outbox = false;
-        }
-        self.confirm_outbox_delete = None;
-        cx.notify();
     }
 
     pub(super) fn outbox_sees(&mut self, event: &Event, cx: &mut Context<Self>) {
@@ -111,6 +122,8 @@ impl MailView {
             Ok(true) => {
                 tracing::info!(outbox = id.0, "send now asked for");
                 self.engine.send(Command::SendOutbox);
+                self.refresh_after_change(Some(id), cx);
+                return;
             }
             Ok(false) => {}
             Err(e) => self.state.status = Status::Error(format!("Could not read the Outbox: {e}")),
@@ -154,6 +167,8 @@ impl MailView {
                 tracing::info!(outbox = id.0, draft = draft.0, "message taken back to change it");
                 self.refresh_drafts(cx);
                 self.resume_draft(draft, cx);
+                self.refresh_after_change(Some(id), cx);
+                return;
             }
             Ok(None) => {
                 self.state.status = Status::Error("That message is no longer available to change.".into());
@@ -176,6 +191,8 @@ impl MailView {
         if self.take_from_outbox(id).is_some() {
             tracing::info!(outbox = id.0, "unsent message deleted");
             self.state.status = Status::Ok("Deleted. It was not sent.".into());
+            self.refresh_after_change(Some(id), cx);
+            return;
         }
         self.refresh_outbox(cx);
     }

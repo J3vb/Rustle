@@ -19,9 +19,11 @@ impl MailState {
 
     /// A local Change, Delete or Send now can retire a schedule without an engine event.
     /// Return the old text too, in case printing temporarily covered it.
-    pub(crate) fn retire_schedule(&mut self, items: &[OutboxItem]) -> Option<Status> {
+    pub(crate) fn retire_schedule(&mut self, list: Option<&[OutboxItem]>, ended: Option<OutboxId>) -> Option<Status> {
         let (id, at, _) = self.scheduled_send.as_ref()?;
-        if items.iter().any(|item| item.id == *id && item.send_at == *at && scheduled(item)) {
+        // A failed read only tells us about the row whose change succeeded.
+        let current = |item: &OutboxItem| item.id == *id && item.send_at == *at && scheduled(item);
+        if ended != Some(*id) && list.is_none_or(|rows| rows.iter().any(current)) {
             return None;
         }
         let (_, _, old) = self.scheduled_send.take()?;

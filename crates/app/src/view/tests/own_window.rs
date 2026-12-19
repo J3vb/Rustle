@@ -413,6 +413,14 @@ fn sending_later_after_undo_replaces_the_readers_not_sent_status(cx: &mut TestAp
     let when = crate::compose_logic::local_time(at);
     reader.read_with(own, |r, _| assert_eq!(r.state.status, Status::Ok(format!("In the Outbox, sends {when}"))));
     assert!(own.debug_bounds("undo-send").is_none());
+
+    // A failed list refresh alone must not clear the promise. A successful
+    // removal still identifies the retired row when the same read fails.
+    view.update(cx, |v, cx| v.update_schedules(None, None, cx));
+    reader.read_with(own, |r, _| assert_eq!(r.state.status, Status::Ok(format!("In the Outbox, sends {when}"))));
+    assert!(store.outbox_take(id).unwrap().is_some());
+    view.update(cx, |v, cx| v.update_schedules(None, Some(id), cx));
+    reader.read_with(own, |r, _| assert_eq!(r.state.status, Status::Idle));
 }
 
 fn reader_marks_first(cx: &mut TestAppContext, search: bool) {
