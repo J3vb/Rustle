@@ -89,3 +89,18 @@ fn escape_or_picking_a_folder_ends_the_search(cx: &mut TestAppContext) {
         assert_eq!(v.state.messages.len(), 30);
     });
 }
+
+#[gpui::test]
+fn a_rejected_search_shows_an_error_instead_of_nothing_found(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-e");
+    cx.simulate_input(&"word ".repeat(129));
+    search_settles(cx);
+    assert!(cx.debug_bounds("list-load-error").is_some());
+    view.read_with(cx, |v, _| assert!(v.state.messages.is_empty()));
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Subject");
+    search_settles(cx);
+    assert!(cx.debug_bounds("list-load-error").is_none());
+    view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 30));
+}

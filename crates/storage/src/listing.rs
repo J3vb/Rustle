@@ -20,6 +20,13 @@ pub struct QuickFilter {
 }
 
 impl QuickFilter {
+    fn validate(&self) -> Result<()> {
+        if self.text.split_whitespace().nth(64).is_some() {
+            return Err(crate::StoreError::InvalidInput("Use at most 64 words in the quick filter."));
+        }
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.unread && !self.flagged && !self.attachments && !self.contacts && self.text.trim().is_empty()
     }
@@ -122,6 +129,7 @@ fn like_pattern(word: &str) -> String {
 /// and every part of `filter`. Its values are added to `args`.
 fn folder_where(folder: FolderId, filter: &QuickFilter, args: &mut Vec<Value>) -> String {
     let mut sql = String::from(" WHERE folder_id = ? AND id NOT IN (SELECT message_id FROM snoozed)");
+    sql.push_str(" AND id NOT IN (SELECT message_id FROM hidden_messages)");
     args.push(Value::Integer(folder.0));
     if filter.unread {
         sql.push_str(" AND (flags & 1) = 0");
@@ -138,7 +146,7 @@ fn folder_where(folder: FolderId, filter: &QuickFilter, args: &mut Vec<Value>) -
               OR lower(from_email) IN (SELECT lower(email) FROM own_contact_emails))",
         );
     }
-    for word in filter.text.split_whitespace().take(8) {
+    for word in filter.text.split_whitespace() {
         sql.push_str(
             " AND (subject LIKE ? ESCAPE '\\' OR from_name LIKE ? ESCAPE '\\' OR from_email LIKE ? ESCAPE '\\')",
         );
@@ -174,6 +182,7 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<MessageSummary>> {
+        filter.validate()?;
         let mut args = Vec::new();
         let mut sql = format!("SELECT {SUMMARY_COLUMNS} FROM messages");
         sql.push_str(&folder_where(folder, filter, &mut args));
@@ -196,6 +205,7 @@ impl Store {
         if folders.is_empty() {
             return Ok(Vec::new());
         }
+        filter.validate()?;
         let mut args = Vec::new();
         let arms: Vec<String> = folders
             .iter()
@@ -267,6 +277,15 @@ mod tests {
 
     fn subjects(store: &Store, folder: FolderId, f: &QuickFilter, order: ListOrder) -> Vec<String> {
         store.list_messages_filtered(folder, f, order, 50, 0).unwrap().into_iter().map(|m| m.subject).collect()
+    }
+
+    #[test]
+    fn the_ninth_quick_filter_word_still_matters() {
+        let (store, folder) = folder_with_mail();
+        let f = QuickFilter { text: "anna ".repeat(8) + "nope", ..Default::default() };
+        assert!(subjects(&store, folder, &f, ListOrder::default()).is_empty());
+        let f = QuickFilter { text: "anna ".repeat(65), ..Default::default() };
+        assert!(store.list_messages_filtered(folder, &f, ListOrder::default(), 10, 0).is_err());
     }
 
     /// "All inboxes" gets the quick filter and the order of a folder: rows of both

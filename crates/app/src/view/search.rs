@@ -87,11 +87,14 @@ impl MailView {
                 if view.state.search_scope() != scope || view.state.search_order() != order {
                     return view.search_typed(wanted, cx);
                 }
-                let found = found.unwrap_or_else(|e| {
-                    tracing::error!(error = %e, "search failed");
-                    Vec::new()
-                });
-                view.state.show_search(&wanted, found);
+                match found {
+                    Ok(found) => view.state.show_search(&wanted, found),
+                    Err(e) => {
+                        view.state.search = Some(wanted);
+                        view.state.list_failed(e);
+                        return cx.notify();
+                    }
+                }
                 if let (Some((key, needle)), Some(people)) = (typed, people)
                     && view.search_panel.quiet_round != round
                 {

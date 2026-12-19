@@ -106,15 +106,11 @@ impl MailView {
                     let filter = filter.clone();
                     let folders = folders.clone();
                     async move {
-                        let res = match folders.as_slice() {
+                        match folders.as_slice() {
                             [] => Ok(Vec::new()),
                             [folder] => store.list_messages_filtered(*folder, &filter, order, ask, 0),
                             many => store.list_messages_in(many, &filter, order, ask),
-                        };
-                        res.unwrap_or_else(|e| {
-                            tracing::error!(error = %e, "quick filter query failed");
-                            Vec::new()
-                        })
+                        }
                     }
                 })
                 .await;
@@ -127,7 +123,10 @@ impl MailView {
                 {
                     return;
                 }
-                view.state.show_quick_filtered(filter, found);
+                match found {
+                    Ok(found) => view.state.show_quick_filtered(filter, found),
+                    Err(e) => view.state.list_failed(e),
+                }
                 view.after_list_change(cx);
             });
         })
@@ -171,6 +170,14 @@ impl MailView {
 
     /// What the mail list shows when it is empty.
     pub(super) fn render_empty_list(&self) -> gpui::Div {
+        if let Some(message) = &self.state.list_error {
+            return div()
+                .debug_selector(|| "list-load-error".into())
+                .p_3()
+                .text_sm()
+                .text_color(Theme::error())
+                .child(message.clone());
+        }
         let text = if self.state.search.is_some() {
             "Nothing found"
         } else if !self.state.quick_filter().is_empty() {

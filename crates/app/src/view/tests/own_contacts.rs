@@ -199,3 +199,34 @@ fn a_new_group_gets_the_addresses_typed_next_even_while_searching(cx: &mut TestA
     assert_eq!(family.members.len(), 1, "the address went into the new group");
     assert!(groups.iter().find(|g| g.name == "Work").unwrap().members.is_empty());
 }
+
+#[gpui::test]
+fn an_open_form_survives_address_book_and_new_buttons(cx: &mut TestAppContext) {
+    let (_view, store, _rec, cx) = open_contacts(cx);
+    click(cx, "contacts-new");
+    cx.simulate_input("Alex");
+    for action in ["contacts-show-mail", "contacts-new", "contacts-new-group"] {
+        click(cx, action);
+        assert!(cx.debug_bounds("contact-form-error").is_some());
+    }
+    click(cx, "contact-form-emails");
+    cx.simulate_input("alex@example.org");
+    cx.simulate_keystrokes("enter");
+    assert!(store.list_people().unwrap().iter().any(|p| p.label() == "Alex" && p.own.is_some()));
+}
+
+#[gpui::test]
+fn an_unsent_member_cannot_move_to_another_group(cx: &mut TestAppContext) {
+    let (view, store, _rec, cx) = open_contacts(cx);
+    store.add_group("Family").unwrap().unwrap();
+    store.add_group("Work").unwrap().unwrap();
+    view.update(cx, |v, cx| v.contacts.update(cx, |c, cx| c.reload(&store, cx)));
+    cx.run_until_parked();
+    click(cx, "contacts-group-0");
+    click(cx, "group-add");
+    cx.simulate_input("family@example.org");
+    click(cx, "contacts-group-1");
+    click(cx, "group-add");
+    cx.simulate_keystrokes("enter");
+    assert!(store.groups().unwrap().iter().all(|g| g.members.is_empty()));
+}

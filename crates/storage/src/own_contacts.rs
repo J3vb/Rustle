@@ -45,15 +45,67 @@ pub fn clean_email(email: &str) -> Option<String> {
     ok.then_some(email)
 }
 
+/// Update a linked address only for an unambiguous one-for-one replacement.
+/// Standalone addresses and contacts with the same name are independent.
+fn update_memberships(tx: &rusqlite::Transaction<'_>, id: i64, name: &str, kept: &[String]) -> Result<()> {
+    let n = tx.execute("UPDATE contact_group_members SET name = ?1 WHERE contact_id = ?2", params![name, id])?;
+    if n == 0 {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare("SELECT email FROM own_contact_emails WHERE contact_id = ?1")?;
+    let old = stmt.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    let added: Vec<_> = kept.iter().filter(|e| !old.contains(e)).collect();
+    let removed: Vec<_> = old.iter().filter(|e| !kept.contains(e)).collect();
+    for email in &removed {
+        let linked: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM contact_group_members WHERE contact_id = ?1 AND email = ?2)",
+            params![id, email],
+            |r| r.get(0),
+        )?;
+        if !linked {
+            continue;
+        }
+        if added.is_empty() {
+            tx.execute("DELETE FROM contact_group_members WHERE contact_id = ?1 AND email = ?2", params![id, email])?;
+        } else if removed.len() == 1 && added.len() == 1 {
+            tx.execute(
+                "UPDATE contact_group_members SET email = ?3 WHERE contact_id = ?1 AND email = ?2",
+                params![id, email, added[0]],
+            )?;
+        } else {
+            return Err(crate::StoreError::InvalidInput("Change grouped addresses one at a time."));
+        }
+    }
+    Ok(())
+}
+
+fn group_name_taken(tx: &rusqlite::Transaction<'_>, name: &str, except: Option<i64>) -> Result<bool> {
+    let name = name.to_lowercase();
+    let mut stmt = tx.prepare("SELECT name FROM contact_groups WHERE id IS NOT ?1")?;
+    let mut rows = stmt.query([except])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(0)?.to_lowercase() == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Store {
     /// Adds a contact (`id` None) or replaces its name and addresses. Addresses that
     /// are not mail addresses are left out; the caller checks them first.
     #[instrument(skip_all, fields(new = id.is_none()))]
     pub fn save_own_contact(&self, id: Option<i64>, name: &str, emails: &[String], now: i64) -> Result<i64> {
+        if name.trim().chars().count() > MAX_NAME {
+            return Err(crate::StoreError::InvalidInput("Use at most 200 characters for the contact name."));
+        }
         let name = clean_name(name);
         let mut kept: Vec<String> = Vec::new();
         for e in emails.iter().filter_map(|e| clean_email(e)) {
-            if !kept.contains(&e) && kept.len() < MAX_EMAILS {
+            if !kept.contains(&e) {
+                if kept.len() == MAX_EMAILS {
+                    return Err(crate::StoreError::InvalidInput("Use at most 20 addresses per contact."));
+                }
                 kept.push(e);
             }
         }
@@ -65,6 +117,7 @@ impl Store {
                 if n == 0 {
                     return Err(crate::StoreError::NotFound(format!("contact#{id}")));
                 }
+                update_memberships(&tx, id, &name, &kept)?;
                 tx.execute("DELETE FROM own_contact_emails WHERE contact_id = ?1", [id])?;
                 id
             }
@@ -129,13 +182,16 @@ impl Store {
         if name.is_empty() {
             return Ok(None);
         }
-        let conn = self.conn();
-        let n = conn.execute("INSERT OR IGNORE INTO contact_groups (name) VALUES (?1)", [&name])?;
-        if n == 0 {
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn)?;
+        if group_name_taken(&tx, &name, None)? {
             return Ok(None);
         }
+        tx.execute("INSERT INTO contact_groups (name) VALUES (?1)", [&name])?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
         info!("group made");
-        Ok(Some(conn.last_insert_rowid()))
+        Ok(Some(id))
     }
 
     /// Renames a group. `false` when the name is empty or taken by another group.
@@ -144,11 +200,13 @@ impl Store {
         if name.is_empty() {
             return Ok(false);
         }
-        let n = self.conn().execute(
-            "UPDATE OR IGNORE contact_groups SET name = ?1 WHERE id = ?2 AND NOT EXISTS
-                 (SELECT 1 FROM contact_groups WHERE name = ?1 AND id <> ?2)",
-            params![name, id],
-        )?;
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn)?;
+        if group_name_taken(&tx, &name, Some(id))? {
+            return Ok(false);
+        }
+        let n = tx.execute("UPDATE contact_groups SET name = ?1 WHERE id = ?2", params![name, id])?;
+        tx.commit()?;
         Ok(n > 0)
     }
 
@@ -161,6 +219,14 @@ impl Store {
     /// Puts an address in a group (again: the name is updated). `false` when it is
     /// not a mail address or the group is full.
     pub fn add_to_group(&self, group: i64, name: &str, email: &str) -> Result<bool> {
+        self.put_member(group, None, name, email)
+    }
+
+    pub fn add_contact_to_group(&self, group: i64, contact: i64, email: &str) -> Result<bool> {
+        self.put_member(group, Some(contact), "", email)
+    }
+
+    fn put_member(&self, group: i64, contact: Option<i64>, name: &str, email: &str) -> Result<bool> {
         let Some(email) = clean_email(email) else { return Ok(false) };
         let mut conn = self.conn();
         let tx = crate::write_tx(&mut conn)?;
@@ -174,11 +240,20 @@ impl Store {
         if !there && count as usize >= MAX_MEMBERS {
             return Ok(false);
         }
+        let name = match contact {
+            Some(id) => tx.query_row(
+                "SELECT c.name FROM own_contacts c JOIN own_contact_emails e ON e.contact_id = c.id
+                 WHERE c.id = ?1 AND e.email = ?2",
+                params![id, email],
+                |r| r.get::<_, String>(0),
+            )?,
+            None => clean_name(name),
+        };
         let n = tx.execute(
-            "INSERT INTO contact_group_members (group_id, email, name)
-             SELECT id, ?2, ?3 FROM contact_groups WHERE id = ?1
-             ON CONFLICT (group_id, email) DO UPDATE SET name = excluded.name",
-            params![group, email, clean_name(name)],
+            "INSERT INTO contact_group_members (group_id, email, name, contact_id)
+             SELECT id, ?2, ?3, ?4 FROM contact_groups WHERE id = ?1
+             ON CONFLICT (group_id, email) DO UPDATE SET name = excluded.name, contact_id = excluded.contact_id",
+            params![group, email, name, contact],
         )?;
         tx.commit()?;
         Ok(n > 0)
@@ -251,6 +326,44 @@ mod tests {
         let found = s.suggest_addresses("zoe").unwrap();
         assert_eq!(found.len(), 2, "both addresses fit the name");
         assert!(found.iter().all(|a| a.name.as_deref() == Some("Zoe Peeters")));
+    }
+
+    #[test]
+    fn saving_too_many_addresses_or_a_long_name_keeps_the_old_contact() {
+        let s = Store::open_in_memory().unwrap();
+        let old = vec!["ann@example.org".to_string()];
+        let id = s.save_own_contact(None, "Ann", &old, 1).unwrap();
+        let many: Vec<_> = (0..=MAX_EMAILS).map(|i| format!("p{i}@example.org")).collect();
+        assert!(s.save_own_contact(Some(id), "New", &many, 2).is_err());
+        assert!(s.save_own_contact(Some(id), &"é".repeat(MAX_NAME + 1), &old, 3).is_err());
+        assert_eq!(s.own_contact(id).unwrap(), Some(("Ann".into(), old)));
+    }
+
+    #[test]
+    fn only_a_linked_group_member_follows_the_contact() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.save_own_contact(None, "Ann", &["old@example.org".into()], 1).unwrap();
+        let linked = s.add_group("Family").unwrap().unwrap();
+        let separate = s.add_group("Work").unwrap().unwrap();
+        assert!(s.add_contact_to_group(linked, id, "old@example.org").unwrap());
+        assert!(s.add_to_group(separate, "Other", "old@example.org").unwrap());
+        s.save_own_contact(Some(id), "Ann J", &["new@example.org".into()], 2).unwrap();
+        let groups = s.groups().unwrap();
+        assert_eq!(groups[0].members, [("Ann J".to_string(), "new@example.org".to_string())]);
+        assert_eq!(groups[1].members, [("Other".to_string(), "old@example.org".to_string())]);
+        s.delete_own_contact(id).unwrap();
+        let groups = s.groups().unwrap();
+        assert!(groups[0].members.is_empty());
+        assert_eq!(groups[1].members.len(), 1);
+    }
+
+    #[test]
+    fn group_names_compare_unicode_case_on_create_and_rename() {
+        let s = Store::open_in_memory().unwrap();
+        s.add_group("Équipe").unwrap().unwrap();
+        assert_eq!(s.add_group("équipe").unwrap(), None);
+        let work = s.add_group("Work").unwrap().unwrap();
+        assert!(!s.rename_group(work, "ÉQUIPE").unwrap());
     }
 
     #[test]

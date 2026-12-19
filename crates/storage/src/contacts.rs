@@ -8,6 +8,20 @@ use tracing::{debug, instrument};
 
 use crate::{Result, Store};
 
+/// A copied or moved message counts once per account. Its recipients only count
+/// in Sent, which can be synchronized later than the other copies.
+pub(crate) fn first_scored(
+    tx: &rusqlite::Transaction<'_>,
+    account: i64,
+    id: Option<&str>,
+    sent: bool,
+) -> rusqlite::Result<bool> {
+    let Some(id) = id.filter(|id| !id.trim().is_empty()) else { return Ok(true) };
+    let mut remember =
+        tx.prepare_cached("INSERT OR IGNORE INTO scored_mail (account_id, msg_id, sent) VALUES (?, ?, ?)")?;
+    Ok(remember.execute(params![account, id, sent])? > 0)
+}
+
 /// Someone for the contacts screen: from an address book, or only seen in mail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Person {
@@ -292,6 +306,10 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT lower(email), COALESCE(MAX(name), ''), SUM(score) FROM known_addresses
               WHERE email LIKE '%@%' AND lower(email) NOT IN (SELECT lower(email) FROM accounts)
+                AND lower(email) NOT IN (
+                    SELECT lower(j.value ->> 'email') FROM accounts a,
+                           json_each(CASE WHEN json_valid(a.aliases) THEN a.aliases ELSE '[]' END) j
+                     WHERE j.value ->> 'email' IS NOT NULL)
               GROUP BY lower(email)",
         )?;
         let known = stmt
@@ -344,14 +362,20 @@ impl Store {
                     SUM(weight) AS score
                FROM seen
               WHERE email LIKE '%@%'
-                AND (email LIKE ?1 ESCAPE '\\' OR lower(name) LIKE ?1 ESCAPE '\\')
+                AND (?2 OR email LIKE ?1 ESCAPE '\\' OR lower(name) LIKE ?1 ESCAPE '\\')
                 AND email NOT IN (SELECT lower(email) FROM accounts)
+                AND email NOT IN (
+                    SELECT lower(j.value ->> 'email') FROM accounts a,
+                           json_each(CASE WHEN json_valid(a.aliases) THEN a.aliases ELSE '[]' END) j
+                     WHERE j.value ->> 'email' IS NOT NULL)
               GROUP BY email
-              ORDER BY score DESC, email
-              LIMIT ?2",
+              ORDER BY score DESC, email",
         )?;
+        // SQLite's lower() only folds ASCII. Check accented queries with Rust's Unicode
+        // case conversion before applying the suggestion limit.
+        let unicode = !q.is_ascii();
         let rows = stmt
-            .query_map(params![like, MAX_SUGGESTIONS as i64], |r| {
+            .query_map(params![like, unicode], |r| {
                 let book: Option<String> = r.get(0)?;
                 let any: Option<String> = r.get(1)?;
                 Ok(Address {
@@ -359,7 +383,53 @@ impl Store {
                     email: r.get(2)?,
                 })
             })?
+            .filter(|row| match row {
+                Ok(a) if unicode => {
+                    a.email.to_lowercase().contains(&q)
+                        || a.name.as_ref().is_some_and(|n| n.to_lowercase().contains(&q))
+                }
+                _ => true,
+            })
+            .take(MAX_SUGGESTIONS)
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::sample_config;
+    use rustle_domain::{Flags, FolderRole, MessageHeaders};
+
+    #[test]
+    fn label_copies_and_uid_changes_do_not_inflate_suggestions() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store.insert_account(&sample_config("me@example.net")).unwrap();
+        let inbox = store.upsert_folder(account, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let archive = store.upsert_folder(account, "Archive", Some("/"), None).unwrap();
+        let alias = Address { name: None, email: "work@example.net".into() };
+        store.set_aliases(account, std::slice::from_ref(&alias)).unwrap();
+        let mail = |uid: u32| MessageHeaders {
+            uid,
+            subject: "Lunch".into(),
+            from: Some(Address { name: Some("Élodie".into()), email: "friend@example.org".into() }),
+            to: vec![alias.clone()],
+            date: 1,
+            flags: Flags::default(),
+            size: 12,
+            message_id_header: Some("<lunch@example.org>".into()),
+            has_attachments: false,
+            references: Vec::new(),
+        };
+        store.upsert_messages(inbox, &[mail(1)]).unwrap();
+        store.upsert_messages(archive, &[mail(100)]).unwrap();
+        store.delete_uids(inbox, &[1]).unwrap();
+        store.delete_uids(archive, &[100]).unwrap();
+        store.upsert_messages(inbox, &[mail(2)]).unwrap();
+        assert_eq!(store.list_people().unwrap()[0].score, 1);
+        assert_eq!(store.suggest_addresses("élodie").unwrap()[0].email, "friend@example.org");
+        store.upsert_contact(account, "alias", "e", "Work", std::slice::from_ref(&alias.email)).unwrap();
+        assert!(store.suggest_addresses("work").unwrap().is_empty());
     }
 }

@@ -522,13 +522,14 @@ impl MailView {
             .subscribe(&calendar, |this: &mut Self, _, ev: &OpenEventForm, cx| this.open_event_form(ev.0.clone(), cx));
         let contacts = cx.new(|cx| ContactsView::new(store.clone(), cx));
         let contacts_sub = cx.subscribe(&contacts, |this: &mut Self, _, ev: &ContactsEvent, cx| match ev {
-            ContactsEvent::Write(to) => {
+            ContactsEvent::Write(to, account) => {
                 this.show_screen(Screen::Mail, cx);
-                this.start_compose_to(ComposeKind::New, Some(to.clone()), cx);
+                this.compose_from(ComposeKind::New, Some(to.clone()), *account, cx);
             }
             ContactsEvent::ShowMail(address) => {
                 this.show_screen(Screen::Mail, cx);
-                let address = address.clone();
+                this.state.set_search_place(crate::state::SearchPlace::All);
+                let address = format!("with:{address}");
                 this.search.update(cx, |input, cx| input.set_text(address, cx));
             }
         });

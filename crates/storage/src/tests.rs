@@ -1130,7 +1130,7 @@ fn people_from_mail_are_remembered_once_per_address() {
     let from_bart = mail_to(1, ("Bart", "Bart@Example.org"), &[("", "me@example.com")]);
     store.upsert_messages(inbox, &[from_bart.clone(), mail_to(2, ("", "bart@example.org"), &[])]).unwrap();
     store
-        .upsert_messages(sent, &[mail_to(1, ("Me", "me@example.com"), &[("Carla", "carla@example.org"), ("", "junk")])])
+        .upsert_messages(sent, &[mail_to(3, ("Me", "me@example.com"), &[("Carla", "carla@example.org"), ("", "junk")])])
         .unwrap();
     assert_eq!(
         known(),

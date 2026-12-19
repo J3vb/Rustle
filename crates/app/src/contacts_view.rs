@@ -33,7 +33,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 /// What the main window is asked to do.
 pub enum ContactsEvent {
     /// Start a new mail to this recipient (`Name <address>`).
-    Write(String),
+    Write(String, Option<AccountId>),
     /// Show the mail that went back and forth with this address.
     ShowMail(String),
 }
@@ -194,7 +194,7 @@ impl ContactsView {
     pub fn reload(&mut self, store: &Store, cx: &mut Context<Self>) {
         self.accounts = Self::read_accounts(store);
         self.state.reload();
-        self.own.reload_groups();
+        self.own.reload_groups(cx);
         cx.notify();
     }
 
@@ -223,6 +223,13 @@ impl ContactsView {
         self.moved(cx);
     }
 
+    fn book_account(&self) -> Option<AccountId> {
+        match self.state.show {
+            Show::Account(id) => Some(id),
+            _ => None,
+        }
+    }
+
     fn write_to_person(&mut self, _: &WriteToPerson, _: &mut Window, cx: &mut Context<Self>) {
         if self.is_groups() {
             return self.write_to_group(cx);
@@ -230,7 +237,7 @@ impl ContactsView {
         if let Some(p) = self.state.selected()
             && let Some(email) = p.emails.first()
         {
-            cx.emit(ContactsEvent::Write(recipient(&p.name, email)));
+            cx.emit(ContactsEvent::Write(recipient(&p.name, email), self.book_account()));
         }
     }
 
@@ -241,14 +248,16 @@ impl ContactsView {
     }
 
     pub(crate) fn set_show(&mut self, show: Show, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finish_contact_first(cx) {
+            return;
+        }
         self.keep_typing(window, cx);
         self.state.set_show(show);
-        self.own.form = None;
         self.own.confirm = None;
         self.own.error = None;
         self.own.naming_group = false;
         if show == Show::Groups {
-            self.own.reload_groups();
+            self.own.reload_groups(cx);
         }
         self.copied = None;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -436,6 +445,7 @@ impl ContactsView {
                     .text_color(Theme::muted())
                     .child(if many { "Addresses" } else { "Address" }),
             );
+        let account = self.book_account();
         for (n, email) in p.emails.iter().enumerate() {
             let to = recipient(&p.name, email);
             let (for_copy, for_mail) = (email.clone(), email.clone());
@@ -462,7 +472,9 @@ impl ContactsView {
                         )
                         .child(
                             card_button(format!("contact-write-{n}"), Icon::Drafts, "Write mail", n == 0)
-                                .on_click(cx.listener(move |_, _, _, cx| cx.emit(ContactsEvent::Write(to.clone())))),
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(ContactsEvent::Write(to.clone(), account))
+                                })),
                         )
                         .child(card_button(format!("contact-mail-{n}"), Icon::Inbox, "Show mail", false).on_click(
                             cx.listener(move |_, _, _, cx| cx.emit(ContactsEvent::ShowMail(for_mail.clone()))),

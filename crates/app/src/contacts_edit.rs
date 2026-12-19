@@ -37,6 +37,7 @@ pub struct OwnContacts {
     pub form: Option<ContactForm>,
     new_group: Entity<TextInput>,
     member: Entity<TextInput>,
+    member_group: Option<i64>,
     pub error: Option<String>,
     pub confirm: Option<Confirm>,
     /// The name box for a new group is open on the left.
@@ -62,6 +63,10 @@ pub fn parse_member(text: &str) -> Option<(String, String)> {
     let text = text.trim();
     match (text.rfind('<'), text.ends_with('>')) {
         (Some(open), true) => {
+            // A second address must never disappear into the display name.
+            if text[..open].contains(['<', '>', '@', ';']) {
+                return None;
+            }
             let email = clean_email(&text[open + 1..text.len() - 1])?;
             let name = text[..open].trim().trim_matches('"').trim().to_string();
             Some((name, email))
@@ -125,15 +130,25 @@ impl OwnContacts {
             form: None,
             new_group,
             member,
+            member_group: None,
             error: None,
             confirm: None,
             naming_group: false,
         };
-        own.reload_groups();
+        own.reload_groups(cx);
         own
     }
 
-    pub fn reload_groups(&mut self) {
+    pub fn select_group(&mut self, ix: Option<usize>, cx: &mut Context<ContactsView>) {
+        self.group_selected = ix;
+        let id = self.group().map(|g| g.id);
+        if id != self.member_group {
+            self.member_group = id;
+            self.member.update(cx, |i, cx| i.set_text("", cx));
+        }
+    }
+
+    pub fn reload_groups(&mut self, cx: &mut Context<ContactsView>) {
         match self.store.groups() {
             Ok(groups) => self.groups = groups,
             Err(e) => {
@@ -141,11 +156,9 @@ impl OwnContacts {
                 self.error = Some(format!("Could not read the groups: {e}"));
             }
         }
-        self.group_selected = match (self.group_selected, self.groups.len()) {
-            (_, 0) => None,
-            (Some(ix), n) => Some(ix.min(n - 1)),
-            (None, _) => Some(0),
-        };
+        let keep = self.member_group.and_then(|id| self.groups.iter().position(|g| g.id == id));
+        let next = keep.or_else(|| self.groups.len().checked_sub(1).map(|n| self.group_selected.unwrap_or(0).min(n)));
+        self.select_group(next, cx);
     }
 
     pub fn group(&self) -> Option<&Group> {
@@ -159,8 +172,19 @@ impl OwnContacts {
 }
 
 impl ContactsView {
+    pub(crate) fn finish_contact_first(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(form) = &mut self.own.form else { return false };
+        form.error = Some("Save or cancel this contact first.".into());
+        cx.notify();
+        true
+    }
+
     /// Open the form, empty or filled with a contact made in Rustle.
     pub(crate) fn open_form(&mut self, id: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finish_contact_first(cx) {
+            return;
+        }
+        self.own.naming_group = false;
         let (name, emails) = match id.map(|id| self.own.store.own_contact(id)) {
             None => (String::new(), Vec::new()),
             Some(Ok(Some(found))) => found,
@@ -215,6 +239,7 @@ impl ContactsView {
                 info!(new = id.is_none(), "contact saved from the form");
                 self.state.reload();
                 self.state.select_own(saved);
+                self.own.reload_groups(cx);
                 if self.state.query().is_empty() && !self.search.read(cx).text().is_empty() {
                     self.search.update(cx, |s, cx| s.set_text("", cx));
                 }
@@ -235,7 +260,10 @@ impl ContactsView {
         }
         self.own.confirm = None;
         match self.own.store.delete_own_contact(id) {
-            Ok(()) => self.state.reload(),
+            Ok(()) => {
+                self.state.reload();
+                self.own.reload_groups(cx);
+            }
             Err(e) => self.own.failed("Deleting the contact", e),
         }
         cx.notify();
@@ -297,8 +325,8 @@ impl ContactsView {
                     ),
             )
             .child(div().pt_2().text_xs().text_color(Theme::muted()).child(
-                "Enter saves, Esc closes. Contacts you make here stay on this PC; they are not sent to Google, \
-                 Outlook or your mail server.",
+                "Enter saves, Esc closes. Contacts stay on this PC. Groups follow address changes. Removing an \
+                 address removes its linked group memberships.",
             ))
     }
 
@@ -367,6 +395,8 @@ impl ContactsView {
     fn toggle_member(&mut self, group: i64, name: &str, email: &str, member: bool, cx: &mut Context<Self>) {
         let r = if member {
             self.own.store.remove_from_group(group, email).map(|()| true)
+        } else if let Some(id) = self.state.selected().and_then(|p| p.own) {
+            self.own.store.add_contact_to_group(group, id, email)
         } else {
             self.own.store.add_to_group(group, name, email)
         };
@@ -381,7 +411,7 @@ impl ContactsView {
             Ok(false) => self.own.error = Some("The group is full (500 addresses).".into()),
             Err(e) => self.own.failed("Changing the group", e),
         }
-        self.own.reload_groups();
+        self.own.reload_groups(cx);
         cx.notify();
     }
 
@@ -391,7 +421,7 @@ impl ContactsView {
             return;
         }
         let now = self.own.group_selected.unwrap_or(0) as i64;
-        self.own.group_selected = Some((now + rows).clamp(0, count as i64 - 1) as usize);
+        self.own.select_group(Some((now + rows).clamp(0, count as i64 - 1) as usize), cx);
         self.own.confirm = None;
         cx.notify();
     }
@@ -400,7 +430,7 @@ impl ContactsView {
         if let Some(g) = self.own.group()
             && !g.members.is_empty()
         {
-            cx.emit(ContactsEvent::Write(group_recipients(g)));
+            cx.emit(ContactsEvent::Write(group_recipients(g), None));
         }
     }
 
@@ -413,11 +443,11 @@ impl ContactsView {
                         info!("group made from the contacts screen");
                         self.own.error = None;
                         self.own.naming_group = false;
-                        self.own.form = None;
                         self.own.new_group.update(cx, |i, cx| i.set_text("", cx));
                         self.state.set_show(Show::Groups);
-                        self.own.reload_groups();
-                        self.own.group_selected = self.own.groups.iter().position(|g| g.id == id);
+                        self.own.reload_groups(cx);
+                        let next = self.own.groups.iter().position(|g| g.id == id);
+                        self.own.select_group(next, cx);
                         self.own.confirm = None;
                         window.focus(&self.own.member.focus_handle(cx), cx);
                     }
@@ -446,7 +476,7 @@ impl ContactsView {
                     return cx.stop_propagation();
                 }
                 match parse_member(&text) {
-                    None => self.own.error = Some("Type a mail address, or a name and <address>.".into()),
+                    None => self.own.error = Some("Add one address at a time, optionally as Name <address>.".into()),
                     Some((name, email)) => match self.own.store.add_to_group(group, &name, &email) {
                         Ok(true) => {
                             info!("group member added");
@@ -457,7 +487,7 @@ impl ContactsView {
                         Err(e) => self.own.failed("Changing the group", e),
                     },
                 }
-                self.own.reload_groups();
+                self.own.reload_groups(cx);
             }
             "escape" => window.focus(&self.search.focus_handle(cx), cx),
             _ => return,
@@ -473,13 +503,16 @@ impl ContactsView {
         }
         self.own.confirm = None;
         match self.own.store.delete_group(id) {
-            Ok(()) => self.own.reload_groups(),
+            Ok(()) => self.own.reload_groups(cx),
             Err(e) => self.own.failed("Deleting the group", e),
         }
         cx.notify();
     }
 
     fn start_new_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finish_contact_first(cx) {
+            return;
+        }
         self.own.naming_group = true;
         self.own.error = None;
         window.focus(&self.own.new_group.focus_handle(cx), cx);
@@ -733,6 +766,8 @@ mod tests {
         );
         assert_eq!(parse_member(" c@example.org "), Some((String::new(), "c@example.org".into())));
         assert_eq!(parse_member("Ann <nope>"), None);
+        assert_eq!(parse_member("Ann <ann@example.org>, Bob <bob@example.org>"), None);
+        assert_eq!(parse_member("ann@example.org, Bob <bob@example.org>"), None);
         assert_eq!(parse_member("just a name"), None);
         let g = Group {
             id: 1,

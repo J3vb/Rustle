@@ -62,6 +62,8 @@ use aws_lc_sqlcipher as _;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error("{0}")]
+    InvalidInput(&'static str),
     #[error("database error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("corrupt value in column {column}: {value}")]
@@ -606,6 +608,9 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<MessageSummary>> {
         let Some(q) = SearchQuery::parse(query) else { return Ok(Vec::new()) };
+        if q.too_long {
+            return Err(StoreError::InvalidInput("Use at most 128 search terms."));
+        }
         // bm25: a lower score is a better match. Columns: subject, sender, recipients, body.
         let order_sql = match order {
             SearchOrder::BestMatch if q.words.is_some() => {
@@ -620,6 +625,14 @@ impl Store {
             from = "message_search s JOIN messages m ON m.id = s.rowid JOIN folders f ON f.id = m.folder_id".into();
             conds.push("message_search MATCH ?");
             args.push(words.into());
+        }
+        for address in q.correspondents {
+            conds.push(
+                "(lower(m.from_email) = ? OR EXISTS (
+                    SELECT 1 FROM json_each(m.to_json) j WHERE lower(j.value ->> 'email') = ?
+                ))",
+            );
+            args.extend([address.clone().into(), address.into()]);
         }
         if q.has_attachment {
             conds.push("m.has_attachments = 1");
@@ -648,17 +661,14 @@ impl Store {
         conds.extend(folders_sql.as_deref());
         let scope_sql = search::scope_condition(scope, &mut args);
         conds.extend(scope_sql.as_deref());
-        // Copies are dropped below, so ask for more rows than we show.
-        args.push(i64::from(limit.saturating_mul(4)).into());
         let sql = format!(
             "SELECT m.id, m.uid, m.subject, m.from_name, m.from_email, m.to_json, m.date, m.flags, m.size,
                     m.message_id_header, m.folder_id, f.account_id, f.role, m.has_attachments, m.thread
-             FROM {from} WHERE {} ORDER BY {order_sql} LIMIT ?",
+             FROM {from} WHERE {} ORDER BY {order_sql}",
             conds.join(" AND ")
         );
         let conn = self.conn();
         let mut stmt = conn.prepare(&sql)?;
-        // Copies are dropped below, so ask for more rows than we show.
         let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
             let from_email: Option<String> = r.get(4)?;
             let to_json: String = r.get(5)?;
@@ -688,8 +698,7 @@ impl Store {
                 },
             ))
         })?;
-        let rows: Vec<_> = rows.collect::<std::result::Result<_, _>>()?;
-        let found = drop_label_copies(rows, limit as usize);
+        let found = search::unique_results(rows, limit as usize)?;
         debug!(found = found.len(), "search done");
         Ok(found)
     }
@@ -717,32 +726,6 @@ impl Store {
             |r| r.get::<_, i64>(0).map(|v| v as u32),
         )?)
     }
-}
-
-type SearchRow = ((i64, Option<String>), u8, MessageSummary);
-
-/// Gmail keeps one copy of a message per label (Inbox, All Mail, ...). Show each
-/// message once per account: the copy in Inbox or a normal folder beats All Mail,
-/// which beats Trash and Junk. Rows come in date order and keep it.
-fn drop_label_copies(rows: Vec<SearchRow>, limit: usize) -> Vec<MessageSummary> {
-    use std::collections::HashMap;
-    let mut best: HashMap<(i64, String), (usize, u8)> = HashMap::new();
-    let mut keep = vec![true; rows.len()];
-    for (ix, ((account, mid), rank, _)) in rows.iter().enumerate() {
-        let Some(mid) = mid else { continue };
-        match best.get_mut(&(*account, mid.clone())) {
-            None => {
-                best.insert((*account, mid.clone()), (ix, *rank));
-            }
-            Some((kept, kept_rank)) if *rank < *kept_rank => {
-                keep[*kept] = false;
-                *kept = ix;
-                *kept_rank = *rank;
-            }
-            Some(_) => keep[ix] = false,
-        }
-    }
-    rows.into_iter().zip(keep).filter(|(_, k)| *k).map(|((_, _, m), _)| m).take(limit).collect()
 }
 
 /// Order folders as a tree: every folder right after its parent. Siblings go

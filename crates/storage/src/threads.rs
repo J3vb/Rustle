@@ -161,6 +161,7 @@ impl Store {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {SUMMARY_COLUMNS} FROM messages
                  WHERE {scope} AND id NOT IN (SELECT message_id FROM snoozed)
+                   AND id NOT IN (SELECT message_id FROM hidden_messages)
                    AND thread IN ({places})"
             ))?;
             let params = std::iter::once(id).chain(part.iter().copied());

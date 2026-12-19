@@ -4,7 +4,7 @@
 
 use rustle_domain::{FolderId, MessageSummary};
 use rustle_storage::{ListOrder, QuickFilter, SortBy};
-use tracing::{debug, error};
+use tracing::debug;
 
 use super::{MESSAGE_PAGE, MailState};
 
@@ -130,17 +130,14 @@ impl MailState {
 
     /// One page of the open folder, or of every Inbox for "All inboxes", filtered and
     /// in the list's order.
-    pub(super) fn load_folders(&self, folders: &[FolderId], ask: u32) -> Vec<MessageSummary> {
+    pub(super) fn load_folders(&self, folders: &[FolderId], ask: u32) -> rustle_storage::Result<Vec<MessageSummary>> {
         let found = match folders {
             [folder] => self.store.list_messages_filtered(*folder, &self.quick, self.list_order, ask, 0),
             _ => self.store.list_messages_in(folders, &self.quick, self.list_order, ask),
         };
-        let mut found = found.unwrap_or_else(|e| {
-            error!(error = %e, folders = folders.len(), "could not load messages");
-            Vec::new()
-        });
+        let mut found = found?;
         self.keep_open_mail(folders, ask, &mut found);
-        found
+        Ok(found)
     }
 
     /// Sorted on the flag or the read dot, a mail changes place while it is read: once

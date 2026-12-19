@@ -151,6 +151,7 @@ pub struct MailState {
     /// The account name of every folder, as the rows of All inboxes show it.
     pub labels: HashMap<FolderId, String>,
     pub messages: Vec<MessageSummary>,
+    pub list_error: Option<String>,
     pub selected_message: Option<usize>,
     pub status: Status,
     /// Only the window requesting an unsubscribe may display its result.
@@ -293,6 +294,7 @@ impl MailState {
             all_inboxes: false,
             labels: HashMap::new(),
             messages: Vec::new(),
+            list_error: None,
             selected_message: None,
             status: Status::Idle,
             pending_unsubscribe: None,

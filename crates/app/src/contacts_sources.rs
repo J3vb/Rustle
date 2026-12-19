@@ -82,8 +82,13 @@ impl ContactsView {
     }
 
     fn pick_group(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finish_contact_first(cx) {
+            return;
+        }
+        let Some(id) = self.own.groups.get(ix).map(|g| g.id) else { return };
         self.set_show(Show::Groups, window, cx);
-        self.own.group_selected = Some(ix.min(self.own.groups.len().saturating_sub(1)));
+        let next = self.own.groups.iter().position(|g| g.id == id);
+        self.own.select_group(next, cx);
         cx.notify();
     }
 

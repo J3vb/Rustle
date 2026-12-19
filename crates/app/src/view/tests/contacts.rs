@@ -84,13 +84,15 @@ fn from_a_contact_you_can_write_mail_see_your_mail_and_copy_the_address(cx: &mut
     let all = center(cx, "contacts-show-mail");
     cx.simulate_click(all, Modifiers::none());
     cx.simulate_input("carl");
+    view.update(cx, |v, _| v.state.set_search_place(crate::state::SearchPlace::Folder));
     let show = center(cx, "contact-mail-0");
     cx.simulate_click(show, Modifiers::none());
     cx.executor().advance_clock(SEARCH_DELAY + Duration::from_millis(50));
     cx.run_until_parked();
     view.read_with(cx, |v, cx| {
         assert_eq!(v.screen, Screen::Mail);
-        assert_eq!(v.search.read(cx).text(), "carl@example.org");
+        assert_eq!(v.search.read(cx).text(), "with:carl@example.org");
+        assert_eq!(v.state.search_place(), crate::state::SearchPlace::All);
         let subjects: Vec<&str> = v.state.messages.iter().map(|m| m.subject.as_str()).collect();
         assert_eq!(subjects, ["Subject 3"], "the one mail Carl sent");
     });
@@ -204,4 +206,24 @@ fn the_left_column_splits_the_address_books_when_there_is_more_than_one(cx: &mut
     let all_books = center(cx, "contacts-show-book");
     cx.simulate_click(all_books, Modifiers::none());
     assert_eq!(contact_names(&view, cx), ["Ann Janssens", "Bob Peeters", "Dirk"]);
+}
+
+#[gpui::test]
+fn writing_from_a_work_address_book_uses_its_sender_and_the_matched_address(cx: &mut TestAppContext) {
+    let store = crate::contacts_state::tests::store_with_people();
+    let work = store.insert_account(&preset(Provider::Custom, "work@example.org", "Work")).unwrap();
+    store.upsert_folder(work, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    store.upsert_contact(work, "c1", "e", "Ann Janssens", &["ann@work.example".into()]).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("down ctrl-3");
+    let book = center(cx, "contacts-show-account-1");
+    cx.simulate_click(book, Modifiers::none());
+    cx.simulate_input("ann@work.example");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let compose = compose_of(&view, cx).unwrap();
+    compose.read_with(cx, |c, cx| {
+        assert_eq!(c.sender().unwrap().account, work);
+        assert_eq!(c.to_text(cx), "Ann Janssens <ann@work.example>");
+    });
 }
