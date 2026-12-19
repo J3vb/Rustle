@@ -55,6 +55,9 @@ pub struct OriginalPage {
 const MAX_INLINE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INLINE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ALIASES_PER_CID: usize = 4;
+/// Previews of attached pictures for one mail: at most this many, and this many bytes together.
+const MAX_PREVIEWS: usize = 24;
+const MAX_PREVIEW_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 /// Everything the reading pane needs from a message, with one pass over it.
 /// Attached pictures over `preview_limit` bytes are left out.
@@ -88,11 +91,19 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
     for src in body.lines.iter().filter_map(|l| l.image.as_ref()).map(|i| i.src.as_str()) {
         collect_inline(src);
     }
+    // Previews of attached pictures: a few, within a total, and each part found in one pass.
+    let parts: Vec<_> = msg.attachments().collect();
+    let mut attached_total = 0usize;
     let attached = body
         .attachments
         .iter()
         .filter(|a| a.mime.starts_with("image/") && a.size <= preview_limit)
-        .filter_map(|a| Some((a.index, a.mime.clone(), msg.attachments().nth(a.index)?.decoded().into_owned())))
+        .filter_map(|a| {
+            let data = parts.get(a.index)?.decoded();
+            attached_total = attached_total.saturating_add(data.len());
+            (attached_total <= MAX_PREVIEW_TOTAL_BYTES).then(|| (a.index, a.mime.clone(), data.into_owned()))
+        })
+        .take(MAX_PREVIEWS)
         .collect();
     let original = html.map(|html| {
         let (html, pictures, links) = crate::original::safe_page_with_links(&html);
@@ -591,6 +602,23 @@ Content-Type: multipart/mixed; boundary=\"XX\"\r\n\r\n\
   </table>
 </td></tr></table>
 </body></html>"#;
+
+    #[test]
+    fn a_mail_with_many_attached_pictures_gets_a_few_previews() {
+        let mut raw = String::from(
+            "Content-Type: multipart/mixed; boundary=\"B\"\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nHi\r\n",
+        );
+        for i in 0..60 {
+            raw.push_str(&format!(
+                "--B\r\nContent-Type: image/png\r\nContent-Disposition: attachment; filename=\"p{i}.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n"
+            ));
+        }
+        raw.push_str("--B--\r\n");
+        let opened = open_mail(raw.as_bytes(), 1_000_000);
+        assert_eq!(opened.body.attachments.len(), 60);
+        assert_eq!(opened.attached.len(), MAX_PREVIEWS);
+        assert_eq!(opened.attached[3].2, b"hello", "each preview is its own part");
+    }
 
     /// Jeroen, Dec 2026: next to Thunderbird, Rustle lost the logo, the layout and the tables.
     /// Opening a mail also gives its own HTML as a safe page; a text mail has none.
