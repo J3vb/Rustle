@@ -281,6 +281,7 @@ impl MailView {
         let cmds = self.state.take_pending();
         self.send_all(cmds);
         self.compose_sees(event, cx);
+        self.undo_send_sees(event, cx);
         self.invite_sees(event);
         if self.reader_is_done() && self.ready_to_close(cx) {
             window.remove_window();

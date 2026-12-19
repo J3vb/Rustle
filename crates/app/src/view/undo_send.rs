@@ -58,7 +58,8 @@ impl MailView {
                 cx.notify();
             }
             // It did not pass the checks: the compose screen is still open.
-            Event::SendFailed { .. } if undo.id.is_none() => {
+            // (An outbox retry of another mail failing says nothing about this one.)
+            Event::SendFailed { kept: rustle_engine::Kept::No, .. } if undo.id.is_none() => {
                 self.undo_send = None;
                 cx.notify();
             }

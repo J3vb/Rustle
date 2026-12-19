@@ -231,6 +231,7 @@ impl MailView {
         let mut tags: HashSet<String> = self.noticed.keys().cloned().collect();
         tags.extend(self.notice_mail.keys().cloned());
         tags.extend(self.reminders.showing.iter().map(crate::reminders::Reminder::tag));
+        tags.extend(self.reminders.notified.drain());
         tags.insert("rustle-in-tray".to_string());
         for tag in tags {
             cx.dismiss_system_notification(&tag).detach();

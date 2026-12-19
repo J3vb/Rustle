@@ -115,6 +115,9 @@ impl MailView {
                         let _ = window.update(cx, |view, window, cx| {
                             if view.ready_to_close(cx) {
                                 window.remove_window();
+                            } else {
+                                // The web view is still starting: hide the mail now, close after.
+                                super::hide_deferred_window(window);
                             }
                         });
                     }

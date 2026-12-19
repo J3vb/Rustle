@@ -672,6 +672,10 @@ impl MailView {
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 let alive = this.update(cx, |view, cx| {
+                    // Locked: no new notices, nothing written; the unlocked app starts afresh.
+                    if view.away.away.locking {
+                        return;
+                    }
                     match &event {
                         rustle_engine::Event::Relocated { .. } => view.a_delete_ended(&[]),
                         rustle_engine::Event::RelocateFailed { messages, .. } => view.a_delete_ended(messages),
@@ -740,6 +744,9 @@ impl MailView {
                 cx.background_executor().timer(wait).await;
                 wait = REMINDER_CHECK;
                 let beat = this.update(cx, |view, cx| {
+                    if view.away.away.locking {
+                        return;
+                    }
                     view.reminder_beat(cx);
                     view.wake_snoozed(cx);
                 });
