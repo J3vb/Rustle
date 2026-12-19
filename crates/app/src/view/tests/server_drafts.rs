@@ -9,6 +9,101 @@ fn server_token(cmds: &[Command]) -> (AccountId, String) {
     }
 }
 
+fn retired_forward(store: &Store, data: Option<Vec<u8>>) -> DraftId {
+    use rustle_domain::{DraftContent, OutgoingAttachment, OutgoingDraft};
+
+    let account = store.list_accounts().unwrap().remove(0);
+    let mut cfg = account.config;
+    let inbox = store.list_folders(account.id).unwrap().into_iter().find(|f| f.path == "INBOX").unwrap();
+    let src = store.list_messages(inbox.id, 1, 0).unwrap()[0].id;
+    let content = DraftContent {
+        kind: "forward".into(),
+        to: "anna@example.be".into(),
+        attachments_from: Some(src),
+        attachment_names: vec!["a.pdf".into()],
+        server_token: Some("offline1".into()),
+        ..Default::default()
+    };
+    let id = store.save_draft(None, account.id, &content).unwrap();
+    if let Some(data) = data {
+        let pdf = OutgoingAttachment { filename: "a.pdf".into(), mime: "application/pdf".into(), data };
+        let message = OutgoingDraft::default();
+        let raw = rustle_protocol::smtp::compose_draft("Me", "me@example.org", &message, &[pdf], "offline1").unwrap();
+        store.queue_server_draft(account.id, "offline1", Some(&raw)).unwrap();
+    } else {
+        let pending = OutgoingDraft { attachments_from: Some(src), ..Default::default() };
+        store.queue_server_forward(account.id, "offline1", pending, &[]).unwrap();
+    }
+    cfg.imap.port += 1;
+    store.set_servers(account.id, &cfg.imap, &cfg.smtp).unwrap();
+    store.upsert_folder(account.id, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    id
+}
+
+#[gpui::test]
+fn closing_a_reviewed_forward_uses_the_retained_pdf_once(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let id = retired_forward(&store, Some(b"invoice".to_vec()));
+    let (view, rec, cx) = open_with(cx, store.clone());
+    rec.take();
+    view.update(cx, |v, cx| v.resume_draft(id, cx));
+    cx.run_until_parked();
+    assert!(rec.take().is_empty());
+    assert!(store.local_only_drafts().unwrap().contains(&id));
+    cx.simulate_keystrokes("escape");
+    match &rec.take()[..] {
+        [Command::SaveDraftOnServer { draft, token, .. }] => {
+            assert_ne!(token.as_str(), "offline1");
+            assert!(draft.attachments_from.is_none() && draft.files.is_empty());
+            let parts = store.draft_attachments(&draft.saved_attachments).unwrap();
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].data, b"invoice");
+        }
+        other => panic!("{other:?}"),
+    }
+    view.update(cx, |v, cx| v.resume_draft(id, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => {
+            assert!(draft.attachments_from.is_none());
+            assert_eq!(draft.saved_attachments.len(), 1);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[gpui::test]
+fn an_unfinished_forward_stays_local_until_reviewed(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let id = retired_forward(&store, None);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    view.update(cx, |v, cx| v.resume_draft(id, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("remove-unavailable").is_some());
+    rec.take();
+    cx.simulate_keystrokes("ctrl-enter escape");
+    assert!(rec.take().is_empty());
+    assert!(store.local_only_drafts().unwrap().contains(&id));
+    assert_eq!(store.get_draft(id).unwrap().unwrap().content.attachment_names, ["a.pdf"]);
+}
+
+#[gpui::test]
+fn recovered_forwarded_files_still_need_the_virus_check(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let id = retired_forward(&store, Some(crate::scan::tests::eicar()));
+    let (view, rec, cx) = open_with(cx, store);
+    view.update(cx, |v, cx| v.resume_draft(id, cx));
+    cx.run_until_parked();
+    rec.take();
+    cx.simulate_keystrokes("ctrl-enter");
+    assert!(rec.take().is_empty());
+    let error = compose_of(&view, cx).unwrap().read_with(cx, |c, _| c.error.clone());
+    assert!(error.is_some_and(|e| e.contains("dangerous")));
+    cx.simulate_keystrokes("escape");
+    assert!(rec.take().is_empty(), "a flagged saved file must not be uploaded");
+}
+
 #[gpui::test]
 fn a_kept_draft_goes_to_the_server_and_its_copy_goes_when_sent(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail());

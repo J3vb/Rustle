@@ -25,6 +25,7 @@ mod bars;
 mod drafts;
 mod editing;
 mod later;
+mod saved_forward;
 mod server_copy;
 mod templates;
 
@@ -37,7 +38,7 @@ pub const FORGOT_ATTACHMENT: &str =
     "You mention an attachment, but nothing is attached. Press Send again to send anyway.";
 
 const MISSING_COPIES: &str =
-    "This older message has no attachment copies. Remove the unavailable entries and attach any files again.";
+    "Some attachments are unavailable. Remove the unavailable entries and attach any files again.";
 
 const SAVE_FAILED: &str = "Could not save your latest changes. Free some space and try again before closing.";
 
@@ -112,6 +113,7 @@ pub struct ComposeView {
     /// Files from disk to attach, with their size in bytes.
     files: Vec<(PathBuf, Option<u64>)>,
     saved_attachments: Vec<DraftAttachment>,
+    saved_check: saved_forward::Check,
     pub busy: bool,
     sending: Option<DraftContent>,
     /// Shown in a window of its own.
@@ -287,6 +289,7 @@ impl ComposeView {
             tail,
             files: Vec::new(),
             saved_attachments: Vec::new(),
+            saved_check: saved_forward::Check::Waiting,
             busy: false,
             sending: None,
             popped: false,
@@ -607,6 +610,9 @@ impl ComposeView {
         if self.missing_copies() {
             return self.set_error(MISSING_COPIES.into(), cx);
         }
+        if let Some(reason) = self.saved_forward_blocked(cx) {
+            return self.set_error(reason, cx);
+        }
         let typed = self.typed(cx);
         match to_draft(&self.seed, &typed) {
             Ok(_) if self.forgot_attachment(&typed) => {
@@ -652,7 +658,9 @@ impl ComposeView {
     /// Save the draft locally and return `(kept, server_commands)` so closing via Esc
     /// or via the window's X both sync the draft to the server's Drafts folder.
     pub fn save_draft_for_close(&mut self, cx: &mut Context<Self>) -> Option<(bool, Vec<Command>)> {
-        self.server_token.get_or_insert_with(rustle_protocol::smtp::draft_token);
+        if !self.missing_copies() && self.saved_forward_ready() {
+            self.server_token.get_or_insert_with(rustle_protocol::smtp::draft_token);
+        }
         // Where the copy goes is decided first, so the draft here remembers that account.
         let (before, copy) = (self.server_account, self.server_copy(cx));
         let kept = self.try_save(cx);
@@ -879,6 +887,7 @@ impl Render for ComposeView {
                                 .on_click(cx.listener(move |t, _, _, cx| {
                                     if ix < t.saved_attachments.len() {
                                         t.saved_attachments.remove(ix);
+                                        t.check_saved_forward(cx);
                                         t.touched(cx);
                                     }
                                 }))

@@ -115,6 +115,24 @@ fn old_database(version: usize) -> Connection {
 }
 
 #[test]
+fn upgrading_a_waiting_forward_restores_the_local_only_warning() {
+    let conn = old_database(50);
+    conn.execute_batch(
+        r#"INSERT INTO drafts (id, account_id, data, updated_at) VALUES
+               (1, 1, '{"server_token":"pending1","attachments_from":42}', 1),
+               (2, 1, '{"server_token":"complete"}', 1),
+               (3, 1, '{', 1);
+           INSERT INTO server_draft_jobs (account_id, token, pending_forward) VALUES (1, 'pending1', '[{},0]');
+           INSERT INTO server_draft_jobs (account_id, token, raw) VALUES (1, 'complete', x'01');"#,
+    )
+    .unwrap();
+    let store = Store::init(conn).unwrap();
+    let warned = store.local_only_drafts().unwrap();
+    assert_eq!(warned.len(), 1);
+    assert!(warned.contains(&rustle_domain::DraftId(1)));
+}
+
+#[test]
 fn upgrade_reserves_missing_forward_sources_and_assigns_stable_message_ids() {
     let conn = old_database(30);
     conn.execute_batch(

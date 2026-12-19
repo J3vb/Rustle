@@ -793,4 +793,36 @@ pub const MIGRATIONS: &[&str] = &[
         DELETE FROM server_draft_jobs WHERE retired_for = NEW.id;
     END;
     "#,
+    // 51: Only a complete MIME copy can replace a snapshot retained across an IMAP change.
+    r#"
+    DROP TRIGGER drafts_snapshot_ready;
+    CREATE TRIGGER drafts_snapshot_ready AFTER INSERT ON server_draft_jobs
+    WHEN NEW.retired_for IS NULL AND (NEW.raw IS NOT NULL OR NEW.pending_forward IS NOT NULL) BEGIN
+        UPDATE drafts SET local_only = (NEW.raw IS NULL)
+         WHERE CASE WHEN json_valid(data) THEN
+            json_extract(data, '$.server_token') = NEW.token AND
+            coalesce(json_extract(data, '$.server_account'), account_id) = NEW.account_id
+         ELSE 0 END;
+    END;
+    CREATE TRIGGER drafts_forward_ready AFTER UPDATE OF raw ON server_draft_jobs
+    WHEN NEW.retired_for IS NULL AND OLD.raw IS NULL AND NEW.raw IS NOT NULL BEGIN
+        UPDATE drafts SET local_only = 0
+         WHERE CASE WHEN json_valid(data) THEN
+            json_extract(data, '$.server_token') = NEW.token AND
+            coalesce(json_extract(data, '$.server_account'), account_id) = NEW.account_id
+         ELSE 0 END;
+    END;
+
+    -- Earlier versions also cleared the warning when a download was queued.
+    UPDATE drafts SET local_only = 1 WHERE CASE WHEN json_valid(data) THEN EXISTS (
+        SELECT 1 FROM queued_server_drafts AS j WHERE j.pending_forward IS NOT NULL
+            AND j.token = json_extract(drafts.data, '$.server_token')
+            AND j.account_id = coalesce(json_extract(drafts.data, '$.server_account'), drafts.account_id)
+    ) ELSE 0 END;
+    "#,
+    // 52: An ambiguous Inbox return can be announced, but must not trigger automatic rules.
+    r#"
+    CREATE TABLE ambiguous_returns (message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE);
+    ALTER TABLE inbox_returns ADD COLUMN uncertain INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];

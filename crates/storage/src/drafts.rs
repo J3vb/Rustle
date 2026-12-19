@@ -78,6 +78,46 @@ pub(crate) fn write_draft(
     Ok(DraftId(row))
 }
 
+/// A retained MIME contains forwarded files first, followed by saved copies and disk
+/// files. Recover the whole set once, only when it matches the editor's inventory.
+fn matches_snapshot(content: &DraftContent, parts: &[OutgoingAttachment]) -> bool {
+    if content.attachment_names.is_empty() {
+        return false;
+    }
+    let names = content
+        .attachment_names
+        .iter()
+        .map(String::as_str)
+        .chain(content.saved_attachments.iter().map(|a| a.filename.as_str()))
+        .chain(content.files.iter().map(|path| path.file_name().and_then(|n| n.to_str()).unwrap_or_default()));
+    parts.iter().map(|a| a.filename.as_str()).eq(names)
+}
+
+fn restore_parts(conn: &rusqlite::Connection, draft: &mut SavedDraft, parts: &[OutgoingAttachment]) -> Result<()> {
+    let id = draft.id;
+    let content = &mut draft.content;
+    // Open editors may still refer to older positions. Never reuse them for different bytes.
+    let first: i64 = conn.query_row(
+        "SELECT coalesce(max(position), -1) + 1 FROM draft_attachments WHERE draft_id = ?1",
+        [id.0],
+        |r| r.get(0),
+    )?;
+    content.saved_attachments.clear();
+    let mut insert = conn.prepare(
+        "INSERT INTO draft_attachments (draft_id, position, filename, mime, data) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for (offset, part) in parts.iter().enumerate() {
+        let position = first + offset as i64;
+        insert.execute(params![id.0, position, part.filename, part.mime, part.data])?;
+        content.saved_attachments.push(DraftAttachment { draft: id, position, filename: part.filename.clone() });
+    }
+    content.attachment_names.clear();
+    content.files.clear();
+    content.kind = "forward".into();
+    write_draft(conn, Some(id), draft.account, content)?;
+    Ok(())
+}
+
 impl Store {
     /// Keep a draft. Without an id a new one is made; with an id that one is
     /// replaced (or made again, if it was deleted in the meantime).
@@ -117,6 +157,50 @@ impl Store {
             .query_row("SELECT id, account_id, updated_at, data FROM drafts WHERE id = ?1", [id.0], read_row)
             .optional()?;
         row.map(to_draft).transpose()
+    }
+
+    /// Opening a detached forward never schedules an upload. Resolve its parts while
+    /// the editor, snapshot and source still belong to the same database transaction.
+    pub fn resume_draft(
+        &self,
+        id: DraftId,
+        decode: impl FnOnce(&[u8]) -> Vec<OutgoingAttachment>,
+    ) -> Result<Option<SavedDraft>> {
+        self.durable(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let row = tx
+                .query_row("SELECT id, account_id, updated_at, data FROM drafts WHERE id = ?1", [id.0], read_row)
+                .optional()?;
+            let Some(mut draft) = row.map(to_draft).transpose()? else { return Ok(None) };
+            let Some(src) = draft.content.attachments_from else { return Ok(Some(draft)) };
+            // A live original in another account can still be fetched normally.
+            let snapshot: Option<Option<Vec<u8>>> = tx
+                .query_row(
+                    "SELECT (SELECT raw FROM server_draft_jobs WHERE retired_for = drafts.id AND raw IS NOT NULL
+                             ORDER BY id DESC LIMIT 1)
+                       FROM drafts WHERE id = ?1 AND local_only = 1
+                        AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?2)",
+                    params![id.0, src.0],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw) = snapshot else { return Ok(Some(draft)) };
+            let parts = raw.as_deref().map(decode).unwrap_or_default();
+            draft.content.attachments_from = None;
+            if matches_snapshot(&draft.content, &parts) {
+                restore_parts(&tx, &mut draft, &parts)?;
+                tx.commit()?;
+                debug!(draft = id.0, count = parts.len(), "restored forwarded attachments from local draft");
+            } else {
+                // Keep the original snapshot. The editor requires explicit removal
+                // of unavailable entries before either sending or uploading.
+                if draft.content.attachment_names.is_empty() {
+                    draft.content.attachment_names.push("Forwarded attachment".into());
+                }
+                tracing::warn!(draft = id.0, "could not match the retained draft attachments");
+            }
+            Ok(Some(draft))
+        })
     }
 
     /// Resolve only the retained parts, in compose order. Never fall back to
@@ -168,7 +252,9 @@ fn queue_job(
     Ok(conn
         .query_row(
             "INSERT OR REPLACE INTO server_draft_jobs (account_id, token, raw, pending_forward)
-             SELECT id, ?2, ?3, ?4 FROM accounts WHERE id = ?1 AND ((?3 IS NULL AND ?4 IS NULL) OR EXISTS (
+             SELECT id, ?2, ?3, ?4 FROM accounts WHERE id = ?1 AND NOT EXISTS (
+                SELECT 1 FROM server_draft_jobs WHERE account_id = ?1 AND token = ?2 AND retired_for IS NOT NULL
+             ) AND ((?3 IS NULL AND ?4 IS NULL) OR EXISTS (
                 SELECT 1 FROM drafts WHERE CASE WHEN json_valid(data) THEN
                     json_extract(data, '$.server_token') = ?2 AND
                     coalesce(json_extract(data, '$.server_account'), account_id) = ?1
@@ -387,6 +473,69 @@ mod tests {
         store.delete_draft(local).unwrap();
         assert!(retained().is_none());
         assert!(store.server_draft_jobs(account).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_complete_replacement_releases_the_last_snapshot() {
+        let store = Store::open_in_memory().unwrap();
+        let mut cfg = sample_config("me@example.org");
+        let account = store.insert_account(&cfg).unwrap();
+        let mut content = DraftContent {
+            server_token: Some("private1".into()),
+            attachments_from: Some(rustle_domain::MessageId(42)),
+            attachment_names: vec!["a.pdf".into()],
+            ..Default::default()
+        };
+        let local = store.save_draft(None, account, &content).unwrap();
+        store.queue_server_draft(account, "private1", Some(b"complete")).unwrap();
+        cfg.imap.port += 1;
+        store.set_servers(account, &cfg.imap, &cfg.smtp).unwrap();
+        let retained = || {
+            let sql = "SELECT raw FROM server_draft_jobs WHERE retired_for = ?1";
+            store.conn().query_row(sql, [local.0], |r| r.get::<_, Vec<u8>>(0)).optional().unwrap()
+        };
+        content.server_token = Some("reviewed1".into());
+        store.save_draft(Some(local), account, &content).unwrap();
+        let pending = OutgoingDraft { attachments_from: content.attachments_from, ..Default::default() };
+        let queue = || store.queue_server_forward(account, "reviewed1", pending.clone(), &[]).unwrap().unwrap();
+        let first = queue();
+        let second = queue();
+        store.finish_server_forward(account, first, b"stale").unwrap();
+        assert_eq!(retained().unwrap(), b"complete");
+        assert!(store.local_only_drafts().unwrap().contains(&local));
+        assert_eq!(store.server_draft_jobs(account).unwrap(), [second]);
+
+        store.finish_server_forward(account, second, b"replacement").unwrap();
+        assert!(retained().is_none());
+        assert!(!store.local_only_drafts().unwrap().contains(&local));
+        assert_eq!(store.server_draft_job(account, second).unwrap().unwrap().1.unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn a_mismatched_retired_copy_keeps_its_warning_and_cannot_supply_a_different_file() {
+        let store = Store::open_in_memory().unwrap();
+        let mut cfg = sample_config("me@example.org");
+        let account = store.insert_account(&cfg).unwrap();
+        let content = DraftContent {
+            server_token: Some("private1".into()),
+            attachments_from: Some(rustle_domain::MessageId(42)),
+            attachment_names: vec!["a.pdf".into(), "b.pdf".into()],
+            ..Default::default()
+        };
+        let local = store.save_draft(None, account, &content).unwrap();
+        store.queue_server_draft(account, "private1", Some(b"incomplete")).unwrap();
+        cfg.imap.port += 1;
+        store.set_servers(account, &cfg.imap, &cfg.smtp).unwrap();
+        let part = OutgoingAttachment { filename: "a.pdf".into(), mime: "application/pdf".into(), data: vec![1] };
+        let draft = store.resume_draft(local, |_| vec![part]).unwrap().unwrap();
+        assert!(draft.content.attachments_from.is_none());
+        assert_eq!(draft.content.attachment_names, ["a.pdf", "b.pdf"]);
+        assert!(draft.content.saved_attachments.is_empty());
+        assert!(store.local_only_drafts().unwrap().contains(&local));
+        assert!(store.server_draft_jobs(account).unwrap().is_empty());
+        let sql = "SELECT raw FROM server_draft_jobs WHERE retired_for = ?1";
+        let retained: Vec<u8> = store.conn().query_row(sql, [local.0], |r| r.get(0)).unwrap();
+        assert_eq!(retained, b"incomplete");
     }
 
     #[test]

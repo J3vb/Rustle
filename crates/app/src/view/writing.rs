@@ -41,9 +41,18 @@ impl MailView {
         if self.compose.is_some() || self.raise_popped(id, cx) {
             return;
         }
-        let Ok(Some(draft)) = self.state.store().get_draft(id) else {
-            self.refresh_drafts(cx);
-            return;
+        let draft = match self.state.store().resume_draft(id, rustle_protocol::mime::all_attachments) {
+            Ok(Some(draft)) => draft,
+            Ok(None) => {
+                self.refresh_drafts(cx);
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not open draft");
+                self.state.status = Status::Error("Could not open this draft. Please try again.".into());
+                cx.notify();
+                return;
+            }
         };
         let senders = self.senders();
         if senders.is_empty() {
@@ -98,6 +107,7 @@ impl MailView {
         let line_px = self.settings.line_spacing.line_px();
         view.update(cx, |v, cx| {
             v.set_line_px(line_px, cx);
+            v.check_saved_forward(cx);
             // A one-mail window is a window of its own already.
             v.set_popped(self.reader, cx);
         });
