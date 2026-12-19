@@ -130,6 +130,9 @@ pub fn invite_to_store(invite: &str, emails: &[String], answer: Answer) -> Optio
     let mut event_organizers = 0usize;
     let mut organizer_lines = 0usize;
     for line in unfold(invite) {
+        // Control characters are taken out first, the way `fold` takes them out on writing:
+        // checked here is then exactly what is written (`BEGIN<BEL>:VALARM` is `BEGIN:VALARM`).
+        let line: String = line.chars().filter(|c| !c.is_control() || *c == '\t').collect();
         let (name, raw_value) = crate::ics::name_and_value(&line)?;
         let value = raw_value.trim().to_string();
         let upper = value.to_ascii_uppercase();
@@ -198,6 +201,17 @@ pub fn invite_to_store(invite: &str, emails: &[String], answer: Answer) -> Optio
         return None;
     }
     let text: String = kept.iter().map(|l| fold(l)).collect();
+    // What is written holds only the calendar, its time zones and the meeting: no other part,
+    // also none the calendar reader leaves out (an alarm that sends mail, a task).
+    let allowed = ["VCALENDAR", "VEVENT", "VTIMEZONE", "STANDARD", "DAYLIGHT"];
+    if unfold(&text).iter().any(|l| {
+        crate::ics::name_and_value(l).is_some_and(|(n, v)| {
+            (matches!(n.as_str(), "BEGIN" | "END") && !allowed.iter().any(|a| v.trim().eq_ignore_ascii_case(a)))
+                || n == "METHOD"
+        })
+    }) {
+        return None;
+    }
     // The same checks again on what the calendar reader makes of it, so the two cannot disagree.
     let parsed = crate::ics::parse(&text);
     if parsed.len() != events
@@ -354,5 +368,29 @@ mod tests {
              ORGANIZER:mailto:ann@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         );
         assert!(invite_to_store(&two_cals, &me(), Answer::Accept).is_none());
+    }
+
+    #[test]
+    fn control_characters_cannot_smuggle_an_alarm_task_or_method() {
+        for (from, to) in [
+            ("BEGIN:VALARM", "BEGIN\x07:VALARM"),
+            ("END:VALARM", "END\x07:VALARM"),
+            ("BEGIN:VALARM", "BEG\x01IN:VAL\x7fARM"),
+        ] {
+            let smuggled = INVITE.replace(from, to);
+            let out = invite_to_store(&smuggled, &me(), Answer::Accept);
+            assert!(out.as_deref().is_none_or(|o| !o.contains("VALARM") && !o.contains("everyone@")), "{out:?}");
+        }
+        let task = INVITE.replace(
+            "END:VEVENT\r\n",
+            "END:VEVENT\r\nBEGIN\x07:VTODO\r\nUID:t\r\nEND\x07:VTODO\r\n",
+        );
+        let out = invite_to_store(&task, &me(), Answer::Accept);
+        assert!(out.as_deref().is_none_or(|o| !o.contains("VTODO")), "{out:?}");
+        let method = INVITE.replace("METHOD:REQUEST", "METHOD\x07:REQUEST");
+        let out = invite_to_store(&method, &me(), Answer::Accept);
+        assert!(out.as_deref().is_none_or(|o| !o.contains("METHOD")), "{out:?}");
+        let often = INVITE.replace("SUMMARY:Planning", "SUMMARY:Planning\r\nRRULE\x07:FREQ=SECONDLY");
+        assert!(invite_to_store(&often, &me(), Answer::Accept).is_none());
     }
 }
