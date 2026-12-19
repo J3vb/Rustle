@@ -242,7 +242,11 @@ pub async fn download(http: &dyn HttpGet, cfg: &UpdateConfig) -> Result<ReadyUpd
             cfg.signing_key.clone(),
         );
         tokio::task::spawn_blocking(move || -> Result<bool, EngineError> {
-            if let Ok(existing) = std::fs::read(&path)
+            // Only a plain file of a sane size is read (not a link, not something huge).
+            let plain = std::fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.file_type().is_file() && m.len() <= MAX_EXE_BYTES as u64);
+            if plain
+                && let Ok(existing) = std::fs::read(&path)
                 && check_signature(&existing, &sig, &version, &key).is_ok()
             {
                 if std::fs::read(&sig_path).ok().as_deref() != Some(sig.as_slice()) {
