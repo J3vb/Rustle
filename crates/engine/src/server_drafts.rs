@@ -56,63 +56,80 @@ impl SessionPool {
                 info!("no Drafts folder on the server; the draft stays on this computer");
                 return Ok(());
             };
-            let acc = self.store.get_account(account)?;
-            let mut attachments = match draft.attachments_from {
-                Some(src) => {
-                    self.fetch_body(src).await?;
-                    // Never a copy on the server without the files the draft says it forwards.
-                    let Some(raw) = self.store.get_body(src)? else {
-                        return Err(EngineError::Invalid(
-                            "The original message whose attachments were forwarded is no longer available.".into(),
-                        ));
-                    };
-                    rustle_protocol::mime::all_attachments(&raw)
-                }
-                None => Vec::new(),
-            };
-            let existing: usize = attachments.iter().map(|a| a.data.len()).sum();
-            if existing > MAX_ATTACHMENTS {
-                return Err(EngineError::Invalid("the attachments are too big for a draft on the server".into()));
-            }
-            attachments.extend(read_files(&draft.files, MAX_ATTACHMENTS - existing).await.map_err(|e| {
-                if e.to_string().contains("25 MB") {
-                    EngineError::Invalid("the attachments are too big for a draft on the server".into())
-                } else {
-                    e
-                }
-            })?);
-            if attachments.iter().map(|a| a.data.len()).sum::<usize>() > MAX_ATTACHMENTS {
-                return Err(EngineError::Invalid("the attachments are too big for a draft on the server".into()));
-            }
-            let raw = rustle_protocol::smtp::compose_draft(
-                &acc.config.display_name,
-                &acc.config.email,
-                &draft,
-                &attachments,
-                &token,
-            )
-            .map_err(|e| EngineError::Invalid(e.to_string().replace("smtp: ", "")))?;
-            let key = search_key(&token);
-            let replaced = self
-                .run(account, |s| {
-                    let (path, raw, key) = (path.clone(), raw.clone(), key.clone());
-                    Box::pin(async move {
-                        s.select(&path).await?;
-                        let old = s.search_uids(&key).await?;
-                        s.append(&path, &raw, &["\\Draft", "\\Seen"]).await?;
-                        if !old.is_empty() {
-                            s.open_write(&path).await?;
-                            remove(&mut *s, &old).await?;
-                        }
-                        Ok(old.len())
-                    })
-                })
-                .await?;
-            info!(bytes = raw.len(), replaced, "draft saved on the server");
-            Ok(())
+            let raw = self.prepare_draft_copy(account, draft, &token).await?;
+            self.upload_draft_copy(account, path, raw, &token).await
         }
         .instrument(span)
         .await
+    }
+
+    async fn prepare_draft_copy(
+        &self,
+        account: AccountId,
+        draft: OutgoingDraft,
+        token: &str,
+    ) -> Result<Vec<u8>, EngineError> {
+        let acc = self.store.get_account(account)?;
+        let mut attachments = match draft.attachments_from {
+            Some(src) => {
+                self.fetch_body(src).await?;
+                // Never a copy on the server without the files the draft says it forwards.
+                let Some(raw) = self.store.get_body(src)? else {
+                    return Err(EngineError::Invalid(
+                        "The original message whose attachments were forwarded is no longer available.".into(),
+                    ));
+                };
+                rustle_protocol::mime::all_attachments(&raw)
+            }
+            None => Vec::new(),
+        };
+        let existing: usize = attachments.iter().map(|a| a.data.len()).sum();
+        if existing > MAX_ATTACHMENTS {
+            return Err(EngineError::Invalid("the attachments are too big for a draft on the server".into()));
+        }
+        attachments.extend(read_files(&draft.files, MAX_ATTACHMENTS - existing).await.map_err(|e| {
+            if e.to_string().contains("25 MB") {
+                EngineError::Invalid("the attachments are too big for a draft on the server".into())
+            } else {
+                e
+            }
+        })?);
+        if attachments.iter().map(|a| a.data.len()).sum::<usize>() > MAX_ATTACHMENTS {
+            return Err(EngineError::Invalid("the attachments are too big for a draft on the server".into()));
+        }
+        let config = acc.config;
+        rustle_protocol::smtp::compose_draft(&config.display_name, &config.email, &draft, &attachments, token)
+            .map_err(|e| EngineError::Invalid(e.to_string().replace("smtp: ", "")))
+    }
+
+    async fn upload_draft_copy(
+        &self,
+        account: AccountId,
+        path: String,
+        raw: Vec<u8>,
+        token: &str,
+    ) -> Result<(), EngineError> {
+        let key = search_key(token);
+        let replaced = self
+            .run_once(account, |s| {
+                let (path, raw, key) = (path.clone(), raw.clone(), key.clone());
+                Box::pin(async move {
+                    let selected = s.select(&path).await?;
+                    let old = s.search_uids(&key).await?;
+                    s.append(&path, &raw, &["\\Draft", "\\Seen"]).await?;
+                    if !old.is_empty() {
+                        let current = s.open_write(&path).await?;
+                        if current.uid_validity != selected.uid_validity {
+                            return Err(EngineError::Server("Drafts was renumbered during the upload".into()));
+                        }
+                        remove(&mut *s, &old).await?;
+                    }
+                    Ok(old.len())
+                })
+            })
+            .await?;
+        info!(bytes = raw.len(), replaced, "draft saved on the server");
+        Ok(())
     }
 
     /// Remove the draft's copy from the server's Drafts folder: it was sent or thrown away.
@@ -143,49 +160,96 @@ impl SessionPool {
         .instrument(span)
         .await
     }
+
+    /// The encrypted queue keeps the complete MIME copy, never a path that
+    /// might refer to a different file by the time the account is online.
+    async fn queue_draft_change(
+        &self,
+        account: AccountId,
+        token: &str,
+        draft: Option<OutgoingDraft>,
+    ) -> Result<bool, EngineError> {
+        if !valid_token(token) {
+            return Err(EngineError::Invalid("bad draft mark".into()));
+        }
+        let raw = match draft {
+            Some(draft) => Some(self.prepare_draft_copy(account, draft, token).await?),
+            None => None,
+        };
+        let Some(id) = self.store.queue_server_draft(account, token, raw.as_deref())? else { return Ok(false) };
+        drop(raw);
+        self.apply_draft_job(account, id).await
+    }
+
+    /// No Drafts folder yet (for example during startup): wait for another sync.
+    pub async fn apply_draft_job(&self, account: AccountId, id: i64) -> Result<bool, EngineError> {
+        let Some(path) = self.drafts_folder(account)? else { return Ok(false) };
+        let Some((token, raw)) = self.store.server_draft_job(account, id)? else { return Ok(false) };
+        if !valid_token(&token) {
+            return Err(EngineError::Invalid("bad draft mark".into()));
+        }
+        match raw {
+            Some(raw) => self.upload_draft_copy(account, path, raw, &token).await?,
+            None => self.delete_draft_on_server(account, token).await?,
+        }
+        self.store.finish_server_draft_job(account, id)?;
+        Ok(true)
+    }
 }
 
 impl Engine {
-    /// [`crate::Command::SaveDraftOnServer`], then refresh Drafts to show the copy. Runs as a change
-    /// that closing lets finish. Its place in the line is taken now, in command order.
-    pub(crate) fn keep_draft(
+    /// Reserve the turn in command order, before spawning the change.
+    pub(crate) fn change_server_draft(
         self: Arc<Self>,
         account: AccountId,
-        draft: OutgoingDraft,
         token: String,
+        draft: Option<OutgoingDraft>,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
         let turn = self.pool.draft_line.next(account);
         async move {
             let _done = turn.wait().await;
-            match self.pool.save_draft_on_server(account, draft, token).await {
-                Ok(()) => {
-                    if let Some(drafts) = self.folder_with_role(account, FolderRole::Drafts) {
-                        self.spawn_refresh(account, vec![drafts]);
-                    }
-                }
-                Err(e) => warn!(%account, error = %e, "could not keep the draft on the server"),
+            match self.pool.queue_draft_change(account, &token, draft).await {
+                Ok(true) => self.refresh_server_drafts(account),
+                Ok(false) => {}
+                Err(e) => warn!(%account, error = %e, "could not update the draft on the server"),
             }
         }
     }
 
-    /// [`crate::Command::DeleteDraftOnServer`], then refresh Drafts. Same line as [`Self::keep_draft`].
-    pub(crate) fn drop_draft(
-        self: Arc<Self>,
-        account: AccountId,
-        token: String,
-    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+    fn refresh_server_drafts(self: Arc<Self>, account: AccountId) {
+        if let Some(drafts) = self.folder_with_role(account, FolderRole::Drafts) {
+            self.spawn_refresh(account, vec![drafts]);
+        }
+    }
+
+    /// A successful sync after reconnect or restart replays outstanding changes
+    /// on the same per-account line as saves and discards.
+    pub(crate) fn retry_server_drafts(self: &Arc<Self>, account: AccountId) {
+        let jobs = match self.cfg.store.server_draft_jobs(account) {
+            Ok(jobs) if jobs.is_empty() => return,
+            Ok(jobs) => jobs,
+            Err(e) => return warn!(%account, error = %e, "could not read pending draft changes"),
+        };
         let turn = self.pool.draft_line.next(account);
-        async move {
+        let me = self.clone();
+        self.spawn_reading(async move {
             let _done = turn.wait().await;
-            match self.pool.delete_draft_on_server(account, token).await {
-                Ok(()) => {
-                    if let Some(drafts) = self.folder_with_role(account, FolderRole::Drafts) {
-                        self.spawn_refresh(account, vec![drafts]);
+            let mut changed = false;
+            for id in jobs {
+                match me.pool.apply_draft_job(account, id).await {
+                    Ok(applied) => changed |= applied,
+                    Err(e) => {
+                        warn!(%account, error = %e, "server draft change still pending");
+                        if e.needs_sign_in() || e.connection_lost() {
+                            break;
+                        }
                     }
                 }
-                Err(e) => warn!(%account, error = %e, "could not remove the draft from the server"),
             }
-        }
+            if changed {
+                me.refresh_server_drafts(account);
+            }
+        });
     }
 }
 

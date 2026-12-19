@@ -120,4 +120,52 @@ async fn without_uidplus_the_old_copy_is_only_marked_deleted() {
         .map(|u| rustle_protocol::headers::parse(&s.server.raw("Drafts", *u).unwrap()).subject)
         .collect();
     assert_eq!(still, ["Plans for Friday"], "the old copy is marked deleted");
+
+    sync_account(&s.store, &s.server, s.creds.as_ref(), &s.account, &SyncOptions::default()).await.unwrap();
+    let drafts = s.store.list_folders(id).unwrap().into_iter().find(|f| f.path == "Drafts").unwrap();
+    assert_eq!(drafts.total, 1);
+    let shown = s.store.list_messages(drafts.id, 10, 0).unwrap();
+    assert_eq!(shown.iter().map(|m| m.subject.as_str()).collect::<Vec<_>>(), ["Plans for Friday"]);
+    assert_eq!(s.store.search("Plans", 10).unwrap().len(), 1);
+    assert_eq!(s.server.uids("Drafts"), uids, "no folder-wide expunge");
+}
+
+#[tokio::test]
+async fn offline_draft_upload_and_delete_retry_without_reviving_a_discarded_copy() {
+    use rustle_domain::DraftContent;
+
+    let s = setup(true).await;
+    let account = s.account.id;
+    let token = "offline123";
+    let content = DraftContent {
+        subject: "Plans".into(),
+        server_account: Some(account),
+        server_token: Some(token.into()),
+        ..Default::default()
+    };
+    let local = s.store.save_draft(None, account, &content).unwrap();
+    let raw = rustle_protocol::smtp::compose_draft("Me", "me@telenet.be", &draft("Plans"), &[], token).unwrap();
+    let upload = s.store.queue_server_draft(account, token, Some(&raw)).unwrap().unwrap();
+    s.server.fail_actions(true);
+    assert!(s.pool.apply_draft_job(account, upload).await.is_err());
+    assert_eq!(s.store.server_draft_jobs(account).unwrap(), [upload]);
+    s.server.fail_actions(false);
+    assert!(s.pool.apply_draft_job(account, upload).await.unwrap());
+    assert_eq!(subjects(&s), ["Plans"]);
+    assert!(s.store.server_draft_jobs(account).unwrap().is_empty());
+
+    s.server.fail_actions(true);
+    let stale = s.store.queue_server_draft(account, token, Some(&raw)).unwrap().unwrap();
+    s.store.delete_draft(local).unwrap();
+    let delete = s.store.server_draft_jobs(account).unwrap()[0];
+    assert_ne!(delete, stale);
+    assert!(s.store.queue_server_draft(account, token, Some(&raw)).unwrap().is_none());
+    assert!(!s.pool.apply_draft_job(account, stale).await.unwrap());
+    s.store.finish_server_draft_job(account, stale).unwrap();
+    assert!(s.pool.apply_draft_job(account, delete).await.is_err());
+    assert_eq!(s.store.server_draft_jobs(account).unwrap(), [delete]);
+    s.server.fail_actions(false);
+    assert!(s.pool.apply_draft_job(account, delete).await.unwrap());
+    assert!(s.store.server_draft_jobs(account).unwrap().is_empty());
+    assert!(subjects(&s).is_empty());
 }

@@ -433,10 +433,10 @@ impl Engine {
                 }
                 Command::SendOutbox => self.outbox_wake.notify_one(),
                 Command::SaveDraftOnServer { account, draft, token } => {
-                    _ = busy.spawn(self.clone().keep_draft(account, *draft, token))
+                    _ = busy.spawn(self.clone().change_server_draft(account, token, Some(*draft)))
                 }
                 Command::DeleteDraftOnServer { account, token } => {
-                    _ = busy.spawn(self.clone().drop_draft(account, token))
+                    _ = busy.spawn(self.clone().change_server_draft(account, token, None))
                 }
                 Command::Move { messages, to } => {
                     let account = self.cfg.store.folder(to).map(|f| f.account_id).ok();
@@ -895,6 +895,7 @@ impl Engine {
         if mail_ok {
             // The server can be reached: mail that waited for a connection goes out now.
             self.hurry_outbox(account, false);
+            self.retry_server_drafts(account);
             self.ensure_watching(account);
             let outlook = self
                 .cfg

@@ -75,8 +75,61 @@ impl Store {
 
     /// Deleting a draft that is already gone is fine.
     pub fn delete_draft(&self, id: DraftId) -> Result<()> {
-        self.conn().execute("DELETE FROM drafts WHERE id = ?1", [id.0])?;
+        // The trigger records the server delete before the local mark is lost.
+        self.durable(|conn| {
+            conn.execute("DELETE FROM drafts WHERE id = ?1", [id.0])?;
+            Ok(())
+        })?;
         debug!(draft = id.0, "draft deleted");
         Ok(())
+    }
+}
+
+/// A pending server copy holds the exact MIME message. A delete needs only its mark.
+impl Store {
+    /// A delayed upload must not resurrect a deleted draft. Check ownership in
+    /// the same statement that queues the bytes, including a change of sender.
+    pub fn queue_server_draft(&self, account: AccountId, token: &str, raw: Option<&[u8]>) -> Result<Option<i64>> {
+        self.durable(|conn| {
+            Ok(conn
+                .query_row(
+                    "INSERT OR REPLACE INTO server_draft_jobs (account_id, token, raw)
+                     SELECT id, ?2, ?3 FROM accounts WHERE id = ?1 AND (?3 IS NULL OR EXISTS (
+                        SELECT 1 FROM drafts WHERE CASE WHEN json_valid(data) THEN
+                            json_extract(data, '$.server_token') = ?2 AND
+                            coalesce(json_extract(data, '$.server_account'), account_id) = ?1
+                        ELSE 0 END
+                     )) RETURNING id",
+                    params![account.0, token, raw],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Keep large attachments out of the list. Only one job is loaded at a time.
+    pub fn server_draft_jobs(&self, account: AccountId) -> Result<Vec<i64>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id FROM server_draft_jobs WHERE account_id = ?1 ORDER BY id")?;
+        Ok(stmt.query_map([account.0], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn server_draft_job(&self, account: AccountId, id: i64) -> Result<Option<(String, Option<Vec<u8>>)>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT token, raw FROM server_draft_jobs WHERE account_id = ?1 AND id = ?2",
+                params![account.0, id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// A newer request for the same draft has another id and must survive.
+    pub fn finish_server_draft_job(&self, account: AccountId, id: i64) -> Result<()> {
+        self.durable(|conn| {
+            conn.execute("DELETE FROM server_draft_jobs WHERE account_id = ?1 AND id = ?2", params![account.0, id])?;
+            Ok(())
+        })
     }
 }
