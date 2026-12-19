@@ -137,7 +137,11 @@ impl ComposeView {
                 let _ = this.update(cx, |t, cx| t.add_files(paths, cx));
             }
             Ok(Err(e)) => {
-                let _ = this.update(cx, |t, cx| t.set_error(format!("Could not open the file picker: {e}"), cx));
+                // The picker can finish after Send. Only the engine can end that wait.
+                let _ = this.update(cx, |t, cx| {
+                    t.error = Some(format!("Could not open the file picker: {e}"));
+                    cx.notify();
+                });
             }
             _ => {}
         })

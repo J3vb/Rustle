@@ -15,12 +15,14 @@ const LATER_IDS: [&str; 3] = ["compose-later-0", "compose-later-1", "compose-lat
 impl ComposeView {
     /// "Send now" on a message that was set to go out later.
     pub fn send_now(&mut self, cx: &mut Context<Self>) {
-        self.scheduled = None;
         self.send_at(None, cx);
     }
 
     /// The "Send later" button: show the choices, or hide them again.
     pub fn toggle_later(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         if self.later.take().is_none() {
             let input = cx.new(|cx| TextInput::new("2026-12-24 08:30, or 14:00", 7, cx).named("Send at"));
             let focus = input.read(cx).focus_handle(cx);
@@ -32,6 +34,9 @@ impl ComposeView {
 
     /// "Schedule": send at the time typed in the box.
     pub fn schedule_typed(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(input) = &self.later else { return };
         let text = input.read(cx).text().to_string();
         match parse_send_time(&text, &chrono::Local::now()) {
