@@ -148,6 +148,8 @@ The **Contacts** tab at the top (Ctrl+3) lists the people in your Gmail, Outlook
 
 **Groups** lists your groups. Type a name in the top box and press Enter to make one; then type addresses (`Name <address>` or only the address) and press Enter after each. **Write mail to the group** starts a mail to everybody in it (Enter does the same). On a person, the group buttons put them in a group or take them out again. ✕ takes one address out of a group; **Delete group** (click twice) removes the group, not the people. Groups stay on this PC too.
 
+After an upgrade, Rustle may ask you to check addresses saved by an older version before you can write to the group. Choose **Keep fixed address** to keep using that address, or **Follow** beside a matching local contact to use future changes to their address. Remove any outdated address with ✕. Check every member so nobody is silently left out.
+
 Right-click: a message (or a selection of several) gives a menu with reply, forward, mark read, flag, archive, spam, move and delete. A folder gives **Mark all read**, **New folder inside…**, **Rename…** and **Delete…**. An account name gives **New folder…** and **Sync now**. Esc or a click next to the menu closes it.
 ## Folders
 
@@ -234,11 +236,13 @@ Click **Bcc** next to the Cc line to add people the other recipients do not see.
 
 A message you are writing is saved by itself a moment after you stop typing, and when you close it with Esc or **Close**. The **Drafts** button at the top (it shows only when there are drafts) lists them; click one to go on writing. Sending removes the draft, **Discard** throws it away (it asks first).
 
-When you close a message with Esc or **Close**, a copy also goes to the **Drafts** folder on your mail server, so you can finish it in webmail or on your phone. Each time you close it again, the copy there is replaced by the newer version. Sending, **Discard** or deleting the draft here removes that copy too. A message still being written while Rustle is closed stays on this computer until you close it. Addresses that are not finished yet are left out of the copy on the server; your draft here keeps everything. A draft you start in webmail or on your phone shows in the Drafts folder here, but opens to read, not to go on writing.
+When you close a message with Esc or **Close**, Rustle queues a copy for the **Drafts** folder on your mail server. If you are offline, it retries when the account reconnects. A forward may need to wait for the original attachments to download. If Rustle cannot read a local file in time, the draft stays on this computer. Check the attachment and close the draft again to retry. Once the upload succeeds, the new copy replaces the previous one in webmail and on your phone. Sending, **Discard** or deleting the draft here removes that copy too. A message still being written while Rustle is closed stays on this computer until you close it. Addresses that are not finished yet are left out of the copy on the server; your draft here keeps everything. A draft you start in webmail or on your phone shows in the Drafts folder here, but opens to read, not to go on writing.
 
 ## Account settings
 
 Click the small wheel behind an account's name. There you can change **Your name** (press **Save name**; it is shown in front of your address in mail you send), the signature and the send-as addresses. For an account with its own servers (not Gmail, Outlook or a known provider) the incoming and outgoing server and port are there too: change them, type your password and press **Sign in again**. Rustle only keeps the new servers when signing in there works.
+
+If you change the incoming IMAP server or port, Rustle asks you to confirm first. The change clears cached mail and permanently removes local snoozes. Rustle downloads the mail again. Move rules remain paused until you choose their destination folders on the new server.
 
 ## Signature
 
