@@ -78,22 +78,29 @@ impl AccountSetup<'_> {
         async {
             validate(&cfg, password.as_ref()).map_err(EngineError::Invalid)?;
             let wanted = cfg.email.trim().to_lowercase();
+            let duplicate = || EngineError::Invalid(format!("{} is already added.", cfg.email.trim()));
             if self.store.list_accounts()?.iter().any(|a| a.config.email.trim().to_lowercase() == wanted) {
-                return Err(EngineError::Invalid(format!("{} is already added.", cfg.email.trim())));
+                return Err(duplicate());
             }
             let (creds, kind, secret) = self.obtain(&cfg, password).await?;
             self.verify(&cfg, &creds).await?;
 
             attempt.commit()?;
-            let id = self
-                .store
-                .insert_account_once(&cfg)?
-                .ok_or_else(|| EngineError::Invalid(format!("{} is already added.", cfg.email.trim())))?;
-            if let Err(e) = self.secrets.set(id, kind, secret.expose()) {
-                warn!(error = %e, "could not save secret; account not added");
-                self.store.delete_account(id)?;
-                return Err(e.into());
-            }
+            let id = if cfg.provider == Provider::Custom && kind == SecretKind::Password {
+                // A restored database can reuse an id still present in the keyring.
+                // Replace its bound password before publishing the new account.
+                self.store
+                    .insert_account_once_with(&cfg, |id| password::stage(self.secrets, id, &cfg, &secret))?
+                    .ok_or_else(duplicate)?
+            } else {
+                let id = self.store.insert_account_once(&cfg)?.ok_or_else(duplicate)?;
+                if let Err(e) = self.secrets.set(id, kind, secret.expose()) {
+                    warn!(error = %e, "could not save secret; account not added");
+                    self.store.delete_account(id)?;
+                    return Err(e.into());
+                }
+                id
+            };
             info!(account = %id, "account added");
             Ok(id)
         }

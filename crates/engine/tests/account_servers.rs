@@ -193,7 +193,9 @@ async fn servers_and_password_change_together_or_not_at_all() {
     let mut own = preset(Provider::Custom, "me@example.org", "Me");
     own.imap = ServerConfig { host: "imap.example.org".into(), port: 993, security: Security::Tls };
     own.smtp = ServerConfig { host: "smtp.example.org".into(), port: 587, security: Security::StartTls };
-    let id = w.setup().add(own.clone(), Some(Secret::new("old-pw"))).await.unwrap();
+    // An account created before passwords were bound to its servers.
+    let id = w.store.insert_account(&own).unwrap();
+    w.secrets.set(id, SecretKind::Password, "old-pw").unwrap();
     let imap = ServerConfig { host: "mail.example.org".into(), port: 993, security: Security::Tls };
     let smtp = ServerConfig { host: "mail.example.org".into(), port: 465, security: Security::Tls };
 
@@ -203,6 +205,53 @@ async fn servers_and_password_change_together_or_not_at_all() {
     let cfg = w.store.get_account(id).unwrap().config;
     assert_eq!((cfg.imap, cfg.smtp), (own.imap, own.smtp), "the old servers stay");
     assert_eq!(w.secrets.get(id, SecretKind::Password).unwrap().as_deref(), Some("old-pw"));
+}
+
+#[tokio::test]
+async fn a_restored_database_can_reuse_an_account_id_without_reusing_its_password() {
+    use rustle_accounts::{CredentialSource, Credentials, SecretKind, SecretStore};
+
+    for same_servers in [true, false] {
+        let mut w = world();
+        let mut cfg = telenet();
+        cfg.provider = Provider::Custom;
+        let id = w.setup().add(cfg.clone(), Some(Secret::new("first"))).await.unwrap();
+        w.setup().sign_in(id, Some(Secret::new("old")), None).await.unwrap();
+        w.secrets.set(id, SecretKind::Password, "legacy").unwrap();
+
+        // Restore a snapshot from before the first account was added, keeping the same keyring.
+        w.store = Store::open_in_memory().unwrap();
+        cfg.email = "other@example.org".into();
+        cfg.username.clone_from(&cfg.email);
+        if !same_servers {
+            cfg.imap.host = "imap.example.org".into();
+        }
+
+        let added = w.setup().add(cfg, Some(Secret::new("new"))).await.unwrap();
+        assert_eq!(added, id);
+        let account = w.store.get_account(added).unwrap();
+        assert_eq!(w.creds.credentials(&account).await.unwrap(), Credentials::Password("new".into()));
+        assert!(w.secrets.get(added, SecretKind::Password).unwrap().is_none());
+        w.setup().sign_in(added, Some(Secret::new("updated")), None).await.unwrap();
+        assert_eq!(w.creds.credentials(&account).await.unwrap(), Credentials::Password("updated".into()));
+    }
+}
+
+#[tokio::test]
+async fn a_failed_keyring_write_leaves_the_restored_database_and_password_unchanged() {
+    use rustle_accounts::{CredentialSource, Credentials};
+
+    let mut w = world();
+    let mut cfg = telenet();
+    cfg.provider = Provider::Custom;
+    let id = w.setup().add(cfg.clone(), Some(Secret::new("old"))).await.unwrap();
+    let previous = w.store.get_account(id).unwrap();
+    w.store = Store::open_in_memory().unwrap();
+    let locked = LockedSecrets(&w.secrets);
+    let setup = AccountSetup { secrets: &locked, ..w.setup() };
+    assert!(setup.add(cfg, Some(Secret::new("failed"))).await.is_err());
+    assert!(w.store.list_accounts().unwrap().is_empty());
+    assert_eq!(w.creds.credentials(&previous).await.unwrap(), Credentials::Password("old".into()));
 }
 
 #[tokio::test]

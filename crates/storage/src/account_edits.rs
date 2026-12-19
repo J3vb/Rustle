@@ -1,5 +1,4 @@
-//! Changes to an existing account: its name, its servers and the other
-//! addresses it can send as.
+//! Adding accounts and changing their names, servers and send-as addresses.
 
 use rusqlite::{OptionalExtension, params};
 use rustle_domain::{AccountConfig, AccountId, Address, ServerConfig};
@@ -8,6 +7,38 @@ use tracing::info;
 use crate::{Result, Store, StoreError};
 
 impl Store {
+    /// Insert once and save the credential before another reader can see the new account.
+    /// The callback must not re-enter this store. It returns an undo operation for a failed commit.
+    pub fn insert_account_once_with<E, Undo>(
+        &self,
+        cfg: &AccountConfig,
+        save: impl FnOnce(AccountId) -> std::result::Result<Undo, E>,
+    ) -> std::result::Result<Option<AccountId>, E>
+    where
+        E: From<StoreError>,
+        Undo: FnOnce() -> std::result::Result<(), E>,
+    {
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn).map_err(StoreError::from)?;
+        let wanted = cfg.email.trim().to_lowercase();
+        {
+            let mut stmt = tx.prepare("SELECT email FROM accounts").map_err(StoreError::from)?;
+            for row in stmt.query_map([], |row| row.get::<_, String>(0)).map_err(StoreError::from)? {
+                if row.map_err(StoreError::from)?.trim().to_lowercase() == wanted {
+                    return Ok(None);
+                }
+            }
+        }
+        let id = Self::insert_account_on(&tx, cfg)?;
+        let undo = save(id)?;
+        if let Err(error) = tx.commit() {
+            tracing::warn!(%id, "account commit failed, restoring the previous credential");
+            undo()?;
+            return Err(StoreError::from(error).into());
+        }
+        Ok(Some(id))
+    }
+
     /// The name put in front of the address in mail from this account.
     pub fn set_display_name(&self, id: AccountId, name: &str) -> Result<()> {
         let n = self.conn().execute(
@@ -148,6 +179,28 @@ mod tests {
     use super::*;
     use crate::tests::sample_config;
     use rustle_domain::{Rule, RuleAction, RuleField};
+
+    #[test]
+    fn a_failed_account_commit_undoes_the_credential_write() {
+        let store = Store::open_in_memory().unwrap();
+        let fail = "CREATE TABLE reject_commit (id INTEGER REFERENCES accounts(id) DEFERRABLE INITIALLY DEFERRED);
+                    CREATE TRIGGER reject_account AFTER INSERT ON accounts BEGIN
+                        INSERT INTO reject_commit VALUES (-1);
+                    END;";
+        store.conn().execute_batch(fail).unwrap();
+        let writes = &std::cell::Cell::new(0);
+        let cfg = sample_config("me@example.org");
+        let result: Result<_> = store.insert_account_once_with(&cfg, |_| {
+            writes.set(1);
+            Ok(move || {
+                writes.set(2);
+                Ok(())
+            })
+        });
+        assert!(matches!(result, Err(StoreError::Sqlite(_))));
+        assert_eq!(writes.get(), 2);
+        assert!(store.list_accounts().unwrap().is_empty());
+    }
 
     #[test]
     fn stale_sign_in_cannot_restore_servers_or_reset_the_cache_from_another_connection() {

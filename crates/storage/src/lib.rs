@@ -192,20 +192,7 @@ impl Store {
     /// The CLI and UI may finish signing in at the same time. Recheck under SQLite's
     /// write lock, using the same Unicode case folding as the initial form check.
     pub fn insert_account_once(&self, cfg: &AccountConfig) -> Result<Option<AccountId>> {
-        let mut conn = self.conn();
-        let tx = write_tx(&mut conn)?;
-        let wanted = cfg.email.trim().to_lowercase();
-        {
-            let mut stmt = tx.prepare("SELECT email FROM accounts")?;
-            for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
-                if row?.trim().to_lowercase() == wanted {
-                    return Ok(None);
-                }
-            }
-        }
-        let id = Self::insert_account_on(&tx, cfg)?;
-        tx.commit()?;
-        Ok(Some(id))
+        self.insert_account_once_with(cfg, |_| Ok(|| Ok(())))
     }
 
     fn insert_account_on(conn: &Connection, cfg: &AccountConfig) -> Result<AccountId> {
