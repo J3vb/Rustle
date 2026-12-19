@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError};
 
+use futures::future::BoxFuture;
 use rustle_accounts::CredentialSource;
 use rustle_domain::folder_label;
 use rustle_domain::{
@@ -208,7 +209,7 @@ impl SessionPool {
     /// (`rustle_protocol::timeout::IdleTimeout`), and the turn is given back.
     pub(crate) async fn run<T, F>(&self, account: AccountId, op: F) -> Result<T, EngineError>
     where
-        F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
+        F: for<'a> Fn(&'a mut dyn MailSession) -> BoxFuture<'a, Result<T, EngineError>>,
     {
         self.run_with(account, 1, op).await
     }
@@ -217,9 +218,9 @@ impl SessionPool {
     /// another attempt unsafe. The failed connection is discarded as usual.
     pub(crate) async fn run_once<T, F>(&self, account: AccountId, op: F) -> Result<T, EngineError>
     where
-        F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
+        F: for<'a> Fn(&'a mut dyn MailSession) -> BoxFuture<'a, Result<T, EngineError>>,
     {
-        self.run_pooled(account, 1, false, op).await.0
+        self.run_pooled(account, 1, false, move |s, _| op(s)).await.0
     }
 
     /// Like [`Self::run`], with no other connection of this pool open for the account
@@ -233,31 +234,20 @@ impl SessionPool {
     /// is running (a step that gets no answer times out).
     async fn run_alone<T, F>(&self, account: AccountId, op: F) -> Result<T, EngineError>
     where
-        F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
+        F: for<'a> Fn(&'a mut dyn MailSession) -> BoxFuture<'a, Result<T, EngineError>>,
     {
         self.run_with(account, CONNECTIONS_PER_ACCOUNT, op).await
     }
 
     async fn run_with<T, F>(&self, account: AccountId, turns_needed: u32, op: F) -> Result<T, EngineError>
     where
-        F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
+        F: for<'a> Fn(&'a mut dyn MailSession) -> BoxFuture<'a, Result<T, EngineError>>,
     {
-        self.run_noting_login(account, turns_needed, op).await.0
+        self.run_pooled(account, turns_needed, true, move |s, _| op(s)).await.0
     }
 
-    /// Like [`Self::run_with`], and says whether the error came from logging in.
-    async fn run_noting_login<T, F>(
-        &self,
-        account: AccountId,
-        turns_needed: u32,
-        op: F,
-    ) -> (Result<T, EngineError>, bool)
-    where
-        F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
-    {
-        self.run_pooled(account, turns_needed, true, op).await
-    }
-
+    /// Pass the endpoint used to log in to each attempt, including a retry.
+    /// The second return value says whether logging in failed.
     async fn run_pooled<T, F>(
         &self,
         account: AccountId,
@@ -266,7 +256,7 @@ impl SessionPool {
         op: F,
     ) -> (Result<T, EngineError>, bool)
     where
-        F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
+        F: for<'a> Fn(&'a mut dyn MailSession, &'a ServerConfig) -> BoxFuture<'a, Result<T, EngineError>>,
     {
         let turns = self
             .turns
@@ -301,7 +291,7 @@ impl SessionPool {
                 other.logout().await;
             }
         }
-        let error = match op(session.as_mut()).await {
+        let error = match op(session.as_mut(), &server).await {
             Ok(v) => {
                 self.checkin(account, server, session, taken_at, 0).await;
                 return (Ok(v), false);
@@ -348,7 +338,7 @@ impl SessionPool {
         if fresh_server != server {
             return (Err(EngineError::Invalid("Incoming server changed. Sync and try again.".into())), false);
         }
-        let done = match op(fresh.as_mut()).await {
+        let done = match op(fresh.as_mut(), &fresh_server).await {
             Ok(v) => {
                 self.checkin(account, server, fresh, taken_at, 0).await;
                 Ok(v)

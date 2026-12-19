@@ -5,11 +5,52 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rustle_domain::folder_label;
-use rustle_domain::{AccountId, Flags, FolderRole, MessageId, MessageLocation};
+use rustle_domain::{AccountId, Flags, FolderId, FolderRole, MessageId, MessageLocation, ServerConfig};
+use rustle_storage::Store;
 use tracing::{Instrument, debug, info_span, warn};
 
-use super::{SessionPool, UIDS_PER_COMMAND, check_validity};
-use crate::EngineError;
+use super::{SessionPool, UIDS_PER_COMMAND};
+use crate::{EngineError, MailSession};
+
+/// A queued change can outlive a server switch or a rename. Check the original
+/// folder against the actual connection before SELECT and again before each STORE.
+struct FlagTarget<'a> {
+    store: &'a Store,
+    server: &'a ServerConfig,
+    account: AccountId,
+    folder: FolderId,
+    path: &'a str,
+    validity: Option<u32>,
+}
+
+impl<'a> FlagTarget<'a> {
+    fn message(store: &'a Store, server: &'a ServerConfig, loc: &'a MessageLocation) -> Self {
+        Self {
+            store,
+            server,
+            account: loc.account,
+            folder: loc.folder,
+            path: &loc.folder_path,
+            validity: loc.uid_validity,
+        }
+    }
+
+    fn check(&self) -> Result<(), EngineError> {
+        if !self.store.flag_folder_matches(self.server, self.account, self.folder, self.path, self.validity)? {
+            return Err(EngineError::Invalid("The folder changed while waiting. Sync and try again.".into()));
+        }
+        Ok(())
+    }
+
+    async fn open(&self, s: &mut dyn MailSession) -> Result<(), EngineError> {
+        self.check()?;
+        let status = s.open_write(self.path).await?;
+        if status.uid_validity == 0 || self.validity != Some(status.uid_validity) {
+            return Err(EngineError::Invalid("The folder changed on the server. Sync and try again.".into()));
+        }
+        Ok(())
+    }
+}
 
 /// The flag changes on their way, and what wakes those that wait for their turn.
 #[derive(Default)]
@@ -418,12 +459,13 @@ impl SessionPool {
             None => {
                 let sign_ins = on_its_way.sign_ins(loc.account);
                 let (result, login_failed) = self
-                    .run_noting_login(loc.account, 1, |s| {
-                        let loc = loc.clone();
+                    .run_pooled(loc.account, 1, true, |s, server| {
+                        let (store, loc) = (self.store.clone(), loc.clone());
                         let (add, remove) = (add.clone(), remove.clone());
                         Box::pin(async move {
-                            let status = s.open_write(&loc.folder_path).await?;
-                            check_validity(&loc, status.uid_validity)?;
+                            let target = FlagTarget::message(&store, server, &loc);
+                            target.open(s).await?;
+                            target.check()?;
                             s.store_flags(&[loc.uid], &add, &remove).await
                         })
                     })
@@ -643,25 +685,25 @@ impl SessionPool {
             report.accounts.push(account);
         }
         let count = Arc::new(AtomicUsize::new(0));
-        let result = self
-            .run_once(account, |s| {
+        let (result, _) = self
+            .run_pooled(account, 1, false, |s, server| {
                 let folder = folder.clone();
                 let store = self.store.clone();
                 let count = count.clone();
                 Box::pin(async move {
-                    let status = s.open_write(&folder.path).await?;
-                    let current = store.folder(folder.id)?;
-                    if status.uid_validity == 0
-                        || Some(status.uid_validity) != folder.uid_validity
-                        || current.uid_validity != folder.uid_validity
-                        || current.path != folder.path
-                        || current.account_id != account
-                    {
-                        return Err(EngineError::Invalid("Folder changed. Sync again first.".into()));
-                    }
+                    let target = FlagTarget {
+                        store: &store,
+                        server,
+                        account,
+                        folder: folder.id,
+                        path: &folder.path,
+                        validity: folder.uid_validity,
+                    };
+                    target.open(s).await?;
                     let mut older = s.search_uids("UNSEEN").await?;
                     older.retain(|uid| *uid <= limit);
                     for chunk in older.chunks(UIDS_PER_COMMAND) {
+                        target.check()?;
                         s.store_flags(chunk, &["\\Seen"], &[]).await?;
                         count.fetch_add(chunk.len(), SeqCst);
                     }
@@ -734,15 +776,17 @@ impl SessionPool {
                     None => {
                         let sign_ins = on_its_way.sign_ins(loc.account);
                         let (result, login_failed) = self
-                            .run_noting_login(loc.account, 1, |s| {
+                            .run_pooled(loc.account, 1, true, |s, server| {
+                                let store = self.store.clone();
                                 let (loc, uids) = (loc.clone(), uids.clone());
                                 let (add, remove) = (add.clone(), remove.clone());
                                 let sent_uids = sent_uids.clone();
                                 Box::pin(async move {
                                     use std::sync::atomic::Ordering::SeqCst;
-                                    let status = s.open_write(&loc.folder_path).await?;
-                                    check_validity(&loc, status.uid_validity)?;
+                                    let target = FlagTarget::message(&store, server, &loc);
+                                    target.open(s).await?;
                                     for chunk in uids[sent_uids.load(SeqCst)..].chunks(UIDS_PER_COMMAND) {
+                                        target.check()?;
                                         s.store_flags(chunk, &add, &remove).await?;
                                         sent_uids.fetch_add(chunk.len(), SeqCst);
                                     }

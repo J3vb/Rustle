@@ -2,7 +2,7 @@
 //! a change made here shortly before wins over it.
 
 use rusqlite::params;
-use rustle_domain::{Flags, FolderId, MessageId};
+use rustle_domain::{AccountId, Flags, FolderId, MessageId, ServerConfig};
 
 use crate::{Result, Store, write_tx};
 
@@ -19,6 +19,29 @@ const SYNC_FLAGS: &str = "UPDATE messages SET flags = CASE
     AND ((flags & ~1) != (?3 & ~1) OR id NOT IN (SELECT message_id FROM pending_wakes))";
 
 impl Store {
+    /// Check the mailbox and the connection's endpoint together. A server change
+    /// removes the old folder id even when the new server uses identical UIDs.
+    pub fn flag_folder_matches(
+        &self,
+        server: &ServerConfig,
+        account: AccountId,
+        folder: FolderId,
+        path: &str,
+        validity: Option<u32>,
+    ) -> Result<bool> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM folders f JOIN accounts a ON a.id = f.account_id
+             WHERE f.id = ?1 AND a.id = ?2 AND f.path = ?3 AND f.selectable = 1
+               AND f.uid_validity = ?4 AND f.uid_validity > 0
+               AND a.imap_host = ?5 COLLATE NOCASE AND a.imap_port = ?6 AND a.imap_security = ?7
+               AND NOT EXISTS (SELECT 1 FROM pending_folder_renames WHERE folder_id = f.id))",
+        )?;
+        let security = server.security.as_str();
+        let args = params![folder.0, account.0, path, validity, server.host, server.port, security];
+        Ok(stmt.query_row(args, |r| r.get(0))?)
+    }
+
     /// Upper bound for the mail deliberately left on the server by the first
     /// sync. Never include a delivery made after the last known UID.
     pub fn older_uid_limit(&self, folder: FolderId) -> Result<Option<u32>> {

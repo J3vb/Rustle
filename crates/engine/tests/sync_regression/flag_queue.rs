@@ -406,3 +406,102 @@ async fn explicit_mark_read_supersedes_a_pending_wake() {
     assert!(s.server.flags("INBOX", uid).unwrap().seen);
     assert!(!s.store.has_pending_wake(id).unwrap());
 }
+
+/// The first change is opening the folder. Both other changes already know
+/// their UIDs, but will get a connection only after the account has moved.
+#[tokio::test(start_paused = true)]
+async fn pending_flags_do_not_follow_identical_uids_to_a_new_server() {
+    let mut s = setup();
+    let uid = s.server.deliver("INBOX", "Original", "a@example.com", 100);
+    s.sync().await;
+    let old = s.inbox();
+    let id = s.first_inbox_message().id;
+    let pool = s.pool();
+    s.server.slow_open(Some(Duration::from_secs(10)));
+    let first = pool.set_flags(id, rustle_engine::FlagChange { answered: Some(true), ..Default::default() });
+    let click = pool.set_flags(id, rustle_engine::FlagChange { flagged: Some(true), ..Default::default() });
+    let ids = [id];
+    let bulk = pool.set_flags_many(&ids, read());
+    tokio::pin!(first, click, bulk);
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut click).is_pending());
+    assert!(futures::poll!(&mut bulk).is_pending());
+    assert_eq!(pool.flag_changes_on_their_way(id), 3);
+
+    let mut config = s.account.config.clone();
+    config.imap.host = "other.example.org".into();
+    s.store.set_servers(s.account.id, &config.imap, &config.smtp).unwrap();
+    pool.forget(s.account.id).await;
+    s.account = s.store.get_account(s.account.id).unwrap();
+    s.server.slow_open(None);
+    s.server.remove_folder("INBOX");
+    s.server.add_folder("INBOX", Some(FolderRole::Inbox));
+    assert_eq!(s.server.deliver("INBOX", "Unrelated", "b@example.com", 200), uid);
+    s.sync().await;
+    assert_eq!(s.inbox().uid_validity, old.uid_validity);
+    assert_ne!(s.inbox().id, old.id);
+
+    assert!(first.await.is_err());
+    assert!(click.await.is_err());
+    let report = bulk.await;
+    assert!(report.error.is_some());
+    assert_eq!(report.changed, 0);
+    assert_eq!(pool.flag_changes_on_their_way(id), 0);
+    let new = s.first_inbox_message();
+    assert_eq!(s.server.flags("INBOX", uid), Some(Flags::default()));
+    assert_eq!(new.flags, Flags::default());
+    assert_eq!(pool.set_flags_many(&[new.id], read()).await.changed, 1);
+    assert!(s.server.flags("INBOX", uid).unwrap().seen);
+}
+
+/// A lost connection makes the pool retry. The old name can already
+/// identify another mailbox by the time the replacement connects.
+#[tokio::test(start_paused = true)]
+async fn a_retry_after_rename_leaves_the_old_path_alone() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    let uid = s.server.deliver("Work", "Original", "a@example.com", 100);
+    s.sync().await;
+    let id = s.store.list_messages(folder_id(&s, "Work"), 1, 0).unwrap()[0].id;
+    let pool = s.pool();
+    pool.fetch_body(id).await.unwrap();
+    let before = s.server.connect_count();
+    s.server.slow_open(Some(Duration::from_secs(10)));
+    s.server.lose_connection_on("Work", 1);
+    let change = pool.set_flags(id, read());
+    tokio::pin!(change);
+    assert!(futures::poll!(&mut change).is_pending());
+
+    s.store.rename_folder(s.account.id, "Work", "Renamed", "/").unwrap();
+    s.server.add_folder("Renamed", None);
+    assert_eq!(s.server.deliver("Renamed", "Original", "a@example.com", 100), uid);
+    s.server.slow_open(None);
+    assert!(change.await.is_err());
+    assert_eq!(s.server.connect_count(), before + 1);
+    assert!(!s.server.flags("Work", uid).unwrap().seen);
+    assert!(!s.store.message_flags(id).unwrap().seen);
+    assert!(pool.set_flags(id, read()).await.unwrap().seen);
+    assert!(s.server.flags("Renamed", uid).unwrap().seen);
+}
+
+#[tokio::test]
+async fn an_interrupted_rename_blocks_only_its_own_part_of_a_bulk_change() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    let work_uid = s.server.deliver("Work", "Original", "a@example.com", 100);
+    let inbox_uid = s.server.deliver("INBOX", "Other", "b@example.com", 200);
+    s.sync().await;
+    let work = s.store.folder(folder_id(&s, "Work")).unwrap();
+    let id = s.store.list_messages(work.id, 1, 0).unwrap()[0].id;
+    let pool = s.pool();
+    s.store.begin_folder_rename(&work, "temporary").unwrap();
+    let report = pool.set_flags_many(&[id, s.first_inbox_message().id], read()).await;
+    assert!(report.error.is_some());
+    assert_eq!(report.changed, 1);
+    assert!(!s.store.message_flags(id).unwrap().seen);
+    assert!(!s.server.flags("Work", work_uid).unwrap().seen);
+    assert!(s.server.flags("INBOX", inbox_uid).unwrap().seen);
+    s.store.finish_folder_rename(work.id, "temporary", false).unwrap();
+    assert!(pool.set_flags(id, read()).await.unwrap().seen);
+    assert!(s.server.flags("Work", work_uid).unwrap().seen);
+}
