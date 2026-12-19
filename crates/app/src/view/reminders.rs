@@ -82,7 +82,8 @@ impl MailView {
             return;
         }
         let instant = self.reminder_instant(cx);
-        let now = self.calendar.read(cx).state.zone().show(instant);
+        let zone = self.calendar.read(cx).state.zone();
+        let now = zone.show(instant);
         let displayed = !self.reminders.showing.is_empty();
         let fresh = self.reminders.tick_at(now, Some(instant));
         if !fresh.is_empty() {
@@ -90,7 +91,7 @@ impl MailView {
         }
         let private = !fresh.is_empty() && self.hide_notice_details();
         for r in &fresh {
-            cx.show_system_notification(r.notice(now, private));
+            cx.show_system_notification(r.notice(&zone, instant, private));
         }
         // Redraw when the last line goes away, or "in 15 minutes" becomes "in 14 minutes".
         if displayed || !self.reminders.showing.is_empty() {
@@ -197,7 +198,8 @@ impl MailView {
         if !self.settings.calendar_reminders || self.reminders.showing.is_empty() {
             return None;
         }
-        let now = self.reminder_time(cx);
+        let instant = self.reminder_instant(cx);
+        let zone = self.calendar.read(cx).state.zone();
         let link = |name: String, label: String| {
             div()
                 .id(gpui::SharedString::from(name.clone()))
@@ -224,7 +226,7 @@ impl MailView {
         for (ix, r) in showing.iter().rev().take(MAX_LINES).enumerate() {
             let event = r.event.clone();
             let (open, snooze, dismiss) = (event.clone(), event.clone(), event);
-            let mut text = r.when_text(now);
+            let mut text = r.when_text(&zone, instant);
             if !r.location.trim().is_empty() {
                 text = format!("{text} · {}", r.location.trim());
             }

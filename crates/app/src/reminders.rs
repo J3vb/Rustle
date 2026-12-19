@@ -91,7 +91,8 @@ impl Reminder {
     }
 
     /// Like "09:30 – 09:45 · in 15 minutes" or "All day tomorrow".
-    pub fn when_text(&self, now: NaiveDateTime) -> String {
+    pub fn when_text(&self, zone: &DisplayZone, instant: DateTime<Utc>) -> String {
+        let now = zone.show(instant);
         let today = now.date();
         if self.all_day {
             return format!("All day {}", day_name(self.start.date(), today));
@@ -101,7 +102,12 @@ impl Reminder {
         } else {
             self.start.format("%H:%M").to_string()
         };
-        let seconds = (self.start - now).num_seconds();
+        // Local times can repeat or skip an hour. Only floating events follow the wall clock.
+        let remaining = match self.utc_bounds {
+            Some((start, _)) => start - instant,
+            None => self.start - now,
+        };
+        let seconds = remaining.num_seconds();
         let how_far = if self.start.date() != today {
             let name = day_name(self.start.date(), today);
             if seconds > 0 { name } else { format!("started {name}") }
@@ -125,8 +131,8 @@ impl Reminder {
 
     /// The system's notice (on Windows a toast) with Snooze and Dismiss buttons.
     /// With `private`, the event's title and place stay out: only the time is shown.
-    pub fn notice(&self, now: NaiveDateTime, private: bool) -> SystemNotification {
-        let mut body = self.when_text(now);
+    pub fn notice(&self, zone: &DisplayZone, instant: DateTime<Utc>, private: bool) -> SystemNotification {
+        let mut body = self.when_text(zone, instant);
         if !private && !self.location.trim().is_empty() {
             body.push('\n');
             body.push_str(self.location.trim());
@@ -419,6 +425,10 @@ pub(crate) mod tests {
         NaiveDate::from_ymd_opt(2026, 12, day).unwrap().and_hms_opt(h, m, 0).unwrap()
     }
 
+    fn utc_at(day: u32, h: u32, m: u32) -> DateTime<Utc> {
+        BRUSSELS.to_utc(at(day, h, m)).unwrap()
+    }
+
     pub(crate) const ALARM_15: &str = "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\n";
     pub(crate) const ALARM_DAY: &str = "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-P1D\r\nEND:VALARM\r\n";
 
@@ -466,7 +476,7 @@ pub(crate) mod tests {
         assert!(r.tick(at(14, 9, 44)).is_empty(), "a minute too early");
         let fresh = r.tick(at(14, 9, 45));
         assert_eq!(titles(&fresh), vec!["Dentist"]);
-        assert_eq!(fresh[0].when_text(at(14, 9, 45)), "10:00 – 10:30 · in 15 minutes");
+        assert_eq!(fresh[0].when_text(&BRUSSELS, utc_at(14, 9, 45)), "10:00 – 10:30 · in 15 minutes");
         assert_eq!(titles(&r.showing), vec!["Dentist"]);
         assert!(r.tick(at(14, 9, 46)).is_empty(), "not announced twice");
         assert_eq!(r.showing.len(), 1);
@@ -499,7 +509,7 @@ pub(crate) mod tests {
         let mut r = Reminders::default();
         r.plan(find(&store, &BRUSSELS, at(14, 10, 5)));
         let fresh = r.tick(at(14, 10, 5));
-        assert_eq!(fresh[0].when_text(at(14, 10, 5)), "10:00 – 10:30 · started 5 minutes ago");
+        assert_eq!(fresh[0].when_text(&BRUSSELS, utc_at(14, 10, 5)), "10:00 – 10:30 · started 5 minutes ago");
         // When it is over the line leaves by itself.
         r.plan(find(&store, &BRUSSELS, at(14, 10, 31)));
         assert!(r.showing.is_empty());
@@ -535,7 +545,7 @@ pub(crate) mod tests {
         let mut r = Reminders::default();
         r.plan(find(&store, &BRUSSELS, at(15, 8, 0)));
         let first = r.tick(at(15, 8, 0));
-        assert_eq!(first[0].when_text(at(15, 8, 0)), "08:00 – 18:00 · tomorrow");
+        assert_eq!(first[0].when_text(&BRUSSELS, utc_at(15, 8, 0)), "08:00 – 18:00 · tomorrow");
         // Left on screen until the second one: it takes the place of the first, with a new notice.
         r.plan(find(&store, &BRUSSELS, at(16, 7, 45)));
         let second = r.tick(at(16, 7, 45));
@@ -582,6 +592,32 @@ pub(crate) mod tests {
         reminders.plan(find(&store, &BRUSSELS, now));
         assert!(reminders.tick_at(now, Some(first)).is_empty());
         assert_eq!(titles(&reminders.tick_at(now, Some(second))), vec!["Late"]);
+    }
+
+    #[test]
+    fn the_countdown_uses_elapsed_time_across_the_repeated_autumn_hour() {
+        use chrono::TimeZone;
+        let (store, ..) = crate::calendar_state::tests::store_with_events();
+        let alarm = ALARM_15.replace("-PT15M", "-PT30M");
+        add_event(&store, "late", "Late", "20261025T011500Z", "20261025T021500Z", &alarm);
+
+        // Brussels turns the clock back from 03:00 to 02:00 between the alarm and the start.
+        let first = Utc.with_ymd_and_hms(2026, 10, 25, 0, 45, 0).unwrap();
+        let second = first + Duration::hours(1);
+        let now = BRUSSELS.show(first);
+        assert_eq!(BRUSSELS.show(second), now);
+        let mut reminders = Reminders::default();
+        reminders.plan(find(&store, &BRUSSELS, now));
+        let fresh = reminders.tick_at(now, Some(first));
+        assert_eq!(titles(&fresh), vec!["Late"]);
+        let notice = fresh[0].notice(&BRUSSELS, first, false);
+        assert_eq!(notice.body.as_ref(), "02:15 – 03:15 · in 30 minutes");
+        let line = &reminders.showing[0];
+        assert_eq!(line.when_text(&BRUSSELS, first), "02:15 – 03:15 · in 30 minutes");
+        let start = first + Duration::minutes(30);
+        assert_eq!(line.when_text(&BRUSSELS, start), "02:15 – 03:15 · now");
+        assert_eq!(line.when_text(&BRUSSELS, second), "02:15 – 03:15 · started 30 minutes ago");
+        assert!(reminders.tick_at(now, Some(second)).is_empty(), "no second notice");
     }
 
     #[test]
@@ -688,8 +724,8 @@ pub(crate) mod tests {
             utc_bounds: None,
             second_pass: false,
         };
-        let now = at(14, 9, 0);
-        let timed = |start: NaiveDateTime| r(start, start + Duration::minutes(30), false).when_text(now);
+        let now = utc_at(14, 9, 0);
+        let timed = |start: NaiveDateTime| r(start, start + Duration::minutes(30), false).when_text(&BRUSSELS, now);
         assert_eq!(timed(at(14, 9, 0)), "09:00 – 09:30 · now");
         assert_eq!(timed(at(14, 9, 1)), "09:01 – 09:31 · in 1 minute");
         assert_eq!(timed(at(14, 10, 0)), "10:00 – 10:30 · in 1 hour");
@@ -697,14 +733,14 @@ pub(crate) mod tests {
         assert_eq!(timed(at(14, 7, 30)), "07:30 – 08:00 · already started");
         assert_eq!(timed(at(15, 9, 0)), "09:00 – 09:30 · tomorrow");
         assert_eq!(timed(at(18, 9, 0)), "09:00 – 09:30 · Fri 18 Dec");
-        assert_eq!(r(at(13, 22, 0), at(14, 10, 0), false).when_text(now), "22:00 · started yesterday");
-        assert_eq!(r(at(15, 0, 0), at(16, 0, 0), true).when_text(now), "All day tomorrow");
-        assert_eq!(r(at(14, 0, 0), at(15, 0, 0), true).when_text(now), "All day today");
+        assert_eq!(r(at(13, 22, 0), at(14, 10, 0), false).when_text(&BRUSSELS, now), "22:00 · started yesterday");
+        assert_eq!(r(at(15, 0, 0), at(16, 0, 0), true).when_text(&BRUSSELS, now), "All day tomorrow");
+        assert_eq!(r(at(14, 0, 0), at(15, 0, 0), true).when_text(&BRUSSELS, now), "All day today");
 
-        let private = r(at(14, 9, 15), at(14, 9, 45), false).notice(now, true);
+        let private = r(at(14, 9, 15), at(14, 9, 45), false).notice(&BRUSSELS, now, true);
         assert_eq!(private.title.as_ref(), "Calendar reminder");
         assert_eq!(private.body.as_ref(), "09:15 – 09:45 · in 15 minutes", "no place");
-        let notice = r(at(14, 9, 15), at(14, 9, 45), false).notice(now, false);
+        let notice = r(at(14, 9, 15), at(14, 9, 45), false).notice(&BRUSSELS, now, false);
         assert_eq!(notice.title.as_ref(), "(no title)");
         assert_eq!(notice.body.as_ref(), "09:15 – 09:45 · in 15 minutes\nRoom 2");
         let buttons: Vec<&str> = notice.actions.iter().map(|a| a.label.as_ref()).collect();
