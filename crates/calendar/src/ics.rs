@@ -47,9 +47,16 @@ impl EventTime {
                         local.checked_add_signed(Duration::hours(1)).and_then(|t| z.from_local_datetime(&t).earliest())
                     });
                     if let Some(start) = start {
-                        return start.with_timezone(&Utc).checked_add_signed(d).map(|end| EventTime::Zoned {
-                            local: end.with_timezone(&z).naive_local(),
-                            tzid: tzid.clone(),
+                        return start.with_timezone(&Utc).checked_add_signed(d).map(|end| {
+                            let in_zone = end.with_timezone(&z);
+                            let end_local = in_zone.naive_local();
+                            // If `end_local` falls in the second pass of a repeated DST hour,
+                            // `.earliest()` would snap it back an hour; keep the exact UTC instant.
+                            if z.from_local_datetime(&end_local).earliest() == Some(in_zone) {
+                                EventTime::Zoned { local: end_local, tzid: tzid.clone() }
+                            } else {
+                                EventTime::Utc(end)
+                            }
                         });
                     }
                 }
@@ -127,6 +134,8 @@ pub struct VEvent {
     pub description: String,
     pub start: Option<EventTime>,
     pub end: Option<EventTime>,
+    /// Explicit `DURATION` when `DTEND` was not given, preserved so DST folds keep exact elapsed length.
+    pub duration: Option<Duration>,
     /// RRULE value, like `FREQ=WEEKLY;BYDAY=MO`.
     pub rrule: Option<String>,
     pub exdates: Vec<EventTime>,
@@ -175,6 +184,7 @@ pub fn parse(text: &str) -> Vec<VEvent> {
                     if ev.end.is_none()
                         && let (Some(start), Some(d)) = (&ev.start, duration)
                     {
+                        ev.duration = Some(d);
                         ev.end = start.plus(d);
                     }
                     if ev.start.is_some() {

@@ -26,6 +26,13 @@ impl DisplayZone {
         }
     }
 
+    fn to_utc_latest(self, t: NaiveDateTime) -> Option<DateTime<Utc>> {
+        match self {
+            DisplayZone::Local => chrono::Local.from_local_datetime(&t).latest().map(|d| d.with_timezone(&Utc)),
+            DisplayZone::Zone(z) => z.from_local_datetime(&t).latest().map(|d| d.with_timezone(&Utc)),
+        }
+    }
+
     fn show(&self, t: DateTime<Utc>) -> NaiveDateTime {
         match self {
             DisplayZone::Local => t.with_timezone(&chrono::Local).naive_local(),
@@ -146,33 +153,48 @@ fn frame_of(t: &EventTime) -> Frame {
     }
 }
 
-/// An event time as a point in the given frame. Clock frames use UTC as a stand-in.
-fn in_frame(t: &EventTime, frame: Frame) -> DateTime<RTz> {
-    let (zone, naive_in_zone) = match frame {
-        Frame::Clock => (chrono_tz::UTC, t.naive()),
-        Frame::Real(z) => {
-            let local = match t {
-                EventTime::Utc(u) => u.with_timezone(&z).naive_local(),
-                EventTime::Zoned { local, tzid } => match known_zone(tzid) {
-                    Some(own) if own != z => own
-                        .from_local_datetime(local)
-                        .earliest()
-                        .map(|d| d.with_timezone(&z).naive_local())
-                        .unwrap_or(*local),
-                    _ => *local,
-                },
-                other => other.naive(),
-            };
-            (z, local)
-        }
-    };
+fn resolve_local_in_zone(local: NaiveDateTime, zone: chrono_tz::Tz) -> DateTime<RTz> {
     let rz = RTz::Tz(zone);
-    rz.from_local_datetime(&naive_in_zone)
+    rz.from_local_datetime(&local)
         .earliest()
-        .or_else(|| {
-            naive_in_zone.checked_add_signed(Duration::hours(1)).and_then(|t| rz.from_local_datetime(&t).earliest())
-        })
-        .unwrap_or_else(|| rz.from_utc_datetime(&naive_in_zone))
+        .or_else(|| local.checked_add_signed(Duration::hours(1)).and_then(|t| rz.from_local_datetime(&t).earliest()))
+        .unwrap_or_else(|| rz.from_utc_datetime(&local))
+}
+
+/// An event time as a point in the given frame. Clock frames use UTC as a stand-in.
+/// Preserves exact UTC instants (including the second pass of a repeated DST hour).
+fn in_frame(t: &EventTime, frame: Frame) -> DateTime<RTz> {
+    match frame {
+        Frame::Clock => resolve_local_in_zone(t.naive(), chrono_tz::UTC),
+        Frame::Real(z) => match t {
+            EventTime::Utc(u) => u.with_timezone(&RTz::Tz(z)),
+            EventTime::Zoned { local, tzid } => match known_zone(tzid) {
+                Some(own) if own != z => {
+                    let resolved = own.from_local_datetime(local).earliest().or_else(|| {
+                        local
+                            .checked_add_signed(Duration::hours(1))
+                            .and_then(|t| own.from_local_datetime(&t).earliest())
+                    });
+                    match resolved {
+                        Some(d) => d.with_timezone(&RTz::Tz(z)),
+                        None => resolve_local_in_zone(*local, z),
+                    }
+                }
+                _ => resolve_local_in_zone(*local, z),
+            },
+            other => resolve_local_in_zone(other.naive(), z),
+        },
+    }
+}
+
+fn event_length(ev: &VEvent, start: &EventTime, start_f: DateTime<RTz>, end: &EventTime, frame: Frame) -> Duration {
+    if let Some(d) = ev.duration
+        && !start.is_date()
+        && d.num_seconds() % 86_400 != 0
+    {
+        return d.max(Duration::zero());
+    }
+    in_frame(end, frame).signed_duration_since(start_f).max(Duration::zero())
 }
 
 fn to_display(t: DateTime<RTz>, frame: Frame, zone: &DisplayZone) -> NaiveDateTime {
@@ -192,51 +214,139 @@ fn window_in_frame(t: NaiveDateTime, frame: Frame) -> DateTime<RTz> {
     rz.from_utc_datetime(&t)
 }
 
-/// Every occurrence that overlaps `[from, to)` in the display zone, sorted by start.
-pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &DisplayZone) -> Vec<Occurrence> {
-    let master_info: HashMap<&str, (Frame, bool)> = events
-        .iter()
-        .filter(|ev| ev.recurrence_id.is_none())
-        .filter_map(|ev| ev.start.as_ref().map(|s| (ev.uid.as_str(), (frame_of(s), s.is_date()))))
-        .collect();
-    // Changed instances of repeating events, by UTC instant (for zoned/UTC series)
-    // or local wall-clock time (for floating/all-day series), plus THISANDFUTURE cutoffs.
-    let mut overridden_utc: HashMap<&str, HashSet<DateTime<Utc>>> = HashMap::new();
-    let mut overridden_clock: HashMap<&str, HashSet<NaiveDateTime>> = HashMap::new();
-    let mut cutoff_utc: HashMap<&str, DateTime<Utc>> = HashMap::new();
-    let mut cutoff_clock: HashMap<&str, NaiveDateTime> = HashMap::new();
-    for ev in events {
-        if let Some(rid) = &ev.recurrence_id {
+/// A `RECURRENCE-ID;RANGE=THISANDFUTURE` rule affecting all master instances after `cutoff`.
+struct FutureRule<'a> {
+    ev: &'a VEvent,
+    /// Wall-clock shift (`override_start.naive_local() - rid.naive_local()`) in the master frame.
+    local_shift: Duration,
+    /// Instant shift (`override_start - rid`), used when local wall-clock stayed the same (e.g. DST fold shift).
+    utc_shift: Duration,
+    /// Override duration for shifted instances, if the override has a start/end.
+    length: Option<Duration>,
+    all_day: Option<bool>,
+}
+
+impl FutureRule<'_> {
+    fn from_override<'a>(ev: &'a VEvent, rid_f: DateTime<RTz>, master_frame: Frame) -> FutureRule<'a> {
+        let Some(start) = ev.start.as_ref() else {
+            return FutureRule {
+                ev,
+                local_shift: Duration::zero(),
+                utc_shift: Duration::zero(),
+                length: None,
+                all_day: None,
+            };
+        };
+        let start_f = in_frame(start, master_frame);
+        let local_shift = start_f.naive_local().signed_duration_since(rid_f.naive_local());
+        let utc_shift = start_f.signed_duration_since(rid_f);
+        let length = ev.end_or_default().map(|end| {
+            let own_frame = frame_of(start);
+            let own_start = in_frame(start, own_frame);
+            event_length(ev, start, own_start, &end, own_frame)
+        });
+        FutureRule { ev, local_shift, utc_shift, length, all_day: Some(start.is_date()) }
+    }
+
+    fn shift_start(&self, s: DateTime<RTz>, frame: Frame) -> Option<DateTime<RTz>> {
+        if self.local_shift == Duration::zero() {
+            return s.checked_add_signed(self.utc_shift);
+        }
+        let shifted_local = s.naive_local().checked_add_signed(self.local_shift)?;
+        Some(match frame {
+            Frame::Clock => resolve_local_in_zone(shifted_local, chrono_tz::UTC),
+            Frame::Real(z) => resolve_local_in_zone(shifted_local, z),
+        })
+    }
+
+    fn max_shift_abs(&self) -> Duration {
+        let a = if self.local_shift < Duration::zero() { -self.local_shift } else { self.local_shift };
+        let b = if self.utc_shift < Duration::zero() { -self.utc_shift } else { self.utc_shift };
+        a.max(b).min(Duration::days(31))
+    }
+}
+
+struct Overrides<'a> {
+    utc: HashMap<&'a str, HashSet<DateTime<Utc>>>,
+    clock: HashMap<&'a str, HashSet<NaiveDateTime>>,
+    future_utc: HashMap<&'a str, Vec<(DateTime<Utc>, FutureRule<'a>)>>,
+    future_clock: HashMap<&'a str, Vec<(NaiveDateTime, FutureRule<'a>)>>,
+}
+
+impl<'a> Overrides<'a> {
+    fn collect(events: &'a [VEvent]) -> Self {
+        let master_info: HashMap<&str, (Frame, bool)> = events
+            .iter()
+            .filter(|ev| ev.recurrence_id.is_none())
+            .filter_map(|ev| ev.start.as_ref().map(|s| (ev.uid.as_str(), (frame_of(s), s.is_date()))))
+            .collect();
+        let mut out = Self {
+            utc: HashMap::new(),
+            clock: HashMap::new(),
+            future_utc: HashMap::new(),
+            future_clock: HashMap::new(),
+        };
+        for ev in events {
+            let Some(rid) = &ev.recurrence_id else { continue };
             let uid = ev.uid.as_str();
-            let master = master_info.get(uid).copied();
-            match master {
+            match master_info.get(uid).copied() {
                 Some((Frame::Clock, master_all_day)) => {
                     let clock = if master_all_day { rid.naive().date().and_time(NaiveTime::MIN) } else { rid.naive() };
-                    overridden_clock.entry(uid).or_default().insert(clock);
+                    out.clock.entry(uid).or_default().insert(clock);
                     if ev.recurrence_this_and_future {
-                        cutoff_clock.entry(uid).and_modify(|c| *c = (*c).min(clock)).or_insert(clock);
+                        let rid_f = resolve_local_in_zone(clock, chrono_tz::UTC);
+                        out.future_clock
+                            .entry(uid)
+                            .or_default()
+                            .push((clock, FutureRule::from_override(ev, rid_f, Frame::Clock)));
                     }
                 }
                 Some((f @ Frame::Real(_), _)) => {
-                    let instant = in_frame(rid, f).with_timezone(&Utc);
-                    overridden_utc.entry(uid).or_default().insert(instant);
+                    let rid_f = in_frame(rid, f);
+                    let instant = rid_f.with_timezone(&Utc);
+                    out.utc.entry(uid).or_default().insert(instant);
                     if ev.recurrence_this_and_future {
-                        cutoff_utc.entry(uid).and_modify(|c| *c = (*c).min(instant)).or_insert(instant);
+                        out.future_utc.entry(uid).or_default().push((instant, FutureRule::from_override(ev, rid_f, f)));
                     }
                 }
                 None => match (frame_of(rid), ev.start.as_ref().map(frame_of)) {
                     (f @ Frame::Real(_), _) | (Frame::Clock, Some(f @ Frame::Real(_))) => {
-                        let instant = in_frame(rid, f).with_timezone(&Utc);
-                        overridden_utc.entry(uid).or_default().insert(instant);
+                        out.utc.entry(uid).or_default().insert(in_frame(rid, f).with_timezone(&Utc));
                     }
                     _ => {
-                        overridden_clock.entry(uid).or_default().insert(rid.naive());
+                        out.clock.entry(uid).or_default().insert(rid.naive());
                     }
                 },
             }
         }
+        for list in out.future_utc.values_mut() {
+            list.sort_by_key(|(k, _)| *k);
+        }
+        for list in out.future_clock.values_mut() {
+            list.sort_by_key(|(k, _)| *k);
+        }
+        out
     }
 
+    fn shift_slack(&self, uid: &str, frame: Frame) -> Duration {
+        match frame {
+            Frame::Real(_) => self
+                .future_utc
+                .get(uid)
+                .and_then(|l| l.iter().map(|(_, r)| r.max_shift_abs()).max())
+                .unwrap_or_else(Duration::zero),
+            Frame::Clock => self
+                .future_clock
+                .get(uid)
+                .and_then(|l| l.iter().map(|(_, r)| r.max_shift_abs()).max())
+                .unwrap_or_else(Duration::zero),
+        }
+    }
+}
+
+/// Every occurrence that overlaps `[from, to)` in the display zone, sorted by start.
+pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &DisplayZone) -> Vec<Occurrence> {
+    let overrides = Overrides::collect(events);
     let mut out = Vec::new();
     for ev in events {
         if ev.cancelled {
@@ -245,14 +355,18 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
         let (Some(start), Some(end)) = (ev.start.clone(), ev.end_or_default()) else { continue };
         let frame = frame_of(&start);
         let start_f = in_frame(&start, frame);
-        let length = in_frame(&end, frame).signed_duration_since(start_f).max(Duration::zero());
+        let length = event_length(ev, &start, start_f, &end, frame);
         let all_day = start.is_date();
+        let shift_slack =
+            if ev.recurrence_id.is_none() { overrides.shift_slack(ev.uid.as_str(), frame) } else { Duration::zero() };
 
         let starts: Vec<DateTime<RTz>> = match (&ev.rrule, &ev.recurrence_id) {
-            (Some(rule), None) => repeat(ev, rule, start_f, length, frame, from, to).unwrap_or_else(|e| {
-                debug!(uid = %ev.uid, error = %e, "repeat rule not understood; showing the first time only");
-                vec![start_f]
-            }),
+            (Some(rule), None) => {
+                repeat(ev, rule, start_f, length, shift_slack, frame, (from, to)).unwrap_or_else(|e| {
+                    debug!(uid = %ev.uid, error = %e, "repeat rule not understood; showing the first time only");
+                    vec![start_f]
+                })
+            }
             _ => {
                 let exdates: HashSet<DateTime<RTz>> = ev.exdates.iter().map(|d| in_frame(d, frame)).collect();
                 let mut v = Vec::with_capacity(1 + ev.rdates.len());
@@ -268,38 +382,68 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
                 v
             }
         };
-        let skip_utc = if ev.recurrence_id.is_none() { overridden_utc.get(ev.uid.as_str()) } else { None };
-        let skip_clock = if ev.recurrence_id.is_none() { overridden_clock.get(ev.uid.as_str()) } else { None };
-        let cut_utc = if ev.recurrence_id.is_none() { cutoff_utc.get(ev.uid.as_str()).copied() } else { None };
-        let cut_clock = if ev.recurrence_id.is_none() { cutoff_clock.get(ev.uid.as_str()).copied() } else { None };
+        let skip_utc = if ev.recurrence_id.is_none() { overrides.utc.get(ev.uid.as_str()) } else { None };
+        let skip_clock = if ev.recurrence_id.is_none() { overrides.clock.get(ev.uid.as_str()) } else { None };
+        let fut_utc = if ev.recurrence_id.is_none() { overrides.future_utc.get(ev.uid.as_str()) } else { None };
+        let fut_clock = if ev.recurrence_id.is_none() { overrides.future_clock.get(ev.uid.as_str()) } else { None };
         for s in starts {
-            let overridden = match frame {
+            let exact_override = match frame {
+                Frame::Real(_) => skip_utc.is_some_and(|set| set.contains(&s.with_timezone(&Utc))),
+                Frame::Clock => skip_clock.is_some_and(|set| set.contains(&s.naive_local())),
+            };
+            if exact_override {
+                continue;
+            }
+            // RFC 5545 §3.8.4.4: apply the latest THISANDFUTURE override strictly before this
+            // master instance (the override's own target instant is handled by the override VEvent).
+            let active_future = match frame {
                 Frame::Real(_) => {
                     let u = s.with_timezone(&Utc);
-                    skip_utc.is_some_and(|set| set.contains(&u)) || cut_utc.is_some_and(|cut| u >= cut)
+                    fut_utc.and_then(|list| list.iter().rev().find(|(cut, _)| *cut < u).map(|(_, r)| r))
                 }
                 Frame::Clock => {
                     let l = s.naive_local();
-                    skip_clock.is_some_and(|set| set.contains(&l)) || cut_clock.is_some_and(|cut| l >= cut)
+                    fut_clock.and_then(|list| list.iter().rev().find(|(cut, _)| *cut < l).map(|(_, r)| r))
                 }
             };
-            if overridden {
-                continue;
-            }
-            let shown_start = to_display(s, frame, zone);
-            let Some(end_f) = s.checked_add_signed(length) else { continue };
+            let (eff_s, eff_len, eff_all_day, eff_ev) = if let Some(rule) = active_future {
+                if rule.ev.cancelled {
+                    continue;
+                }
+                let Some(shifted) = rule.shift_start(s, frame) else { continue };
+                let shifted_overridden = match frame {
+                    Frame::Real(_) => skip_utc.is_some_and(|set| set.contains(&shifted.with_timezone(&Utc))),
+                    Frame::Clock => skip_clock.is_some_and(|set| set.contains(&shifted.naive_local())),
+                };
+                if shifted_overridden {
+                    continue;
+                }
+                (shifted, rule.length.unwrap_or(length), rule.all_day.unwrap_or(all_day), rule.ev)
+            } else {
+                (s, length, all_day, ev)
+            };
+            let shown_start = to_display(eff_s, frame, zone);
+            let Some(end_f) = eff_s.checked_add_signed(eff_len) else { continue };
             let shown_end = to_display(end_f, frame, zone);
-            let overlaps = if shown_end > shown_start {
-                shown_start < to && shown_end > from
+            let overlaps = if end_f > eff_s {
+                match frame {
+                    Frame::Real(_) => match (zone.to_utc(from), zone.to_utc_latest(to)) {
+                        (Some(from_u), Some(to_u)) => {
+                            eff_s.with_timezone(&Utc) < to_u && end_f.with_timezone(&Utc) > from_u
+                        }
+                        _ => shown_start < to && shown_end.max(shown_start) > from,
+                    },
+                    Frame::Clock => shown_start < to && shown_end > from,
+                }
             } else {
                 shown_start >= from && shown_start < to
             };
             if overlaps {
-                let mut reminders: Vec<NaiveDateTime> = ev
+                let mut reminders: Vec<NaiveDateTime> = eff_ev
                     .alarms
                     .iter()
                     .filter_map(|a| match a {
-                        Alarm::FromStart(d) => s.checked_add_signed(*d).map(|t| to_display(t, frame, zone)),
+                        Alarm::FromStart(d) => eff_s.checked_add_signed(*d).map(|t| to_display(t, frame, zone)),
                         Alarm::FromEnd(d) => end_f.checked_add_signed(*d).map(|t| to_display(t, frame, zone)),
                         // One fixed moment cannot belong to every time a repeating event happens.
                         Alarm::At(t) if ev.rrule.is_none() && ev.rdates.is_empty() => Some(zone.show(*t)),
@@ -309,13 +453,13 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
                 reminders.sort();
                 reminders.dedup();
                 out.push(Occurrence {
-                    uid: ev.uid.clone(),
-                    summary: ev.summary.clone(),
-                    location: ev.location.clone(),
-                    description: ev.description.clone(),
+                    uid: eff_ev.uid.clone(),
+                    summary: eff_ev.summary.clone(),
+                    location: eff_ev.location.clone(),
+                    description: eff_ev.description.clone(),
                     start: shown_start,
                     end: shown_end,
-                    all_day,
+                    all_day: eff_all_day,
                     reminders,
                 });
             }
@@ -335,9 +479,9 @@ fn repeat(
     rule: &str,
     start: DateTime<RTz>,
     length: Duration,
+    shift_slack: Duration,
     frame: Frame,
-    from: NaiveDateTime,
-    to: NaiveDateTime,
+    (from, to): (NaiveDateTime, NaiveDateTime),
 ) -> Result<Vec<DateTime<RTz>>, String> {
     // UNTIL is applied here, so its zone can never clash with DTSTART's.
     let mut until = None;
@@ -363,10 +507,11 @@ fn repeat(
     for d in &exdates {
         set = set.exdate(*d);
     }
-    let after_naive = from.checked_sub_signed(Duration::days(1)).unwrap_or(from);
+    let pad = Duration::days(1) + shift_slack;
+    let after_naive = from.checked_sub_signed(pad).unwrap_or(from);
     let after = window_in_frame(after_naive, frame);
     let after = after.checked_sub_signed(length).unwrap_or(after);
-    let before_naive = to.checked_add_signed(Duration::days(1)).unwrap_or(to);
+    let before_naive = to.checked_add_signed(pad).unwrap_or(to);
     let before = window_in_frame(before_naive, frame);
     let rule_before = until.map_or(before, |u| u.min(before));
 
@@ -644,31 +789,68 @@ BEGIN:VEVENT\nUID:ad\nRECURRENCE-ID;VALUE=DATE:20261202\nSUMMARY:Moved\nDTSTART;
             expand(&all_day, month(2026, 12).0, month(2026, 12).1, &BRUSSELS).into_iter().map(|o| o.summary).collect();
         assert_eq!(got, vec!["Standup", "Moved", "Standup"]);
 
-        // RANGE=THISANDFUTURE suppresses the target date and all later master instances.
+        // Non-cancelled RANGE=THISANDFUTURE reschedules the target date AND subsequent master instances.
         let future = cal(
-            "BEGIN:VEVENT\nUID:fut\nSUMMARY:Old\nDTSTART:20261201T090000Z\nRRULE:FREQ=DAILY;COUNT=4\nEND:VEVENT\n\
-BEGIN:VEVENT\nUID:fut\nRECURRENCE-ID;RANGE=THISANDFUTURE:20261203T090000Z\nSUMMARY:New\nDTSTART:20261203T110000Z\nEND:VEVENT",
+            "BEGIN:VEVENT\nUID:fut\nSUMMARY:Old\nDTSTART:20261201T090000Z\nDTEND:20261201T100000Z\nRRULE:FREQ=DAILY;COUNT=4\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:fut\nRECURRENCE-ID;RANGE=THISANDFUTURE:20261203T090000Z\nSUMMARY:New\nDTSTART:20261203T110000Z\nDTEND:20261203T123000Z\nEND:VEVENT",
         );
-        let got: Vec<(String, NaiveDateTime)> = expand(&future, month(2026, 12).0, month(2026, 12).1, &BRUSSELS)
-            .into_iter()
-            .map(|o| (o.summary, o.start))
-            .collect();
+        let got: Vec<(String, NaiveDateTime, NaiveDateTime)> =
+            expand(&future, month(2026, 12).0, month(2026, 12).1, &BRUSSELS)
+                .into_iter()
+                .map(|o| (o.summary, o.start, o.end))
+                .collect();
         assert_eq!(
             got,
             vec![
-                ("Old".into(), at(2026, 12, 1, 10, 0)),
-                ("Old".into(), at(2026, 12, 2, 10, 0)),
-                ("New".into(), at(2026, 12, 3, 12, 0)),
+                ("Old".into(), at(2026, 12, 1, 10, 0), at(2026, 12, 1, 11, 0)),
+                ("Old".into(), at(2026, 12, 2, 10, 0), at(2026, 12, 2, 11, 0)),
+                ("New".into(), at(2026, 12, 3, 12, 0), at(2026, 12, 3, 13, 30)),
+                ("New".into(), at(2026, 12, 4, 12, 0), at(2026, 12, 4, 13, 30)),
             ]
         );
 
-        // Sub-day DURATION across Europe/Brussels DST fall-back (2026-10-25 02:30 CEST + PT1H = 02:30 CET, 1 real hour).
-        let dst = cal(
-            "BEGIN:VEVENT\nUID:dst\nSUMMARY:FallBack\nDTSTART;TZID=Europe/Brussels:20261025T023000\nDURATION:PT2H\nEND:VEVENT",
+        // Cancelled RANGE=THISANDFUTURE suppresses the target date and all later master instances.
+        let cancelled_future = cal(
+            "BEGIN:VEVENT\nUID:cfut\nSUMMARY:Old\nDTSTART:20261201T090000Z\nRRULE:FREQ=DAILY;COUNT=4\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:cfut\nRECURRENCE-ID;RANGE=THISANDFUTURE:20261203T090000Z\nDTSTART:20261203T090000Z\nSTATUS:CANCELLED\nEND:VEVENT",
         );
-        let got = expand(&dst, at(2026, 10, 25, 0, 0), at(2026, 10, 25, 23, 59), &BRUSSELS);
+        let got: Vec<NaiveDateTime> = expand(&cancelled_future, month(2026, 12).0, month(2026, 12).1, &BRUSSELS)
+            .into_iter()
+            .map(|o| o.start)
+            .collect();
+        assert_eq!(got, vec![at(2026, 12, 1, 10, 0), at(2026, 12, 2, 10, 0)]);
+
+        // Sub-day DURATION across Europe/Brussels DST fall-back:
+        // 1) PT2H ends outside the ambiguous hour (02:30 CEST + 2h = 03:30 CET).
+        let dst2 = cal(
+            "BEGIN:VEVENT\nUID:dst2\nSUMMARY:FallBack2h\nDTSTART;TZID=Europe/Brussels:20261025T023000\nDURATION:PT2H\nEND:VEVENT",
+        );
+        let got = expand(&dst2, at(2026, 10, 25, 0, 0), at(2026, 10, 25, 23, 59), &BRUSSELS);
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].start, at(2026, 10, 25, 2, 30));
-        assert_eq!(got[0].end, at(2026, 10, 25, 3, 30));
+        assert_eq!((got[0].start, got[0].end), (at(2026, 10, 25, 2, 30), at(2026, 10, 25, 3, 30)));
+
+        // 2) PT1H ends in the SECOND occurrence of the ambiguous hour (02:30 CEST + 1h = 02:30 CET).
+        // Must preserve 1h real duration so overlap with [02:45, 03:00] and end-relative alarms work.
+        let dst1 = cal(
+            "BEGIN:VEVENT\nUID:dst1\nSUMMARY:FallBack1h\nDTSTART;TZID=Europe/Brussels:20261025T023000\nDURATION:PT1H\n\
+BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER;RELATED=END:-PT45M\nEND:VALARM\nEND:VEVENT",
+        );
+        let got = expand(&dst1, at(2026, 10, 25, 2, 45), at(2026, 10, 25, 3, 0), &BRUSSELS);
+        assert_eq!(got.len(), 1, "1-hour event from 02:30 CEST to 02:30 CET must overlap [02:45, 03:00]");
+        assert_eq!((got[0].start, got[0].end), (at(2026, 10, 25, 2, 30), at(2026, 10, 25, 2, 30)));
+        assert_eq!(
+            got[0].reminders,
+            vec![at(2026, 10, 25, 2, 45)],
+            "45m before 02:30 CET (01:30Z) is 02:45 CEST (00:45Z)"
+        );
+        let utc_zone = DisplayZone::Zone(chrono_tz::UTC);
+        let got_utc = expand(&dst1, at(2026, 10, 25, 0, 0), at(2026, 10, 25, 6, 0), &utc_zone);
+        assert_eq!((got_utc[0].start, got_utc[0].end), (at(2026, 10, 25, 0, 30), at(2026, 10, 25, 1, 30)));
+        // Verify the UTC event stored by EventTime::plus itself also keeps 1h when duration is cleared.
+        let mut without_dur = dst1.clone();
+        without_dur[0].duration = None;
+        let got_via_end = expand(&without_dur, at(2026, 10, 25, 2, 45), at(2026, 10, 25, 3, 0), &BRUSSELS);
+        assert_eq!(got_via_end.len(), 1, "EventTime::plus preserves the second-fold UTC instant even without duration");
+        assert_eq!(got_via_end[0].reminders, vec![at(2026, 10, 25, 2, 45)]);
     }
 }

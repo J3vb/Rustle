@@ -204,14 +204,29 @@ pub(crate) fn validate_search_key(key: &str) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-/// Encode a mailbox name for the wire: pass through ASCII (including existing Modified UTF-7)
-/// and UTF-8 when `UTF8=ACCEPT` is enabled; otherwise encode non-ASCII as RFC 3501 Modified UTF-7.
+/// Encode a canonical mailbox path (Modified UTF-7 from storage/`LIST`, or raw UTF-8) for the wire:
+/// - When `UTF8=ACCEPT` is enabled (RFC 6855 §3), servers expect raw UTF-8, so stored Modified UTF-7
+///   paths (e.g. `Caf&AOk-`, `Tom &- Jerry`) are decoded to UTF-8.
+/// - Otherwise, non-ASCII UTF-8 paths are encoded as RFC 3501 Modified UTF-7 while ASCII paths
+///   (including already-encoded Modified UTF-7) pass through unchanged.
 pub(crate) fn encode_wire_mailbox(path: &str, utf8_enabled: bool) -> std::borrow::Cow<'_, str> {
-    if utf8_enabled || path.is_ascii() {
+    if utf8_enabled {
+        if path.contains('&') {
+            std::borrow::Cow::Owned(rustle_domain::decode_folder_name(path))
+        } else {
+            std::borrow::Cow::Borrowed(path)
+        }
+    } else if path.is_ascii() {
         std::borrow::Cow::Borrowed(path)
     } else {
         std::borrow::Cow::Owned(rustle_domain::encode_folder_name(path))
     }
+}
+
+/// Normalize a server `LIST` mailbox name into Rustle's canonical Modified UTF-7 path form so
+/// stored folder paths stay identical whether or not `ENABLE UTF8=ACCEPT` was negotiated.
+pub(crate) fn canonical_mailbox(name: &str, utf8_enabled: bool) -> String {
+    if utf8_enabled { rustle_domain::encode_folder_name(name) } else { name.to_string() }
 }
 
 impl ImapConnection {
@@ -283,7 +298,7 @@ impl ImapConnection {
     }
 
     async fn wire_mailbox<'a>(&mut self, path: &'a str) -> std::borrow::Cow<'a, str> {
-        if !path.is_ascii() && !self.utf8_enabled {
+        if !path.is_ascii() && !self.utf8_enabled && self.open.is_none() {
             let _ = self.caps().await;
         }
         encode_wire_mailbox(path, self.utf8_enabled)
@@ -293,6 +308,7 @@ impl ImapConnection {
     pub async fn list_folders(&mut self) -> Result<Vec<RemoteFolder>, ProtocolError> {
         use async_imap::imap_proto::{MailboxDatum, MailboxListData, Response};
         let mut folders: Vec<RemoteFolder> = Vec::new();
+        let utf8_enabled = self.utf8_enabled;
         // Through `ask`: a refused list read as "no folders", and the sync then removed
         // every folder here, with its mail.
         self.ask("LIST \"\" *", |line| {
@@ -301,7 +317,7 @@ impl ImapConnection {
             {
                 let flagged = role_from_attributes(name_attributes);
                 folders.push(RemoteFolder {
-                    path: name.to_string(),
+                    path: canonical_mailbox(name, utf8_enabled),
                     delimiter: delimiter.as_deref().map(str::to_string),
                     role: flagged.or_else(|| role_from_name(name)),
                     selectable: !name_attributes.iter().any(|a| matches!(a, NameAttribute::NoSelect)),
@@ -655,7 +671,13 @@ impl ImapConnection {
         if !saw_list {
             return Err(async_imap::error::Error::No("server returned no CAPABILITY list".into()).into());
         }
-        if c.utf8_accept && c.enable && !self.utf8_enabled && self.ask("ENABLE UTF8=ACCEPT", |_| {}).await.is_ok() {
+        // RFC 5161 §3.1: ENABLE is only valid in the Authenticated state, before selecting a mailbox.
+        if c.utf8_accept
+            && c.enable
+            && !self.utf8_enabled
+            && self.open.is_none()
+            && self.ask("ENABLE UTF8=ACCEPT", |_| {}).await.is_ok()
+        {
             self.utf8_enabled = true;
         }
         debug!(
