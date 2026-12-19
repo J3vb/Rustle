@@ -273,20 +273,7 @@ impl DavClient {
             "c:supported-calendar-component-set",
         ]);
         let (base, text) = self.request("PROPFIND", home, 1, body).await?;
-        let rows = collection_rows(&text, &base, incomplete_calendar)?;
-        if rows.iter().any(|r| r.is_calendar && r.components.as_ref().is_some_and(Vec::is_empty)) {
-            return Err(incomplete_calendar());
-        }
-        Ok(rows
-            .into_iter()
-            .filter(|r| r.is_calendar && r.components.as_ref().is_none_or(|c| c.iter().any(|c| c == "VEVENT")))
-            .map(|r| RemoteCalendar {
-                name: r.display_name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| last_segment(&r.url)),
-                url: r.url,
-                color: r.color,
-                ctag: r.ctag,
-            })
-            .collect())
+        calendar_list(&text, &base)
     }
 
     /// Every event in a calendar, with its version tag but not its content.
@@ -432,7 +419,7 @@ struct DavResponse {
     is_calendar: bool,
     has_resource_type: bool,
     is_collection: bool,
-    components: Option<Vec<String>>,
+    supports_events: bool,
     principal: Option<String>,
     calendar_home: Option<String>,
     etag: Option<String>,
@@ -482,6 +469,45 @@ fn collection_rows(
 
 fn incomplete_calendar() -> ProtocolError {
     ProtocolError::Http("incomplete calendar listing, sync again".into())
+}
+
+fn calendar_list(xml: &str, base: &Url) -> Result<Vec<RemoteCalendar>, ProtocolError> {
+    Ok(collection_rows(xml, base, incomplete_calendar)?
+        .into_iter()
+        .filter(|r| r.is_calendar && r.supports_events)
+        .map(|r| RemoteCalendar {
+            name: r.display_name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| last_segment(&r.url)),
+            url: r.url,
+            color: r.color,
+            ctag: r.ctag,
+        })
+        .collect())
+}
+
+/// Only a complete component set can rule out events. Skipping even one
+/// unreadable entry could make sync delete a calendar and all its events.
+fn supports_events(set: roxmltree::Node<'_, '_>) -> Result<bool, ProtocolError> {
+    let content = |n: roxmltree::Node| n.is_element() || (n.is_text() && !n.text().unwrap_or("").trim().is_empty());
+    let mut seen = false;
+    let mut events = false;
+    for comp in set.children().filter(|n| content(*n)) {
+        if !comp.has_tag_name((CALDAV, "comp")) || comp.children().any(content) {
+            return Err(incomplete_calendar());
+        }
+        let name = comp.attribute("name").ok_or_else(incomplete_calendar)?.trim();
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(incomplete_calendar());
+        }
+        if comp.attributes().filter(|a| a.name().eq_ignore_ascii_case("name")).count() != 1 {
+            return Err(incomplete_calendar());
+        }
+        seen = true;
+        events |= name.eq_ignore_ascii_case("VEVENT");
+    }
+    if !seen {
+        return Err(incomplete_calendar());
+    }
+    Ok(events)
 }
 
 fn calendar_objects(xml: &str, base: &Url) -> Result<Vec<DavObject>, ProtocolError> {
@@ -537,6 +563,7 @@ fn parse_rows(xml: &str, base: &Url, strict: bool) -> Result<Vec<DavResponse>, P
             continue;
         };
         let mut r = DavResponse { url, ..Default::default() };
+        let mut component_sets = Vec::new();
         for propstat in resp.children().filter(|c| is(c, DAV, "propstat")) {
             let ok = propstat
                 .children()
@@ -552,6 +579,10 @@ fn parse_rows(xml: &str, base: &Url, strict: bool) -> Result<Vec<DavResponse>, P
                 match (p.tag_name().namespace(), p.tag_name().name()) {
                     (Some(DAV), "displayname") => r.display_name = text(),
                     (Some(DAV), "resourcetype") => {
+                        // A second value could mask the calendar and bypass component validation.
+                        if strict && r.has_resource_type {
+                            return Err(incomplete_calendar());
+                        }
                         r.has_resource_type = true;
                         r.is_collection = p.children().any(|c| is(&c, DAV, "collection"));
                         r.is_calendar = p.children().any(|c| is(&c, CALDAV, "calendar"));
@@ -563,19 +594,19 @@ fn parse_rows(xml: &str, base: &Url, strict: bool) -> Result<Vec<DavResponse>, P
                     (Some(DAV), "getetag") => r.etag = text(),
                     (Some(CALDAV), "calendar-home-set") => r.calendar_home = child_href(p),
                     (Some(CALDAV), "calendar-data") => r.calendar_data = p.text().map(str::to_string),
-                    (Some(CALDAV), "supported-calendar-component-set") => {
-                        r.components = Some(
-                            p.children()
-                                .filter(|c| is(c, CALDAV, "comp"))
-                                .filter_map(|c| c.attribute("name").map(|n| n.to_ascii_uppercase()))
-                                .collect(),
-                        )
-                    }
+                    (Some(CALDAV), "supported-calendar-component-set") => component_sets.push(p),
                     (Some(CALSERVER), "getctag") => r.ctag = text(),
                     (Some(APPLE), "calendar-color") => r.color = text(),
                     _ => {}
                 }
             }
+        }
+        if strict && r.is_calendar {
+            r.supports_events = match component_sets.as_slice() {
+                [] => true,
+                [set] => supports_events(*set)?,
+                _ => return Err(incomplete_calendar()),
+            };
         }
         out.push(r);
     }
@@ -658,15 +689,73 @@ mod tests {
    <c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set></d:prop>
    <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
 </d:multistatus>"#;
-        let all = parse_multistatus(xml, &base()).unwrap();
-        assert_eq!(all.len(), 3);
-        let work = &all[1];
-        assert!(work.is_calendar);
+        let calendars = calendar_list(xml, &base()).unwrap();
+        assert_eq!(calendars.len(), 1);
+        let work = &calendars[0];
         assert_eq!(work.url, "https://dav.example.org/dav/calendars/me/work/");
-        assert_eq!(work.display_name.as_deref(), Some("Work"));
+        assert_eq!(work.name, "Work");
         assert_eq!(work.ctag.as_deref(), Some("\"42\""));
         assert_eq!(work.color.as_deref(), Some("#3A87ADFF"));
-        assert_eq!(all[2].components.as_deref(), Some(&["VTODO".to_string()][..]));
+    }
+
+    fn calendar_with(properties: &str) -> Result<Vec<RemoteCalendar>, ProtocolError> {
+        let xml = format!(
+            r#"<multistatus xmlns="DAV:" xmlns:c="{CALDAV}">
+             <response><href>/dav/calendars/me/</href><propstat><prop>
+              <resourcetype><collection/></resourcetype><c:supported-calendar-component-set/>
+             </prop><status>HTTP/1.1 200 OK</status></propstat></response>
+             <response><href>work/</href><propstat><prop>
+              <resourcetype><collection/><c:calendar/></resourcetype>{properties}
+             </prop><status>HTTP/1.1 200 OK</status></propstat></response>
+            </multistatus>"#
+        );
+        calendar_list(&xml, &base())
+    }
+
+    fn component_set(body: &str) -> String {
+        format!("<c:supported-calendar-component-set>{body}</c:supported-calendar-component-set>")
+    }
+
+    #[test]
+    fn a_partial_component_set_cannot_hide_a_calendar() {
+        let tasks = r#"<c:comp name="VTODO"/>"#;
+        for bad in [
+            "<c:comp/>",
+            r#"<c:comp name=""/>"#,
+            r#"<c:comp name="   "/>"#,
+            r#"<c:comp name="VTODO,VEVENT"/>"#,
+            r#"<c:comp c:name="VEVENT"/>"#,
+            r#"<c:comp name="VTODO" c:name="VEVENT"/>"#,
+            r#"<comp name="VEVENT"/>"#,
+            r#"<c:comp name="VTODO"><c:comp name="VEVENT"/></c:comp>"#,
+            "VEVENT",
+        ] {
+            let events = r#"<c:comp name="VEVENT"/>"#;
+            for body in [format!("{tasks}{bad}"), format!("{bad}{events}"), format!("{events}{bad}")] {
+                let result = calendar_with(&component_set(&body));
+                let incomplete = matches!(result, Err(ProtocolError::Http(s)) if s.contains("incomplete calendar"));
+                assert!(incomplete, "{body}");
+            }
+        }
+        assert!(calendar_with(&component_set("")).is_err());
+        let events = component_set(r#"<c:comp name="VEVENT"/>"#);
+        let tasks = component_set(tasks);
+        assert!(calendar_with(&format!("{events}{tasks}")).is_err());
+        assert!(calendar_with(&format!("{tasks}{events}")).is_err());
+        let conflicting = "<resourcetype><collection/></resourcetype>";
+        let partial = component_set(r#"<c:comp name="VTODO"/><c:comp/>"#);
+        assert!(calendar_with(&format!("{partial}{conflicting}")).is_err());
+    }
+
+    #[test]
+    fn only_a_complete_non_event_set_excludes_the_calendar() {
+        assert_eq!(calendar_with("").unwrap().len(), 1);
+        let tasks = component_set(r#"<c:comp name="VTODO"/><c:comp name="VJOURNAL"/>"#);
+        assert!(calendar_with(&tasks).unwrap().is_empty());
+        let body = r#"<c:comp name="VTODO"/> <!-- optional extension -->
+                      <c:comp name="X-EXAMPLE"/><c:comp name=" vEvent "/>"#;
+        let mixed = component_set(body);
+        assert_eq!(calendar_with(&mixed).unwrap().len(), 1);
     }
 
     #[test]

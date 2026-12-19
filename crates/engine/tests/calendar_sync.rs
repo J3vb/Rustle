@@ -16,6 +16,8 @@ use rustle_storage::Store;
 
 #[path = "calendar_sync/invites.rs"]
 mod invites;
+#[path = "calendar_sync/propfind.rs"]
+mod propfind;
 
 const HOME: &str = "https://dav.example.org/cal/me/";
 const WORK: &str = "https://dav.example.org/cal/me/work/";
