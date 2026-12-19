@@ -81,6 +81,7 @@ impl PeopleClient {
         list_key: &str,
     ) -> Result<Vec<RemoteContact>, ProtocolError> {
         let mut out = Vec::new();
+        let mut progress = ListProgress::default();
         let mut seen_tokens = std::collections::HashSet::new();
         let mut token: Option<String> = None;
         for _ in 0..MAX_PAGES {
@@ -91,7 +92,7 @@ impl PeopleClient {
                 url.query_pairs_mut().append_pair("pageToken", t);
             }
             let page = self.get_json(url).await?;
-            token = read_page(&page, list_key, &mut out)?;
+            token = read_page(&page, list_key, &mut out, &mut progress)?;
             match &token {
                 None => break,
                 // A list that is not read to its end must not count as the whole list: the
@@ -130,16 +131,38 @@ impl PeopleClient {
     }
 }
 
-fn read_page(page: &Value, key: &str, out: &mut Vec<RemoteContact>) -> Result<Option<String>, ProtocolError> {
+/// Count unique people before filtering out contacts that lack an email address.
+#[derive(Default)]
+struct ListProgress {
+    expected: Option<u64>,
+    sources: std::collections::HashSet<String>,
+}
+
+fn read_page(
+    page: &Value,
+    key: &str,
+    out: &mut Vec<RemoteContact>,
+    progress: &mut ListProgress,
+) -> Result<Option<String>, ProtocolError> {
     let incomplete = || ProtocolError::Http("incomplete Google contacts response, sync again".into());
+    for field in ["totalItems", "totalPeople", "totalSize"] {
+        if let Some(value) = page.get(field) {
+            let count = value.as_u64().ok_or_else(incomplete)?;
+            if progress.expected.is_some_and(|n| n != count) {
+                return Err(incomplete());
+            }
+            progress.expected = Some(count);
+        }
+    }
     let items = match page.get(key) {
         Some(Value::Array(items)) => items.as_slice(),
         // Google may omit an empty repeated field. Require an explicit zero count in that case.
-        None if page.get("totalItems").or_else(|| page.get("totalPeople")).and_then(Value::as_u64) == Some(0) => &[],
+        None if progress.expected == Some(0) => &[],
         _ => return Err(incomplete()),
     };
     for person in items {
-        if person.get("resourceName").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
+        let source = person.get("resourceName").and_then(Value::as_str).ok_or_else(incomplete)?;
+        if source.trim().is_empty() || !progress.sources.insert(source.to_owned()) {
             return Err(incomplete());
         }
         if let Some(addresses) = person.get("emailAddresses") {
@@ -152,8 +175,12 @@ fn read_page(page: &Value, key: &str, out: &mut Vec<RemoteContact>) -> Result<Op
             out.push(contact);
         }
     }
+    let seen = progress.sources.len() as u64;
+    if progress.expected.is_some_and(|n| seen > n) {
+        return Err(incomplete());
+    }
     match page.get("nextPageToken") {
-        None => Ok(None),
+        None if progress.expected.is_none_or(|n| seen == n) => Ok(None),
         Some(Value::String(t)) if !t.trim().is_empty() => Ok(Some(t.clone())),
         _ => Err(incomplete()),
     }
@@ -213,11 +240,38 @@ mod tests {
             r#"{"connections":[{}]}"#,
             r#"{"connections":[{"resourceName":"people/1","emailAddresses":[{}]}]}"#,
             r#"{"connections":[],"nextPageToken":2}"#,
+            r#"{"connections":[],"totalItems":1}"#,
+            r#"{"connections":[],"totalPeople":1}"#,
+            r#"{"connections":[],"totalItems":0,"totalPeople":1}"#,
+            r#"{"connections":[{"resourceName":"people/1"}],"totalItems":2}"#,
         ] {
-            assert!(read_page(&serde_json::from_str(page).unwrap(), "connections", &mut vec![]).is_err());
+            let page = serde_json::from_str(page).unwrap();
+            assert!(read_page(&page, "connections", &mut vec![], &mut ListProgress::default()).is_err());
         }
         let empty = serde_json::json!({"totalItems":0});
-        assert!(read_page(&empty, "connections", &mut vec![]).is_ok());
+        assert!(read_page(&empty, "connections", &mut vec![], &mut ListProgress::default()).is_ok());
+    }
+
+    #[test]
+    fn totals_cover_every_page_including_people_without_addresses() {
+        let first = serde_json::json!({
+            "connections": [{"resourceName": "people/1"}], "totalItems": 2, "nextPageToken": "two"
+        });
+        let mut progress = ListProgress::default();
+        let mut out = Vec::new();
+        assert_eq!(read_page(&first, "connections", &mut out, &mut progress).unwrap().as_deref(), Some("two"));
+        assert!(out.is_empty());
+        for last in [
+            serde_json::json!({"connections": []}),
+            serde_json::json!({"connections": [{"resourceName": "people/1"}]}),
+            serde_json::json!({"connections": [{"resourceName": "people/2"}], "totalItems": 1}),
+        ] {
+            assert!(read_page(&last, "connections", &mut out, &mut progress).is_err());
+        }
+        let last = serde_json::json!({"connections": [{"resourceName": "people/2"}]});
+        assert!(read_page(&last, "connections", &mut out, &mut progress).unwrap().is_none());
+        let other = serde_json::json!({"otherContacts": [], "totalSize": 1});
+        assert!(read_page(&other, "otherContacts", &mut out, &mut ListProgress::default()).is_err());
     }
 
     #[test]
