@@ -717,7 +717,7 @@ h1{margin:0;color:#b4552d} th{text-align:left;border-bottom:2px solid #b4552d;pa
 <p style=\"margin-top:20px\"><a class=\"button\" href=\"https://example.com\">Visit the shop</a></p>\
 </td></tr></table></td></tr></table></body></html>\r\n";
 
-pub(super) fn insert_mail(st: &mut State, path: &str, subject: &str, from: &str, date: i64, raw: Vec<u8>) -> u32 {
+fn insert_mail(st: &mut State, path: &str, subject: &str, from: &str, date: i64, raw: Vec<u8>) -> u32 {
     let parsed = rustle_protocol::headers::parse(&raw);
     let f = st.folders.get_mut(path).expect("no such fake folder");
     let uid = f.next_uid;
@@ -741,7 +741,7 @@ pub(super) fn insert_mail(st: &mut State, path: &str, subject: &str, from: &str,
     uid
 }
 
-pub(super) fn plain_mail(subject: &str, from: &str) -> Vec<u8> {
+fn plain_mail(subject: &str, from: &str) -> Vec<u8> {
     format!(
         "From: {from}\r\nTo: me@example.com\r\nSubject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBody of {subject}\r\n"
     )
