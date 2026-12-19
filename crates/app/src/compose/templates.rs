@@ -3,7 +3,7 @@
 
 use gpui::prelude::*;
 use gpui::{Context, Entity, Focusable, FontWeight, SharedString, Window, div, px};
-use rustle_storage::Template;
+use rustle_storage::{TEMPLATE_BODY_MAX, TEMPLATE_NAME_MAX, Template};
 use tracing::{info, warn};
 
 use super::ComposeView;
@@ -24,7 +24,14 @@ pub struct Menu {
 /// The part of the body the user wrote: without the quoted mail it started
 /// with and without the signature above that.
 pub fn own_text<'a>(body: &'a str, tail: &str, signature: &str) -> &'a str {
-    let typed = body.strip_suffix(tail).unwrap_or(body);
+    // If someone edited inside or after a quote, its opening line still marks the boundary.
+    // If even that line changed, there is no safe way to infer where private mail starts.
+    let typed = if tail.is_empty() {
+        body
+    } else {
+        let header = tail.trim_start().lines().next().unwrap_or(tail);
+        body.split_once(header).map_or("", |(before, _)| before)
+    };
     let block = signature_block(signature);
     let typed = match (block.is_empty(), typed.rfind(&block)) {
         (false, Some(at)) => &typed[..at],
@@ -89,14 +96,21 @@ impl ComposeView {
         let text = own_text(&body, &self.tail, &signature).to_string();
         let note = if name.is_empty() {
             "Type a name first.".to_string()
+        } else if name.len() > TEMPLATE_NAME_MAX {
+            format!("Shorten the name to at most {TEMPLATE_NAME_MAX} bytes.")
+        } else if text.len() > TEMPLATE_BODY_MAX {
+            format!("Shorten the text to at most {TEMPLATE_BODY_MAX} bytes.")
+        } else if text.is_empty() && !self.tail.is_empty() && !body.ends_with(&self.tail) {
+            "The quote changed. Copy just your text to a new message to save a template.".to_string()
         } else if text.trim().is_empty() {
             "Write the text of the template in the mail first.".to_string()
         } else {
             match store.save_template(&name, &text) {
-                Ok(_) => {
+                Ok(Some(_)) => {
                     info!("template saved");
                     format!("Saved as \"{name}\".")
                 }
+                Ok(None) => "Check the template name and text.".to_string(),
                 Err(e) => {
                     warn!(error = %e, "could not save the template");
                     "Could not save the template.".to_string()
@@ -244,6 +258,9 @@ mod tests {
         let body = format!("Thanks, see you then.\n\n\n-- \nJeroen{tail}");
         assert_eq!(own_text(&body, tail, "Jeroen"), "Thanks, see you then.");
         assert_eq!(own_text("Just text\n", "", ""), "Just text");
+        let edited = "Thanks!\n\nOn Monday Anna wrote:\n> Private edits\nAppended";
+        assert_eq!(own_text(edited, tail, ""), "Thanks!");
+        assert_eq!(own_text("Thanks!\n\nEdited header\n> Private", tail, ""), "");
         assert_eq!(own_text("Text\n\n-- \nOld sig", "", "Jeroen"), "Text\n\n-- \nOld sig", "an edited signature stays");
     }
 

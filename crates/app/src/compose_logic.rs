@@ -321,7 +321,8 @@ fn is_address(entry: &str) -> bool {
     // Never let the last pair of brackets hide a second pasted recipient.
     let entry = entry.trim();
     if let Some((name, rest)) = entry.rsplit_once('<') {
-        let quoted = name.trim().starts_with('"') && name.trim().ends_with('"');
+        let name = name.trim();
+        let quoted = name.starts_with('"') && name.ends_with('"') && name.matches('"').count() == 2;
         if !rest.ends_with('>') || (!quoted && name.contains(['<', '>', '@'])) {
             return false;
         }
@@ -749,6 +750,7 @@ mod tests {
     #[test]
     fn joined_addresses_cannot_hide_a_recipient() {
         assert!(!is_address("Anne <a@example.org> Bill <b@example.org>"));
+        assert!(!is_address("\"Anne\" <a@example.org> \"Bill\" <b@example.org>"));
         assert!(!is_address("a@example.org Bill <b@example.org>"));
         assert!(!is_address("Anne <a@example.org> b@example.org"));
         assert!(is_address("\"Jones, Anne\" <a@example.org>"));

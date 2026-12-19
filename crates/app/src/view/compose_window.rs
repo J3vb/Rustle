@@ -91,7 +91,7 @@ impl MailView {
     /// A slow attachment check still owns its answer. Only its host window can consume it.
     pub(super) fn finish_send(&self, cx: &mut App) -> Option<Entity<ComposeView>> {
         let sending = cx.try_global::<SendingNow>()?;
-        let editor = sending.editor.as_ref().and_then(gpui::WeakEntity::upgrade);
+        let editor = sending.editor.as_ref().and_then(|owner| owner.upgrade());
         if let Some(view) = &editor
             && self.compose.as_deref() != Some(view)
             && !self.popped.iter().any(|p| &p.compose == view)

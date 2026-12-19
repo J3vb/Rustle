@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui::{Context, EventEmitter, Subscription, Window};
+use gpui::{AppContext, Context, EventEmitter, Subscription, Window};
 use rustle_webpane::HasWindowHandle;
 
 use super::{MailView, web::Web};

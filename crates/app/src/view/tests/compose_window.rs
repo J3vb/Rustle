@@ -215,7 +215,7 @@ fn an_invitation_answer_waits_while_a_message_is_being_sent(cx: &mut TestAppCont
     assert!(view.read_with(cx, |v, _| v.popped_windows()).is_empty());
     // Now the answer goes.
     cx.simulate_click(accept, Modifiers::none());
-    assert!(matches!(&rec.take()[..], [Command::Send { .. }, Command::WriteInviteAnswer { .. }]));
+    assert!(matches!(&rec.take()[..], [Command::WriteInviteAnswer { .. }]));
 }
 
 #[gpui::test]

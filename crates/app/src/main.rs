@@ -424,23 +424,7 @@ fn open_main(
                 return false;
             }
             // Not while a web view is being made: then the window closes right after.
-            main.update(cx, |view, cx| {
-                view.save_before_closing();
-                if !view.keep_drafts_before_closing(cx) {
-                    return false;
-                }
-                // A delete that still waits for an undo goes to the server before the window is gone.
-                view.send_held_delete();
-                view.close_readers(cx);
-                let ready = view.ready_to_close(cx);
-                if ready {
-                    view::remove_taskbar_badge();
-                    // Closing may wait for a running send or move; the window must not freeze for it.
-                    view.stop_engine_in_background();
-                }
-                ready
-            })
-            .unwrap_or(true)
+            main.update(cx, |view, cx| view.prepare_main_close(cx)).unwrap_or(true)
         });
         if let Some(slot) = slot {
             let handle = window.window_handle();

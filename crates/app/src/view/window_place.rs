@@ -30,6 +30,22 @@ impl MailView {
         self.save_folder_list();
     }
 
+    /// A failed save vetoes the close before the engine or any other window goes away.
+    pub fn prepare_main_close(&mut self, cx: &mut Context<Self>) -> bool {
+        self.save_before_closing();
+        if !self.keep_drafts_before_closing(cx) {
+            return false;
+        }
+        self.send_held_delete();
+        self.close_readers(cx);
+        let ready = self.ready_to_close(cx);
+        if ready {
+            super::remove_taskbar_badge();
+            self.stop_engine_in_background();
+        }
+        ready
+    }
+
     /// The main window closes for good: what is being written in it (or in a window of its
     /// own) is kept as a draft now, not after the next pause in typing that never comes.
     pub fn keep_drafts_before_closing(&mut self, cx: &mut Context<Self>) -> bool {

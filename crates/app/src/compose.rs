@@ -676,7 +676,7 @@ impl ComposeView {
         if self.senders.is_empty() {
             return;
         }
-        let old = self.sender().map(|s| s.signature.clone()).unwrap_or_default();
+        let old = self.senders.get(self.sender_ix).map(|s| s.signature.clone()).unwrap_or_default();
         if self.missing_sender.take().is_some() {
             self.error = None;
         } else {

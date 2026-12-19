@@ -5,7 +5,7 @@ use super::*;
 impl MailView {
     /// Open the compose screen for a new message, or a reply/forward of the selected one.
     pub fn start_compose(&mut self, kind: ComposeKind, cx: &mut Context<Self>) {
-        self.start_seeded(kind, None, cx);
+        self.start_compose_to(kind, None, cx);
     }
 
     /// Read the saved drafts again after one was added, changed or removed.
@@ -147,7 +147,7 @@ impl MailView {
             return;
         }
         let account = from.or_else(|| self.state.sender_account(message.as_ref()));
-        let Some(account) = account else {
+        let Some(account) = account.filter(|id| senders.iter().any(|s| s.account == *id)) else {
             self.state.status = Status::Error("Add an account first.".into());
             cx.notify();
             return;
