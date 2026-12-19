@@ -75,6 +75,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Unit and regression tests
         run: cargo test --locked
+      - name: Exercise the normally ignored storage speed check
+        run: cargo test --locked -p rustle-storage --lib tests::speed_check -- --ignored --exact --nocapture
       - name: End-to-end tests against GreenMail
         run: cargo test --locked -p rustle-engine --test greenmail -- --ignored
       - name: Start Radicale (calendar server)
