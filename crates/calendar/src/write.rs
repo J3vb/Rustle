@@ -377,6 +377,29 @@ DTSTART;TZID=Europe/Brussels:20261214T110000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
     }
 
     #[test]
+    fn older_rustle_day_reminders_follow_the_local_clock_only_for_rustle_events() {
+        use crate::{DisplayZone, expand};
+        let zone = DisplayZone::Zone(chrono_tz::Europe::Brussels);
+        for (month, day, prior_hour) in [(3, 29, 9), (10, 25, 11)] {
+            let date = NaiveDate::from_ymd_opt(2026, month, day).unwrap();
+            let from = date.and_hms_opt(0, 0, 0).unwrap();
+            let start = zone.to_utc(date.and_hms_opt(10, 0, 0).unwrap()).unwrap();
+            let mut event = fields("Dentist");
+            event.when = When::Timed { start, end: start + chrono::Duration::hours(1) };
+            event.reminder = ReminderChoice::Before(1440);
+            let ics = new_event_ics("day", &event, now());
+            let read = |s: &str| expand(&parse(s), from, from + chrono::Duration::days(1), &zone).remove(0);
+            let prior = date.pred_opt().unwrap();
+            let alarm = prior.and_hms_opt(10, 0, 0).unwrap();
+            assert_eq!(read(&ics).reminders, [alarm]);
+            assert_eq!(read(&ics).reminder_utc, [zone.to_utc(alarm)]);
+            let external = ics.replace("-//Rustle//Rustle//EN", "-//Other//Calendar//EN");
+            assert_eq!(read(&external).reminders, [prior.and_hms_opt(prior_hour, 0, 0).unwrap()]);
+            assert_eq!(read(&ics.replace("-P1D", "-PT24H")).reminders, read(&external).reminders);
+        }
+    }
+
+    #[test]
     fn changing_the_reminder_replaces_the_ones_rustle_shows_and_keeps_the_rest() {
         use crate::Alarm;
         use chrono::Duration;

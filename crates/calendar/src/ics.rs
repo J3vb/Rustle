@@ -172,6 +172,8 @@ pub struct VEvent {
     pub cancelled: bool,
     /// Reminders to show. Email reminders and switched-off ones are left out.
     pub alarms: Vec<Alarm>,
+    /// Older Rustle files saved wall-clock day reminders against UTC start times.
+    pub local_day_alarms: bool,
     /// Who sent the invitation, if the event is a meeting.
     pub organizer: Option<Person>,
     pub attendees: Vec<Attendee>,
@@ -201,6 +203,7 @@ pub fn parse(text: &str) -> Vec<VEvent> {
 pub(crate) fn parse_events(text: &str, allow_undated: bool) -> Vec<VEvent> {
     let mut events = Vec::new();
     let mut current: Option<VEvent> = None;
+    let mut rustle = false;
     let mut duration: Option<IcsDuration> = None;
     // Blocks inside a VEVENT. Only a VALARM is read; anything else is skipped.
     let mut nested = 0usize;
@@ -208,6 +211,8 @@ pub(crate) fn parse_events(text: &str, allow_undated: bool) -> Vec<VEvent> {
     for line in unfold(text) {
         let Some((name, params, value)) = split_line(&line) else { continue };
         match (name.as_str(), value.trim()) {
+            ("BEGIN", kind) if current.is_none() && kind.eq_ignore_ascii_case("VCALENDAR") => rustle = false,
+            ("PRODID", value) if current.is_none() => rustle = value == "-//Rustle//Rustle//EN",
             ("BEGIN", kind) if current.is_none() && kind.eq_ignore_ascii_case("VEVENT") => {
                 current = Some(VEvent::default());
                 duration = None;
@@ -216,6 +221,9 @@ pub(crate) fn parse_events(text: &str, allow_undated: bool) -> Vec<VEvent> {
             }
             ("END", kind) if nested == 0 && kind.eq_ignore_ascii_case("VEVENT") => {
                 if let Some(mut ev) = current.take() {
+                    ev.local_day_alarms = rustle
+                        && matches!(ev.start, Some(EventTime::Utc(_)))
+                        && ev.alarms.iter().any(|a| matches!(a, Alarm::CalendarDays { .. }));
                     if ev.end.is_none()
                         && let (Some(start), Some(d)) = (&ev.start, duration)
                     {

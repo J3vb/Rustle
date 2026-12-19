@@ -12,6 +12,8 @@ pub struct FormValues {
     pub end_date: String,
     pub end_time: String,
     pub all_day: bool,
+    /// Repeating events need their nominal day trigger on every occurrence.
+    pub repeats: bool,
     pub location: String,
     pub notes: String,
     /// Minutes before the start; `None` is no reminder.
@@ -119,6 +121,7 @@ impl FormValues {
             end_date: show_date(last_day),
             end_time: show_time(o.end.time()),
             all_day: o.all_day,
+            repeats: false,
             location: o.location.clone(),
             notes: o.description.clone(),
             reminder: reminder_of(o),
@@ -175,10 +178,25 @@ impl FormValues {
             when,
             reminder: match self.reminder {
                 same if self.reminder_was == Some(same) => ReminderChoice::Keep,
-                Some(minutes) => ReminderChoice::Before(minutes),
+                Some(minutes) => self.reminder_before(when, zone, minutes),
                 None => ReminderChoice::Off,
             },
         })
+    }
+
+    /// The form offers local days. A UTC event and Graph's minute field need
+    /// the actual elapsed time between the two clock readings for this date.
+    fn reminder_before(&self, when: When, zone: &DisplayZone, minutes: u32) -> ReminderChoice {
+        if let When::Timed { start, .. } = when
+            && !self.repeats
+            && minutes > 0
+            && minutes.is_multiple_of(1440)
+            && let Some(at) = zone.shift_days(start, -i64::from(minutes / 1440))
+            && let Ok(elapsed) = u32::try_from((start - at).num_minutes())
+        {
+            return ReminderChoice::Before(elapsed);
+        }
+        ReminderChoice::Before(minutes)
     }
 }
 
@@ -254,6 +272,28 @@ mod tests {
             },
             "Brussels is UTC+1 in winter"
         );
+    }
+
+    #[test]
+    fn one_day_before_survives_saving_a_utc_event_on_both_clock_changes() {
+        for (day, hours) in [(d(2026, 3, 29), 23), (d(2026, 10, 25), 25)] {
+            let mut values = FormValues::for_new_at(day, 10);
+            values.title = "Brussels".into();
+            values.reminder = Some(1440);
+            let fields = values.to_fields(&BRUSSELS, day).unwrap();
+            assert_eq!(fields.reminder, ReminderChoice::Before(hours * 60));
+            let ics = rustle_calendar::new_event_ics("day", &fields, Utc::now());
+            let from = day.and_time(NaiveTime::MIN);
+            let events = rustle_calendar::parse(&ics);
+            let found = rustle_calendar::expand(&events, from, from + Duration::days(1), &BRUSSELS);
+            let prior = day.pred_opt().unwrap().and_hms_opt(10, 0, 0).unwrap();
+            assert_eq!(found[0].reminders, [prior]);
+            assert_eq!(found[0].reminder_utc, [BRUSSELS.to_utc(prior)]);
+            assert_eq!(FormValues::for_event(&found[0]).reminder, Some(1440));
+
+            values.repeats = true;
+            assert_eq!(values.to_fields(&BRUSSELS, day).unwrap().reminder, ReminderChoice::Before(1440));
+        }
     }
 
     #[test]

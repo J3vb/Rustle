@@ -33,6 +33,16 @@ impl DisplayZone {
         }
     }
 
+    /// Shift a local reminder by calendar dates, preserving the wall clock.
+    /// A time in a gap uses the offset before the jump, like resolve_local_in_zone.
+    pub fn shift_days(&self, instant: DateTime<Utc>, days: i64) -> Option<DateTime<Utc>> {
+        let local = self.show(instant).checked_add_signed(Duration::try_days(days)?)?;
+        self.to_utc(local).or_else(|| {
+            let before = Duration::hours(6);
+            self.to_utc(local.checked_sub_signed(before)?)?.checked_add_signed(before)
+        })
+    }
+
     pub fn show(&self, t: DateTime<Utc>) -> NaiveDateTime {
         match self {
             DisplayZone::Local => t.with_timezone(&chrono::Local).naive_local(),
@@ -231,12 +241,18 @@ fn alarm_time(
     frame: Frame,
     zone: &DisplayZone,
     repeats: bool,
+    local_days: bool,
 ) -> Option<(NaiveDateTime, Option<DateTime<Utc>>)> {
     let time = match alarm {
         Alarm::FromStart(d) => start.checked_add_signed(*d)?,
         Alarm::FromEnd(d) => end.checked_add_signed(*d)?,
         Alarm::CalendarDays { offset, from_end } => {
             let base = if *from_end { end } else { start };
+            if local_days {
+                let day = zone.shift_days(base.with_timezone(&Utc), offset.nominal_days)?;
+                let at = day.checked_add_signed(Duration::try_seconds(offset.exact_secs)?)?;
+                return Some((zone.show(at), Some(at)));
+            }
             let days = Duration::try_days(offset.nominal_days)?;
             let shifted = match frame {
                 Frame::Real(z) => resolve_local_in_zone(base.naive_local().checked_add_signed(days)?, z),
@@ -581,8 +597,12 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
             };
             if overlaps {
                 let repeats = ev.rrule.is_some() || !ev.rdates.is_empty();
-                let mut alarms: Vec<_> =
-                    eff_ev.alarms.iter().filter_map(|a| alarm_time(a, eff_s, end_f, frame, zone, repeats)).collect();
+                let local_days = eff_ev.local_day_alarms;
+                let mut alarms: Vec<_> = eff_ev
+                    .alarms
+                    .iter()
+                    .filter_map(|a| alarm_time(a, eff_s, end_f, frame, zone, repeats, local_days))
+                    .collect();
                 alarms.sort_unstable();
                 alarms.dedup();
                 let (reminders, reminder_utc) = alarms.into_iter().unzip();

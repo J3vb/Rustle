@@ -182,6 +182,7 @@ impl EventForm {
             end_date: t(&self.end_date),
             end_time: t(&self.end_time),
             all_day: self.all_day,
+            repeats: self.repeats,
             location: t(&self.location),
             notes: self.notes.read(cx).text().to_string(),
             reminder: self.reminder,
