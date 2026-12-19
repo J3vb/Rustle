@@ -79,7 +79,7 @@ fn delivery_alias(aliases: &[Address], to: &[Address], cc: &[Address]) -> Option
 
 impl MailView {
     fn in_junk(&self, id: MessageId) -> bool {
-        let folder = self.state.messages.iter().find(|m| m.id == id).map(|m| m.folder_id);
+        let folder = self.message_summary(id).map(|m| m.folder_id);
         folder.and_then(|f| self.state.folder(f)).is_some_and(|f| f.role == Some(FolderRole::Junk))
     }
 
@@ -146,7 +146,7 @@ impl MailView {
                         Status::Error("Could not unsubscribe: the account of this mail is gone.".into());
                     return;
                 };
-                let Some(message) = self.state.messages.iter().find(|m| m.id == id) else { return };
+                let Some(message) = self.message_summary(id) else { return };
                 let aliases = match self.state.store().aliases(account) {
                     Ok(aliases) => aliases,
                     Err(e) => {

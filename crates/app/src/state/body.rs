@@ -9,10 +9,50 @@ pub(super) struct OriginalMail {
     pub(super) links: HashMap<String, Vec<String>>,
 }
 
+/// Keep the header separately from the rows. A newly read mail may leave the
+/// unread results, but only in the same folder and with the same filters.
+pub(super) struct AutoRead {
+    mail: MessageSummary,
+    folder: Option<FolderId>,
+    all_inboxes: bool,
+    quick: rustle_storage::QuickFilter,
+    search: Option<String>,
+    place: SearchPlace,
+}
+
 impl MailState {
+    /// What the reading pane displays. Row actions always use the selection instead.
+    pub fn reading(&self) -> Option<&MessageSummary> {
+        self.selected().or_else(|| {
+            let mail = &self.auto_read.as_ref()?.mail;
+            matches!(&self.body, BodyView::Ready(id, _) if *id == mail.id).then_some(mail)
+        })
+    }
+
+    pub(super) fn keep_reading(&self) -> bool {
+        let Some(open) = &self.auto_read else { return false };
+        if !self.marked.is_empty()
+            || self.selected_folder != open.folder
+            || self.all_inboxes != open.all_inboxes
+            || self.quick != open.quick
+            || self.search != open.search
+            || self.search_place != open.place
+            || !matches!(&self.body, BodyView::Ready(id, _) if *id == open.mail.id)
+        {
+            return false;
+        }
+        let Ok(Some(mail)) = self.store.message_summary(open.mail.id) else { return false };
+        mail.folder_id == open.mail.folder_id
+            && mail.uid == open.mail.uid
+            && mail.flags.seen
+            && !self.is_held(&mail)
+            && self.store.snoozed().is_ok_and(|all| !all.iter().any(|(m, _)| m.id == mail.id))
+    }
+
     /// Drop any open body and its unpacked pictures/HTML so buffers don't stay resident.
     pub(super) fn clear_body(&mut self) {
         self.body = BodyView::Nothing;
+        self.auto_read = None;
         self.read_later = None;
         self.downloading_pictures = None;
         self.pictures.clear();
@@ -38,6 +78,7 @@ impl MailState {
         let mut cmds = Vec::new();
         let already_shown = matches!(&self.body, BodyView::Ready(b, _) | BodyView::Loading(b) if *b == id);
         if !already_shown {
+            self.auto_read = None;
             self.left_unread = None;
             if self.show_cached(id) {
                 cmds.extend(self.load_pictures(false));
@@ -105,6 +146,18 @@ impl MailState {
             return Vec::new();
         }
         self.set_seen_locally(id, true);
+        let unread_only = match &self.search {
+            Some(q) => rustle_storage::SearchQuery::parse(q).is_some_and(|query| query.unread == Some(true)),
+            None => self.quick.unread,
+        };
+        self.auto_read = unread_only.then(|| AutoRead {
+            mail: self.messages[ix].clone(),
+            folder: self.selected_folder,
+            all_inboxes: self.all_inboxes,
+            quick: self.quick.clone(),
+            search: self.search.clone(),
+            place: self.search_place,
+        });
         vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(true), ..Default::default() } }]
     }
 

@@ -15,6 +15,17 @@ thread_local! {
     static HIDDEN: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Hiding the main window leaves separate readers visible.
+pub fn hidden() -> bool {
+    HIDDEN.get()
+}
+
+pub(crate) fn set_hidden(hidden: bool, cx: &mut App) {
+    if HIDDEN.replace(hidden) != hidden {
+        MailView::tray_visibility_changed(cx);
+    }
+}
+
 /// Is there a tray icon to come back from?
 pub fn active() -> bool {
     TRAY.with_borrow(|tray| tray.as_ref().is_some_and(|icon| icon.is_registered()))
@@ -70,7 +81,7 @@ pub fn hide(window: &Window, tell: bool, cx: &mut App) -> bool {
     if !active() || !hide_window(raw) {
         return false;
     }
-    HIDDEN.set(true);
+    set_hidden(true, cx);
     tracing::info!("main window hidden to the tray");
     crate::view::stop_reading();
     if tell && !TOLD.replace(true) {
@@ -87,7 +98,10 @@ pub fn hide(window: &Window, tell: bool, cx: &mut App) -> bool {
 
 /// Show the window again when it was hidden to the tray, and bring it to the front.
 pub fn bring_back(window: &mut Window) {
-    HIDDEN.set(false);
+    if hidden() {
+        // The native show can be posted. Only the next frame is visible reading time.
+        window.on_next_frame(|_, cx| set_hidden(false, cx));
+    }
     let raw = HasWindowHandle::window_handle(&*window).ok().map(|h| h.as_raw());
     if raw.is_some_and(show_window) {
         // Back from the tray: the show is posted (see `show_window`), so activate once

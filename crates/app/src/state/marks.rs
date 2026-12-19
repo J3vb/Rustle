@@ -133,7 +133,7 @@ impl MailState {
 
     /// The scam warning is for mail that came in: never for mail of Sent or Drafts.
     pub fn warns_about_scam(&self, id: MessageId) -> bool {
-        self.loaded().find(|m| m.id == id).is_some_and(|m| !self.holds_own_mail(m.folder_id))
+        self.loaded().chain(self.reading()).find(|m| m.id == id).is_some_and(|m| !self.holds_own_mail(m.folder_id))
     }
 
     /// Where Move to Junk on the scam warning sends this one mail: its account's Junk

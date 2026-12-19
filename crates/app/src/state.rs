@@ -161,6 +161,8 @@ pub struct MailState {
     pub downloading_pictures: Option<MessageId>,
     pub last_sync: Option<chrono::DateTime<chrono::Local>>,
     pub body: BodyView,
+    /// The mail that reading took out of this window's unread results.
+    auto_read: Option<body::AutoRead>,
     /// While set, the list shows search results from all folders instead of one folder.
     pub search: Option<String>,
     quick: rustle_storage::QuickFilter, // see state/quick.rs
@@ -267,7 +269,7 @@ impl MailState {
     /// False when none of them is on the list.
     pub fn removed_elsewhere(&mut self, ids: &[MessageId]) -> bool {
         let set: HashSet<MessageId> = ids.iter().copied().collect();
-        if !self.loaded().any(|m| set.contains(&m.id)) {
+        if !self.loaded().chain(self.reading()).any(|m| set.contains(&m.id)) {
             return false;
         }
         self.take_out(ids);
@@ -302,6 +304,7 @@ impl MailState {
             downloading_pictures: None,
             last_sync: None,
             body: BodyView::Nothing,
+            auto_read: None,
             search: None,
             quick: Default::default(),
             search_place: Default::default(),

@@ -165,7 +165,7 @@ impl MailView {
             || self.keys_open
             || self.notices_open
             || self.screen != Screen::Mail
-            || self.state.selected().map(|m| m.id) != Some(id)
+            || self.state.reading().map(|m| m.id) != Some(id)
     }
 
     /// Once per frame, before the pictures' virus checks start: the original look

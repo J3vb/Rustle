@@ -80,6 +80,7 @@ impl MailState {
     /// Keep a failed list distinct from an empty one, without leaving old rows actionable.
     pub fn list_failed(&mut self, e: rustle_storage::StoreError) {
         error!(error = %e, "could not load the mail list");
+        self.clear_body();
         self.show_messages(Vec::new());
         self.list_error = Some(match e {
             rustle_storage::StoreError::InvalidInput(message) => message.into(),
@@ -131,7 +132,7 @@ impl MailState {
             self.marked.retain(|id| present.contains(id));
             self.settle_marks();
         }
-        if self.selected_message.is_none() {
+        if self.selected_message.is_none() && !self.keep_reading() {
             self.clear_body();
         }
     }
@@ -352,6 +353,9 @@ impl MailState {
 
     /// What the row under the last message should offer.
     pub fn footer(&self) -> ListFooter {
+        if self.list_error.is_some() {
+            return ListFooter::None;
+        }
         if self.has_more {
             ListFooter::MoreHere
         } else if self.search.is_some() || self.all_inboxes {

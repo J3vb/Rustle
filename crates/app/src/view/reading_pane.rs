@@ -15,6 +15,17 @@ impl MailView {
         pane
     }
 
+    fn message_buttons(&self, id: MessageId, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if self.state.selected().is_some() {
+            return self.render_actions("message-actions", cx).into_any_element();
+        }
+        // The unread filter removed this row. Its actions are available in a dedicated reader.
+        hint_button("open-filtered-mail", "Open in its own window", "")
+            .debug_selector(|| "open-filtered-mail".into())
+            .on_click(cx.listener(move |this, _, _, cx| this.pop_out(id, cx)))
+            .into_any_element()
+    }
+
     pub(super) fn render_message_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pane = div()
             .id("reading")
@@ -50,7 +61,7 @@ impl MailView {
                         .child("Ctrl+click adds a message, Shift+click selects a range, Esc goes back to one."),
                 );
         }
-        let Some(m) = self.state.selected() else {
+        let Some(m) = self.state.reading() else {
             return pane.items_center().justify_center().text_sm().text_color(Theme::muted()).child("Select a message");
         };
 
@@ -136,9 +147,9 @@ impl MailView {
                             ),
                     ),
             )
-            .child(self.render_actions("message-actions", cx))
-            .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
-            .when(self.snooze_menu, |d| d.child(self.render_snooze_menu(cx)))
+            .child(self.message_buttons(m.id, cx))
+            .when(count == 1 && self.move_menu, |d| d.child(self.render_move_menu(cx)))
+            .when(count == 1 && self.snooze_menu, |d| d.child(self.render_snooze_menu(cx)))
             .children(self.render_thread_note(cx))
             .child(self.render_body(m.id, cx));
         if !self.shows_page(m.id) {

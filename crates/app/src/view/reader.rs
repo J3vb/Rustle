@@ -34,6 +34,16 @@ pub fn quit_from_anywhere(cx: &mut gpui::App) {
 }
 
 impl MailView {
+    /// A hidden window may not draw again, so cancel its read timer synchronously.
+    pub fn tray_visibility_changed(cx: &mut gpui::App) {
+        if let Some(main) = cx.try_global::<MainWindow>().and_then(|main| main.0.upgrade()) {
+            main.update(cx, |view, cx| {
+                view.read_timer = None;
+                cx.notify();
+            });
+        }
+    }
+
     /// The view of a window that shows one mail. It has no folder list, saves no layout
     /// or settings and shows no notices or reminders: the main window does all that.
     /// `settings` are the main window's, so the text looks the same in both.

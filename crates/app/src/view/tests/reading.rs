@@ -183,3 +183,56 @@ fn reading_requires_one_continuous_interval_with_the_message_visible(cx: &mut Te
     cx.run_until_parked();
     view.read_with(cx, |v, _| assert!(v.state.messages[1].flags.seen));
 }
+
+#[gpui::test]
+fn hiding_to_the_tray_interrupts_reading_even_before_the_next_frame(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.update(|_, cx| set_main_window(&view, cx));
+    cache_for_reading(&view, cx, 1);
+    click(cx, "message-1");
+    cx.executor().advance_clock(READ_DELAY / 2);
+    cx.update(|_, cx| crate::tray::set_hidden(true, cx));
+    view.read_with(cx, |v, _| assert!(v.read_timer.is_none()));
+    cx.executor().advance_clock(READ_DELAY);
+    cx.run_until_parked();
+    cx.update(|_, cx| crate::tray::set_hidden(false, cx));
+    cx.run_until_parked();
+    cx.executor().advance_clock(READ_DELAY / 2);
+    cx.run_until_parked();
+    assert!(rec.take().iter().all(|cmd| !matches!(cmd, Command::SetFlags { .. })));
+    cx.executor().advance_clock(READ_DELAY);
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(v.state.messages[1].flags.seen));
+}
+
+#[gpui::test]
+fn the_unread_filter_drops_the_row_but_keeps_the_mail_on_screen(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| {
+        v.set_quick_filter(rustle_storage::QuickFilter { unread: true, ..Default::default() }, cx);
+    });
+    cx.run_until_parked();
+    let message = open_first_with_body(&view, cx, b"Subject: Test\r\n\r\nKeep this text");
+    cx.executor().advance_clock(READ_DELAY);
+    cx.run_until_parked();
+    let flags = Flags { seen: true, ..Default::default() };
+    view.read_with(cx, |v, _| {
+        assert!(v.state.messages[0].flags.seen);
+        v.state.store().set_message_flags(message, flags).unwrap();
+    });
+    rec.events.try_send(Event::FlagsUpdated { message, flags }).unwrap();
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("body").is_some());
+    assert!(cx.debug_bounds("delete").is_none());
+    view.read_with(cx, |v, _| {
+        assert!(v.state.messages.iter().all(|m| m.id != message));
+        assert!(v.state.selection().is_empty());
+        assert_eq!(v.state.reading().unwrap().id, message);
+    });
+    click(cx, "open-filtered-mail");
+    let windows = own_windows(&view, cx);
+    assert_eq!(windows[0].0, message);
+    click(cx, "message-0");
+    view.read_with(cx, |v, _| assert_eq!(v.state.reading().unwrap().id, v.state.messages[0].id));
+}

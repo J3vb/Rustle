@@ -43,6 +43,9 @@ impl MailView {
 
     fn visible_unread(&self) -> Option<MessageId> {
         let id = self.state.read_later?;
+        if !self.reader && crate::tray::hidden() {
+            return None;
+        }
         if self.away.away.locking || self.page_is_covered(id) || self.state.selection_len() != 1 {
             return None;
         }
@@ -206,9 +209,9 @@ impl MailView {
     /// The next page of stored mail, asked for when the end of the list came into view.
     pub(super) fn show_more_messages(&mut self, cx: &mut Context<Self>) {
         self.more_scheduled = false;
-        if self.state.show_more() {
-            cx.notify();
-        }
+        // A refresh can shrink the list or replace it with a load error too.
+        self.state.show_more();
+        cx.notify();
     }
 
     pub(super) fn load_older(&mut self, cx: &mut Context<Self>) {
