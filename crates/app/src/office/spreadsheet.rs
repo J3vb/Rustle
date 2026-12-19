@@ -61,6 +61,7 @@ pub(super) fn hidden_columns(sheet: &Document<'_>) -> Result<[bool; MAX_COLS], S
 
 pub(super) struct Formats {
     ids: Vec<u32>,
+    percentages: std::collections::HashMap<u32, usize>,
     mac_epoch: bool,
 }
 
@@ -71,15 +72,24 @@ impl Formats {
             .find(|n| is(n, "workbookPr"))
             .is_some_and(|n| matches!(n.attribute("date1904"), Some("1" | "true")));
         let mut ids = Vec::new();
+        let mut percentages = std::collections::HashMap::from([(9, 0), (10, 2)]);
         if let Some(styles) = part(zip, "xl/styles.xml")? {
             let styles = xml(&styles)?;
+            for fmt in styles.descendants().filter(|n| is(n, "numFmt")) {
+                if let Some(id) = fmt.attribute("numFmtId").and_then(|s| s.parse::<u32>().ok())
+                    && id >= 164
+                    && let Some(places) = fmt.attribute("formatCode").and_then(percent_places)
+                {
+                    percentages.insert(id, places);
+                }
+            }
             if let Some(xfs) = styles.descendants().find(|n| is(n, "cellXfs")) {
                 for xf in xfs.children().filter(|n| is(n, "xf")) {
                     ids.push(xf.attribute("numFmtId").and_then(|s| s.parse().ok()).unwrap_or(0));
                 }
             }
         }
-        Ok(Self { ids, mac_epoch })
+        Ok(Self { ids, percentages, mac_epoch })
     }
 
     pub(super) fn number(&self, cell: Node<'_, '_>, value: &str) -> String {
@@ -89,10 +99,11 @@ impl Formats {
         let style = cell.attribute("s").unwrap_or("0").parse::<usize>().unwrap_or(usize::MAX);
         let id = self.ids.get(style).copied().unwrap_or(if style == 0 { 0 } else { u32::MAX });
         let Some(n) = value.parse::<f64>().ok().filter(|n| n.is_finite()) else { return value.into() };
+        if let Some(&places) = self.percentages.get(&id) {
+            return percentage(value, places).unwrap_or_else(|| format!("raw {value}"));
+        }
         match id {
             0 => value.into(),
-            9 if (n * 100.).is_finite() => format!("{:.0}%", n * 100.),
-            10 if (n * 100.).is_finite() => format!("{:.2}%", n * 100.),
             14..=22 if (0.0..3_000_000.0).contains(&n) => {
                 self.date_time(id, n).unwrap_or_else(|| format!("raw {value}"))
             }
@@ -121,8 +132,65 @@ impl Formats {
     }
 }
 
+fn percent_places(code: &str) -> Option<usize> {
+    if code == "0%" {
+        return Some(0);
+    }
+    let digits = code.strip_prefix("0.")?.strip_suffix('%')?;
+    ((1..=12).contains(&digits.len()) && digits.bytes().all(|b| b == b'0')).then_some(digits.len())
+}
+
+/// Excel rounds ties away from zero. Work from the stored decimal digits so
+/// converting to binary and scaling cannot turn a tie into a smaller number.
+fn percentage(value: &str, places: usize) -> Option<String> {
+    if value.len() > 64 || places > 12 {
+        return None;
+    }
+    let number = value.trim_start_matches(['-', '+']);
+    let (mantissa, exponent) = match number.split_once(['E', 'e']) {
+        Some((m, e)) => (m, e.parse::<i32>().ok()?),
+        None => (number, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}").parse::<u128>().ok()?;
+    let scale = exponent.checked_add(2 + places as i32 - fraction.len() as i32)?;
+    let units = if scale >= 0 {
+        digits.checked_mul(10u128.checked_pow(scale as u32)?)?
+    } else if let Some(divisor) = 10u128.checked_pow(scale.unsigned_abs()) {
+        digits / divisor + u128::from(digits % divisor >= divisor / 2)
+    } else {
+        0
+    };
+    let mut text = format!("{units:0width$}", width = places + 1);
+    if places != 0 {
+        text.insert(text.len() - places, '.');
+    }
+    if value.starts_with('-') && units != 0 {
+        text.insert(0, '-');
+    }
+    text.push('%');
+    Some(text)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn percentages_round_decimal_ties_away_from_zero() {
+        for (value, places, shown) in [
+            ("0.125", 0, "13%"),
+            ("-0.125", 0, "-13%"),
+            ("0.124999", 0, "12%"),
+            ("0.10005", 2, "10.01%"),
+            ("9.9995E-1", 2, "100.00%"),
+            ("5e-5", 2, "0.01%"),
+            ("-1e-8", 2, "0.00%"),
+        ] {
+            assert_eq!(super::percentage(value, places).as_deref(), Some(shown));
+        }
+        assert_eq!(super::percent_places("0.000%"), Some(3));
+        assert_eq!(super::percent_places("0%;[Red]0%"), None);
+    }
+
     use crate::office::tests::zip_of;
     use crate::office::{Kind, Preview, preview};
 
