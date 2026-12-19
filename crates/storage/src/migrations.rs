@@ -639,4 +639,33 @@ pub const MIGRATIONS: &[&str] = &[
            AND json_type(OLD.data, '$.server_token') = 'text';
     END;
     "#,
+    // 41: A snooze that ends offline still needs an unread update on the server.
+    r#"
+    CREATE TABLE pending_wakes (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+    );
+    "#,
+    // 42: Only a UIDVALIDITY reset in the same folder can restore a snooze.
+    // The old table lacks the source folder and cannot be matched reliably.
+    r#"
+    DROP TRIGGER messages_keep_snooze;
+    DROP TRIGGER messages_snooze_again;
+    DROP TRIGGER accounts_drop_kept_snoozes;
+    DROP TABLE snoozed_kept;
+    CREATE TABLE snoozed_kept (
+        folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+        message_id_header TEXT NOT NULL,
+        until INTEGER NOT NULL,
+        PRIMARY KEY (folder_id, message_id_header)
+    ) WITHOUT ROWID;
+    CREATE TRIGGER messages_snooze_again AFTER INSERT ON messages
+    WHEN NEW.message_id_header IS NOT NULL AND EXISTS (SELECT 1 FROM snoozed_kept) BEGIN
+        INSERT INTO snoozed (message_id, until)
+        SELECT NEW.id, k.until FROM snoozed_kept k JOIN folders f ON f.id = NEW.folder_id
+        WHERE k.folder_id = NEW.folder_id AND k.message_id_header = NEW.message_id_header
+            AND k.until > unixepoch() AND f.role IS NOT 'trash' AND f.role IS NOT 'junk'
+        ON CONFLICT (message_id) DO NOTHING;
+        DELETE FROM snoozed_kept WHERE folder_id = NEW.folder_id AND message_id_header = NEW.message_id_header;
+    END;
+    "#,
 ];
