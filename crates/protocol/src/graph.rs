@@ -90,9 +90,11 @@ impl GraphClient {
         let mut next = Some(first);
         for _ in 0..MAX_PAGES {
             let Some(url) = next.take() else { break };
+            // A list that is not read to its end must not count as the whole list: the
+            // callers delete what is missing from it.
             if !seen.insert(url.clone()) {
-                tracing::warn!("graph list repeated nextLink; stopping pagination");
-                break;
+                tracing::warn!("graph list repeated nextLink; not using a partial list");
+                return Err(ProtocolError::Http("the server's list never ended".into()));
             }
             let mut page = self.get_json(&url).await?;
             if let Some(items) = page.get_mut("value").and_then(Value::as_array_mut) {
@@ -105,7 +107,8 @@ impl GraphClient {
             next = page.get("@odata.nextLink").and_then(Value::as_str).map(str::to_string);
         }
         if next.is_some() {
-            tracing::warn!(max_pages = MAX_PAGES, "graph list truncated at page limit");
+            tracing::warn!(max_pages = MAX_PAGES, "graph list longer than the page limit; not using a partial list");
+            return Err(ProtocolError::Http("the server's list is too long".into()));
         }
         Ok(out)
     }

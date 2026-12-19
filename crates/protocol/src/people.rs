@@ -101,16 +101,18 @@ impl PeopleClient {
             token = page.get("nextPageToken").and_then(Value::as_str).map(str::to_string);
             match &token {
                 None => break,
+                // A list that is not read to its end must not count as the whole list: the
+                // caller deletes what is missing from it.
                 Some(t) if !seen_tokens.insert(t.clone()) => {
-                    tracing::warn!(list_key, "people contact list repeated pageToken; stopping pagination");
-                    token = None;
-                    break;
+                    tracing::warn!(list_key, "people contact list repeated pageToken; not using a partial list");
+                    return Err(ProtocolError::Http("the server's list never ended".into()));
                 }
                 Some(_) => {}
             }
         }
         if token.is_some() {
-            tracing::warn!(max_pages = MAX_PAGES, list_key, "people contact list truncated at page limit");
+            tracing::warn!(max_pages = MAX_PAGES, list_key, "people contact list too long; not using a partial list");
+            return Err(ProtocolError::Http("the server's list is too long".into()));
         }
         Ok(out)
     }

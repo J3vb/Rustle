@@ -186,6 +186,8 @@ impl DavClient {
             .header(header::CONTENT_TYPE, "text/calendar; charset=utf-8")
             .body(ics.to_string());
         req = match etag {
+            // The server gave no etag last time: "it must be there" is all that can be asked.
+            Some("") => req.header(header::IF_MATCH, "*"),
             Some(tag) => req.header(header::IF_MATCH, tag),
             None => req.header(header::IF_NONE_MATCH, "*"),
         };
@@ -429,8 +431,10 @@ struct DavResponse {
     address_data: Option<String>,
 }
 
-/// Cap XML DOM nodes in a single DAV multistatus reply to prevent CPU/memory bombs.
-const MAX_DAV_XML_NODES: u32 = 50_000;
+/// Cap XML DOM nodes in a single DAV multistatus reply to prevent CPU/memory bombs. One
+/// event in the list of all events is about 20 nodes, so this allows some 50,000 events;
+/// the answer itself is also capped at 20 MB.
+const MAX_DAV_XML_NODES: u32 = 1_000_000;
 
 fn parse_multistatus(xml: &str, base: &Url) -> Result<Vec<DavResponse>, ProtocolError> {
     let opts = roxmltree::ParsingOptions { nodes_limit: MAX_DAV_XML_NODES, ..Default::default() };
@@ -631,7 +635,7 @@ END:VCARD</card:address-data></d:prop></d:propstat></d:response></d:multistatus>
         );
         assert_eq!(href_from_url("/plain/path?x=1"), "/plain/path?x=1");
         let mut huge = String::from(r#"<d:multistatus xmlns:d="DAV:">"#);
-        for _ in 0..50_010 {
+        for _ in 0..MAX_DAV_XML_NODES + 10 {
             huge.push_str("<x/>");
         }
         huge.push_str("</d:multistatus>");

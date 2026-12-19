@@ -100,6 +100,19 @@ async fn never_follows_a_next_link_to_another_server() {
     assert_eq!(seen.lock().unwrap().len(), 1, "the token never left for evil.example");
 }
 
+/// Audit, Dec 2026: a list that loops was used as if it were complete, and calendars
+/// missing from it were deleted here.
+#[tokio::test]
+async fn a_list_that_never_ends_is_an_error_not_a_short_list() {
+    let routes = vec![(
+        "/v1.0/me/calendars",
+        r##"{"value":[{"id":"a","name":"A"}],"@odata.nextLink":"{SELF}/me/calendars?page=2"}"##.to_string(),
+    )];
+    let (base, _) = serve(routes).await;
+    let g = GraphClient::new("tok", &base).unwrap();
+    assert!(g.list_calendars().await.is_err());
+}
+
 #[tokio::test]
 async fn creates_changes_and_deletes_events() {
     let reply = r##"{"id":"new1","changeKey":"c2","subject":"Lunch","isAllDay":false,
