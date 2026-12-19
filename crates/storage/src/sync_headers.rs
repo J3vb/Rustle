@@ -1,7 +1,7 @@
 //! Store a batch of IMAP headers and its high-water mark together.
 
 use rusqlite::{OptionalExtension, params};
-use rustle_domain::{Account, Folder, FolderId, FolderRole, MessageHeaders, MessageId};
+use rustle_domain::{Account, AccountId, Folder, FolderId, FolderRole, MessageHeaders, MessageId};
 
 use crate::{LOCAL_FLAGS_WIN, Result, Store, StoreError, threads, write_tx};
 
