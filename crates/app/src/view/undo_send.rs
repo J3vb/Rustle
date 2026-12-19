@@ -86,6 +86,10 @@ impl MailView {
         cx.notify();
     }
 
+    pub(super) fn undo_send_showing(&self) -> bool {
+        self.undo_send.as_ref().is_some_and(|u| u.id.is_some())
+    }
+
     pub(super) fn render_undo_send(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         self.undo_send.as_ref().filter(|u| u.id.is_some())?;
         Some(

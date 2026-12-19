@@ -56,7 +56,9 @@ impl Collapsed {
 pub fn is_under(child: &Folder, parent: &Folder) -> bool {
     match parent.delimiter.as_deref().filter(|d| !d.is_empty()) {
         Some(d) => {
-            child.path.len() > parent.path.len() + d.len() && child.path.starts_with(&format!("{}{d}", parent.path))
+            child.path.len() > parent.path.len() + d.len()
+                && child.path.starts_with(parent.path.as_str())
+                && child.path[parent.path.len()..].starts_with(d)
         }
         None => false,
     }

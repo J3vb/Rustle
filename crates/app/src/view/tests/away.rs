@@ -429,3 +429,36 @@ fn lock_now_closes_text_and_popped_compose_windows_and_blanks_view(cx: &mut Test
     let drafts_after = view.read_with(cx, |v, _| v.state.store().list_drafts().unwrap().len());
     assert_eq!(drafts_after, drafts_before + 1, "popped compose kept as a draft");
 }
+
+#[gpui::test]
+fn lock_now_flushes_held_delete_and_clears_own_clipboard(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    cx.simulate_keystrokes("down");
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    rec.take();
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+        crate::view::write_clipboard("secret from mail".to_string(), cx);
+    });
+    let _locked = locks(&view, cx);
+
+    // Press Delete: the delete is held for 5s undo, not yet sent to the engine.
+    cx.simulate_keystrokes("delete");
+    cx.run_until_parked();
+    assert_eq!(moves_and_deletes(&rec), vec![], "delete starts held for undo");
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("secret from mail"));
+
+    // Locking immediately flushes the held delete and clears Rustle's clipboard text.
+    view.update(cx, |v, cx| v.lock_now(Why::Asked, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        moves_and_deletes(&rec),
+        vec![Command::Delete(vec![first])],
+        "lock_now flushed the held delete before shutting down the engine"
+    );
+    assert!(
+        cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default().is_empty(),
+        "clipboard cleared on lock"
+    );
+}

@@ -175,7 +175,7 @@ pub async fn sync_account_kept(
             }
         };
 
-        let mut report = match sync_folders(store, &mut session, backend, creds, account, opts).await {
+        let (mut report, healthy) = match sync_folders(store, &mut session, backend, creds, account, opts).await {
             Ok(r) => r,
             Err(e) => {
                 session.logout().await;
@@ -193,7 +193,13 @@ pub async fn sync_account_kept(
             ms = report.duration.as_millis() as u64,
             "sync finished"
         );
-        (Ok(report), Some(session))
+        let keep = if healthy {
+            Some(session)
+        } else {
+            drop(session);
+            None
+        };
+        (Ok(report), keep)
     }
     .instrument(span)
     .await
@@ -322,15 +328,12 @@ async fn older_batch(
     folder: &rustle_domain::Folder,
     opts: &SyncOptions,
 ) -> Result<OlderReport, EngineError> {
-    let folder_guard = opts.folder_locks.lock(folder.id).await;
+    let _folder_guard = opts.folder_locks.lock(folder.id).await;
     let status = session.examine(&folder.path).await?;
     if store.set_uid_validity(folder.id, status.uid_validity)? {
-        // Release before delegating to `sync_folder`, which takes the same per-folder lock.
-        drop(folder_guard);
-        // The server renumbered the folder, so "older than what we have" means
-        // nothing now. A normal sync rebuilds the folder.
+        // Keep `_folder_guard` held while rebuilding the folder so no concurrent sync can race in.
         info!("UIDVALIDITY changed; syncing the folder instead");
-        let r = sync_folder(store, session, folder.id, &folder.path, opts).await?;
+        let r = sync_folder_locked(store, session, folder.id, &folder.path, opts).await?;
         return Ok(OlderReport { loaded: r.new_messages, remaining: store.older_on_server(folder.id)? as usize });
     }
     let watch = opts.leaving.watch(folder.id);
@@ -361,7 +364,7 @@ async fn sync_folders(
     creds: &dyn CredentialSource,
     account: &Account,
     opts: &SyncOptions,
-) -> Result<SyncReport, EngineError> {
+) -> Result<(SyncReport, bool), EngineError> {
     let mut report = SyncReport::default();
     let remote = session.list_folders().await?;
 
@@ -380,7 +383,7 @@ async fn sync_folders(
     let by_path: HashMap<&str, &rustle_domain::Folder> = local_folders.iter().map(|f| (f.path.as_str(), f)).collect();
     let selectable_total = remote.iter().filter(|f| f.selectable).count();
     // New connections this round, and whether the round ended before every folder was tried.
-    let (mut connected_again, mut gave_up) = (0, false);
+    let (mut connected_again, mut gave_up, mut session_healthy) = (0, false, true);
     let mut reached = 0;
     for rf in remote.iter().filter(|f| f.selectable) {
         reached += 1;
@@ -403,8 +406,9 @@ async fn sync_folders(
         if !error.connection_lost() && session.is_alive().await {
             continue;
         }
+        session_healthy = false;
         if reached == selectable_total {
-            // That was the last folder: no new connection for nothing.
+            // That was the last folder: no new connection for nothing, and never cache the broken one.
             break;
         }
         // This connection is of no use any more: the other folders get a new one. A few
@@ -424,6 +428,7 @@ async fn sync_folders(
             Ok(fresh) => {
                 debug!("connected again for the other folders");
                 *session = fresh;
+                session_healthy = true;
                 connected_again += 1;
             }
             Err(e) if e.is_auth() => {
@@ -445,14 +450,13 @@ async fn sync_folders(
             }
         }
     }
-    Ok(report)
+    Ok((report, session_healthy))
 }
 
 /// Up to this many stored messages, a server without a change counter is asked for all their
 /// flags in one go; above it, for the unread and the flagged ones only.
 const FLAGS_IN_ONE_QUESTION: usize = 500;
 
-#[expect(clippy::too_many_lines, reason = "the steps of one folder sync in order; split when it next grows")]
 pub(crate) async fn sync_folder(
     store: &Store,
     session: &mut dyn MailSession,
@@ -461,17 +465,29 @@ pub(crate) async fn sync_folder(
     opts: &SyncOptions,
 ) -> Result<SyncReport, EngineError> {
     let _folder_guard = opts.folder_locks.lock(folder).await;
+    sync_folder_locked(store, session, folder, path, opts).await
+}
+
+#[expect(clippy::too_many_lines, reason = "the steps of one folder sync in order; split when it next grows")]
+async fn sync_folder_locked(
+    store: &Store,
+    session: &mut dyn MailSession,
+    folder: rustle_domain::FolderId,
+    path: &str,
+    opts: &SyncOptions,
+) -> Result<SyncReport, EngineError> {
     let mut report = SyncReport::default();
     // Before the server is asked anything: mail that starts leaving from here on may
     // still be in the server's answers.
     let leaving = opts.leaving.watch(folder);
-    // Mail found by a folder's first sync was already there; it is not "new mail".
-    let synced_before = store.folder_was_synced(folder)?;
     let status = session.examine(path).await?;
     let renumbered = store.set_uid_validity(folder, status.uid_validity)?;
     if renumbered {
         info!("UIDVALIDITY changed; refetching folder");
     }
+    // Read after `set_uid_validity`: a UIDVALIDITY reset clears `last_synced` so a retried
+    // rebuild never mistakes up to 2,000 old unread messages for brand-new mail.
+    let synced_before = store.folder_was_synced(folder)?;
 
     let (clips_done, threads_done) = (store.attachments_checked(folder)?, store.threads_checked(folder)?);
     if !clips_done || !threads_done {
@@ -520,13 +536,14 @@ pub(crate) async fn sync_folder(
                 }
                 changes
             };
-            if store.flags_changed_here_after(folder, keep_after)? {
-                // A flag kept from a change made here: the next sync must look again.
-                store.set_sync_mark(folder, None)?;
-            } else if report.flag_changes > 0 && leaving.left_out().is_empty() {
-                // With mail leaving, the mark may be from before a move that can still fail.
-                store.set_sync_mark(folder, mark.as_deref())?;
-            }
+            let next_mark = if report.flag_changes > 0 && leaving.left_out().is_empty() {
+                mark.as_deref()
+            } else if leaving.left_out().is_empty() {
+                stored_mark.as_deref()
+            } else {
+                None
+            };
+            store.set_sync_mark_if_unchanged(folder, next_mark, None, Some(keep_after))?;
         }
         store.mark_folder_synced(folder)?;
         report.unchanged_folders = 1;
@@ -543,10 +560,7 @@ pub(crate) async fn sync_folder(
     };
     if let Some(since) = since.filter(|_| status.exists == 0) {
         // No mail in the folder, so no flags either: nothing to ask.
-        store.set_sync_mark(
-            folder,
-            mark.as_deref().filter(|_| store.sync_mark(folder).is_ok_and(|m| m == stored_mark)),
-        )?;
+        store.set_sync_mark_if_unchanged(folder, mark.as_deref(), Some(stored_mark.as_deref()), None)?;
         store.mark_folder_synced(folder)?;
         report.unchanged_folders = 1;
         debug!(since, "empty folder, only the change counter moved");
@@ -560,12 +574,11 @@ pub(crate) async fn sync_folder(
                 // the server's answer is from before that change.
                 // The same goes for a flag changed here a moment ago, which is kept.
                 let keep_after = unix_now() - opts.local_flags_seconds;
-                let untouched =
-                    store.sync_mark(folder)? == stored_mark && !store.flags_changed_here_after(folder, keep_after)?;
+                let expected = store.sync_mark(folder)? == stored_mark;
                 report.flag_changes = store.update_flags(folder, &flags, keep_after)?;
                 // Mail leaving meanwhile: its move can still fail, and then the next sync must look.
-                let untouched = untouched && leaving.left_out().is_empty();
-                store.set_sync_mark(folder, mark.as_deref().filter(|_| untouched))?;
+                let candidate = if expected && leaving.left_out().is_empty() { mark.as_deref() } else { None };
+                store.set_sync_mark_if_unchanged(folder, candidate, None, Some(keep_after))?;
                 store.mark_folder_synced(folder)?;
                 report.unchanged_folders = usize::from(report.flag_changes == 0);
                 debug!(flags = report.flag_changes, "only flags could have changed, asked for those");
@@ -641,19 +654,20 @@ pub(crate) async fn sync_folder(
     }
 
     let existing: Vec<u32> = local_uids.iter().copied().filter(|u| server_set.contains(u)).collect();
-    let mut kept_here = false;
-    if !existing.is_empty() {
+    let keep_after = if !existing.is_empty() {
         let keep_after = unix_now() - opts.local_flags_seconds;
         let flags = session.fetch_flags(&existing).await?;
         report.flag_changes = store.update_flags(folder, &flags, keep_after)?;
-        kept_here = store.flags_changed_here_after(folder, keep_after)?;
-    }
+        Some(keep_after)
+    } else {
+        None
+    };
 
-    // Written last: the mail rows changed above cleared the old mark. When a flag
-    // changed here was kept over the server's, no mark: the next sync looks again.
-    // The same when mail was leaving: if that move fails, the next sync must bring it back.
-    let look_again = kept_here || left_out > 0 || !leaving.left_out().is_empty();
-    store.set_sync_mark(folder, if look_again { None } else { mark.as_deref() })?;
+    // Written atomically last: when a flag changed here was kept over the server's (or changed
+    // concurrently right before this commit), or mail was leaving, clear the mark so the next sync looks again.
+    let look_again = left_out > 0 || !leaving.left_out().is_empty();
+    let candidate = if look_again { None } else { mark.as_deref() };
+    store.set_sync_mark_if_unchanged(folder, candidate, None, keep_after)?;
     store.mark_folder_synced(folder)?;
     debug!(
         server = server_uids.len(),

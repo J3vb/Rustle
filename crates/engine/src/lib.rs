@@ -55,6 +55,10 @@ pub enum EngineError {
     /// Something the user can correct in the form.
     #[error("{0}")]
     Invalid(String),
+    /// Sending timed out or dropped after handing the message to the SMTP server;
+    /// automatic retries stop so the user can check Sent and avoid duplicate delivery.
+    #[error("{0}")]
+    SendUncertain(String),
 }
 
 impl From<rustle_protocol::ProtocolError> for EngineError {
@@ -63,6 +67,7 @@ impl From<rustle_protocol::ProtocolError> for EngineError {
             e if e.is_auth() => EngineError::Auth(e.to_string()),
             // Trying again will not help: the user has to change the message.
             rustle_protocol::ProtocolError::Rejected(_) => EngineError::Invalid(e.to_string()),
+            rustle_protocol::ProtocolError::SendUncertain(_) => EngineError::SendUncertain(e.to_string()),
             e if e.connection_lost() || e.half_read() => EngineError::Lost(e.to_string()),
             e if e.not_understood() => EngineError::NotUnderstood(e.to_string()),
             e => EngineError::Server(e.to_string()),
@@ -93,6 +98,7 @@ impl EngineError {
             EngineError::Lost(t) => EngineError::Lost(t.clone()),
             EngineError::NotUnderstood(t) => EngineError::NotUnderstood(t.clone()),
             EngineError::Invalid(t) => EngineError::Invalid(t.clone()),
+            EngineError::SendUncertain(t) => EngineError::SendUncertain(t.clone()),
             // These cannot be copied: the same words, as a sign-in problem where that is
             // what it is, so whoever asks for a new sign-in sees every copy.
             other if other.needs_sign_in() => EngineError::Auth(other.to_string()),

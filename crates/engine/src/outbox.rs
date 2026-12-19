@@ -46,7 +46,7 @@ pub fn now_ms() -> i64 {
 pub(crate) fn after_failure(e: &EngineError) -> (OutboxState, Kept) {
     if e.needs_sign_in() {
         (OutboxState::SignIn, Kept::Stopped)
-    } else if matches!(e, EngineError::Invalid(_)) {
+    } else if matches!(e, EngineError::Invalid(_) | EngineError::SendUncertain(_)) {
         (OutboxState::Stopped, Kept::Stopped)
     } else {
         (OutboxState::Waiting, Kept::WillRetry)
@@ -181,6 +181,7 @@ mod tests {
     fn only_trouble_reaching_the_server_is_tried_again() {
         use rustle_domain::OutboxState::*;
         assert_eq!(after_failure(&EngineError::Server("timed out".into())), (Waiting, Kept::WillRetry));
+        assert_eq!(after_failure(&EngineError::SendUncertain("reply lost".into())), (Stopped, Kept::Stopped));
         assert_eq!(after_failure(&EngineError::Invalid("bad address".into())), (Stopped, Kept::Stopped));
         assert_eq!(after_failure(&EngineError::Auth("535".into())), (SignIn, Kept::Stopped));
     }

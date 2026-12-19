@@ -124,13 +124,18 @@ impl MailView {
         };
         let thread = raw.as_deref().map(rustle_protocol::mime::thread_info).unwrap_or_default();
         // Mail sent to one of the account's other addresses (in To or Cc) is answered from that address.
-        let to_alias = message.as_ref().and_then(|m| {
-            let got = |e: &str| {
-                m.to.iter().any(|a| a.email.eq_ignore_ascii_case(e))
-                    || thread.cc.iter().any(|c| crate::compose_logic::email_of(c).eq_ignore_ascii_case(e))
-            };
-            senders.iter().find(|s| s.account == account && s.alias && got(&s.email)).map(|s| s.email.clone())
-        });
+        // A brand-new message starts from the account's primary address, not whichever mail happens to be selected.
+        let to_alias = (kind != ComposeKind::New)
+            .then(|| {
+                message.as_ref().and_then(|m| {
+                    let got = |e: &str| {
+                        m.to.iter().any(|a| a.email.eq_ignore_ascii_case(e))
+                            || thread.cc.iter().any(|c| crate::compose_logic::email_of(c).eq_ignore_ascii_case(e))
+                    };
+                    senders.iter().find(|s| s.account == account && s.alias && got(&s.email)).map(|s| s.email.clone())
+                })
+            })
+            .flatten();
         // All of the account's addresses stay out of reply-all.
         let mine: Vec<&str> = senders.iter().filter(|s| s.account == account).map(|s| s.email.as_str()).collect();
         let mut seed = seed(kind, message.as_ref(), &text, &thread, names, &mine);
@@ -142,6 +147,9 @@ impl MailView {
         let view = cx.new(|cx| {
             ComposeView::new(kind, seed, senders, account, cx).with_store(store).prefer_sender(to_alias.as_deref())
         });
+        if !self.reader && self.screen != Screen::Mail {
+            self.show_screen(Screen::Mail, cx);
+        }
         self.show_drafts = false;
         self.show_outbox = false;
         self.show_compose(view, cx);

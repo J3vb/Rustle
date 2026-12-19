@@ -1,9 +1,14 @@
 //! Lock when away, in the main window: watch for the user going away and lock.
 //! When to lock is decided in `crate::away`; `main.rs` swaps the window for the unlock screen.
 
-use gpui::{Context, EventEmitter, Subscription};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::MailView;
+use gpui::{Context, EventEmitter, Subscription, Window};
+use rustle_webpane::HasWindowHandle;
+
+use super::{MailView, web::Web};
 use crate::away::{Away, CHECK_EVERY, Why};
 
 /// The main window locked itself: close it and ask for the password again.
@@ -21,6 +26,8 @@ impl EventEmitter<Locked> for MailView {}
 #[derive(Default)]
 pub struct AwayWatch {
     pub away: Away,
+    /// Shared with background attachment/save threads so locking aborts disk writes and opens.
+    locked: Arc<AtomicBool>,
     started: bool,
     _keys: Option<Subscription>,
     /// Closes when the engine stopped after a lock; `main.rs` waits for it before a new engine starts.
@@ -34,10 +41,22 @@ pub struct AwayWatch {
 /// screen says to look in Sent before sending it again.
 pub const SEND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Immediately hide an OS window whose destruction must wait for WebView2 startup so no mail stays visible on lock.
+pub(crate) fn hide_deferred_window(window: &Window) {
+    if let Some(raw) = HasWindowHandle::window_handle(window).ok().map(|h| h.as_raw()) {
+        let _ = rustle_winshell::tray::hide_window(raw);
+    }
+}
+
 /// Close the window that shows `view`, keeping a reply being written as a draft.
 fn close_window_of(view: &gpui::WeakEntity<MailView>, cx: &mut gpui::App) {
     let Some(entity) = view.upgrade() else { return };
-    entity.update(cx, |v, cx| v.keep_draft_now(cx));
+    entity.update(cx, |v, cx| {
+        v.away.away.locking = true;
+        v.away.locked.store(true, Ordering::SeqCst);
+        v.clear_web_for_lock();
+        v.keep_draft_now(cx);
+    });
     for window in cx.windows() {
         let Some(handle) = window.downcast::<MailView>() else { continue };
         if handle.entity(cx).is_ok_and(|e| e == entity) {
@@ -45,6 +64,8 @@ fn close_window_of(view: &gpui::WeakEntity<MailView>, cx: &mut gpui::App) {
             let _ = handle.update(cx, |reader, window, cx| {
                 if reader.ready_to_close(cx) {
                     window.remove_window();
+                } else {
+                    hide_deferred_window(window);
                 }
             });
         }
@@ -52,6 +73,20 @@ fn close_window_of(view: &gpui::WeakEntity<MailView>, cx: &mut gpui::App) {
 }
 
 impl MailView {
+    /// Immediately hide and blank any live WebView2 and drop preview workers holding cloned stores.
+    pub(super) fn clear_web_for_lock(&mut self) {
+        if let Web::Ready(pane) = &self.web {
+            pane.borrow_mut().clear();
+        }
+        self.pdfs.clear();
+        self.pdf_big = None;
+        self.office.clear();
+        self.office_task = None;
+        self.picture_worker = None;
+        self.web_page_cache = None;
+        self.dark_page = None;
+    }
+
     /// Keep what is being written in this window as a draft, also a mail still being sent.
     fn keep_draft_now(&mut self, cx: &mut Context<Self>) {
         if let Some(compose) = self.compose.as_deref().cloned() {
@@ -150,8 +185,9 @@ impl MailView {
         !self.reader && self.away.away.password_set
     }
 
-    /// Lock now: keep what is being written as a draft, close the one-mail windows, stop the
-    /// engine, and tell `main.rs` to swap this window for the unlock screen. Dropping the
+    /// Lock now: flush pending deletes, keep what is being written as a draft, hide/blank WebView2
+    /// and child windows, cancel preview workers, dismiss OS notices, clear our clipboard text,
+    /// stop the engine, and tell `main.rs` to swap this window for the unlock screen. Dropping the
     /// window drops the store's connection and the key with it.
     pub fn lock_now(&mut self, why: Why, cx: &mut Context<Self>) {
         if !self.can_lock() || self.away.away.locking {
@@ -183,8 +219,24 @@ impl MailView {
         }
         self.away.waiting = None;
         self.away.away.locking = true;
+        self.away.locked.store(true, Ordering::SeqCst);
         tracing::info!(?why, "locking Rustle");
+        // Flush any undo-held delete to the engine before shutting it down.
+        self.send_held_delete();
         super::stop_reading();
+        super::remove_taskbar_badge();
+        super::clear_own_clipboard(cx);
+        self.clear_web_for_lock();
+        // Dismiss OS notifications (new-mail toasts, reminders, tray hint) so subjects/titles do not linger.
+        let mut tags: HashSet<String> = self.noticed.keys().cloned().collect();
+        tags.extend(self.notice_mail.keys().cloned());
+        tags.extend(self.reminders.showing.iter().map(crate::reminders::Reminder::tag));
+        tags.insert("rustle-in-tray".to_string());
+        for tag in tags {
+            cx.dismiss_system_notification(&tag).detach();
+        }
+        self.noticed.clear();
+        self.notice_mail.clear();
         // A mail still being sent after the wait is kept as a draft too: a copy in Drafts is
         // better than a mail that is lost. The unlock screen says so.
         let mut composes: Vec<_> = self.compose.as_deref().cloned().into_iter().collect();
@@ -206,9 +258,14 @@ impl MailView {
             if let Some(handle) = window.downcast::<MailView>() {
                 if handle.entity(cx).is_ok_and(|e| e != me) {
                     let _ = handle.update(cx, |reader, window, cx| {
+                        reader.away.away.locking = true;
+                        reader.away.locked.store(true, Ordering::SeqCst);
+                        reader.clear_web_for_lock();
                         reader.keep_draft_now(cx);
                         if reader.ready_to_close(cx) {
                             window.remove_window();
+                        } else {
+                            hide_deferred_window(window);
                         }
                     });
                 }
@@ -223,6 +280,8 @@ impl MailView {
                 let _ = handle.update(cx, |p, window, cx| {
                     if p.ready_to_close(cx) {
                         window.remove_window();
+                    } else {
+                        hide_deferred_window(window);
                     }
                 });
             }
@@ -240,13 +299,27 @@ impl MailView {
         cx.emit(Locked { why, not_kept, reminders });
     }
 
-    /// The store, unless a lock has started (for work that waited on the user, such as a save window).
-    pub(super) fn store_if_unlocked(&self, cx: &gpui::App) -> Option<rustle_storage::Store> {
-        let locked = match &self.main {
+    /// True once a lock has started (or the main window is gone for a one-mail window).
+    pub fn is_locked(&self, cx: &gpui::App) -> bool {
+        match &self.main {
             Some(main) => main.upgrade().is_none_or(|m| m.read(cx).away.away.locking),
             None => self.away.away.locking,
-        };
-        (!locked).then(|| self.state.store().clone())
+        }
+    }
+
+    /// Atomic lock flag shared with detached worker threads so scans/saves abort on lock.
+    pub(super) fn lock_flag(&self, cx: &gpui::App) -> Arc<AtomicBool> {
+        match &self.main {
+            Some(main) => {
+                main.upgrade().map_or_else(|| Arc::new(AtomicBool::new(true)), |m| m.read(cx).away.locked.clone())
+            }
+            None => self.away.locked.clone(),
+        }
+    }
+
+    /// The store, unless a lock has started (for work that waited on the user, such as a save window).
+    pub(super) fn store_if_unlocked(&self, cx: &gpui::App) -> Option<rustle_storage::Store> {
+        (!self.is_locked(cx)).then(|| self.state.store().clone())
     }
 
     /// After unlocking: the reminders a lock kept.

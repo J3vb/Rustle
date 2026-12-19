@@ -10,6 +10,16 @@ use super::{Engine, Event};
 use crate::EngineError;
 
 impl Engine {
+    /// Per-account lock serializing calendar sync against SaveEvent/DeleteEvent/WriteInviteAnswer.
+    pub(super) fn calendar_lock(&self, account: AccountId) -> Arc<tokio::sync::Mutex<()>> {
+        self.calendar_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(account)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     /// Tell the UI, then sync the calendar so it holds the server's copy.
     pub(super) async fn after_event_write(&self, result: Result<AccountId, EngineError>, deleted: bool) {
         match result {
@@ -57,6 +67,8 @@ impl Engine {
 
     /// Calendars sync right after mail, on the same schedule.
     pub(super) async fn sync_calendars(&self, account: AccountId) -> Option<Event> {
+        let lock = self.calendar_lock(account);
+        let _guard = lock.lock().await;
         let acc = self.cfg.store.get_account(account).ok()?;
         match crate::calendar::sync_calendars(
             &self.cfg.store,
@@ -133,15 +145,19 @@ impl Engine {
         answer: rustle_calendar::Answer,
     ) {
         let cfg = &self.cfg;
-        let result = crate::calendar::write_invite_answer(
-            &cfg.store,
-            cfg.backend.as_ref(),
-            cfg.credentials.as_ref(),
-            account,
-            &invite,
-            answer,
-        )
-        .await;
+        let result = {
+            let lock = self.calendar_lock(account);
+            let _guard = lock.lock().await;
+            crate::calendar::write_invite_answer(
+                &cfg.store,
+                cfg.backend.as_ref(),
+                cfg.credentials.as_ref(),
+                account,
+                &invite,
+                answer,
+            )
+            .await
+        };
         match result {
             Ok(written) => {
                 let _ = self.events.send(Event::InviteAnswerWritten { account, written }).await;

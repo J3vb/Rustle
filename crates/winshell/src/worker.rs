@@ -32,6 +32,10 @@ const END_WITHIN: Duration = Duration::from_secs(2);
 pub(crate) struct Worker<T> {
     /// `None` only while dropping.
     jobs: Option<mpsc::Sender<Job<T>>>,
+    /// Win32 auto-reset event signaled when a job is queued or the channel closes so
+    /// single-threaded COM workers sleep in `MsgWaitForMultipleObjects` without polling.
+    #[cfg(windows)]
+    wake: Option<Arc<WakeEvent>>,
     /// Closes when the thread has let go of the object.
     ended: mpsc::Receiver<()>,
     /// Asked jobs that ran out of time and still run: later questions get no answer at
@@ -75,6 +79,54 @@ impl Drop for AliveGuard {
 }
 
 #[cfg(windows)]
+struct WakeEvent(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "Win32 event handles are thread-safe kernel objects closed on final Drop")]
+// SAFETY: Win32 event handles may be signaled/waited on across threads; closed only in Drop.
+unsafe impl Send for WakeEvent {}
+
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "Win32 event handles are thread-safe kernel objects closed on final Drop")]
+// SAFETY: Win32 event handles may be signaled/waited on concurrently; closed only in Drop.
+unsafe impl Sync for WakeEvent {}
+
+#[cfg(windows)]
+impl WakeEvent {
+    fn new() -> Option<Arc<Self>> {
+        use windows::Win32::System::Threading::CreateEventW;
+        use windows::core::PCWSTR;
+        // SAFETY: anonymous auto-reset event with default security attributes.
+        #[expect(unsafe_code, reason = "creates an anonymous Win32 auto-reset event")]
+        let handle = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.ok()?;
+        Some(Arc::new(Self(handle)))
+    }
+
+    fn signal(&self) {
+        use windows::Win32::System::Threading::SetEvent;
+        // SAFETY: `self.0` is an open Win32 event handle owned by this `Arc`.
+        #[expect(unsafe_code, reason = "signals this worker's Win32 wake event")]
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned Win32 handle not closed elsewhere.
+            #[expect(unsafe_code, reason = "closes this worker's Win32 wake event")]
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 fn pump_messages() {
     use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
     let mut msg = MSG::default();
@@ -85,6 +137,18 @@ fn pump_messages() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_wake_or_message(wake: &WakeEvent) {
+    use windows::Win32::System::Threading::INFINITE;
+    use windows::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjects, QS_ALLINPUT};
+    let handles = [wake.0];
+    // SAFETY: `wake.0` stays open for the duration of the wait; `QS_ALLINPUT` wakes on any message.
+    #[expect(unsafe_code, reason = "sleeps until a job event or STA window message arrives")]
+    unsafe {
+        let _ = MsgWaitForMultipleObjects(Some(&handles), false, INFINITE, QS_ALLINPUT);
     }
 }
 
@@ -107,6 +171,10 @@ impl<T: 'static> Worker<T> {
         let (jobs, inbox) = mpsc::channel::<Job<T>>();
         let (made, is_made) = mpsc::sync_channel::<bool>(1);
         let (end, ended) = mpsc::sync_channel::<()>(0);
+        #[cfg(windows)]
+        let wake = if single_threaded { WakeEvent::new() } else { None };
+        #[cfg(windows)]
+        let wake_for_thread = wake.clone();
         #[cfg(any(windows, test))]
         let alive = Arc::new(AtomicBool::new(true));
         #[cfg(any(windows, test))]
@@ -127,12 +195,29 @@ impl<T: 'static> Worker<T> {
             let _ = made.send(true);
             #[cfg(windows)]
             if single_threaded {
-                loop {
-                    pump_messages();
-                    match inbox.recv_timeout(Duration::from_millis(50)) {
-                        Ok(job) => job(&object),
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                if let Some(wake) = wake_for_thread {
+                    'sta: loop {
+                        pump_messages();
+                        loop {
+                            match inbox.try_recv() {
+                                Ok(job) => {
+                                    job(&object);
+                                    pump_messages();
+                                }
+                                Err(mpsc::TryRecvError::Empty) => break,
+                                Err(mpsc::TryRecvError::Disconnected) => break 'sta,
+                            }
+                        }
+                        wait_for_wake_or_message(&wake);
+                    }
+                } else {
+                    loop {
+                        pump_messages();
+                        match inbox.recv_timeout(Duration::from_millis(50)) {
+                            Ok(job) => job(&object),
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
                     }
                 }
                 pump_messages();
@@ -149,6 +234,8 @@ impl<T: 'static> Worker<T> {
         match is_made.recv_timeout(START_WITHIN) {
             Ok(true) => Some(Self {
                 jobs: Some(jobs),
+                #[cfg(windows)]
+                wake,
                 ended,
                 late: Arc::new(Mutex::new(0)),
                 #[cfg(any(windows, test))]
@@ -226,7 +313,12 @@ impl<T: 'static> Worker<T> {
 
     /// Hand a job to the thread. False when the thread is gone.
     fn send(&self, job: Job<T>) -> bool {
-        self.jobs.as_ref().is_some_and(|jobs| jobs.send(job).is_ok())
+        let sent = self.jobs.as_ref().is_some_and(|jobs| jobs.send(job).is_ok());
+        #[cfg(windows)]
+        if sent && let Some(wake) = &self.wake {
+            wake.signal();
+        }
+        sent
     }
 }
 
@@ -239,6 +331,10 @@ impl<T> Worker<T> {
 impl<T> Drop for Worker<T> {
     fn drop(&mut self) {
         self.jobs = None;
+        #[cfg(windows)]
+        if let Some(wake) = &self.wake {
+            wake.signal();
+        }
         if self.late_count() > 0 {
             // Stuck: waiting would only hold the window once more. The thread lets go of
             // the object on its own once its jobs are done.

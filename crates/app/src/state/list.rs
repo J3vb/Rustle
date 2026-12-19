@@ -270,19 +270,9 @@ impl MailState {
         }
         self.conversations = on;
         self.opened.clear();
-        let selected = self.selected().map(|m| m.id);
-        self.rearrange(selected);
-        if self.selected_message.is_none() && selected.is_some() {
-            // The open mail was folded away: its conversation opens so it stays in view.
-            let key = self.loaded().find(|m| Some(m.id) == selected).map(thread_key);
-            if let Some(key) = key {
-                self.opened.insert(key);
-                self.rearrange(selected);
-            }
-        }
-        let present: HashSet<MessageId> = self.messages.iter().map(|m| m.id).collect();
-        self.marked.retain(|id| present.contains(id));
-        self.settle_marks();
+        // Reload from storage so turning conversations off drops Sent-folder own replies
+        // (and turning them on loads own replies into threads).
+        self.reload_messages();
     }
 
     /// Show messages from every folder that match `query`. An empty query goes back to the folder.

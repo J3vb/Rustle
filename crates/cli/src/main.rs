@@ -106,12 +106,17 @@ enum AccountsCmd {
 fn open_store(paths: &AppPaths) -> Result<Store> {
     let slot = rustle_accounts::KeyringKeySlot::for_db(paths.db_path());
     let vault = Vault::new(&slot);
-    let key = match vault.open_without_password()? {
-        Some(key) => key,
-        None => {
+    let key = match vault.open_without_password_for(&paths.db_path()) {
+        Ok(Some(key)) => key,
+        Ok(None) => {
             let password = zeroize::Zeroizing::new(rpassword::prompt_password("Rustle unlock password: ")?);
             vault.unlock(&password)?
         }
+        Err(rustle_storage::VaultError::MissingKey) => bail!(
+            "the database at {} cannot be opened because its saved key is missing; start the app to start fresh",
+            paths.db_path().display()
+        ),
+        Err(e) => return Err(e.into()),
     };
     let store = match Store::open(paths.db_path(), &key) {
         Err(StoreError::WrongKey) => bail!(
@@ -122,11 +127,16 @@ fn open_store(paths: &AppPaths) -> Result<Store> {
     };
     if let Ok(accounts) = store.list_accounts() {
         let ids: Vec<_> = accounts.into_iter().map(|a| a.id).collect();
-        if let Err(e) = slot.migrate_legacy_profile(&ids, &KeyringSecrets) {
+        if let Err(e) = slot.migrate_legacy_profile(&store, &ids, &KeyringSecrets) {
             tracing::warn!(error = %e, "could not migrate legacy keyring entries to scoped RUSTLE_HOME service");
         }
     }
     Ok(store)
+}
+
+/// Strip control characters (including ANSI ESC / CR / LF) before printing untrusted mail/account text to a terminal.
+fn clean_terminal_text(s: &str) -> String {
+    s.chars().map(|c| if c == '\t' { ' ' } else { c }).filter(|c| !c.is_control()).collect()
 }
 
 #[tokio::main]
@@ -145,12 +155,33 @@ async fn main() -> Result<()> {
         println!("oauth:    {}", paths.oauth_clients().display());
         return Ok(());
     }
+    if let Cmd::Demo = cli.command {
+        // Keep demo isolated in memory so it never pollutes the user's real database.
+        let demo_store = Store::open_in_memory().context("opening in-memory demo store")?;
+        let mut cfg = preset(Provider::Custom, "demo@rustle.local", "Demo account");
+        cfg.imap.host = "demo.invalid".into();
+        cfg.smtp.host = "demo.invalid".into();
+        let id = demo_store.insert_account(&cfg)?;
+        let demo_secrets = Arc::new(MemorySecrets::default());
+        demo_secrets.set(id, SecretKind::Password, "demo")?;
+        let creds = StoredCredentials::new(demo_secrets, OAuthClients::default());
+        let backend: &dyn MailBackend = &FakeBackend::with_demo_data();
+        let r =
+            sync_account(&demo_store, backend, &creds, &demo_store.get_account(id)?, &SyncOptions::default()).await?;
+        writeln!(
+            std::io::stdout(),
+            "in-memory demo synced {} folders and {} messages (real database untouched)",
+            r.folders,
+            r.new_messages
+        )?;
+        return Ok(());
+    }
     let store = open_store(&paths)?;
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecrets);
     let load_oauth = || OAuthClients::load(&paths.oauth_clients()).context("loading oauth_clients.toml");
 
     match cli.command {
-        Cmd::Paths => unreachable!(),
+        Cmd::Paths | Cmd::Demo => unreachable!(),
         Cmd::Accounts(cmd) => accounts(cmd, &store, secrets, &paths.oauth_clients()).await?,
         Cmd::Sync { account } => {
             let oauth_clients = load_oauth()?;
@@ -162,7 +193,7 @@ async fn main() -> Result<()> {
                     Ok(r) => writeln!(
                         std::io::stdout(),
                         "{}: {} folders, {} new, {} flag changes, {} removed, {} folder errors in {:.1}s",
-                        acc.config.email,
+                        clean_terminal_text(&acc.config.email),
                         r.folders,
                         r.new_messages,
                         r.flag_changes,
@@ -170,19 +201,19 @@ async fn main() -> Result<()> {
                         r.folder_errors.len(),
                         r.duration.as_secs_f32()
                     )?,
-                    Err(e) => writeln!(std::io::stdout(), "{}: FAILED: {e}", acc.config.email)?,
+                    Err(e) => writeln!(std::io::stdout(), "{}: FAILED: {e}", clean_terminal_text(&acc.config.email))?,
                 }
             }
         }
         Cmd::Folders { account } => {
             for acc in select_accounts(&store, account)? {
-                writeln!(std::io::stdout(), "{} ({})", acc.config.email, acc.id)?;
+                writeln!(std::io::stdout(), "{} ({})", clean_terminal_text(&acc.config.email), acc.id)?;
                 for f in store.list_folders(acc.id)? {
                     writeln!(
                         std::io::stdout(),
                         "  [{:>4}] {:<40} {:>5} unread / {:>6}",
                         f.id.0,
-                        f.path,
+                        clean_terminal_text(&f.path),
                         f.unread,
                         f.total
                     )?;
@@ -194,9 +225,10 @@ async fn main() -> Result<()> {
                 let date = chrono::DateTime::from_timestamp(m.date, 0)
                     .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
                     .unwrap_or_default();
-                let from = m.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default();
+                let from = clean_terminal_text(&m.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default());
+                let subject = clean_terminal_text(&m.subject);
                 let mark = if m.flags.seen { ' ' } else { '*' };
-                println!("{mark} {date}  {from:<30.30}  {}", m.subject);
+                writeln!(std::io::stdout(), "{mark} {date}  {from:<30.30}  {subject}")?;
             }
         }
         Cmd::Send { account, to, subject, body } => {
@@ -212,18 +244,6 @@ async fn main() -> Result<()> {
             })?;
             rustle_protocol::smtp::send(&acc.config.smtp, &acc.config.username, &creds, msg).await?;
             println!("sent");
-        }
-        Cmd::Demo => {
-            let mut cfg = preset(Provider::Custom, "demo@rustle.local", "Demo account");
-            cfg.imap.host = "demo.invalid".into();
-            cfg.smtp.host = "demo.invalid".into();
-            let id = store.insert_account(&cfg)?;
-            let demo_secrets = Arc::new(MemorySecrets::default());
-            demo_secrets.set(id, SecretKind::Password, "demo")?;
-            let creds = StoredCredentials::new(demo_secrets, OAuthClients::default());
-            let backend: &dyn MailBackend = &FakeBackend::with_demo_data();
-            let r = sync_account(&store, backend, &creds, &store.get_account(id)?, &SyncOptions::default()).await?;
-            println!("demo account {} added with {} messages", id.0, r.new_messages);
         }
     }
     Ok(())
@@ -246,18 +266,19 @@ async fn accounts(
         AccountsCmd::List => {
             for a in store.list_accounts()? {
                 let c = &a.config;
-                println!(
+                writeln!(
+                    std::io::stdout(),
                     "[{}] {} <{}> {} imap={}:{} smtp={}:{} auth={}",
                     a.id.0,
-                    c.display_name,
-                    c.email,
+                    clean_terminal_text(&c.display_name),
+                    clean_terminal_text(&c.email),
                     c.provider.as_str(),
-                    c.imap.host,
+                    clean_terminal_text(&c.imap.host),
                     c.imap.port,
-                    c.smtp.host,
+                    clean_terminal_text(&c.smtp.host),
                     c.smtp.port,
                     c.auth.as_str()
-                );
+                )?;
             }
         }
         AccountsCmd::Add {
@@ -298,9 +319,8 @@ async fn accounts(
             if let Some(s) = smtp_security {
                 cfg.smtp.security = Security::parse(&s).with_context(|| format!("bad security {s}"))?;
             }
-            if cfg.imap.host.is_empty() || cfg.smtp.host.is_empty() {
-                bail!("custom provider needs --imap-host and --smtp-host");
-            }
+            let placeholder = (cfg.auth == AuthKind::Password).then(|| rustle_domain::Secret::new(cfg.email.clone()));
+            rustle_engine::setup::validate(&cfg, placeholder.as_ref()).map_err(|e| anyhow::anyhow!("{e}"))?;
             // Obtain credentials before creating the DB row so a cancelled or failed sign-in
             // never leaves a half-added account behind.
             let (kind, secret) = obtain_secret(&cfg, oauth_path).await?;

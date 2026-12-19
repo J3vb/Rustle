@@ -226,6 +226,7 @@ impl MailState {
             Event::Relocated { count, .. } => {
                 let noun = if *count == 1 { "message" } else { "messages" };
                 self.status = Status::Ok(format!("Moved {count} {noun}"));
+                self.reload_messages();
                 self.refresh_counts();
             }
             Event::RulesRan { acted, error, .. } => self.rules_ran(*acted, error.as_deref()),

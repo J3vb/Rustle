@@ -162,23 +162,23 @@ impl TextArea {
     /// The misspelled words to draw. The word being typed right now is left alone.
     pub(super) fn misspelled(&self) -> Vec<Range<usize>> {
         let Some(spell) = &self.spell else { return Vec::new() };
-        if let Some(checked) = spell.checked.as_ref().filter(|c| **c != self.content) {
+        let Some(checked) = spell.checked.as_ref() else { return Vec::new() };
+        let valid = |r: &Range<usize>| {
+            r.start <= r.end
+                && r.end <= self.content.len()
+                && self.content.is_char_boundary(r.start)
+                && self.content.is_char_boundary(r.end)
+        };
+        if *checked != self.content {
             // Until the next check, only marks in the text that did not change since the
             // last one stay (and not at the cursor, where the user types).
             let same = checked.bytes().zip(self.content.bytes()).take_while(|(a, b)| a == b).count();
             let keep = same.min(self.selected_range.start);
-            return spell
-                .wrong
-                .iter()
-                .filter(|r| {
-                    r.end < keep && self.content.is_char_boundary(r.start) && self.content.is_char_boundary(r.end)
-                })
-                .cloned()
-                .collect();
+            return spell.wrong.iter().filter(|r| r.end < keep && valid(r)).cloned().collect();
         }
         let cursor = self.cursor_offset();
         let typing = self.selected_range.is_empty();
-        spell.wrong.iter().filter(|r| !(typing && r.end == cursor)).cloned().collect()
+        spell.wrong.iter().filter(|r| valid(r) && !(typing && r.end == cursor)).cloned().collect()
     }
 
     pub(super) fn on_right_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -209,8 +209,10 @@ impl TextArea {
         tracing::debug!("spelling suggestion picked");
         self.edit(word, &with, super::Edit::Other, window, cx);
         if let Some(spell) = &mut self.spell {
-            // Check again at once, not after a pause.
+            // Drop pre-edit byte offsets immediately and check again on the next frame, even if a timer is planned.
+            spell.wrong.clear();
             spell.checked = None;
+            spell.due = true;
         }
     }
 
@@ -221,7 +223,9 @@ impl TextArea {
             tracing::info!("word added to the dictionary");
         }
         spell.menu = None;
+        spell.wrong.clear();
         spell.checked = None;
+        spell.due = true;
         cx.notify();
     }
 
@@ -465,5 +469,34 @@ mod tests {
         let parts = split(&[(2, 'p'), (2, 'b'), (8, 'p')], std::slice::from_ref(&(0..4)));
         assert_eq!(parts, vec![(2, 'p', true), (2, 'b', true), (8, 'p', false)]);
         assert_eq!(split(&[(5, 'p')], &[]), vec![(5, 'p', false)]);
+    }
+
+    #[gpui::test]
+    fn picking_suggestion_while_checker_is_busy_never_panics_on_utf8(cx: &mut TestAppContext) {
+        let fake = Rc::new(Fake::default());
+        let (area, cx) = open(cx, fake.clone());
+        cx.simulate_input("helo café helo ");
+        pause(cx);
+        assert_eq!(area.read_with(cx, |a, _| a.misspelled().len()), 2);
+
+        // Right-click the first "helo" while the checker is busy on the re-check.
+        let word = area.read_with(cx, |a, _| {
+            let b = a.last_bounds.unwrap();
+            let p = a.position_for(1).unwrap();
+            gpui::point(b.left() + p.x, b.top() + p.y + px(5.))
+        });
+        cx.simulate_mouse_down(word, MouseButton::Right, Modifiers::none());
+        cx.run_until_parked();
+        fake.busy.set(1);
+        let pick = cx.debug_bounds("spell-suggestion-0").unwrap().center();
+        cx.simulate_click(pick, Modifiers::none());
+        cx.run_until_parked();
+        // Must not panic while unchecked; stale pre-edit ranges are cleared until the retry succeeds.
+        assert!(area.read_with(cx, |a, _| a.misspelled().is_empty()));
+        pause(cx);
+        let remaining = area.read_with(cx, |a, _| a.misspelled());
+        let text = area.read_with(cx, |a, _| a.text().to_string());
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(&text[remaining[0].clone()], "helo");
     }
 }

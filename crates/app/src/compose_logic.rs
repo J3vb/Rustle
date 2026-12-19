@@ -66,11 +66,15 @@ pub fn prefixed(prefix: &str, subject: &str) -> String {
 /// characters are put in quotes so they stay one recipient. A name that is just
 /// the address again is left out.
 pub fn fmt(a: &Address) -> String {
-    match a.name.as_deref().map(str::trim) {
+    let cleaned = a.name.as_deref().map(rustle_protocol::headers::one_line);
+    match cleaned.as_deref().map(str::trim) {
         Some(n) if !n.is_empty() && !n.trim_matches('"').eq_ignore_ascii_case(&a.email) => {
-            let n = n.trim_matches('"');
-            if n.chars().any(|c| matches!(c, ',' | ';' | '@' | '<' | '>' | '"' | ':' | '(' | ')' | '[' | ']')) {
-                format!("\"{}\" <{}>", n.replace('"', "'"), a.email)
+            let n = n.trim_matches('"').trim();
+            if n.is_empty() || n.eq_ignore_ascii_case(&a.email) {
+                return a.email.clone();
+            }
+            if n.chars().any(|c| matches!(c, ',' | ';' | '@' | '<' | '>' | '"' | '\\' | ':' | '(' | ')' | '[' | ']')) {
+                format!("\"{}\" <{}>", n.replace('\\', "\\\\").replace('"', "'"), a.email)
             } else {
                 format!("{n} <{}>", a.email)
             }
@@ -334,6 +338,7 @@ fn draft_with(seed: &Seed, typed: &Typed, to: Vec<String>, cc: Vec<String>, bcc:
         calendar: None,
         send_at: None,
         from: None,
+        message_id: None,
     }
 }
 
@@ -812,5 +817,14 @@ mod tests {
         assert_eq!(changed_part("aa", "aaa"), (2..2, "a"));
         let (range, put) = changed_part("één", "eén");
         assert_eq!((&"één"[range], put), ("é", "e"));
+    }
+
+    #[test]
+    fn fmt_sanitizes_control_chars_and_escapes_backslashes() {
+        let a = Address { name: Some("Alice\r\nBoss\\".into()), email: "alice@example.com".into() };
+        let formatted = fmt(&a);
+        assert!(!formatted.contains('\r') && !formatted.contains('\n'), "{formatted}");
+        assert_eq!(formatted, "\"Alice  Boss\\\\\" <alice@example.com>");
+        assert_eq!(split_recipients(&format!("{formatted}, bob@example.com")).len(), 2);
     }
 }

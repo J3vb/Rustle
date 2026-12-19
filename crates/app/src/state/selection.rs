@@ -46,9 +46,7 @@ impl MailState {
         let (from, to) = (anchor.min(index), anchor.max(index));
         self.marked = self.messages[from..=to].iter().filter(|m| !self.lives_elsewhere(m)).map(|m| m.id).collect();
         self.selected_message = Some(index);
-        if self.marked.len() < 2 {
-            self.marked.clear();
-        }
+        self.settle_marks();
     }
 
     /// Shift+arrow: grow or shrink the selection by `delta` rows. Returns the row now under the cursor.
@@ -99,7 +97,11 @@ impl MailState {
     }
 
     pub fn is_selected(&self, index: usize) -> bool {
-        self.selected_message == Some(index) || self.messages.get(index).is_some_and(|m| self.marked.contains(&m.id))
+        if self.marked.is_empty() {
+            self.selected_message == Some(index)
+        } else {
+            self.messages.get(index).is_some_and(|m| self.marked.contains(&m.id))
+        }
     }
 
     /// The messages the next action applies to, in list order: the picked rows, or

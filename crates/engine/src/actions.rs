@@ -35,16 +35,28 @@ pub struct SessionPool {
     turns: std::sync::Mutex<HashMap<AccountId, Arc<tokio::sync::Semaphore>>>,
     /// Flag changes on their way to the server.
     flags: Arc<FlagQueue>,
-    /// The connection of each account's last timed sync, kept for the next one.
-    /// Separate from the pooled ones, so a long sync never holds up a click.
-    sync_kept: Mutex<HashMap<AccountId, Box<dyn MailSession>>>,
-    /// Raised by `forget` (per account) and `close_all` (for all). A sync that ran
-    /// across one of those (sign-in, removal, closing) does not keep its connection.
-    sync_generation: Mutex<(u64, HashMap<AccountId, u64>)>,
+    /// The connection of each account's last timed sync, plus generation counters and closing
+    /// flag under one mutex so `evict`/`close_all` can never race with `keep_for_sync`.
+    sync_sessions: Mutex<SyncSessions>,
     /// The end of the last server-draft job; the next one waits for it (see `server_drafts`).
     pub(crate) draft_line: crate::server_drafts::DraftLine,
     /// Mail taken out here whose move or delete is still on its way to the server.
     leaving: Arc<crate::Leaving>,
+}
+
+/// Sync-kept connections plus their generation/closed state guarded by a single lock.
+#[derive(Default)]
+struct SyncSessions {
+    kept: HashMap<AccountId, Box<dyn MailSession>>,
+    global_gen: u64,
+    account_gen: HashMap<AccountId, u64>,
+    closed: bool,
+}
+
+impl SyncSessions {
+    fn generation(&self, account: AccountId) -> (u64, u64) {
+        (self.global_gen, self.account_gen.get(&account).copied().unwrap_or(0))
+    }
 }
 
 /// What [`SessionPool::take_for_sync`] gives: the kept connection, and a ticket
@@ -105,8 +117,7 @@ impl SessionPool {
             waiting: Default::default(),
             turns: Default::default(),
             flags: Default::default(),
-            sync_kept: Mutex::new(HashMap::new()),
-            sync_generation: Mutex::new((0, HashMap::new())),
+            sync_sessions: Mutex::new(SyncSessions::default()),
             draft_line: Default::default(),
             leaving: Default::default(),
         }
@@ -235,10 +246,23 @@ impl SessionPool {
             Err(e) => return (Err(e), true),
         };
         if turns_needed == CONNECTIONS_PER_ACCOUNT {
-            // Every turn is ours, so what still waits in the pool is all there is: close it.
-            let others = self.waiting.lock().await.idle.remove(&account).unwrap_or_default();
+            // Every turn is ours, so what still waits in the pool (and any idle sync session)
+            // is closed so the server doesn't refuse folder rename/delete on an open folder.
+            let mut others: Vec<_> = self
+                .waiting
+                .lock()
+                .await
+                .idle
+                .remove(&account)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.session)
+                .collect();
+            if let Some(kept) = self.sync_sessions.lock().await.kept.remove(&account) {
+                others.push(kept);
+            }
             for other in others {
-                other.session.logout().await;
+                other.logout().await;
             }
         }
         let error = match op(session.as_mut()).await {
@@ -358,13 +382,16 @@ impl SessionPool {
     /// `logout()` inline or in a detached task.
     pub(crate) async fn evict(&self, account: AccountId) -> Vec<Box<dyn MailSession>> {
         self.forget_unreachable(account);
-        *self.sync_generation.lock().await.1.entry(account).or_default() += 1;
+        let kept = {
+            let mut sync = self.sync_sessions.lock().await;
+            *sync.account_gen.entry(account).or_default() += 1;
+            sync.kept.remove(&account)
+        };
         let sessions = {
             let mut waiting = self.waiting.lock().await;
             *waiting.forgotten.entry(account).or_default() += 1;
             waiting.idle.remove(&account).unwrap_or_default()
         };
-        let kept = self.sync_kept.lock().await.remove(&account);
         sessions.into_iter().map(|pooled| pooled.session).chain(kept).collect()
     }
 
@@ -378,13 +405,17 @@ impl SessionPool {
 
     /// Close every pooled connection. One that is in use right now is logged out when it comes back.
     pub async fn close_all(&self) {
-        self.sync_generation.lock().await.0 += 1;
         let mut sessions: Vec<_> = {
             let mut waiting = self.waiting.lock().await;
             waiting.closed = true;
             waiting.idle.drain().flat_map(|(_, s)| s).map(|pooled| pooled.session).collect()
         };
-        sessions.extend(self.sync_kept.lock().await.drain().map(|(_, s)| s));
+        {
+            let mut sync = self.sync_sessions.lock().await;
+            sync.closed = true;
+            sync.global_gen += 1;
+            sessions.extend(sync.kept.drain().map(|(_, s)| s));
+        }
         for session in sessions {
             session.logout().await;
         }
@@ -392,24 +423,26 @@ impl SessionPool {
 
     /// The connection the account's last sync left, if any.
     pub(crate) async fn take_for_sync(&self, account: AccountId) -> SyncTicket {
-        let generation = self.sync_generation_of(account).await;
-        SyncTicket { session: self.sync_kept.lock().await.remove(&account), generation }
-    }
-
-    async fn sync_generation_of(&self, account: AccountId) -> (u64, u64) {
-        let g = self.sync_generation.lock().await;
-        (g.0, g.1.get(&account).copied().unwrap_or(0))
+        let mut sync = self.sync_sessions.lock().await;
+        let generation = sync.generation(account);
+        let session = if sync.closed { None } else { sync.kept.remove(&account) };
+        SyncTicket { session, generation }
     }
 
     /// Keep a sync's connection for the account's next sync.
     pub(crate) async fn keep_for_sync(&self, account: AccountId, ticket: SyncTicket, session: Box<dyn MailSession>) {
-        // Signed in again, removed or closing while it synced: this connection is old news.
-        if self.sync_generation_of(account).await != ticket.generation || self.store.get_account(account).is_err() {
+        // Check account existence first; then check generation & closed atomically with insert.
+        let account_exists = self.store.get_account(account).is_ok();
+        let to_logout = {
+            let mut sync = self.sync_sessions.lock().await;
+            if !account_exists || sync.closed || sync.generation(account) != ticket.generation {
+                Some(session)
+            } else {
+                sync.kept.insert(account, session)
+            }
+        };
+        if let Some(old) = to_logout {
             debug!(%account, "sync connection not kept");
-            session.logout().await;
-            return;
-        }
-        if let Some(old) = self.sync_kept.lock().await.insert(account, session) {
             old.logout().await;
         }
     }
@@ -589,8 +622,26 @@ impl SessionPool {
             let acc = self.store.get_account(account)?;
             let mut attachments = match draft.attachments_from {
                 Some(src) => {
-                    self.fetch_body(src).await?;
-                    let raw = self.store.get_body(src)?.unwrap_or_default();
+                    match self.fetch_body(src).await {
+                        Ok(()) => {}
+                        Err(EngineError::Store(rustle_storage::StoreError::NotFound(_))) => {
+                            return Err(EngineError::Invalid(
+                                "The original message whose attachments were forwarded was deleted.".into(),
+                            ));
+                        }
+                        Err(EngineError::Server(msg)) if msg.contains("no longer on the server") => {
+                            return Err(EngineError::Invalid(
+                                "The original message whose attachments were forwarded is no longer on the server."
+                                    .into(),
+                            ));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    let Some(raw) = self.store.get_body(src)? else {
+                        return Err(EngineError::Invalid(
+                            "The original message whose attachments were forwarded is no longer available.".into(),
+                        ));
+                    };
                     rustle_protocol::mime::all_attachments(&raw)
                 }
                 None => Vec::new(),

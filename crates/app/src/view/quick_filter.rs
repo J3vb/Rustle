@@ -2,6 +2,8 @@
 //! words to look for, and the order of the list. The rules live in `state/quick.rs`;
 //! the list is read from the store with the filter in SQL.
 
+use std::time::Duration;
+
 use gpui::prelude::*;
 use gpui::{Context, Entity, Focusable, Subscription, Window, div, px};
 use rustle_storage::{QuickFilter, SortBy};
@@ -12,13 +14,15 @@ use crate::theme::{Theme, scaled};
 
 gpui::actions!(quick_filter, [FocusQuickFilter]);
 
+/// Typing in the quick filter waits this long before querying SQLite off the UI thread.
+pub const QUICK_FILTER_DELAY: Duration = Duration::from_millis(150);
+
 /// The text box of the bar, made once per window.
 pub(super) fn text_box(cx: &mut Context<MailView>) -> (Entity<TextInput>, Subscription) {
     let input = cx.new(|cx| TextInput::new("Filter this list   Ctrl Shift K", 0, cx).named("Filter this list"));
     let sub = cx.subscribe(&input, |this: &mut MailView, input, _: &Changed, cx| {
         let text = input.read(cx).text().to_string();
-        let filter = QuickFilter { text, ..this.state.quick_filter().clone() };
-        this.set_quick_filter(filter, cx);
+        this.quick_filter_typed(text, cx);
     });
     (input, sub)
 }
@@ -70,12 +74,67 @@ fn chip(id: &'static str, label: String, on: bool) -> gpui::Stateful<gpui::Div> 
 }
 
 impl MailView {
+    /// Text in the quick filter box changed: wait for a pause in typing, then run the
+    /// SQLite query off the UI thread so large folders never stall keystrokes.
+    fn quick_filter_typed(&mut self, text: String, cx: &mut Context<Self>) {
+        self.quick_filter_round = self.quick_filter_round.wrapping_add(1);
+        let round = self.quick_filter_round;
+        let filter = QuickFilter { text, ..self.state.quick_filter().clone() };
+        if filter == *self.state.quick_filter() {
+            return;
+        }
+        let store = self.state.store().clone();
+        let folders = self.state.active_folder_ids();
+        let order = self.state.list_order();
+        let ask = crate::state::MESSAGE_PAGE.saturating_add(1);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(QUICK_FILTER_DELAY).await;
+            if !this
+                .read_with(cx, |view, _| view.quick_filter_round == round && view.state.search.is_none())
+                .unwrap_or(false)
+            {
+                return;
+            }
+            let found = cx
+                .background_spawn({
+                    let filter = filter.clone();
+                    let folders = folders.clone();
+                    async move {
+                        let res = match folders.as_slice() {
+                            [] => Ok(Vec::new()),
+                            [folder] => store.list_messages_filtered(*folder, &filter, order, ask, 0),
+                            many => store.list_messages_in(many, &filter, order, ask),
+                        };
+                        res.unwrap_or_else(|e| {
+                            tracing::error!(error = %e, "quick filter query failed");
+                            Vec::new()
+                        })
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.quick_filter_round != round
+                    || view.state.search.is_some()
+                    || view.state.active_folder_ids() != folders
+                    || view.state.list_order() != order
+                {
+                    return;
+                }
+                view.state.show_quick_filtered(filter, found);
+                view.after_list_change(cx);
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn set_quick_filter(&mut self, filter: QuickFilter, cx: &mut Context<Self>) {
+        self.quick_filter_round = self.quick_filter_round.wrapping_add(1);
         self.state.set_quick_filter(filter);
         self.after_list_change(cx);
     }
 
     pub(super) fn sort_list(&mut self, by: SortBy, cx: &mut Context<Self>) {
+        self.quick_filter_round = self.quick_filter_round.wrapping_add(1);
         self.state.sort_by(by);
         self.settings.list_order = self.state.list_order();
         self.settings_file.save(&self.settings);
@@ -83,6 +142,7 @@ impl MailView {
     }
 
     pub(super) fn clear_quick_filter(&mut self, cx: &mut Context<Self>) {
+        self.quick_filter_round = self.quick_filter_round.wrapping_add(1);
         self.quick_text.update(cx, |input, cx| input.set_text("", cx));
         self.set_quick_filter(QuickFilter::default(), cx);
     }
@@ -95,6 +155,9 @@ impl MailView {
     }
 
     pub(super) fn focus_quick_filter(&mut self, _: &FocusQuickFilter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reader || self.screen != super::Screen::Mail || self.state.search.is_some() {
+            return;
+        }
         let handle = self.quick_text.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         self.quick_text.update(cx, |input, cx| input.select_everything(cx));

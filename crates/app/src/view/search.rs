@@ -7,11 +7,18 @@ pub const SEARCH_DELAY: Duration = Duration::from_millis(150);
 
 impl MailView {
     pub(super) fn focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reader {
+            return;
+        }
         // The contacts screen has its own search box; the mail one is not on screen there.
         if self.screen == Screen::Contacts {
             let search = self.contacts.read(cx).search.clone();
             window.focus(&search.focus_handle(cx), cx);
             search.update(cx, |input, cx| input.select_everything(cx));
+            return;
+        }
+        // The mail search box is only rendered on the Mail screen.
+        if self.screen != Screen::Mail {
             return;
         }
         let handle = self.search.read(cx).focus_handle(cx);

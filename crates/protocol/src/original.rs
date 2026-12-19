@@ -37,9 +37,10 @@ fn base() -> String {
 }
 
 /// Elements that are taken out with everything in them.
-fn is_banned(tag: &str) -> bool {
+fn is_banned(tag: &str, in_svg: bool) -> bool {
+    let tag = tag.to_ascii_lowercase();
     matches!(
-        tag,
+        tag.as_str(),
         "script"
             | "iframe"
             | "frame"
@@ -51,7 +52,13 @@ fn is_banned(tag: &str) -> bool {
             | "base"
             | "meta"
             | "portal"
-    )
+            | "set"
+            | "animate"
+            | "animatemotion"
+            | "animatetransform"
+            | "mpath"
+            | "foreignobject"
+    ) || (in_svg && tag == "title")
 }
 
 /// The page to show for this HTML, and the pictures it asks for (`http(s)` and `cid:`
@@ -94,20 +101,24 @@ pub(crate) fn hidden_images(html: &str) -> std::collections::HashSet<String> {
         return std::collections::HashSet::new();
     };
     let mut found = std::collections::HashSet::new();
-    let mut todo = vec![dom.document.clone()];
-    while let Some(node) = todo.pop() {
-        if let NodeData::Element { name, attrs, .. } = &node.data
-            && &*name.local == "img"
-        {
+    let mut todo = vec![(dom.document.clone(), false)];
+    while let Some((node, ancestor_hidden)) = todo.pop() {
+        let mut this_hidden = ancestor_hidden;
+        if let NodeData::Element { name, attrs, .. } = &node.data {
             let attrs = attrs.borrow();
-            if is_not_meant_to_be_seen(&attrs)
-                && let Some(src) = attrs.iter().find(|a| &*a.name.local == "src").map(|a| a.value.trim().to_string())
+            this_hidden = ancestor_hidden || is_element_hidden(&attrs);
+            if str::eq_ignore_ascii_case(&name.local, "img")
+                && (this_hidden || is_not_meant_to_be_seen(&attrs))
+                && let Some(src) = attrs
+                    .iter()
+                    .find(|a| str::eq_ignore_ascii_case(&a.name.local, "src"))
+                    .map(|a| a.value.trim().to_string())
                 && !src.is_empty()
             {
                 found.insert(src);
             }
         }
-        todo.extend(node.children.borrow().iter().rev().cloned());
+        todo.extend(node.children.borrow().iter().rev().cloned().map(|c| (c, this_hidden)));
     }
     found
 }
@@ -125,7 +136,7 @@ macro_rules! turned_back {
 /// already turned back (a cell with a background, a `<picture>`) is left as it is,
 /// or it would be turned twice and end up inverted.
 const DARK_STYLE: &str = concat!(
-    "<style id=\"rustle-dark\">html{filter:invert(1) hue-rotate(180deg)!important;background:#fff!important}",
+    "<style id=\"rustle-dark\">html:root:root{filter:invert(1) hue-rotate(180deg)!important;background:#fff!important}",
     turned_back!(),
     "{filter:invert(1) hue-rotate(180deg)!important}:is(",
     turned_back!(),
@@ -152,27 +163,34 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
     };
     let dom = parse_document(RcDom::default(), opts).from_utf8().read_from(&mut html.as_bytes()).ok()?;
     let mut pictures: Vec<String> = Vec::new();
-    let mut todo = vec![dom.document.clone()];
-    while let Some(node) = todo.pop() {
+    let mut todo = vec![(dom.document.clone(), false)];
+    while let Some((node, ancestor_hidden)) = todo.pop() {
         node.children.borrow_mut().retain(|child| match &child.data {
-            NodeData::Element { name, .. } => !is_banned(&name.local) && !(plain && &*name.local == "style"),
+            NodeData::Element { name, .. } => {
+                let in_svg = &*name.ns == "http://www.w3.org/2000/svg";
+                !is_banned(&name.local, in_svg) && !(plain && str::eq_ignore_ascii_case(&name.local, "style"))
+            }
             // Comments can hide markup for other mail programs; a doctype of the mail's
             // own choosing can switch the web view to an old layout mode.
             NodeData::Comment { .. } | NodeData::ProcessingInstruction { .. } | NodeData::Doctype { .. } => false,
             _ => true,
         });
+        let mut this_hidden = ancestor_hidden;
         if let NodeData::Element { name, attrs, .. } = &node.data {
-            let tag: &str = &name.local;
+            let tag = str::to_ascii_lowercase(&name.local);
             let mut attrs = attrs.borrow_mut();
             attrs.retain(|a| {
-                let key: String = a.name.local.to_ascii_lowercase().to_string();
+                let key = str::to_ascii_lowercase(&a.name.local);
+                let bad_link_href =
+                    matches!(tag.as_str(), "a" | "area") && key == "href" && !is_safe_link_href(&a.value);
                 let script_link = matches!(key.as_str(), "href" | "src" | "action" | "formaction" | "xlink:href")
                     && is_script_address(&a.value);
-                let svg_external_ref =
-                    matches!(tag, "image" | "use" | "feimage") && matches!(key.as_str(), "href" | "xlink:href");
+                let svg_external_ref = matches!(tag.as_str(), "image" | "use" | "feimage")
+                    && matches!(key.as_str(), "href" | "xlink:href");
                 !(key.starts_with("on")
                     || key == "srcset"
                     || key == "srcdoc"
+                    || key == "download"
                     || key == "formaction"
                     || key == "background"
                     || (tag == "form" && key == "action")
@@ -180,6 +198,7 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
                     // The mail's own hover text: the web view draws it as a second box on top
                     // of ours with the link's address, and it can say anything about a link.
                     || key == "title"
+                    || bad_link_href
                     || script_link
                     || svg_external_ref
                     || (plain && matches!(key.as_str(), "style" | "class" | "id")))
@@ -187,26 +206,27 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
             if !plain {
                 for a in attrs.iter_mut() {
                     if str::eq_ignore_ascii_case(&a.name.local, "style") {
-                        let cleaned_css = clean_style(&a.value);
+                        let cleaned_css = clean_style(&a.value, false);
                         if cleaned_css.as_str() != &*a.value {
                             a.value = cleaned_css.into();
                         }
                     }
                 }
             }
+            this_hidden = ancestor_hidden || is_element_hidden(&attrs);
             if tag == "style" && !plain {
                 for child in node.children.borrow().iter() {
                     if let NodeData::Text { contents } = &child.data {
                         let mut text = contents.borrow_mut();
-                        let cleaned_css = clean_style(&text);
+                        let cleaned_css = clean_style(&text, true);
                         if cleaned_css.as_str() != &**text {
                             *text = cleaned_css.into();
                         }
                     }
                 }
             }
-            if matches!(tag, "img" | "input" | "source" | "video" | "audio" | "track" | "image") {
-                let unseen = tag == "img" && is_not_meant_to_be_seen(&attrs);
+            if matches!(tag.as_str(), "img" | "input" | "source" | "video" | "audio" | "track" | "image") {
+                let unseen = tag == "img" && (this_hidden || is_not_meant_to_be_seen(&attrs));
                 for a in attrs.iter_mut().filter(|a| matches!(&*a.name.local, "src" | "poster")) {
                     let src = a.value.trim().to_string();
                     let lower = src.to_ascii_lowercase();
@@ -225,7 +245,7 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
                 }
             }
         }
-        todo.extend(node.children.borrow().iter().rev().cloned());
+        todo.extend(node.children.borrow().iter().rev().cloned().map(|c| (c, this_hidden)));
     }
     Some((dom, pictures))
 }
@@ -256,13 +276,19 @@ fn normalize_css_for_scan(css: &str) -> String {
         let b = bytes[i];
         if let Some(q) = quote {
             if b == b'\\' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
+                    out.push_str("\\\r\n");
+                    i += 3;
+                    continue;
+                }
                 let next = css[i + 1..].chars().next().unwrap_or(' ');
                 out.push('\\');
                 out.push(next);
                 i += 1 + next.len_utf8();
                 continue;
             }
-            if b == q {
+            // Per CSS Syntax Level 3 §4.3.4, an unescaped newline ends a string as <bad-string-token>.
+            if matches!(b, b'\n' | b'\r' | 0x0C) || b == q {
                 quote = None;
             }
             let Some(ch) = css[i..].chars().next() else { break };
@@ -287,8 +313,9 @@ fn normalize_css_for_scan(css: &str) -> String {
         }
         if b == b'\\' && i + 1 < bytes.len() {
             let (ch, next_i) = decode_css_escape(css, i);
+            // Never decode HTML-significant characters (<, >, /, &) so serialized <style> cannot break out.
             if let Some(ch) = ch
-                && !matches!(ch, '"' | '\'' | '\\' | '(' | ')')
+                && !matches!(ch, '"' | '\'' | '\\' | '(' | ')' | '<' | '>' | '/' | '&')
             {
                 out.push(ch);
                 i = next_i;
@@ -348,7 +375,7 @@ fn unescape_css_value(s: &str) -> String {
     out
 }
 
-fn clean_style(css: &str) -> String {
+fn clean_style(css: &str, for_style_tag: bool) -> String {
     let css = normalize_css_for_scan(css);
     let lower = css.to_ascii_lowercase();
     let mut out = String::with_capacity(css.len());
@@ -381,32 +408,87 @@ fn clean_style(css: &str) -> String {
                 .unwrap_or(inner);
             let target = unescape_css_value(unquoted);
             let target = target.trim();
-            let safe = target.starts_with('#') || is_safe_raster_data_image(target);
+            let target_lower = target.to_ascii_lowercase();
+            let safe = target.starts_with('#') || is_safe_raster_data_image(&target_lower);
             if !safe {
                 out.push_str("none");
                 i = close.map_or(css.len(), |end| rest + end + 1);
                 continue;
             }
         }
+        if lower[i..].starts_with("position")
+            && !out.as_bytes().last().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+            && let Some(end) = match_fixed_position(&lower[i..])
+        {
+            out.push_str("position: relative");
+            i += end;
+            continue;
+        }
         let Some(ch) = css[i..].chars().next() else { break };
-        out.push(ch);
+        if for_style_tag && ch == '<' {
+            out.push_str("\\3c ");
+        } else {
+            out.push(ch);
+        }
         i += ch.len_utf8();
     }
     out
 }
 
+/// Matches `position\s*:\s*(fixed|sticky)` at the start of `lower` and returns its byte length.
+fn match_fixed_position(lower: &str) -> Option<usize> {
+    let bytes = lower.as_bytes();
+    let mut j = "position".len();
+    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b':') {
+        return None;
+    }
+    j += 1;
+    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
+        j += 1;
+    }
+    let val_len = if lower[j..].starts_with("fixed") {
+        5
+    } else if lower[j..].starts_with("sticky") {
+        6
+    } else {
+        return None;
+    };
+    let end = j + val_len;
+    if bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_') {
+        return None;
+    }
+    Some(end)
+}
+
 fn find_css_paren(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
     let mut quote = None;
     let mut depth = 0usize;
-    for (idx, b) in s.bytes().enumerate() {
-        match (quote, b) {
-            (None, b'\'' | b'"') => quote = Some(b),
-            (Some(q), b) if b == q => quote = None,
-            (None, b'(') => depth += 1,
-            (None, b')') if depth > 0 => depth -= 1,
-            (None, b')') => return Some(idx),
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if matches!(b, b'\n' | b'\r' | 0x0C) || b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' if depth > 0 => depth -= 1,
+            b')' => return Some(i),
             _ => {}
         }
+        i += 1;
     }
     None
 }
@@ -431,28 +513,76 @@ fn body_html(dom: &RcDom) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+fn normalized_inline_style(attrs: &[html5ever::Attribute]) -> String {
+    let raw = attrs
+        .iter()
+        .find(|a| str::eq_ignore_ascii_case(&a.name.local, "style"))
+        .map(|a| normalize_css_for_scan(&a.value))
+        .unwrap_or_default();
+    raw.to_ascii_lowercase().chars().filter(|c| !c.is_ascii_whitespace()).collect()
+}
+
+fn is_element_hidden(attrs: &[html5ever::Attribute]) -> bool {
+    if attrs.iter().any(|a| str::eq_ignore_ascii_case(&a.name.local, "hidden")) {
+        return true;
+    }
+    let style = normalized_inline_style(attrs);
+    style.contains("display:none")
+        || style.contains("visibility:hidden")
+        || style.contains("visibility:collapse")
+        || style
+            .split(';')
+            .filter_map(|r| r.strip_prefix("opacity:"))
+            .any(|v| v.trim_end_matches("!important").parse::<f32>().ok().is_some_and(|n| n <= 0.0))
+}
+
+fn is_tiny_css_length(v: &str) -> bool {
+    let v = v.trim_end_matches("!important");
+    if let Some(px) = v
+        .strip_suffix("px")
+        .or_else(|| (!v.ends_with('%') && v.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-')).then_some(v))
+    {
+        return px.parse::<f32>().ok().is_some_and(|n| n <= 3.0);
+    }
+    if let Some(pt) = v.strip_suffix("pt") {
+        return pt.parse::<f32>().ok().is_some_and(|n| n <= 2.25);
+    }
+    // Zero in any unit (0em, 0rem, 0%, etc.) is also hidden.
+    let num: String = v.chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
+    !num.is_empty() && num.parse::<f32>().ok().is_some_and(|n| n <= 0.0)
+}
+
 /// A tracking pixel or a hidden picture: at most 3 pixels wide or high, or hidden by its
 /// own style. Its place in the page stays, but it is never downloaded (as in the clean view).
 fn is_not_meant_to_be_seen(attrs: &[html5ever::Attribute]) -> bool {
-    let value = |name: &str| attrs.iter().find(|a| &*a.name.local == name).map(|a| a.value.to_ascii_lowercase());
+    if is_element_hidden(attrs) {
+        return true;
+    }
+    let value = |name: &str| {
+        attrs.iter().find(|a| str::eq_ignore_ascii_case(&a.name.local, name)).map(|a| a.value.to_ascii_lowercase())
+    };
     let tiny = |name: &str| {
         value(name).and_then(|v| v.trim().trim_end_matches("px").trim().parse::<f32>().ok()).is_some_and(|n| n <= 3.)
     };
-    let style: String = value("style").unwrap_or_default().chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let style = normalized_inline_style(attrs);
     let tiny_in_style = |name: &str| {
-        style.split(';').filter_map(|rule| rule.strip_prefix(name)).any(|v| {
-            v.strip_prefix(':')
-                .map(|v| v.trim_end_matches("!important").trim_end_matches("px"))
-                .and_then(|v| v.parse::<f32>().ok())
-                .is_some_and(|n| n <= 3.)
-        })
+        style
+            .split(';')
+            .filter_map(|rule| rule.strip_prefix(name))
+            .any(|v| v.strip_prefix(':').is_some_and(is_tiny_css_length))
     };
     tiny("width")
         || tiny("height")
         || tiny_in_style("width")
         || tiny_in_style("height")
-        || style.contains("display:none")
-        || style.contains("visibility:hidden")
+        || tiny_in_style("max-width")
+        || tiny_in_style("max-height")
+}
+
+fn is_safe_link_href(value: &str) -> bool {
+    let v: String =
+        value.chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect::<String>().to_ascii_lowercase();
+    v.starts_with("http://") || v.starts_with("https://") || v.starts_with("mailto:") || v.starts_with('#')
 }
 
 fn is_script_address(value: &str) -> bool {
@@ -641,251 +771,5 @@ pub fn print_page(subject: &str, header: &[(&str, String)], page: Option<&str>, 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn body(page: &str) -> &str {
-        let from = page.find("<body").unwrap();
-        &page[from..page.find("</body>").unwrap()]
-    }
-
-    #[test]
-    fn the_look_of_the_mail_is_kept() {
-        let html = "<html><head><style>.big { font-size: 30px; color: #f80 }</style></head>\
-                    <body bgcolor=\"#111111\"><table width=\"600\" style=\"margin:auto\"><tr>\
-                    <td class=\"big\"><b>Your order</b> is <a href=\"https://example.com/track\">on its way</a></td>\
-                    </tr></table></body></html>";
-        let (page, pictures) = safe_page(html);
-        assert!(page.starts_with(
-            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" \
-             content=\"default-src 'none'; img-src 'self' data:;"
-        ));
-        assert!(page.contains("<style>.big { font-size: 30px; color: #f80 }</style>"), "{page}");
-        assert_eq!(
-            body(&page),
-            "<body bgcolor=\"#111111\"><table width=\"600\" style=\"margin:auto\"><tbody><tr>\
-             <td class=\"big\"><b>Your order</b> is <a href=\"https://example.com/track\">on its way</a></td>\
-             </tr></tbody></table>"
-        );
-        assert!(pictures.is_empty());
-        // Our base style stands before the mail's, so the mail's wins.
-        assert!(page.find("html{background:#fff").unwrap() < page.find(".big {").unwrap());
-    }
-
-    #[test]
-    fn nothing_in_the_page_can_run_or_load_by_itself() {
-        let html = "<html><head><meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">\
-            <meta charset=\"iso-8859-1\"><base href=\"https://evil.example/\">\
-            <link rel=\"stylesheet\" href=\"https://evil.example/a.css\"><script>alert(1)</script>\
-            <style>@import url('https://evil.example/c.css'); body{background:url(https://evil.example/b.png)} p{color:#222}</style></head>\
-            <body onload=\"alert(2)\"><!--[if mso]><p>for another program</p><![endif]-->\
-            <p onclick=\"alert(3)\" style=\"color:red\">Hello</p>\
-            <a href=\" JavaScript:alert(4)\" ping=\"https://evil.example/p\">x</a>\
-            <iframe src=\"https://evil.example\" srcdoc=\"<script>alert(7)</script>\"></iframe><object data=\"x\"></object><embed src=\"x\">\
-            <svg><script>alert(5)</script><circle r=\"4\" onmouseover=\"alert(6)\"></circle></svg>\
-            <form action=\"https://evil.example/f\"><button formaction=\"https://evil.example/g\">Go</button><input type=\"image\" src=\"https://evil.example/i.png\"></form>\
-            <video poster=\"https://evil.example/v.png\" src=\"https://evil.example/v.mp4\"></video>\
-            </body></html>";
-        let (page, pictures) = safe_page(html);
-        let lower = page.to_ascii_lowercase();
-        for gone in [
-            "<script",
-            "alert(",
-            "refresh",
-            "iso-8859",
-            "<base",
-            "<link",
-            "<iframe",
-            "<object",
-            "<embed",
-            "onload",
-            "onclick",
-            "onmouseover",
-            "javascript:",
-            "ping=",
-            "srcdoc",
-            "formaction",
-            "@import",
-            "for another program",
-            "evil.example/f",
-            "evil.example/g",
-            "evil.example/b.png",
-            "evil.example/c.css",
-            "evil.example/i.png",
-            "evil.example/v.",
-            "evil.example/a.css",
-        ] {
-            assert!(!lower.contains(gone), "{gone} is still in the page: {page}");
-        }
-        assert!(page.contains("p{color:#222}"), "safe CSS stays: {page}");
-        assert!(page.contains("<p style=\"color:red\">Hello</p>"), "the text and its style stay: {page}");
-        assert!(page.contains("<circle r=\"4\"></circle>"));
-        assert!(pictures.is_empty(), "only <img> pictures are asked for: {pictures:?}");
-        assert_eq!(page.matches("charset").count(), 1, "only our own charset line");
-    }
-
-    #[test]
-    fn the_mail_brings_no_hover_text_of_its_own() {
-        let html = "<p><a href=\"https://t.example/r/?id=1\" title=\"Get started\">\
-            <img src=\"cid:btn\" TITLE=\"Logo\"></a> <abbr title=\"x\">BE</abbr></p>";
-        let (page, _) = safe_page(html);
-        assert!(!page.to_ascii_lowercase().contains("title="), "{page}");
-        assert!(page.contains("href=\"https://t.example/r/?id=1\""), "the link stays: {page}");
-    }
-
-    #[test]
-    fn pictures_are_asked_from_the_app_and_never_from_the_web() {
-        let html = "<p><img src=\" https://img.example/a.png?x=1&y=é \" srcset=\"https://img.example/a2.png 2x\" width=\"40\">\
-            <img src=\"cid:logo@shop\"><img src=\"https://img.example/a.png?x=1&y=é\">\
-            <img src=\"data:image/png;base64,AAAA\"><img src=\"file:///c:/secret.png\"><img src=\"//img.example/b.png\"></p>";
-        let (page, pictures) = safe_page(html);
-        assert_eq!(pictures, vec!["https://img.example/a.png?x=1&y=é", "cid:logo@shop"]);
-        assert!(!page.contains("//img.example"), "no web address is left on a picture: {page}");
-        assert!(!page.contains("srcset") && !page.contains("secret.png"));
-        assert!(page.contains("src=\"data:image/png;base64,AAAA\""));
-        assert!(page.contains("width=\"40\""));
-        // What the web view asks for leads back to the address in the mail.
-        let asked = "/pic?src=https%3A%2F%2Fimg.example%2Fa.png%3Fx%3D1%26y%3D%C3%A9";
-        assert!(page.contains(&format!("src=\"{asked}\"")), "{page}");
-        assert_eq!(picture_asked(asked).as_deref(), Some("https://img.example/a.png?x=1&y=é"));
-        for src in ["cid:logo@shop", "https://x.example/a b.png?q=100%&r=/?#", "https://x.example/ü.png"] {
-            assert_eq!(picture_asked(&picture_address(src)).as_deref(), Some(src));
-        }
-        assert_eq!(picture_asked("/pic?v=3&src=cid%3Aone").as_deref(), Some("cid:one"));
-        for other in ["/", "/mail?v=2", "/pic", "/pic?src=", "/other?src=cid%3Aone"] {
-            assert_eq!(picture_asked(other), None, "{other}");
-        }
-    }
-
-    #[test]
-    fn tracking_pixels_and_hidden_pictures_are_never_asked_for() {
-        let html = "<p><img src=\"https://img.example/logo.png\" width=\"120\" height=\"40\">\
-            <img src=\"https://track.example/open?id=1&amp;u=2\" width=\"1\" height=\"1\">\
-            <img src=\"https://track.example/b.gif\" style=\"display: none\">\
-            <img src=\"https://track.example/c.gif\" style=\"width: 1px; height:1px\">\
-            <img src=\"https://img.example/wide.png\" style=\"max-width:100%;width:300px\"></p>";
-        let (page, pictures) = safe_page(html);
-        assert_eq!(pictures, vec!["https://img.example/logo.png", "https://img.example/wide.png"]);
-        // The pixel keeps its place (and its size) in the page; the app answers it with nothing.
-        assert!(page.contains("width=\"1\" height=\"1\"") && !page.contains("//track.example"), "{page}");
-    }
-
-    #[test]
-    fn the_second_lock_allows_no_address_on_the_web() {
-        assert!(CONTENT_SECURITY_POLICY.starts_with("default-src 'none'"));
-        assert!(!CONTENT_SECURITY_POLICY.contains("http") && !CONTENT_SECURITY_POLICY.contains('*'));
-        assert!(CONTENT_SECURITY_POLICY.contains("script-src 'none'"));
-    }
-
-    #[test]
-    fn only_web_and_mail_links_are_handed_on() {
-        assert_eq!(link_to_open(" https://example.com/a?b=1 "), Some("https://example.com/a?b=1"));
-        assert_eq!(link_to_open("HTTP://example.com"), Some("HTTP://example.com"));
-        assert_eq!(link_to_open("mailto:anna@example.com"), Some("mailto:anna@example.com"));
-        for no in ["javascript:alert(1)", "file:///c:/windows", "about:blank", "ms-settings:", "data:text/html,x", ""] {
-            assert_eq!(link_to_open(no), None, "{no}");
-        }
-    }
-
-    #[test]
-    fn broken_html_still_gives_a_page() {
-        let (page, _) = safe_page("<td>loose cell <b>bold <i>never closed");
-        assert!(page.contains("loose cell <b>bold <i>never closed</i></b>"), "{page}");
-        let (page, _) = safe_page("");
-        assert!(page.contains("<body></body>"));
-    }
-
-    #[test]
-    fn link_texts_are_found_by_the_address_a_click_hands_over() {
-        let (page, _) = safe_page(
-            "<p><a href=\"HTTPS://Bank.be.evil.net\"> www.bank.be </a> and \
-             <a href=\"https://bank.be.evil.net/\"><b>Log</b> in</a> and <a href=\"https://other.example/\">x</a> \
-             <a href=\"https://bank.be.evil.net/\"><img src=\"cid:x\"></a></p>",
-        );
-        assert_eq!(link_texts(&page, "https://bank.be.evil.net/"), vec!["www.bank.be", "Log in"]);
-        assert!(link_texts(&page, "https://nowhere.example/").is_empty());
-        assert!(link_texts(&page, "not an address").is_empty());
-    }
-
-    #[test]
-    fn a_darkened_page_gets_one_style_before_anything_of_the_mail() {
-        let mail = "<html><head><style>/*</head><style>*/ body{background:#fff;content:\"</head><style>\"}</style></head><body>Hi</body></html>";
-        let (page, _) = safe_page(mail);
-        let dark = darkened(&page);
-        assert_eq!(dark.matches("rustle-dark").count(), 1);
-        let ours = dark.find("rustle-dark").unwrap();
-        assert!(ours < dark.find("body{background:#fff").unwrap(), "the mail's text cannot come before it");
-        assert!(dark.ends_with("<body>Hi</body></html>"), "{dark}");
-        assert_eq!(dark.replace(DARK_STYLE, ""), page, "nothing else changes");
-        // Review: a picture in a cell with a background was turned back twice.
-        assert!(DARK_STYLE.contains(") :is(img,video,picture,") && DARK_STYLE.contains("){filter:none!important}"));
-    }
-
-    #[test]
-    fn svg_data_uris_inline_styles_css_escapes_and_svg_hrefs_are_stripped() {
-        let html = "<html><head><style>\
-            @\\69mport url('https://evil.example/a.css');\
-            a{background:\\75rl(\"\\68ttps://evil.example/b.png\");\
-            background-image:image-set(url('https://evil.example/c.png') 1x);\
-            mask:url(data:image/svg+xml;base64,PHN2Zz4=)}\
-            </style></head>\
-            <body background=\"https://evil.example/bg.png\">\
-            <div style=\"background-image:url(https://evil.example/inline.png);color:blue\">Hi</div>\
-            <img src=\"data:image/svg+xml;base64,PHN2Zz4=\">\
-            <svg><image href=\"https://evil.example/svg.png\" xlink:href=\"https://evil.example/svg2.png\"/></svg>\
-            </body></html>";
-        let (page, pictures) = safe_page(html);
-        let lower = page.to_ascii_lowercase();
-        for bad in ["evil.example", "data:image/svg", "background=", "@import", "image-set("] {
-            assert!(!lower.contains(bad), "{bad} remained in {page}");
-        }
-        assert!(lower.contains("color:blue"), "safe inline style stays: {page}");
-        assert!(pictures.is_empty());
-    }
-
-    #[test]
-    fn deeply_nested_links_and_area_alt_do_not_overflow_and_preserve_text() {
-        let open: String = "<span>".repeat(5_000);
-        let close: String = "</span>".repeat(5_000);
-        let html = format!(
-            "<a href=\"https://evil.example/\">{open}www.bank.be{close}</a>\
-             <a href=\"https://evil2.example/\"><img src=\"cid:x\" alt=\"bank.be\"></a>\
-             <map><area href=\"https://evil3.example/\" alt=\"login.bank.be\"></map>"
-        );
-        let (_, _, links) = safe_page_with_links(&html);
-        assert!(links.contains_key("https://evil.example/"));
-        assert_eq!(links.get("https://evil2.example/").map(Vec::as_slice), Some(&["bank.be".to_string()][..]));
-        assert_eq!(links.get("https://evil3.example/").map(Vec::as_slice), Some(&["login.bank.be".to_string()][..]));
-    }
-
-    #[test]
-    fn the_print_page_has_the_header_on_top_and_escapes_what_the_mail_says() {
-        let header = [("From", "Eve <eve@example.com>".to_string()), ("Cc", String::new())];
-        let (page, _) = safe_page("<html><body bgcolor=\"#fff\"><p>Hi</p><img src=\"cid:logo\"></body></html>");
-        let printed = print_page("<script>x</script>", &header, Some(&page), "");
-        let head = printed.find("rustle-print-head\"><h1>").expect("header in the body");
-        assert!(printed.find("<body").unwrap() < head && head < printed.find("<p>Hi</p>").unwrap());
-        assert!(printed.contains("&lt;script&gt;x&lt;/script&gt;") && !printed.contains("<script>"));
-        assert!(printed.contains("Eve &lt;eve@example.com&gt;"));
-        assert!(!printed.contains("Cc"), "empty lines are left out");
-        assert!(printed.contains(CONTENT_SECURITY_POLICY), "the page keeps its lock");
-        assert!(printed.contains(&format!("<img src=\"{}\">", picture_address("cid:logo"))), "pictures stay");
-
-        let text = print_page("Plan", &header, None, "a <b> & \"c\"\n> quoted");
-        assert!(text.contains("a &lt;b&gt; &amp; &quot;c&quot;\n&gt; quoted"));
-        assert!(text.contains(CONTENT_SECURITY_POLICY));
-    }
-
-    /// Review: the mail's own styles could hide the printed header and draw a false one.
-    #[test]
-    fn the_mail_cannot_hide_or_restyle_the_printed_header() {
-        let mail = "<html><head><style>.rustle-print-head{display:none} /* <body> */</style></head>\
-            <body><div class=\"rustle-print-head\" style=\"position:fixed;top:0\" id=\"x\">From: bank</div></body></html>";
-        let (page, _) = safe_page(mail);
-        let printed = print_page("Real", &[("From", "eve@example.com".into())], Some(&page), "");
-        assert!(!printed.contains("display:none") && !printed.contains("position:fixed"), "{printed}");
-        assert_eq!(printed.matches("rustle-print-head").count(), 4, "only our own uses: {printed}");
-        let ours = printed.find("<h1>Real</h1>").unwrap();
-        assert!(ours < printed.find("From: bank").unwrap(), "our header comes first");
-    }
-}
+#[path = "original_tests.rs"]
+mod tests;

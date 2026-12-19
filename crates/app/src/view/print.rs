@@ -158,8 +158,10 @@ impl PrintView {
                 if view.is_locked(cx) || matches!(view.pane, PrintPane::Closing | PrintPane::Closed) {
                     view.pane = PrintPane::Closed;
                     let win = view.window;
+                    let main = view.main.clone();
                     cx.defer(move |cx| {
                         let _ = win.update(cx, |_, window, _| window.remove_window());
+                        let _ = main.update(cx, |main, cx| main.a_reader_closed(cx));
                     });
                     return false;
                 }
@@ -176,8 +178,10 @@ impl PrintView {
                     drop(made);
                     view.pane = PrintPane::Closed;
                     let win = view.window;
+                    let main = view.main.clone();
                     cx.defer(move |cx| {
                         let _ = win.update(cx, |_, window, _| window.remove_window());
+                        let _ = main.update(cx, |main, cx| main.a_reader_closed(cx));
                     });
                     return false;
                 }
@@ -219,6 +223,7 @@ impl PrintView {
             PrintPane::Starting => {
                 self.pane = PrintPane::Closing;
                 let win = self.window;
+                let main = self.main.clone();
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(super::web::WAIT_FOR_WEB_BEFORE_CLOSING).await;
                     let _ = this.update(cx, |view, cx| {
@@ -226,6 +231,7 @@ impl PrintView {
                             view.pane = PrintPane::Closed;
                             cx.defer(move |cx| {
                                 let _ = win.update(cx, |_, window, _| window.remove_window());
+                                let _ = main.update(cx, |main, cx| main.a_reader_closed(cx));
                             });
                         }
                     });

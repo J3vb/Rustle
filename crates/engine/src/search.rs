@@ -54,10 +54,15 @@ pub fn index_pending(store: &Store, stop: &std::sync::atomic::AtomicBool) -> Res
             warn!(error = %e, "batch search indexing failed, falling back per message");
             for (id, text) in prepared {
                 if let Err(err) = store.index_body_text(id, &text) {
+                    if err.is_busy() {
+                        warn!(message_id = id.0, error = %err, "database busy while indexing; will retry later");
+                        return Err(err.into());
+                    }
                     warn!(message_id = id.0, error = %err, "could not index message");
                     store.mark_body_indexed(id)?;
+                } else {
+                    total += 1;
                 }
-                total += 1;
             }
         } else {
             total += prepared.len();

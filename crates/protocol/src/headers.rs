@@ -122,6 +122,28 @@ pub(crate) fn fields_before_received(fields: &[String], name: &str) -> Vec<Strin
     out
 }
 
+/// All values of fields called `name` in the top-most hop where `name` appears:
+/// if present above the first `Received:`, returns those; otherwise finds the first `name`
+/// and collects every `name` down to the next `Received:` below it (covering MTAs that prepend
+/// `Received:` above multiple milter `Authentication-Results:` headers).
+pub(crate) fn fields_in_first_hop(fields: &[String], name: &str) -> Vec<String> {
+    let top = fields_before_received(fields, name);
+    if !top.is_empty() {
+        return top;
+    }
+    let mut out = Vec::new();
+    for f in fields {
+        let Some((key, value)) = f.split_once(':') else { continue };
+        let key = key.trim();
+        if key.eq_ignore_ascii_case(name) {
+            out.push(value.trim().to_string());
+        } else if !out.is_empty() && key.eq_ignore_ascii_case("Received") {
+            break;
+        }
+    }
+    out
+}
+
 /// A guess from the top-level Content-Type alone: `multipart/mixed` is how mail
 /// programs wrap text plus files, and a message that is itself a PDF or picture is a file.
 /// Text, `multipart/alternative` (plain + HTML) and `multipart/related` (HTML + its pictures) are not.

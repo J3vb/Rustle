@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
 jobs:
   build:
     name: Build and test (Windows)
@@ -33,6 +37,8 @@ jobs:
             echo "Tag $GITHUB_REF_NAME does not match Cargo.toml ($want)"; exit 1
           fi
       - run: cargo test --locked --workspace
+      - name: The real web view (WebView2) shows a mail and runs nothing in it
+        run: cargo test --locked -p rustle-webpane -- --ignored --nocapture
       - name: Build
         # No sign-in ids go in: every user brings their own (docs/oauth-setup.md).
         run: cargo build --locked --release -p rustle-app
@@ -49,6 +55,25 @@ jobs:
             rustle.exe
             rustle.exe.sha256
           if-no-files-found: error
+
+  deny:
+    name: Dependency check (cargo deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo-deny-cache
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: cargo-deny-${{ runner.os }}-0.18.9
+      - if: steps.cargo-deny-cache.outputs.cache-hit != 'true'
+        env:
+          RUSTFLAGS: ""
+        run: cargo install --locked cargo-deny --version 0.18.9
+      - run: cargo deny --locked check
 
   signer:
     name: Build the signer
@@ -68,7 +93,8 @@ jobs:
 
   sign:
     name: Sign the release
-    needs: [build, signer]
+    needs: [build, signer, deny]
+    environment: release
     runs-on: ubuntu-latest
     # No checkout and no compiler: nothing but the signer runs next to the key.
     steps:
@@ -126,4 +152,9 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" rustle.exe rustle.exe.sha256 rustle.exe.minisig --repo "$GITHUB_REPOSITORY" --title "Rustle ${GITHUB_REF_NAME#v}" --generate-notes
+        run: |
+          args=(--repo "$GITHUB_REPOSITORY" --title "Rustle ${GITHUB_REF_NAME#v}" --generate-notes)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" rustle.exe rustle.exe.sha256 rustle.exe.minisig "${args[@]}"

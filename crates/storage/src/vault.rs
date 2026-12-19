@@ -42,6 +42,8 @@ pub enum VaultError {
     Slot(String),
     #[error("the saved database key is damaged: {0}")]
     Damaged(String),
+    #[error("no database key is saved for this encrypted database")]
+    MissingKey,
     #[error("encryption failed")]
     Crypto,
 }
@@ -172,6 +174,27 @@ impl<'a> Vault<'a> {
             Some(Saved::Device { ref key }) => Ok(Some(DbKey::from_hex(key)?)),
             Some(Saved::Password { .. }) => Ok(None),
             None => {
+                let key = DbKey::generate()?;
+                let mut hex_str = key.to_hex();
+                self.write(&Saved::Device { key: std::mem::take(&mut *hex_str) })?;
+                info!("new database key made and saved");
+                Ok(Some(key))
+            }
+        }
+    }
+
+    /// Like [`Self::open_without_password`], but refuses to mint and save a new random
+    /// key when `db_path` already holds an encrypted database (returning [`VaultError::MissingKey`]
+    /// instead of overwriting the slot and masking any recoverable legacy key).
+    pub fn open_without_password_for(&self, db_path: &std::path::Path) -> Result<Option<DbKey>, VaultError> {
+        match self.read()? {
+            Some(Saved::Device { ref key }) => Ok(Some(DbKey::from_hex(key)?)),
+            Some(Saved::Password { .. }) => Ok(None),
+            None => {
+                if crate::encrypt::is_encrypted_database(db_path) {
+                    warn!(path = %db_path.display(), "refusing to mint a new key for an existing encrypted database");
+                    return Err(VaultError::MissingKey);
+                }
                 let key = DbKey::generate()?;
                 let mut hex_str = key.to_hex();
                 self.write(&Saved::Device { key: std::mem::take(&mut *hex_str) })?;
@@ -370,5 +393,16 @@ mod tests {
         slot.save("not json").unwrap();
         assert!(matches!(Vault::new(&slot).open_without_password(), Err(VaultError::Damaged(_))));
         assert_eq!(slot.raw().unwrap(), "not json", "left alone");
+    }
+
+    #[test]
+    fn empty_slot_refuses_to_mint_new_key_for_existing_encrypted_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rustle.db");
+        let real_key = DbKey::generate().unwrap();
+        crate::Store::open(&db, &real_key).unwrap();
+        let slot = MemorySlot::default();
+        assert!(matches!(Vault::new(&slot).open_without_password_for(&db), Err(VaultError::MissingKey)));
+        assert!(slot.raw().is_none(), "slot must stay empty instead of masking the lost key");
     }
 }

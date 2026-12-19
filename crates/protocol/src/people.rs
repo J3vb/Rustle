@@ -146,14 +146,14 @@ fn to_contact(p: &Value) -> Option<RemoteContact> {
     if emails.is_empty() {
         return None;
     }
-    let name = p
-        .get("names")
-        .and_then(Value::as_array)
-        .and_then(|n| n.first())
-        .and_then(|n| n.get("displayName"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let name = crate::headers::one_line(
+        p.get("names")
+            .and_then(Value::as_array)
+            .and_then(|n| n.first())
+            .and_then(|n| n.get("displayName"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    );
     Some(RemoteContact {
         source: p.get("resourceName")?.as_str()?.to_string(),
         etag: p.get("etag").and_then(Value::as_str).unwrap_or("").to_string(),

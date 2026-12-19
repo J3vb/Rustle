@@ -148,7 +148,8 @@ impl Watcher {
             let mut left_inbox = false;
             if !report.new_mail.is_empty() {
                 let new = std::mem::take(&mut report.new_mail);
-                let (keep, done) = crate::rules::on_new_mail(&self.store, &self.rules, account, new).await;
+                let (mut keep, done) = crate::rules::on_new_mail(&self.store, &self.rules, account, new).await;
+                let mut fatal_err: Option<EngineError> = None;
                 // On the watch's own connection: no extra login. When rules refreshed another
                 // folder, loop back to re-sync the Inbox before IDLE so mail arriving in the
                 // meantime is noticed right away.
@@ -163,9 +164,24 @@ impl Watcher {
                     if *folder != inbox.id {
                         left_inbox = true;
                     }
-                    if let Err(e) = sync_folder(&self.store, session.as_mut(), *folder, &path, &self.sync_options).await
-                    {
-                        warn!(%folder, error = %e, "refresh after the mail rules failed");
+                    match sync_folder(&self.store, session.as_mut(), *folder, &path, &self.sync_options).await {
+                        Ok(refreshed) => {
+                            if *folder == inbox.id && !refreshed.new_mail.is_empty() {
+                                for m in refreshed.new_mail {
+                                    if !keep.iter().any(|existing| existing.message == m.message) {
+                                        keep.push(m);
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) if e.is_auth() || e.connection_lost() => {
+                            warn!(%folder, error = %e, "refresh after the mail rules lost the connection");
+                            fatal_err = Some(e);
+                            break;
+                        }
+                        Err(e) => {
+                            warn!(%folder, error = %e, "refresh after the mail rules failed");
+                        }
                     }
                 }
                 if done.acted > 0 || !done.refresh.is_empty() {
@@ -173,6 +189,9 @@ impl Watcher {
                 }
                 if !keep.is_empty() {
                     let _ = self.events.send(Event::NewMail { account, mail: keep }).await;
+                }
+                if let Some(e) = fatal_err {
+                    return Err(e);
                 }
             }
             *pause = self.options.retry;

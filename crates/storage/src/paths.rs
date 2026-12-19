@@ -15,7 +15,11 @@ pub struct AppPaths {
 
 impl AppPaths {
     pub fn resolve() -> Self {
-        if let Some(home) = std::env::var_os(HOME_ENV) {
+        Self::resolve_with(std::env::var_os(HOME_ENV).as_deref())
+    }
+
+    fn resolve_with(home: Option<&std::ffi::OsStr>) -> Self {
+        if let Some(home) = home.filter(|h| !h.is_empty()) {
             return Self::in_dir(PathBuf::from(home));
         }
         match directories::ProjectDirs::from("", "", "Rustle") {
@@ -51,6 +55,15 @@ mod tests {
         assert_eq!(p.db_path(), PathBuf::from("/x/rustle.db"));
         assert_eq!(p.log_dir(), PathBuf::from("/x/logs"));
         assert_eq!(p.oauth_clients(), PathBuf::from("/x/oauth_clients.toml"));
+    }
+
+    #[test]
+    fn empty_rustle_home_uses_default_dirs() {
+        let from_empty = AppPaths::resolve_with(Some(std::ffi::OsStr::new("")));
+        let from_none = AppPaths::resolve_with(None);
+        assert_eq!(from_empty.data_dir, from_none.data_dir);
+        assert_eq!(from_empty.config_dir, from_none.config_dir);
+        assert!(!from_empty.data_dir.as_os_str().is_empty());
     }
 
     #[test]

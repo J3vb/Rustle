@@ -69,6 +69,7 @@ pub async fn download(url: &str) -> Result<(String, Vec<u8>), EngineError> {
 /// did not say how big the picture is.
 async fn download_up_to(client: &reqwest::Client, url: &str, max: usize) -> Result<(String, Vec<u8>), EngineError> {
     let mut resp = client.get(url).send().await.map_err(|e| {
+        let e = e.without_url();
         let mut text = e.to_string();
         let mut source = std::error::Error::source(&e);
         while let Some(inner) = source {
@@ -90,7 +91,7 @@ async fn download_up_to(client: &reqwest::Client, url: &str, max: usize) -> Resu
         .map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
         .unwrap_or_default();
     let mut data = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| EngineError::Server(e.to_string()))? {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| EngineError::Server(e.without_url().to_string()))? {
         if data.len() + chunk.len() > max {
             return Err(EngineError::Server("picture too big".into()));
         }
@@ -194,28 +195,81 @@ fn gif_frames(data: &[u8]) -> Option<u64> {
     gif_frame_stats(data).map(|(frames, _)| frames)
 }
 
-/// How many pictures a WebP holds and its largest animation sub-frame area.
+/// Inspect a `VP8 ` or `VP8L` bitstream chunk payload and return its pixel area.
+/// Returns `None` if malformed or over `MAX_PIXELS`.
+fn webp_bitstream_pixels(fourcc: &[u8], payload: &[u8]) -> Option<u64> {
+    match fourcc {
+        b"VP8 " => {
+            if payload.len() < 10 {
+                return None;
+            }
+            // Keyframes carry the 3-byte sync code 0x9D 0x01 0x2A followed by 14-bit width & height.
+            if payload[0] & 1 == 0 {
+                if payload[3..6] != [0x9D, 0x01, 0x2A] {
+                    return None;
+                }
+                let w = (u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF) as u64;
+                let h = (u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF) as u64;
+                let px = w.saturating_mul(h);
+                if px == 0 || px > MAX_PIXELS {
+                    return None;
+                }
+                return Some(px);
+            }
+            Some(0)
+        }
+        b"VP8L" => {
+            if payload.len() < 5 || payload[0] != 0x2F {
+                return None;
+            }
+            let bits = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+            let w = ((bits & 0x3FFF) + 1) as u64;
+            let h = (((bits >> 14) & 0x3FFF) + 1) as u64;
+            let px = w.saturating_mul(h);
+            (px <= MAX_PIXELS).then_some(px)
+        }
+        _ => Some(0),
+    }
+}
+
+/// How many pictures a WebP holds and its largest animation/bitstream frame area.
 fn webp_frame_stats(data: &[u8]) -> Option<(u64, u64)> {
     let mut at = 12usize;
     let mut frames = 0u64;
     let mut max_frame_pixels = 0u64;
     while at + 8 <= data.len() {
+        let fourcc = &data[at..at + 4];
         let len = u32::from_le_bytes(data[at + 4..at + 8].try_into().ok()?) as usize;
-        if &data[at..at + 4] == b"ANMF" {
+        let payload_end = at.checked_add(8)?.checked_add(len)?;
+        let payload = data.get(at + 8..payload_end)?;
+        if fourcc == b"ANMF" {
             frames = frames.saturating_add(1);
-            if len >= 12
-                && let Some(payload) = data.get(at + 8..at + 20)
-            {
-                let fw = (u32::from_le_bytes([payload[6], payload[7], payload[8], 0]) + 1) as u64;
-                let fh = (u32::from_le_bytes([payload[9], payload[10], payload[11], 0]) + 1) as u64;
-                let frame_pixels = fw.saturating_mul(fh);
-                if frame_pixels > MAX_PIXELS {
-                    return None;
-                }
-                max_frame_pixels = max_frame_pixels.max(frame_pixels);
+            if len < 16 {
+                return None;
             }
+            let fw = (u32::from_le_bytes([payload[6], payload[7], payload[8], 0]) + 1) as u64;
+            let fh = (u32::from_le_bytes([payload[9], payload[10], payload[11], 0]) + 1) as u64;
+            let frame_pixels = fw.saturating_mul(fh);
+            if frame_pixels > MAX_PIXELS {
+                return None;
+            }
+            max_frame_pixels = max_frame_pixels.max(frame_pixels);
+            // Also verify nested VP8/VP8L frame chunks inside the ANMF payload (past 16-byte header).
+            let mut sub = 16usize;
+            while sub + 8 <= payload.len() {
+                let sub_cc = &payload[sub..sub + 4];
+                let sub_len = u32::from_le_bytes(payload[sub + 4..sub + 8].try_into().ok()?) as usize;
+                let sub_end = sub.checked_add(8)?.checked_add(sub_len)?;
+                let sub_payload = payload.get(sub + 8..sub_end)?;
+                let px = webp_bitstream_pixels(sub_cc, sub_payload)?;
+                max_frame_pixels = max_frame_pixels.max(px);
+                sub = sub_end.checked_add(sub_len & 1)?;
+            }
+        } else if matches!(fourcc, b"VP8 " | b"VP8L") {
+            let px = webp_bitstream_pixels(fourcc, payload)?;
+            max_frame_pixels = max_frame_pixels.max(px);
         }
-        at = at.checked_add(len)?.checked_add(8 + (len & 1))?;
+        at = payload_end.checked_add(len & 1)?;
     }
     Some((frames.max(1), max_frame_pixels))
 }
@@ -236,6 +290,9 @@ fn permanent_fetch_error(e: &EngineError) -> bool {
         || msg.contains("local network")
 }
 
+/// Most remote pictures fetched for one message so a hostile HTML email cannot trigger thousands of requests.
+const MAX_IMAGES_PER_MESSAGE: usize = 100;
+
 /// Download the pictures that are not stored yet. Returns how many new ones can be shown.
 pub async fn fetch_all(store: &Store, backend: &dyn MailBackend, urls: &[String]) -> usize {
     let mut seen = std::collections::HashSet::new();
@@ -243,6 +300,7 @@ pub async fn fetch_all(store: &Store, backend: &dyn MailBackend, urls: &[String]
         .iter()
         .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
         .filter(|u| seen.insert(u.as_str()))
+        .take(MAX_IMAGES_PER_MESSAGE)
         .filter(|u| !matches!(store.web_image(u), Ok(Some(_))))
         .cloned()
         .collect();
@@ -412,11 +470,53 @@ mod tests {
         w.extend_from_slice(&[0xB7, 0x0B, 0]);
         for _ in 0..30 {
             w.extend_from_slice(b"ANMF");
-            w.extend_from_slice(&1u32.to_le_bytes());
-            w.extend_from_slice(&[0, 0]);
+            w.extend_from_slice(&16u32.to_le_bytes());
+            w.extend_from_slice(&[0; 16]);
         }
         assert_eq!(webp_frames(&w), Some(30));
         assert_eq!(drawable(&w), None, "30 frames of 3000x3000");
+
+        let mut truncated = b"RIFF\0\0\0\0WEBPVP8X".to_vec();
+        truncated.extend_from_slice(&10u32.to_le_bytes());
+        truncated.extend_from_slice(&[0x02, 0, 0, 0, 9, 0, 0, 9, 0, 0]);
+        truncated.extend_from_slice(b"ANMF");
+        truncated.extend_from_slice(&1u32.to_le_bytes());
+        truncated.extend_from_slice(&[0, 0]);
+        assert_eq!(webp_frames(&truncated), None, "truncated ANMF must fail");
+    }
+
+    #[test]
+    fn oversized_webp_bitstream_under_small_vp8x_is_rejected() {
+        let vp8x_small = || {
+            let mut w = b"RIFF\0\0\0\0WEBPVP8X".to_vec();
+            w.extend_from_slice(&10u32.to_le_bytes());
+            w.extend_from_slice(&[0, 0, 0, 0, 9, 0, 0, 9, 0, 0]); // 10x10 canvas
+            w
+        };
+        // Top-level VP8 keyframe claiming 6000x6000 under a 10x10 VP8X canvas.
+        let mut vp8 = vp8x_small();
+        vp8.extend_from_slice(b"VP8 ");
+        vp8.extend_from_slice(&10u32.to_le_bytes());
+        vp8.extend_from_slice(&[0x00, 0x00, 0x00, 0x9D, 0x01, 0x2A]);
+        vp8.extend_from_slice(&6000u16.to_le_bytes());
+        vp8.extend_from_slice(&6000u16.to_le_bytes());
+        assert_eq!(drawable(&vp8), None);
+
+        // Nested VP8L inside ANMF claiming 6000x6000 under 10x10 VP8X and 10x10 ANMF header.
+        let vp8l_bits = 5999u32 | (5999u32 << 14);
+        let mut anmf = vec![0u8; 16];
+        anmf[6..9].copy_from_slice(&[9, 0, 0]);
+        anmf[9..12].copy_from_slice(&[9, 0, 0]);
+        anmf.extend_from_slice(b"VP8L");
+        anmf.extend_from_slice(&6u32.to_le_bytes());
+        anmf.push(0x2F);
+        anmf.extend_from_slice(&vp8l_bits.to_le_bytes());
+        anmf.push(0);
+        let mut nested = vp8x_small();
+        nested.extend_from_slice(b"ANMF");
+        nested.extend_from_slice(&(anmf.len() as u32).to_le_bytes());
+        nested.extend_from_slice(&anmf);
+        assert_eq!(drawable(&nested), None);
     }
 
     /// The redirect rule and the first request use this: only http(s), and no

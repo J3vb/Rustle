@@ -32,10 +32,14 @@ fn typed_words_filter_and_ctrl_shift_k_goes_to_the_box(cx: &mut TestAppContext) 
     cx.simulate_keystrokes("ctrl-shift-k");
     cx.simulate_input("Subject 2");
     cx.run_until_parked();
+    assert_eq!(subjects(&view, cx).len(), 30, "typing is debounced instead of querying on every keystroke");
+    cx.executor().advance_clock(crate::view::quick_filter::QUICK_FILTER_DELAY);
+    cx.run_until_parked();
     let found = subjects(&view, cx);
     // Every word must be there, anywhere: "Subject 12" has a 2 too.
     assert!(found.len() == 12 && found.iter().all(|s| s.contains('2')), "{found:?}");
     cx.simulate_input("9");
+    cx.executor().advance_clock(crate::view::quick_filter::QUICK_FILTER_DELAY);
     cx.run_until_parked();
     assert_eq!(subjects(&view, cx), ["Subject 29"]);
 }

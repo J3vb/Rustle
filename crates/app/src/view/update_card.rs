@@ -12,11 +12,37 @@ use crate::state::Update;
 use crate::theme::{Theme, scaled};
 
 /// How far above the status bar the card reaches (its height and its gap), at Normal
-/// text size, so the mail's web view can stop below it.
-pub(super) const CARD_ROOM: f32 = 150.;
+/// text size, so the mail's web view can stop above it.
+const CARD_ROOM_NORMAL: f32 = 158.;
+/// OpenDyslexic uses taller line metrics, so the card needs extra vertical clearance.
+const CARD_ROOM_EASY_FONT: f32 = 192.;
 
 impl MailView {
+    /// True when the floating update card is actually rendered in this window.
+    /// Pop-out reader windows never show it, and the brief Undo Send bar takes priority
+    /// so the card cannot block clicks on "Undo".
+    pub(super) fn update_card_visible(&self) -> bool {
+        !self.reader && !self.undo_send_showing() && self.state.update_card().is_some()
+    }
+
+    /// Extra vertical room (in logical pixels) needed below `#page-slot` so the native
+    /// WebView2 window stops above the floating update card without wasting space already
+    /// occupied by the Activity pane.
+    pub(super) fn update_card_room(&self) -> f32 {
+        if !self.update_card_visible() {
+            return 0.;
+        }
+        let k = self.text_scale();
+        let easy_font = self.settings.font.to_ascii_lowercase().contains("opendyslexic");
+        let card_above_status = if easy_font { CARD_ROOM_EASY_FONT } else { CARD_ROOM_NORMAL } * k;
+        let below_pane = if self.layout.show_activity { self.layout.activity_h + super::HANDLE } else { 0. };
+        (card_above_status - below_pane).max(0.)
+    }
+
     pub(super) fn render_update_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.update_card_visible() {
+            return None;
+        }
         let (version, _) = self.state.update_card()?;
         let (title, line, go): (&str, String, Option<&str>) = match &self.state.update {
             Update::None => return None,

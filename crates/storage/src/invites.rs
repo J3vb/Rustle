@@ -55,17 +55,27 @@ impl Store {
     /// calendar, file address, etag and text.
     pub fn event_by_uid(&self, account: AccountId, uid: &str) -> Result<Option<(CalendarId, String, String, String)>> {
         let uid = uid.trim();
-        if uid.is_empty() {
+        if uid.is_empty() || uid == MULTI_UID_SENTINEL {
             return Ok(None);
         }
-        // RFC 5545 lets long UID lines fold across CRLF + SP/HTAB, so we inspect stored
-        // DAV objects of this account with proper unfolding rather than a literal `instr()`.
         let conn = self.conn();
+        let fast = conn
+            .query_row(
+                "SELECT o.calendar_id, o.url, o.etag, o.ics FROM calendar_objects o JOIN calendars c ON c.id = o.calendar_id
+                 WHERE c.account_id = ?1 AND c.source = 'dav' AND o.uid = ?2 ORDER BY c.id, o.url LIMIT 1",
+                params![account.0, uid],
+                |r| Ok((CalendarId(r.get(0)?), r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
+            )
+            .optional()?;
+        if fast.is_some() {
+            return Ok(fast);
+        }
+        // Fallback only for rare DAV resources that bundle multiple distinct UIDs in one .ics file.
         let mut stmt = conn.prepare(
             "SELECT o.calendar_id, o.url, o.etag, o.ics FROM calendar_objects o JOIN calendars c ON c.id = o.calendar_id
-             WHERE c.account_id = ?1 AND c.source = 'dav' ORDER BY c.id, o.url",
+             WHERE c.account_id = ?1 AND c.source = 'dav' AND (o.uid = ?2 OR o.uid IS NULL) ORDER BY c.id, o.url",
         )?;
-        let rows = stmt.query_map(params![account.0], |r| {
+        let rows = stmt.query_map(params![account.0, MULTI_UID_SENTINEL], |r| {
             Ok((CalendarId(r.get(0)?), r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
         })?;
         for row in rows {
@@ -78,11 +88,49 @@ impl Store {
     }
 }
 
-/// True when the unfolded iCalendar text has a `UID` property matching `uid`.
-fn ics_has_uid(ics: &str, uid: &str) -> bool {
+/// Sentinel stored in `calendar_objects.uid` when one `.ics` resource holds multiple distinct UIDs.
+const MULTI_UID_SENTINEL: &str = "\0";
+
+/// Extract the stored index key for `calendar_objects.uid` from an `.ics` payload:
+/// `""` if no `UID` property exists, the single unfolded `UID` if all match, or `"\0"` if
+/// multiple distinct UIDs appear in the same resource.
+pub(crate) fn extract_ics_uid(ics: &str) -> String {
+    let mut found: Option<String> = None;
+    for uid in ics_uids(ics) {
+        match &found {
+            None => found = Some(uid),
+            Some(prev) if prev == &uid => {}
+            Some(_) => return MULTI_UID_SENTINEL.to_string(),
+        }
+    }
+    found.unwrap_or_default()
+}
+
+/// Populate `calendar_objects.uid` once for existing rows after migration 33.
+pub(crate) fn backfill_calendar_uids(conn: &mut rusqlite::Connection) -> Result<()> {
+    let missing: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare("SELECT id, ics FROM calendar_objects WHERE uid IS NULL")?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+    };
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let tx = crate::write_tx(conn)?;
+    {
+        let mut upd = tx.prepare("UPDATE calendar_objects SET uid = ?2 WHERE id = ?1")?;
+        for (id, ics) in &missing {
+            upd.execute(params![id, extract_ics_uid(ics)])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Unfolded `UID` property values in `ics` (handling CRLF, LF, and bare CR line endings).
+fn ics_uids(ics: &str) -> Vec<String> {
+    let normalized = ics.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines: Vec<String> = Vec::new();
-    for raw in ics.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
+    for line in normalized.split('\n') {
         if let Some(cont) = line.strip_prefix([' ', '\t']) {
             if let Some(prev) = lines.last_mut() {
                 prev.push_str(cont);
@@ -91,21 +139,33 @@ fn ics_has_uid(ics: &str, uid: &str) -> bool {
             lines.push(line.to_string());
         }
     }
-    lines.iter().any(|line| {
-        let mut in_quotes = false;
-        let colon = line.bytes().enumerate().find_map(|(i, b)| match b {
-            b'"' => {
-                in_quotes = !in_quotes;
+    lines
+        .iter()
+        .filter_map(|line| {
+            let mut in_quotes = false;
+            let colon = line.bytes().enumerate().find_map(|(i, b)| match b {
+                b'"' => {
+                    in_quotes = !in_quotes;
+                    None
+                }
+                b':' if !in_quotes => Some(i),
+                _ => None,
+            })?;
+            let head = &line[..colon];
+            let name = head.split(';').next().unwrap_or("").trim();
+            if name.eq_ignore_ascii_case("UID") {
+                let value = line[colon + 1..].trim();
+                (!value.is_empty()).then(|| value.to_string())
+            } else {
                 None
             }
-            b':' if !in_quotes => Some(i),
-            _ => None,
-        });
-        let Some(colon) = colon else { return false };
-        let head = &line[..colon];
-        let name = head.split(';').next().unwrap_or("").trim();
-        name.eq_ignore_ascii_case("UID") && line[colon + 1..].trim() == uid
-    })
+        })
+        .collect()
+}
+
+/// True when the unfolded iCalendar text has a `UID` property matching `uid`.
+fn ics_has_uid(ics: &str, uid: &str) -> bool {
+    ics_uids(ics).iter().any(|u| u == uid)
 }
 
 #[cfg(test)]

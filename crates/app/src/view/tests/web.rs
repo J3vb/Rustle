@@ -840,3 +840,13 @@ fn the_web_view_leaves_room_for_the_update_card(cx: &mut TestAppContext) {
     click(cx, "update-card-later");
     assert_eq!(seen.borrow().placed, Some(before), "Later gives the room back");
 }
+
+#[gpui::test]
+fn short_window_with_update_card_keeps_page_slot_usable(cx: &mut TestAppContext) {
+    let (_view, rec, cx, seen, _, _) = open_shop_mail(cx);
+    cx.simulate_resize(gpui::size(px(900.), px(420.)));
+    rec.events.try_send(Event::UpdateAvailable { version: "0.9.0".into() }).unwrap();
+    cx.run_until_parked();
+    let (_, _, _, h) = seen.borrow().placed.expect("still placed in short window");
+    assert!(h >= 80.0, "page-slot must keep at least 80px height in short windows, got {h}");
+}

@@ -1,13 +1,17 @@
 //! Sending mail over SMTP.
 
-use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart, header::ContentType};
+use lettre::message::{
+    Attachment, Mailbox, Mailboxes, MultiPart, SinglePart,
+    header::{Bcc, Cc, ContentType, To},
+};
 use lettre::transport::smtp::authentication::{Credentials as SmtpCreds, Mechanism};
+use lettre::transport::smtp::response::{Category, Detail, Severity};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use rustle_accounts::Credentials;
 use rustle_domain::{OutgoingAttachment, OutgoingDraft, Security, ServerConfig};
 use tracing::{info, instrument};
 
-use crate::ProtocolError;
+use crate::{ProtocolError, headers};
 
 pub use lettre::Message as OutgoingMessage;
 
@@ -20,17 +24,19 @@ pub struct Draft<'a> {
 
 /// Build a plain-text message.
 pub fn build(d: &Draft<'_>) -> Result<Message, ProtocolError> {
-    let parse = |s: &str| s.parse::<Mailbox>().map_err(|e| ProtocolError::Smtp(format!("bad address {s}: {e}")));
-    let mut b = Message::builder().from(parse(d.from)?).subject(d.subject);
-    for to in d.to {
-        b = b.to(parse(to)?);
+    let from = parse_recipient(d.from)?;
+    let to: Vec<Mailbox> = d.to.iter().map(|s| parse_recipient(s)).collect::<Result<_, _>>()?;
+    let mut b = Message::builder().from(from).subject(headers::one_line(d.subject));
+    if !to.is_empty() {
+        b = b.header(To::from(Mailboxes::from_iter(to)));
     }
     b.header(ContentType::TEXT_PLAIN).body(d.body.to_string()).map_err(|e| ProtocolError::Smtp(e.to_string()))
 }
 
 /// Read one recipient as the user (or a reply) wrote it: `addr`, `Name <addr>` or
 /// `"Name, with comma" <addr>`. Names with `@`, commas or quotes are fine; a name
-/// that is just the address again is dropped.
+/// that is just the address again is dropped. Control characters / line breaks in
+/// display names are stripped so headers cannot be corrupted or split.
 pub fn parse_recipient(entry: &str) -> Result<Mailbox, ProtocolError> {
     let bad = |e: &dyn std::fmt::Display| ProtocolError::Smtp(format!("bad address {entry}: {e}"));
     let e = entry.trim();
@@ -38,7 +44,7 @@ pub fn parse_recipient(entry: &str) -> Result<Mailbox, ProtocolError> {
         Some((n, a)) => (n, a),
         None => ("", e),
     };
-    let name = name.trim_matches('"').replace("\\\"", "\"").trim().to_string();
+    let name = headers::one_line(name.trim_matches('"').replace("\\\"", "\"").trim());
     let address = addr.parse().map_err(|err| bad(&err))?;
     let name = (!name.is_empty() && !name.eq_ignore_ascii_case(addr)).then_some(name);
     Ok(Mailbox::new(name, address))
@@ -66,12 +72,25 @@ fn split_angle_recipient(entry: &str) -> Option<(&str, &str)> {
     Some((entry[..a].trim(), entry[a + 1..b].trim()))
 }
 
+/// Normalize a domain for an RFC 5322 `Message-ID`: convert internationalized domains to
+/// ASCII punycode and fall back to `rustle.invalid` if invalid or containing control chars.
+fn message_id_domain(from_email: &str) -> String {
+    let Some((_, raw)) = from_email.rsplit_once('@') else { return "rustle.invalid".into() };
+    let raw = raw.trim();
+    if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return "rustle.invalid".into();
+    }
+    match url::Host::parse(raw) {
+        Ok(url::Host::Domain(d)) if !d.is_empty() && d.is_ascii() => d,
+        _ => "rustle.invalid".into(),
+    }
+}
+
 /// A Message-ID on the sender's own domain; spam filters distrust `@localhost`.
 pub fn message_id_for(from_email: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let domain =
-        from_email.rsplit_once('@').map(|(_, d)| d.trim()).filter(|d| !d.is_empty()).unwrap_or("rustle.invalid");
+    let domain = message_id_domain(from_email);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -137,26 +156,26 @@ fn compose_inner(
         Some(a) => (a.name.as_deref().unwrap_or(""), a.email.as_str()),
         None => (from_name, from_email),
     };
-    let name = from_name.trim();
+    let name = headers::one_line(from_name);
     let from = from_email
         .trim()
         .parse()
         .map(|addr| {
-            Mailbox::new(
-                (!name.is_empty() && !name.eq_ignore_ascii_case(from_email.trim())).then(|| name.to_string()),
-                addr,
-            )
+            Mailbox::new((!name.is_empty() && !name.eq_ignore_ascii_case(from_email.trim())).then_some(name), addr)
         })
         .map_err(|e| bad(from_email, &e))?;
     let own = from.email.clone();
-    let mut b = Message::builder()
-        .from(from)
-        .subject(d.subject.trim())
-        .message_id(Some(match draft_token {
-            Some(t) => draft_message_id(t),
-            None => message_id_for(from_email),
-        }))
-        .date_now();
+    let msg_id = match draft_token {
+        Some(t) => draft_message_id(t),
+        None => d
+            .message_id
+            .as_deref()
+            .filter(|id| id.starts_with('<') && id.ends_with('>') && id.bytes().all(|b| b > 0x20 && b < 0x7f))
+            .map(str::to_string)
+            .unwrap_or_else(|| message_id_for(from_email)),
+    };
+    let mut b =
+        Message::builder().from(from).subject(headers::one_line(d.subject.trim())).message_id(Some(msg_id)).date_now();
     if d.to.is_empty() && d.cc.is_empty() && d.bcc.is_empty() {
         if draft_token.is_none() {
             return Err(ProtocolError::Smtp("no recipients".into()));
@@ -166,14 +185,19 @@ fn compose_inner(
             .map_err(|e| ProtocolError::Smtp(e.to_string()))?;
         b = b.envelope(envelope);
     }
-    for to in &d.to {
-        b = b.to(parse_recipient(to)?);
+    // Build To / Cc / Bcc as single Mailboxes collections so lettre never re-parses
+    // earlier recipients in a loop (which could silently drop recipients on edge-case names).
+    let to_list: Vec<Mailbox> = d.to.iter().map(|s| parse_recipient(s)).collect::<Result<_, _>>()?;
+    let cc_list: Vec<Mailbox> = d.cc.iter().map(|s| parse_recipient(s)).collect::<Result<_, _>>()?;
+    let bcc_list: Vec<Mailbox> = d.bcc.iter().map(|s| parse_recipient(s)).collect::<Result<_, _>>()?;
+    if !to_list.is_empty() {
+        b = b.header(To::from(Mailboxes::from_iter(to_list)));
     }
-    for cc in &d.cc {
-        b = b.cc(parse_recipient(cc)?);
+    if !cc_list.is_empty() {
+        b = b.header(Cc::from(Mailboxes::from_iter(cc_list)));
     }
-    for bcc in &d.bcc {
-        b = b.bcc(parse_recipient(bcc)?);
+    if !bcc_list.is_empty() {
+        b = b.header(Bcc::from(Mailboxes::from_iter(bcc_list)));
     }
     // Keep the Bcc line for our own copy; it is taken out again before sending.
     b = b.keep_bcc();
@@ -255,6 +279,16 @@ fn transport(
         .build())
 }
 
+/// True when the SMTP server returned a structured RFC 4954 permanent authentication failure
+/// (530 Authentication required, 534 mechanism too weak, or 535 credentials invalid).
+fn is_smtp_auth_error(e: &lettre::transport::smtp::Error) -> bool {
+    e.status().is_some_and(|c| {
+        c.severity == Severity::PermanentNegativeCompletion
+            && c.category == Category::Unspecified3
+            && matches!(c.detail, Detail::Zero | Detail::Four | Detail::Five)
+    })
+}
+
 const SMTP_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const SMTP_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
@@ -271,7 +305,7 @@ pub async fn check(server: &ServerConfig, username: &str, creds: &Credentials) -
             Ok(())
         }
         Ok(false) => Err(ProtocolError::Smtp("the outgoing server did not answer".into())),
-        Err(e) if e.is_permanent() && e.to_string().contains("535") => Err(ProtocolError::Auth(e.to_string())),
+        Err(e) if is_smtp_auth_error(&e) => Err(ProtocolError::Auth(e.to_string())),
         Err(e) => Err(ProtocolError::Smtp(e.to_string())),
     }
 }
@@ -286,12 +320,14 @@ pub async fn send(
     let t = transport(server, username, creds)?;
     let resp = tokio::time::timeout(SMTP_SEND_TIMEOUT, t.send(message))
         .await
-        .map_err(|_| ProtocolError::Timeout(SMTP_SEND_TIMEOUT.as_secs()))?
+        .map_err(|_| ProtocolError::SendUncertain(format!("timed out after {}s", SMTP_SEND_TIMEOUT.as_secs())))?
         .map_err(|e| {
-            if e.is_permanent() && e.to_string().contains("535") {
+            if is_smtp_auth_error(&e) {
                 ProtocolError::Auth(e.to_string())
             } else if e.is_permanent() {
                 ProtocolError::Rejected(e.to_string())
+            } else if e.is_timeout() {
+                ProtocolError::SendUncertain(e.to_string())
             } else {
                 ProtocolError::Smtp(e.to_string())
             }
@@ -551,5 +587,43 @@ ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\
         let line = raw.lines().find(|l| l.to_ascii_lowercase().starts_with("message-id:")).unwrap();
         assert!(line.ends_with("@example.be>"), "{line}");
         assert_ne!(message_id_for("a@x.be"), message_id_for("a@x.be"));
+        // Internationalized sender domains are converted to ASCII punycode.
+        let idn = message_id_for("me@münchen.de");
+        assert!(idn.is_ascii() && idn.ends_with("@xn--mnchen-3ya.de>"), "{idn}");
+    }
+
+    #[test]
+    fn crlf_display_names_do_not_drop_recipients_and_persisted_message_id_is_reused() {
+        let mut d = OutgoingDraft {
+            to: vec!["First\r\nInjected <first@example.com>".into(), "Second\nPerson <second@example.com>".into()],
+            cc: vec!["Third\0Name <third@example.com>".into()],
+            bcc: vec!["Hidden\r\nOne <bcc1@example.com>".into(), "Hidden Two <bcc2@example.com>".into()],
+            subject: "Hello\r\nBcc: evil@example.com".into(),
+            body: "hi".into(),
+            message_id: Some("<fixed-id-123@example.be>".into()),
+            ..Default::default()
+        };
+        let composed = compose("Me\r\nBoss", "me@example.be", &d, &[]).unwrap();
+        let env = composed.message.envelope();
+        let rcpts: Vec<String> = env.to().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            rcpts,
+            vec![
+                "first@example.com",
+                "second@example.com",
+                "third@example.com",
+                "bcc1@example.com",
+                "bcc2@example.com"
+            ]
+        );
+        let raw = String::from_utf8(composed.message.formatted()).unwrap();
+        assert!(raw.contains("Message-ID: <fixed-id-123@example.be>\r\n"), "{raw}");
+        // Re-composing the same draft (as on outbox retry) keeps the exact same Message-ID.
+        let again = compose("Me", "me@example.be", &d, &[]).unwrap();
+        let raw2 = String::from_utf8(again.message.formatted()).unwrap();
+        assert!(raw2.contains("Message-ID: <fixed-id-123@example.be>\r\n"), "{raw2}");
+        d.message_id = Some("<bad\r\nid@example.be>".into());
+        let cleaned = String::from_utf8(compose("Me", "me@example.be", &d, &[]).unwrap().message.formatted()).unwrap();
+        assert!(!cleaned.contains("<bad\r\nid@example.be>"));
     }
 }

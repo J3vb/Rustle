@@ -153,3 +153,60 @@ fn quoted_auth_results_and_multiple_milter_headers_are_not_bypassed() {
     );
     assert_eq!(parse_body(&raw).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
 }
+
+#[test]
+fn unaligned_dkim_below_top_received_empty_wrapper_and_prefixed_name_are_caught() {
+    // Authentication-Results below top Received: still evaluated, and unaligned DKIM does not hide SPF fail.
+    let unaligned = mail(
+        "Received: from edge.mx.example\r\n\
+         Authentication-Results: edge.mx.example; spf=fail; dkim=pass header.d=attacker.example\r\n\
+         Received: from attacker.example\r\n\
+         From: Bank <alerts@bank.example>",
+        "<p>Hi</p>",
+    );
+    assert_eq!(parse_body(&unaligned).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
+
+    // Aligned DKIM pass still clears an SPF fail.
+    let aligned = mail(
+        "Received: from edge.mx.example\r\n\
+         Authentication-Results: edge.mx.example; spf=fail; dkim=pass header.d=bank.example\r\n\
+         Received: from sender.example\r\n\
+         From: Bank <alerts@bank.example>",
+        "<p>Hi</p>",
+    );
+    assert!(parse_body(&aligned).scam.is_empty(), "{:?}", parse_body(&aligned).scam);
+
+    // Empty-text redirect wrapper (e.g. linked image without visible alt) must not be skipped
+    // just because another empty-text link shares the wrapper host.
+    let body = MessageBody {
+        lines: vec![
+            rustle_domain::BodyLine {
+                image: Some(rustle_domain::BodyImage {
+                    src: "https://x.example/1.png".into(),
+                    alt: String::new(),
+                    link: Some("https://www.google.com/url?q=https://example.com/".into()),
+                }),
+                ..Default::default()
+            },
+            rustle_domain::BodyLine {
+                image: Some(rustle_domain::BodyImage {
+                    src: "https://x.example/2.png".into(),
+                    alt: String::new(),
+                    link: Some("https://www.google.com/url?q=https://bank.be/&url=https://evil.example/".into()),
+                }),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let signs = link_signs(&body);
+    assert!(signs.iter().any(|s| matches!(s, ScamSign::HiddenSiteLink { .. })), "{signs:?}");
+
+    // Prefix punctuation before a domain in From display name must still be caught.
+    let prefixed = mail("From: Login:https://bank.be <phish@evil.example>", "<p>Hi</p>");
+    assert!(
+        parse_body(&prefixed).scam.iter().any(|s| matches!(s, ScamSign::NameShowsOther { .. })),
+        "{:?}",
+        parse_body(&prefixed).scam
+    );
+}

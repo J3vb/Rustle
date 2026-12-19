@@ -51,6 +51,11 @@ pub struct OriginalPage {
     pub links: HashMap<String, Vec<String>>,
 }
 
+/// Per-part and total memory ceilings for decoded inline `cid:` images when opening one mail.
+const MAX_INLINE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INLINE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ALIASES_PER_CID: usize = 4;
+
 /// Everything the reading pane needs from a message, with one pass over it.
 /// Attached pictures over `preview_limit` bytes are left out.
 pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
@@ -60,13 +65,28 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
     let html = html_part(&msg);
     let body = with_header_checks(raw, &msg, body_of_with_html(&msg, html.as_deref()));
     let mut inline: Vec<(String, String, Vec<u8>)> = Vec::new();
-    for src in body.lines.iter().filter_map(|l| l.image.as_ref()).map(|i| &i.src) {
-        if !src.starts_with("cid:") || inline.iter().any(|(s, ..)| s == src) {
-            continue;
+    let mut seen_srcs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut alias_counts: HashMap<String, usize> = HashMap::new();
+    let mut inline_total = 0usize;
+    let mut collect_inline = |src: &str| {
+        let Some(canon) = canonical_cid(src) else { return };
+        if !seen_srcs.insert(src.to_string()) {
+            return;
         }
-        if let Some((mime, data)) = inline_image_in(&msg, src) {
-            inline.push((src.clone(), mime, data));
+        let count = alias_counts.entry(canon.clone()).or_insert(0);
+        if *count >= MAX_ALIASES_PER_CID {
+            return;
         }
+        if let Some((mime, data)) = inline_image_in_capped(&msg, &canon, MAX_INLINE_IMAGE_BYTES)
+            && inline_total.saturating_add(data.len()) <= MAX_INLINE_TOTAL_BYTES
+        {
+            inline_total += data.len();
+            *count += 1;
+            inline.push((src.to_string(), mime, data));
+        }
+    };
+    for src in body.lines.iter().filter_map(|l| l.image.as_ref()).map(|i| i.src.as_str()) {
+        collect_inline(src);
     }
     let attached = body
         .attachments
@@ -80,12 +100,7 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
     });
     // The page can show pictures of the mail that the text view leaves out.
     for src in original.iter().flat_map(|page| &page.pictures) {
-        if src.starts_with("cid:")
-            && !inline.iter().any(|(s, ..)| s == src)
-            && let Some((mime, data)) = inline_image_in(&msg, src)
-        {
-            inline.push((src.clone(), mime, data));
-        }
+        collect_inline(src);
     }
     OpenedMail { body, inline, attached, original }
 }
@@ -346,18 +361,67 @@ fn is_shown_image(src: &str) -> bool {
     s.starts_with("cid:") || s.starts_with("https://") || s.starts_with("http://")
 }
 
-/// The picture sent with the message under `Content-ID: <cid>`, as (mime type, bytes).
-pub fn inline_image(raw: &[u8], cid: &str) -> Option<(String, Vec<u8>)> {
-    inline_image_in(&MessageParser::default().parse(raw)?, cid)
+/// Canonicalize a `cid:` URI (case-insensitive scheme, RFC 2392 percent-decoding,
+/// at most one outer `<...>` pair stripped, lowercased). Returns `None` for non-`cid:` URIs.
+fn canonical_cid(src: &str) -> Option<String> {
+    let rest = src.trim();
+    if !rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cid:")) {
+        return None;
+    }
+    let decoded = percent_decode(&rest[4..]);
+    let trimmed = decoded.trim();
+    let inner = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(trimmed).trim();
+    (!inner.is_empty()).then(|| inner.to_ascii_lowercase())
 }
 
-fn inline_image_in(msg: &Message<'_>, cid: &str) -> Option<(String, Vec<u8>)> {
-    let want = cid.trim_start_matches("cid:").trim_matches(|c| c == '<' || c == '>');
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = s.get(i + 1..i + 3)
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+/// The picture sent with the message under `Content-ID: <cid>`, as (mime type, bytes).
+pub fn inline_image(raw: &[u8], cid: &str) -> Option<(String, Vec<u8>)> {
+    let canon = canonical_cid(cid).unwrap_or_else(|| {
+        let t = cid.trim();
+        t.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(t).trim().to_ascii_lowercase()
+    });
+    inline_image_in_capped(&MessageParser::default().parse(raw)?, &canon, MAX_INLINE_IMAGE_BYTES)
+}
+
+fn inline_image_in_capped(msg: &Message<'_>, want_lower: &str, max_bytes: usize) -> Option<(String, Vec<u8>)> {
+    if want_lower.is_empty() {
+        return None;
+    }
     let parts = msg.html_body().chain(msg.attachments());
     for part in parts {
-        let id = part.content_id().map(|c| c.trim_matches(|c| c == '<' || c == '>').to_string());
-        if id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(want)) {
-            return Some((mime_of(&part), part.decoded().into_owned()));
+        let mime = mime_of(&part);
+        if !mime.starts_with("image/") || part.decoded_len() > max_bytes {
+            continue;
+        }
+        let matched = part.content_id().is_some_and(|c| {
+            let t = c.trim();
+            let inner = t.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(t).trim();
+            inner.eq_ignore_ascii_case(want_lower)
+        });
+        if matched {
+            let bytes = part.decoded().into_owned();
+            if bytes.len() <= max_bytes {
+                return Some((mime, bytes));
+            }
         }
     }
     None
@@ -398,9 +462,17 @@ pub struct ThreadInfo {
     pub cc: Vec<String>,
 }
 
+/// Validate an RFC 5322 Message-ID token: printable non-whitespace ASCII only, no inner angle brackets.
+fn clean_message_id(id: &str) -> Option<String> {
+    let inner = id.trim().trim_matches(|c| c == '<' || c == '>');
+    let valid = !inner.is_empty()
+        && inner.len() <= 998
+        && inner.bytes().all(|b| (0x21..=0x7E).contains(&b) && !matches!(b, b'<' | b'>'));
+    valid.then(|| format!("<{inner}>"))
+}
+
 pub fn thread_info(raw: &[u8]) -> ThreadInfo {
     let Some(msg) = MessageParser::default().parse(raw) else { return ThreadInfo::default() };
-    let wrap = |id: &str| format!("<{}>", id.trim_matches(|c| c == '<' || c == '>'));
     let list = |a: Option<mail_parser::AddressList<'_>>| -> Vec<String> {
         a.map(|a| {
             a.mailboxes()
@@ -427,8 +499,8 @@ pub fn thread_info(raw: &[u8]) -> ThreadInfo {
         .unwrap_or_default()
     };
     ThreadInfo {
-        message_id: msg.message_id().map(wrap),
-        references: msg.references().map(|l| l.iter().map(wrap).collect()).unwrap_or_default(),
+        message_id: msg.message_id().and_then(clean_message_id),
+        references: msg.references().map(|l| l.iter().filter_map(clean_message_id).collect()).unwrap_or_default(),
         reply_to: list(msg.reply_to()),
         cc: list(msg.cc()),
     }
@@ -753,6 +825,26 @@ mod thread_tests {
         assert_eq!(all[0].filename, "a.pdf");
         assert_eq!(all[0].mime, "application/pdf");
         assert_eq!(all[0].data, b"%PDF-1.4\n");
+    }
+
+    #[test]
+    fn cid_canonicalization_non_image_rejection_and_message_id_sanitization() {
+        // Percent-encoded, uppercase CID: matches Content-ID, while non-image cid part is rejected.
+        let raw = b"MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"b\"\r\n\r\n\
+            --b\r\nContent-Type: text/html\r\n\r\n<img src=\"CID:logo%40shop.be\">\r\n\
+            --b\r\nContent-Type: image/png\r\nContent-ID: <logo@shop.be>\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+            iVBORw0KGgo=\r\n\
+            --b\r\nContent-Type: application/pdf\r\nContent-ID: <doc@shop.be>\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+            JVBERi0xLjQK\r\n--b--\r\n";
+        assert!(inline_image(raw, "CID:logo%40shop.be").is_some());
+        assert!(inline_image(raw, "cid:logo@shop.be").is_some());
+        assert!(inline_image(raw, "cid:doc@shop.be").is_none(), "non-image cid must not be returned as image");
+
+        // Control chars and invalid angle brackets are stripped from Message-ID / References.
+        let dirty = b"Message-ID: <bad id\x07@x.be>\r\nReferences: <ok@x.be> <two\x1b@x.be>\r\n\r\n";
+        let info = thread_info(dirty);
+        assert!(info.message_id.is_none(), "whitespace/control char Message-ID dropped: {:?}", info.message_id);
+        assert_eq!(info.references, vec!["<ok@x.be>"]);
     }
 }
 

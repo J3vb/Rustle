@@ -2,7 +2,7 @@
 //! links to Rustle's pages on GitHub.
 
 use gpui::prelude::*;
-use gpui::{ClipboardItem, Context, FontWeight, Hsla, SharedString, div, px, relative};
+use gpui::{Context, FontWeight, Hsla, SharedString, div, px, relative};
 
 use super::{Entry, SettingsEvent, SettingsView, chip, entry};
 use crate::state::{Update, UpdateCheck};
@@ -203,7 +203,7 @@ impl SettingsView {
             .child(div().flex_1().min_w(relative(0.3)).child("MIT license · Made with Rust and GPUI"))
             .child(chip("about-copy-version".into(), copy_label, self.version_copied).on_click(cx.listener(
                 |t, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(crate::about::version_line()));
+                    crate::view::write_clipboard(crate::about::version_line(), cx);
                     t.version_copied = true;
                     cx.notify();
                 },
@@ -228,14 +228,14 @@ impl SettingsView {
                 name: "Links",
                 help: "source code github repository what's new release notes report a problem bug issue",
                 element: tiles,
-                setting: false,
+                setting: true,
             },
             Entry {
                 group: about,
                 name: "License",
                 help: "license mit copy version info",
                 element: footer,
-                setting: false,
+                setting: true,
             },
         ]
     }

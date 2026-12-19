@@ -64,14 +64,32 @@ pub const SUBRESOURCE_POLICY: &str = "default-src 'none'; sandbox";
 
 /// Only plain raster image MIME types are ever served by the custom protocol; SVG, HTML,
 /// scripts, and unknown types fall back to the 1x1 transparent placeholder GIF.
-fn safe_image_mime(mime: &str) -> bool {
+/// Returns a canonical static MIME token so arbitrary header parameters never reach `Content-Type`.
+pub(crate) fn safe_image_mime(mime: &str) -> Option<&'static str> {
     let essence = mime.split(';').next().unwrap_or("").trim();
-    essence.eq_ignore_ascii_case("image/png")
-        || essence.eq_ignore_ascii_case("image/jpeg")
-        || essence.eq_ignore_ascii_case("image/gif")
-        || essence.eq_ignore_ascii_case("image/webp")
-        || essence.eq_ignore_ascii_case("image/bmp")
-        || essence.eq_ignore_ascii_case("image/tiff")
+    if essence.eq_ignore_ascii_case("image/png") {
+        Some("image/png")
+    } else if essence.eq_ignore_ascii_case("image/jpeg") {
+        Some("image/jpeg")
+    } else if essence.eq_ignore_ascii_case("image/gif") {
+        Some("image/gif")
+    } else if essence.eq_ignore_ascii_case("image/webp") {
+        Some("image/webp")
+    } else if essence.eq_ignore_ascii_case("image/bmp") {
+        Some("image/bmp")
+    } else if essence.eq_ignore_ascii_case("image/tiff") {
+        Some("image/tiff")
+    } else {
+        None
+    }
+}
+
+/// Extract numeric `v=<load_id>` query parameter from a path-and-query or full URL.
+#[cfg(any(windows, test))]
+pub(crate) fn query_load_id(uri_or_path: &str) -> Option<u64> {
+    let (_, query) = uri_or_path.split_once('?')?;
+    let query = query.split('#').next().unwrap_or(query);
+    query.split('&').find_map(|pair| pair.strip_prefix("v=").and_then(|v| v.parse::<u64>().ok()))
 }
 
 /// What goes back to the web view for one request.
@@ -91,48 +109,74 @@ pub(crate) const NOTHING: &[u8] = &[
     0x02, 0x44, 0x01, 0x00, 0x3b,
 ];
 
-/// A [`Page`] with pre-indexed unescaped file paths so the web view answers requests in O(1)
-/// without cloning the whole page or linearly scanning every key on percent-escape differences.
+/// A [`Page`] with pre-indexed unescaped file paths and its navigation `load_id` so the web
+/// view answers requests in O(1) and never serves a newer mail's `cid:` images to an older
+/// in-flight navigation.
 #[cfg(any(windows, test))]
 pub(crate) struct ServedPage {
+    load_id: u64,
     page: Page,
-    unescaped_files: HashMap<Vec<u8>, (String, Arc<Vec<u8>>)>,
+    unescaped_files: HashMap<Vec<u8>, (&'static str, Arc<Vec<u8>>)>,
 }
 
 #[cfg(any(windows, test))]
 impl ServedPage {
+    #[cfg(test)]
     pub(crate) fn new(page: Page) -> Self {
+        Self::with_load_id(page, 0)
+    }
+
+    pub(crate) fn with_load_id(page: Page, load_id: u64) -> Self {
         let mut unescaped_files = HashMap::with_capacity(page.files.len());
         for (key, (mime, data)) in &page.files {
-            if safe_image_mime(mime) {
-                unescaped_files.entry(unescaped(key)).or_insert_with(|| (mime.clone(), data.clone()));
+            if let Some(canon) = safe_image_mime(mime) {
+                unescaped_files.entry(unescaped(key)).or_insert_with(|| (canon, data.clone()));
             }
         }
-        Self { page, unescaped_files }
+        Self { load_id, page, unescaped_files }
     }
 
     pub(crate) fn page(&self) -> &Page {
         &self.page
     }
 
+    #[cfg(test)]
     pub(crate) fn answer(&self, path_and_query: &str) -> Answer {
+        self.answer_for(path_and_query, None)
+    }
+
+    pub(crate) fn answer_for(&self, path_and_query: &str, referer: Option<&str>) -> Answer {
         let path = path_and_query.split('?').next().unwrap_or_default();
         if path == PAGE_PATH {
+            if self.load_id != 0 && query_load_id(path_and_query).is_some_and(|v| v != self.load_id) {
+                return Answer {
+                    mime: "text/html; charset=utf-8".into(),
+                    body: Vec::new(),
+                    policy: Some("default-src 'none'".into()),
+                };
+            }
             return Answer {
                 mime: "text/html; charset=utf-8".into(),
                 body: self.page.html.as_bytes().to_vec(),
                 policy: Some(self.page.policy.clone()),
             };
         }
+        if self.load_id != 0 && referer.and_then(query_load_id).is_some_and(|v| v != self.load_id) {
+            return Answer {
+                mime: "image/gif".into(),
+                body: NOTHING.to_vec(),
+                policy: Some(SUBRESOURCE_POLICY.into()),
+            };
+        }
         let found = self
             .page
             .files
             .get(path_and_query)
-            .filter(|(mime, _)| safe_image_mime(mime))
-            .or_else(|| self.unescaped_files.get(&unescaped(path_and_query)));
+            .and_then(|(mime, data)| Some((safe_image_mime(mime)?, data)))
+            .or_else(|| self.unescaped_files.get(&unescaped(path_and_query)).map(|(mime, data)| (*mime, data)));
         match found {
             Some((mime, data)) => {
-                Answer { mime: mime.clone(), body: data.to_vec(), policy: Some(SUBRESOURCE_POLICY.into()) }
+                Answer { mime: mime.into(), body: data.to_vec(), policy: Some(SUBRESOURCE_POLICY.into()) }
             }
             None => {
                 Answer { mime: "image/gif".into(), body: NOTHING.to_vec(), policy: Some(SUBRESOURCE_POLICY.into()) }
@@ -152,16 +196,16 @@ pub fn answer(page: &Page, path_and_query: &str) -> Answer {
         };
     }
     // The web view may write the same address with other escapes than we did.
-    let found = page.files.get(path_and_query).filter(|(mime, _)| safe_image_mime(mime)).or_else(|| {
-        let asked = unescaped(path_and_query);
-        page.files
-            .iter()
-            .find(|(key, (mime, _))| safe_image_mime(mime) && unescaped(key) == asked)
-            .map(|(_, file)| file)
-    });
+    let found =
+        page.files.get(path_and_query).and_then(|(mime, data)| Some((safe_image_mime(mime)?, data))).or_else(|| {
+            let asked = unescaped(path_and_query);
+            page.files.iter().find_map(|(key, (mime, data))| {
+                (unescaped(key) == asked).then(|| safe_image_mime(mime).map(|m| (m, data))).flatten()
+            })
+        });
     match found {
         Some((mime, data)) => {
-            Answer { mime: mime.clone(), body: data.to_vec(), policy: Some(SUBRESOURCE_POLICY.into()) }
+            Answer { mime: mime.into(), body: data.to_vec(), policy: Some(SUBRESOURCE_POLICY.into()) }
         }
         None => Answer { mime: "image/gif".into(), body: NOTHING.to_vec(), policy: Some(SUBRESOURCE_POLICY.into()) },
     }
@@ -221,7 +265,7 @@ pub(crate) fn allowed_resource_uri(uri: &str) -> bool {
     }
     if let Some(rest) = lower.strip_prefix("data:") {
         let mime = rest.split([';', ',']).next().unwrap_or("").trim();
-        return safe_image_mime(mime);
+        return safe_image_mime(mime).is_some();
     }
     false
 }
@@ -328,6 +372,10 @@ pub trait WebPane {
     /// Where the web view sits, in the window's own (logical) pixels. Also makes it visible.
     fn place(&mut self, x: f32, y: f32, width: f32, height: f32);
     fn hide(&mut self);
+    /// Clear the currently loaded page and subresource map (used when locking or leaving HTML mail).
+    fn clear(&mut self) {
+        self.hide();
+    }
     /// 1.0 is the page's own size.
     fn set_zoom(&mut self, factor: f64);
     /// Open the print window for the page that is shown (the page's own scripts stay off).
@@ -540,6 +588,33 @@ mod tests {
         assert_eq!(tip_parts(&warn_no_body), ("Careful", " "));
         let plain_no_body = Tip { title: "example.com".into(), text: "".into(), warning: false, ..Tip::default() };
         assert_eq!(tip_parts(&plain_no_body), ("", "example.com"));
+    }
+
+    #[test]
+    fn canonical_mime_and_load_id_prevent_header_injection_and_cross_mail_cid_leaks() {
+        let mut p = page();
+        p.files.insert(
+            "/pic?src=cid%3Asecret".into(),
+            ("IMAGE/PNG; charset=utf-8\r\nX-Injected: 1".into(), Arc::new(vec![9, 8, 7])),
+        );
+        let served = ServedPage::with_load_id(p, 2);
+
+        // Matching load_id returns canonical static MIME with parameters stripped.
+        let ok = served.answer_for("/pic?src=cid%3Asecret", Some("http://rustle.localhost/mail?v=2"));
+        assert_eq!(ok.mime, "image/png");
+        assert_eq!(ok.body, vec![9, 8, 7]);
+        assert_eq!(ok.policy.as_deref(), Some(SUBRESOURCE_POLICY));
+
+        // Stale Referer (v=1 against load_id=2) receives placeholder instead of newer mail's cid image.
+        let stale = served.answer_for("/pic?src=cid%3Asecret", Some("http://rustle.localhost/mail?v=1"));
+        assert_eq!(stale.mime, "image/gif");
+        assert_eq!(stale.body, NOTHING);
+
+        // Stale /mail?v=1 request against load_id=2 receives empty sandboxed body.
+        let stale_page = served.answer_for("/mail?v=1", None);
+        assert!(stale_page.body.is_empty());
+        assert_eq!(stale_page.policy.as_deref(), Some("default-src 'none'"));
+        assert_eq!(served.answer_for("/mail?v=2", None).body, b"<html><body>Hi</body></html>");
     }
 
     #[cfg(not(windows))]

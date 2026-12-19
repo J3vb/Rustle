@@ -219,9 +219,10 @@ impl Element for AreaElement {
             window.paint_quad(c);
         }
         let lines = std::mem::take(&mut prepaint.lines);
-        let empty = self.input.read(cx).content.is_empty();
         self.input.update(cx, |input, _| {
+            let empty = input.content.is_empty();
             input.last_lines = if empty { Vec::new() } else { lines };
+            input.last_layout_text = input.content.clone();
             input.last_bounds = Some(bounds);
             input.last_lh = lh;
         });

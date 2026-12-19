@@ -19,7 +19,13 @@ pub fn release_comment(version: &str) -> String {
 /// Signs `data` as release `version` with `secret` (a whole minisign key file without a password),
 /// and returns the `.minisig` text only when `public` accepts it for that version.
 pub fn sign_release(secret: &str, public: &str, data: &[u8], version: &str) -> Result<String, String> {
-    if version.is_empty() || version.starts_with(['v', 'V']) || version.contains(char::is_whitespace) {
+    if data.is_empty() {
+        return Err("refusing to sign an empty file".into());
+    }
+    if version.is_empty()
+        || version.starts_with(['v', 'V'])
+        || version.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return Err(format!("{version:?} is not a version"));
     }
     let secret = two_lines(secret);
@@ -109,6 +115,9 @@ mod tests {
         assert!(sign_release(&secret, &public, b"exe", "v0.2.0").is_err());
         assert!(sign_release(&secret, &public, b"exe", "V0.2.0").is_err());
         assert!(sign_release(&secret, &public, b"exe", "0.2.0\ttrusted").is_err());
+        assert!(sign_release(&secret, &public, b"exe", "0.2.0\x00").is_err());
+        assert!(sign_release(&secret, &public, b"exe", "0.2.0\x1b").is_err());
+        assert!(sign_release(&secret, &public, b"", "0.2.0").is_err(), "empty release file must be rejected");
         assert!(sign_release("not a key", &public, b"exe", "0.2.0").is_err());
     }
 

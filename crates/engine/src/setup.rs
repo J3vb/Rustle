@@ -92,6 +92,28 @@ impl AccountSetup<'_> {
         password: Option<Secret>,
         servers: Option<(ServerConfig, ServerConfig)>,
     ) -> Result<(), EngineError> {
+        self.sign_in_inner(account, password, servers, None).await
+    }
+
+    /// Like [`Self::sign_in`], holding `commit_lock` around the final DB + secret commit so a
+    /// concurrent account removal cannot delete the row between `get_account` and `secrets.set`.
+    pub(crate) async fn sign_in_serialized(
+        &self,
+        account: AccountId,
+        password: Option<Secret>,
+        servers: Option<(ServerConfig, ServerConfig)>,
+        commit_lock: &tokio::sync::Mutex<()>,
+    ) -> Result<(), EngineError> {
+        self.sign_in_inner(account, password, servers, Some(commit_lock)).await
+    }
+
+    async fn sign_in_inner(
+        &self,
+        account: AccountId,
+        password: Option<Secret>,
+        servers: Option<(ServerConfig, ServerConfig)>,
+        commit_lock: Option<&tokio::sync::Mutex<()>>,
+    ) -> Result<(), EngineError> {
         let span = info_span!("sign_in", %account, new_servers = servers.is_some());
         async {
             let mut cfg = self.store.get_account(account)?.config;
@@ -114,10 +136,14 @@ impl AccountSetup<'_> {
                 let probe = Account { id: account, config: cfg.clone() };
                 self.backend.check_send(&probe, &creds).await?;
             }
+            let _guard = match commit_lock {
+                Some(lock) => Some(lock.lock().await),
+                None => None,
+            };
             // Servers and password change together: the new password never sits with the
             // old servers, nor the new servers with the old password.
-            // Re-verify the account still exists after the interactive/network steps so a
-            // concurrent removal never leaves an orphaned secret in the OS credential store.
+            // Re-verify the account still exists under `commit_lock` so a concurrent removal
+            // never leaves an orphaned secret in the OS credential store.
             self.store.get_account(account)?;
             if servers.is_some() {
                 self.store.set_servers(account, &cfg.imap, &cfg.smtp)?;
@@ -130,6 +156,11 @@ impl AccountSetup<'_> {
                 return Err(e.into());
             }
             if servers.is_some() {
+                // Custom host changed: forget auto-discovered DAV endpoints so they rediscover
+                // against the new host (leaving any manual caldav address untouched).
+                let _ = self.store.forget_dav_endpoint(account, "caldav");
+                let _ = self.store.forget_dav_endpoint(account, "carddav");
+                let _ = self.store.forget_dav_endpoint(account, "contacts_failed");
                 info!("servers changed");
             }
             self.credentials.invalidate(account);

@@ -125,9 +125,11 @@ use menu::{ContextMenu, MenuAbout, MenuItem};
 use open_view::Open;
 
 pub use away::Locked;
+pub(crate) use away::hide_deferred_window;
+pub(crate) use copy_text::{clear_own_clipboard, write_clipboard};
 use message_row::{message_row, one_line, shown_subject};
 pub use read_aloud::{let_go_of_voice, stop_reading};
-pub use taskbar::show_unread_on_taskbar;
+pub use taskbar::{remove_taskbar_badge, show_unread_on_taskbar};
 pub use top_bar::OWN_TITLE_BAR;
 pub use web::WebMaker;
 
@@ -187,26 +189,27 @@ const REMINDER_FIRST_CHECK: Duration = Duration::from_secs(2);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some("MailView");
-    // Plain letters must not fire while typing in a text field.
+    // Plain letters and list arrows must not fire while typing in a text field.
     let letters = Some("MailView && !TextInput && !TextArea");
     // Keys that write, delete or move mail: only where the mail is on screen, not on the
     // Calendar or Contacts screen. (`MailScreen` is set by `MailView::key_context`.)
     let mail = Some("MailView && MailScreen && !TextInput && !TextArea");
+    let mail_ctrl = Some("MailView && MailScreen");
     vec![
         KeyBinding::new("f5", SyncAll, ctx),
         KeyBinding::new("ctrl-`", ToggleActivity, ctx),
         KeyBinding::new("ctrl-,", OpenSettings, ctx),
-        KeyBinding::new("down", SelectNext, ctx),
+        KeyBinding::new("down", SelectNext, letters),
         KeyBinding::new("j", SelectNext, letters),
-        KeyBinding::new("up", SelectPrev, ctx),
+        KeyBinding::new("up", SelectPrev, letters),
         KeyBinding::new("k", SelectPrev, letters),
         KeyBinding::new("right", OpenThread, letters),
         KeyBinding::new("left", CloseThread, letters),
         KeyBinding::new("shift-down", ExtendDown, letters),
         KeyBinding::new("shift-up", ExtendUp, letters),
         KeyBinding::new("ctrl-a", SelectAll, letters),
-        KeyBinding::new("home", SelectFirst, ctx),
-        KeyBinding::new("end", SelectLast, ctx),
+        KeyBinding::new("home", SelectFirst, letters),
+        KeyBinding::new("end", SelectLast, letters),
         KeyBinding::new("alt-down", NextFolder, ctx),
         KeyBinding::new("alt-up", PrevFolder, ctx),
         KeyBinding::new("u", ToggleRead, letters),
@@ -216,18 +219,23 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-/", ShowKeys, letters),
         KeyBinding::new("?", ShowKeys, letters),
         KeyBinding::new("f1", ShowKeys, ctx),
+        KeyBinding::new("shift-/", ShowKeys, Some("KeyList")),
+        KeyBinding::new("?", ShowKeys, Some("KeyList")),
+        KeyBinding::new("f1", ShowKeys, Some("KeyList")),
+        KeyBinding::new("escape", CloseMenu, Some("KeyList")),
+        KeyBinding::new("escape", CloseMenu, Some("MailOverlay")),
         KeyBinding::new("ctrl-=", ZoomIn, ctx),
         KeyBinding::new("ctrl-+", ZoomIn, ctx),
         KeyBinding::new("ctrl--", ZoomOut, ctx),
         KeyBinding::new("ctrl-0", ZoomReset, ctx),
         KeyBinding::new("ctrl-n", NewMessage, ctx),
         KeyBinding::new("ctrl-o", OpenMailFile, ctx),
-        KeyBinding::new("ctrl-u", ViewSource, ctx),
+        KeyBinding::new("ctrl-u", ViewSource, mail_ctrl),
         KeyBinding::new("c", NewMessage, mail),
-        KeyBinding::new("ctrl-r", Reply, ctx),
+        KeyBinding::new("ctrl-r", Reply, mail_ctrl),
         KeyBinding::new("r", Reply, mail),
-        KeyBinding::new("ctrl-shift-r", ReplyAll, ctx),
-        KeyBinding::new("ctrl-f", Forward, ctx),
+        KeyBinding::new("ctrl-shift-r", ReplyAll, mail_ctrl),
+        KeyBinding::new("ctrl-f", Forward, mail_ctrl),
         KeyBinding::new("ctrl-z", UndoDelete, letters),
         KeyBinding::new("delete", DeleteMessage, mail),
         KeyBinding::new("ctrl-d", DeleteMessage, mail),
@@ -240,7 +248,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("escape", CloseMenu, letters),
         KeyBinding::new("ctrl-c", CopyText, letters),
         KeyBinding::new("ctrl-e", FocusSearch, ctx),
-        KeyBinding::new("ctrl-shift-k", quick_filter::FocusQuickFilter, ctx),
+        KeyBinding::new("ctrl-shift-k", quick_filter::FocusQuickFilter, mail_ctrl),
         KeyBinding::new("/", FocusSearch, letters),
         KeyBinding::new("escape", ClearSearch, Some("SearchBox")),
         KeyBinding::new("enter", SearchToList, Some("SearchBox")),
@@ -352,7 +360,7 @@ pub struct MailView {
     /// Previews of Word and Excel attachments of the open message.
     office: HashMap<(MessageId, usize), office::OfficeView>,
     /// Single sequential background worker for Office attachment previews of the open mail.
-    office_task: Option<(MessageId, gpui::Task<()>)>,
+    office_task: Option<office::OfficeTask>,
     /// The PDF page that is shown big, over the window.
     pdf_big: Option<pdf_big::PdfBig>,
     /// Holds the keyboard while a PDF page is shown big.
@@ -375,6 +383,8 @@ pub struct MailView {
     search_panel: search_panel::SearchPanel,
     /// Goes up with every change of the search text; a search that finishes for an older text is dropped.
     search_round: u64,
+    /// Goes up with every change of the quick filter; stale background filter results are dropped.
+    quick_filter_round: u64,
     /// Focus to move to on the next frame (render has the window, event handlers may not).
     pending_focus: Option<FocusHandle>,
     pub screen: Screen,
@@ -599,6 +609,7 @@ impl MailView {
             #[cfg(test)]
             has_quit: false,
             search_round: 0,
+            quick_filter_round: 0,
             pending_focus: None,
             screen: Screen::Mail,
             calendar,
@@ -678,6 +689,11 @@ impl MailView {
                     let cmds = view.state.take_pending();
                     view.send_all(cmds);
                     view.form_sees(&event, cx);
+                    if matches!(event, rustle_engine::Event::AccountRemoved { .. }) {
+                        view.refresh_drafts(cx);
+                        view.refresh_outbox(cx);
+                        view.refresh_snoozed();
+                    }
                     view.calendar_sees(&event, cx);
                     view.compose_sees(&event, cx);
                     view.outbox_sees(&event, cx);
@@ -761,6 +777,7 @@ impl Focusable for MailView {
 impl Render for MailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.away.away.locking {
+            self.clear_web_for_lock();
             return div().size_full().bg(Theme::bg()).into_any_element();
         }
         self.check_pdf_big();

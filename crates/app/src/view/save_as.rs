@@ -21,8 +21,10 @@ impl MailView {
                 Ok(Ok(Some(path))) => {
                     // The store is taken only now: a save window left open while Rustle locked
                     // must not keep the key alive, nor write the attachment after the lock.
-                    let store = match this.update(cx, |view, cx| view.store_if_unlocked(cx)) {
-                        Ok(Some(store)) => store,
+                    let (store, locked) = match this
+                        .update(cx, |view, cx| view.store_if_unlocked(cx).map(|store| (store, view.lock_flag(cx))))
+                    {
+                        Ok(Some(both)) => both,
                         Ok(None) => {
                             tracing::info!("save window answered after a lock; nothing saved");
                             return;
@@ -35,7 +37,22 @@ impl MailView {
                     // On a thread of its own: the virus check may be slow.
                     crate::scan::on_own_thread(move || {
                         let _span = span.entered();
-                        let checked = crate::attachments::save_to(&store, message, att.index, &att.filename, &path)?;
+                        let bytes = {
+                            let raw = store
+                                .get_body(message)?
+                                .ok_or_else(|| anyhow::anyhow!("message is not downloaded yet"))?;
+                            rustle_protocol::mime::attachment_bytes(&raw, att.index)
+                                .ok_or_else(|| anyhow::anyhow!("attachment not found"))?
+                        };
+                        drop(store);
+                        let checked = crate::attachments::save_bytes_to(
+                            bytes,
+                            message,
+                            att.index,
+                            &att.filename,
+                            &path,
+                            Some(&locked),
+                        )?;
                         anyhow::Ok((path, checked))
                     })
                     .await

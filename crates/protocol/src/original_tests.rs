@@ -1,0 +1,306 @@
+//! Tests for HTML mail sanitization, CSS filtering, link extraction, and print pages.
+
+use super::*;
+
+fn body(page: &str) -> &str {
+    let from = page.find("<body").unwrap();
+    &page[from..page.find("</body>").unwrap()]
+}
+
+#[test]
+fn the_look_of_the_mail_is_kept() {
+    let html = "<html><head><style>.big { font-size: 30px; color: #f80 }</style></head>\
+                <body bgcolor=\"#111111\"><table width=\"600\" style=\"margin:auto\"><tr>\
+                <td class=\"big\"><b>Your order</b> is <a href=\"https://example.com/track\">on its way</a></td>\
+                </tr></table></body></html>";
+    let (page, pictures) = safe_page(html);
+    assert!(page.starts_with(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" \
+         content=\"default-src 'none'; img-src 'self' data:;"
+    ));
+    assert!(page.contains("<style>.big { font-size: 30px; color: #f80 }</style>"), "{page}");
+    assert_eq!(
+        body(&page),
+        "<body bgcolor=\"#111111\"><table width=\"600\" style=\"margin:auto\"><tbody><tr>\
+         <td class=\"big\"><b>Your order</b> is <a href=\"https://example.com/track\">on its way</a></td>\
+         </tr></tbody></table>"
+    );
+    assert!(pictures.is_empty());
+    // Our base style stands before the mail's, so the mail's wins.
+    assert!(page.find("html{background:#fff").unwrap() < page.find(".big {").unwrap());
+}
+
+#[test]
+fn nothing_in_the_page_can_run_or_load_by_itself() {
+    let html = "<html><head><meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">\
+        <meta charset=\"iso-8859-1\"><base href=\"https://evil.example/\">\
+        <link rel=\"stylesheet\" href=\"https://evil.example/a.css\"><script>alert(1)</script>\
+        <style>@import url('https://evil.example/c.css'); body{background:url(https://evil.example/b.png)} p{color:#222}</style></head>\
+        <body onload=\"alert(2)\"><!--[if mso]><p>for another program</p><![endif]-->\
+        <p onclick=\"alert(3)\" style=\"color:red\">Hello</p>\
+        <a href=\" JavaScript:alert(4)\" ping=\"https://evil.example/p\">x</a>\
+        <iframe src=\"https://evil.example\" srcdoc=\"<script>alert(7)</script>\"></iframe><object data=\"x\"></object><embed src=\"x\">\
+        <svg><script>alert(5)</script><circle r=\"4\" onmouseover=\"alert(6)\"></circle></svg>\
+        <form action=\"https://evil.example/f\"><button formaction=\"https://evil.example/g\">Go</button><input type=\"image\" src=\"https://evil.example/i.png\"></form>\
+        <video poster=\"https://evil.example/v.png\" src=\"https://evil.example/v.mp4\"></video>\
+        </body></html>";
+    let (page, pictures) = safe_page(html);
+    let lower = page.to_ascii_lowercase();
+    for gone in [
+        "<script",
+        "alert(",
+        "refresh",
+        "iso-8859",
+        "<base",
+        "<link",
+        "<iframe",
+        "<object",
+        "<embed",
+        "onload",
+        "onclick",
+        "onmouseover",
+        "javascript:",
+        "ping=",
+        "srcdoc",
+        "formaction",
+        "@import",
+        "for another program",
+        "evil.example/f",
+        "evil.example/g",
+        "evil.example/b.png",
+        "evil.example/c.css",
+        "evil.example/i.png",
+        "evil.example/v.",
+        "evil.example/a.css",
+    ] {
+        assert!(!lower.contains(gone), "{gone} is still in the page: {page}");
+    }
+    assert!(page.contains("p{color:#222}"), "safe CSS stays: {page}");
+    assert!(page.contains("<p style=\"color:red\">Hello</p>"), "the text and its style stay: {page}");
+    assert!(page.contains("<circle r=\"4\"></circle>"));
+    assert!(pictures.is_empty(), "only <img> pictures are asked for: {pictures:?}");
+    assert_eq!(page.matches("charset").count(), 1, "only our own charset line");
+}
+
+#[test]
+fn the_mail_brings_no_hover_text_of_its_own() {
+    let html = "<p><a href=\"https://t.example/r/?id=1\" title=\"Get started\">\
+        <img src=\"cid:btn\" TITLE=\"Logo\"></a> <abbr title=\"x\">BE</abbr>\
+        <svg><title>Fake hover</title><circle r=\"4\"></circle></svg></p>";
+    let (page, _) = safe_page(html);
+    assert!(!page.to_ascii_lowercase().contains("title="), "{page}");
+    assert!(!page.contains("Fake hover"), "SVG <title> tooltip stripped: {page}");
+    assert!(page.contains("href=\"https://t.example/r/?id=1\""), "the link stays: {page}");
+}
+
+#[test]
+fn pictures_are_asked_from_the_app_and_never_from_the_web() {
+    let html = "<p><img src=\" https://img.example/a.png?x=1&y=é \" srcset=\"https://img.example/a2.png 2x\" width=\"40\">\
+        <img src=\"cid:logo@shop\"><img src=\"https://img.example/a.png?x=1&y=é\">\
+        <img src=\"data:image/png;base64,AAAA\"><img src=\"file:///c:/secret.png\"><img src=\"//img.example/b.png\"></p>";
+    let (page, pictures) = safe_page(html);
+    assert_eq!(pictures, vec!["https://img.example/a.png?x=1&y=é", "cid:logo@shop"]);
+    assert!(!page.contains("//img.example"), "no web address is left on a picture: {page}");
+    assert!(!page.contains("srcset") && !page.contains("secret.png"));
+    assert!(page.contains("src=\"data:image/png;base64,AAAA\""));
+    assert!(page.contains("width=\"40\""));
+    // What the web view asks for leads back to the address in the mail.
+    let asked = "/pic?src=https%3A%2F%2Fimg.example%2Fa.png%3Fx%3D1%26y%3D%C3%A9";
+    assert!(page.contains(&format!("src=\"{asked}\"")), "{page}");
+    assert_eq!(picture_asked(asked).as_deref(), Some("https://img.example/a.png?x=1&y=é"));
+    for src in ["cid:logo@shop", "https://x.example/a b.png?q=100%&r=/?#", "https://x.example/ü.png"] {
+        assert_eq!(picture_asked(&picture_address(src)).as_deref(), Some(src));
+    }
+    assert_eq!(picture_asked("/pic?v=3&src=cid%3Aone").as_deref(), Some("cid:one"));
+    for other in ["/", "/mail?v=2", "/pic", "/pic?src=", "/other?src=cid%3Aone"] {
+        assert_eq!(picture_asked(other), None, "{other}");
+    }
+}
+
+#[test]
+fn tracking_pixels_and_hidden_pictures_are_never_asked_for() {
+    let html = "<p><img src=\"https://img.example/logo.png\" width=\"120\" height=\"40\">\
+        <img src=\"https://track.example/open?id=1&amp;u=2\" width=\"1\" height=\"1\">\
+        <img src=\"https://track.example/b.gif\" style=\"display: none\">\
+        <img src=\"https://track.example/c.gif\" style=\"width: 1px; height:1px\">\
+        <img src=\"https://track.example/d.gif\" style=\"/*x*/display:none\">\
+        <img src=\"https://track.example/e.gif\" hidden>\
+        <img src=\"https://track.example/f.gif\" style=\"opacity: 0\">\
+        <img src=\"https://track.example/g.gif\" style=\"max-width: 1px\">\
+        <div style=\"display:none\"><img src=\"https://track.example/h.gif\"></div>\
+        <img src=\"https://img.example/wide.png\" style=\"max-width:100%;width:300px;opacity:0.9\"></p>";
+    let (page, pictures) = safe_page(html);
+    assert_eq!(pictures, vec!["https://img.example/logo.png", "https://img.example/wide.png"]);
+    assert!(page.contains("width=\"1\" height=\"1\"") && !page.contains("//track.example"), "{page}");
+    let hidden = hidden_images(html);
+    for url in [
+        "https://track.example/open?id=1&u=2",
+        "https://track.example/b.gif",
+        "https://track.example/c.gif",
+        "https://track.example/d.gif",
+        "https://track.example/e.gif",
+        "https://track.example/f.gif",
+        "https://track.example/g.gif",
+        "https://track.example/h.gif",
+    ] {
+        assert!(hidden.contains(url), "{url} should be hidden: {hidden:?}");
+    }
+    assert!(!hidden.contains("https://img.example/logo.png"));
+    assert!(!hidden.contains("https://img.example/wide.png"));
+}
+
+#[test]
+fn the_second_lock_allows_no_address_on_the_web() {
+    assert!(CONTENT_SECURITY_POLICY.starts_with("default-src 'none'"));
+    assert!(!CONTENT_SECURITY_POLICY.contains("http") && !CONTENT_SECURITY_POLICY.contains('*'));
+    assert!(CONTENT_SECURITY_POLICY.contains("script-src 'none'"));
+}
+
+#[test]
+fn only_web_and_mail_links_are_handed_on() {
+    assert_eq!(link_to_open(" https://example.com/a?b=1 "), Some("https://example.com/a?b=1"));
+    assert_eq!(link_to_open("HTTP://example.com"), Some("HTTP://example.com"));
+    assert_eq!(link_to_open("mailto:anna@example.com"), Some("mailto:anna@example.com"));
+    for no in ["javascript:alert(1)", "file:///c:/windows", "about:blank", "ms-settings:", "data:text/html,x", ""] {
+        assert_eq!(link_to_open(no), None, "{no}");
+    }
+}
+
+#[test]
+fn broken_html_still_gives_a_page() {
+    let (page, _) = safe_page("<td>loose cell <b>bold <i>never closed");
+    assert!(page.contains("loose cell <b>bold <i>never closed</i></b>"), "{page}");
+    let (page, _) = safe_page("");
+    assert!(page.contains("<body></body>"));
+}
+
+#[test]
+fn link_texts_are_found_by_the_address_a_click_hands_over() {
+    let (page, _) = safe_page(
+        "<p><a href=\"HTTPS://Bank.be.evil.net\"> www.bank.be </a> and \
+         <a href=\"https://bank.be.evil.net/\"><b>Log</b> in</a> and <a href=\"https://other.example/\">x</a> \
+         <a href=\"https://bank.be.evil.net/\"><img src=\"cid:x\"></a></p>",
+    );
+    assert_eq!(link_texts(&page, "https://bank.be.evil.net/"), vec!["www.bank.be", "Log in"]);
+    assert!(link_texts(&page, "https://nowhere.example/").is_empty());
+    assert!(link_texts(&page, "not an address").is_empty());
+}
+
+#[test]
+fn a_darkened_page_gets_one_style_before_anything_of_the_mail() {
+    let mail = "<html><head><style>/*</head><style>*/ body{background:#fff;content:\"</head><style>\"}</style></head><body>Hi</body></html>";
+    let (page, _) = safe_page(mail);
+    let dark = darkened(&page);
+    assert_eq!(dark.matches("rustle-dark").count(), 1);
+    let ours = dark.find("rustle-dark").unwrap();
+    assert!(ours < dark.find("body{background:#fff").unwrap(), "the mail's text cannot come before it");
+    assert!(dark.ends_with("<body>Hi</body></html>"), "{dark}");
+    assert_eq!(dark.replace(DARK_STYLE, ""), page, "nothing else changes");
+    assert!(DARK_STYLE.contains("html:root:root{"), "beats plain html selector specificity");
+    assert!(DARK_STYLE.contains(") :is(img,video,picture,") && DARK_STYLE.contains("){filter:none!important}"));
+}
+
+#[test]
+fn svg_data_uris_inline_styles_css_escapes_and_svg_hrefs_are_stripped() {
+    let html = "<html><head><style>\
+        @\\69mport url('https://evil.example/a.css');\
+        a{background:\\75rl(\"\\68ttps://evil.example/b.png\");\
+        background-image:image-set(url('https://evil.example/c.png') 1x);\
+        mask:url(data:image/svg+xml;base64,PHN2Zz4=)}\
+        </style></head>\
+        <body background=\"https://evil.example/bg.png\">\
+        <div style=\"background-image:url(https://evil.example/inline.png);color:blue\">Hi</div>\
+        <img src=\"data:image/svg+xml;base64,PHN2Zz4=\">\
+        <svg><image href=\"https://evil.example/svg.png\" xlink:href=\"https://evil.example/svg2.png\"/></svg>\
+        </body></html>";
+    let (page, pictures) = safe_page(html);
+    let lower = page.to_ascii_lowercase();
+    for bad in ["evil.example", "data:image/svg", "background=", "@import", "image-set("] {
+        assert!(!lower.contains(bad), "{bad} remained in {page}");
+    }
+    assert!(lower.contains("color:blue"), "safe inline style stays: {page}");
+    assert!(pictures.is_empty());
+}
+
+#[test]
+fn style_css_escapes_cannot_break_out_of_style_tag_or_bypass_with_newline_quote() {
+    // Critical mXSS check: CSS hex escapes \3c /style\3e must never decode to </style>.
+    let mxss = "<style>\\3c /style\\3e \\3c meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\"\\3e \
+        \\3c a href=\"https://evil.example\" title=\"bank.be\"\\3e bank.be\\3c /a\\3e</style><p>hi</p>";
+    let (page, _) = safe_page(mxss);
+    assert_eq!(page.matches("</style>").count(), 2, "only base style and one mail style: {page}");
+    assert!(!page.to_ascii_lowercase().contains("<meta http-equiv=\"refresh\""), "{page}");
+    assert!(!page.to_ascii_lowercase().contains("<a href="), "{page}");
+
+    // Unclosed CSS quote terminated by newline (<bad-string-token>) must not disable CSS scanning.
+    let bad_string = "<style>a{content:\"\n} b{background:\\75rl(data:image/svg+xml;base64,PHN2Zz4=);}\n\
+        c{background:url(DATA:image/png;base64,AAAA);position:fixed;top:0}</style>";
+    let (page, _) = safe_page(bad_string);
+    let lower = page.to_ascii_lowercase();
+    assert!(!lower.contains("data:image/svg"), "bad-string bypass blocked: {page}");
+    assert!(lower.contains("data:image/png;base64,aaaa"), "uppercase safe raster data URI kept: {page}");
+    assert!(!lower.contains("position:fixed"), "position:fixed neutralized: {page}");
+    assert!(lower.contains("position: relative"), "rewritten to relative: {page}");
+}
+
+#[test]
+fn download_attribute_data_href_feimage_and_svg_smil_are_blocked() {
+    let html = "<a href=\"data:image/png;base64,AAAA\" download=\"invoice.hta\">Get</a>\
+        <a href=\"https://example.com/file\" download=\"x.exe\">OkLink</a>\
+        <svg><filter><feImage href=\"data:image/svg+xml;base64,PHN2Zz4=\"/></filter>\
+        <a href=\"https://bank.be\"><set attributeName=\"href\" to=\"https://evil.example\" begin=\"0s\"/>\
+        <animate attributeName=\"href\" to=\"https://evil.example\"/>\
+        <foreignObject><p>hidden</p></foreignObject><text>bank.be</text></a></svg>";
+    let (page, _) = safe_page(html);
+    let lower = page.to_ascii_lowercase();
+    for bad in ["download=", "data:image/png", "data:image/svg", "<set", "<animate", "<foreignobject", "evil.example"] {
+        assert!(!lower.contains(bad), "{bad} remained in {page}");
+    }
+    assert!(lower.contains("href=\"https://example.com/file\""), "safe http href stays: {page}");
+}
+
+#[test]
+fn deeply_nested_links_and_area_alt_do_not_overflow_and_preserve_text() {
+    let open: String = "<span>".repeat(5_000);
+    let close: String = "</span>".repeat(5_000);
+    let html = format!(
+        "<a href=\"https://evil.example/\">{open}www.bank.be{close}</a>\
+         <a href=\"https://evil2.example/\"><img src=\"cid:x\" alt=\"bank.be\"></a>\
+         <map><area href=\"https://evil3.example/\" alt=\"login.bank.be\"></map>"
+    );
+    let (_, _, links) = safe_page_with_links(&html);
+    assert!(links.contains_key("https://evil.example/"));
+    assert_eq!(links.get("https://evil2.example/").map(Vec::as_slice), Some(&["bank.be".to_string()][..]));
+    assert_eq!(links.get("https://evil3.example/").map(Vec::as_slice), Some(&["login.bank.be".to_string()][..]));
+}
+
+#[test]
+fn the_print_page_has_the_header_on_top_and_escapes_what_the_mail_says() {
+    let header = [("From", "Eve <eve@example.com>".to_string()), ("Cc", String::new())];
+    let (page, _) = safe_page("<html><body bgcolor=\"#fff\"><p>Hi</p><img src=\"cid:logo\"></body></html>");
+    let printed = print_page("<script>x</script>", &header, Some(&page), "");
+    let head = printed.find("rustle-print-head\"><h1>").expect("header in the body");
+    assert!(printed.find("<body").unwrap() < head && head < printed.find("<p>Hi</p>").unwrap());
+    assert!(printed.contains("&lt;script&gt;x&lt;/script&gt;") && !printed.contains("<script>"));
+    assert!(printed.contains("Eve &lt;eve@example.com&gt;"));
+    assert!(!printed.contains("Cc"), "empty lines are left out");
+    assert!(printed.contains(CONTENT_SECURITY_POLICY), "the page keeps its lock");
+    assert!(printed.contains(&format!("<img src=\"{}\">", picture_address("cid:logo"))), "pictures stay");
+
+    let text = print_page("Plan", &header, None, "a <b> & \"c\"\n> quoted");
+    assert!(text.contains("a &lt;b&gt; &amp; &quot;c&quot;\n&gt; quoted"));
+    assert!(text.contains(CONTENT_SECURITY_POLICY));
+}
+
+/// Review: the mail's own styles could hide the printed header and draw a false one.
+#[test]
+fn the_mail_cannot_hide_or_restyle_the_printed_header() {
+    let mail = "<html><head><style>.rustle-print-head{display:none} /* <body> */</style></head>\
+        <body><div class=\"rustle-print-head\" style=\"position:fixed;top:0\" id=\"x\">From: bank</div></body></html>";
+    let (page, _) = safe_page(mail);
+    let printed = print_page("Real", &[("From", "eve@example.com".into())], Some(&page), "");
+    assert!(!printed.contains("display:none") && !printed.contains("position:fixed"), "{printed}");
+    assert_eq!(printed.matches("rustle-print-head").count(), 4, "only our own uses: {printed}");
+    let ours = printed.find("<h1>Real</h1>").unwrap();
+    assert!(ours < printed.find("From: bank").unwrap(), "our header comes first");
+}

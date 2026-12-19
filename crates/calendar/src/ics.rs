@@ -38,6 +38,21 @@ impl EventTime {
             EventTime::Floating(x) => x.checked_add_signed(d).map(EventTime::Floating),
             EventTime::Utc(x) => x.checked_add_signed(d).map(EventTime::Utc),
             EventTime::Zoned { local, tzid } => {
+                // Sub-day durations (e.g. PT1H) advance in real elapsed time so DST transitions stay accurate;
+                // whole-day durations (P1D, P1W) advance in wall-clock days per RFC 5545 §3.3.6.
+                if d.num_seconds() % 86_400 != 0
+                    && let Some(z) = crate::recur::known_zone(tzid)
+                {
+                    let start = z.from_local_datetime(local).earliest().or_else(|| {
+                        local.checked_add_signed(Duration::hours(1)).and_then(|t| z.from_local_datetime(&t).earliest())
+                    });
+                    if let Some(start) = start {
+                        return start.with_timezone(&Utc).checked_add_signed(d).map(|end| EventTime::Zoned {
+                            local: end.with_timezone(&z).naive_local(),
+                            tzid: tzid.clone(),
+                        });
+                    }
+                }
                 local.checked_add_signed(d).map(|local| EventTime::Zoned { local, tzid: tzid.clone() })
             }
         }
@@ -105,6 +120,8 @@ pub struct Attendee {
 pub struct VEvent {
     pub uid: String,
     pub recurrence_id: Option<EventTime>,
+    /// True when `RECURRENCE-ID;RANGE=THISANDFUTURE` is set on this override.
+    pub recurrence_this_and_future: bool,
     pub summary: String,
     pub location: String,
     pub description: String,
@@ -205,7 +222,11 @@ pub fn parse(text: &str) -> Vec<VEvent> {
                     "DTSTART" => ev.start = parse_time(value, &params),
                     "DTEND" => ev.end = parse_time(value, &params),
                     "DURATION" => duration = parse_duration(value),
-                    "RECURRENCE-ID" => ev.recurrence_id = parse_time(value, &params),
+                    "RECURRENCE-ID" => {
+                        ev.recurrence_id = parse_time(value, &params);
+                        ev.recurrence_this_and_future =
+                            param(&params, "RANGE").is_some_and(|r| r.eq_ignore_ascii_case("THISANDFUTURE"));
+                    }
                     "RRULE" => ev.rrule = Some(value.to_string()),
                     "EXDATE" => ev.exdates.extend(value.split(',').filter_map(|v| parse_time(v, &params))),
                     "RDATE" => ev.rdates.extend(value.split(',').filter_map(|v| parse_time(v, &params))),
@@ -295,10 +316,11 @@ pub fn name_and_value(line: &str) -> Option<(String, &str)> {
 }
 
 /// Join folded lines (a line that starts with a space or tab continues the one before).
+/// Treats `\r\n`, `\n`, and bare `\r` as line breaks so bare `\r` cannot smuggle properties.
 pub(crate) fn unfold(text: &str) -> Vec<String> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines: Vec<String> = Vec::new();
-    for raw in text.split('\n') {
-        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+    for raw in normalized.split('\n') {
         if let (Some(rest), Some(last)) = (raw.strip_prefix([' ', '\t']), lines.last_mut()) {
             last.push_str(rest);
         } else if !raw.is_empty() {

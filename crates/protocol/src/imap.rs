@@ -95,12 +95,24 @@ const FETCH_SLACK: u64 = 1_048_576;
 pub struct ImapConnection {
     session: async_imap::Session<IdleTimeout<MaybeTls>>,
     host: String,
-    /// MOVE, UIDPLUS, IDLE, and Gmail's own commands (X-GM-EXT-1), asked once per connection.
-    caps: Option<(bool, bool, bool, bool)>,
+    /// MOVE, UIDPLUS, IDLE, Gmail (X-GM-EXT-1), and UTF8=ACCEPT, asked once per connection.
+    caps: Option<ServerCaps>,
+    /// True once `ENABLE UTF8=ACCEPT` succeeded on this connection.
+    utf8_enabled: bool,
     /// The server said no to "which flags changed since": not asked again on this connection.
     changed_since_refused: bool,
     /// The folder this connection has open, so opening it again can be skipped.
     open: Option<OpenFolder>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ServerCaps {
+    has_move: bool,
+    uidplus: bool,
+    idle: bool,
+    gmail: bool,
+    utf8_accept: bool,
+    enable: bool,
 }
 
 /// A folder opened by `examine` (read-only) or `select` (read-write).
@@ -125,13 +137,13 @@ pub enum IdleEnd {
     Quiet,
 }
 
-struct XOAuth2(String);
+struct XOAuth2(zeroize::Zeroizing<String>);
 
 impl async_imap::Authenticator for XOAuth2 {
     type Response = String;
     fn process(&mut self, _challenge: &[u8]) -> String {
         // A second challenge means the server sent an error as JSON; answer empty to finish.
-        std::mem::take(&mut self.0)
+        std::mem::take(&mut *self.0)
     }
 }
 
@@ -142,6 +154,63 @@ fn login_error(e: async_imap::error::Error) -> ProtocolError {
     match e {
         Error::No(_) | Error::Bad(_) => ProtocolError::Auth(e.to_string()),
         other => ProtocolError::Imap(other),
+    }
+}
+
+/// Reject IMAP flags/keywords that could inject protocol syntax (CR/LF, parens, quotes, NUL, spaces).
+pub(crate) fn validate_imap_flag(flag: &str) -> Result<(), ProtocolError> {
+    let body = flag.strip_prefix('\\').unwrap_or(flag);
+    if body.is_empty()
+        || !body.bytes().all(|b| {
+            b.is_ascii_graphic() && !matches!(b, b'(' | b')' | b'{' | b'}' | b'%' | b'*' | b'"' | b'\\' | b']')
+        })
+    {
+        return Err(ProtocolError::Imap(async_imap::error::Error::Bad(format!("invalid IMAP flag: {flag:?}"))));
+    }
+    Ok(())
+}
+
+/// Reject IMAP search keys containing control characters or unbalanced grouping/quoting.
+pub(crate) fn validate_search_key(key: &str) -> Result<(), ProtocolError> {
+    if key.trim().is_empty() || key.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(ProtocolError::Imap(async_imap::error::Error::Bad("invalid IMAP search key".into())));
+    }
+    let mut depth = 0i32;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for b in key.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b'(' if !in_quotes => depth += 1,
+            b')' if !in_quotes => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(ProtocolError::Imap(async_imap::error::Error::Bad(
+                        "unbalanced IMAP search key".into(),
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_quotes || depth != 0 {
+        return Err(ProtocolError::Imap(async_imap::error::Error::Bad("unterminated IMAP search key".into())));
+    }
+    Ok(())
+}
+
+/// Encode a mailbox name for the wire: pass through ASCII (including existing Modified UTF-7)
+/// and UTF-8 when `UTF8=ACCEPT` is enabled; otherwise encode non-ASCII as RFC 3501 Modified UTF-7.
+pub(crate) fn encode_wire_mailbox(path: &str, utf8_enabled: bool) -> std::borrow::Cow<'_, str> {
+    if utf8_enabled || path.is_ascii() {
+        std::borrow::Cow::Borrowed(path)
+    } else {
+        std::borrow::Cow::Owned(rustle_domain::encode_folder_name(path))
     }
 }
 
@@ -197,9 +266,27 @@ impl ImapConnection {
                 .await
                 .map_err(|(e, _)| login_error(e))?,
         };
-        session.as_mut().set_read_budget(None);
+        session.as_mut().set_read_budget(Some(COMMAND_READ_BUDGET));
         info!("IMAP logged in");
-        Ok(Self { session, host: server.host.clone(), caps: None, changed_since_refused: false, open: None })
+        Ok(Self {
+            session,
+            host: server.host.clone(),
+            caps: None,
+            utf8_enabled: false,
+            changed_since_refused: false,
+            open: None,
+        })
+    }
+
+    fn reset_budget(&mut self) {
+        self.session.as_mut().set_read_budget(Some(COMMAND_READ_BUDGET));
+    }
+
+    async fn wire_mailbox<'a>(&mut self, path: &'a str) -> std::borrow::Cow<'a, str> {
+        if !path.is_ascii() && !self.utf8_enabled {
+            let _ = self.caps().await;
+        }
+        encode_wire_mailbox(path, self.utf8_enabled)
     }
 
     #[instrument(skip(self), fields(host = %self.host))]
@@ -236,7 +323,9 @@ impl ImapConnection {
     #[instrument(skip(self, path), fields(host = %self.host, path = %folder_label(path)))]
     pub async fn examine(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
         self.open = None;
-        let mb = self.session.examine(path).await?;
+        let wire = self.wire_mailbox(path).await.into_owned();
+        self.reset_budget();
+        let mb = self.session.examine(&wire).await?;
         let status = RemoteFolderStatus::of(&mb);
         debug!(?status, "examined");
         self.open = Some(OpenFolder { path: path.to_string(), writable: false, status });
@@ -316,15 +405,18 @@ impl ImapConnection {
             }
         }
         .await;
-        self.session.as_mut().set_read_budget(None);
+        self.session.as_mut().set_read_budget(Some(COMMAND_READ_BUDGET));
         res
     }
 
     /// Make a new folder and subscribe to it, so other mail programs show it too.
     #[instrument(skip(self, path), fields(host = %self.host, path = %folder_label(path)))]
     pub async fn create_folder(&mut self, path: &str) -> Result<(), ProtocolError> {
-        self.session.create(path).await?;
-        if let Err(e) = self.session.subscribe(path).await {
+        let wire = self.wire_mailbox(path).await.into_owned();
+        self.reset_budget();
+        self.session.create(&wire).await?;
+        self.reset_budget();
+        if let Err(e) = self.session.subscribe(&wire).await {
             debug!(error = %e, "could not subscribe to the new folder");
         }
         debug!("folder created");
@@ -335,9 +427,14 @@ impl ImapConnection {
     #[instrument(skip(self, from, to), fields(host = %self.host, from = %folder_label(from), to = %folder_label(to)))]
     pub async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), ProtocolError> {
         self.open = None;
-        self.session.rename(from, to).await?;
-        let _ = self.session.unsubscribe(from).await;
-        if let Err(e) = self.session.subscribe(to).await {
+        let wire_from = self.wire_mailbox(from).await.into_owned();
+        let wire_to = self.wire_mailbox(to).await.into_owned();
+        self.reset_budget();
+        self.session.rename(&wire_from, &wire_to).await?;
+        self.reset_budget();
+        let _ = self.session.unsubscribe(&wire_from).await;
+        self.reset_budget();
+        if let Err(e) = self.session.subscribe(&wire_to).await {
             debug!(error = %e, "could not subscribe to the renamed folder");
         }
         debug!("folder renamed");
@@ -348,8 +445,11 @@ impl ImapConnection {
     #[instrument(skip(self, path), fields(host = %self.host, path = %folder_label(path)))]
     pub async fn delete_folder(&mut self, path: &str) -> Result<(), ProtocolError> {
         self.open = None;
-        self.session.delete(path).await?;
-        let _ = self.session.unsubscribe(path).await;
+        let wire = self.wire_mailbox(path).await.into_owned();
+        self.reset_budget();
+        self.session.delete(&wire).await?;
+        self.reset_budget();
+        let _ = self.session.unsubscribe(&wire).await;
         debug!("folder deleted");
         Ok(())
     }
@@ -357,6 +457,7 @@ impl ImapConnection {
     /// UIDs in the selected folder that match a simple search key such as `UNSEEN` or `FLAGGED`, sorted.
     pub async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, ProtocolError> {
         use async_imap::imap_proto::{MailboxDatum, Response};
+        validate_search_key(key)?;
         let mut uids: Vec<u32> = Vec::new();
         self.ask(&format!("UID SEARCH {key}"), |line| {
             if let Response::MailboxData(MailboxDatum::Search(found)) = line {
@@ -445,7 +546,9 @@ impl ImapConnection {
     #[instrument(skip(self, path), fields(host = %self.host, path = %folder_label(path)))]
     pub async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
         self.open = None;
-        let mb = self.session.select(path).await?;
+        let wire = self.wire_mailbox(path).await.into_owned();
+        self.reset_budget();
+        let mb = self.session.select(&wire).await?;
         let status = RemoteFolderStatus::of(&mb);
         self.open = Some(OpenFolder { path: path.to_string(), writable: true, status });
         Ok(status)
@@ -478,7 +581,10 @@ impl ImapConnection {
         if uids.is_empty() {
             return Ok(());
         }
-        let gmail = self.caps().await?.3;
+        for flag in add.iter().chain(remove.iter()) {
+            validate_imap_flag(flag)?;
+        }
+        let gmail = self.caps().await?.gmail;
         let is_tag = |n: &&str| gmail && !n.starts_with('\\');
         // Gmail: a tag goes on as a label. It comes off as a label and as a keyword,
         // which another program may have set; a keyword left behind would bring it back.
@@ -506,41 +612,84 @@ impl ImapConnection {
 
     /// " X-GM-LABELS" on Gmail, so a fetch also brings the labels (tags live there).
     async fn label_item(&mut self) -> Result<&'static str, ProtocolError> {
-        Ok(if self.caps().await?.3 { " X-GM-LABELS" } else { "" })
+        Ok(if self.caps().await?.gmail { " X-GM-LABELS" } else { "" })
     }
 
-    async fn caps(&mut self) -> Result<(bool, bool, bool, bool), ProtocolError> {
+    async fn caps(&mut self) -> Result<ServerCaps, ProtocolError> {
         if let Some(c) = self.caps {
             return Ok(c);
         }
-        let caps = self.session.capabilities().await?;
-        let c = (caps.has_str("MOVE"), caps.has_str("UIDPLUS"), caps.has_str("IDLE"), caps.has_str("X-GM-EXT-1"));
-        debug!(r#move = c.0, uidplus = c.1, idle = c.2, gmail = c.3, "server capabilities");
+        use async_imap::imap_proto::{Capability, Outcome, Response, ResponseCode};
+        let mut c = ServerCaps::default();
+        let mut saw_list = false;
+        let mut record = |list: &[Capability<'_>]| {
+            saw_list = true;
+            for cap in list {
+                if let Capability::Atom(atom) = cap {
+                    if atom.eq_ignore_ascii_case("MOVE") {
+                        c.has_move = true;
+                    } else if atom.eq_ignore_ascii_case("UIDPLUS") {
+                        c.uidplus = true;
+                    } else if atom.eq_ignore_ascii_case("IDLE") {
+                        c.idle = true;
+                    } else if atom.eq_ignore_ascii_case("X-GM-EXT-1") {
+                        c.gmail = true;
+                    } else if atom.eq_ignore_ascii_case("UTF8=ACCEPT") {
+                        c.utf8_accept = true;
+                    } else if atom.eq_ignore_ascii_case("ENABLE") {
+                        c.enable = true;
+                    }
+                }
+            }
+        };
+        // Route through `ask` so a NO/BAD from a throttled server returns Err instead of
+        // silently caching `uidplus = false` (which would trigger bare EXPUNGE data loss).
+        self.ask("CAPABILITY", |line| match line {
+            Response::Capabilities(list) => record(list),
+            Response::Data { outcome: Outcome { code: Some(ResponseCode::Capabilities(list)), .. }, .. } => {
+                record(list)
+            }
+            _ => {}
+        })
+        .await?;
+        if !saw_list {
+            return Err(async_imap::error::Error::No("server returned no CAPABILITY list".into()).into());
+        }
+        if c.utf8_accept && c.enable && !self.utf8_enabled && self.ask("ENABLE UTF8=ACCEPT", |_| {}).await.is_ok() {
+            self.utf8_enabled = true;
+        }
+        debug!(
+            r#move = c.has_move,
+            uidplus = c.uidplus,
+            idle = c.idle,
+            gmail = c.gmail,
+            utf8 = self.utf8_enabled,
+            "server capabilities"
+        );
         self.caps = Some(c);
         Ok(c)
     }
 
     /// Is the connection still there? Asks the server for nothing (NOOP).
     pub async fn is_alive(&mut self) -> bool {
-        matches!(tokio::time::timeout(ALIVE_WAIT, self.session.noop()).await, Ok(Ok(_)))
+        matches!(tokio::time::timeout(ALIVE_WAIT, self.noop()).await, Ok(Ok(())))
     }
 
     /// Ask the server whether the connection still works.
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn noop(&mut self) -> Result<(), ProtocolError> {
-        self.session.noop().await?;
-        Ok(())
+        self.ask("NOOP", |_| {}).await
     }
 
     /// Can this server tell us about new mail by itself (IMAP IDLE)?
     pub async fn can_idle(&mut self) -> Result<bool, ProtocolError> {
-        Ok(self.caps().await?.2)
+        Ok(self.caps().await?.idle)
     }
 
     /// Can the server remove just some messages (UIDPLUS)? Without it an expunge
     /// removes every message marked deleted in the folder, also other programs' ones.
     pub async fn can_expunge_some(&mut self) -> Result<bool, ProtocolError> {
-        Ok(self.caps().await?.1)
+        Ok(self.caps().await?.uidplus)
     }
 
     /// Wait until the server reports a change in the open folder, for at most `max`.
@@ -549,7 +698,8 @@ impl ImapConnection {
     /// it cannot be used again, which is why this takes the connection and hands it back.
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn idle(self, max: Duration) -> Result<(Self, IdleEnd), ProtocolError> {
-        let Self { session, host, caps, changed_since_refused, open } = self;
+        let Self { mut session, host, caps, utf8_enabled, changed_since_refused, open } = self;
+        session.as_mut().set_read_budget(Some(COMMAND_READ_BUDGET));
         let mut handle = session.idle();
         handle.init().await?;
         // While waiting the server is meant to be silent, far longer than in a normal command.
@@ -566,9 +716,10 @@ impl ImapConnection {
             Ok(Ok(_)) | Err(_) => IdleEnd::Quiet,
             Ok(Err(e)) => return Err(e.into()),
         };
-        let session = handle.done().await?;
+        let mut session = handle.done().await?;
+        session.as_mut().set_read_budget(Some(COMMAND_READ_BUDGET));
         debug!(?end, "wait for news ended");
-        Ok((Self { session, host, caps, changed_since_refused, open }, end))
+        Ok((Self { session, host, caps, utf8_enabled, changed_since_refused, open }, end))
     }
 
     /// Move messages from the selected folder to `dest`. Uses MOVE when the
@@ -578,13 +729,16 @@ impl ImapConnection {
         if uids.is_empty() {
             return Ok(());
         }
-        let (has_move, ..) = self.caps().await?;
+        let has_move = self.caps().await?.has_move;
+        let wire_dest = self.wire_mailbox(dest).await.into_owned();
         for chunk in uidset::chunks(uids, 500) {
             let set = uidset::format(chunk);
             if has_move {
-                self.session.uid_mv(&set, dest).await?;
+                self.reset_budget();
+                self.session.uid_mv(&set, &wire_dest).await?;
             } else {
-                self.session.uid_copy(&set, dest).await?;
+                self.reset_budget();
+                self.session.uid_copy(&set, &wire_dest).await?;
                 self.expunge_messages(chunk).await?;
             }
         }
@@ -598,7 +752,7 @@ impl ImapConnection {
         if uids.is_empty() {
             return Ok(());
         }
-        let (_, uidplus, ..) = self.caps().await?;
+        let uidplus = self.caps().await?.uidplus;
         for chunk in uidset::chunks(uids, 500) {
             let set = uidset::format(chunk);
             // Through `ask`: after a refused mark, the expunge below would delete nothing and say so.
@@ -617,13 +771,19 @@ impl ImapConnection {
     /// Store a message in a folder, e.g. a copy of sent mail in Sent.
     #[instrument(skip(self, path, raw), fields(host = %self.host, path = %folder_label(path), bytes = raw.len()))]
     pub async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), ProtocolError> {
+        for flag in flags {
+            validate_imap_flag(flag)?;
+        }
+        let wire = self.wire_mailbox(path).await.into_owned();
         let flags = (!flags.is_empty()).then(|| format!("({})", flags.join(" ")));
-        self.session.append(path, flags.as_deref(), None, raw).await?;
+        self.reset_budget();
+        self.session.append(&wire, flags.as_deref(), None, raw).await?;
         debug!("message appended");
         Ok(())
     }
 
     pub async fn logout(mut self) {
+        self.reset_budget();
         match tokio::time::timeout(LOGOUT_TIMEOUT, self.session.logout()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => debug!(error = %e, "logout failed (ignored)"),

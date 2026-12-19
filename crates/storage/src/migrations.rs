@@ -459,4 +459,12 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE INDEX messages_folder_flags_changed ON messages(folder_id, flags_changed_at) WHERE flags_changed_at > 0;
     CREATE INDEX own_contact_emails_lower_email ON own_contact_emails(lower(email));
     "#,
+    // 33: index calendar object UIDs (so opening invite emails never scans/unfolds every .ics),
+    // add partial covering index for tagged_uids, and drop the redundant messages_folder_date index.
+    r#"
+    ALTER TABLE calendar_objects ADD COLUMN uid TEXT;
+    CREATE INDEX calendar_objects_cal_uid ON calendar_objects(calendar_id, uid) WHERE uid IS NOT NULL;
+    CREATE INDEX messages_folder_tagged_uid ON messages(folder_id, uid) WHERE ((flags >> 8) & 511) != 0;
+    DROP INDEX IF EXISTS messages_folder_date;
+    "#,
 ];

@@ -36,11 +36,15 @@ impl TextArea {
     }
 
     pub(super) fn range_to_utf16(&self, r: &Range<usize>) -> Range<usize> {
-        self.offset_to_utf16(r.start)..self.offset_to_utf16(r.end)
+        let a = self.offset_to_utf16(r.start);
+        let b = self.offset_to_utf16(r.end);
+        a.min(b)..a.max(b)
     }
 
     pub(super) fn range_from_utf16(&self, r: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(r.start)..self.offset_from_utf16(r.end)
+        let a = self.offset_from_utf16(r.start);
+        let b = self.offset_from_utf16(r.end);
+        a.min(b)..a.max(b)
     }
 }
 
@@ -64,6 +68,7 @@ impl EntityInputHandler for TextArea {
     fn set_selected_text_range(&mut self, range_utf16: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_range = self.range_from_utf16(&range_utf16);
         self.selection_reversed = false;
+        self.marked_range = None;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -166,6 +171,9 @@ impl EntityInputHandler for TextArea {
     }
 
     fn character_index_for_point(&mut self, p: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        if self.last_layout_text != self.content {
+            return None;
+        }
         let b = self.last_bounds?;
         Some(self.offset_to_utf16(self.offset_for(point(p.x - b.left(), p.y - b.top()))))
     }

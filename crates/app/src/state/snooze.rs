@@ -17,6 +17,7 @@ impl MailState {
             return 0;
         }
         self.take_out(&ids);
+        self.refresh_counts();
         info!(count = ids.len(), until, "mail snoozed");
         ids.len()
     }

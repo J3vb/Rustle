@@ -82,16 +82,30 @@ impl MailView {
         if self.refuse_if_flagged(message, &att, cx) {
             return;
         }
+        let Some(store) = self.store_if_unlocked(cx) else {
+            return;
+        };
         let Some(dir) = crate::attachments::download_dir() else {
             self.state.status = Status::Error("no Downloads folder found".into());
             cx.notify();
             return;
         };
-        let store = self.state.store().clone();
+        let locked = self.lock_flag(cx);
         let span = self.attachment_span("open", message, Some(att.index));
         let task = crate::scan::on_own_thread(move || {
             let _span = span.entered();
-            let (path, checked) = crate::attachments::save(&store, message, att.index, &att.filename, &dir)?;
+            let bytes = {
+                let raw = store.get_body(message)?.ok_or_else(|| anyhow::anyhow!("message is not downloaded yet"))?;
+                rustle_protocol::mime::attachment_bytes(&raw, att.index)
+                    .ok_or_else(|| anyhow::anyhow!("attachment not found"))?
+            };
+            // Drop the Store handle before scanning so locking does not keep the DB key alive.
+            drop(store);
+            let (path, checked) =
+                crate::attachments::save_bytes(bytes, message, att.index, &att.filename, &dir, Some(&locked))?;
+            if locked.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(anyhow::anyhow!("Rustle locked before the file could be opened"));
+            }
             let opened = crate::attachments::safe_to_open(&path);
             if opened {
                 let _starting = crate::spawn::lock();

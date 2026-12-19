@@ -178,7 +178,17 @@ fn is_a_mail(bytes: &[u8], name: &str) -> bool {
 
 /// [`refuse_attachment`] with a time limit; gives the bytes back when they may be
 /// used, and whether a scanner looked at them.
+#[cfg(test)]
 pub fn attachment_in_time(bytes: Vec<u8>, name: String) -> anyhow::Result<(Vec<u8>, bool)> {
+    attachment_in_time_cancelable(bytes, name, None)
+}
+
+/// [`refuse_attachment`] with a time limit, aborting early when `cancel` is set (e.g. on lock).
+pub fn attachment_in_time_cancelable(
+    bytes: Vec<u8>,
+    name: String,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<(Vec<u8>, bool)> {
     let len = bytes.len();
     let (bytes, verdict) = in_time(
         move || {
@@ -186,15 +196,15 @@ pub fn attachment_in_time(bytes: Vec<u8>, name: String) -> anyhow::Result<(Vec<u
             (bytes, verdict)
         },
         limit_for(len),
-        None,
+        cancel,
     )
     .map_err(|e| anyhow::anyhow!("{e}. Rustle did not save or open it."))?;
     let checked = verdict?;
     Ok((bytes, checked))
 }
 
-/// [`refuse_if_any_attachment_flagged`] with a time limit, for a whole mail.
-pub fn whole_mail_in_time(raw: Vec<u8>) -> anyhow::Result<(Vec<u8>, bool)> {
+/// [`refuse_if_any_attachment_flagged`] with a time limit, aborting early when `cancel` is set.
+pub fn whole_mail_in_time_cancelable(raw: Vec<u8>, cancel: Option<&AtomicBool>) -> anyhow::Result<(Vec<u8>, bool)> {
     let len = raw.len();
     let (raw, verdict) = in_time(
         move || {
@@ -202,7 +212,7 @@ pub fn whole_mail_in_time(raw: Vec<u8>) -> anyhow::Result<(Vec<u8>, bool)> {
             (raw, verdict)
         },
         limit_for(len),
-        None,
+        cancel,
     )
     .map_err(|e| anyhow::anyhow!("{e}. Rustle did not save the mail."))?;
     let checked = verdict?;
@@ -270,14 +280,25 @@ pub fn limit_for(len: usize) -> Duration {
 /// Check `bytes` on a thread of its own, within `limit`; gives them back with the
 /// answer. It is not given up when the mail closes: the preview pool waits for
 /// it, so no more than the pool's few checks (and copies of PDFs) run at once.
+#[cfg(test)]
 pub fn scan_in_time(bytes: Vec<u8>, name: String, limit: Duration) -> Result<(Vec<u8>, Verdict), &'static str> {
+    scan_in_time_cancelable(bytes, name, limit, None)
+}
+
+/// Check `bytes` on a thread of its own, within `limit`, stopping early if `cancel` is raised.
+pub fn scan_in_time_cancelable(
+    bytes: Vec<u8>,
+    name: String,
+    limit: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<u8>, Verdict), &'static str> {
     in_time(
         move || {
             let verdict = scan(&bytes, &name);
             (bytes, verdict)
         },
         limit,
-        None,
+        cancel,
     )
 }
 

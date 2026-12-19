@@ -148,8 +148,9 @@ impl MailView {
                         if closing.read(cx).busy {
                             return false;
                         }
-                        let kept = closing.update(cx, |c, cx| c.save_draft(cx));
+                        let (kept, cmds) = closing.update(cx, |c, cx| c.save_draft_for_close(cx));
                         let _ = main.update(cx, |view, cx| {
+                            view.send_all(cmds);
                             view.forget_popped(&closing, cx);
                             if kept {
                                 view.refresh_drafts(cx);

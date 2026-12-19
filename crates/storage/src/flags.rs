@@ -24,20 +24,30 @@ impl Store {
     ) -> Result<usize> {
         let unseen: std::collections::HashSet<u32> = unseen.iter().copied().collect();
         let flagged: std::collections::HashSet<u32> = flagged.iter().copied().collect();
-        let rows: Vec<(u32, i64)> = {
-            let conn = self.conn();
-            let mut stmt = conn.prepare("SELECT uid, flags FROM messages WHERE folder_id = ?1")?;
-            stmt.query_map([folder.0], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
-        };
-        let changes: Vec<(u32, Flags)> = rows
-            .into_iter()
-            .filter_map(|(uid, bits)| {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        let mut changed = 0;
+        {
+            let rows: Vec<(u32, i64)> = {
+                let mut stmt =
+                    tx.prepare("SELECT uid, flags FROM messages WHERE folder_id = ?1 AND flags_changed_at <= ?2")?;
+                stmt.query_map(params![folder.0, keep_after], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            let mut upd = tx.prepare(
+                "UPDATE messages SET flags = ?3
+                 WHERE folder_id = ?1 AND uid = ?2 AND flags != ?3 AND flags_changed_at <= ?4",
+            )?;
+            for (uid, bits) in rows {
                 let old = Flags::from_bits(bits);
                 let new = Flags { seen: !unseen.contains(&uid), flagged: flagged.contains(&uid), ..old };
-                (new != old).then_some((uid, new))
-            })
-            .collect();
-        if changes.is_empty() { Ok(0) } else { self.update_flags(folder, &changes, keep_after) }
+                if new != old {
+                    changed += upd.execute(params![folder.0, uid as i64, new.to_bits(), keep_after])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// Update flags for existing messages. Unknown UIDs are ignored.
@@ -104,5 +114,97 @@ impl Store {
             params![folder.0, after],
             |r| r.get(0),
         )?)
+    }
+
+    /// Atomically set `sync_mark` to `mark` only if the stored mark still matches
+    /// `expected_mark` (when provided) and no message flags changed locally after `keep_after`
+    /// (when provided); otherwise clears `sync_mark` to `NULL` so the next sync re-checks.
+    pub fn set_sync_mark_if_unchanged(
+        &self,
+        folder: FolderId,
+        mark: Option<&str>,
+        expected_mark: Option<Option<&str>>,
+        keep_after: Option<i64>,
+    ) -> Result<bool> {
+        use rusqlite::OptionalExtension;
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        let mark_matches = match expected_mark {
+            None => true,
+            Some(expected) => {
+                let current: Option<String> = tx
+                    .query_row("SELECT sync_mark FROM folders WHERE id = ?1", [folder.0], |r| r.get(0))
+                    .optional()?
+                    .flatten();
+                current.as_deref() == expected
+            }
+        };
+        let local_changed = match keep_after {
+            None => false,
+            Some(after) => tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE folder_id = ?1 AND flags_changed_at > 0 AND flags_changed_at > ?2)",
+                params![folder.0, after],
+                |r| r.get(0),
+            )?,
+        };
+        let can_set = mark_matches && !local_changed;
+        let written = if can_set { mark } else { None };
+        tx.execute("UPDATE folders SET sync_mark = ?2 WHERE id = ?1", params![folder.0, written])?;
+        tx.commit()?;
+        Ok(can_set && mark.is_some())
+    }
+
+    /// Read flags and locations for many messages under a single connection lock and prepared statement.
+    pub fn message_flags_and_locations(
+        &self,
+        ids: &[MessageId],
+    ) -> Result<std::collections::HashMap<MessageId, (Flags, rustle_domain::MessageLocation)>> {
+        use rusqlite::OptionalExtension;
+        let mut out = std::collections::HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT m.flags, f.account_id, f.id, f.path, f.uid_validity, m.uid
+             FROM messages m JOIN folders f ON f.id = m.folder_id
+             WHERE m.id = ?1",
+        )?;
+        for &id in ids {
+            if let Some(row) = stmt
+                .query_row([id.0], |r| {
+                    let flags = Flags::from_bits(r.get(0)?);
+                    let loc = rustle_domain::MessageLocation {
+                        account: rustle_domain::AccountId(r.get(1)?),
+                        folder: FolderId(r.get(2)?),
+                        folder_path: r.get(3)?,
+                        uid_validity: r.get::<_, Option<i64>>(4)?.map(|v| v as u32),
+                        uid: r.get::<_, i64>(5)? as u32,
+                    };
+                    Ok((flags, loc))
+                })
+                .optional()?
+            {
+                out.insert(id, row);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read flags for many messages under a single connection lock and prepared statement.
+    pub fn messages_flags(&self, ids: &[MessageId]) -> Result<std::collections::HashMap<MessageId, Flags>> {
+        use rusqlite::OptionalExtension;
+        let mut out = std::collections::HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached("SELECT flags FROM messages WHERE id = ?1")?;
+        for &id in ids {
+            if let Some(bits) = stmt.query_row([id.0], |r| r.get::<_, i64>(0)).optional()? {
+                out.insert(id, Flags::from_bits(bits));
+            }
+        }
+        Ok(out)
     }
 }

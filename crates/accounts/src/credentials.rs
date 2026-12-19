@@ -52,12 +52,44 @@ pub trait CredentialSource: Send + Sync {
 /// share one rotating refresh token, so concurrent refreshes must serialize.
 type RefreshLocks = Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>;
 
+/// In-memory OAuth token caches plus per-account invalidation generations, guarded by one
+/// mutex so an in-flight refresh can never commit stale tokens after `invalidate`/`sign_in`/`remove`.
+#[derive(Default)]
+struct TokenCache {
+    mail: HashMap<AccountId, TokenSet>,
+    calendar: HashMap<AccountId, TokenSet>,
+    generations: HashMap<AccountId, u64>,
+}
+
+impl TokenCache {
+    fn get(&self, account: AccountId, calendar: bool) -> Option<&TokenSet> {
+        if calendar { self.calendar.get(&account) } else { self.mail.get(&account) }
+    }
+
+    fn insert(&mut self, account: AccountId, calendar: bool, tokens: TokenSet) {
+        if calendar {
+            self.calendar.insert(account, tokens);
+        } else {
+            self.mail.insert(account, tokens);
+        }
+    }
+
+    fn generation(&self, account: AccountId) -> u64 {
+        self.generations.get(&account).copied().unwrap_or(0)
+    }
+
+    fn invalidate(&mut self, account: AccountId) {
+        *self.generations.entry(account).or_default() += 1;
+        self.mail.remove(&account);
+        self.calendar.remove(&account);
+    }
+}
+
 /// Reads secrets from a [`SecretStore`] and keeps access tokens in memory.
 pub struct StoredCredentials {
     secrets: Arc<dyn SecretStore>,
     oauth: OAuthSource,
-    cache: Mutex<HashMap<AccountId, TokenSet>>,
-    calendar_cache: Mutex<HashMap<AccountId, TokenSet>>,
+    tokens: Mutex<TokenCache>,
     refresh_locks: RefreshLocks,
 }
 
@@ -66,8 +98,7 @@ impl StoredCredentials {
         Self {
             secrets,
             oauth: oauth.into(),
-            cache: Mutex::new(HashMap::new()),
-            calendar_cache: Mutex::new(HashMap::new()),
+            tokens: Mutex::new(TokenCache::default()),
             refresh_locks: Mutex::new(HashMap::new()),
         }
     }
@@ -81,21 +112,64 @@ impl StoredCredentials {
             .clone()
     }
 
+    /// Commit refreshed tokens only if `account` was not invalidated/re-signed-in/removed
+    /// since `gen_before` (and the stored refresh token still matches `old_refresh_token`).
+    fn commit_refreshed(
+        &self,
+        account: AccountId,
+        calendar: bool,
+        gen_before: u64,
+        old_refresh_token: &str,
+        tokens: TokenSet,
+    ) -> Result<String, AccountsError> {
+        let access_token = tokens.access_token.clone();
+        if self.tokens.lock().unwrap_or_else(PoisonError::into_inner).generation(account) != gen_before {
+            debug!(%account, "discarding stale OAuth refresh after concurrent invalidation");
+            return Err(AccountsError::OAuth(oauth::OAuthError::Token(
+                "account credentials changed during token refresh".into(),
+            )));
+        }
+        // Microsoft rotates refresh tokens; keep the newest one only if the stored token has not changed.
+        if let Some(new_rt) = &tokens.refresh_token
+            && new_rt != old_refresh_token
+        {
+            let current = self.secrets.get(account, SecretKind::RefreshToken)?.map(zeroize::Zeroizing::new);
+            if current.as_deref().map(String::as_str) == Some(old_refresh_token)
+                && self.tokens.lock().unwrap_or_else(PoisonError::into_inner).generation(account) == gen_before
+            {
+                self.secrets.set(account, SecretKind::RefreshToken, new_rt)?;
+                debug!("refresh token rotated");
+            }
+        }
+        let mut cache = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.generation(account) != gen_before {
+            debug!(%account, "skipping OAuth cache insert after concurrent invalidation");
+            return Err(AccountsError::OAuth(oauth::OAuthError::Token(
+                "account credentials changed during token refresh".into(),
+            )));
+        }
+        cache.insert(account, calendar, tokens);
+        Ok(access_token)
+    }
+
     /// A fresh access token for `scopes`, from the stored refresh token.
     async fn oauth_token(&self, account: &Account, calendar: bool) -> Result<String, AccountsError> {
-        let cache = if calendar { &self.calendar_cache } else { &self.cache };
-        if let Some(t) = cache.lock().unwrap_or_else(PoisonError::into_inner).get(&account.id)
+        if let Some(t) = self.tokens.lock().unwrap_or_else(PoisonError::into_inner).get(account.id, calendar)
             && !t.is_expired()
         {
             return Ok(t.access_token.clone());
         }
         let lock = self.refresh_lock(account.id);
         let _guard = lock.lock().await;
-        if let Some(t) = cache.lock().unwrap_or_else(PoisonError::into_inner).get(&account.id)
-            && !t.is_expired()
-        {
-            return Ok(t.access_token.clone());
-        }
+        let gen_before = {
+            let cache = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(t) = cache.get(account.id, calendar)
+                && !t.is_expired()
+            {
+                return Ok(t.access_token.clone());
+            }
+            cache.generation(account.id)
+        };
         let refresh_token = zeroize::Zeroizing::new(
             self.secrets
                 .get(account.id, SecretKind::RefreshToken)?
@@ -104,16 +178,7 @@ impl StoredCredentials {
         let provider = self.oauth.clients()?.provider(account.config.provider)?;
         let scopes = if calendar { &provider.calendar_scopes } else { &provider.mail_scopes };
         let tokens = oauth::refresh_with(&provider, &refresh_token, scopes).await?;
-        // Microsoft rotates refresh tokens; keep the newest one.
-        if let Some(new_rt) = &tokens.refresh_token
-            && *new_rt != *refresh_token
-        {
-            self.secrets.set(account.id, SecretKind::RefreshToken, new_rt)?;
-            debug!("refresh token rotated");
-        }
-        let access_token = tokens.access_token.clone();
-        cache.lock().unwrap_or_else(PoisonError::into_inner).insert(account.id, tokens);
-        Ok(access_token)
+        self.commit_refreshed(account.id, calendar, gen_before, &refresh_token, tokens)
     }
 }
 
@@ -147,8 +212,7 @@ impl CredentialSource for StoredCredentials {
     }
 
     fn invalidate(&self, account: AccountId) {
-        self.cache.lock().unwrap_or_else(PoisonError::into_inner).remove(&account);
-        self.calendar_cache.lock().unwrap_or_else(PoisonError::into_inner).remove(&account);
+        self.tokens.lock().unwrap_or_else(PoisonError::into_inner).invalidate(account);
     }
 }
 
@@ -183,10 +247,11 @@ mod tests {
     #[tokio::test]
     async fn cached_oauth_token_is_used_without_network() {
         let src = StoredCredentials::new(Arc::new(MemorySecrets::default()), OAuthClients::default());
-        src.cache
-            .lock()
-            .unwrap()
-            .insert(AccountId(1), TokenSet { access_token: "cached".into(), refresh_token: None, expires_at: None });
+        src.tokens.lock().unwrap().insert(
+            AccountId(1),
+            false,
+            TokenSet { access_token: "cached".into(), refresh_token: None, expires_at: None },
+        );
         let c = src.credentials(&account(Provider::Gmail)).await.unwrap();
         assert_eq!(c, Credentials::OAuth2 { access_token: "cached".into() });
         src.invalidate(AccountId(1));
@@ -208,19 +273,45 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!waiting.is_finished(), "second caller waits while another task holds the refresh lock");
         assert!(!waiting_cal.is_finished(), "calendar refresh shares the account refresh lock");
-        src.cache
-            .lock()
-            .unwrap()
-            .insert(AccountId(1), TokenSet { access_token: "fresh".into(), refresh_token: None, expires_at: None });
-        src.calendar_cache
-            .lock()
-            .unwrap()
-            .insert(AccountId(1), TokenSet { access_token: "fresh-cal".into(), refresh_token: None, expires_at: None });
+        {
+            let mut cache = src.tokens.lock().unwrap();
+            cache.insert(
+                AccountId(1),
+                false,
+                TokenSet { access_token: "fresh".into(), refresh_token: None, expires_at: None },
+            );
+            cache.insert(
+                AccountId(1),
+                true,
+                TokenSet { access_token: "fresh-cal".into(), refresh_token: None, expires_at: None },
+            );
+        }
         drop(guard);
         let c = waiting.await.unwrap().unwrap();
         assert_eq!(c, Credentials::OAuth2 { access_token: "fresh".into() });
         let cal = waiting_cal.await.unwrap().unwrap();
         assert_eq!(cal, Credentials::OAuth2 { access_token: "fresh-cal".into() });
+    }
+
+    #[test]
+    fn invalidate_during_refresh_blocks_stale_commit_and_rotation() {
+        let secrets = Arc::new(MemorySecrets::default());
+        secrets.set(AccountId(1), SecretKind::RefreshToken, "new-rt-after-signin").unwrap();
+        let src = StoredCredentials::new(secrets.clone(), OAuthClients::default());
+        let gen_before = src.tokens.lock().unwrap().generation(AccountId(1));
+        src.invalidate(AccountId(1));
+        let stale = TokenSet {
+            access_token: "old-access".into(),
+            refresh_token: Some("old-rotated-rt".into()),
+            expires_at: None,
+        };
+        assert!(src.commit_refreshed(AccountId(1), false, gen_before, "old-rt", stale).is_err());
+        assert!(src.tokens.lock().unwrap().get(AccountId(1), false).is_none());
+        assert_eq!(
+            secrets.get(AccountId(1), SecretKind::RefreshToken).unwrap().as_deref(),
+            Some("new-rt-after-signin"),
+            "stale refresh must not overwrite rotated secret after sign-in"
+        );
     }
 
     #[test]

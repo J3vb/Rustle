@@ -50,7 +50,7 @@ jobs:
             libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libvulkan1
       - run: cargo clippy --locked --workspace --all-targets
-      - run: cargo test --locked -p rustle-app
+      - run: cargo test --locked -p rustle-app -p rustle-webpane
 
   test-linux:
     name: Tests (Linux, with real mail server)

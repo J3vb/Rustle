@@ -60,12 +60,21 @@ pub fn check(url: &str, shown: &[String]) -> LinkCheck {
     let open = url.to_string();
     let Ok(mut parsed) = Url::parse(url.trim()) else { return LinkCheck { open, ..Default::default() } };
     let mut suspicious_wrapper = false;
+    let mut outer_userinfo = false;
+    let mut extra_targets: Vec<Url> = Vec::new();
     for _ in 0..3 {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            outer_userinfo = true;
+        }
         match unwrapped(&parsed) {
             Unwrap::One(inner) => parsed = inner,
-            Unwrap::Conflicting(inner) => {
+            Unwrap::Conflicting(targets) => {
                 suspicious_wrapper = true;
-                parsed = inner;
+                let mut iter = targets.into_iter();
+                if let Some(first) = iter.next() {
+                    parsed = first;
+                }
+                extra_targets.extend(iter);
             }
             Unwrap::None => break,
         }
@@ -77,25 +86,60 @@ pub fn check(url: &str, shown: &[String]) -> LinkCheck {
         return LinkCheck { open, ..Default::default() };
     }
     let Some(host) = parsed.host() else { return LinkCheck { open, ..Default::default() } };
-    let site = host.to_string().to_ascii_lowercase();
+    let mut site = host.to_string().to_ascii_lowercase();
     let mut concerns = Vec::new();
-    for shown_site in shown.iter().flat_map(|text| shown_sites(text)) {
-        if !same_site(&shown_site, &site)
-            && !concerns.iter().any(|c| matches!(c, Concern::Mismatch { shown } if *shown == shown_site))
-        {
-            concerns.push(Concern::Mismatch { shown: shown_site });
+    let shown_list: Vec<String> = shown.iter().flat_map(|text| shown_sites(text)).collect();
+    let check_target = |target: &Url, concerns: &mut Vec<Concern>| -> Option<(String, bool)> {
+        if !matches!(target.scheme(), "http" | "https") {
+            return None;
         }
-    }
-    if suspicious_wrapper || !parsed.username().is_empty() || parsed.password().is_some() {
-        concerns.push(Concern::HiddenSite);
-    }
-    match host {
-        Host::Ipv4(_) | Host::Ipv6(_) => concerns.push(Concern::IpAddress),
-        Host::Domain(name) => {
-            if name.split('.').any(|label| label.starts_with("xn--")) {
-                concerns.push(Concern::LookAlike);
+        let host = target.host()?;
+        let t_site = host.to_string().to_ascii_lowercase();
+        let mut risky = false;
+        for shown_site in &shown_list {
+            if !same_site(shown_site, &t_site) {
+                risky = true;
+                if !concerns.iter().any(|c| matches!(c, Concern::Mismatch { shown } if *shown == *shown_site)) {
+                    concerns.push(Concern::Mismatch { shown: shown_site.clone() });
+                }
             }
         }
+        if !target.username().is_empty() || target.password().is_some() {
+            risky = true;
+            if !concerns.contains(&Concern::HiddenSite) {
+                concerns.push(Concern::HiddenSite);
+            }
+        }
+        match host {
+            Host::Ipv4(_) | Host::Ipv6(_) => {
+                risky = true;
+                if !concerns.contains(&Concern::IpAddress) {
+                    concerns.push(Concern::IpAddress);
+                }
+            }
+            Host::Domain(name) => {
+                if name.split('.').any(|label| label.starts_with("xn--")) {
+                    risky = true;
+                    if !concerns.contains(&Concern::LookAlike) {
+                        concerns.push(Concern::LookAlike);
+                    }
+                }
+            }
+        }
+        Some((t_site, risky))
+    };
+
+    let primary_risky = check_target(&parsed, &mut concerns).is_some_and(|(_, r)| r);
+    for alt in &extra_targets {
+        if let Some((alt_site, alt_risky)) = check_target(alt, &mut concerns)
+            && alt_risky
+            && !primary_risky
+        {
+            site = alt_site;
+        }
+    }
+    if (suspicious_wrapper || outer_userinfo) && !concerns.contains(&Concern::HiddenSite) {
+        concerns.push(Concern::HiddenSite);
     }
     if url.chars().any(is_bidi_control) && !concerns.contains(&Concern::LookAlike) {
         concerns.push(Concern::LookAlike);
@@ -103,17 +147,28 @@ pub fn check(url: &str, shown: &[String]) -> LinkCheck {
     LinkCheck { site, open, concerns }
 }
 
+/// True when `url` is a known redirect wrapper (Microsoft Safe Links or Google `/url`)
+/// or contains bidi control characters — used by scam checks to avoid unsafe host dedup.
+pub(crate) fn is_wrapper_or_bidi(url: &str) -> bool {
+    if url.chars().any(is_bidi_control) {
+        return true;
+    }
+    Url::parse(url.trim()).ok().is_some_and(|u| !matches!(unwrapped(&u), Unwrap::None))
+}
+
 enum Unwrap {
     None,
     One(Url),
-    Conflicting(Url),
+    Conflicting(Vec<Url>),
 }
 
 /// The address inside a wrapper link that passes the click on after its own check: Microsoft 365's
 /// Safe Links (`*.safelinks.protection.outlook.com/?url=…`) and Google's
 /// `www.google.com/url?q=…`. `None` for every other link.
 fn unwrapped(url: &Url) -> Unwrap {
-    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else { return Unwrap::None };
+    let Some(host) = url.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()) else {
+        return Unwrap::None;
+    };
     let keys: &[&str] =
         if host == "safelinks.protection.outlook.com" || host.ends_with(".safelinks.protection.outlook.com") {
             &["url"]
@@ -124,7 +179,7 @@ fn unwrapped(url: &Url) -> Unwrap {
         };
     let mut targets: Vec<Url> = Vec::new();
     for (k, v) in url.query_pairs() {
-        if !keys.contains(&k.as_ref()) {
+        if !keys.iter().any(|want| k.eq_ignore_ascii_case(want)) {
             continue;
         }
         if let Ok(inner) = Url::parse(&v)
@@ -134,7 +189,7 @@ fn unwrapped(url: &Url) -> Unwrap {
         }
     }
     let Some(first) = targets.first().cloned() else { return Unwrap::None };
-    if targets.iter().skip(1).any(|other| other != &first) { Unwrap::Conflicting(first) } else { Unwrap::One(first) }
+    if targets.iter().skip(1).any(|other| other != &first) { Unwrap::Conflicting(targets) } else { Unwrap::One(first) }
 }
 
 fn is_bidi_control(c: char) -> bool {
@@ -172,7 +227,7 @@ const KNOWN_ENDINGS: &[&str] = &[
 pub fn shown_sites(text: &str) -> Vec<String> {
     let clean: String = text.chars().filter(|c| !is_invisible(*c)).collect();
     let mut out: Vec<String> = Vec::new();
-    for word in clean.split_whitespace() {
+    for word in clean.split(|c: char| c.is_whitespace() || matches!(c, '|' | '•' | '→' | '—' | '–')) {
         if let Some(site) = shown_site(word)
             && !out.contains(&site)
         {
@@ -186,13 +241,25 @@ pub fn shown_sites(text: &str) -> Vec<String> {
 /// "https://bank.be/login", "bank.com"). `None` for ordinary words like "Click".
 pub fn shown_site(text: &str) -> Option<String> {
     let clean: String = text.chars().filter(|c| !is_invisible(*c)).collect();
-    let t = clean
+    let mut t = clean
         .trim()
         .trim_matches(['"', '\'', '“', '”', '‘', '’', '«', '»'])
-        .trim_start_matches(['(', '<', '['])
+        .trim_start_matches(['(', '<', '[', '→', '•', '|', '-', '–', '—'])
         .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '>', ']', '"', '\'', '“', '”', '‘', '’', '«', '»']);
     if t.is_empty() || t.chars().any(char::is_whitespace) {
         return None;
+    }
+    let lower = t.to_lowercase();
+    // Strip leading label prefixes like "Login:https://bank.be" or "Visit:bank.be" (not schemes or IPv6).
+    if !lower.starts_with("http://")
+        && !lower.starts_with("https://")
+        && !t.starts_with('[')
+        && let Some((prefix, rest)) = t.split_once(':')
+        && !rest.starts_with("//")
+        && !rest.is_empty()
+        && prefix.chars().all(|c| c.is_alphabetic() || c == '_' || c == '-')
+    {
+        t = rest;
     }
     let lower = t.to_lowercase();
     let has_scheme = lower.starts_with("http://") || lower.starts_with("https://");
@@ -385,7 +452,25 @@ mod tests {
         assert_eq!(shown_site("me@paypal.com"), None);
         let c = check("https://evil.example/", &shown(&["https://paypal.com/verify?email=me@x.com"]));
         assert!(c.concerns.iter().any(|x| matches!(x, Concern::Mismatch { .. })), "{c:?}");
-        let dup = check("https://www.google.com/url?q=https%3A%2F%2Fbank.be%2F&url=https%3A%2F%2Fevil.example%2F", &[]);
+        let dup = check(
+            "https://www.google.com/url?q=https%3A%2F%2Fbank.be%2F&url=https%3A%2F%2Fevil.example%2F",
+            &shown(&["bank.be"]),
+        );
         assert!(dup.concerns.contains(&Concern::HiddenSite), "{dup:?}");
+        assert!(dup.concerns.iter().any(|x| matches!(x, Concern::Mismatch { .. })), "{dup:?}");
+        assert_eq!(dup.site, "evil.example", "suspicious secondary target becomes reported site");
+
+        // Trailing dot & uppercase query parameter name still unwrap.
+        let dot = check("https://www.google.com./url?URL=https%3A%2F%2Fevil.net%2F", &shown(&["www.bank.be"]));
+        assert_eq!(dot.site, "evil.net");
+        assert!(dot.concerns.iter().any(|x| matches!(x, Concern::Mismatch { .. })), "{dot:?}");
+
+        // Outer userinfo on a redirect wrapper must still raise HiddenSite.
+        let userinfo = check("https://bank.be@www.google.com/url?q=https%3A%2F%2Fbank.be%2F", &[]);
+        assert!(userinfo.concerns.contains(&Concern::HiddenSite), "{userinfo:?}");
+
+        // Prefix punctuation in link text does not hide a spoofed domain.
+        assert_eq!(shown_site("Login:https://bank.be/pay").as_deref(), Some("bank.be"));
+        assert_eq!(shown_sites("Notice|bank.be"), vec!["bank.be".to_string()]);
     }
 }

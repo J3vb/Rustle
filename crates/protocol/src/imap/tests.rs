@@ -483,3 +483,56 @@ fn special_use_wins() {
     assert_eq!(role_from_attributes(&[NameAttribute::Marked, NameAttribute::Trash]), Some(FolderRole::Trash));
     assert_eq!(role_from_attributes(&[NameAttribute::NoSelect]), None);
 }
+
+#[test]
+fn imap_flag_search_validation_and_wire_mailbox_encoding() {
+    assert!(validate_imap_flag("\\Seen").is_ok());
+    assert!(validate_imap_flag("Work").is_ok());
+    assert!(validate_imap_flag("\\Seen)\r\nA2 LOGOUT").is_err());
+    assert!(validate_imap_flag("bad flag").is_err());
+    assert!(validate_imap_flag("").is_err());
+
+    assert!(validate_search_key("HEADER X-Rustle-Draft \"abc123\"").is_ok());
+    assert!(validate_search_key("UNSEEN\r\nA2 EXPUNGE").is_err());
+    assert!(validate_search_key("OR (UNSEEN").is_err());
+    assert!(validate_search_key("HEADER X \"unterminated").is_err());
+
+    assert_eq!(encode_wire_mailbox("INBOX", false), "INBOX");
+    assert_eq!(encode_wire_mailbox("Café", true), "Café");
+    let m_utf7 = encode_wire_mailbox("Café", false);
+    assert!(m_utf7.is_ascii() && m_utf7 != "Café", "non-ASCII mailbox encoded as Modified UTF-7: {m_utf7}");
+    assert_eq!(rustle_domain::decode_folder_name(&m_utf7), "Café");
+}
+
+#[tokio::test]
+async fn capability_and_noop_errors_are_not_treated_as_ok() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        write.write_all(b"* OK ready\r\n").await.unwrap();
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut parts = line.splitn(2, ' ');
+            let tag = parts.next().unwrap_or("");
+            let rest = parts.next().unwrap_or("");
+            let verb = rest.split(' ').next().unwrap_or_default().to_ascii_uppercase();
+            let reply = match verb.as_str() {
+                "LOGIN" => format!("{tag} OK logged in\r\n"),
+                "CAPABILITY" => format!("{tag} NO throttled\r\n"),
+                "NOOP" => format!("{tag} NO backend error\r\n"),
+                _ => format!("{tag} OK done\r\n"),
+            };
+            let _ = write.write_all(reply.as_bytes()).await;
+        }
+    });
+    let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
+    let creds = Credentials::Password("pw".into());
+    let mut conn =
+        ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5)).await.unwrap();
+    assert!(conn.caps().await.is_err(), "CAPABILITY NO must return Err instead of caching uidplus=false");
+    assert!(conn.noop().await.is_err(), "NOOP NO must return Err");
+    assert!(!conn.is_alive().await, "is_alive must return false when NOOP returns NO");
+}

@@ -72,6 +72,8 @@ pub struct CalendarView {
     scroll_to_morning: bool,
     /// The task list under the calendars.
     pub(crate) tasks: crate::tasks_view::TaskList,
+    /// Last wall-clock date observed; used to roll `state.today` forward across midnight.
+    clock_today: NaiveDate,
 }
 
 impl EventEmitter<OpenEventForm> for CalendarView {}
@@ -90,7 +92,19 @@ impl CalendarView {
             week_scroll: ScrollHandle::new(),
             scroll_to_morning: false,
             tasks,
+            clock_today: today,
         }
+    }
+
+    /// Update `state.today` if the local calendar date rolled over midnight since last check.
+    pub(crate) fn refresh_today(&mut self) -> bool {
+        let now = chrono::Local::now().date_naive();
+        if now != self.clock_today {
+            self.clock_today = now;
+            self.state.today = now;
+            return true;
+        }
+        false
     }
 
     /// Show the month or the week (from the saved settings; says nothing back).
@@ -136,7 +150,9 @@ impl CalendarView {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        self.state.today = chrono::Local::now().date_naive();
+        let now = chrono::Local::now().date_naive();
+        self.clock_today = now;
+        self.state.today = now;
         self.state.reload();
         cx.notify();
     }
@@ -167,6 +183,7 @@ impl CalendarView {
         cx.notify();
     }
     fn today(&mut self, _: &Today, _: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_today();
         self.state.go_today();
         cx.notify();
     }
@@ -715,7 +732,7 @@ impl CalendarView {
                             .text_color(Theme::bright())
                             .child(day.format("%A %-d %B").to_string()),
                     )
-                    .when(self.state.has_calendars(), |d| {
+                    .when(self.calendar_for_new().is_some(), |d| {
                         d.child(
                             nav_button("new-event", "+ New   N")
                                 .on_click(cx.listener(|this, _, _, cx| this.open_new(cx))),
@@ -806,6 +823,7 @@ impl Focusable for CalendarView {
 
 impl Render for CalendarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_today();
         let week = self.state.mode == CalendarMode::Week;
         if week && self.scroll_to_morning {
             let hour = window.rem_size() * (HOUR_H / 16.);

@@ -160,6 +160,9 @@ pub struct ContactReport {
     pub removed: usize,
 }
 
+const FAILED: &str = "contacts_failed";
+const FAILURE_RETRY_SECS: i64 = 15 * 60;
+
 /// Sync the account's contacts if it is time. `Ok(None)`: not now, or the
 /// account has no address book Rustle can reach.
 #[instrument(skip_all, fields(account = %account.id))]
@@ -171,13 +174,21 @@ pub async fn sync_contacts_at(
     now: i64,
 ) -> Result<Option<ContactReport>, EngineError> {
     if let Some(last) = store.dav_endpoint(account.id, SYNCED)?
+        && now >= last.checked_at
         && now - last.checked_at < CONTACTS_EVERY_SECS
+    {
+        return Ok(None);
+    }
+    if let Some(failed) = store.dav_endpoint(account.id, FAILED)?
+        && now >= failed.checked_at
+        && now - failed.checked_at < FAILURE_RETRY_SECS
     {
         return Ok(None);
     }
     let known = store.dav_endpoint(account.id, CARDDAV)?;
     if let Some(e) = &known
         && e.url.is_none()
+        && now >= e.checked_at
         && now - e.checked_at < RETRY_MISSING_SECS
     {
         return Ok(None);
@@ -186,7 +197,9 @@ pub async fn sync_contacts_at(
     let oauth = account.config.auth == AuthKind::OAuth2;
     let creds = match credentials.calendar_credentials(account).await {
         Ok(c) => c,
-        Err(e) if oauth => return Err(EngineError::Auth(format!("no contacts access: {e}"))),
+        Err(e) if oauth && crate::calendar::is_oauth_sign_in_error(&e) => {
+            return Err(EngineError::Auth(format!("no contacts access: {e}")));
+        }
         Err(e) => return Err(e.into()),
     };
     let session = backend.contacts(account, creds).await?;
@@ -200,9 +213,13 @@ pub async fn sync_contacts_at(
             }
             Err(e) if e.is_auth() && oauth => {
                 credentials.invalidate(account.id);
+                let _ = store.set_dav_endpoint(account.id, FAILED, None, now);
                 return Err(e);
             }
-            Err(e) if oauth => return Err(e),
+            Err(e) if oauth => {
+                let _ = store.set_dav_endpoint(account.id, FAILED, None, now);
+                return Err(e);
+            }
             Ok(None) if matches!(account.config.provider, Provider::Gmail | Provider::Microsoft) => {
                 debug!("address book discovery returned none; will retry");
                 return Ok(None);
@@ -219,6 +236,7 @@ pub async fn sync_contacts_at(
             }
             Err(e) => {
                 debug!(error = %e, "address book discovery failed temporarily; will retry");
+                let _ = store.set_dav_endpoint(account.id, FAILED, None, now);
                 return Ok(None);
             }
         },
@@ -230,6 +248,7 @@ pub async fn sync_contacts_at(
             if e.is_auth() {
                 credentials.invalidate(account.id);
             }
+            let _ = store.set_dav_endpoint(account.id, FAILED, None, now);
             return Err(e);
         }
     };
@@ -246,6 +265,7 @@ pub async fn sync_contacts_at(
                 if e.is_auth() {
                     credentials.invalidate(account.id);
                 }
+                let _ = store.set_dav_endpoint(account.id, FAILED, None, now);
                 return Err(e);
             }
         };
@@ -255,6 +275,7 @@ pub async fn sync_contacts_at(
         }
     }
     report.removed = store.delete_contacts(account.id, &gone)?;
+    let _ = store.forget_dav_endpoint(account.id, FAILED);
     store.set_dav_endpoint(account.id, SYNCED, None, now)?;
     info!(contacts = listed.len(), fetched = report.fetched, removed = report.removed, "contacts synced");
     Ok(Some(report))

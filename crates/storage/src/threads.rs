@@ -21,7 +21,17 @@ pub(crate) fn join_thread(
     references: &[String],
 ) -> rusqlite::Result<i64> {
     let current: i64 = tx.query_row("SELECT thread FROM messages WHERE id = ?1", [row], |r| r.get(0))?;
-    let current = if current == 0 { row } else { current };
+    let current = if current == 0 {
+        // Never reuse a deleted message's id when older `thread_ids` or other messages already use it.
+        let max_thread: i64 = tx.query_row(
+            "SELECT max(coalesce((SELECT MAX(thread) FROM thread_ids), 0), coalesce((SELECT MAX(thread) FROM messages), 0))",
+            [],
+            |r| r.get(0),
+        )?;
+        row.max(max_thread + 1)
+    } else {
+        current
+    };
     let ids: Vec<&str> =
         own.into_iter().chain(references.iter().map(String::as_str)).filter(|id| !id.trim().is_empty()).collect();
     let key = subject_key(subject);
@@ -29,8 +39,10 @@ pub(crate) fn join_thread(
     let mut same = vec![current];
     {
         let mut find = tx.prepare_cached("SELECT thread FROM thread_ids WHERE account_id = ?1 AND msg_id = ?2")?;
-        let mut subject_of =
-            tx.prepare_cached("SELECT subject FROM messages WHERE thread = ?1 AND id <> ?2 ORDER BY id LIMIT 1")?;
+        let mut subject_of = tx.prepare_cached(
+            "SELECT m.subject FROM messages m JOIN folders f ON f.id = m.folder_id
+             WHERE f.account_id = ?1 AND m.thread = ?2 AND m.id <> ?3 ORDER BY m.id LIMIT 1",
+        )?;
         for id in &ids {
             let Some(thread) = find.query_row(params![account, id], |r| r.get::<_, i64>(0)).optional()? else {
                 continue;
@@ -39,16 +51,21 @@ pub(crate) fn join_thread(
                 continue;
             }
             // A conversation whose mail is all gone has no subject left to compare.
-            let other: Option<String> = subject_of.query_row(params![thread, row], |r| r.get(0)).optional()?;
+            let other: Option<String> = subject_of.query_row(params![account, thread, row], |r| r.get(0)).optional()?;
             if other.is_none_or(|s| subject_key(&s) == key) {
                 same.push(thread);
             }
         }
     }
-    let thread = same.iter().copied().min().unwrap_or(row);
+    let thread = same.iter().copied().min().unwrap_or(current);
     for other in same.into_iter().filter(|t| *t != thread) {
-        tx.prepare_cached("UPDATE messages SET thread = ?1 WHERE thread = ?2")?.execute(params![thread, other])?;
-        tx.prepare_cached("UPDATE thread_ids SET thread = ?1 WHERE thread = ?2")?.execute(params![thread, other])?;
+        tx.prepare_cached(
+            "UPDATE messages SET thread = ?1
+             WHERE thread = ?2 AND folder_id IN (SELECT id FROM folders WHERE account_id = ?3)",
+        )?
+        .execute(params![thread, other, account])?;
+        tx.prepare_cached("UPDATE thread_ids SET thread = ?1 WHERE account_id = ?3 AND thread = ?2")?
+            .execute(params![thread, other, account])?;
     }
     tx.prepare_cached("UPDATE messages SET thread = ?1 WHERE id = ?2 AND thread <> ?1")?
         .execute(params![thread, row])?;
@@ -142,5 +159,55 @@ impl Store {
         }
         found.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid)));
         Ok(found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustle_domain::{Flags, FolderRole, MessageHeaders};
+
+    use crate::Store;
+    use crate::tests::sample_config;
+
+    fn hdr(uid: u32, subject: &str, msg_id: &str, refs: &[&str]) -> MessageHeaders {
+        MessageHeaders {
+            uid,
+            subject: subject.into(),
+            from: None,
+            to: Vec::new(),
+            date: uid as i64 * 100,
+            flags: Flags::default(),
+            size: 100,
+            message_id_header: Some(msg_id.into()),
+            has_attachments: false,
+            references: refs.iter().map(|s| (*s).into()).collect(),
+        }
+    }
+
+    #[test]
+    fn deleting_latest_message_never_collides_with_old_thread_or_other_account() {
+        let store = Store::open_in_memory().unwrap();
+        let a = store.insert_account(&sample_config("a@example.com")).unwrap();
+        let b = store.insert_account(&sample_config("b@example.com")).unwrap();
+        let inbox_a = store.upsert_folder(a, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let inbox_b = store.upsert_folder(b, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+
+        // Account A creates thread 1 (row id = 1), then deletes it (thread_ids still remembers thread=1).
+        store.upsert_messages(inbox_a, &[hdr(1, "Invoice", "<m1@a>", &[])]).unwrap();
+        let m1 = store.list_messages(inbox_a, 10, 0).unwrap()[0].id;
+        let t1 = store.thread_of(m1).unwrap();
+        store.delete_uids(inbox_a, &[1]).unwrap();
+
+        // Account B inserts a brand-new message that reuses SQLite rowid 1: it must NOT get thread t1.
+        store.upsert_messages(inbox_b, &[hdr(1, "Holiday", "<m1@b>", &[])]).unwrap();
+        let mb = store.list_messages(inbox_b, 10, 0).unwrap()[0].id;
+        let tb = store.thread_of(mb).unwrap();
+        assert_ne!(tb, t1, "new message must allocate above MAX(thread_ids.thread)");
+
+        // Even if Account A now receives a reply referencing <m1@a> and merging threads, Account B stays untouched.
+        store.upsert_messages(inbox_a, &[hdr(2, "Re: Invoice", "<m2@a>", &["<m1@a>"])]).unwrap();
+        let ma2 = store.list_messages(inbox_a, 10, 0).unwrap()[0].id;
+        assert_eq!(store.thread_of(ma2).unwrap(), t1);
+        assert_eq!(store.thread_of(mb).unwrap(), tb, "Account B's thread must not be touched by Account A");
     }
 }

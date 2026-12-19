@@ -6044,6 +6044,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "url",
+ "zeroize",
 ]
 
 [[package]]

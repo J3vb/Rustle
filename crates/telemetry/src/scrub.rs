@@ -167,8 +167,8 @@ impl Scrubber {
             rest = tail;
         }
         out.push_str(rest);
-        let out = blank_after_word_ci(&out, "bearer ", &mut self.blanked.secrets);
-        let out = blank_after_word_ci(&out, "basic ", &mut self.blanked.secrets);
+        let out = blank_after_word_ci(&out, "bearer", &mut self.blanked.secrets);
+        let out = blank_after_word_ci(&out, "basic", &mut self.blanked.secrets);
         blank_query_secrets(&out, &mut self.blanked.secrets)
     }
 
@@ -318,8 +318,8 @@ impl Scrubber {
                 } else if let Some(rest) = run.strip_prefix(':')
                     && !rest.starts_with(':')
                 {
-                    // `host:81.82.83.84` starts with `:` right after a word char.
-                    self.replace_ipv4_run(rest).map(|s| format!(":{s}"))
+                    // `host:81.82.83.84` or `peer:2a02:1810::5` starts with `:` right after a word char.
+                    self.replace_ip_run(rest).map(|s| format!(":{s}"))
                 } else {
                     None
                 }
@@ -346,17 +346,6 @@ impl Scrubber {
         Some(format!("[ip {n}]{}", &run[ip.len()..]))
     }
 
-    fn replace_ipv4_run(&mut self, run: &str) -> Option<String> {
-        let ip = ip_in(run.trim_end_matches(['.', ':']))?;
-        if !ip.contains('.') || ip.starts_with("127.") {
-            return None;
-        }
-        let next = self.ips.len() + 1;
-        let n = *self.ips.entry(ip.to_string()).or_insert(next);
-        self.blanked.ip_addresses += 1;
-        Some(format!("[ip {n}]{}", &run[ip.len()..]))
-    }
-
     fn servers(&mut self, text: &str) -> String {
         replace_runs(text, host_char, |run| {
             let host = run.trim_end_matches(['.', '-']);
@@ -370,7 +359,7 @@ impl Scrubber {
 
     /// The name a server is shown with: its own for a big provider, else a number.
     fn server(&mut self, host: &str) -> String {
-        let lower = host.to_ascii_lowercase();
+        let lower = host.to_lowercase();
         if lower.starts_with("[server ") || is_provider(&lower) {
             return host.to_string();
         }
@@ -381,7 +370,7 @@ impl Scrubber {
     }
 }
 
-/// Match `\\+Users\\+` (case-insensitive) or `/+Users/+` or `/+home/+` starting at `at`.
+/// Match `\\+Users\\+` (case-insensitive, allowing mixed `\`/`/`), or `/+home/+` starting at `at`.
 fn match_user_dir_prefix(text: &str, at: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let sep = *bytes.get(at)?;
@@ -389,19 +378,19 @@ fn match_user_dir_prefix(text: &str, at: usize) -> Option<usize> {
         return None;
     }
     let mut i = at;
-    while bytes.get(i) == Some(&sep) {
+    while matches!(bytes.get(i), Some(b'\\' | b'/')) {
         i += 1;
     }
-    let word = if text[i..].get(..5).is_some_and(|w| w.eq_ignore_ascii_case("users")) {
-        5
+    let (word, any_sep) = if text[i..].get(..5).is_some_and(|w| w.eq_ignore_ascii_case("users")) {
+        (5, true)
     } else if sep == b'/' && text[i..].get(..4).is_some_and(|w| w.eq_ignore_ascii_case("home")) {
-        4
+        (4, false)
     } else {
         return None;
     };
     i += word;
     let sep_start = i;
-    while bytes.get(i) == Some(&sep) {
+    while bytes.get(i).is_some_and(|b| if any_sep { matches!(b, b'\\' | b'/') } else { *b == sep }) {
         i += 1;
     }
     (i > sep_start).then_some(i)
@@ -426,7 +415,7 @@ fn local_char(c: char) -> bool {
 }
 
 fn host_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '.' | '-')
+    c.is_alphanumeric() || matches!(c, '.' | '-')
 }
 
 fn is_provider(host: &str) -> bool {
@@ -439,8 +428,8 @@ fn looks_like_server(host: &str) -> bool {
     let Some(last) = labels.last() else { return false };
     labels.len() >= 2
         && labels.iter().all(|l| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-'))
-        && (2..=24).contains(&last.len())
-        && last.chars().all(|c| c.is_ascii_alphabetic())
+        && (2..=24).contains(&last.chars().count())
+        && last.chars().all(char::is_alphabetic)
         && !FILE_ENDINGS.contains(&last.to_ascii_lowercase().as_str())
 }
 
@@ -456,9 +445,9 @@ fn split_value(rest: &str) -> (&str, &str) {
     for quote in ["\\\"", "\""] {
         if let Some(inner) = rest.strip_prefix(quote) {
             let mut end = None;
-            let mut escaped = false;
-            for (i, c) in inner.char_indices() {
-                if quote == "\"" {
+            if quote == "\"" {
+                let mut escaped = false;
+                for (i, c) in inner.char_indices() {
                     if escaped {
                         escaped = false;
                     } else if c == '\\' {
@@ -467,9 +456,24 @@ fn split_value(rest: &str) -> (&str, &str) {
                         end = Some(i);
                         break;
                     }
-                } else if inner[i..].starts_with("\\\"") {
-                    end = Some(i);
-                    break;
+                }
+            } else {
+                // Inside a Rust-debug-escaped JSON string (`\"...\"`), an inner escaped quote is `\\\"`
+                // (3 backslashes), whereas the closing quote is `\"` (1 backslash) or `\\\\\"` (5, etc.): bs % 4 == 1.
+                let bytes = inner.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        let mut bs = 0usize;
+                        while i > bs && bytes[i - 1 - bs] == b'\\' {
+                            bs += 1;
+                        }
+                        if bs % 4 == 1 {
+                            end = Some(i - 1);
+                            break;
+                        }
+                    }
+                    i += 1;
                 }
             }
             let end = end.map_or(rest.len(), |e| quote.len() + e + quote.len());
@@ -494,8 +498,8 @@ fn with_scheme_word<'a>(rest: &'a str, value: &'a str, tail: &'a str) -> (&'a st
     if !(value.eq_ignore_ascii_case("bearer") || value.eq_ignore_ascii_case("basic")) {
         return (value, tail);
     }
-    let gap = tail.len() - tail.trim_start_matches(' ').len();
-    let word = tail[gap..].find([' ', ',', '}', ')', ']', '\n', '"', '\\']).unwrap_or(tail.len() - gap);
+    let gap = tail.len() - tail.trim_start_matches([' ', '\t']).len();
+    let word = tail[gap..].find([' ', '\t', ',', '}', ')', ']', '\n', '"', '\\']).unwrap_or(tail.len() - gap);
     rest.split_at(value.len() + gap + word)
 }
 
@@ -509,18 +513,24 @@ fn quotes_of(value: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// `Bearer abc.def` or `bearer abc.def` becomes `Bearer [removed]`.
+/// `Bearer abc.def` or `bearer\tabc.def` becomes `Bearer [removed]` (preserving leading spaces/tabs).
 fn blank_after_word_ci(text: &str, word_lower: &str, count: &mut usize) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     let wlen = word_lower.len();
     while i < text.len() {
         let prev_is_word = text[..i].chars().next_back().is_some_and(word_char);
-        if !prev_is_word && text.get(i..i + wlen).is_some_and(|s| s.eq_ignore_ascii_case(word_lower)) {
+        if !prev_is_word
+            && text.get(i..i + wlen).is_some_and(|s| s.eq_ignore_ascii_case(word_lower))
+            && text[i + wlen..].starts_with([' ', '\t'])
+        {
             out.push_str(&text[i..i + wlen]);
             i += wlen;
+            let ws_len = text[i..].len() - text[i..].trim_start_matches([' ', '\t']).len();
+            out.push_str(&text[i..i + ws_len]);
+            i += ws_len;
             let rest = &text[i..];
-            let end = rest.find([' ', '"', '\\', ',', '\n']).unwrap_or(rest.len());
+            let end = rest.find([' ', '\t', '"', '\\', ',', '\n', '\r']).unwrap_or(rest.len());
             if end > 0 && !rest.starts_with("[removed]") {
                 out.push_str("[removed]");
                 *count += 1;
@@ -760,5 +770,27 @@ mod tests {
         );
         assert_eq!(s.scrub("user=jan.peeters%40firma.be"), "user=[address 1]%40[server 2]");
         assert_eq!(s.scrub("host:81.82.83.84:993"), "host:[ip 1]:993");
+    }
+
+    #[test]
+    fn idn_domains_json_escaped_quotes_multi_space_auth_mixed_slashes_and_ipv6_are_scrubbed() {
+        let mut s = Scrubber::new().with_names(["Jeroen".to_string()]);
+        let idn = s.scrub("contact hans@münchen.de on münchen.de");
+        assert!(!idn.contains("hans") && !idn.contains("münchen"), "{idn}");
+
+        // JSON-escaped value containing \\\" must scrub the entire secret, not stop at the inner quote.
+        let json_esc = s.scrub(r#"{"msg":"\"subject\":\"Secret \\\"Project\\\" X\" done"}"#);
+        assert!(!json_esc.contains("Project") && !json_esc.contains("Secret"), "{json_esc}");
+
+        // Multi-space Bearer / Basic tokens.
+        assert_eq!(s.scrub("header Bearer   tok123 ok"), "header Bearer   [removed] ok");
+        assert_eq!(s.scrub("header Basic\tdXNlcjpwYXNz ok"), "header Basic\t[removed] ok");
+
+        // Mixed-slash Windows profile path.
+        assert_eq!(s.scrub(r"C:/Users\Jeroen/AppData/Local/Rustle"), r"C:/Users\[user]/AppData/Local/Rustle");
+
+        // Colon-prefixed public IPv6.
+        let v6 = s.scrub("peer ::ffff:81.82.83.84 and ::2a02:1810:1 ok");
+        assert!(!v6.contains("81.82.83.84") && !v6.contains("2a02"), "{v6}");
     }
 }

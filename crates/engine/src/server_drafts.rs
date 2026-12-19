@@ -92,7 +92,7 @@ impl SessionPool {
                 .run(account, |s| {
                     let (path, raw, key) = (path.clone(), raw.clone(), key.clone());
                     Box::pin(async move {
-                        s.open_write(&path).await?;
+                        s.select(&path).await?;
                         let old = s.search_uids(&key).await?;
                         s.append(&path, &raw, &["\\Draft", "\\Seen"]).await?;
                         if !old.is_empty() {
@@ -123,7 +123,7 @@ impl SessionPool {
                 .run(account, |s| {
                     let (path, key) = (path.clone(), key.clone());
                     Box::pin(async move {
-                        s.open_write(&path).await?;
+                        s.select(&path).await?;
                         let old = s.search_uids(&key).await?;
                         if !old.is_empty() {
                             remove(&mut *s, &old).await?;

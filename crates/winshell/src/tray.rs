@@ -116,7 +116,7 @@ mod windows_impl {
         HPOWERNOTIFY, RegisterSuspendResumeNotification, UnregisterSuspendResumeNotification,
     };
     use windows::Win32::UI::Shell::{
-        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT,
+        NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT,
         NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -229,7 +229,7 @@ mod windows_impl {
         pub fn set_tooltip(&self, text: &str) {
             TIP.with(|t| *t.borrow_mut() = text.to_string());
             let mut data = data(self.hwnd);
-            data.uFlags = NIF_TIP;
+            data.uFlags = NIF_TIP | NIF_SHOWTIP;
             // SAFETY: `data` is a filled-in NOTIFYICONDATAW for our own window, alive during the call.
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
@@ -283,17 +283,22 @@ mod windows_impl {
     }
 
     fn add(hwnd: HWND) -> bool {
-        let mut data = data(hwnd);
-        data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-        data.hIcon = app_icon();
-        // SAFETY: `data` is a filled-in NOTIFYICONDATAW for our own window, alive during the calls.
+        let mut nid = data(hwnd);
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+        nid.hIcon = app_icon();
+        // SAFETY: `nid` is a filled-in NOTIFYICONDATAW for our own window, alive during the calls.
         unsafe {
-            if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+            if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
                 return false;
             }
-            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            let v4 = Shell_NotifyIconW(NIM_SETVERSION, &data).as_bool();
+            nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            let v4 = Shell_NotifyIconW(NIM_SETVERSION, &nid).as_bool();
             V4_ACTIVE.set(v4);
+            if v4 {
+                let mut tip = data(hwnd);
+                tip.uFlags = NIF_TIP | NIF_SHOWTIP;
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &tip);
+            }
         }
         true
     }

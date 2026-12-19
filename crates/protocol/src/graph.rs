@@ -140,7 +140,7 @@ impl GraphClient {
             Some(crate::contacts::RemoteContact {
                 source: c.get("id")?.as_str()?.to_string(),
                 etag: c.get("changeKey").and_then(Value::as_str).unwrap_or("").to_string(),
-                name: c.get("displayName").and_then(Value::as_str).unwrap_or("").to_string(),
+                name: crate::headers::one_line(c.get("displayName").and_then(Value::as_str).unwrap_or("")),
                 emails,
             })
         })

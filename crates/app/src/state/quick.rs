@@ -37,6 +37,25 @@ impl MailState {
         self.reload_messages();
     }
 
+    /// The folders currently shown by the folder list (all inboxes, or the single open folder).
+    pub fn active_folder_ids(&self) -> Vec<FolderId> {
+        if self.all_inboxes { self.inbox_ids() } else { self.selected_folder.into_iter().collect() }
+    }
+
+    /// Apply a quick filter whose matching rows were already queried off the UI thread.
+    pub fn show_quick_filtered(&mut self, filter: QuickFilter, mut found: Vec<MessageSummary>) {
+        if filter == self.quick {
+            return;
+        }
+        self.quick = filter;
+        self.limit = MESSAGE_PAGE;
+        self.opened.clear();
+        self.clear_marks();
+        let folders = self.active_folder_ids();
+        self.keep_open_mail(&folders, self.limit.saturating_add(1), &mut found);
+        self.show_messages(found);
+    }
+
     /// Sort on a column. The same column again turns the direction around; a new
     /// column starts with what matters first (see `SortBy::starts_ascending`).
     pub fn sort_by(&mut self, by: SortBy) {
@@ -92,9 +111,12 @@ impl MailState {
                 SortBy::Read => a.flags.seen.cmp(&b.flags.seen),
             };
             let first = if order.ascending { first } else { first.reverse() };
-            // Ties: the store's order. Search results by date and row, a list by date, uid and row.
+            // Ties: the store's order. Search results by date and row; Date ASC aligns with
+            // SQLite's index scan (date ASC, uid ASC, id ASC); other columns tie-break newest first.
             let tie = if self.search.is_some() {
                 (b.date, 0, b.id.0).cmp(&(a.date, 0, a.id.0))
+            } else if order.by == SortBy::Date && order.ascending {
+                (a.date, a.uid, a.id.0).cmp(&(b.date, b.uid, b.id.0))
             } else {
                 (b.date, b.uid, b.id.0).cmp(&(a.date, a.uid, a.id.0))
             };
