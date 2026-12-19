@@ -1,7 +1,7 @@
 //! Spell check with Windows' own spell checker (`ISpellChecker`), the one Word and Edge
 //! use, with the user's own dictionary. Only text goes in; nothing leaves the PC.
-//! The checker lives on a thread of its own (see `worker`): the window's thread only
-//! waits for answers.
+//! The checker lives on a thread of its own (see `worker`). The calls below may wait
+//! for Windows, so the app makes them on its background executor.
 
 use std::ops::Range;
 
@@ -46,12 +46,13 @@ impl Checker {
     }
 
     /// The misspelled words of `text`, as byte ranges, in order. `None` when the checker
-    /// did not answer in time: not checked, which is not the same as no mistakes.
+    /// fails or times out. Only a complete check can report no mistakes.
     pub fn check(&self, text: &str) -> Option<Vec<Range<usize>>> {
         #[cfg(windows)]
         {
             let owned = text.to_string();
             let units = self.inner.ask(move |checker| windows_impl::check(checker, &owned))?;
+            let units = units.map_err(|e| tracing::warn!(error = %e, "Windows spell check failed")).ok()?;
             Some(utf16_ranges_to_bytes(text, &units))
         }
         #[cfg(not(windows))]
@@ -153,6 +154,16 @@ pub fn utf16_to_bytes(text: &str, start: u32, len: u32) -> Option<Range<usize>> 
     (from < to).then_some(from..to)
 }
 
+/// An ordinary end of enumeration is distinct from a failed Next or property read.
+#[cfg(any(windows, test))]
+fn collect_errors<E>(mut next: impl FnMut() -> Result<Option<(u32, u32)>, E>) -> Result<Vec<(u32, u32)>, E> {
+    let mut out = Vec::new();
+    while let Some(range) = next()? {
+        out.push(range);
+    }
+    Ok(out)
+}
+
 #[cfg(windows)]
 #[expect(unsafe_code, reason = "spell checker calls into Windows; each block says why it is safe")]
 mod windows_impl {
@@ -234,25 +245,20 @@ mod windows_impl {
         }
     }
 
-    pub fn check(checker: &ISpellChecker, text: &str) -> Vec<(u32, u32)> {
+    pub fn check(checker: &ISpellChecker, text: &str) -> windows::core::Result<Vec<(u32, u32)>> {
         // Replace embedded NULs 1:1 with spaces so UTF-16 offsets stay aligned with `text`.
         let clean = if text.contains('\0') { std::borrow::Cow::Owned(text.replace('\0', " ")) } else { text.into() };
         // SAFETY: the text is a valid wide string for the call; COM keeps what it needs.
-        let Ok(errors) = (unsafe { checker.Check(&HSTRING::from(clean.as_ref())) }) else { return Vec::new() };
-        let mut out = Vec::new();
-        loop {
+        let errors = unsafe { checker.Check(&HSTRING::from(clean.as_ref())) }?;
+        super::collect_errors(|| {
             let mut error: Option<ISpellingError> = None;
             // SAFETY: `error` lives on the stack and Windows fills it or leaves it None.
-            if unsafe { errors.Next(&mut error) }.is_err() {
-                break;
-            }
-            let Some(error) = error else { break };
+            unsafe { errors.Next(&mut error) }.ok()?;
+            let Some(error) = error else { return Ok(None) };
             // SAFETY: plain getters on an error object Windows just gave us.
-            if let (Ok(start), Ok(len)) = unsafe { (error.StartIndex(), error.Length()) } {
-                out.push((start, len));
-            }
-        }
-        out
+            let range = unsafe { (error.StartIndex()?, error.Length()?) };
+            Ok(Some(range))
+        })
     }
 
     pub fn suggest(checker: &ISpellChecker, word: &str) -> Vec<String> {
@@ -276,7 +282,7 @@ mod windows_impl {
         let Some(factory) = factory() else { return Vec::new() };
         // SAFETY: a plain call on a live factory; the list it gives is read by `strings`.
         match unsafe { factory.SupportedLanguages() } {
-            Ok(list) => strings(list, 64),
+            Ok(list) => strings(list, usize::MAX),
             Err(_) => Vec::new(),
         }
     }
@@ -285,6 +291,13 @@ mod windows_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_enumeration_is_never_a_clean_or_partial_check() {
+        let mut results = [Ok(Some((3, 5))), Err("Windows failed")].into_iter();
+        assert_eq!(collect_errors(|| results.next().unwrap()), Err("Windows failed"));
+        assert_eq!(collect_errors(|| Ok::<_, ()>(None)), Ok(Vec::new()));
+    }
 
     #[test]
     fn windows_places_become_byte_ranges() {

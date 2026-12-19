@@ -142,6 +142,16 @@ impl SettingsView {
         if !settings.font.is_empty() && !fonts.contains(&settings.font) {
             fonts.push(settings.font.clone());
         }
+        if rustle_winshell::spell::AVAILABLE {
+            cx.spawn(async move |this, cx| {
+                let languages = cx.background_spawn(async { crate::spellcheck::languages() }).await;
+                let _ = this.update(cx, |view, cx| {
+                    view.spell_languages = languages;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         let search = cx.new(|cx| TextInput::new("Search settings", 0, cx));
         let _search_sub = cx.subscribe(&search, |this: &mut Self, _, _: &Changed, cx| {
             // A new search starts at the top of what it found.
@@ -154,7 +164,7 @@ impl SettingsView {
             picture_senders,
             lock: None,
             tray: false,
-            spell_languages: crate::spellcheck::languages(),
+            spell_languages: Vec::new(),
             autostart: None,
             autostart_switch: crate::autostart::switch,
             autostart_problem: None,

@@ -16,7 +16,7 @@ pub const APP_NAME: &str = "Rustle";
 const MAX_LINES: usize = 3;
 const MAX_SUBJECT: usize = 70;
 
-/// One notice per account: a newer one replaces the one still on screen.
+/// The account portion of the tag. Delivery adds the serial for body clicks.
 pub fn tag(account: AccountId) -> String {
     format!("new-mail-{}", account.0)
 }
@@ -91,10 +91,10 @@ pub const ACTION_DELETE: &str = "mail-delete";
 /// "Mark as read" on every new-mail notice; "Delete" only for one mail whose sender and
 /// subject are on the notice, so nothing is deleted that the user did not see.
 ///
-/// A newer notice of the same account replaces an older one under the same tag, so each
-/// button carries the notice's own `serial` (`mail-read:7`): a press on a notice that was
-/// already replaced is recognised and ignored, and never acts on the newer mail.
+/// Windows returns only the tag for a body click. Give it the same serial as the buttons
+/// so a delayed click on an old notice cannot open the next message.
 pub fn with_buttons(mut notice: SystemNotification, serial: u64, can_delete: bool) -> SystemNotification {
+    notice.tag = format!("{}:{serial}", notice.tag).into();
     let button = |action: &str, label: &str| SystemNotificationAction {
         id: format!("{action}:{serial}").into(),
         label: label.to_string().into(),

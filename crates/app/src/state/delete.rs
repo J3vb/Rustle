@@ -188,11 +188,16 @@ impl MailState {
             .collect()
     }
 
+    /// Only offer a notice action when a move to a selectable Trash is possible.
+    pub fn can_delete_from_notice(&self, folder: FolderId) -> bool {
+        self.folder(folder).is_some() && !self.deletes_for_good(folder)
+    }
+
     /// Move one message to Trash without opening it (a button on a new-mail notice).
     /// Mail in Trash, or in an account without a Trash, is left alone: that would delete it for good.
     pub fn delete_one(&mut self, id: MessageId) -> Vec<Command> {
         let Ok(Some(m)) = self.store.message_summary(id) else { return Vec::new() };
-        if self.folder(m.folder_id).is_none() || self.deletes_for_good(m.folder_id) {
+        if !self.can_delete_from_notice(m.folder_id) {
             return Vec::new();
         }
         self.take_out(&[id]);

@@ -55,12 +55,20 @@ fn a_press_on_a_replaced_notice_does_nothing(cx: &mut TestAppContext) {
     rec.events.try_send(Event::NewMail { account, mail: vec![second.clone()] }).unwrap();
     cx.run_until_parked();
     let new = cx.shown_system_notifications()[1].clone();
-    assert_eq!(old.tag, new.tag, "the same account: the new notice replaces the old one");
+    assert_ne!(old.tag, new.tag, "body clicks must distinguish successive notices");
+    assert_eq!(cx.delivered_system_notifications().len(), 1);
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_from_notice(&old.tag, None, window, cx)));
+    view.read_with(cx, |v, _| {
+        assert_ne!(v.state.selected().map(|m| m.id), Some(second.message));
+        assert!(v.noticed.contains_key(new.tag.as_ref()));
+    });
 
     let old_delete = old.actions.iter().find(|a| a.id.starts_with(ACTION_DELETE)).unwrap().id.to_string();
     press(&view, old.tag.as_ref(), &old_delete, cx);
     assert!(rec.take().is_empty(), "nothing is deleted");
     view.read_with(cx, |v, _| assert!(v.notice_mail.contains_key(new.tag.as_ref()), "the new notice still works"));
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_from_notice(&new.tag, None, window, cx)));
+    view.read_with(cx, |v, _| assert_eq!(v.state.selected().map(|m| m.id), Some(second.message)));
 }
 
 #[gpui::test]
@@ -82,10 +90,25 @@ fn delete_on_the_notice_moves_that_one_mail_to_trash(cx: &mut TestAppContext) {
     view.read_with(cx, |v, _| assert!(v.state.messages.iter().all(|m| m.id != mail.message)));
 }
 
+#[gpui::test]
+fn a_single_visible_message_without_trash_has_no_delete(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    cx.update(crate::notify::identify);
+    let (_view, rec, cx) = open_with(cx, store.clone());
+    let mail = deliver_new(&store, 31, "Bart", "Quote");
+    rec.events.try_send(Event::NewMail { account, mail: vec![mail] }).unwrap();
+    cx.run_until_parked();
+    let shown = cx.shown_system_notifications();
+    assert_eq!(shown[0].title.as_ref(), "Bart");
+    assert_eq!(shown[0].actions.len(), 1);
+    assert!(shown[0].actions[0].id.starts_with(ACTION_READ));
+}
+
 /// With hidden details the user can't see which mail it is, so there is no Delete.
 #[gpui::test]
 fn a_notice_without_details_has_no_delete(cx: &mut TestAppContext) {
-    let store = store_with_mail();
+    let store = store_with_mail_and_trash();
     let account = store.list_accounts().unwrap()[0].id;
     cx.update(crate::notify::identify);
     let (view, rec, cx) = open_with(cx, store.clone());

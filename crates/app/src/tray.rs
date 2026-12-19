@@ -12,11 +12,12 @@ use crate::view::MailView;
 thread_local! {
     static TRAY: RefCell<Option<Rc<Tray>>> = const { RefCell::new(None) };
     static TOLD: Cell<bool> = const { Cell::new(false) };
+    static HIDDEN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Is there a tray icon to come back from?
 pub fn active() -> bool {
-    TRAY.with(|t| t.borrow().is_some())
+    TRAY.with_borrow(|tray| tray.as_ref().is_some_and(|icon| icon.is_registered()))
 }
 
 /// Put Rustle's icon in the tray, with the unread count as its tooltip. `show` brings the
@@ -31,6 +32,8 @@ pub fn start(view: &Entity<MailView>, show: fn(&mut App), cx: &mut App) {
             tracing::debug!(?event, "tray icon used");
             cx.update(|cx| match event {
                 TrayEvent::Show => show(cx),
+                TrayEvent::Lost if HIDDEN.get() => show(cx),
+                TrayEvent::Lost => {}
                 TrayEvent::Quit => crate::view::quit_from_anywhere(cx),
             });
         }
@@ -54,6 +57,7 @@ pub fn start(view: &Entity<MailView>, show: fn(&mut App), cx: &mut App) {
 /// Take the icon out of the tray, at the end, while Windows still answers. Left to the
 /// very end of the program, this can hang it.
 pub fn remove() {
+    HIDDEN.set(false);
     if TRAY.with(|t| t.borrow_mut().take()).is_some() {
         tracing::debug!("tray icon removed");
     }
@@ -66,6 +70,7 @@ pub fn hide(window: &Window, tell: bool, cx: &mut App) -> bool {
     if !active() || !hide_window(raw) {
         return false;
     }
+    HIDDEN.set(true);
     tracing::info!("main window hidden to the tray");
     crate::view::stop_reading();
     if tell && !TOLD.replace(true) {
@@ -82,6 +87,7 @@ pub fn hide(window: &Window, tell: bool, cx: &mut App) -> bool {
 
 /// Show the window again when it was hidden to the tray, and bring it to the front.
 pub fn bring_back(window: &mut Window) {
+    HIDDEN.set(false);
     let raw = HasWindowHandle::window_handle(&*window).ok().map(|h| h.as_raw());
     if raw.is_some_and(show_window) {
         // Back from the tray: the show is posted (see `show_window`), so activate once

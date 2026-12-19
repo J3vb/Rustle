@@ -97,4 +97,37 @@ fn a_notice_for_mail_that_is_gone_again_still_brings_the_inbox(cx: &mut TestAppC
     });
 }
 
-// ---- Settings ----
+#[gpui::test]
+fn notice_click_reveals_the_message_and_replacing_its_pane_stops_speech(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    cx.update(crate::notify::identify);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    for uid in 31..=33 {
+        let mail = deliver_new(&store, uid, "Bart", "Quote");
+        let id = mail.message;
+        store.save_body(id, b"Subject: Quote\r\n\r\nHello").unwrap();
+        rec.events.try_send(Event::NewMail { account, mail: vec![mail] }).unwrap();
+        cx.run_until_parked();
+        let tag = cx.shown_system_notifications().last().unwrap().tag.clone();
+        let cover = |v: &mut MailView| {
+            v.show_drafts = uid == 31;
+            v.show_outbox = uid == 32;
+            v.show_snoozed = uid == 33;
+        };
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                cover(v);
+                v.open_from_notice(&tag, None, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("body").is_some());
+        view.update(cx, |v, _| {
+            assert_eq!(v.state.selected().map(|m| m.id), Some(id));
+            assert!(v.voice_can_read(id));
+            cover(v);
+            assert!(!v.voice_can_read(id));
+        });
+    }
+}

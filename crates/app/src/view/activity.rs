@@ -46,7 +46,14 @@ impl MailView {
         };
         let Some(notice) = notice else { return };
         let serial = self.next_notice_serial();
-        let notice = crate::notify::with_buttons(notice, serial, !hidden && mail.len() == 1);
+        let can_delete = !hidden && matches!(mail.as_slice(), [one] if self.state.can_delete_from_notice(one.folder));
+        let prefix = format!("{}:", notice.tag);
+        if let Some(old) = self.notice_mail.keys().find(|tag| tag.starts_with(&prefix)).cloned() {
+            self.notice_mail.remove(&old);
+            self.noticed.remove(&old);
+            cx.dismiss_system_notification(&old).detach();
+        }
+        let notice = crate::notify::with_buttons(notice, serial, can_delete);
         if let Some(newest) = mail.last() {
             self.noticed.insert(notice.tag.to_string(), newest.clone());
         }
@@ -72,7 +79,10 @@ impl MailView {
         self.notice_mail.remove(tag);
         let Some(mail) = self.noticed.remove(tag) else { return };
         self.show_screen(Screen::Mail, cx);
-        self.move_menu = false;
+        self.show_drafts = false;
+        self.show_outbox = false;
+        self.show_snoozed = false;
+        self.confirm_draft_delete = None;
         if !self.search.read(cx).text().is_empty() {
             self.search.update(cx, |input, cx| input.set_text("", cx));
         }

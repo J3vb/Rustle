@@ -9,6 +9,8 @@ use raw_window_handle::RawWindowHandle;
 pub enum TrayEvent {
     Show,
     Quit,
+    /// Explorer restarted and no longer has the icon.
+    Lost,
 }
 
 /// The tray icon. It goes away when this is dropped.
@@ -32,12 +34,36 @@ impl Tray {
         }
     }
 
+    /// A live message window alone does not mean Explorer accepted the icon.
+    pub fn is_registered(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.is_registered()
+        }
+        #[cfg(not(windows))]
+        false
+    }
+
     /// The text shown when the mouse rests on the icon.
     pub fn set_tooltip(&self, text: &str) {
         #[cfg(windows)]
         self.inner.set_tooltip(text);
         #[cfg(not(windows))]
         let _ = text;
+    }
+}
+
+/// Explorer discarded its icons. If it refuses the replacement, rescue any hidden
+/// window and disable close-to-tray immediately, before the next GPUI event.
+#[cfg(any(windows, test))]
+fn restore_icon(registered: &std::cell::Cell<bool>, add: impl FnOnce() -> bool, send: impl FnOnce(TrayEvent)) {
+    registered.set(false);
+    if add() {
+        registered.set(true);
+        tracing::info!("taskbar restarted: tray icon added again");
+    } else {
+        tracing::warn!("taskbar restarted without the tray icon");
+        send(TrayEvent::Lost);
     }
 }
 
@@ -147,6 +173,7 @@ mod windows_impl {
         static EVENTS: RefCell<Option<(u64, async_channel::Sender<TrayEvent>)>> = const { RefCell::new(None) };
         static NEXT_ID: Cell<u64> = const { Cell::new(1) };
         static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+        static REGISTERED: Cell<bool> = const { Cell::new(false) };
         static TIP: RefCell<String> = const { RefCell::new(String::new()) };
         /// True when `NIM_SETVERSION(NOTIFYICON_VERSION_4)` succeeded (uses `NIN_SELECT` and `WM_CONTEXTMENU`).
         static V4_ACTIVE: Cell<bool> = const { Cell::new(false) };
@@ -221,9 +248,14 @@ mod windows_impl {
                     drop(icon);
                     return None;
                 }
+                REGISTERED.set(true);
                 tracing::info!("tray icon shown");
                 Some((icon, rx))
             }
+        }
+
+        pub fn is_registered(&self) -> bool {
+            REGISTERED.get() && EVENTS.with_borrow(|slot| slot.as_ref().is_some_and(|(id, _)| *id == self.id))
         }
 
         pub fn set_tooltip(&self, text: &str) {
@@ -251,6 +283,7 @@ mod windows_impl {
             EVENTS.with(|e| {
                 let mut slot = e.borrow_mut();
                 if slot.as_ref().is_some_and(|(id, _)| *id == self.id) {
+                    REGISTERED.set(false);
                     *slot = None;
                 }
             });
@@ -376,9 +409,7 @@ mod windows_impl {
             return Some(LRESULT(1));
         }
         if msg != 0 && msg == TASKBAR_CREATED.get() {
-            // Explorer started again: the icon must be added again.
-            tracing::info!("taskbar restarted: tray icon added again");
-            add(hwnd);
+            REGISTERED.with(|registered| super::restore_icon(registered, || add(hwnd), send));
             return Some(LRESULT(0));
         }
         None
@@ -430,6 +461,18 @@ mod windows_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_re_registration_disables_hiding_and_recovers_the_window() {
+        let registered = std::cell::Cell::new(true);
+        let mut events = Vec::new();
+        restore_icon(&registered, || false, |event| events.push(event));
+        assert!(!registered.get());
+        assert_eq!(events, [TrayEvent::Lost]);
+        restore_icon(&registered, || true, |event| events.push(event));
+        assert!(registered.get());
+        assert_eq!(events, [TrayEvent::Lost]);
+    }
 
     #[test]
     fn the_tooltip_counts_unread_mail() {

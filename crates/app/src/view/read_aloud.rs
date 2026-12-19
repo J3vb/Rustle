@@ -189,10 +189,22 @@ impl MailView {
         }
     }
 
+    /// Only the message pane has the voice controls. A context menu can itself
+    /// contain Stop, so opening it must leave the current reading alone.
+    pub(super) fn voice_can_read(&self, id: MessageId) -> bool {
+        (self.reader || self.screen == Screen::Mail)
+            && self.compose.is_none()
+            && !self.show_drafts
+            && !self.show_outbox
+            && !self.show_snoozed
+            && self.state.selection_len() == 1
+            && self.state.selected().is_some_and(|mail| mail.id == id)
+    }
+
     /// Called on every draw: stop when the mail that is read is no longer on screen.
     /// `shown` is the mail in the reading pane (also while it loads again).
     pub(super) fn sync_reading(&self, shown: Option<MessageId>, cx: &Context<Self>) {
-        let shown = shown.filter(|_| self.reader || self.screen == Screen::Mail);
+        let shown = shown.filter(|id| self.voice_can_read(*id));
         if READING.with_borrow_mut(|r| r.keep_in_step(cx.entity_id(), shown)) {
             tracing::info!("reading aloud stopped: the mail is no longer on screen");
         }
@@ -204,6 +216,9 @@ impl MailView {
         if READING.with_borrow(|r| r.reads(id)) {
             stop_reading();
             cx.notify();
+            return;
+        }
+        if !self.voice_can_read(id) {
             return;
         }
         let Some(m) = self.state.selected() else { return };
