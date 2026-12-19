@@ -77,7 +77,9 @@ impl GraphClient {
         if status == StatusCode::UNAUTHORIZED {
             return Err(ProtocolError::Auth(format!("Microsoft Graph said {}", status.as_u16())));
         }
-        if !status.is_success() {
+        // List requests never ask for a byte range. Even a parseable 206
+        // response must not be used to decide which cached rows to remove.
+        if status != StatusCode::OK {
             return Err(ProtocolError::HttpStatus(status.as_u16()));
         }
         let text = crate::answer::text_up_to(resp, crate::answer::MAX_ANSWER).await?;
@@ -93,6 +95,7 @@ impl GraphClient {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut next = Some(first);
+        let mut expected = None;
         for _ in 0..MAX_PAGES {
             let Some(url) = next.take() else { break };
             // A list that is not read to its end must not count as the whole list: the
@@ -102,6 +105,13 @@ impl GraphClient {
                 return Err(ProtocolError::Http("the server's list never ended".into()));
             }
             let page = self.get_json(&url).await?;
+            // A count describes the entire list and may only appear on page one.
+            for count in [page.get("@odata.count"), page.get("total")].into_iter().flatten() {
+                let total = count.as_u64().ok_or_else(incomplete)?;
+                if expected.replace(total).is_some_and(|prior| prior != total) {
+                    return Err(incomplete());
+                }
+            }
             let items = page.get("value").and_then(Value::as_array).ok_or_else(incomplete)?;
             for item in items {
                 if item.get("id").and_then(Value::as_str).is_none_or(|id| id.trim().is_empty()) {
@@ -118,6 +128,10 @@ impl GraphClient {
         if next.is_some() {
             tracing::warn!(max_pages = MAX_PAGES, "graph list longer than the page limit; not using a partial list");
             return Err(ProtocolError::Http("the server's list is too long".into()));
+        }
+        // Count before callers filter entries such as contacts without mail.
+        if expected.is_some_and(|total| total != out.len() as u64) {
+            return Err(incomplete());
         }
         Ok(out)
     }
@@ -352,7 +366,7 @@ pub fn event_json(f: &EventFields, times: bool) -> Value {
     match f.reminder {
         ReminderChoice::Keep => {}
         ReminderChoice::Off => json["isReminderOn"] = Value::Bool(false),
-        ReminderChoice::Before(minutes) => {
+        ReminderChoice::Before(minutes) | ReminderChoice::MoveDay { minutes, .. } => {
             json["isReminderOn"] = Value::Bool(true);
             json["reminderMinutesBeforeStart"] = Value::from(minutes);
         }

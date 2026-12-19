@@ -28,6 +28,46 @@ fn the_invited_alias_is_the_attendee_and_the_sender(cx: &mut TestAppContext) {
     assert!(draft.calendar.as_ref().unwrap().ics.contains("mailto:jo@example.org"));
 }
 
+#[gpui::test]
+fn copies_of_one_invitation_use_their_own_to_address_and_queue_both_replies(cx: &mut TestAppContext) {
+    let store = Store::open_in_memory().unwrap();
+    let account = store.insert_account(&preset(Provider::Telenet, "me@telenet.be", "Me")).unwrap();
+    let inbox = store.upsert_folder(account, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    let alias = Address { name: Some("Jo".into()), email: "jo@example.org".into() };
+    store.set_aliases(account, std::slice::from_ref(&alias)).unwrap();
+    let mut messages = store_headers(2);
+    for (mail, to) in messages.iter_mut().zip(["JO@example.org", "me@telenet.be"]) {
+        mail.from = Some(Address { name: None, email: "ann@example.org".into() });
+        mail.to = vec![Address { name: None, email: to.into() }];
+    }
+    store.upsert_messages(inbox, &messages).unwrap();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    let raw = invite_mail("REQUEST", "ATTENDEE:mailto:me@telenet.be\r\n");
+    view.read_with(cx, |v, _| {
+        for mail in &v.state.messages {
+            store.save_body(mail.id, &raw).unwrap();
+        }
+    });
+    let copies = [("message-0", "invite-accept", None), ("message-1", "invite-decline", Some(&alias))];
+    for (row, button, from) in copies {
+        click(cx, row);
+        assert!(cx.debug_bounds("invite-accept-chosen").is_none());
+        rec.take();
+        click(cx, button);
+        let commands = rec.take();
+        let [Command::WriteInviteAnswer { answer, draft, .. }] = commands.as_slice() else { panic!("no reply") };
+        assert_eq!(draft.from.as_ref(), from);
+        let choice = rustle_storage::InviteAnswer { answer: answer.as_str().into(), sequence: 1, answered_at: 1 };
+        let id = store.queue_invite_answer(account, draft, MEETING, &choice).unwrap().unwrap();
+        rec.events.try_send(Event::SendQueued { account, id }).unwrap();
+        cx.run_until_parked();
+    }
+    assert_eq!(store.outbox_list().unwrap().len(), 2);
+    assert!(cx.debug_bounds("invite-decline-chosen").is_some());
+    click(cx, "message-0");
+    assert!(cx.debug_bounds("invite-accept-chosen").is_some());
+}
+
 /// Review: "Meeting invites: the .ics in a mail is only an attachment."
 #[gpui::test]
 fn an_invitation_in_a_mail_shows_a_card_and_accept_sends_the_answer(cx: &mut TestAppContext) {

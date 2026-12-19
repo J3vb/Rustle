@@ -406,6 +406,24 @@ fn parse_trigger(value: &str, params: &Params) -> Option<Alarm> {
     }
 }
 
+/// Match a relative alarm while retaining its parameters, even if a calendar
+/// server has rewritten the duration in hours instead of minutes.
+pub(crate) fn start_trigger_prefix(line: &str, minutes: u32) -> Option<&str> {
+    let (name, params, value) = split_line(line)?;
+    if name != "TRIGGER" {
+        return None;
+    }
+    let offset = match parse_trigger(value, &params)? {
+        Alarm::FromStart(d) => d,
+        Alarm::CalendarDays { offset, from_end: false } => offset.as_chrono_duration()?,
+        _ => return None,
+    };
+    if offset != -Duration::minutes(i64::from(minutes)) {
+        return None;
+    }
+    line.strip_suffix(value)
+}
+
 /// `;CN=Ann Peeters:mailto:ann@example.org`. `None` without a mail address.
 fn parse_person(value: &str, params: &Params) -> Option<Person> {
     let value = value.trim();

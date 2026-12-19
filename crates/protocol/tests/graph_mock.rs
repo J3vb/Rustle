@@ -31,9 +31,14 @@ async fn serve(routes: Vec<(&'static str, String)>) -> (String, Arc<Mutex<Vec<St
                 .find(|(prefix, _)| path.starts_with(prefix))
                 .map(|(_, b)| b.clone())
                 .unwrap_or_else(|| "{\"value\":[]}".into());
-            // A body like "!403" answers with that status instead.
-            let status = body.strip_prefix('!').map(|code| format!("{code} No")).unwrap_or_else(|| "200 OK".into());
-            let body = if status == "200 OK" { body } else { String::new() };
+            // A body like "!403" sets the status. JSON can follow on the next line.
+            let (status, body) = match body.strip_prefix('!') {
+                Some(reply) => {
+                    let (code, json) = reply.split_once('\n').unwrap_or((reply, ""));
+                    (format!("{code} Test"), json)
+                }
+                None => ("200 OK".into(), body.as_str()),
+            };
             let resp = format!(
                 "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
@@ -177,6 +182,38 @@ async fn an_incomplete_graph_page_must_not_erase_cached_calendars() {
 }
 
 #[tokio::test]
+async fn partial_or_miscounted_graph_lists_never_replace_cached_data() {
+    for reply in [
+        "!206\n{\"value\":[]}",
+        r#"{"value":[],"@odata.count":1}"#,
+        r#"{"value":[],"total":1}"#,
+        r#"{"value":[],"@odata.count":0,"total":1}"#,
+        r#"{"value":[],"@odata.count":null}"#,
+    ] {
+        let (base, _) = serve(vec![("/v1.0/me/", reply.into())]).await;
+        let g = GraphClient::new("tok", &base).unwrap();
+        assert!(g.list_calendars().await.is_err(), "{reply}");
+        assert!(g.list_contacts().await.is_err(), "{reply}");
+        let now = Utc::now();
+        assert!(g.list_events(&format!("{base}/me/calendars/cal1"), now, now).await.is_err(), "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn graph_counts_apply_across_pages_even_if_the_last_page_omits_them() {
+    let first = r#"{"value":[{"id":"a"}],"@odata.count":2,"@odata.nextLink":"{SELF}/next"}"#;
+    for (last, complete) in [
+        (r#"{"value":[{"id":"b"}]}"#, true),
+        (r#"{"value":[]}"#, false),
+        (r#"{"value":[{"id":"b"}],"@odata.count":1}"#, false),
+        (r#"{"value":[{"id":"b"},{"id":"c"}]}"#, false),
+    ] {
+        let (base, _) = serve(vec![("/v1.0/me/calendars", first.into()), ("/v1.0/next", last.into())]).await;
+        assert_eq!(GraphClient::new("tok", &base).unwrap().list_calendars().await.is_ok(), complete, "{last}");
+    }
+}
+
+#[tokio::test]
 async fn an_event_without_a_version_or_valid_times_fails_the_whole_page() {
     let now = Utc::now();
     for row in [
@@ -191,7 +228,7 @@ async fn an_event_without_a_version_or_valid_times_fails_the_whole_page() {
 
 #[tokio::test]
 async fn reads_outlook_contacts_with_an_address() {
-    let page = r#"{"value":[
+    let page = r#"{"@odata.count":2,"value":[
         {"id":"c1","changeKey":"k1","displayName":"Ann Janssens","emailAddresses":[{"name":"Ann","address":"ann@example.net"}]},
         {"id":"c2","changeKey":"k2","displayName":"No mail","emailAddresses":[]}]}"#;
     let (base, seen) = serve(vec![("/v1.0/me/contacts", page.to_string())]).await;

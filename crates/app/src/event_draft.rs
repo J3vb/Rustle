@@ -18,8 +18,8 @@ pub struct FormValues {
     pub notes: String,
     /// Minutes before the start; `None` is no reminder.
     pub reminder: Option<u32>,
-    /// What the event had when the form opened. Saving the same choice
-    /// leaves the event's reminders alone. `None` for a new event.
+    /// What the event had when the form opened. `None` for a new event.
+    /// A day before can require a new elapsed time after moving an event.
     pub reminder_was: Option<Option<u32>>,
     /// Preserve seconds and the original side of a repeated hour for unchanged endpoints.
     pub original_utc: Option<(DateTime<Utc>, DateTime<Utc>)>,
@@ -176,17 +176,33 @@ impl FormValues {
             location: self.location.trim().to_string(),
             description: self.notes.trim_end().to_string(),
             when,
-            reminder: match self.reminder {
-                same if self.reminder_was == Some(same) => ReminderChoice::Keep,
-                Some(minutes) => self.reminder_before(when, zone, minutes),
-                None => ReminderChoice::Off,
-            },
+            reminder: self.reminder_choice(when, zone),
         })
+    }
+
+    fn reminder_choice(&self, when: When, zone: &DisplayZone) -> ReminderChoice {
+        let unchanged = self.reminder_was == Some(self.reminder);
+        let Some(shown) = self.reminder else {
+            return if unchanged { ReminderChoice::Keep } else { ReminderChoice::Off };
+        };
+        let minutes = self.reminder_before(when, zone, shown);
+        if !unchanged {
+            return ReminderChoice::Before(minutes);
+        }
+        // Keep custom alarms intact. Only retime the displayed day reminder
+        // if the move changed the number of minutes between local dates.
+        if let Some((start, end)) = self.original_utc {
+            let previous = self.reminder_before(When::Timed { start, end }, zone, shown);
+            if previous != minutes {
+                return ReminderChoice::MoveDay { previous, minutes };
+            }
+        }
+        ReminderChoice::Keep
     }
 
     /// The form offers local days. A UTC event and Graph's minute field need
     /// the actual elapsed time between the two clock readings for this date.
-    fn reminder_before(&self, when: When, zone: &DisplayZone, minutes: u32) -> ReminderChoice {
+    fn reminder_before(&self, when: When, zone: &DisplayZone, minutes: u32) -> u32 {
         if let When::Timed { start, .. } = when
             && !self.repeats
             && minutes > 0
@@ -194,9 +210,9 @@ impl FormValues {
             && let Some(at) = zone.shift_days(start, -i64::from(minutes / 1440))
             && let Ok(elapsed) = u32::try_from((start - at).num_minutes())
         {
-            return ReminderChoice::Before(elapsed);
+            return elapsed;
         }
-        ReminderChoice::Before(minutes)
+        minutes
     }
 }
 
@@ -293,6 +309,37 @@ mod tests {
 
             values.repeats = true;
             assert_eq!(values.to_fields(&BRUSSELS, day).unwrap().reminder, ReminderChoice::Before(1440));
+        }
+    }
+
+    #[test]
+    fn moving_an_event_keeps_its_day_reminder_at_the_same_clock_time_in_both_directions() {
+        let normal = d(2026, 4, 4);
+        let read = |ics: &str, day: NaiveDate| {
+            let from = day.and_time(NaiveTime::MIN);
+            let events = rustle_calendar::parse(ics);
+            rustle_calendar::expand(&events, from, from + Duration::days(1), &BRUSSELS).remove(0)
+        };
+        for (change, hours) in [(d(2026, 3, 29), 23), (d(2026, 10, 25), 25)] {
+            let mut values = FormValues::for_new_at(change, 10);
+            values.title = "Brussels".into();
+            values.reminder = Some(1440);
+            let fields = values.to_fields(&BRUSSELS, change).unwrap();
+            let mut ics = rustle_calendar::new_event_ics("day", &fields, Utc::now());
+            for (from, to, elapsed) in [(change, normal, 1440), (normal, change, hours * 60)] {
+                let mut form = FormValues::for_event(&read(&ics, from));
+                assert_eq!(form.to_fields(&BRUSSELS, from).unwrap().reminder, ReminderChoice::Keep);
+                form.start_date = show_date(to);
+                form.end_date = show_date(to);
+                let moved = form.to_fields(&BRUSSELS, from).unwrap();
+                let graph = rustle_protocol::graph::event_json(&moved, true);
+                assert_eq!(graph["reminderMinutesBeforeStart"], elapsed);
+                ics = rustle_calendar::update_event_ics(&ics, &moved, true, Utc::now());
+                let prior = to.pred_opt().unwrap().and_hms_opt(10, 0, 0).unwrap();
+                assert_eq!(read(&ics, to).reminders, [prior]);
+                let external = ics.replace("-//Rustle//Rustle//EN", "-//Other//Calendar//EN");
+                assert_eq!(read(&external, to).reminder_utc, [BRUSSELS.to_utc(prior)]);
+            }
         }
     }
 

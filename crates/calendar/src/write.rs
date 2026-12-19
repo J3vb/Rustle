@@ -23,6 +23,9 @@ pub enum ReminderChoice {
     Off,
     /// This many minutes before the start.
     Before(u32),
+    /// Moving an event changed the length of the local day. Update only
+    /// the matching start-relative trigger, leaving other alarms intact.
+    MoveDay { previous: u32, minutes: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,8 +105,30 @@ fn alarm_lines(f: &EventFields) -> Vec<String> {
             format!("TRIGGER:{}", trigger(minutes)),
             "END:VALARM".to_string(),
         ],
-        ReminderChoice::Keep | ReminderChoice::Off => Vec::new(),
+        ReminderChoice::Keep | ReminderChoice::Off | ReminderChoice::MoveDay { .. } => Vec::new(),
     }
+}
+
+/// A move must preserve extra reminders, alarm actions and server metadata.
+fn keep_alarm(mut block: Vec<String>, choice: ReminderChoice, change_times: bool) -> Vec<String> {
+    let silent = block.iter().any(|l| {
+        crate::ics::name_and_value(l).is_some_and(|(n, v)| {
+            let a = v.trim();
+            n == "ACTION" && (a.eq_ignore_ascii_case("EMAIL") || a.eq_ignore_ascii_case("NONE"))
+        })
+    });
+    if silent {
+        return block;
+    }
+    let ReminderChoice::MoveDay { previous, minutes } = choice else { return Vec::new() };
+    if change_times {
+        for line in &mut block {
+            if let Some(prefix) = crate::ics::start_trigger_prefix(line, previous) {
+                *line = format!("{prefix}{}", trigger(minutes));
+            }
+        }
+    }
+    block
 }
 
 /// A complete new calendar file with one event.
@@ -163,9 +188,9 @@ pub fn update_exception_ics(
 
 /// Change the main event (the one without RECURRENCE-ID) of an existing file.
 /// With `change_times` false the start and end stay as they are (repeating
-/// events, whose times Rustle doesn't edit). A reminder choice other than
-/// `Keep` replaces the reminders Rustle shows; ones it doesn't show (a mail
-/// from the server) stay. Everything else is kept.
+/// events, whose times Rustle doesn't edit). An explicit reminder change
+/// replaces the reminders Rustle shows. A date move can instead adjust one
+/// trigger in place. Server mail alarms and unrelated properties stay.
 pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool, now: DateTime<Utc>) -> String {
     // Work on unfolded lines, write folded ones.
     let lines = crate::ics::unfold(existing);
@@ -237,15 +262,7 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
                 block.push(l.clone());
                 if depth == 0 {
                     let block = alarm.take().unwrap_or_default();
-                    let silent = block.iter().any(|l| {
-                        crate::ics::name_and_value(l).is_some_and(|(n, v)| {
-                            let a = v.trim();
-                            n == "ACTION" && (a.eq_ignore_ascii_case("EMAIL") || a.eq_ignore_ascii_case("NONE"))
-                        })
-                    });
-                    if silent {
-                        kept.extend(block);
-                    }
+                    kept.extend(keep_alarm(block, fields.reminder, change_times));
                 }
             }
             None => kept.push(l.clone()),
@@ -397,6 +414,23 @@ DTSTART;TZID=Europe/Brussels:20261214T110000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
             assert_eq!(read(&external).reminders, [prior.and_hms_opt(prior_hour, 0, 0).unwrap()]);
             assert_eq!(read(&ics.replace("-P1D", "-PT24H")).reminders, read(&external).reminders);
         }
+    }
+
+    #[test]
+    fn moving_a_day_reminder_changes_only_its_start_trigger() {
+        let old = "BEGIN:VEVENT\nUID:u\nDTSTART:20260329T080000Z\n\
+                   BEGIN:VALARM\nACTION:DISPLAY\nDESCRIPTION:Custom\nTRIGGER;RELATED=START:-PT23H\nEND:VALARM\n\
+                   BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER;RELATED=END:-PT23H\nEND:VALARM\n\
+                   BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-P2D\nEND:VALARM\n\
+                   BEGIN:VALARM\nACTION:EMAIL\nTRIGGER:-PT23H\nEND:VALARM\nEND:VEVENT\n";
+        let mut moved = fields("Moved");
+        moved.reminder = ReminderChoice::MoveDay { previous: 1380, minutes: 1440 };
+        let new = update_event_ics(old, &moved, true, now());
+        assert_eq!(new.matches("BEGIN:VALARM").count(), 4);
+        assert!(new.contains("DESCRIPTION:Custom\r\nTRIGGER;RELATED=START:-P1D"));
+        assert!(new.contains("TRIGGER;RELATED=END:-PT23H"));
+        assert!(new.contains("TRIGGER:-P2D"));
+        assert!(new.contains("ACTION:EMAIL\r\nTRIGGER:-PT23H"));
     }
 
     #[test]

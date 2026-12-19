@@ -288,7 +288,11 @@ impl Reminders {
         // Match the exact occurrence and alarm so another reminder still fires.
         for r in &found {
             if let Some(old) = &r.previous_event {
-                if self.done.contains(&r.key_for(old)) {
+                // 0.3.0 used the Graph resource ID and neither timestamp carried
+                // a second-hour suffix. Never relax the current iCalUId key.
+                let legacy_event = old.strip_suffix("#2").unwrap_or(old);
+                let legacy_key = format!("{legacy_event}|{}", r.at.format("%Y%m%dT%H%M"));
+                if self.done.contains(&r.key_for(old)) || self.done.contains(&legacy_key) {
                     self.done.insert(r.key());
                 }
                 if let Some(until) = self.snoozed.remove(old) {
@@ -692,6 +696,34 @@ pub(crate) mod tests {
         store.upsert_calendar_object(cal, file, "3", &changed).unwrap();
         after.plan(find(&store, &BRUSSELS, later));
         assert_eq!(titles(&after.tick(later)), vec!["Dentist"]);
+    }
+
+    #[test]
+    fn legacy_graph_dismissal_survives_the_second_autumn_hour_only_for_the_old_id() {
+        use chrono::TimeZone;
+        let (store, cal, _) = crate::calendar_state::tests::store_with_events();
+        let file = "https://graph.microsoft.com/v1.0/me/events/old";
+        let appointment = serde_json::json!({
+            "id": "old", "iCalUId": "meeting", "subject": "Late", "isReminderOn": true,
+            "reminderMinutesBeforeStart": 15,
+            "start": {"dateTime": "2026-10-25T01:30:00", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-10-25T01:45:00", "timeZone": "UTC"}
+        });
+        let ics = rustle_protocol::graph::event_to_ics(&appointment).unwrap();
+        store.upsert_calendar_object(cal, file, "1", &ics).unwrap();
+        let second = Utc.with_ymd_and_hms(2026, 10, 25, 1, 15, 0).unwrap();
+        let now = BRUSSELS.show(second);
+        let found = find(&store, &BRUSSELS, now);
+        assert_eq!(found[0].key(), format!("{}|meeting|20261025T0230#2|20261025T0215#2", cal.0));
+
+        let key = |id: &str| format!("{}|{id}|20261025T0230|20261025T0215", cal.0);
+        let mut upgraded = Reminders::with_done(HashSet::from([key("old")]));
+        upgraded.plan(found.clone());
+        assert!(upgraded.tick_at(now, Some(second)).is_empty());
+
+        let mut current = Reminders::with_done(HashSet::from([key("meeting")]));
+        current.plan(found);
+        assert_eq!(titles(&current.tick_at(now, Some(second))), vec!["Late"]);
     }
 
     #[test]

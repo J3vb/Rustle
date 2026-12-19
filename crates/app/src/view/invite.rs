@@ -14,6 +14,8 @@ use crate::invite::{InviteCard, answer_draft, answer_word, card, current_answer,
 use crate::state::Status;
 use crate::theme::{Theme, scaled};
 
+const ADDING_ANSWER: &str = "Adding your answer to the Outbox…";
+
 /// What the card needs, read once when the mail is opened and again after
 /// an answer or a calendar change (not on every frame).
 #[derive(Clone)]
@@ -32,6 +34,7 @@ pub(super) struct InviteShown {
 /// is gone instead of waiting for the way back.
 #[derive(Default)]
 pub(super) struct InviteConfirm {
+    submitting: Option<rustle_domain::AccountId>,
     waiting: Cell<Option<(MessageId, Answer)>>,
     drawn_for: Cell<Option<MessageId>>,
     drawn_now: Cell<Option<MessageId>>,
@@ -88,13 +91,28 @@ impl MailView {
     }
 
     /// Use the same invited address for the remembered answer and the outgoing mail.
-    fn invited_alias(&self, account: &Account, invite: &InviteCard) -> rustle_storage::Result<Option<Address>> {
+    fn invited_alias(
+        &self,
+        id: MessageId,
+        account: &Account,
+        invite: &InviteCard,
+    ) -> rustle_storage::Result<Option<Address>> {
         let invited =
             |email: &str| invite.event.attendees.iter().any(|a| a.who.email.trim().eq_ignore_ascii_case(email.trim()));
-        if invited(&account.config.email) {
+        // Copies sent to different attendees can carry identical calendar parts.
+        // Prefer a To recipient among our invited addresses, then the usual default.
+        let to = self.message_summary(id).map(|m| m.to).unwrap_or_default();
+        let addressed = |email: &str| to.iter().any(|a| a.email.trim().eq_ignore_ascii_case(email.trim()));
+        let primary = invited(&account.config.email);
+        if primary && addressed(&account.config.email) {
             return Ok(None);
         }
-        Ok(self.state.store().aliases(account.id)?.into_iter().find(|a| invited(&a.email)))
+        let mut aliases = self.state.store().aliases(account.id)?;
+        aliases.retain(|a| invited(&a.email));
+        if let Some(alias) = aliases.iter().find(|a| addressed(&a.email)) {
+            return Ok(Some(alias.clone()));
+        }
+        Ok(if primary { None } else { aliases.into_iter().next() })
     }
 
     /// The invitation in this mail, if it has one.
@@ -105,7 +123,7 @@ impl MailView {
         let card = card(ics, &self.calendar.read(cx).state.zone(), &me)?;
         let store = self.state.store();
         let answered = account.and_then(|a| {
-            let alias = self.invited_alias(a, &card).ok()?;
+            let alias = self.invited_alias(id, a, &card).ok()?;
             let key = rustle_storage::InviteAnswer::key_for(&rustle_calendar::answer_key(&card.event), alias.as_ref());
             let saved = store.invite_answer(a.id, &key).ok()??;
             Some((Answer::from_name(&saved.answer)?, saved.sequence))
@@ -126,6 +144,24 @@ impl MailView {
     /// The calendar changed: "in your calendar" may be true now.
     pub(super) fn invite_sees(&mut self, event: &rustle_engine::Event) {
         use rustle_engine::Event;
+        // Only one send at a time can wait for admission to the Outbox across windows.
+        let submitting = self.invite_confirm.submitting;
+        match event {
+            Event::SendQueued { account, .. } if submitting == Some(*account) => {
+                self.invite_confirm.submitting = None;
+                if self.reader {
+                    for status in std::iter::once(&mut self.state.status).chain(&mut self.before_print) {
+                        if matches!(status, Status::Ok(s) if s == ADDING_ANSWER) {
+                            *status = Status::Ok("Your answer was queued.".into());
+                        }
+                    }
+                }
+            }
+            Event::SendFailed { account, kept: rustle_engine::Kept::No, .. } if submitting == Some(*account) => {
+                self.invite_confirm.submitting = None;
+            }
+            _ => {}
+        }
         if matches!(
             event,
             Event::CalendarSynced { changed: true, .. }
@@ -166,7 +202,7 @@ impl MailView {
     fn answer_invite(&mut self, id: MessageId, invite: &InviteCard, answer: Answer, cx: &mut Context<Self>) {
         let Some(account) = self.account_of_message(id).cloned() else { return };
         let config = &account.config;
-        let alias = match self.invited_alias(&account, invite) {
+        let alias = match self.invited_alias(id, &account, invite) {
             Ok(alias) => alias,
             Err(e) => {
                 self.state.status = Status::Error(format!("Could not check the invited address: {e}"));
@@ -188,7 +224,8 @@ impl MailView {
             answer,
             draft: Box::new(draft),
         });
-        self.state.status = Status::Ok("Adding your answer to the Outbox…".into());
+        self.invite_confirm.submitting = Some(account.id);
+        self.state.status = Status::Ok(ADDING_ANSWER.into());
         self.invite_confirm.clear();
         cx.notify();
     }
