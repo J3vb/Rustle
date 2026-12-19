@@ -242,7 +242,7 @@ When you close a message with Esc or **Close**, Rustle queues a copy for the **D
 
 Click the small wheel behind an account's name. There you can change **Your name** (press **Save name**; it is shown in front of your address in mail you send), the signature and the send-as addresses. For an account with its own servers (not Gmail, Outlook or a known provider) the incoming and outgoing server and port are there too: change them, type your password and press **Sign in again**. Rustle only keeps the new servers when signing in there works.
 
-If you change the incoming IMAP server or port, Rustle asks you to confirm first. The change clears cached mail and permanently removes local snoozes. Rustle downloads the mail again. Move rules remain paused until you choose their destination folders on the new server.
+If you change the incoming IMAP server or port, Rustle asks you to confirm first. The change clears cached mail and permanently removes local snoozes. Rustle downloads the mail again. Move rules remain paused until you choose their destination folders on the new server. If a folder deletion was interrupted, sync the account first so Rustle can recover the folder before the switch.
 
 ## Signature
 

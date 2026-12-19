@@ -6,6 +6,16 @@ use rustle_domain::{Account, AccountId, Folder, FolderId, FolderRole, MessageHea
 use crate::contacts::{Scores, score_key};
 use crate::{LOCAL_FLAGS_WIN, Result, Store, StoreError, threads, write_tx};
 
+/// Check under the same writer lock as any change that could erase the recovery marker.
+pub(crate) fn recovering_folder(tx: &rusqlite::Transaction<'_>, account: AccountId) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pending_folder_renames p
+         JOIN folders f ON f.id = p.folder_id WHERE f.account_id = ?1)",
+        [account.0],
+        |r| r.get(0),
+    )?)
+}
+
 /// During a network operation the mail is hidden, but its original row, body,
 /// and references remain available until the server confirms the change.
 struct PendingMove {
@@ -132,12 +142,7 @@ impl Store {
         }
         // A different session may still be between RENAME and DELETE. Applying
         // LIST at that point would discard the original id and its rules.
-        if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pending_folder_renames p
-             JOIN folders f ON f.id = p.folder_id WHERE f.account_id = ?1)",
-            [id],
-            |r| r.get::<_, bool>(0),
-        )? {
+        if recovering_folder(&tx, account.id)? {
             return Ok(0);
         }
         let mut old = tx

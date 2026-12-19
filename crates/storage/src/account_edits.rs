@@ -51,6 +51,9 @@ impl Store {
             .optional()
             .map_err(StoreError::from)?
             .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        if changed && crate::sync_headers::recovering_folder(&tx, id)? {
+            return Err(StoreError::InvalidInput("Sync to recover the interrupted folder change before switching IMAP servers.").into());
+        }
         tx.execute(
             "UPDATE accounts SET imap_host = ?2, imap_port = ?3, imap_security = ?4,
                                  smtp_host = ?5, smtp_port = ?6, smtp_security = ?7 WHERE id = ?1",
@@ -132,6 +135,30 @@ mod tests {
     use super::*;
     use crate::tests::sample_config;
     use rustle_domain::{Rule, RuleAction, RuleField};
+
+    #[test]
+    fn only_a_switch_of_the_affected_incoming_server_must_wait_for_folder_recovery() {
+        let store = Store::open_in_memory().unwrap();
+        let mut cfg = sample_config("me@example.org");
+        let account = store.insert_account(&cfg).unwrap();
+        let other = store.insert_account(&sample_config("other@example.org")).unwrap();
+        let folder = store.upsert_folder(account, "Work", None, None).unwrap();
+        store.set_uid_validity(folder, 12).unwrap();
+        let source = store.list_folders(account).unwrap().remove(0);
+        store.begin_folder_rename(&source, "temporary").unwrap();
+
+        cfg.imap.host.make_ascii_uppercase();
+        cfg.smtp.port = 465;
+        store.set_servers(account, &cfg.imap, &cfg.smtp).unwrap();
+        let before = cfg.imap.port;
+        cfg.imap.port = 1993;
+        store.set_servers(other, &cfg.imap, &cfg.smtp).unwrap();
+        assert!(store.set_servers(account, &cfg.imap, &cfg.smtp).is_err());
+        assert_eq!(store.get_account(account).unwrap().config.imap.port, before);
+        assert_eq!(store.pending_folder_renames(account).unwrap(), [(folder, "temporary".into())]);
+        store.finish_folder_rename(folder, "temporary", false).unwrap();
+        store.set_servers(account, &cfg.imap, &cfg.smtp).unwrap();
+    }
 
     #[test]
     fn changing_imap_detaches_moves_until_the_user_picks_a_destination() {
