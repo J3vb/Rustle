@@ -115,7 +115,7 @@ fn a_delete_for_good_asks_with_a_question_that_enter_and_escape_answer(cx: &mut 
     view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 29));
     assert!(cx.debug_bounds("undo-delete").is_some());
     undo_time_passes(cx);
-    assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![first])]);
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Expunge(vec![first])]);
 }
 
 #[gpui::test]
@@ -140,7 +140,7 @@ fn the_buttons_of_the_question_answer_it_and_it_counts_the_mail(cx: &mut TestApp
     undo_time_passes(cx);
     let sent = moves_and_deletes(&rec);
     assert!(
-        matches!(&sent[..], [Command::Delete(ids)] if ids.len() == 3 && chosen.iter().all(|c| ids.contains(c))),
+        matches!(&sent[..], [Command::Expunge(ids)] if ids.len() == 3 && chosen.iter().all(|c| ids.contains(c))),
         "{sent:?}"
     );
 }
@@ -175,7 +175,7 @@ fn the_own_window_of_a_mail_asks_before_a_delete_for_good_too(cx: &mut TestAppCo
 
     own.simulate_keystrokes("delete enter");
     own.run_until_parked();
-    assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![first])]);
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Expunge(vec![first])]);
     assert_eq!(cx.windows().len(), 1, "the window of a deleted mail closes");
 }
 

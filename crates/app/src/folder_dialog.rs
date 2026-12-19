@@ -85,7 +85,8 @@ impl FolderDialog {
     fn confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
         let typed = self.name.read(cx).text().trim().to_string();
         let command = match &self.ask {
-            FolderAsk::Delete { folder, .. } => Command::DeleteFolder(*folder),
+            FolderAsk::Delete { folder, to_trash: true, .. } => Command::DeleteFolder(*folder),
+            FolderAsk::Delete { folder, to_trash: false, .. } => Command::ExpungeFolder(*folder),
             _ if typed.is_empty() => {
                 self.problem = Some("Type a name for the folder.");
                 cx.notify();

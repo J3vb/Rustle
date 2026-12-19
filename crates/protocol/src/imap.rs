@@ -271,7 +271,7 @@ impl ImapConnection {
                 folders.push(RemoteFolder {
                     path: canonical_mailbox(name, utf8_enabled),
                     delimiter: delimiter.as_deref().map(str::to_string),
-                    role: flagged.or_else(|| role_from_name(name)),
+                    role: flagged.or_else(|| listed_role(name, delimiter.as_deref())),
                     selectable: !name_attributes.iter().any(|a| matches!(a, NameAttribute::NoSelect)),
                     special_use: flagged.is_some(),
                 });
@@ -621,7 +621,7 @@ impl ImapConnection {
             }
         };
         // Route through `ask` so a NO/BAD from a throttled server returns Err instead of
-        // silently caching `uidplus = false` (which would trigger bare EXPUNGE data loss).
+        // silently caching a partial capability list.
         self.ask("CAPABILITY", |line| match line {
             Response::Capabilities(list) => record(list),
             Response::Data { outcome: Outcome { code: Some(ResponseCode::Capabilities(list)), .. }, .. } => {
@@ -731,7 +731,11 @@ impl ImapConnection {
         if uids.is_empty() {
             return Ok(());
         }
-        let has_move = self.caps().await?.has_move;
+        let caps = self.caps().await?;
+        let has_move = caps.has_move;
+        if !has_move && !caps.uidplus {
+            return Err(ProtocolError::Unsupported("moving mail safely requires MOVE or UIDPLUS"));
+        }
         let wire_dest = self.wire_mailbox(dest).await.into_owned();
         for chunk in uidset::chunks(uids, 500) {
             let set = uidset::format(chunk);
@@ -754,19 +758,17 @@ impl ImapConnection {
         if uids.is_empty() {
             return Ok(());
         }
-        let uidplus = self.caps().await?.uidplus;
+        // Plain EXPUNGE also removes mail marked by other clients. Check before UID STORE.
+        if !self.can_expunge_some().await? {
+            return Err(ProtocolError::Unsupported("deleting individual messages safely requires UIDPLUS"));
+        }
         for chunk in uidset::chunks(uids, 500) {
             let set = uidset::format(chunk);
             // Through `ask`: after a refused mark, the expunge below would delete nothing and say so.
             self.ask(&format!("UID STORE {set} +FLAGS.SILENT (\\Deleted)"), |_| {}).await?;
-            if uidplus {
-                self.ask(&format!("UID EXPUNGE {set}"), |_| {}).await?;
-            }
+            self.ask(&format!("UID EXPUNGE {set}"), |_| {}).await?;
         }
-        if !uidplus {
-            self.ask("EXPUNGE", |_| {}).await?;
-        }
-        debug!(uidplus, "messages expunged");
+        debug!("messages expunged");
         Ok(())
     }
 
@@ -924,14 +926,24 @@ fn role_from_attributes(attrs: &[NameAttribute<'_>]) -> Option<FolderRole> {
     })
 }
 
+/// LIST supplies the hierarchy delimiter. A period in "Project.Spam" on a slash
+/// server is just another character in the name.
+fn listed_role(path: &str, delimiter: Option<&str>) -> Option<FolderRole> {
+    let last = delimiter.filter(|d| !d.is_empty()).and_then(|d| path.rsplit_once(d)).map_or(path, |(_, s)| s);
+    role_of_segment(path, last)
+}
+
 /// Fallback for servers without SPECIAL-USE (Telenet, older servers).
 /// Covers English and Dutch names.
 pub fn role_from_name(path: &str) -> Option<FolderRole> {
+    role_of_segment(path, path.rsplit(['/', '.']).next().unwrap_or(path))
+}
+
+fn role_of_segment(path: &str, last: &str) -> Option<FolderRole> {
     if path.eq_ignore_ascii_case("INBOX") {
         return Some(FolderRole::Inbox);
     }
-    let last = path.rsplit(['/', '.']).next().unwrap_or(path).to_lowercase();
-    Some(match last.as_str() {
+    Some(match last.to_lowercase().as_str() {
         "sent" | "sent items" | "sent mail" | "sent messages" | "verzonden" | "verzonden items" => FolderRole::Sent,
         "drafts" | "draft" | "concepten" => FolderRole::Drafts,
         "trash" | "deleted" | "deleted items" | "deleted messages" | "prullenbak" | "verwijderde items" => {

@@ -262,7 +262,10 @@ pub(super) fn undo_time_passes(cx: &mut VisualTestContext) {
 }
 
 fn moves_and_deletes(rec: &crate::link::Recorder) -> Vec<Command> {
-    rec.take().into_iter().filter(|c| matches!(c, Command::Move { .. } | Command::Delete(_))).collect()
+    rec.take()
+        .into_iter()
+        .filter(|c| matches!(c, Command::Move { .. } | Command::Delete(_) | Command::Expunge(_)))
+        .collect()
 }
 
 pub(super) fn search_text(view: &Entity<MailView>, cx: &mut VisualTestContext) -> String {

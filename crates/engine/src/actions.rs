@@ -10,6 +10,7 @@ use rustle_accounts::CredentialSource;
 use rustle_domain::folder_label;
 use rustle_domain::{
     AccountId, FolderId, FolderRole, MessageId, MessageLocation, OutgoingAttachment, OutgoingDraft, Provider,
+    ServerConfig,
 };
 use rustle_storage::Store;
 use tokio::sync::Mutex;
@@ -47,7 +48,7 @@ pub struct SessionPool {
 /// Sync-kept connections plus their generation/closed state guarded by a single lock.
 #[derive(Default)]
 struct SyncSessions {
-    kept: HashMap<AccountId, Box<dyn MailSession>>,
+    kept: HashMap<AccountId, (ServerConfig, Box<dyn MailSession>)>,
     global_gen: u64,
     account_gen: HashMap<AccountId, u64>,
     closed: bool,
@@ -63,6 +64,7 @@ impl SyncSessions {
 /// that says whether the connection may be kept again afterwards.
 pub(crate) struct SyncTicket {
     pub session: Option<Box<dyn MailSession>>,
+    server: Option<ServerConfig>,
     generation: (u64, u64),
 }
 
@@ -77,6 +79,7 @@ struct Waiting {
 }
 
 struct Pooled {
+    server: ServerConfig,
     session: Box<dyn MailSession>,
     since: tokio::time::Instant,
     /// Uses in a row that ended in an error although the connection still answered.
@@ -89,6 +92,7 @@ const STRIKES_BEFORE_DROP: u8 = 2;
 
 /// A connection taken from the pool, or made for it.
 struct Taken {
+    server: ServerConfig,
     session: Box<dyn MailSession>,
     /// It was used before, so the server may have closed it since.
     reused: bool,
@@ -140,26 +144,29 @@ impl SessionPool {
                 let taken_at = waiting.forgotten.get(&account).copied().unwrap_or(0);
                 (waiting.idle.get_mut(&account).and_then(Vec::pop), taken_at)
             };
-            let Some(Pooled { mut session, since, strikes }) = pooled else {
-                let session = self.connect_fresh(account).await?;
-                return Ok(Taken { session, reused: false, taken_at, strikes: 0, quiet: false });
+            let Some(Pooled { mut session, since, strikes, server }) = pooled else {
+                let (session, server) = self.connect_fresh(account).await?;
+                return Ok(Taken { server, session, reused: false, taken_at, strikes: 0, quiet: false });
             };
+            if self.store.get_account(account)?.config.imap != server {
+                continue;
+            }
             let quiet = since.elapsed() >= QUIET_BEFORE_ASKING;
             if !quiet || session.is_alive().await {
-                return Ok(Taken { session, reused: true, taken_at, strikes, quiet });
+                return Ok(Taken { server, session, reused: true, taken_at, strikes, quiet });
             }
             debug!(%account, "a pooled connection was closed while it waited");
         }
     }
 
     /// Log in anew, whatever is waiting in the pool.
-    async fn connect_fresh(&self, account: AccountId) -> Result<Box<dyn MailSession>, EngineError> {
+    async fn connect_fresh(&self, account: AccountId) -> Result<(Box<dyn MailSession>, ServerConfig), EngineError> {
         let acc = self.store.get_account(account)?;
         let creds = self.credentials.credentials(&acc).await?;
         match self.backend.connect(&acc, &creds).await {
             Ok(s) => {
                 debug!(%account, "new pooled connection");
-                Ok(s)
+                Ok((s, acc.config.imap))
             }
             Err(e) => {
                 if e.is_auth() {
@@ -173,12 +180,19 @@ impl SessionPool {
     /// Put a connection back for the next user. One from before a `forget` (the account
     /// signed in again or was removed meanwhile) or the close is logged out instead, and
     /// so is one that failed too often in a row.
-    async fn checkin(&self, account: AccountId, session: Box<dyn MailSession>, taken_at: u64, strikes: u8) {
+    async fn checkin(
+        &self,
+        account: AccountId,
+        server: ServerConfig,
+        session: Box<dyn MailSession>,
+        taken_at: u64,
+        strikes: u8,
+    ) {
         if strikes < STRIKES_BEFORE_DROP {
             let mut waiting = self.waiting.lock().await;
             if !waiting.closed && waiting.forgotten.get(&account).copied().unwrap_or(0) == taken_at {
                 let since = tokio::time::Instant::now();
-                waiting.idle.entry(account).or_default().push(Pooled { session, since, strikes });
+                waiting.idle.entry(account).or_default().push(Pooled { server, session, since, strikes });
                 return;
             }
         }
@@ -197,6 +211,15 @@ impl SessionPool {
         F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
     {
         self.run_with(account, 1, op).await
+    }
+
+    /// For operations such as APPEND and COPY where losing the acknowledgement makes
+    /// another attempt unsafe. The failed connection is discarded as usual.
+    pub(crate) async fn run_once<T, F>(&self, account: AccountId, op: F) -> Result<T, EngineError>
+    where
+        F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
+    {
+        self.run_pooled(account, 1, false, op).await.0
     }
 
     /// Like [`Self::run`], with no other connection of this pool open for the account
@@ -232,6 +255,19 @@ impl SessionPool {
     where
         F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
     {
+        self.run_pooled(account, turns_needed, true, op).await
+    }
+
+    async fn run_pooled<T, F>(
+        &self,
+        account: AccountId,
+        turns_needed: u32,
+        retry: bool,
+        op: F,
+    ) -> (Result<T, EngineError>, bool)
+    where
+        F: for<'a> Fn(&'a mut dyn MailSession) -> futures::future::BoxFuture<'a, Result<T, EngineError>>,
+    {
         let turns = self
             .turns
             .lock()
@@ -241,7 +277,7 @@ impl SessionPool {
             .clone();
         // Never closed, so this cannot fail; the turns are given back when this function ends.
         let _turns = turns.acquire_many_owned(turns_needed).await.ok();
-        let Taken { mut session, reused, taken_at, strikes, quiet } = match self.checkout(account).await {
+        let Taken { mut session, server, reused, taken_at, strikes, quiet } = match self.checkout(account).await {
             Ok(taken) => taken,
             Err(e) => return (Err(e), true),
         };
@@ -258,7 +294,7 @@ impl SessionPool {
                 .into_iter()
                 .map(|p| p.session)
                 .collect();
-            if let Some(kept) = self.sync_sessions.lock().await.kept.remove(&account) {
+            if let Some((_, kept)) = self.sync_sessions.lock().await.kept.remove(&account) {
                 others.push(kept);
             }
             for other in others {
@@ -267,7 +303,7 @@ impl SessionPool {
         }
         let error = match op(session.as_mut()).await {
             Ok(v) => {
-                self.checkin(account, session, taken_at, 0).await;
+                self.checkin(account, server, session, taken_at, 0).await;
                 return (Ok(v), false);
             }
             Err(e) if e.is_auth() => return (Err(e), false),
@@ -289,11 +325,11 @@ impl SessionPool {
                 EngineError::Server(_) => 0,
                 _ => strikes,
             };
-            self.checkin(account, session, taken_at, strikes).await;
+            self.checkin(account, server, session, taken_at, strikes).await;
             return (Err(error), false);
         }
         drop(session);
-        if !reused {
+        if !reused || !retry {
             return (Err(error), false);
         }
         debug!(%error, "pooled connection was gone, retrying on a fresh one");
@@ -305,19 +341,22 @@ impl SessionPool {
             }
             waiting.forgotten.get(&account).copied().unwrap_or(0)
         };
-        let mut fresh = match self.connect_fresh(account).await {
+        let (mut fresh, fresh_server) = match self.connect_fresh(account).await {
             Ok(fresh) => fresh,
             Err(e) => return (Err(e), true),
         };
+        if fresh_server != server {
+            return (Err(EngineError::Invalid("Incoming server changed. Sync and try again.".into())), false);
+        }
         let done = match op(fresh.as_mut()).await {
             Ok(v) => {
-                self.checkin(account, fresh, taken_at, 0).await;
+                self.checkin(account, server, fresh, taken_at, 0).await;
                 Ok(v)
             }
             Err(e) => {
                 if !e.is_auth() && !e.connection_lost() && fresh.is_alive().await {
                     let strike = u8::from(matches!(e, EngineError::NotUnderstood(_)));
-                    self.checkin(account, fresh, taken_at, strike).await;
+                    self.checkin(account, server, fresh, taken_at, strike).await;
                 }
                 Err(e)
             }
@@ -385,7 +424,7 @@ impl SessionPool {
         let kept = {
             let mut sync = self.sync_sessions.lock().await;
             *sync.account_gen.entry(account).or_default() += 1;
-            sync.kept.remove(&account)
+            sync.kept.remove(&account).map(|(_, session)| session)
         };
         let sessions = {
             let mut waiting = self.waiting.lock().await;
@@ -414,7 +453,7 @@ impl SessionPool {
             let mut sync = self.sync_sessions.lock().await;
             sync.closed = true;
             sync.global_gen += 1;
-            sessions.extend(sync.kept.drain().map(|(_, s)| s));
+            sessions.extend(sync.kept.drain().map(|(_, (_, s))| s));
         }
         for session in sessions {
             session.logout().await;
@@ -425,20 +464,26 @@ impl SessionPool {
     pub(crate) async fn take_for_sync(&self, account: AccountId) -> SyncTicket {
         let mut sync = self.sync_sessions.lock().await;
         let generation = sync.generation(account);
-        let session = if sync.closed { None } else { sync.kept.remove(&account) };
-        SyncTicket { session, generation }
+        let server = self.store.get_account(account).ok().map(|a| a.config.imap);
+        let session = sync
+            .kept
+            .remove(&account)
+            .filter(|(old, _)| !sync.closed && Some(old) == server.as_ref())
+            .map(|(_, session)| session);
+        SyncTicket { session, server, generation }
     }
 
     /// Keep a sync's connection for the account's next sync.
     pub(crate) async fn keep_for_sync(&self, account: AccountId, ticket: SyncTicket, session: Box<dyn MailSession>) {
         // Check account existence first; then check generation & closed atomically with insert.
-        let account_exists = self.store.get_account(account).is_ok();
+        let Some(server) = ticket.server else { return };
+        let current = self.store.get_account(account).is_ok_and(|a| a.config.imap == server);
         let to_logout = {
             let mut sync = self.sync_sessions.lock().await;
-            if !account_exists || sync.closed || sync.generation(account) != ticket.generation {
+            if !current || sync.closed || sync.generation(account) != ticket.generation {
                 Some(session)
             } else {
-                sync.kept.insert(account, session)
+                sync.kept.insert(account, (server, session)).map(|(_, old)| old)
             }
         };
         if let Some(old) = to_logout {
@@ -741,9 +786,13 @@ impl SessionPool {
         self.relocate(ids, dest_folder.account_id, |_| Target::Folder(dest_folder.path.clone())).await
     }
 
-    /// Delete messages: move them to Trash, or delete for good when they are
-    /// already in Trash or the account has no Trash folder.
+    /// A normal delete is always reversible. This includes deletes from notifications.
     pub async fn delete_messages(&self, ids: &[MessageId]) -> Result<AccountId, EngineError> {
+        self.delete_confirmed(ids, false).await
+    }
+
+    /// Use the exact action the user approved. Never downgrade a move to an expunge.
+    pub async fn delete_confirmed(&self, ids: &[MessageId], permanent: bool) -> Result<AccountId, EngineError> {
         if ids.is_empty() {
             return Err(EngineError::Invalid("nothing selected".into()));
         }
@@ -762,17 +811,23 @@ impl SessionPool {
                 .list_folders(account)?
                 .into_iter()
                 .find(|f| f.role == Some(FolderRole::Trash) && f.selectable);
-            self.relocate(&group, account, |loc| match &trash {
-                Some(t) if t.id != loc.folder => Target::Folder(t.path.clone()),
-                _ => Target::Expunge,
-            })
-            .await?;
+            for id in &group {
+                let loc = self.store.message_location(*id)?;
+                if permanent != trash.as_ref().is_none_or(|t| t.id == loc.folder) {
+                    return Err(EngineError::Invalid("Trash changed. Sync and try again.".into()));
+                }
+            }
+            if permanent {
+                self.relocate(&group, account, |_| Target::Expunge).await?;
+            } else if let Some(t) = trash {
+                self.relocate(&group, account, |_| Target::Folder(t.path.clone())).await?;
+            }
         }
         Ok(first)
     }
 
-    /// Remove the messages from the local list right away, then do the work on the server,
-    /// grouped per folder. Returns the account, which needs a sync afterwards either way.
+    /// Keep the source rows and their identities until the server confirms the change.
+    /// The window hides a pending delete immediately.
     async fn relocate(
         &self,
         ids: &[MessageId],
@@ -793,17 +848,6 @@ impl SessionPool {
                 }
             }
         }
-        // Dropped when this ends, done or failed: until then a sync leaves this mail out.
-        let mut _leaving = Vec::new();
-        for (loc, uids) in &groups {
-            if let Target::Folder(path) = target(loc)
-                && path == loc.folder_path
-            {
-                continue;
-            }
-            _leaving.push(self.leaving.start(loc.folder, uids));
-            self.store.delete_uids(loc.folder, uids)?;
-        }
         let span = info_span!("relocate", %account, count = ids.len());
         async {
             for (loc, uids) in groups {
@@ -811,7 +855,9 @@ impl SessionPool {
                 if matches!(&t, Target::Folder(p) if *p == loc.folder_path) {
                     continue;
                 }
-                self.run(account, |s| {
+                let _leaving = self.leaving.start(loc.folder, &uids);
+                self.run_once(account, |s| {
+                    let store = self.store.clone();
                     let (loc, uids) = (loc.clone(), uids.clone());
                     let t = match &t {
                         Target::Folder(p) => Target::Folder(p.clone()),
@@ -820,6 +866,10 @@ impl SessionPool {
                     Box::pin(async move {
                         let status = s.open_write(&loc.folder_path).await?;
                         check_validity(&loc, status.uid_validity)?;
+                        let current = store.folder(loc.folder)?;
+                        if current.account_id != account || current.path != loc.folder_path {
+                            return Err(EngineError::Invalid("Source folder changed. Sync and try again.".into()));
+                        }
                         match t {
                             Target::Folder(dest) => s.move_messages(&uids, &dest).await,
                             Target::Expunge => s.expunge_messages(&uids).await,
@@ -827,6 +877,7 @@ impl SessionPool {
                     })
                 })
                 .await?;
+                self.store.remove_moved_uids(loc.folder, loc.uid_validity, &uids)?;
                 info!(from = %folder_label(&loc.folder_path), count = uids.len(), "messages relocated");
             }
             Ok(account)

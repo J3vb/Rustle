@@ -41,7 +41,7 @@ fn delete_in_trash_or_without_trash_asks_first() {
     assert!(s.delete_selected().is_empty(), "first press only asks");
     assert!(matches!(&s.status, Status::Ok(m) if m.contains("for good")));
     assert_eq!(s.messages.len(), 1);
-    assert_eq!(s.delete_selected(), vec![Command::Delete(vec![id])]);
+    assert_eq!(s.delete_selected(), vec![Command::Expunge(vec![id])]);
     assert!(s.messages.is_empty());
     let _ = inbox;
 }
@@ -126,4 +126,34 @@ fn relocate_events_set_status_and_failure_restores_list() {
     s.apply_event(&Event::RelocateFailed { error: "offline".into(), messages: Vec::new() });
     assert!(matches!(&s.status, Status::Error(e) if e.contains("offline")));
     assert_eq!(s.messages.len(), 2);
+}
+
+#[test]
+fn an_unselectable_trash_needs_confirmation_and_a_notice_cannot_expunge() {
+    let (store, acc, _, _) = store_with_mail();
+    store.upsert_folder(acc, "Trash", Some("/"), Some(FolderRole::Trash)).unwrap();
+    store.set_folder_selectable(acc, "Trash", false).unwrap();
+    let mut s = MailState::new(store);
+    s.select_message(0);
+    let id = s.messages[0].id;
+    assert!(s.delete_one(id).is_empty());
+    assert!(s.delete_selected().is_empty());
+    assert!(s.delete_question().is_some());
+    assert_eq!(s.delete_selected(), vec![Command::Expunge(vec![id])]);
+}
+
+#[test]
+fn an_undo_timer_does_not_hide_a_replacement_with_the_same_uid() {
+    let (store, _, inbox, _) = store_with_mail();
+    store.set_uid_validity(inbox, 1).unwrap();
+    let mut s = MailState::new(store.clone());
+    let old = s.messages[0].clone();
+    s.hold_back(&[old.id]);
+    store.set_uid_validity(inbox, 2).unwrap();
+    store.upsert_messages(inbox, &[headers(old.uid, 30)]).unwrap();
+    s.reload();
+    assert_eq!(s.messages.len(), 1);
+    assert_ne!(s.messages[0].id, old.id);
+    assert_eq!(s.folder(inbox).unwrap().total, 1);
+    assert!(s.still_held(&[old.id]).is_empty());
 }

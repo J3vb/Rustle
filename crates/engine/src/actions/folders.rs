@@ -1,12 +1,13 @@
 //! Folder creation, renaming, deletion, and emptying on [`SessionPool`].
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rustle_domain::{AccountId, FolderId, FolderRole, folder_label};
 use tracing::{Instrument, info, info_span};
 
 use super::{SessionPool, UIDS_PER_COMMAND};
-use crate::EngineError;
+use crate::{EngineError, MailSession};
 
 /// What a folder change did, for the status line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +60,15 @@ fn top_level_prefix(folders: &[rustle_domain::Folder], delimiter: &str) -> Strin
     }
 }
 
+/// Folder names are reusable. Every destructive action needs a positive match
+/// against the generation originally cached for this mailbox.
+fn same_mailbox(expected: Option<u32>, actual: u32) -> Result<(), EngineError> {
+    if actual == 0 || expected != Some(actual) {
+        return Err(EngineError::Invalid("The folder changed on the server. Sync and try again.".into()));
+    }
+    Ok(())
+}
+
 impl SessionPool {
     /// Delete everything in Trash or Junk for good, also mail that was never
     /// downloaded. Returns the account and how many messages the server held.
@@ -71,12 +81,11 @@ impl SessionPool {
         async {
             let local = self.store.list_uids(folder)?;
             let _leaving = self.leaving.start(folder, &local);
-            self.store.delete_uids(folder, &local)?;
             let count = self
                 .run(f.account_id, |s| {
                     let path = f.path.clone();
                     Box::pin(async move {
-                        s.select(&path).await?;
+                        same_mailbox(f.uid_validity, s.select(&path).await?.uid_validity)?;
                         let uids = s.all_uids().await?;
                         for chunk in uids.chunks(UIDS_PER_COMMAND) {
                             s.expunge_messages(chunk).await?;
@@ -85,6 +94,7 @@ impl SessionPool {
                     })
                 })
                 .await?;
+            self.store.remove_moved_uids(folder, f.uid_validity, &local)?;
             self.store.set_older_on_server(folder, 0)?;
             info!(count, "folder emptied");
             Ok((f.account_id, count))
@@ -127,12 +137,17 @@ impl SessionPool {
         }
         let span = info_span!("create_folder", %account);
         async {
-            self.run(account, |s| {
-                let path = path.clone();
-                Box::pin(async move { s.create_folder(&path).await })
-            })
-            .await?;
+            let status = self
+                .run_once(account, |s| {
+                    let path = path.clone();
+                    Box::pin(async move {
+                        s.create_folder(&path).await?;
+                        s.examine(&path).await
+                    })
+                })
+                .await?;
             let folder = self.store.upsert_folder(account, &path, Some(&delimiter), None)?;
+            self.store.set_uid_validity(folder, status.uid_validity)?;
             info!(%folder, inside = parent.is_some(), "folder created");
             Ok(FolderEdit::Created { folder, name: name.trim().to_string() })
         }
@@ -171,22 +186,23 @@ impl SessionPool {
                 .iter()
                 .find(|i| i.role == Some(FolderRole::Inbox))
                 .map_or_else(|| "INBOX".to_string(), |i| i.path.clone());
-            let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let asked = Arc::new(AtomicBool::new(false));
             self.run_alone(f.account_id, |s| {
                 let (from, to, inbox, asked) = (f.path.clone(), path.clone(), inbox.clone(), asked.clone());
                 Box::pin(async move {
                     // A second try after the rename was sent and its connection lost: it
                     // may have got through. Only then; a first try that never got that far
                     // says nothing about a folder with the new name on the server.
-                    if asked.load(std::sync::atomic::Ordering::SeqCst) {
+                    if asked.load(Ordering::SeqCst) {
                         let there = s.list_folders().await?;
                         if !there.iter().any(|f| f.path == from) && there.iter().any(|f| f.path == to) {
-                            return Ok(());
+                            return same_mailbox(f.uid_validity, s.examine(&to).await?.uid_validity);
                         }
                     }
+                    same_mailbox(f.uid_validity, s.examine(&from).await?.uid_validity)?;
                     // Servers refuse to rename the folder a connection has open.
                     s.examine(&inbox).await?;
-                    asked.store(true, std::sync::atomic::Ordering::SeqCst);
+                    asked.store(true, Ordering::SeqCst);
                     s.rename_folder(&from, &to).await
                 })
             })
@@ -199,11 +215,20 @@ impl SessionPool {
         .await
     }
 
-    /// Delete a folder. The mail in it goes to Trash first when the account has one.
+    /// Delete a folder with the promise that its mail goes to Trash.
     /// Returns the account, what happened, and the Trash folder if mail landed there.
     pub async fn delete_folder(
         &self,
         folder: FolderId,
+    ) -> Result<(AccountId, FolderEdit, Option<FolderId>), EngineError> {
+        self.delete_folder_confirmed(folder, false).await
+    }
+
+    /// The caller records the choice made in the confirmation dialog, before queuing the job.
+    pub async fn delete_folder_confirmed(
+        &self,
+        folder: FolderId,
+        permanent: bool,
     ) -> Result<(AccountId, FolderEdit, Option<FolderId>), EngineError> {
         let f = self.store.folder(folder)?;
         let _edit = self.leaving.folder_edit(f.account_id);
@@ -221,53 +246,35 @@ impl SessionPool {
             return Err(EngineError::Invalid("Delete or move the folders inside it first.".into()));
         }
         // Mail in a folder that already sits inside Trash is not moved up into Trash.
-        let trash = folders.iter().find(|t| t.role == Some(FolderRole::Trash)).filter(|t| !inside(t, &f));
+        let trash = folders
+            .iter()
+            .find(|t| t.role == Some(FolderRole::Trash) && t.selectable)
+            .filter(|t| !inside(t, &f));
+        if permanent == trash.is_some() {
+            return Err(EngineError::Invalid("Trash changed. Sync and confirm the folder deletion again.".into()));
+        }
         let inbox = folders
             .iter()
             .find(|i| i.role == Some(FolderRole::Inbox))
             .map_or_else(|| "INBOX".to_string(), |i| i.path.clone());
         let span = info_span!("delete_folder", account = %f.account_id, %folder);
         async {
-            // A second try on a new connection finds the mail already moved: the first count stands.
-            let moved = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let messages = self
+            let job = Arc::new(Removal::new(&f, inbox, trash.cloned()));
+            let outcome = self
                 .run_alone(f.account_id, |s| {
-                    let (path, inbox, moved, asked) = (f.path.clone(), inbox.clone(), moved.clone(), asked.clone());
-                    let trash = trash.map(|t| t.path.clone());
-                    let selectable = f.selectable;
-                    Box::pin(async move {
-                        // A second try after the delete was sent and its connection lost: it
-                        // may have got through. Only then; a folder that is gone for another
-                        // reason (renamed elsewhere) is not our work, and the server says so.
-                        if asked.load(std::sync::atomic::Ordering::SeqCst)
-                            && !s.list_folders().await?.iter().any(|f| f.path == path)
-                        {
-                            return Ok(moved.load(std::sync::atomic::Ordering::SeqCst));
-                        }
-                        let mut count = 0;
-                        if selectable {
-                            s.select(&path).await?;
-                            let uids = s.all_uids().await?;
-                            if let Some(trash) = &trash {
-                                for chunk in uids.chunks(UIDS_PER_COMMAND) {
-                                    s.move_messages(chunk, trash).await?;
-                                    moved.fetch_add(chunk.len(), std::sync::atomic::Ordering::SeqCst);
-                                }
-                                count = moved.load(std::sync::atomic::Ordering::SeqCst);
-                            } else {
-                                count = uids.len();
-                                moved.store(count, std::sync::atomic::Ordering::SeqCst);
-                            }
-                            // Servers refuse to delete the folder a connection has open.
-                            s.examine(&inbox).await?;
-                        }
-                        asked.store(true, std::sync::atomic::Ordering::SeqCst);
-                        s.delete_folder(&path).await?;
-                        Ok(count)
-                    })
+                    let job = job.clone();
+                    Box::pin(async move { job.remove(s).await })
                 })
-                .await?;
+                .await;
+            let messages = job.count.load(Ordering::SeqCst);
+            if let Err(e) = outcome {
+                if trash.is_some() && (messages > 0 || job.moving.load(Ordering::SeqCst)) {
+                    return Err(EngineError::Server(format!(
+                        "Folder deletion incomplete. Check Trash and the original folder. {e}"
+                    )));
+                }
+                return Err(e);
+            }
             self.store.remove_folder(folder)?;
             info!(messages, to_trash = trash.is_some(), "folder deleted");
             let edit = FolderEdit::Deleted { name: f.display_name(), messages, to_trash: trash.is_some() };
@@ -275,5 +282,95 @@ impl SessionPool {
         }
         .instrument(span)
         .await
+    }
+}
+
+/// State kept when a pooled connection has to be replaced during folder removal.
+struct Removal {
+    source: rustle_domain::Folder,
+    trash: Option<rustle_domain::Folder>,
+    inbox: String,
+    temporary: String,
+    count: AtomicUsize,
+    moving: AtomicBool,
+    asked: AtomicBool,
+}
+
+impl Removal {
+    fn new(source: &rustle_domain::Folder, inbox: String, trash: Option<rustle_domain::Folder>) -> Self {
+        let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let stamp = elapsed.as_nanos();
+        let temporary = format!("{}-Rustle-{stamp}", source.path);
+        Self {
+            source: source.clone(),
+            trash,
+            inbox,
+            temporary,
+            count: AtomicUsize::new(0),
+            moving: AtomicBool::new(false),
+            asked: AtomicBool::new(false),
+        }
+    }
+
+    async fn remove(&self, s: &mut dyn MailSession) -> Result<(), EngineError> {
+        let path = &self.source.path;
+        if self.asked.load(Ordering::SeqCst) {
+            // The DELETE reply was lost. Never delete a replacement by the old name.
+            let target = if self.trash.is_some() { &self.temporary } else { path };
+            if !s.list_folders().await?.iter().any(|f| f.path == *target) {
+                return Ok(());
+            }
+            return Err(EngineError::Invalid("Could not confirm folder deletion. Sync and check the folder.".into()));
+        }
+        if self.moving.load(Ordering::SeqCst) {
+            // On servers without MOVE a COPY may already have succeeded.
+            return Err(EngineError::Invalid("Could not confirm a move to Trash.".into()));
+        }
+        if let Some(trash) = &self.trash {
+            same_mailbox(trash.uid_validity, s.examine(&trash.path).await?.uid_validity)?;
+        }
+        same_mailbox(self.source.uid_validity, s.select(path).await?.uid_validity)?;
+        let uids = s.all_uids().await?;
+        if let Some(trash) = &self.trash {
+            for chunk in uids.chunks(UIDS_PER_COMMAND) {
+                self.moving.store(true, Ordering::SeqCst);
+                s.move_messages(chunk, &trash.path).await?;
+                self.moving.store(false, Ordering::SeqCst);
+                self.count.fetch_add(chunk.len(), Ordering::SeqCst);
+            }
+            if !s.all_uids().await?.is_empty() {
+                return Err(EngineError::Invalid("New mail arrived. The folder was kept.".into()));
+            }
+            self.remove_empty(s).await
+        } else {
+            // Only reached after explicit confirmation of permanent deletion.
+            self.count.store(uids.len(), Ordering::SeqCst);
+            s.examine(&self.inbox).await?;
+            self.asked.store(true, Ordering::SeqCst);
+            s.delete_folder(path).await
+        }
+    }
+
+    /// IMAP has no DELETE IF EMPTY. First take the old delivery address out of
+    /// service with RENAME. Never delete the original path after a move to Trash.
+    async fn remove_empty(&self, s: &mut dyn MailSession) -> Result<(), EngineError> {
+        s.examine(&self.inbox).await?;
+        s.rename_folder(&self.source.path, &self.temporary).await?;
+        let status = s.examine(&self.temporary).await?;
+        s.examine(&self.inbox).await?;
+        let result = if status.exists > 0 || Some(status.uid_validity) != self.source.uid_validity {
+            Err(EngineError::Invalid("The folder changed or received new mail. Its contents were kept.".into()))
+        } else {
+            self.asked.store(true, Ordering::SeqCst);
+            s.delete_folder(&self.temporary).await
+        };
+        if let Err(e) = &result
+            && !e.connection_lost()
+            && let Err(restore) = s.rename_folder(&self.temporary, &self.source.path).await
+        {
+            tracing::warn!(error = %restore, "could not restore the folder name after deletion failed");
+            return Err(EngineError::Invalid("Sync to see the folder with its temporary Rustle name.".into()));
+        }
+        result
     }
 }

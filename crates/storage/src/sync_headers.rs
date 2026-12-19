@@ -1,0 +1,179 @@
+//! Store a batch of IMAP headers and its high-water mark together.
+
+use rusqlite::{OptionalExtension, params};
+use rustle_domain::{Account, Folder, FolderId, FolderRole, MessageHeaders, MessageId};
+
+use crate::{LOCAL_FLAGS_WIN, Result, Store, StoreError, threads, write_tx};
+
+impl Store {
+    /// Reject LIST responses from an old host under the same lock as the cache update.
+    pub fn apply_folder_listing<'a>(
+        &self,
+        account: &Account,
+        folders: impl Iterator<Item = (&'a str, Option<&'a str>, Option<FolderRole>, bool)>,
+    ) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        let imap = &account.config.imap;
+        let id = account.id.0;
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM accounts
+             WHERE id = ?1 AND imap_host = ?2 AND imap_port = ?3 AND imap_security = ?4)",
+            params![id, imap.host, imap.port, imap.security.as_str()],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(StoreError::NotFound("incoming server changed during sync".into()));
+        }
+        let mut old = tx
+            .prepare("SELECT path, id FROM folders WHERE account_id = ?1")?
+            .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+        for (path, delimiter, role, selectable) in folders {
+            old.remove(path);
+            tx.execute(
+                "INSERT INTO folders (id, account_id, path, delimiter, role, selectable)
+                 VALUES ((SELECT max(coalesce((SELECT max(id) FROM folders), 0), last) + 1
+                     FROM id_floors WHERE name = 'folders'), ?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (account_id, path) DO UPDATE SET delimiter = excluded.delimiter,
+                     role = excluded.role, selectable = excluded.selectable",
+                params![id, path, delimiter, role.map(|r| r.as_str()), selectable],
+            )?;
+        }
+        for folder in old.values() {
+            tx.execute("DELETE FROM folders WHERE id = ?1", [folder])?;
+        }
+        tx.commit()?;
+        Ok(old.len())
+    }
+
+    /// A server acknowledgement can arrive after UIDVALIDITY changed locally.
+    pub fn remove_moved_uids(&self, folder: FolderId, validity: Option<u32>, uids: &[u32]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        {
+            let mut stmt = tx.prepare(
+                "DELETE FROM messages WHERE folder_id = ?1 AND uid = ?2
+                 AND EXISTS(SELECT 1 FROM folders WHERE id = ?1 AND uid_validity IS ?3)",
+            )?;
+            for uid in uids {
+                stmt.execute(params![folder.0, uid, validity])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// This survives moving away the newest message, or even the entire cached window.
+    pub fn highest_seen_uid(&self, folder: FolderId) -> Result<Option<u32>> {
+        Ok(self.conn().query_row("SELECT highest_seen_uid FROM folders WHERE id = ?1", [folder.0], |r| r.get(0))?)
+    }
+
+    /// The folder must still belong to the same account and mailbox when this batch commits.
+    pub fn save_sync_headers(
+        &self,
+        expected: &Folder,
+        validity: u32,
+        msgs: &[MessageHeaders],
+    ) -> Result<Vec<(u32, MessageId)>> {
+        self.write_headers(expected.id, Some((expected, validity)), msgs)
+    }
+
+    /// Insert or update message headers in one transaction.
+    /// Returns the messages that were not in the folder before, as (UID, id).
+    pub fn upsert_messages(&self, folder: FolderId, msgs: &[MessageHeaders]) -> Result<Vec<(u32, MessageId)>> {
+        self.write_headers(folder, None, msgs)
+    }
+
+    fn write_headers(
+        &self,
+        folder: FolderId,
+        expected: Option<(&Folder, u32)>,
+        msgs: &[MessageHeaders],
+    ) -> Result<Vec<(u32, MessageId)>> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        if let Some((f, validity)) = expected
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM folders
+                 WHERE id = ?1 AND account_id = ?2 AND path = ?3 AND uid_validity = ?4)",
+                params![folder.0, f.account_id.0, f.path, validity],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(StoreError::NotFound("folder changed during sync".into()));
+        }
+        let mut added = Vec::new();
+        {
+            let (account, sent): (i64, bool) = tx
+                .query_row("SELECT account_id, role IS 'sent' FROM folders WHERE id = ?1", [folder.0], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(folder.to_string()))?;
+            // People seen in new mail, for suggestions: who wrote it, and who you wrote to.
+            let mut person = tx.prepare(
+                "INSERT INTO known_addresses (account_id, email, name, score)
+                 SELECT ?1, lower(?2), NULLIF(trim(?3), ''), ?4 WHERE ?2 LIKE '%@%'
+                 ON CONFLICT (account_id, email) DO UPDATE SET
+                    score = score + excluded.score, name = COALESCE(excluded.name, name)",
+            )?;
+            let mut known = tx.prepare("SELECT 1 FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
+            let mut stmt = tx.prepare(
+                // Never the id of a deleted mail (migration 34).
+                "INSERT INTO messages (id, folder_id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header, has_attachments)
+                 VALUES ((SELECT max(coalesce((SELECT max(id) FROM messages), 0), last) + 1 FROM id_floors WHERE name = 'messages'),
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT (folder_id, uid) DO UPDATE SET
+                    subject = excluded.subject, from_name = excluded.from_name,
+                    from_email = excluded.from_email, to_json = excluded.to_json,
+                    date = excluded.date,
+                    flags = CASE
+                        WHEN messages.flags_changed_at > unixepoch() - ?12 THEN messages.flags
+                        ELSE excluded.flags END,
+                    size = excluded.size,
+                    message_id_header = excluded.message_id_header,
+                    -- Once the message was downloaded the mark is exact; headers are only a guess.
+                    has_attachments = CASE
+                        WHEN EXISTS (SELECT 1 FROM message_bodies b WHERE b.message_id = messages.id)
+                        THEN messages.has_attachments ELSE excluded.has_attachments END",
+            )?;
+            for m in msgs {
+                let is_new = !known.exists(params![folder.0, m.uid as i64])?;
+                let to_json = serde_json::to_string(&m.to).unwrap_or_else(|_| "[]".into());
+                stmt.execute(params![
+                    folder.0,
+                    m.uid as i64,
+                    m.subject,
+                    m.from.as_ref().and_then(|a| a.name.clone()),
+                    m.from.as_ref().map(|a| a.email.clone()),
+                    to_json,
+                    m.date,
+                    m.flags.to_bits(),
+                    m.size as i64,
+                    m.message_id_header,
+                    m.has_attachments,
+                    LOCAL_FLAGS_WIN,
+                ])?;
+                if is_new {
+                    let row = tx.last_insert_rowid();
+                    added.push((m.uid, MessageId(row)));
+                    threads::join_thread(&tx, account, row, &m.subject, m.message_id_header.as_deref(), &m.references)?;
+                    if let Some(from) = &m.from {
+                        person.execute(params![account, from.email, from.name, 1])?;
+                    }
+                    for to in m.to.iter().filter(|_| sent) {
+                        person.execute(params![account, to.email, to.name, 3])?;
+                    }
+                }
+            }
+        }
+        if let Some(last) = msgs.iter().map(|m| m.uid).max() {
+            tx.execute(
+                "UPDATE folders SET highest_seen_uid = max(coalesce(highest_seen_uid, 0), ?2) WHERE id = ?1",
+                params![folder.0, last],
+            )?;
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+}

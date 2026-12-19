@@ -135,6 +135,9 @@ impl MailSession for FakeSession {
     }
 
     async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, EngineError> {
+        if std::mem::take(&mut self.state.lock().unwrap().refuse_flags) {
+            return Err(EngineError::Server("flag query refused".into()));
+        }
         self.state.lock().unwrap().flag_fetches += 1;
         self.with_selected(|f| uids.iter().filter_map(|u| f.messages.get(u).map(|m| (*u, m.flags))).collect())
     }
@@ -239,6 +242,9 @@ impl MailSession for FakeSession {
                 references: h.references,
             },
         );
+        if std::mem::take(&mut st.lose_append_answer) {
+            return Err(EngineError::Lost("append answer lost".into()));
+        }
         Ok(())
     }
 
@@ -256,11 +262,16 @@ impl MailSession for FakeSession {
         if !st.folders.contains_key(dest) {
             return Err(EngineError::Server(format!("no folder {dest}")));
         }
+        let copy_only = std::mem::take(&mut st.lose_copy_answer);
         let mut moving = Vec::new();
         {
             let src = st.folders.get_mut(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
             for uid in uids {
-                if let Some(m) = src.messages.remove(uid) {
+                if copy_only {
+                    if let Some(m) = src.messages.get(uid) {
+                        moving.push((m.clone(), src.raw.get(uid).cloned()));
+                    }
+                } else if let Some(m) = src.messages.remove(uid) {
                     moving.push((m, src.raw.remove(uid)));
                 }
             }
@@ -273,6 +284,9 @@ impl MailSession for FakeSession {
                 dst.raw.insert(m.uid, raw);
             }
             dst.messages.insert(m.uid, m);
+        }
+        if copy_only {
+            return Err(EngineError::Lost("COPY answer lost".into()));
         }
         Ok(())
     }
@@ -340,7 +354,7 @@ impl MailSession for FakeSession {
 
     async fn delete_folder(&mut self, path: &str) -> Result<(), EngineError> {
         let mut st = self.state.lock().unwrap();
-        if st.fail_actions {
+        if st.fail_actions || st.refuse_delete {
             return Err(st.failure("simulated folder failure"));
         }
         if self.selected.as_deref() == Some(path) {
@@ -381,6 +395,9 @@ impl MailSession for FakeSession {
     async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, bool), EngineError> {
         let before = self.with_selected(|f| (f.uid_validity, fingerprint(f)))?;
         self.state.lock().unwrap().idles += 1;
+        if self.state.lock().unwrap().refuse_idle {
+            return Err(EngineError::Server("IDLE refused".into()));
+        }
         let _waiting = Idling::start(&self.state);
         let give_up = tokio::time::Instant::now() + max;
         loop {

@@ -417,7 +417,7 @@ async fn a_folder_delete_without_trash_counts_its_mail_on_the_second_try_too() {
     let pool = s.pool();
     pool.fetch_body(s.first_inbox_message().id).await.unwrap();
     s.server.lose_answer_of_next_folder_delete();
-    let (_, edit, _) = pool.delete_folder(folder_id(&s, "Old")).await.unwrap();
+    let (_, edit, _) = pool.delete_folder_confirmed(folder_id(&s, "Old"), true).await.unwrap();
     assert!(matches!(edit, rustle_engine::FolderEdit::Deleted { messages: 3, .. }), "{edit:?}");
 }
 
@@ -462,7 +462,7 @@ async fn a_folder_delete_whose_answer_got_lost_still_counts_as_done() {
     pool.fetch_body(s.first_inbox_message().id).await.unwrap();
     s.server.lose_answer_of_next_folder_delete();
     let old = folder_id(&s, "Old");
-    pool.delete_folder(old).await.unwrap();
+    pool.delete_folder_confirmed(old, true).await.unwrap();
     assert!(s.store.folder(old).is_err(), "gone here too");
 }
 
@@ -573,7 +573,7 @@ async fn a_folder_is_removed_with_no_other_connection_open() {
     b.unwrap();
     s.server.slow_open(None);
     assert_eq!(s.server.open_connections(), 2);
-    pool.delete_folder(folder_id(&s, "Old")).await.unwrap();
+    pool.delete_folder_confirmed(folder_id(&s, "Old"), true).await.unwrap();
     assert_eq!(s.server.open_connections(), 1);
 }
 

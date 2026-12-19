@@ -53,8 +53,10 @@ pub enum Command {
         folder: FolderId,
         name: String,
     },
-    /// Delete a folder; its mail goes to Trash first when the account has one.
+    /// Delete a folder after moving its contents to Trash.
     DeleteFolder(FolderId),
+    /// The user explicitly confirmed deleting the folder and its contents for good.
+    ExpungeFolder(FolderId),
     /// Sign in, check the login, save the account, then sync it.
     AddAccount {
         config: AccountConfig,
@@ -93,8 +95,10 @@ pub enum Command {
         messages: Vec<MessageId>,
         to: FolderId,
     },
-    /// Move to Trash, or delete for good when already in Trash.
+    /// Move to Trash. A missing destination always stops the operation.
     Delete(Vec<MessageId>),
+    /// The user explicitly confirmed deletion for good for this set of messages.
+    Expunge(Vec<MessageId>),
     /// Download the web pictures an open message shows.
     FetchImages {
         message: MessageId,
@@ -152,6 +156,7 @@ impl Command {
             }
             Command::RenameFolder { folder, .. } => format!("RenameFolder folder={folder}"),
             Command::DeleteFolder(f) => format!("DeleteFolder folder={f}"),
+            Command::ExpungeFolder(f) => format!("ExpungeFolder folder={f}"),
             Command::AddAccount { .. } => "AddAccount".into(),
             Command::SignIn { account, servers, .. } => format!("SignIn {account} new_servers={}", servers.is_some()),
             Command::RemoveAccount(a) => format!("RemoveAccount {a}"),
@@ -170,6 +175,7 @@ impl Command {
             }
             Command::Move { messages, to } => format!("Move count={} to={to}", messages.len()),
             Command::Delete(messages) => format!("Delete count={}", messages.len()),
+            Command::Expunge(messages) => format!("Expunge count={}", messages.len()),
             Command::FetchImages { message, urls } => format!("FetchImages message={} count={}", message.0, urls.len()),
             Command::RunRules(folder) => format!("RunRules folder={}", folder.0),
             Command::Unsubscribe { message, .. } => format!("Unsubscribe message={}", message.0),

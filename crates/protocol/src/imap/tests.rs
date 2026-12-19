@@ -26,6 +26,10 @@ fn roles_from_names() {
     assert_eq!(role_from_name("Verzonden items"), Some(FolderRole::Sent));
     assert_eq!(role_from_name("[Gmail]/Spam"), Some(FolderRole::Junk));
     assert_eq!(role_from_name("Projects/2026"), None);
+    assert_eq!(listed_role("Project.Spam", Some("/")), None);
+    assert_eq!(listed_role("Project.Spam", Some(".")), Some(FolderRole::Junk));
+    assert_eq!(listed_role("Project/Trash", None), None);
+    assert_eq!(listed_role("Project/INBOX", Some("/")), None);
 }
 
 /// A fake server on a local port. It sends `greeting` (if any), answers the
@@ -209,6 +213,7 @@ async fn a_no_to_a_fetch_a_folder_list_or_a_delete_is_an_error() {
     assert!(refused(conn.fetch_headers(&[1, 2]).await.unwrap_err()), "not: no headers");
     assert!(refused(conn.fetch_raw(1).await.unwrap_err()), "not: the mail is gone");
     assert!(refused(conn.list_folders().await.unwrap_err()), "not: no folders");
+    conn.caps = Some(ServerCaps { uidplus: true, ..Default::default() });
     assert!(refused(conn.expunge_messages(&[1]).await.unwrap_err()), "not: deleted");
     // The connection is still in step: the next answer is read as its own.
     assert!(refused(conn.fetch_raw(1).await.unwrap_err()));
@@ -742,4 +747,12 @@ async fn news_told_during_a_command_ends_the_next_wait_at_once() {
     // Told once: a fresh look at the folder starts quiet again.
     conn.examine("INBOX").await.unwrap();
     assert!(!conn.news);
+}
+
+#[tokio::test]
+async fn without_uidplus_no_copy_or_deletion_is_started() {
+    // Every UID command here would receive NO. Refuse before even asking.
+    let mut conn = connection_answering_uid_commands_with("{tag} NO unexpected UID command\r\n").await;
+    assert!(matches!(conn.expunge_messages(&[1]).await, Err(ProtocolError::Unsupported(_))));
+    assert!(matches!(conn.move_messages(&[1], "Trash").await, Err(ProtocolError::Unsupported(_))));
 }

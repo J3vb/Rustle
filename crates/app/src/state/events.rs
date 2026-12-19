@@ -283,7 +283,11 @@ impl MailState {
                 self.leave_hidden_folder();
             }
             Event::FolderEditFailed { folder, error } => {
-                self.status = Status::Error(format!("Folder not changed: {error}"));
+                self.status = Status::Error(if folder.is_some() {
+                    format!("Folder change failed: {error}")
+                } else {
+                    format!("Folder not changed: {error}")
+                });
                 if let Some(folder) = folder {
                     self.settle_failed_edit(*folder);
                 }

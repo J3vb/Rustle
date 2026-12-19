@@ -35,7 +35,7 @@ async fn delete_in_trash_is_for_good() {
     s.server.deliver("Trash", "Old", "x@y.be", 1);
     s.sync().await;
     let m = s.store.list_messages(folder(&s, "Trash").id, 10, 0).unwrap().remove(0);
-    s.pool().delete_messages(&[m.id]).await.unwrap();
+    s.pool().delete_confirmed(&[m.id], true).await.unwrap();
     assert!(s.server.uids("Trash").is_empty());
     s.sync().await;
     assert_eq!(folder(&s, "Trash").total, 0);
@@ -47,7 +47,7 @@ async fn no_trash_folder_means_delete_for_good() {
     s.server.deliver("INBOX", "Bye", "x@y.be", 1);
     s.sync().await;
     let m = s.first_inbox_message();
-    s.pool().delete_messages(&[m.id]).await.unwrap();
+    s.pool().delete_confirmed(&[m.id], true).await.unwrap();
     assert!(s.server.uids("INBOX").is_empty());
 }
 
@@ -334,4 +334,47 @@ fn many_quick_deletes_are_a_few_looks_at_trash_not_one_each() {
     assert!((1..=4).contains(&looks), "{looks} looks at Trash for {} deletes", ids.len());
     assert_eq!(folder(&s, "Trash").total, 8, "and Trash still shows every mail");
     handle.shutdown();
+}
+
+#[tokio::test]
+async fn a_normal_delete_never_becomes_a_permanent_delete() {
+    let s = with_trash();
+    s.server.deliver("INBOX", "keep", "x@example.com", 1);
+    s.sync().await;
+    let mail = s.first_inbox_message();
+    s.store.set_folder_selectable(s.account.id, "Trash", false).unwrap();
+    assert!(s.pool().delete_messages(&[mail.id]).await.is_err());
+    s.store.remove_folder(folder_id(&s, "Trash")).unwrap();
+    assert!(s.pool().delete_messages(&[mail.id]).await.is_err());
+    assert_eq!(s.server.uids("INBOX"), [mail.uid]);
+    assert_eq!(s.first_inbox_message().id, mail.id);
+}
+
+#[tokio::test]
+async fn a_refused_move_preserves_the_oldest_cached_message_and_its_identity() {
+    let s = with_trash();
+    s.server.deliver("INBOX", "keep", "x@example.com", 1);
+    s.server.deliver("INBOX", "new", "x@example.com", 2);
+    s.sync().await;
+    let oldest = s.store.list_messages(s.inbox().id, 10, 0).unwrap().pop().unwrap();
+    s.server.fail_actions(true);
+    assert!(s.pool().move_messages(&[oldest.id], folder_id(&s, "Archive")).await.is_err());
+    s.server.fail_actions(false);
+    s.sync().await;
+    assert_eq!(s.store.message_location(oldest.id).unwrap().uid, 1);
+    assert_eq!(s.store.older_on_server(s.inbox().id).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_lost_copy_answer_is_not_replayed_on_a_fresh_connection() {
+    let s = with_trash();
+    s.server.deliver("INBOX", "keep", "x@example.com", 1);
+    s.sync().await;
+    let pool = s.pool();
+    let mail = s.first_inbox_message();
+    pool.fetch_body(mail.id).await.unwrap();
+    s.server.lose_answer_of_next_copy();
+    assert!(pool.move_messages(&[mail.id], folder_id(&s, "Archive")).await.is_err());
+    assert_eq!(s.server.uids("Archive"), [1]);
+    assert_eq!(s.server.uids("INBOX"), [1]);
 }

@@ -189,10 +189,10 @@ async fn deleting_a_folder_without_a_trash_deletes_its_mail_for_good() {
     s.server.add_folder("Empty", None);
     s.server.deliver("Old", "bye", "a@example.com", 1);
     s.sync().await;
-    let (_, edit, landed) = s.pool().delete_folder(folder_id(&s, "Old")).await.unwrap();
+    let (_, edit, landed) = s.pool().delete_folder_confirmed(folder_id(&s, "Old"), true).await.unwrap();
     assert_eq!(edit, FolderEdit::Deleted { name: "Old".into(), messages: 1, to_trash: false });
     assert_eq!(landed, None);
-    let (_, edit, landed) = s.pool().delete_folder(folder_id(&s, "Empty")).await.unwrap();
+    let (_, edit, landed) = s.pool().delete_folder_confirmed(folder_id(&s, "Empty"), true).await.unwrap();
     assert_eq!(edit, FolderEdit::Deleted { name: "Empty".into(), messages: 0, to_trash: false });
     assert_eq!(landed, None);
     assert_eq!(folder_paths(&s), ["INBOX", "Sent"]);
@@ -284,4 +284,68 @@ async fn only_trash_and_junk_can_be_emptied() {
     assert!(err.to_string().contains("Only Trash and Junk"), "{err}");
     assert_eq!(s.store.count_messages(s.inbox().id).unwrap(), 1);
     assert!(s.server.flags("INBOX", 1).is_some());
+}
+
+#[tokio::test]
+async fn replacement_folders_are_never_emptied_renamed_or_deleted() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Work", None);
+    s.sync().await;
+    s.server.reset_uid_validity("Trash");
+    s.server.reset_uid_validity("Work");
+    s.server.deliver("Trash", "keep", "x@example.com", 1);
+    s.server.deliver("Work", "keep", "x@example.com", 2);
+    let pool = s.pool();
+    let work = folder_id(&s, "Work");
+    assert!(pool.empty_folder(folder_id(&s, "Trash")).await.is_err());
+    assert!(pool.rename_folder(work, "New").await.is_err());
+    assert!(pool.delete_folder(work).await.is_err());
+    assert_eq!(s.server.uids("Trash"), [1]);
+    assert_eq!(s.server.uids("Work"), [1]);
+}
+
+#[tokio::test]
+async fn deleting_to_trash_stops_if_trash_disappeared_before_confirmation() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Work", None);
+    s.server.deliver("Work", "keep", "x@example.com", 1);
+    s.sync().await;
+    let work = folder_id(&s, "Work");
+    s.server.remove_folder("Trash");
+    s.sync().await;
+    assert!(s.pool().delete_folder(work).await.is_err());
+    assert_eq!(s.server.uids("Work"), [1]);
+}
+
+#[tokio::test]
+async fn mail_arriving_during_a_folder_delete_is_safe() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Work", None);
+    s.server.deliver("Work", "original", "x@example.com", 1);
+    s.sync().await;
+    let server = s.server.clone();
+    s.server.after_next_uid_list(move || {
+        server.deliver("Work", "late", "x@example.com", 2);
+    });
+    let err = s.pool().delete_folder(folder_id(&s, "Work")).await.unwrap_err();
+    assert!(err.to_string().contains("Trash"), "{err}");
+    assert_eq!(s.server.uids("Work"), [2]);
+    assert_eq!(s.server.uids("Trash"), [1]);
+}
+
+#[tokio::test]
+async fn a_refused_folder_delete_reports_mail_already_in_trash() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Work", None);
+    s.server.deliver("Work", "keep", "x@example.com", 1);
+    s.sync().await;
+    s.server.refuse_folder_delete();
+    let err = s.pool().delete_folder(folder_id(&s, "Work")).await.unwrap_err();
+    assert!(err.to_string().contains("Trash"), "{err}");
+    assert!(s.server.has_folder("Work"));
+    assert_eq!(s.server.uids("Trash"), [1]);
 }

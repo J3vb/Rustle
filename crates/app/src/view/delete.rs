@@ -53,8 +53,13 @@ impl MailView {
     /// Keep a delete back for [`UNDO_TIME`]. The mail is out of the list already; Undo brings it
     /// back without the mail server ever hearing of it. A delete that was still waiting goes out now.
     fn hold_delete(&mut self, cmds: Vec<Command>, cx: &mut Context<Self>) {
-        let ids: Vec<MessageId> =
-            cmds.iter().flat_map(|c| if let Command::Delete(ids) = c { ids.clone() } else { Vec::new() }).collect();
+        let ids: Vec<MessageId> = cmds
+            .iter()
+            .flat_map(|c| match c {
+                Command::Delete(ids) | Command::Expunge(ids) => ids.clone(),
+                _ => Vec::new(),
+            })
+            .collect();
         // Held first: when the delete before this one is refused, the list is read again.
         self.state.hold_back(&ids);
         if self.send_held_delete() {
@@ -87,6 +92,10 @@ impl MailView {
                 Command::Delete(ids) => {
                     let ids = self.state.still_held(&ids);
                     (!ids.is_empty()).then_some(Command::Delete(ids))
+                }
+                Command::Expunge(ids) => {
+                    let ids = self.state.still_held(&ids);
+                    (!ids.is_empty()).then_some(Command::Expunge(ids))
                 }
                 other => Some(other),
             })

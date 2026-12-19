@@ -67,6 +67,11 @@ struct State {
     slow_changed_since: Option<std::time::Duration>,
     /// The next folder delete is done, but its connection is lost before the answer.
     lose_delete_answer: bool,
+    lose_append_answer: bool,
+    lose_copy_answer: bool,
+    refuse_delete: bool,
+    refuse_flags: bool,
+    refuse_idle: bool,
     /// Opening this folder loses the connection, this many times more.
     lose_on: Vec<(String, u32)>,
     open_connections: u32,
@@ -528,6 +533,26 @@ impl FakeBackend {
     /// The next folder delete gets through, but the connection is lost before the answer.
     pub fn lose_answer_of_next_folder_delete(&self) {
         self.state.lock().unwrap().lose_delete_answer = true;
+    }
+
+    pub fn lose_answer_of_next_append(&self) {
+        self.state.lock().unwrap().lose_append_answer = true;
+    }
+
+    pub fn lose_answer_of_next_copy(&self) {
+        self.state.lock().unwrap().lose_copy_answer = true;
+    }
+
+    pub fn refuse_folder_delete(&self) {
+        self.state.lock().unwrap().refuse_delete = true;
+    }
+
+    pub fn refuse_next_flag_fetch(&self) {
+        self.state.lock().unwrap().refuse_flags = true;
+    }
+
+    pub fn refuse_idle(&self) {
+        self.state.lock().unwrap().refuse_idle = true;
     }
 
     /// Make "which flags changed since" take this long.

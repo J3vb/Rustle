@@ -238,3 +238,95 @@ fn idle_watches_inbox_again_after_a_rule_refreshes_another_folder() {
     assert_eq!(new_mail_subjects(&events), vec!["Still watched"]);
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn backfill_after_emptying_the_local_window_is_not_new_mail() {
+    let s = setup();
+    for date in 1..=4 {
+        s.server.deliver("INBOX", "old", "x@example.com", date);
+    }
+    let opts = SyncOptions { initial_window: 2, ..Default::default() };
+    s.sync_with(&opts).await;
+    let ids: Vec<_> = s.store.list_messages(s.inbox().id, 2, 0).unwrap().into_iter().map(|m| m.id).collect();
+    s.pool().move_messages(&ids, folder_id(&s, "Sent")).await.unwrap();
+    s.server.deliver("INBOX", "new", "x@example.com", 5);
+    let report = s.sync_with(&opts).await;
+    assert_eq!(report.new_messages, 2);
+    assert_eq!(report.new_mail.len(), 1);
+    assert_eq!(report.new_mail[0].subject, "new");
+}
+
+#[tokio::test]
+async fn changing_the_incoming_server_drops_only_that_mail_cache() {
+    let s = setup();
+    s.server.deliver("INBOX", "old", "x@example.com", 1);
+    s.sync().await;
+    let mail = s.first_inbox_message();
+    let mut cfg = s.account.config.clone();
+    cfg.smtp.host = "new-smtp.example.com".into();
+    s.store.set_servers(s.account.id, &cfg.imap, &cfg.smtp).unwrap();
+    assert!(s.store.message_location(mail.id).is_ok());
+    cfg.imap.host = "new-imap.example.com".into();
+    s.store.set_servers(s.account.id, &cfg.imap, &cfg.smtp).unwrap();
+    assert!(s.store.message_location(mail.id).is_err());
+    assert!(s.store.list_folders(s.account.id).unwrap().is_empty());
+    let stale = sync_account(&s.store, &s.server, s.creds.as_ref(), &s.account, &SyncOptions::default()).await;
+    assert!(stale.is_err());
+    assert!(s.store.list_folders(s.account.id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_late_header_batch_cannot_write_into_a_renamed_folder() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    s.sync().await;
+    s.server.deliver("Work", "old", "x@example.com", 1);
+    let store = s.store.clone();
+    let account = s.account.id;
+    let work = folder_id(&s, "Work");
+    s.server.after_next_uid_list(move || {
+        store.rename_folder(account, "Work", "New", "/").unwrap();
+    });
+    let report = s.sync().await;
+    assert!(!report.folder_errors.is_empty());
+    assert_eq!(s.store.count_messages(work).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_failed_flag_fetch_does_not_consume_new_mail() {
+    let s = setup();
+    s.server.deliver("INBOX", "old", "x@example.com", 1);
+    s.sync().await;
+    s.server.deliver("INBOX", "new", "x@example.com", 2);
+    s.server.refuse_next_flag_fetch();
+    assert_eq!(s.sync().await.folder_errors.len(), 1);
+    let next = s.sync().await;
+    assert_eq!(next.new_mail.len(), 1);
+    assert_eq!(next.new_mail[0].subject, "new");
+}
+
+#[test]
+fn manual_sync_requested_during_a_sync_runs_afterwards() {
+    let s = setup();
+    s.server.slow_open(Some(Duration::from_millis(50)));
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    events_until(&handle, |e| matches!(e, Event::SyncStarted { .. }));
+    handle.send(Command::SyncAll);
+    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    events_until(&handle, |e| matches!(e, Event::SyncStarted { .. }));
+    handle.shutdown();
+}
+
+#[test]
+fn a_server_that_refuses_idle_gets_growing_pauses_between_attempts() {
+    let s = setup();
+    s.server.refuse_idle();
+    let handle = watching_engine(&s);
+    let start = std::time::Instant::now();
+    handle.send(Command::SyncAccount(s.account.id));
+    wait_until("four refused IDLEs", || s.server.idle_counts().0 >= 4);
+    // A retry starts at 20 ms, then 40, then another 40 (the test watcher's cap).
+    assert!(start.elapsed() >= Duration::from_millis(95));
+    handle.shutdown();
+}

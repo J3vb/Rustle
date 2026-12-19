@@ -183,7 +183,7 @@ pub struct MailState {
     pub update: Update,
     pub update_check: UpdateCheck,
     /// Deleting from Trash is for good, so the first Delete press only asks.
-    confirm_delete: Option<(Vec<MessageId>, String)>,
+    confirm_delete: Option<(Vec<MessageId>, Vec<MessageId>, String)>,
     /// The rows picked with Ctrl or Shift, when there is more than one.
     /// Empty means: only the open row (`selected_message`) is selected.
     marked: HashSet<MessageId>,

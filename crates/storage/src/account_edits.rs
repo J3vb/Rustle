@@ -21,14 +21,44 @@ impl Store {
 
     /// Move an account to other servers. The engine calls this only after a sign-in there worked.
     pub fn set_servers(&self, id: AccountId, imap: &ServerConfig, smtp: &ServerConfig) -> Result<()> {
-        let n = self.conn().execute(
+        self.set_servers_with(id, imap, smtp, || Ok(()))
+    }
+
+    /// Keep the old account and all cached mail if saving its new password fails.
+    /// The callback writes the OS credential only. It must not re-enter the store.
+    pub fn set_servers_with<E: From<crate::StoreError>>(
+        &self,
+        id: AccountId,
+        imap: &ServerConfig,
+        smtp: &ServerConfig,
+        save_password: impl FnOnce() -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn).map_err(StoreError::from)?;
+        let changed = tx
+            .query_row(
+                "SELECT imap_host != ?2 COLLATE NOCASE OR imap_port != ?3 OR imap_security != ?4
+                 FROM accounts WHERE id = ?1",
+                params![id.0, imap.host, imap.port, imap.security.as_str()],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()
+            .map_err(StoreError::from)?
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        tx.execute(
             "UPDATE accounts SET imap_host = ?2, imap_port = ?3, imap_security = ?4,
                                  smtp_host = ?5, smtp_port = ?6, smtp_security = ?7 WHERE id = ?1",
             params![id.0, imap.host, imap.port, imap.security.as_str(), smtp.host, smtp.port, smtp.security.as_str()],
-        )?;
-        if n == 0 {
-            return Err(StoreError::NotFound(id.to_string()));
+        )
+        .map_err(StoreError::from)?;
+        if changed {
+            // UIDs, even with matching UIDVALIDITY, are meaningful only on their own server.
+            tx.execute("DELETE FROM folders WHERE account_id = ?1", [id.0]).map_err(StoreError::from)?;
+            tx.execute("DELETE FROM snoozed_kept WHERE account_id = ?1", [id.0]).map_err(StoreError::from)?;
         }
+        save_password()?;
+        tx.commit().map_err(StoreError::from)?;
+        info!(reset_mail_cache = changed, "servers saved");
         Ok(())
     }
 

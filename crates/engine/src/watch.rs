@@ -204,12 +204,13 @@ impl Watcher {
                     return Err(e);
                 }
             }
-            *pause = self.options.retry;
             if left_inbox {
                 continue;
             }
 
             let (back, changed) = session.idle(self.options.idle_for).await?;
+            // A successful login and EXAMINE say nothing about whether IDLE is accepted.
+            *pause = self.options.retry;
             session = back;
             debug!(changed, "inbox wait ended");
         }

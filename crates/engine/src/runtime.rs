@@ -229,14 +229,19 @@ impl Engine {
         let mut busy = tokio::task::JoinSet::new();
         loop {
             while busy.try_join_next().is_some() {}
+            let mut scheduled = false;
             let cmd = match &mut ticker {
                 Some(t) => tokio::select! {
-                    _ = t.tick() => Command::SyncAll,
+                    _ = t.tick() => {
+                        scheduled = true;
+                        Command::SyncAll
+                    },
                     c = commands.recv() => c.unwrap_or(Command::Shutdown),
                 },
                 None => commands.recv().await.unwrap_or(Command::Shutdown),
             };
             debug!(cmd = %cmd.summary(), "engine command");
+            let permanent = matches!(cmd, Command::Expunge(_) | Command::ExpungeFolder(_));
             match cmd {
                 Command::Shutdown => {
                     self.close(busy, outbox, indexing).await;
@@ -245,7 +250,11 @@ impl Engine {
                 Command::SyncAll => match self.cfg.store.list_accounts() {
                     Ok(accounts) => {
                         for a in accounts {
-                            self.clone().spawn_sync(a.id);
+                            if scheduled {
+                                self.clone().spawn_sync(a.id);
+                            } else {
+                                self.clone().sync_after_now(a.id);
+                            }
                         }
                     }
                     Err(e) => error!(error = %e, "could not list accounts"),
@@ -253,7 +262,7 @@ impl Engine {
                 Command::SyncAccount(id) => {
                     // Asked for by the user: Outlook calendars are read too, however recent.
                     self.outlook_calendar_at.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
-                    self.clone().spawn_sync(id)
+                    self.clone().sync_after_now(id)
                 }
                 Command::SetSyncInterval(every) => {
                     info!(interval = ?every, "sync interval changed");
@@ -433,7 +442,7 @@ impl Engine {
                         me.after_relocate(account, messages, vec![to], result).await;
                     });
                 }
-                Command::Delete(messages) => {
+                Command::Delete(messages) | Command::Expunge(messages) => {
                     let mut by_account: Vec<(Option<AccountId>, Vec<rustle_domain::MessageId>, Vec<FolderId>)> =
                         Vec::new();
                     for id in &messages {
@@ -462,21 +471,21 @@ impl Engine {
                     let moving = self.relocating.clone().read_owned().await;
                     busy.spawn(async move {
                         if by_account.is_empty() {
-                            let result = me.pool.delete_messages(&messages).await;
+                            let result = me.pool.delete_confirmed(&messages, permanent).await;
                             drop(moving);
                             me.after_relocate(None, messages, Vec::new(), result).await;
                             return;
                         }
                         if by_account.len() == 1 {
                             let (account, group, landed) = by_account.remove(0);
-                            let result = me.pool.delete_messages(&group).await;
+                            let result = me.pool.delete_confirmed(&group, permanent).await;
                             drop(moving);
                             me.after_relocate(account, group, landed, result).await;
                             return;
                         }
                         let mut outcomes = Vec::with_capacity(by_account.len());
                         for (account, group, landed) in by_account {
-                            let result = me.pool.delete_messages(&group).await;
+                            let result = me.pool.delete_confirmed(&group, permanent).await;
                             outcomes.push((account, group, landed, result));
                         }
                         drop(moving);
@@ -617,7 +626,7 @@ impl Engine {
                                     .events
                                     .send(Event::RelocateFailed { error: e.to_string(), messages: Vec::new() })
                                     .await;
-                                // The list was cleared before the server said no: a sync brings the mail back.
+                                // Some batches may have been accepted before the failure.
                                 if let Some(account) = account {
                                     me.sync_after_now(account);
                                 }
@@ -639,10 +648,16 @@ impl Engine {
                         me.after_folder_edit(Some(folder), result.map(|(account, edit)| (account, edit, None))).await;
                     });
                 }
-                Command::DeleteFolder(folder) => {
+                Command::DeleteFolder(folder) | Command::ExpungeFolder(folder) => {
                     let me = self.clone();
                     busy.spawn(async move {
-                        let result = me.pool.delete_folder(folder).await;
+                        let account = me.cfg.store.folder(folder).ok().map(|f| f.account_id);
+                        let result = me.pool.delete_folder_confirmed(folder, permanent).await;
+                        if result.is_err()
+                            && let Some(account) = account
+                        {
+                            me.clone().sync_after_now(account);
+                        }
                         me.after_folder_edit(Some(folder), result).await;
                     });
                 }

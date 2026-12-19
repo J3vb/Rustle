@@ -117,7 +117,6 @@ impl AccountSetup<'_> {
         let span = info_span!("sign_in", %account, new_servers = servers.is_some());
         async {
             let mut cfg = self.store.get_account(account)?.config;
-            let (old_imap, old_smtp) = (cfg.imap.clone(), cfg.smtp.clone());
             if cfg.auth == AuthKind::Password && password.as_ref().is_none_or(|p| p.expose().is_empty()) {
                 return Err(EngineError::Invalid("Enter your password.".into()));
             }
@@ -145,17 +144,12 @@ impl AccountSetup<'_> {
             // Re-verify the account still exists under `commit_lock` so a concurrent removal
             // never leaves an orphaned secret in the OS credential store.
             self.store.get_account(account)?;
-            if servers.is_some() {
-                self.store.set_servers(account, &cfg.imap, &cfg.smtp)?;
-            }
-            // First: a token refresh still running then cannot write an older token over this one.
             self.credentials.invalidate(account);
-            if let Err(e) = self.secrets.set(account, kind, secret.expose()) {
-                if servers.is_some() {
-                    warn!(error = %e, "could not save the password; the old servers stay");
-                    self.store.set_servers(account, &old_imap, &old_smtp)?;
-                }
-                return Err(e.into());
+            let save = || self.secrets.set(account, kind, secret.expose()).map_err(EngineError::from);
+            if servers.is_some() {
+                self.store.set_servers_with(account, &cfg.imap, &cfg.smtp, save)?;
+            } else {
+                save()?;
             }
             if servers.is_some() {
                 // Custom host changed: forget auto-discovered DAV endpoints so they rediscover
