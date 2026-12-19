@@ -23,18 +23,22 @@ impl Store {
 
     /// Move an account to other servers. The engine calls this only after a sign-in there worked.
     pub fn set_servers(&self, id: AccountId, imap: &ServerConfig, smtp: &ServerConfig) -> Result<()> {
-        self.set_servers_with(id, imap, smtp, || Ok(()))
+        self.set_servers_with(id, imap, smtp, || Ok(|| Ok(())))
     }
 
-    /// Keep the old account and all cached mail if saving its new password fails.
-    /// The callback writes the OS credential only. It must not re-enter the store.
-    pub fn set_servers_with<E: From<crate::StoreError>>(
+    /// The credential callback must not re-enter the store.
+    /// The vault write returns its undo operation. Keep the writer lock through compensation.
+    pub fn set_servers_with<E, Undo>(
         &self,
         id: AccountId,
         imap: &ServerConfig,
         smtp: &ServerConfig,
-        save_password: impl FnOnce() -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
+        save_password: impl FnOnce() -> std::result::Result<Undo, E>,
+    ) -> std::result::Result<(), E>
+    where
+        E: From<StoreError>,
+        Undo: FnOnce() -> std::result::Result<(), E>,
+    {
         let mut conn = self.conn();
         let tx = crate::write_tx(&mut conn).map_err(StoreError::from)?;
         let changed = tx
@@ -55,11 +59,23 @@ impl Store {
         .map_err(StoreError::from)?;
         if changed {
             // UIDs, even with matching UIDVALIDITY, are meaningful only on their own server.
-            // Saved snoozes now belong to their folder and cascade with it.
+            // Preserve the local rule, never the live destination or a server-specific snooze.
+            tx.execute(
+                "UPDATE rules SET enabled = 0,
+                        detached_path = (SELECT path FROM folders WHERE id = rules.folder_id AND account_id = ?1),
+                        folder_id = NULL
+                 WHERE account_id = ?1 AND action = 'move' AND folder_id IS NOT NULL",
+                [id.0],
+            )
+            .map_err(StoreError::from)?;
             tx.execute("DELETE FROM folders WHERE account_id = ?1", [id.0]).map_err(StoreError::from)?;
         }
-        save_password()?;
-        tx.commit().map_err(StoreError::from)?;
+        let undo = save_password()?;
+        if let Err(error) = tx.commit() {
+            tracing::warn!(%id, "server commit failed, restoring the previous credential");
+            undo()?;
+            return Err(StoreError::from(error).into());
+        }
         info!(reset_mail_cache = changed, "servers saved");
         Ok(())
     }
@@ -108,5 +124,107 @@ impl Store {
         }
         info!(count = aliases.len(), "send-as addresses saved");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::sample_config;
+    use rustle_domain::{Rule, RuleAction, RuleField};
+
+    #[test]
+    fn changing_imap_detaches_moves_until_the_user_picks_a_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rustle.db");
+        let key = crate::DbKey::generate().unwrap();
+        let store = Store::open(&db, &key).unwrap();
+        let mut cfg = sample_config("me@example.org");
+        let account = store.insert_account(&cfg).unwrap();
+        let other = store.insert_account(&sample_config("other@example.org")).unwrap();
+        let old = store.upsert_folder(account, "A/News", Some("/"), None).unwrap();
+        let theirs = store.upsert_folder(other, "A/News", Some("/"), None).unwrap();
+        let rule = Rule {
+            account,
+            id: None,
+            field: RuleField::From,
+            contains: "shop".into(),
+            action: RuleAction::Move(old),
+            enabled: true,
+        };
+        let id = store.save_rule(&rule).unwrap();
+        let flag = store.save_rule(&Rule { action: RuleAction::Flag, ..rule.clone() }).unwrap();
+        store.save_rule(&Rule { account: other, action: RuleAction::Move(theirs), ..rule }).unwrap();
+
+        cfg.imap.host.make_ascii_uppercase();
+        cfg.smtp.port = 465;
+        store.set_servers(account, &cfg.imap, &cfg.smtp).unwrap();
+        assert_eq!(store.rules(account).unwrap()[0].action, RuleAction::Move(old));
+        cfg.imap.port = 1993;
+        store.set_servers(account, &cfg.imap, &cfg.smtp).unwrap();
+        assert!(store.list_folders(account).unwrap().is_empty());
+        cfg.imap.host = "alias.example.org".into();
+        store.set_servers(account, &cfg.imap, &cfg.smtp).unwrap();
+        drop(store);
+
+        let store = Store::open(&db, &key).unwrap();
+        let new = store.upsert_folder(account, "A/News", Some("/"), None).unwrap();
+        assert_ne!(new, old);
+        let rules = store.rules(account).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].id, Some(id));
+        assert_eq!(rules[0].contains, "shop");
+        assert_eq!(rules[0].action, RuleAction::DetachedMove);
+        assert!(!rules[0].enabled);
+        assert_eq!(store.detached_move_paths(account).unwrap()[&id], "A/News");
+        assert!(rules[1].enabled && rules[1].id == Some(flag));
+        assert!(store.rules(other).unwrap()[0].enabled);
+
+        let mut reviewed = Rule { enabled: true, ..rules[0].clone() };
+        assert!(store.save_rule(&reviewed).is_err());
+        reviewed.action = RuleAction::Move(theirs);
+        assert!(store.save_rule(&reviewed).is_err());
+        reviewed.action = RuleAction::Move(new);
+        store.save_rule(&reviewed).unwrap();
+        assert_eq!(store.rules(account).unwrap()[0], reviewed);
+        assert!(store.detached_move_paths(account).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deferred_constraint_failure_undoes_the_secret_and_the_cache_reset() {
+        let store = Store::open_in_memory().unwrap();
+        let mut cfg = sample_config("me@example.org");
+        let account = store.insert_account(&cfg).unwrap();
+        let folder = store.upsert_folder(account, "News", Some("/"), None).unwrap();
+        let rule = Rule {
+            account,
+            id: None,
+            field: RuleField::Subject,
+            contains: "daily".into(),
+            action: RuleAction::Move(folder),
+            enabled: true,
+        };
+        store.save_rule(&rule).unwrap();
+        let before = store.rules(account).unwrap();
+        // Deferred foreign keys let UPDATE and the credential write succeed, then reject COMMIT.
+        let fail = "CREATE TABLE reject_commit (id INTEGER REFERENCES accounts(id) DEFERRABLE INITIALLY DEFERRED);
+                    CREATE TRIGGER reject_servers AFTER UPDATE OF imap_host ON accounts BEGIN
+                        INSERT INTO reject_commit VALUES (-1);
+                    END;";
+        store.conn().execute_batch(fail).unwrap();
+        let writes = &std::cell::Cell::new(0);
+        cfg.imap.host = "alias.example.org".into();
+        let result: Result<()> = store.set_servers_with(account, &cfg.imap, &cfg.smtp, || {
+            writes.set(1);
+            Ok(move || {
+                writes.set(2);
+                Ok(())
+            })
+        });
+        assert!(matches!(result, Err(StoreError::Sqlite(_))));
+        assert_eq!(writes.get(), 2);
+        assert_ne!(store.get_account(account).unwrap().config.imap, cfg.imap);
+        assert_eq!(store.rules(account).unwrap(), before);
+        assert!(store.folder(folder).is_ok());
     }
 }

@@ -1,22 +1,26 @@
 //! Mail rules of each account (see `rustle_domain::Rule`), in the order they run.
 
+use std::collections::HashMap;
+
 use rusqlite::params;
 use rustle_domain::{AccountId, Folder, FolderId, MessageSummary, Rule, RuleAction, RuleField, RuleId};
 
 use crate::{Result, SUMMARY_COLUMNS, Store, StoreError, summary_row};
 
-fn action_parts(action: RuleAction) -> (&'static str, Option<i64>) {
-    match action {
+fn action_parts(action: RuleAction) -> Result<(&'static str, Option<i64>)> {
+    Ok(match action {
+        RuleAction::DetachedMove => return Err(StoreError::InvalidInput("Choose a destination folder first.")),
         RuleAction::Move(f) => ("move", Some(f.0)),
         RuleAction::Trash => ("trash", None),
         RuleAction::MarkRead => ("read", None),
         RuleAction::Flag => ("flag", None),
-    }
+    })
 }
 
 fn action_from(name: &str, folder: Option<i64>) -> Option<RuleAction> {
     Some(match (name, folder) {
         ("move", Some(f)) => RuleAction::Move(FolderId(f)),
+        ("move", None) => RuleAction::DetachedMove,
         ("trash", _) => RuleAction::Trash,
         ("read", _) => RuleAction::MarkRead,
         ("flag", _) => RuleAction::Flag,
@@ -72,9 +76,20 @@ impl Store {
                 RuleField::from_name(&field).ok_or(StoreError::Corrupt { column: "rules.field", value: field })?;
             let action =
                 action_from(&action, folder).ok_or(StoreError::Corrupt { column: "rules.action", value: action })?;
+            let enabled = enabled && action != RuleAction::DetachedMove;
             out.push(Rule { id: Some(RuleId(id)), account, field, contains, action, enabled });
         }
         Ok(out)
+    }
+
+    /// Previous paths are display hints only. New servers may use identical names for unrelated folders.
+    pub fn detached_move_paths(&self, account: AccountId) -> Result<HashMap<RuleId, String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, detached_path FROM rules WHERE account_id = ?1 AND detached_path IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([account.0], |r| Ok((RuleId(r.get(0)?), r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Store a rule: a new one goes last, a known one keeps its place. A rule that
@@ -91,12 +106,13 @@ impl Store {
                 return Err(StoreError::NotFound("that folder in this account".into()));
             }
         }
-        let (action, folder) = action_parts(rule.action);
+        let (action, folder) = action_parts(rule.action)?;
         let contains = rule.contains.trim();
         match rule.id {
             Some(id) => {
                 let changed = conn.execute(
-                    "UPDATE rules SET field = ?2, value = ?3, action = ?4, folder_id = ?5, enabled = ?6
+                    "UPDATE rules SET field = ?2, value = ?3, action = ?4, folder_id = ?5, enabled = ?6,
+                                      detached_path = NULL
                      WHERE id = ?1 AND account_id = ?7",
                     params![id.0, rule.field.name(), contains, action, folder, rule.enabled, rule.account.0],
                 )?;

@@ -12,6 +12,7 @@ use crate::EngineError;
 use crate::backend::MailBackend;
 
 mod attempt;
+mod password;
 pub use attempt::SetupAttempt;
 
 pub struct AccountSetup<'a> {
@@ -171,8 +172,10 @@ impl AccountSetup<'_> {
                 if let Err(e) = self.secrets.delete(account, SecretKind::Password) {
                     warn!(error = %e, "could not remove the old Gmail app password");
                 }
-            } else if servers.is_some() {
-                self.store.set_servers_with(account, &cfg.imap, &cfg.smtp, save)?;
+            } else if cfg.provider == Provider::Custom && kind == SecretKind::Password {
+                self.store.set_servers_with(account, &cfg.imap, &cfg.smtp, || {
+                    password::stage(self.secrets, account, &cfg, &secret)
+                })?;
             } else {
                 save()?;
             }

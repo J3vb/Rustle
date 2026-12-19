@@ -70,6 +70,17 @@ fn changed_servers_go_along_with_the_sign_in(cx: &mut TestAppContext) {
         f.set_servers_for_test("mail.example.org", "993", "mail.example.org", "465", cx);
     });
     cx.simulate_keystrokes("enter");
+    assert!(rec.take().is_empty(), "show the reset warning before trying a new incoming server");
+    form.read_with(cx, |f, _| {
+        let warning = f.error.as_deref().unwrap();
+        assert!(warning.contains("snoozes") && warning.contains("move rules"));
+    });
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("form-servers").is_some());
+    cx.simulate_keystrokes("enter");
+    assert!(rec.take().is_empty(), "going back requires fresh confirmation");
+    let submit = center(cx, "form-submit");
+    cx.simulate_click(submit, Modifiers::none());
     match &rec.take()[..] {
         [Command::SignIn { servers: Some((imap, smtp)), .. }] => {
             assert_eq!((imap.host.as_str(), imap.port), ("mail.example.org", 993));

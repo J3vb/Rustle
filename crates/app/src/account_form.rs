@@ -7,7 +7,7 @@ use gpui::{
 };
 use rustle_accounts::preset;
 use rustle_accounts::presets::guess_provider;
-use rustle_domain::{AccountConfig, AccountId, AuthKind, Provider, Secret};
+use rustle_domain::{AccountConfig, AccountId, AuthKind, Provider, Secret, ServerConfig};
 use rustle_engine::Command;
 
 use crate::input::{Changed, TextInput};
@@ -204,6 +204,7 @@ pub struct AccountForm {
     /// Gmail tab: use an app password instead of signing in through the browser.
     pub app_password: bool,
     confirm_remove: bool,
+    confirm_reset: Option<(ServerConfig, ServerConfig)>,
     /// Server fields the user edited; those are no longer filled in automatically.
     servers_touched: bool,
     /// The account as it is stored, for an existing one: what the fields started with.
@@ -297,6 +298,7 @@ impl AccountForm {
             browser_help_open: false,
             app_password,
             confirm_remove: false,
+            confirm_reset: None,
             servers_touched: false,
             current: None,
             name_saved: false,
@@ -330,6 +332,7 @@ impl AccountForm {
 
     pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.busy = false;
+        self.confirm_reset = None;
         self.error = Some(error);
         self.error_steps.clear();
         self.error_details = None;
@@ -356,6 +359,7 @@ impl AccountForm {
     }
 
     fn clear_error(&mut self) {
+        self.confirm_reset = None;
         self.error = None;
         self.error_steps.clear();
         self.error_details = None;
@@ -491,7 +495,7 @@ impl AccountForm {
         }
     }
 
-    pub fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
         // A browser sign-in can be started again while Rustle waits: the page
         // may show an error that Rustle never hears about.
         if self.busy && self.uses_password() {
@@ -519,6 +523,12 @@ impl AccountForm {
                 // Changed servers are tried with this sign-in and only kept when it works.
                 let servers = match self.current.as_ref().filter(|_| self.servers_editable()) {
                     Some(cur) => match servers::edited_servers(&v, Some(cur)) {
+                        Ok(new)
+                            if servers::resets_mail(&cur.imap, &new.0) && self.confirm_reset.as_ref() != Some(&new) =>
+                        {
+                            window.focus(&self.focus, cx);
+                            return self.warn_about_reset(new, cx);
+                        }
                         Ok(new) if (&new.0, &new.1) != (&cur.imap, &cur.smtp) => Some(new),
                         Ok(_) => None,
                         Err(e) => return self.set_error(e, cx),
@@ -534,20 +544,14 @@ impl AccountForm {
         cx.notify();
     }
 
-    fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
-        cx.emit(FormEvent::Close);
-    }
-
-    fn remove(&mut self, cx: &mut Context<Self>) {
-        let Mode::Existing { account, .. } = self.mode else { return };
-        let warning = "Removal permanently deletes local drafts and all Outbox mail, including scheduled messages.";
-        if !self.confirm_remove || self.error.as_deref() != Some(warning) {
-            self.confirm_remove = true;
-            self.set_error(warning.into(), cx);
+    fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_reset.is_some() {
+            self.clear_error();
+            window.focus(&self.password.read(cx).focus_handle(cx), cx);
+            cx.notify();
             return;
         }
-        self.busy = true;
-        cx.emit(FormEvent::Send(Box::new(Command::RemoveAccount(account))));
+        cx.emit(FormEvent::Close);
     }
 
     fn focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
@@ -895,6 +899,9 @@ impl Render for AccountForm {
                     ),
             );
         }
+        if self.confirm_reset.is_some() {
+            body = div().flex().flex_col().gap_3().px(px(20.)).py(px(18.)).text_sm();
+        }
         if let Some(err) = &self.error {
             body = body.child(self.render_error(err, cx));
         }
@@ -904,6 +911,7 @@ impl Render for AccountForm {
 
         let waiting_for_browser = self.busy && !self.uses_password();
         let primary = match (&self.mode, self.kind) {
+            _ if self.confirm_reset.is_some() => "Reset and sign in",
             _ if waiting_for_browser => "Open the browser again",
             (Mode::Add, _) if self.uses_password() => "Add account",
             (Mode::Add, _) => "Sign in and add",
@@ -918,7 +926,7 @@ impl Render for AccountForm {
             .px_4()
             .border_t_1()
             .border_color(Theme::border());
-        if matches!(self.mode, Mode::Existing { .. }) {
+        if matches!(self.mode, Mode::Existing { .. }) && self.confirm_reset.is_none() {
             footer = footer.child(
                 button(
                     "form-remove",

@@ -94,7 +94,7 @@ fn password_edits_preserve_explicit_modes_including_a_local_imap_143() {
     cfg.imap.security = Security::Plain;
     cfg.smtp.host = "mail.example.org".into();
     cfg.smtp.security = Security::Tls;
-    let mut v = values("me@example.org", "pw");
+    let mut v = values("me@example.org", "");
     v.imap_host = cfg.imap.host.clone();
     v.imap_port = "143".into();
     v.smtp_host = cfg.smtp.host.clone();
@@ -105,4 +105,17 @@ fn password_edits_preserve_explicit_modes_including_a_local_imap_143() {
     let (imap, smtp) = servers::edited_servers(&v, Some(&cfg)).unwrap();
     assert_eq!(imap, cfg.imap);
     assert_eq!(smtp.security, Security::StartTls);
+}
+
+#[test]
+fn the_reset_warning_ignores_host_case_but_not_port_or_security() {
+    let mut old = preset(Provider::Telenet, "me@telenet.be", "Me").imap;
+    let mut new = old.clone();
+    new.host.make_ascii_uppercase();
+    assert!(!servers::resets_mail(&old, &new));
+    new.port += 1;
+    assert!(servers::resets_mail(&old, &new));
+    old.port = new.port;
+    new.security = Security::Plain;
+    assert!(servers::resets_mail(&old, &new));
 }

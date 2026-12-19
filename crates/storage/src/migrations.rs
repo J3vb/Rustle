@@ -703,4 +703,8 @@ pub const MIGRATIONS: &[&str] = &[
         DELETE FROM pending_folder_renames WHERE folder_id = OLD.id;
     END;
     "#,
+    // 45: A paused move keeps its original path for review after an IMAP server change.
+    r#"
+    ALTER TABLE rules ADD COLUMN detached_path TEXT;
+    "#,
 ];

@@ -2,6 +2,8 @@
 //! for one rule. Rules are stored at once; the engine runs them on new Inbox mail
 //! after each sync, and on a folder when "Run on Inbox now" is pressed.
 
+use std::collections::HashMap;
+
 use gpui::prelude::*;
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, Window, actions, div, px,
@@ -44,6 +46,7 @@ pub fn describe(rule: &Rule, folder_name: impl Fn(FolderId) -> String) -> String
     };
     let action = match rule.action {
         RuleAction::Move(f) => format!("move to {}", folder_name(f)),
+        RuleAction::DetachedMove => "choose a new destination".into(),
         RuleAction::Trash => "move to Trash".into(),
         RuleAction::MarkRead => "mark as read".into(),
         RuleAction::Flag => "flag".into(),
@@ -56,6 +59,7 @@ pub struct RulesDialog {
     account: AccountId,
     email: String,
     rules: Vec<Rule>,
+    previous_paths: HashMap<RuleId, String>,
     /// Folders a rule can move mail to (not Inbox, Trash, Drafts or Sent).
     targets: Vec<(FolderId, String)>,
     inbox: Option<FolderId>,
@@ -101,6 +105,7 @@ impl RulesDialog {
             account,
             email,
             rules: Vec::new(),
+            previous_paths: HashMap::new(),
             targets,
             inbox,
             draft: None,
@@ -117,6 +122,10 @@ impl RulesDialog {
     }
 
     fn reload(&mut self) {
+        self.previous_paths = self.store.detached_move_paths(self.account).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not read previous move destinations");
+            HashMap::new()
+        });
         self.rules = self.store.rules(self.account).unwrap_or_else(|e| {
             tracing::warn!(error = %e, "could not read the mail rules");
             Vec::new()
@@ -145,7 +154,8 @@ impl RulesDialog {
     }
 
     fn edit(&mut self, rule: &Rule, window: &mut Window, cx: &mut Context<Self>) {
-        self.draft = Some(Draft { id: rule.id, field: rule.field, action: Some(rule.action), enabled: rule.enabled });
+        let action = (rule.action != RuleAction::DetachedMove).then_some(rule.action);
+        self.draft = Some(Draft { id: rule.id, field: rule.field, action, enabled: rule.enabled });
         self.problem = None;
         let text = rule.contains.clone();
         self.text.update(cx, |t, cx| t.set_text(text, cx));
@@ -354,7 +364,10 @@ impl Render for RulesDialog {
             list = list.child(div().text_xs().text_color(Theme::muted()).child("No rules yet."));
         }
         for (ix, rule) in self.rules.clone().into_iter().enumerate() {
-            let line = describe(&rule, |f| self.folder_name(f));
+            let mut line = describe(&rule, |f| self.folder_name(f));
+            if let Some(path) = rule.id.and_then(|id| self.previous_paths.get(&id)) {
+                line.push_str(&format!(" (previously {})", Folder::display_text(path)));
+            }
             let (r1, r2) = (rule.clone(), rule.clone());
             let id = rule.id;
             list = list.child(
@@ -380,16 +393,18 @@ impl Render for RulesDialog {
                             .child("Change")
                             .on_click(cx.listener(move |this, _, w, cx| this.edit(&r1, w, cx))),
                     )
-                    .child(
-                        div()
-                            .id(("rule-toggle", ix))
-                            .debug_selector(move || format!("rule-toggle-{ix}"))
-                            .px_1()
-                            .cursor_pointer()
-                            .text_color(Theme::link())
-                            .child(if rule.enabled { "Turn off" } else { "Turn on" })
-                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(&r2, cx))),
-                    )
+                    .when(rule.action != RuleAction::DetachedMove, |d| {
+                        d.child(
+                            div()
+                                .id(("rule-toggle", ix))
+                                .debug_selector(move || format!("rule-toggle-{ix}"))
+                                .px_1()
+                                .cursor_pointer()
+                                .text_color(Theme::link())
+                                .child(if rule.enabled { "Turn off" } else { "Turn on" })
+                                .on_click(cx.listener(move |this, _, _, cx| this.toggle(&r2, cx))),
+                        )
+                    })
                     .when_some(id, |d, id| {
                         d.child(
                             div()

@@ -3,7 +3,8 @@
 
 use gpui::prelude::*;
 use gpui::{Context, div, px};
-use rustle_domain::{AccountConfig, AuthKind, Provider};
+use rustle_domain::{AccountConfig, AuthKind, Provider, ServerConfig};
+use rustle_engine::Command;
 
 use super::parts::{button, label, tab};
 use super::{AccountForm, FormEvent, GMAIL_APP_PASSWORDS, Mode};
@@ -55,6 +56,31 @@ impl AccountForm {
     /// Servers can be changed for accounts with their own servers and a password.
     pub(super) fn servers_editable(&self) -> bool {
         self.current.as_ref().is_some_and(|c| c.provider == Provider::Custom && c.auth == AuthKind::Password)
+    }
+
+    pub(super) fn remove(&mut self, cx: &mut Context<Self>) {
+        let Mode::Existing { account, .. } = self.mode else { return };
+        let warning = "Removal permanently deletes local drafts and all Outbox mail, including scheduled messages.";
+        if !self.confirm_remove || self.error.as_deref() != Some(warning) {
+            self.confirm_remove = true;
+            self.set_error(warning.into(), cx);
+            return;
+        }
+        self.busy = true;
+        cx.emit(FormEvent::Send(Box::new(Command::RemoveAccount(account))));
+    }
+
+    pub(super) fn warn_about_reset(&mut self, servers: (ServerConfig, ServerConfig), cx: &mut Context<Self>) {
+        self.set_error(
+            format!(
+                "Changing IMAP to {}:{} clears cached mail and permanently removes local snoozes. \
+                 Rustle will download mail again and pause move rules until you choose their destinations.",
+                servers.0.host, servers.0.port
+            ),
+            cx,
+        );
+        self.confirm_remove = false;
+        self.confirm_reset = Some(servers);
     }
 
     pub(super) fn save_name(&mut self, cx: &mut Context<Self>) {

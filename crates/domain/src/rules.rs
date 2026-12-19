@@ -39,6 +39,8 @@ impl RuleField {
 pub enum RuleAction {
     /// Move to a folder of the same account. Later rules do not see the mail.
     Move(FolderId),
+    /// A server change detached this destination. Pick a folder before enabling it again.
+    DetachedMove,
     /// Move to Trash. Later rules do not see the mail.
     Trash,
     MarkRead,

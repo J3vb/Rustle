@@ -302,7 +302,8 @@ impl Folder {
         Self::display_text(&self.path)
     }
 
-    fn display_text(path: &str) -> String {
+    /// Display a stored path, including a previous server’s move destination.
+    pub fn display_text(path: &str) -> String {
         let decoded = decode_folder_name(path);
         let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
         let turns = |c: char| matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');

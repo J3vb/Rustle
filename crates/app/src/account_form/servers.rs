@@ -17,6 +17,11 @@ pub fn custom_servers(v: &Values) -> Result<(ServerConfig, ServerConfig), String
     edited_servers(v, None)
 }
 
+/// Match the cache reset in Store::set_servers_with, including host case folding.
+pub fn resets_mail(old: &ServerConfig, new: &ServerConfig) -> bool {
+    !old.host.eq_ignore_ascii_case(&new.host) || old.port != new.port || old.security != new.security
+}
+
 /// Preserve an explicit security mode on a port the user did not change.
 pub fn edited_servers(
     v: &Values,

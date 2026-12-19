@@ -217,3 +217,28 @@ async fn smtp_must_accept_add_and_password_only_sign_in_before_any_secret_is_sav
     assert!(setup.sign_in(id, Some(Secret::new("bad")), None).await.is_err());
     assert_eq!(w.secrets.get(id, SecretKind::Password).unwrap().as_deref(), Some("old"));
 }
+
+#[tokio::test]
+async fn a_server_change_binds_the_password_and_later_password_edits_to_those_servers() {
+    use rustle_accounts::{CredentialSource, Credentials, SecretKind, SecretStore};
+
+    let w = world();
+    let mut cfg = telenet();
+    cfg.provider = Provider::Custom;
+    let id = w.setup().add(cfg.clone(), Some(Secret::new("first"))).await.unwrap();
+    let original = w.store.get_account(id).unwrap();
+    cfg.imap.port += 1;
+    w.setup().sign_in(id, Some(Secret::new("second")), Some((cfg.imap, cfg.smtp))).await.unwrap();
+    let updated = w.store.get_account(id).unwrap();
+    assert!(w.creds.credentials(&original).await.is_err(), "a stale reader cannot use the new password");
+    assert_eq!(w.creds.credentials(&updated).await.unwrap(), Credentials::Password("second".into()));
+    assert!(w.secrets.get(id, SecretKind::Password).unwrap().is_none());
+
+    w.setup().sign_in(id, Some(Secret::new("third")), None).await.unwrap();
+    assert_eq!(w.creds.credentials(&updated).await.unwrap(), Credentials::Password("third".into()));
+    let mut stale = updated;
+    stale.config.smtp.host = "different.example.org".into();
+    assert!(w.creds.credentials(&stale).await.is_err());
+    w.setup().remove(id).unwrap();
+    assert!(w.secrets.get(id, SecretKind::ServerPassword).unwrap().is_none());
+}
