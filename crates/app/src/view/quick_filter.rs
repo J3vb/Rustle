@@ -74,27 +74,32 @@ fn chip(id: &'static str, label: String, on: bool) -> gpui::Stateful<gpui::Div> 
 }
 
 impl MailView {
-    /// Text in the quick filter box changed: wait for a pause in typing, then run the
-    /// SQLite query off the UI thread so large folders never stall keystrokes.
+    /// Text in the quick filter box changed: record the text immediately (so folder switches,
+    /// chip toggles, or sorts during the debounce never lose it), wait for a pause in typing,
+    /// then run the SQLite query off the UI thread so large folders never stall keystrokes.
     fn quick_filter_typed(&mut self, text: String, cx: &mut Context<Self>) {
         self.quick_filter_round = self.quick_filter_round.wrapping_add(1);
         let round = self.quick_filter_round;
-        let filter = QuickFilter { text, ..self.state.quick_filter().clone() };
-        if filter == *self.state.quick_filter() {
+        if text == self.state.quick_filter().text {
             return;
         }
+        self.state.set_quick_filter_text_pending(text);
+        cx.notify();
         let store = self.state.store().clone();
-        let folders = self.state.active_folder_ids();
-        let order = self.state.list_order();
         let ask = crate::state::MESSAGE_PAGE.saturating_add(1);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(QUICK_FILTER_DELAY).await;
-            if !this
-                .read_with(cx, |view, _| view.quick_filter_round == round && view.state.search.is_none())
-                .unwrap_or(false)
-            {
+            let Some((filter, folders, order)) = this
+                .read_with(cx, |view, _| {
+                    (view.quick_filter_round == round && view.state.search.is_none()).then(|| {
+                        (view.state.quick_filter().clone(), view.state.active_folder_ids(), view.state.list_order())
+                    })
+                })
+                .ok()
+                .flatten()
+            else {
                 return;
-            }
+            };
             let found = cx
                 .background_spawn({
                     let filter = filter.clone();
@@ -115,6 +120,7 @@ impl MailView {
             let _ = this.update(cx, |view, cx| {
                 if view.quick_filter_round != round
                     || view.state.search.is_some()
+                    || *view.state.quick_filter() != filter
                     || view.state.active_folder_ids() != folders
                     || view.state.list_order() != order
                 {
@@ -142,9 +148,8 @@ impl MailView {
     }
 
     pub(super) fn clear_quick_filter(&mut self, cx: &mut Context<Self>) {
-        self.quick_filter_round = self.quick_filter_round.wrapping_add(1);
-        self.quick_text.update(cx, |input, cx| input.set_text("", cx));
         self.set_quick_filter(QuickFilter::default(), cx);
+        self.quick_text.update(cx, |input, cx| input.set_text("", cx));
     }
 
     /// The list was read again: start at its top. The open mail stays open when it

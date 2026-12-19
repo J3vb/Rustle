@@ -42,11 +42,15 @@ impl MailState {
         if self.all_inboxes { self.inbox_ids() } else { self.selected_folder.into_iter().collect() }
     }
 
-    /// Apply a quick filter whose matching rows were already queried off the UI thread.
+    /// Record new quick-filter text immediately without querying SQLite yet (the view runs
+    /// the query off the UI thread after a short debounce). Keeping `self.quick.text` up to date
+    /// ensures folder switches, sort clicks, or chip toggles during the debounce preserve the text.
+    pub fn set_quick_filter_text_pending(&mut self, text: String) {
+        self.quick.text = text;
+    }
+
+    /// Apply matching rows that were queried off the UI thread for `filter`.
     pub fn show_quick_filtered(&mut self, filter: QuickFilter, mut found: Vec<MessageSummary>) {
-        if filter == self.quick {
-            return;
-        }
         self.quick = filter;
         self.limit = MESSAGE_PAGE;
         self.opened.clear();

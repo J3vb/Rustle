@@ -543,9 +543,9 @@ impl SessionPool {
         let mut to_write: Vec<(MessageId, Flags)> = Vec::new();
         let mut added: Vec<(MessageId, rustle_domain::FolderId, Flags)> = Vec::new();
         let mut groups: Vec<(MessageLocation, Vec<Changed>)> = Vec::new();
-        let fetched = self.store.message_flags_and_locations(messages).unwrap_or_default();
         {
             let mut all = on_its_way.all();
+            let fetched = self.store.message_flags_and_locations(messages).unwrap_or_default();
             for id in messages {
                 let Some((before, loc)) = fetched.get(id) else {
                     // Gone in the meantime (moved or deleted): nothing to change.
@@ -659,9 +659,9 @@ impl SessionPool {
                 match result {
                     Ok(()) => {
                         report.changed += list.iter().filter(|c| c.2).count();
-                        let current = self.store.messages_flags(&ids).unwrap_or_default();
                         {
                             let mut all = on_its_way.all();
+                            let current = self.store.messages_flags(&ids).unwrap_or_default();
                             let mut updates = Vec::with_capacity(list.len());
                             for (id, ..) in &list {
                                 if let Some(&now) = current.get(id) {
@@ -685,9 +685,10 @@ impl SessionPool {
                         warn!(folder = %folder_label(&loc.folder_path), error = %e, "flag change failed, undone locally");
                         {
                             let mut all = on_its_way.all();
+                            let current = self.store.messages_flags(&ids).unwrap_or_default();
                             let mut rollbacks = Vec::with_capacity(list.len());
                             for (id, ..) in &list {
-                                if let Ok(now) = self.store.message_flags(*id) {
+                                if let Some(&now) = current.get(id) {
                                     rollbacks.push((
                                         *id,
                                         OnItsWay::take_back_locked(&mut all, on_its_way.number, change, *id, now),
