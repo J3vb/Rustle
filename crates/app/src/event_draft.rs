@@ -261,6 +261,7 @@ mod tests {
     #[test]
     fn an_event_round_trips_through_the_form() {
         let o = Occurrence {
+            recurrence_id: None,
             uid: "2".into(),
             summary: "Holiday".into(),
             location: "Home".into(),
@@ -282,6 +283,7 @@ mod tests {
         let today = d(2026, 12, 12);
         let start = d(2026, 12, 15).and_hms_opt(9, 0, 0).unwrap();
         let event = |reminders: Vec<NaiveDateTime>| Occurrence {
+            recurrence_id: None,
             uid: "1".into(),
             summary: "Dentist".into(),
             location: String::new(),

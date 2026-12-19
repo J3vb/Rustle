@@ -8,7 +8,7 @@ use std::time::Duration;
 use rustle_accounts::{MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials, preset};
 use rustle_domain::{Account, AuthKind, FolderRole, Provider};
 use rustle_engine::calendar::{
-    CALDAV, EventDraft, RETRY_MISSING_SECS, delete_event, save_event, start_url, sync_calendars_at,
+    CALDAV, EventDraft, EventTarget, RETRY_MISSING_SECS, delete_event, save_event, start_url, sync_calendars_at,
 };
 use rustle_engine::fake::FakeBackend;
 use rustle_engine::{Command, Engine, EngineConfig, Event, SyncOptions};
@@ -56,6 +56,23 @@ impl Setup {
         let cal = self.store.list_calendars(self.account.id).unwrap().into_iter().find(|c| c.url == WORK).unwrap();
         self.store.calendar_objects(cal.id).unwrap()
     }
+}
+
+#[tokio::test]
+async fn a_partial_download_keeps_existing_events_and_the_last_good_ctag() {
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let old = "https://dav.example.org/cal/me/work/1.ics";
+    s.server.put_event(WORK, old, &ics("1", "Standup"));
+    s.sync_at(1000).await;
+    let previous = s.work_events();
+    let tag = s.store.calendar_ctag(s.work_id()).unwrap();
+    s.server.delete_event(WORK, old);
+    s.server.put_event(WORK, "https://dav.example.org/cal/me/work/2.ics", "");
+    assert_eq!(s.sync_at(1100).await.unwrap().failed, 1);
+    assert_eq!(s.work_events(), previous);
+    assert_eq!(s.store.calendar_ctag(s.work_id()).unwrap(), tag);
 }
 
 #[tokio::test]
@@ -216,9 +233,29 @@ impl Setup {
         self.store.list_calendars(self.account.id).unwrap().into_iter().find(|c| c.url == WORK).unwrap().id
     }
 
+    fn target(&self, url: &str) -> EventTarget {
+        let (etag, ics) = self.store.calendar_object(self.work_id(), url).unwrap().unwrap();
+        EventTarget { url: url.into(), etag, uid: rustle_calendar::parse(&ics)[0].uid.clone(), recurrence_id: None }
+    }
+
     async fn save(&self, draft: &EventDraft) -> Result<rustle_domain::AccountId, rustle_engine::EngineError> {
         save_event(&self.store, &self.server, self.creds.as_ref(), draft).await
     }
+}
+
+#[tokio::test]
+async fn replacing_a_calendar_cannot_redirect_a_form_that_is_still_open() {
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.sync_at(1000).await;
+    let draft = EventDraft { calendar: s.work_id(), target: None, fields: lunch(11), change_times: true, request: 1 };
+    s.server.remove_calendar(WORK);
+    let home = "https://dav.example.org/cal/me/home/";
+    s.server.add_calendar(home, "Personal");
+    s.sync_at(1100).await;
+    assert!(s.save(&draft).await.is_err());
+    assert!(s.server.event_files(home).is_empty());
 }
 
 #[tokio::test]
@@ -227,7 +264,7 @@ async fn new_event_goes_to_the_server_and_the_store() {
     s.server.serve_calendars(HOME);
     s.server.add_calendar(WORK, "Work");
     s.sync_at(1000).await;
-    let draft = EventDraft { calendar: s.work_id(), url: None, fields: lunch(11), change_times: true };
+    let draft = EventDraft { calendar: s.work_id(), target: None, fields: lunch(11), change_times: true, request: 1 };
     assert_eq!(s.save(&draft).await.unwrap(), s.account.id);
 
     let files = s.server.event_files(WORK);
@@ -255,7 +292,13 @@ async fn changing_an_event_keeps_what_the_form_does_not_show() {
     s.sync_at(1000).await;
     let mut fields = lunch(11);
     fields.summary = "Daily standup".into();
-    let draft = EventDraft { calendar: s.work_id(), url: Some(url.into()), fields, change_times: false };
+    let draft = EventDraft {
+        calendar: s.work_id(),
+        target: Some(Box::new(s.target(url))),
+        fields,
+        change_times: false,
+        request: 1,
+    };
     s.save(&draft).await.unwrap();
 
     let on_server = s.server.event_file(WORK, url).unwrap();
@@ -273,8 +316,13 @@ async fn a_reminder_chosen_in_rustle_reaches_the_server_and_can_be_changed() {
     s.server.add_calendar(WORK, "Work");
     s.sync_at(1000).await;
     let with = |reminder| rustle_calendar::EventFields { reminder, ..lunch(11) };
-    let new =
-        EventDraft { calendar: s.work_id(), url: None, fields: with(ReminderChoice::Before(30)), change_times: true };
+    let new = EventDraft {
+        calendar: s.work_id(),
+        target: None,
+        fields: with(ReminderChoice::Before(30)),
+        change_times: true,
+        request: 1,
+    };
     s.save(&new).await.unwrap();
     let url = s.server.event_files(WORK)[0].clone();
     let alarms = |s: &Setup| parse(&s.server.event_file(WORK, &url).unwrap())[0].alarms.clone();
@@ -283,7 +331,8 @@ async fn a_reminder_chosen_in_rustle_reaches_the_server_and_can_be_changed() {
 
     let change = |reminder| EventDraft {
         calendar: s.work_id(),
-        url: Some(url.clone()),
+        target: Some(Box::new(s.target(&url))),
+        request: 2,
         fields: with(reminder),
         change_times: true,
     };
@@ -305,10 +354,52 @@ async fn an_event_changed_elsewhere_is_not_overwritten() {
     s.server.put_event(WORK, url, &ics("1", "Standup"));
     s.sync_at(1000).await;
     s.server.put_event(WORK, url, &ics("1", "Changed on the phone"));
-    let draft = EventDraft { calendar: s.work_id(), url: Some(url.into()), fields: lunch(11), change_times: true };
+    let target = s.target(url);
+    let draft = EventDraft {
+        calendar: s.work_id(),
+        target: Some(Box::new(target.clone())),
+        fields: lunch(11),
+        change_times: true,
+        request: 1,
+    };
     let err = s.save(&draft).await.unwrap_err();
     assert!(err.to_string().contains("changed somewhere else"), "{err}");
+    s.sync_at(1100).await;
+    assert!(s.save(&draft).await.is_err(), "the form still has the old version after a sync");
+    assert!(delete_event(&s.store, &s.server, s.creds.as_ref(), s.work_id(), &target, false).await.is_err());
     assert!(s.server.event_file(WORK, url).unwrap().contains("Changed on the phone"));
+}
+
+#[tokio::test]
+async fn a_moved_instance_is_edited_in_place_and_cannot_delete_the_series() {
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let url = "https://dav.example.org/cal/me/work/1.ics";
+    let original = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTART:20261214T090000Z\r\nSUMMARY:Daily\r\n\
+        RRULE:FREQ=DAILY\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:u\r\nRECURRENCE-ID:20261215T090000Z\r\n\
+        DTSTART:20261215T110000Z\r\nSUMMARY:Moved\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    s.server.put_event(WORK, url, original);
+    s.sync_at(1000).await;
+    let mut target = s.target(url);
+    target.recurrence_id = rustle_calendar::parse(original)[1].recurrence_id.clone();
+    assert!(delete_event(&s.store, &s.server, s.creds.as_ref(), s.work_id(), &target, true).await.is_err());
+    let draft = EventDraft {
+        calendar: s.work_id(),
+        target: Some(Box::new(target)),
+        fields: lunch(11),
+        change_times: false,
+        request: 1,
+    };
+    s.save(&draft).await.unwrap();
+    let events = rustle_calendar::parse(&s.server.event_file(WORK, url).unwrap());
+    assert_eq!(events[0].summary, "Daily");
+    assert_eq!(events[1].summary, "Lunch");
+    assert_eq!(events[1].recurrence_id, rustle_calendar::parse(original)[1].recurrence_id);
+    let master = s.target(url);
+    assert!(delete_event(&s.store, &s.server, s.creds.as_ref(), s.work_id(), &master, false).await.is_err());
+    delete_event(&s.store, &s.server, s.creds.as_ref(), s.work_id(), &master, true).await.unwrap();
+    assert!(s.server.event_files(WORK).is_empty());
 }
 
 #[tokio::test]
@@ -319,7 +410,7 @@ async fn deleting_an_event_removes_it_everywhere() {
     let url = "https://dav.example.org/cal/me/work/1.ics";
     s.server.put_event(WORK, url, &ics("1", "Standup"));
     s.sync_at(1000).await;
-    delete_event(&s.store, &s.server, s.creds.as_ref(), s.work_id(), url).await.unwrap();
+    delete_event(&s.store, &s.server, s.creds.as_ref(), s.work_id(), &s.target(url), false).await.unwrap();
     assert!(s.server.event_files(WORK).is_empty());
     assert!(s.work_events().is_empty());
 }
@@ -331,7 +422,7 @@ async fn a_failed_save_changes_nothing_locally() {
     s.server.add_calendar(WORK, "Work");
     s.sync_at(1000).await;
     s.server.fail_calendar_writes(true);
-    let draft = EventDraft { calendar: s.work_id(), url: None, fields: lunch(11), change_times: true };
+    let draft = EventDraft { calendar: s.work_id(), target: None, fields: lunch(11), change_times: true, request: 1 };
     assert!(s.save(&draft).await.is_err());
     assert!(s.work_events().is_empty());
     assert!(s.server.event_files(WORK).is_empty());
@@ -363,24 +454,38 @@ fn engine_saves_an_event_then_syncs_the_calendar() {
     };
     handle.send(Command::SaveEvent(EventDraft {
         calendar: s.work_id(),
-        url: None,
+        target: None,
+        request: 1,
         fields: lunch(11),
         change_times: true,
     }));
-    assert_eq!(next(), Event::EventSaved { account: s.account.id, deleted: false });
+    assert_eq!(next(), Event::EventSaved { account: s.account.id, deleted: false, request: 1 });
     assert!(matches!(next(), Event::CalendarSynced { .. }));
 
     s.server.fail_calendar_writes(true);
     let url = s.server.event_files(WORK).remove(0);
-    handle.send(Command::DeleteEvent { calendar: s.work_id(), url });
+    handle.send(Command::DeleteEvent { calendar: s.work_id(), target: s.target(&url), series: false, request: 2 });
     match next() {
-        Event::EventFailed { error, needs_sign_in } => {
+        Event::EventFailed { error, needs_sign_in, request: 2 } => {
             assert!(error.contains("500"), "{error}");
             assert!(!needs_sign_in);
         }
         other => panic!("expected EventFailed, got {other:?}"),
     }
     assert_eq!(s.work_events().len(), 1, "still there after a failed delete");
+
+    // A reply rejected before queueing cannot update the card or write to CalDAV.
+    s.server.fail_calendar_writes(false);
+    let writes = s.server.calendar_writes();
+    handle.send(Command::WriteInviteAnswer {
+        account: s.account.id,
+        draft: Box::default(),
+        invite: invite("no-recipient"),
+        answer: rustle_calendar::Answer::Accept,
+    });
+    assert!(matches!(next(), Event::SendFailed { kept: rustle_engine::Kept::No, .. }));
+    assert!(s.store.invite_answer(s.account.id, "no-recipient").unwrap().is_none());
+    assert_eq!(s.server.calendar_writes(), writes);
     handle.shutdown();
 }
 
@@ -539,6 +644,19 @@ async fn a_web_calendar_is_added_refreshed_and_kept_apart_from_the_server() {
     assert!(!s.store.remove_web_calendar(work).unwrap(), "server calendars are not removed this way");
 }
 
+#[test]
+fn the_download_of_a_removed_feed_cannot_replace_or_delay_a_new_feed() {
+    let s = setup();
+    let old = s.store.add_web_calendar(s.account.id, FEED, "Old").unwrap();
+    let in_flight = String::from_utf8(feed("Old")).unwrap();
+    assert!(s.store.remove_web_calendar(old).unwrap());
+    let new = s.store.add_web_calendar(s.account.id, "https://example.org/new.ics", "New").unwrap();
+    assert!(s.store.replace_web_calendar(old, &in_flight, 1000).is_err());
+    s.store.web_calendar_tried(old, 1100).unwrap();
+    assert!(s.store.calendar_objects(new).unwrap().is_empty());
+    assert_eq!(s.store.web_calendars(s.account.id).unwrap()[0].1, None);
+}
+
 #[tokio::test]
 async fn a_link_that_is_no_calendar_is_not_added() {
     use rustle_engine::webcal::subscribe;
@@ -557,9 +675,10 @@ async fn web_calendars_never_get_changes_or_the_login() {
     s.server.serve_calendars(HOME);
     let web = s.store.add_web_calendar(s.account.id, FEED, "Feestdagen").unwrap();
     s.store.replace_web_calendar(web, &String::from_utf8(feed("Kerstmis")).unwrap(), 1).unwrap();
-    let draft = EventDraft { calendar: web, url: None, fields: lunch(12), change_times: true };
+    let draft = EventDraft { calendar: web, target: None, fields: lunch(12), change_times: true, request: 1 };
     assert!(save_event(&s.store, &s.server, s.creds.as_ref(), &draft).await.is_err());
-    assert!(delete_event(&s.store, &s.server, s.creds.as_ref(), web, FEED).await.is_err());
+    let target = EventTarget { url: FEED.into(), uid: "web".into(), etag: "e".into(), recurrence_id: None };
+    assert!(delete_event(&s.store, &s.server, s.creds.as_ref(), web, &target, false).await.is_err());
     assert_eq!(s.server.calendar_writes(), 0);
 }
 

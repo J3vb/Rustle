@@ -147,10 +147,13 @@ impl DavSession for FakeBackend {
         })
     }
 
-    async fn remove_event(&self, url: &str, _etag: &str) -> Result<(), EngineError> {
+    async fn remove_event(&self, url: &str, etag: &str) -> Result<(), EngineError> {
         self.dav_state(|d| {
             if d.fail_writes {
                 return Err(EngineError::Server("fake calendar server said 500".into()));
+            }
+            if d.calendars.values().any(|c| c.events.get(url).is_some_and(|(current, _)| current != etag)) {
+                return Err(EngineError::Server("this event was changed somewhere else".into()));
             }
             d.writes += 1;
             for cal in d.calendars.values_mut() {

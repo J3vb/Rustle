@@ -32,7 +32,7 @@ fn new_event_from_the_day_pane(cx: &mut TestAppContext) {
         [Command::SaveEvent(d)] => {
             assert_eq!(d.fields.summary, "Lunch with Tom");
             assert_eq!(d.calendar, home, "first calendar on screen");
-            assert_eq!(d.url, None);
+            assert_eq!(d.target, None);
             assert!(d.change_times);
             assert_eq!(d.fields.reminder, rustle_calendar::ReminderChoice::Off, "none chosen, none asked");
             // The calendar's today is the 12th (see `open_calendar`), so the 15th starts at
@@ -46,7 +46,8 @@ fn new_event_from_the_day_pane(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("event-busy").is_some());
 
     let account = view.read_with(cx, |v, _| v.state.store().list_accounts().unwrap()[0].id);
-    rec.events.try_send(Event::EventSaved { account, deleted: false }).unwrap();
+    let request = event_form_of(&view, cx).unwrap().read_with(cx, |f, _| f.request.unwrap());
+    rec.events.try_send(Event::EventSaved { account, deleted: false, request }).unwrap();
     cx.run_until_parked();
     assert!(event_form_of(&view, cx).is_none(), "closes once saved");
 
@@ -55,6 +56,29 @@ fn new_event_from_the_day_pane(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     assert!(event_form_of(&view, cx).is_none());
     assert!(rec.take().is_empty());
+}
+
+#[gpui::test]
+fn the_result_of_a_closed_form_never_closes_its_replacement(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_calendar(cx);
+    let account = view.read_with(cx, |v, _| v.state.store().list_accounts().unwrap()[0].id);
+    cx.simulate_keystrokes("n");
+    cx.simulate_input("First");
+    let request = save_event_form(&rec, cx).request;
+    cx.simulate_keystrokes("escape n");
+    cx.simulate_input("Second");
+    let second = save_event_form(&rec, cx);
+    assert_ne!(request, second.request);
+    let failed = Event::EventFailed { error: "earlier form".into(), needs_sign_in: false, request };
+    rec.events.try_send(failed).unwrap();
+    rec.events.try_send(Event::EventSaved { account, deleted: false, request }).unwrap();
+    cx.run_until_parked();
+    let form = event_form_of(&view, cx).expect("still editing Second");
+    form.read_with(cx, |f, cx| {
+        assert!(f.error.is_none());
+        assert_eq!(f.values(cx).title, "Second");
+        assert_eq!(f.request, Some(second.request));
+    });
 }
 
 /// Click a choice in the event form's reminder row.
@@ -129,12 +153,13 @@ fn an_event_shows_its_reminder_and_only_a_changed_one_is_sent(cx: &mut TestAppCo
             let day = chrono::NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
             c.state.day(day).iter().find(|e| e.occurrence.summary == title).cloned().expect("event on that day")
         });
-        view.update(cx, |v, cx| v.open_event_form(crate::event_form::Target::Existing(event), cx));
+        view.update(cx, |v, cx| v.open_event_form(crate::event_form::Target::Existing(Box::new(event)), cx));
         cx.run_until_parked();
         view.read_with(cx, |v, _| v.event_form.as_deref().cloned()).expect("form open")
     };
     let saved = |cx: &mut VisualTestContext| {
-        rec.events.try_send(Event::EventSaved { account, deleted: false }).unwrap();
+        let request = event_form_of(&view, cx).unwrap().read_with(cx, |f, _| f.request.unwrap());
+        rec.events.try_send(Event::EventSaved { account, deleted: false, request }).unwrap();
         cx.run_until_parked();
     };
 
@@ -195,11 +220,13 @@ fn edit_and_delete_an_event(cx: &mut TestAppContext) {
         cx.simulate_click(at, Modifiers::none());
     }
     match &rec.take()[..] {
-        [Command::DeleteEvent { url, .. }] => assert_eq!(url, "https://x/home/2.ics"),
+        [Command::DeleteEvent { target, series: false, .. }] => assert_eq!(target.url, "https://x/home/2.ics"),
         other => panic!("{other:?}"),
     }
 
-    rec.events.try_send(Event::EventFailed { error: "server said 500".into(), needs_sign_in: false }).unwrap();
+    let request = form.read_with(cx, |f, _| f.request.unwrap());
+    let failure = Event::EventFailed { error: "server said 500".into(), needs_sign_in: false, request };
+    rec.events.try_send(failure).unwrap();
     cx.run_until_parked();
     assert!(event_form_of(&view, cx).is_some(), "stays open to retry");
     assert!(cx.debug_bounds("event-error").is_some());
@@ -223,7 +250,9 @@ fn a_repeating_event_keeps_its_times(cx: &mut TestAppContext) {
     }
     match &rec.take()[..] {
         [Command::SaveEvent(d)] => {
-            assert_eq!(d.url.as_deref(), Some("https://x/work/1.ics"));
+            let target = d.target.as_ref().unwrap();
+            assert_eq!(target.url, "https://x/work/1.ics");
+            assert_eq!(target.etag, "e");
             assert!(!d.change_times);
             assert!(
                 d.fields.summary.starts_with("Standup") && d.fields.summary.ends_with("(weekly)"),

@@ -217,15 +217,15 @@ impl CalendarView {
     /// Open event number `ix` of `day` (a click on it in the week view).
     pub fn open_event(&mut self, day: NaiveDate, ix: usize, cx: &mut Context<Self>) {
         self.state.select(day);
-        if let Some(ev) = self.state.day(day).get(ix).filter(|e| e.url.is_some()) {
-            cx.emit(OpenEventForm(Target::Existing(ev.clone())));
+        if let Some(ev) = self.state.day(day).get(ix).filter(|e| e.target.is_some()) {
+            cx.emit(OpenEventForm(Target::Existing(Box::new(ev.clone()))));
         }
         cx.notify();
     }
 
     pub fn open_existing(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if let Some(ev) = self.state.day(self.state.selected).get(ix).filter(|e| e.url.is_some()) {
-            cx.emit(OpenEventForm(Target::Existing(ev.clone())));
+        if let Some(ev) = self.state.day(self.state.selected).get(ix).filter(|e| e.target.is_some()) {
+            cx.emit(OpenEventForm(Target::Existing(Box::new(ev.clone()))));
         }
     }
 
@@ -533,7 +533,7 @@ impl CalendarView {
                                 .border_color(color)
                                 .bg(color.opacity(0.28))
                                 .text_xs()
-                                .when(ev.url.is_some(), |d| d.cursor_pointer())
+                                .when(ev.target.is_some(), |d| d.cursor_pointer())
                                 .on_click(cx.listener(move |this, _, _, cx| this.open_event(day, index, cx)))
                                 .child(div().truncate().text_color(Theme::bright()).child(title))
                                 .child(
@@ -761,7 +761,7 @@ impl CalendarView {
                 .gap_2()
                 .p_1()
                 .rounded(px(4.))
-                .when(ev.url.is_some(), |d| d.cursor_pointer().hover(|s| s.bg(Theme::hover())))
+                .when(ev.target.is_some(), |d| d.cursor_pointer().hover(|s| s.bg(Theme::hover())))
                 .on_click(cx.listener(move |this, _, _, cx| this.open_existing(ix, cx)))
                 .child(div().flex_none().w(px(3.)).rounded(px(2.)).bg(self.color_of(ev.calendar)))
                 .child({

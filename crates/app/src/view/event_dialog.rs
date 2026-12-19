@@ -40,19 +40,21 @@ impl MailView {
                 }
             }),
             Event::AccountRemoved { .. } => self.calendar.update(cx, |c, cx| c.reload(cx)),
-            Event::EventSaved { .. } => {
+            Event::EventSaved { request, .. } => {
                 self.calendar.update(cx, |c, cx| c.reload(cx));
-                if self.event_form.is_some() {
+                if self.event_form.as_ref().is_some_and(|form| form.read(cx).request == Some(*request)) {
                     self.close_event_form(cx);
                 }
             }
-            Event::EventFailed { error, needs_sign_in } => {
+            Event::EventFailed { error, needs_sign_in, request } => {
                 let text = if *needs_sign_in {
                     "The calendar server refused the login. Sign in to this account again, then retry.".to_string()
                 } else {
                     format!("Not saved: {error}")
                 };
-                if let Some(form) = &self.event_form {
+                if let Some(form) = &self.event_form
+                    && form.read(cx).request == Some(*request)
+                {
                     form.update(cx, |f, cx| f.set_error(text, cx));
                 }
             }

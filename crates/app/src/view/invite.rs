@@ -117,6 +117,7 @@ impl MailView {
             event,
             Event::CalendarSynced { changed: true, .. }
                 | Event::EventSaved { .. }
+                | Event::SendQueued { .. }
                 | Event::InviteAnswerWritten { .. }
                 | Event::AccountRemoved { .. }
         ) {
@@ -158,21 +159,15 @@ impl MailView {
         if !self.may_send_now(cx) {
             return;
         }
-        let organizer = draft.to.first().cloned().unwrap_or_default();
-        tracing::info!(account = account.id.0, answer = answer.as_str(), "invitation answered");
-        self.engine.send(Command::Send { account: account.id, draft, source: None });
-        // The same answer in the user's own calendar (the engine decides what fits the server).
-        self.engine.send(Command::WriteInviteAnswer { account: account.id, invite: invite.ics.clone(), answer });
-        let now = chrono::Utc::now().timestamp();
-        let store = self.state.store();
-        if let Err(e) =
-            store.set_invite_answer(account.id, &invite.event.uid, invite.event.sequence, answer.as_str(), now)
-        {
-            tracing::error!(error = %e, "could not save the answer to the invitation");
-        }
-        self.state.status = Status::Ok(format!("You {}. Your answer goes to {organizer}.", answer_word(answer)));
+        tracing::info!(account = account.id.0, answer = answer.as_str(), "queueing invitation answer");
+        self.engine.send(Command::WriteInviteAnswer {
+            account: account.id,
+            invite: invite.ics.clone(),
+            answer,
+            draft: Box::new(draft),
+        });
+        self.state.status = Status::Ok("Adding your answer to the Outbox…".into());
         self.invite_confirm.clear();
-        self.invite_shown.take();
         cx.notify();
     }
 

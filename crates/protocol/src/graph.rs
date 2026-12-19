@@ -18,6 +18,11 @@ use rustle_calendar::{EventFields, ReminderChoice, When};
 pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Graph pages are followed at most this many times per list.
 const MAX_PAGES: usize = 4000;
+const PREFER: &str = "outlook.timezone=\"UTC\", outlook.body-content-type=\"text\"";
+
+fn incomplete() -> ProtocolError {
+    ProtocolError::Http("incomplete Graph reply, sync again".into())
+}
 
 pub struct GraphClient {
     http: reqwest::Client,
@@ -58,7 +63,7 @@ impl GraphClient {
             .http
             .get(url.clone())
             .bearer_auth(&self.token)
-            .header("Prefer", "outlook.timezone=\"UTC\"")
+            .header("Prefer", PREFER)
             .header(header::ACCEPT, "application/json")
             .send()
             .await
@@ -96,15 +101,19 @@ impl GraphClient {
                 tracing::warn!("graph list repeated nextLink; not using a partial list");
                 return Err(ProtocolError::Http("the server's list never ended".into()));
             }
-            let mut page = self.get_json(&url).await?;
-            if let Some(items) = page.get_mut("value").and_then(Value::as_array_mut) {
-                for item in std::mem::take(items) {
-                    if let Some(mapped) = map(&item) {
-                        out.push(mapped);
-                    }
+            let page = self.get_json(&url).await?;
+            let items = page.get("value").and_then(Value::as_array).ok_or_else(incomplete)?;
+            for item in items {
+                if item.get("id").and_then(Value::as_str).is_none_or(|id| id.trim().is_empty()) {
+                    return Err(incomplete());
                 }
+                out.push(map(item).ok_or_else(incomplete)?);
             }
-            next = page.get("@odata.nextLink").and_then(Value::as_str).map(str::to_string);
+            next = match page.get("@odata.nextLink") {
+                None => None,
+                Some(Value::String(link)) if !link.trim().is_empty() => Some(link.clone()),
+                _ => return Err(incomplete()),
+            };
         }
         if next.is_some() {
             tracing::warn!(max_pages = MAX_PAGES, "graph list longer than the page limit; not using a partial list");
@@ -129,7 +138,7 @@ impl GraphClient {
     pub async fn list_contacts(&self) -> Result<Vec<crate::contacts::RemoteContact>, ProtocolError> {
         let first =
             self.url(&["me", "contacts"], &[("$select", "id,changeKey,displayName,emailAddresses"), ("$top", "500")]);
-        self.each_page(first, |c| {
+        let map_contact = |c: &Value| {
             let emails: Vec<String> = c
                 .get("emailAddresses")?
                 .as_array()?
@@ -138,16 +147,16 @@ impl GraphClient {
                 .filter(|a| a.contains('@'))
                 .collect();
             if emails.is_empty() {
-                return None;
+                return Some(None);
             }
-            Some(crate::contacts::RemoteContact {
+            Some(Some(crate::contacts::RemoteContact {
                 source: c.get("id")?.as_str()?.to_string(),
                 etag: c.get("changeKey").and_then(Value::as_str).unwrap_or("").to_string(),
                 name: crate::headers::one_line(c.get("displayName").and_then(Value::as_str).unwrap_or("")),
                 emails,
-            })
-        })
-        .await
+            }))
+        };
+        Ok(self.each_page(first, map_contact).await?.into_iter().flatten().collect())
     }
 
     /// Where the user's calendars live; stored like a CalDAV calendar home.
@@ -182,17 +191,21 @@ impl GraphClient {
         let mut url = Url::parse(calendar).map_err(|e| ProtocolError::Http(format!("bad address: {e}")))?;
         url.path_segments_mut().map_err(|_| ProtocolError::Http("bad calendar address".into()))?.push("calendarView");
         let (start, end) = (from.format("%Y-%m-%dT%H:%M:%SZ").to_string(), to.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        let fields = concat!(
+            "id,changeKey,subject,isAllDay,isCancelled,start,end,location,",
+            "body,bodyPreview,isReminderOn,reminderMinutesBeforeStart"
+        );
         url.query_pairs_mut().extend_pairs([
             ("startDateTime", start.as_str()),
             ("endDateTime", end.as_str()),
-            ("$select", "id,changeKey,subject,isAllDay,isCancelled,start,end,location,bodyPreview,isReminderOn,reminderMinutesBeforeStart"),
-            ("$top", "250"),
+            ("$select", fields),
+            ("$top", "50"),
         ]);
         self.each_page(url.to_string(), |e| {
             let id = e.get("id")?.as_str()?;
             Some(DavObject {
                 url: self.url(&["me", "events", id], &[]),
-                etag: event_etag(e),
+                etag: event_etag(e)?,
                 ics: Some(event_to_ics(e)?),
             })
         })
@@ -206,16 +219,16 @@ impl GraphClient {
         method: reqwest::Method,
         url: &str,
         body: Option<Value>,
+        etag: Option<&str>,
     ) -> Result<Option<Value>, ProtocolError> {
         let url = Url::parse(url).map_err(|e| ProtocolError::Http(format!("bad address: {e}")))?;
         if !self.same_origin(&url) {
             return Err(ProtocolError::Http("refusing to send the token to another server".into()));
         }
-        let mut req = self
-            .http
-            .request(method.clone(), url.clone())
-            .bearer_auth(&self.token)
-            .header("Prefer", "outlook.timezone=\"UTC\"");
+        let mut req = self.http.request(method.clone(), url.clone()).bearer_auth(&self.token).header("Prefer", PREFER);
+        if let Some(etag) = etag {
+            req = req.header(header::IF_MATCH, graph_if_match(etag)?);
+        }
         if let Some(b) = body {
             req = req.header(header::CONTENT_TYPE, "application/json").body(b.to_string());
         }
@@ -227,6 +240,9 @@ impl GraphClient {
         }
         if status == StatusCode::FORBIDDEN {
             return Err(ProtocolError::Http(crate::caldav::READ_ONLY.into()));
+        }
+        if status == StatusCode::PRECONDITION_FAILED {
+            return Err(ProtocolError::Http("event changed elsewhere, sync and reopen it".into()));
         }
         if !status.is_success() {
             return Err(ProtocolError::HttpStatus(status.as_u16()));
@@ -241,7 +257,8 @@ impl GraphClient {
     fn stored(&self, e: &Value) -> Result<DavObject, ProtocolError> {
         let id =
             e.get("id").and_then(Value::as_str).ok_or_else(|| ProtocolError::Http("Graph sent no event id".into()))?;
-        Ok(DavObject { url: self.url(&["me", "events", id], &[]), etag: event_etag(e), ics: event_to_ics(e) })
+        let etag = event_etag(e).ok_or_else(incomplete)?;
+        Ok(DavObject { url: self.url(&["me", "events", id], &[]), etag, ics: event_to_ics(e) })
     }
 
     /// Add an event to a calendar (its URL from `list_calendars`).
@@ -249,7 +266,8 @@ impl GraphClient {
     pub async fn create_event(&self, calendar: &str, fields: &EventFields) -> Result<DavObject, ProtocolError> {
         let mut url = Url::parse(calendar).map_err(|e| ProtocolError::Http(format!("bad address: {e}")))?;
         url.path_segments_mut().map_err(|_| ProtocolError::Http("bad calendar address".into()))?.push("events");
-        let created = self.send_json(reqwest::Method::POST, url.as_str(), Some(event_json(fields, true))).await?;
+        let body = event_json(fields, true);
+        let created = self.send_json(reqwest::Method::POST, url.as_str(), Some(body), None).await?;
         self.stored(&created.ok_or_else(|| ProtocolError::Http("Graph sent nothing back".into()))?)
     }
 
@@ -258,18 +276,30 @@ impl GraphClient {
     /// With `times` false only the text changes (for repeating events).
     pub async fn update_event(
         &self,
-        event: &str,
+        event: &DavObject,
         fields: &EventFields,
         times: bool,
     ) -> Result<DavObject, ProtocolError> {
-        let changed = self.send_json(reqwest::Method::PATCH, event, Some(event_json(fields, times))).await?;
+        let ics = event.ics.as_deref().ok_or_else(incomplete)?;
+        let original = rustle_calendar::parse(ics).into_iter().next().ok_or_else(incomplete)?;
+        let mut body = event_json(fields, times);
+        // Even a full plain-text rendition loses formatting and online meeting links.
+        // Leave the server's original body intact unless the user edited the notes.
+        if original.description.trim_end() == fields.description.trim_end() {
+            if let Some(map) = body.as_object_mut() {
+                map.remove("body");
+            }
+        } else if !ics.lines().any(|line| line == "X-RUSTLE-FULL-BODY:1") {
+            return Err(ProtocolError::Http("only a preview is available, edit the notes in Outlook".into()));
+        }
+        let changed = self.send_json(reqwest::Method::PATCH, &event.url, Some(body), Some(&event.etag)).await?;
         self.stored(&changed.ok_or_else(|| ProtocolError::Http("Graph sent nothing back".into()))?)
     }
 
     /// Delete an event. Gone already counts as done.
     #[instrument(skip_all)]
-    pub async fn delete_event(&self, event: &str) -> Result<(), ProtocolError> {
-        match self.send_json(reqwest::Method::DELETE, event, None).await {
+    pub async fn delete_event(&self, event: &str, etag: &str) -> Result<(), ProtocolError> {
+        match self.send_json(reqwest::Method::DELETE, event, None, Some(etag)).await {
             Err(ProtocolError::HttpStatus(404)) => Ok(()),
             other => other.map(|_| ()),
         }
@@ -315,11 +345,33 @@ fn graph_time(v: &Value) -> Option<NaiveDateTime> {
 
 /// What Rustle reads from a Graph event. Raise it when `event_to_ics` keeps
 /// something new, so events stored before that are written again at the next sync.
-const READ_VERSION: u32 = 2;
+const READ_VERSION: &str = ";3";
 
-/// The event's change key plus Rustle's own reading version.
-fn event_etag(e: &Value) -> String {
-    format!("{};{READ_VERSION}", e.get("changeKey").and_then(Value::as_str).unwrap_or(""))
+/// Keep Graph's opaque version separate from the local cache format.
+fn event_etag(e: &Value) -> Option<String> {
+    let tag = match e.get("@odata.etag") {
+        Some(tag) => tag.as_str()?.to_string(),
+        None => {
+            let key = e.get("changeKey")?.as_str()?.trim();
+            if key.is_empty() || key.contains('"') {
+                return None;
+            }
+            format!("W/\"{key}\"")
+        }
+    };
+    let stored = format!("{tag}{READ_VERSION}");
+    graph_if_match(&stored).ok()?;
+    Some(stored)
+}
+
+fn graph_if_match(etag: &str) -> Result<&str, ProtocolError> {
+    let tag = etag.strip_suffix(READ_VERSION).ok_or_else(incomplete)?;
+    let value = tag.strip_prefix("W/").unwrap_or(tag);
+    let opaque = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or_else(incomplete)?;
+    if opaque.is_empty() || opaque.contains('"') {
+        return Err(incomplete());
+    }
+    Ok(tag)
 }
 
 fn ics_text(s: &str) -> String {
@@ -332,7 +384,7 @@ fn ics_text(s: &str) -> String {
 pub fn event_to_ics(e: &Value) -> Option<String> {
     let id = e.get("id")?.as_str()?;
     let start = graph_time(e.get("start")?)?;
-    let end = e.get("end").and_then(graph_time).unwrap_or(start);
+    let end = graph_time(e.get("end")?)?;
     let all_day = e.get("isAllDay").and_then(Value::as_bool).unwrap_or(false);
     let (dtstart, dtend) = if all_day {
         (format!("DTSTART;VALUE=DATE:{}", start.format("%Y%m%d")), format!("DTEND;VALUE=DATE:{}", end.format("%Y%m%d")))
@@ -347,7 +399,16 @@ pub fn event_to_ics(e: &Value) -> Option<String> {
     if !location.is_empty() {
         ics.push_str(&format!("LOCATION:{}\r\n", ics_text(location)));
     }
-    let body = text("bodyPreview");
+    let full = e.get("body").filter(|b| {
+        b.get("contentType").and_then(Value::as_str).is_some_and(|kind| kind.eq_ignore_ascii_case("text"))
+    });
+    let body = match full.and_then(|b| b.get("content")).and_then(Value::as_str) {
+        Some(content) => {
+            ics.push_str("X-RUSTLE-FULL-BODY:1\r\n");
+            content.to_string()
+        }
+        None => text("bodyPreview"),
+    };
     if !body.trim().is_empty() {
         ics.push_str(&format!("DESCRIPTION:{}\r\n", ics_text(body.trim())));
     }
@@ -396,8 +457,11 @@ mod tests {
     #[test]
     fn the_stored_mark_of_an_event_changes_when_rustle_reads_more_from_it() {
         let e = json!({"id": "r", "changeKey": "ck1"});
-        assert_eq!(event_etag(&e), "ck1;2");
-        assert_ne!(event_etag(&e), "ck1", "differs from what older versions stored");
+        assert_eq!(event_etag(&e).unwrap(), r#"W/"ck1";3"#);
+        assert!(graph_if_match("ck1;2").is_err(), "sync before editing an old preview");
+        let opaque = json!({"@odata.etag": "W/\"actual\"", "changeKey": "different"});
+        assert_eq!(graph_if_match(&event_etag(&opaque).unwrap()).unwrap(), r#"W/"actual""#);
+        assert!(graph_if_match("*;3").is_err());
     }
 
     #[test]

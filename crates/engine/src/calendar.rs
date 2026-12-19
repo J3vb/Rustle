@@ -316,12 +316,12 @@ impl DavSession for GraphSession {
         change_times: bool,
     ) -> Result<DavObject, EngineError> {
         Ok(match existing {
-            Some(old) => self.client.update_event(&old.url, fields, change_times).await?,
+            Some(old) => self.client.update_event(old, fields, change_times).await?,
             None => self.client.create_event(calendar, fields).await?,
         })
     }
-    async fn remove_event(&self, url: &str, _etag: &str) -> Result<(), EngineError> {
-        Ok(self.client.delete_event(url).await?)
+    async fn remove_event(&self, url: &str, etag: &str) -> Result<(), EngineError> {
+        Ok(self.client.delete_event(url, etag).await?)
     }
 }
 
@@ -548,6 +548,9 @@ async fn sync_one_calendar(
     let changed: Vec<String> =
         listed.iter().filter(|o| local.get(&o.url) != Some(&o.etag)).map(|o| o.url.clone()).collect();
     let listed_urls: std::collections::HashSet<&str> = listed.iter().map(|o| o.url.as_str()).collect();
+    if listed_urls.len() != listed.len() || listed.iter().any(|o| o.url.is_empty() || o.etag.trim().is_empty()) {
+        return Err(EngineError::Server("invalid calendar listing".into()));
+    }
     let gone: Vec<String> = local.keys().filter(|url| !listed_urls.contains(url.as_str())).cloned().collect();
     let mut fetched = 0;
     if !changed.is_empty() {
@@ -555,13 +558,20 @@ async fn sync_one_calendar(
         if address_changed()? {
             return Ok(None);
         }
+        // A missing, extra or duplicate resource makes the snapshot unsafe for removal.
+        let mut wanted: std::collections::HashSet<_> = changed.iter().map(String::as_str).collect();
+        if events.len() != changed.len()
+            || events.iter().any(|o| {
+                let empty = o.ics.as_ref().is_none_or(|s| s.trim().is_empty());
+                !wanted.remove(o.url.as_str()) || o.etag.trim().is_empty() || empty
+            })
+        {
+            return Err(EngineError::Server("incomplete calendar download".into()));
+        }
         for obj in events {
-            match &obj.ics {
-                Some(ics) => {
-                    store.upsert_calendar_object(id, &obj.url, &obj.etag, ics)?;
-                    fetched += 1;
-                }
-                None => warn!("server sent an event without content"),
+            if let Some(ics) = &obj.ics {
+                store.upsert_calendar_object(id, &obj.url, &obj.etag, ics)?;
+                fetched += 1;
             }
         }
     }
@@ -569,14 +579,18 @@ async fn sync_one_calendar(
         return Ok(None);
     }
     let removed = store.delete_calendar_objects(id, &gone)?;
-    // Only advance ctag when every requested event actually came back with content.
-    if fetched == changed.len() {
-        store.set_calendar_ctag(id, cal.ctag.as_deref())?;
-    } else {
-        store.set_calendar_ctag(id, None)?;
-    }
+    store.set_calendar_ctag(id, cal.ctag.as_deref())?;
     debug!(fetched, wanted = changed.len(), removed = gone.len(), "calendar synced");
     Ok(Some((fetched, removed)))
+}
+
+/// The exact file version and component that supplied the displayed fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventTarget {
+    pub url: String,
+    pub etag: String,
+    pub uid: String,
+    pub recurrence_id: Option<rustle_calendar::EventTime>,
 }
 
 /// A new or changed event, as the event form sends it.
@@ -584,7 +598,9 @@ async fn sync_one_calendar(
 pub struct EventDraft {
     pub calendar: CalendarId,
     /// The stored event file being changed. `None`: a new event.
-    pub url: Option<String>,
+    pub target: Option<Box<EventTarget>>,
+    /// Identifies this submission even if the form has since been closed.
+    pub request: u64,
     pub fields: EventFields,
     /// False for repeating events: only the text changes, not the times.
     pub change_times: bool,
@@ -615,15 +631,24 @@ async fn open_calendar(
     Ok((cal, dav))
 }
 
-fn stored(store: &Store, calendar: CalendarId, url: &str) -> Result<DavObject, EngineError> {
+fn stored(store: &Store, calendar: CalendarId, target: &EventTarget) -> Result<(DavObject, bool), EngineError> {
     let (etag, ics) = store
-        .calendar_object(calendar, url)?
+        .calendar_object(calendar, &target.url)?
         .ok_or_else(|| EngineError::Server("that event is gone; it may have been deleted elsewhere".into()))?;
-    Ok(DavObject { url: url.into(), etag, ics: Some(ics) })
+    if etag.trim().is_empty() || etag.trim() == "*" || etag != target.etag {
+        return Err(EngineError::Server("the event changed somewhere else, sync and reopen it".into()));
+    }
+    let events = rustle_calendar::parse(&ics);
+    let matches = events.iter().filter(|e| e.recurrence_id == target.recurrence_id).count();
+    if matches != 1 || target.uid.is_empty() || events.iter().any(|e| e.uid != target.uid) {
+        return Err(EngineError::Server("could not identify a single meeting in this calendar file".into()));
+    }
+    let repeats = events.iter().any(|e| e.rrule.is_some() || e.recurrence_id.is_some() || !e.rdates.is_empty());
+    Ok((DavObject { url: target.url.clone(), etag, ics: Some(ics) }, repeats))
 }
 
 /// Send a new or changed event to the server, then store it. Returns the account.
-#[instrument(skip_all, fields(calendar = draft.calendar.0, new = draft.url.is_none()))]
+#[instrument(skip_all, fields(calendar = draft.calendar.0, new = draft.target.is_none()))]
 pub async fn save_event(
     store: &Store,
     backend: &dyn MailBackend,
@@ -631,8 +656,25 @@ pub async fn save_event(
     draft: &EventDraft,
 ) -> Result<AccountId, EngineError> {
     let (cal, dav) = open_calendar(store, backend, credentials, draft.calendar).await?;
-    let existing = draft.url.as_deref().map(|u| stored(store, cal.id, u)).transpose()?;
-    let saved = match dav.save_event(&cal.url, existing.as_ref(), &draft.fields, draft.change_times).await {
+    let result = if let Some(target) = &draft.target {
+        let (old, repeats) = stored(store, cal.id, target)?;
+        if let Some(recurrence) = &target.recurrence_id {
+            let changed = rustle_calendar::update_exception_ics(
+                old.ics.as_deref().unwrap_or_default(),
+                &target.uid,
+                recurrence,
+                &draft.fields,
+                chrono::Utc::now(),
+            )
+            .ok_or_else(|| EngineError::Server("edit this exception in the original calendar".into()))?;
+            dav.put_ics(&old.url, &changed, Some(&old.etag)).await
+        } else {
+            dav.save_event(&cal.url, Some(&old), &draft.fields, draft.change_times && !repeats).await
+        }
+    } else {
+        dav.save_event(&cal.url, None, &draft.fields, draft.change_times).await
+    };
+    let saved = match result {
         Ok(s) => s,
         Err(e) => {
             if e.is_auth() {
@@ -776,17 +818,21 @@ pub async fn delete_event(
     backend: &dyn MailBackend,
     credentials: &dyn CredentialSource,
     calendar: CalendarId,
-    url: &str,
+    target: &EventTarget,
+    series: bool,
 ) -> Result<AccountId, EngineError> {
     let (cal, dav) = open_calendar(store, backend, credentials, calendar).await?;
-    let etag = store.calendar_object(cal.id, url)?.map(|(etag, _)| etag).unwrap_or_default();
-    if let Err(e) = dav.remove_event(url, &etag).await {
+    let (old, repeats) = stored(store, cal.id, target)?;
+    if target.recurrence_id.is_some() || repeats != series {
+        return Err(EngineError::Server("deleting this file would affect the entire series".into()));
+    }
+    if let Err(e) = dav.remove_event(&old.url, &old.etag).await {
         if e.is_auth() {
             credentials.invalidate(cal.account_id);
         }
         return Err(e);
     }
-    store.delete_calendar_objects(cal.id, &[url.to_string()])?;
+    store.delete_calendar_objects(cal.id, &[old.url])?;
     store.set_calendar_ctag(cal.id, None)?;
     info!("event deleted");
     Ok(cal.account_id)

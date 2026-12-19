@@ -11,4 +11,4 @@ pub use answer::{invite_to_store, organizer_of, with_my_answer};
 pub use ics::{Alarm, Attendee, EventTime, IcsDuration, PartStat, Person, VEvent, name_and_value, parse, unfold_lines};
 pub use invite::{Answer, Invite, Method, read_invite, reply_ics};
 pub use recur::{DisplayZone, Occurrence, expand};
-pub use write::{EventFields, ReminderChoice, When, new_event_ics, update_event_ics};
+pub use write::{EventFields, ReminderChoice, When, new_event_ics, update_event_ics, update_exception_ics};

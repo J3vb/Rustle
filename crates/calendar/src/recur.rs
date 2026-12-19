@@ -45,6 +45,8 @@ impl DisplayZone {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Occurrence {
     pub uid: String,
+    /// The original identifier of the exception that supplied these fields.
+    pub recurrence_id: Option<EventTime>,
     pub summary: String,
     pub location: String,
     pub description: String,
@@ -552,6 +554,7 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
                 reminders.dedup();
                 out.push(Occurrence {
                     uid: eff_ev.uid.clone(),
+                    recurrence_id: eff_ev.recurrence_id.clone(),
                     summary: eff_ev.summary.clone(),
                     location: eff_ev.location.clone(),
                     description: eff_ev.description.clone(),

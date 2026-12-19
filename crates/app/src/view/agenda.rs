@@ -136,6 +136,7 @@ mod tests {
     fn times_read_plainly() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
         let occ = |start, end, all_day| Occurrence {
+            recurrence_id: None,
             uid: "x".into(),
             summary: "x".into(),
             location: String::new(),

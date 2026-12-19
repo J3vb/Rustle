@@ -516,10 +516,10 @@ impl Engine {
                             )
                             .await
                         };
-                        me.after_event_write(result, false).await;
+                        me.after_event_write(result, false, draft.request).await;
                     });
                 }
-                Command::DeleteEvent { calendar, url } => {
+                Command::DeleteEvent { calendar, target, series, request } => {
                     let me = self.clone();
                     busy.spawn(async move {
                         let cfg = &me.cfg;
@@ -535,18 +535,19 @@ impl Engine {
                                 cfg.backend.as_ref(),
                                 cfg.credentials.as_ref(),
                                 calendar,
-                                &url,
+                                &target,
+                                series,
                             )
                             .await
                         };
-                        me.after_event_write(result, true).await;
+                        me.after_event_write(result, true, request).await;
                     });
                 }
-                Command::WriteInviteAnswer { account, invite, answer } => {
-                    _ = busy.spawn(self.clone().write_invite_answer(account, invite, answer))
+                Command::WriteInviteAnswer { account, invite, answer, draft } => {
+                    _ = busy.spawn(self.clone().write_invite_answer(account, invite, answer, *draft))
                 }
-                Command::SubscribeCalendar { account, url } => {
-                    _ = busy.spawn(self.clone().subscribe_web_calendar(account, url))
+                Command::SubscribeCalendar { account, url, request } => {
+                    _ = busy.spawn(self.clone().subscribe_web_calendar(account, url, request))
                 }
                 Command::RemoveWebCalendar(calendar) => self.remove_web_calendar(calendar).await,
                 Command::RunRules(folder) => _ = busy.spawn(self.clone().run_rules(folder)),

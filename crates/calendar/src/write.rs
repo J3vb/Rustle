@@ -122,6 +122,45 @@ pub fn new_event_ics(uid: &str, fields: &EventFields, now: DateTime<Utc>) -> Str
     out
 }
 
+/// Edit exactly one moved instance. Match the original RECURRENCE-ID, never
+/// its displayed start, which can move to another day or even coincide with a sibling.
+pub fn update_exception_ics(
+    existing: &str,
+    uid: &str,
+    recurrence: &crate::EventTime,
+    fields: &EventFields,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let lines = crate::ics::unfold(existing);
+    let mut start = None;
+    let mut found = None;
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim().eq_ignore_ascii_case("BEGIN:VEVENT") {
+            start = Some(i);
+        } else if line.trim().eq_ignore_ascii_case("END:VEVENT") {
+            let begin = start.take()?;
+            let block = lines[begin..=i].join("\r\n");
+            let event = crate::parse(&block).into_iter().next()?;
+            if event.uid == uid && event.recurrence_id.as_ref() == Some(recurrence) {
+                if found.is_some() || event.recurrence_this_and_future || event.cancelled {
+                    return None;
+                }
+                found = Some((begin, i, update_event_ics(&block, fields, false, now)));
+            }
+        }
+    }
+    let (begin, end, changed) = found?;
+    let mut out = String::new();
+    for line in &lines[..begin] {
+        out.push_str(&fold(line));
+    }
+    out.push_str(&changed);
+    for line in &lines[end + 1..] {
+        out.push_str(&fold(line));
+    }
+    Some(out)
+}
+
 /// Change the main event (the one without RECURRENCE-ID) of an existing file.
 /// With `change_times` false the start and end stay as they are (repeating
 /// events, whose times Rustle doesn't edit). A reminder choice other than

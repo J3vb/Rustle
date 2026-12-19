@@ -24,6 +24,7 @@ pub struct WebCalendarForm {
     pub account: Option<AccountId>,
     link: Entity<TextInput>,
     pub busy: bool,
+    pub request: Option<u64>,
     pub error: Option<String>,
     focus: FocusHandle,
     _sub: gpui::Subscription,
@@ -43,6 +44,7 @@ impl WebCalendarForm {
             accounts,
             link,
             busy: false,
+            request: None,
             error: None,
             focus: cx.focus_handle(),
             _sub: sub,
@@ -72,7 +74,9 @@ impl WebCalendarForm {
             Ok(url) => {
                 self.busy = true;
                 self.error = None;
-                cx.emit(WebCalendarFormEvent::Send(Box::new(Command::SubscribeCalendar { account, url })));
+                let request = crate::event_form::next_request();
+                self.request = Some(request);
+                cx.emit(WebCalendarFormEvent::Send(Box::new(Command::SubscribeCalendar { account, url, request })));
             }
             Err(e) => self.error = Some(e),
         }
@@ -82,6 +86,7 @@ impl WebCalendarForm {
     /// The engine could not add it.
     pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.busy = false;
+        self.request = None;
         self.error = Some(error);
         cx.notify();
     }

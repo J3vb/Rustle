@@ -22,12 +22,8 @@ fn an_invitation_in_a_mail_shows_a_card_and_accept_sends_the_answer(cx: &mut Tes
     let accept = center(cx, "invite-accept");
     cx.simulate_click(accept, Modifiers::none());
     match &rec.take()[..] {
-        [
-            Command::Send { account: from, draft, source: None },
-            Command::WriteInviteAnswer { account: in_calendar, invite, answer: Answer::Accept },
-        ] => {
+        [Command::WriteInviteAnswer { account: from, invite, answer: Answer::Accept, draft }] => {
             assert_eq!(*from, account);
-            assert_eq!(*in_calendar, account, "and the answer goes into the own calendar");
             assert!(invite.contains("METHOD:REQUEST") && invite.contains("UID:meet-1@example.org"));
             assert_eq!(draft.to, vec!["ann@example.org".to_string()]);
             assert_eq!(draft.subject, "Accepted: Budget, round 2");
@@ -36,27 +32,30 @@ fn an_invitation_in_a_mail_shows_a_card_and_accept_sends_the_answer(cx: &mut Tes
             assert_eq!(part.method, "REPLY");
             assert!(part.ics.contains("ATTENDEE;PARTSTAT=ACCEPTED;CN=\"Me\":mailto:me@telenet.be"), "{}", part.ics);
         }
-        other => panic!("expected a Send and a calendar write, got {other:?}"),
+        other => panic!("expected a single reply command, got {other:?}"),
     }
-    view.read_with(cx, |v, _| {
-        assert_eq!(v.state.status, Status::Ok("You accepted. Your answer goes to ann@example.org.".into()))
-    });
-    assert!(cx.debug_bounds("invite-accept-chosen").is_some(), "the card shows what was answered");
-    assert_eq!(store.invite_answer(account, MEETING).unwrap().unwrap().answer, "accepted");
+    assert!(cx.debug_bounds("invite-accept-chosen").is_none());
+    assert_eq!(store.invite_answer(account, MEETING).unwrap(), None, "still waiting for the Outbox");
+    store.set_invite_answer(account, MEETING, 1, "accepted", 1).unwrap();
 
     // Changed your mind (once the first answer is in the Outbox): the new answer is sent
     // and replaces the old one.
     rec.events.try_send(Event::SendQueued { account, id: rustle_domain::OutboxId(1) }).unwrap();
     cx.run_until_parked();
+    assert!(cx.debug_bounds("invite-accept-chosen").is_some());
     let decline = center(cx, "invite-decline");
     cx.simulate_click(decline, Modifiers::none());
     match &rec.take()[..] {
-        [Command::Send { draft, .. }, Command::WriteInviteAnswer { answer: Answer::Decline, .. }] => {
+        [Command::WriteInviteAnswer { answer: Answer::Decline, draft, .. }] => {
             assert_eq!(draft.subject, "Declined: Budget, round 2");
             assert!(draft.calendar.as_ref().unwrap().ics.contains("PARTSTAT=DECLINED"));
         }
         other => panic!("expected one Send, got {other:?}"),
     }
+    assert!(cx.debug_bounds("invite-accept-chosen").is_some());
+    store.set_invite_answer(account, MEETING, 1, "declined", 2).unwrap();
+    rec.events.try_send(Event::SendQueued { account, id: rustle_domain::OutboxId(2) }).unwrap();
+    cx.run_until_parked();
     assert!(cx.debug_bounds("invite-accept-chosen").is_none());
     assert!(cx.debug_bounds("invite-decline-chosen").is_some());
 

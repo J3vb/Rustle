@@ -186,8 +186,7 @@ impl DavClient {
             .header(header::CONTENT_TYPE, "text/calendar; charset=utf-8")
             .body(ics.to_string());
         req = match etag {
-            // The server gave no etag last time: "it must be there" is all that can be asked.
-            Some("") => req.header(header::IF_MATCH, "*"),
+            Some("" | "*") => return Err(incomplete_calendar()),
             Some(tag) => req.header(header::IF_MATCH, tag),
             None => req.header(header::IF_NONE_MATCH, "*"),
         };
@@ -273,7 +272,11 @@ impl DavClient {
             "c:supported-calendar-component-set",
         ]);
         let (base, text) = self.request("PROPFIND", home, 1, body).await?;
-        Ok(parse_multistatus(&text, &base)?
+        let rows = parse_rows(&text, &base, true)?;
+        if rows.iter().any(|r| !r.has_resource_type) {
+            return Err(incomplete_calendar());
+        }
+        Ok(rows
             .into_iter()
             .filter(|r| r.is_calendar && r.components.as_ref().is_none_or(|c| c.iter().any(|c| c == "VEVENT")))
             .map(|r| RemoteCalendar {
@@ -296,10 +299,7 @@ impl DavClient {
 </c:calendar-query>"#
         );
         let (base, text) = self.request("REPORT", calendar, 1, body).await?;
-        Ok(parse_multistatus(&text, &base)?
-            .into_iter()
-            .filter_map(|r| Some(DavObject { etag: r.etag?, url: r.url, ics: None }))
-            .collect())
+        calendar_objects(&text, &base)
     }
 
     /// Download these events (full URLs from `list_events`).
@@ -317,11 +317,7 @@ impl DavClient {
 </c:calendar-multiget>"#
             );
             let (base, text) = self.request("REPORT", calendar, 1, body).await?;
-            out.extend(
-                parse_multistatus(&text, &base)?
-                    .into_iter()
-                    .filter_map(|r| Some(DavObject { etag: r.etag?, url: r.url, ics: r.calendar_data })),
-            );
+            out.extend(calendar_objects(&text, &base)?);
         }
         Ok(out)
     }
@@ -419,6 +415,7 @@ struct DavResponse {
     url: String,
     display_name: Option<String>,
     is_calendar: bool,
+    has_resource_type: bool,
     components: Option<Vec<String>>,
     principal: Option<String>,
     calendar_home: Option<String>,
@@ -436,7 +433,25 @@ struct DavResponse {
 /// the answer itself is also capped at 20 MB.
 const MAX_DAV_XML_NODES: u32 = 1_000_000;
 
+fn incomplete_calendar() -> ProtocolError {
+    ProtocolError::Http("incomplete calendar listing, sync again".into())
+}
+
+fn calendar_objects(xml: &str, base: &Url) -> Result<Vec<DavObject>, ProtocolError> {
+    parse_rows(xml, base, true)?
+        .into_iter()
+        .map(|r| {
+            let etag = r.etag.ok_or_else(incomplete_calendar)?;
+            Ok(DavObject { etag, url: r.url, ics: r.calendar_data })
+        })
+        .collect()
+}
+
 fn parse_multistatus(xml: &str, base: &Url) -> Result<Vec<DavResponse>, ProtocolError> {
+    parse_rows(xml, base, false)
+}
+
+fn parse_rows(xml: &str, base: &Url, strict: bool) -> Result<Vec<DavResponse>, ProtocolError> {
     let opts = roxmltree::ParsingOptions { nodes_limit: MAX_DAV_XML_NODES, ..Default::default() };
     let doc = roxmltree::Document::parse_with_options(xml, opts)
         .map_err(|e| ProtocolError::Http(format!("bad server reply: {e}")))?;
@@ -453,16 +468,34 @@ fn parse_multistatus(xml: &str, base: &Url) -> Result<Vec<DavResponse>, Protocol
     let child_href =
         |n: roxmltree::Node| n.children().find(|c| is(c, DAV, "href")).and_then(|h| h.text()).and_then(resolve);
     let mut out = Vec::new();
-    for resp in doc.descendants().filter(|n| is(n, DAV, "response")) {
-        let Some(href) = resp.children().find(|c| is(c, DAV, "href")).and_then(|h| h.text()) else { continue };
-        let Some(url) = resolve(href) else { continue };
+    let root = doc.root_element();
+    if !is(&root, DAV, "multistatus") {
+        return Err(incomplete_calendar());
+    }
+    for resp in root.children().filter(|n| n.is_element()) {
+        if !is(&resp, DAV, "response") {
+            if strict && !is(&resp, DAV, "responsedescription") && !is(&resp, DAV, "sync-token") {
+                return Err(incomplete_calendar());
+            }
+            continue;
+        }
+        let href = resp.children().find(|c| is(c, DAV, "href")).and_then(|h| h.text()).unwrap_or("").trim();
+        if strict && (href.is_empty() || base.join(href).is_err() || resp.children().any(|c| is(&c, DAV, "status"))) {
+            return Err(incomplete_calendar());
+        }
+        let Some(url) = resolve(href) else {
+            if strict {
+                return Err(incomplete_calendar());
+            }
+            continue;
+        };
         let mut r = DavResponse { url, ..Default::default() };
         for propstat in resp.children().filter(|c| is(c, DAV, "propstat")) {
             let ok = propstat
                 .children()
                 .find(|c| is(c, DAV, "status"))
                 .and_then(|s| s.text())
-                .is_none_or(|s| s.contains(" 200"));
+                .map_or(!strict, |s| s.split_whitespace().nth(1) == Some("200"));
             if !ok {
                 continue;
             }
@@ -472,6 +505,7 @@ fn parse_multistatus(xml: &str, base: &Url) -> Result<Vec<DavResponse>, Protocol
                 match (p.tag_name().namespace(), p.tag_name().name()) {
                     (Some(DAV), "displayname") => r.display_name = text(),
                     (Some(DAV), "resourcetype") => {
+                        r.has_resource_type = true;
                         r.is_calendar = p.children().any(|c| is(&c, CALDAV, "calendar"));
                         r.is_addressbook = p.children().any(|c| is(&c, CARDDAV, "addressbook"));
                     }
@@ -554,6 +588,22 @@ mod tests {
         assert_eq!(work.ctag.as_deref(), Some("\"42\""));
         assert_eq!(work.color.as_deref(), Some("#3A87ADFF"));
         assert_eq!(all[2].components.as_deref(), Some(&["VTODO".to_string()][..]));
+    }
+
+    #[test]
+    fn an_incomplete_calendar_listing_is_never_an_empty_calendar() {
+        for xml in [
+            r#"<html/>"#,
+            r#"<multistatus xmlns="DAV:"><response><href>a.ics</href>
+            <status>HTTP/1.1 503 Busy</status></response></multistatus>"#,
+            r#"<multistatus xmlns="DAV:"><response><href>a.ics</href><propstat><prop><getetag/></prop>
+            <status>HTTP/1.1 404 Missing</status></propstat></response></multistatus>"#,
+            r#"<multistatus xmlns="DAV:"><response><propstat><prop><getetag>x</getetag></prop>
+            <status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#,
+        ] {
+            assert!(calendar_objects(xml, &base()).is_err());
+        }
+        assert!(calendar_objects(r#"<multistatus xmlns="DAV:"/>"#, &base()).unwrap().is_empty());
     }
 
     #[test]

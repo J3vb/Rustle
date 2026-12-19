@@ -116,11 +116,14 @@ pub enum Command {
     SaveEvent(crate::calendar::EventDraft),
     DeleteEvent {
         calendar: CalendarId,
-        url: String,
+        target: crate::calendar::EventTarget,
+        series: bool,
+        request: u64,
     },
-    /// After answering an invitation by mail: put the answer in the account's own calendar.
+    /// Queue the reply and remember the choice before changing the calendar.
     WriteInviteAnswer {
         account: AccountId,
+        draft: Box<OutgoingDraft>,
         /// The calendar text of the invitation (METHOD:REQUEST).
         invite: String,
         answer: rustle_calendar::Answer,
@@ -129,6 +132,7 @@ pub enum Command {
     SubscribeCalendar {
         account: AccountId,
         url: String,
+        request: u64,
     },
     /// Remove a web calendar (only those; server calendars stay).
     RemoveWebCalendar(CalendarId),
@@ -179,7 +183,7 @@ impl Command {
             Command::FetchImages { message, urls } => format!("FetchImages message={} count={}", message.0, urls.len()),
             Command::RunRules(folder) => format!("RunRules folder={}", folder.0),
             Command::Unsubscribe { message, .. } => format!("Unsubscribe message={}", message.0),
-            Command::SaveEvent(d) => format!("SaveEvent calendar={} new={}", d.calendar.0, d.url.is_none()),
+            Command::SaveEvent(d) => format!("SaveEvent calendar={} new={}", d.calendar.0, d.target.is_none()),
             Command::DeleteEvent { calendar, .. } => format!("DeleteEvent calendar={}", calendar.0),
             Command::WriteInviteAnswer { account, answer, .. } => {
                 format!("WriteInviteAnswer account={} answer={}", account.0, answer.as_str())
@@ -348,11 +352,13 @@ pub enum Event {
     /// A web calendar was added (`SubscribeCalendar`).
     WebCalendarAdded {
         account: AccountId,
+        request: u64,
         name: String,
     },
     /// Adding or removing a web calendar failed. `error` is for the user.
     WebCalendarFailed {
         error: String,
+        request: Option<u64>,
     },
     /// Calendar sync failed. Mail is not affected.
     CalendarFailed {
@@ -384,11 +390,13 @@ pub enum Event {
     /// An event was saved or deleted (on the server and in the store).
     EventSaved {
         account: AccountId,
+        request: u64,
         deleted: bool,
     },
     /// Saving or deleting an event failed; nothing changed. `error` is for the user.
     EventFailed {
         error: String,
+        request: u64,
         needs_sign_in: bool,
     },
 }

@@ -8,6 +8,7 @@ use gpui::{
 };
 use rustle_calendar::DisplayZone;
 use rustle_domain::{Calendar, CalendarId};
+use rustle_engine::calendar::EventTarget;
 use rustle_engine::{Command, EventDraft};
 
 use crate::account_form::button;
@@ -38,7 +39,13 @@ pub enum Target {
         calendar: CalendarId,
         hour: Option<u32>,
     },
-    Existing(DayEvent),
+    Existing(Box<DayEvent>),
+}
+
+pub(crate) fn next_request() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 pub enum EventFormEvent {
@@ -50,7 +57,8 @@ pub struct EventForm {
     pub calendar: CalendarId,
     calendars: Vec<Calendar>,
     /// The stored event file being changed; `None` for a new event.
-    url: Option<String>,
+    target: Option<Box<EventTarget>>,
+    pub request: Option<u64>,
     /// A repeating event: only the text can change.
     pub repeats: bool,
     zone: DisplayZone,
@@ -83,7 +91,7 @@ impl EventForm {
         today: NaiveDate,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (calendar, url, repeats, values) = match &target {
+        let (calendar, target, repeats, values) = match &target {
             Target::New { day, calendar, hour } => {
                 let values = match hour {
                     Some(hour) => FormValues::for_new_at(*day, *hour),
@@ -92,7 +100,7 @@ impl EventForm {
                 };
                 (*calendar, None, false, values)
             }
-            Target::Existing(ev) => (ev.calendar, ev.url.clone(), ev.repeats, FormValues::for_event(&ev.occurrence)),
+            Target::Existing(ev) => (ev.calendar, ev.target.clone(), ev.repeats, FormValues::for_event(&ev.occurrence)),
         };
         let input = |cx: &mut Context<Self>, name: &'static str, placeholder: &'static str, tab: isize, text: &str| {
             let text = text.to_string();
@@ -125,7 +133,8 @@ impl EventForm {
         Self {
             calendar,
             calendars,
-            url,
+            target,
+            request: None,
             repeats,
             zone,
             today,
@@ -148,7 +157,11 @@ impl EventForm {
     }
 
     pub fn is_new(&self) -> bool {
-        self.url.is_none()
+        self.target.is_none()
+    }
+
+    fn exception(&self) -> bool {
+        self.target.as_ref().is_some_and(|t| t.recurrence_id.is_some())
     }
 
     pub fn first_field(&self, cx: &App) -> FocusHandle {
@@ -173,6 +186,7 @@ impl EventForm {
 
     pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.busy = false;
+        self.request = None;
         self.error = Some(error);
         cx.notify();
     }
@@ -237,9 +251,16 @@ impl EventForm {
             Ok(fields) => {
                 self.busy = true;
                 self.error = None;
-                let draft =
-                    EventDraft { calendar: self.calendar, url: self.url.clone(), fields, change_times: !self.repeats };
-                tracing::info!(new = draft.url.is_none(), "event form: save");
+                let request = next_request();
+                self.request = Some(request);
+                let draft = EventDraft {
+                    calendar: self.calendar,
+                    target: self.target.clone(),
+                    fields,
+                    change_times: !self.repeats,
+                    request,
+                };
+                tracing::info!(new = draft.target.is_none(), "event form: save");
                 cx.emit(EventFormEvent::Send(Box::new(Command::SaveEvent(draft))));
                 cx.notify();
             }
@@ -248,8 +269,8 @@ impl EventForm {
 
     /// First click asks to confirm, the second deletes.
     pub fn delete(&mut self, cx: &mut Context<Self>) {
-        let Some(url) = self.url.clone() else { return };
-        if self.busy {
+        let Some(target) = self.target.clone() else { return };
+        if self.busy || self.exception() {
             return;
         }
         if !self.confirm_delete {
@@ -260,7 +281,10 @@ impl EventForm {
         self.busy = true;
         self.error = None;
         tracing::info!("event form: delete");
-        cx.emit(EventFormEvent::Send(Box::new(Command::DeleteEvent { calendar: self.calendar, url })));
+        let request = next_request();
+        self.request = Some(request);
+        let command = Command::DeleteEvent { calendar: self.calendar, target: *target, series: self.repeats, request };
+        cx.emit(EventFormEvent::Send(Box::new(command)));
         cx.notify();
     }
 
@@ -298,7 +322,11 @@ impl EventForm {
                         .debug_selector(|| "event-repeats".into())
                         .text_xs()
                         .text_color(Theme::muted())
-                        .child("This event repeats. Rustle changes its title, place and notes; change the times where you made it."),
+                        .child(if self.exception() {
+                            "Save changes only this occurrence. Delete it in the original calendar."
+                        } else {
+                            "Save changes the series. Delete removes every date, including moved meetings."
+                        }),
                 );
         }
         let date_time = |date: &Entity<TextInput>, time: &Entity<TextInput>, all_day: bool| {
@@ -422,8 +450,13 @@ impl Render for EventForm {
 
         let mut buttons =
             div().flex().items_center().gap_2().px(px(20.)).py(px(14.)).border_t_1().border_color(Theme::border());
-        if !self.is_new() {
-            let text = if self.confirm_delete { "Click again to delete" } else { "Delete" };
+        if !self.is_new() && !self.exception() {
+            let text = match (self.repeats, self.confirm_delete) {
+                (true, false) => "Delete series",
+                (true, true) => "Delete all dates?",
+                (false, true) => "Click again to delete",
+                (false, false) => "Delete",
+            };
             buttons =
                 buttons.child(button("event-delete", text, false).on_click(cx.listener(|t, _, _, cx| t.delete(cx))));
         }

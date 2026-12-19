@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, HashSet};
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveTime};
-use rustle_calendar::{DisplayZone, Occurrence, VEvent};
+use rustle_calendar::{DisplayZone, EventTime, Occurrence, VEvent};
 use rustle_domain::{Calendar, CalendarId};
+use rustle_engine::calendar::EventTarget;
 use rustle_storage::Store;
 use tracing::warn;
 
@@ -43,17 +44,15 @@ pub struct DayEvent {
     pub calendar: CalendarId,
     pub occurrence: Occurrence,
     /// The stored event file it comes from (to change or delete it).
-    pub url: Option<String>,
+    pub target: Option<Box<EventTarget>>,
     /// Part of a repeating series: the form only changes its text.
     pub repeats: bool,
 }
 
-/// Where an event (by calendar and UID) is stored, and whether it repeats.
-#[derive(Debug, Clone)]
-struct Source {
-    url: String,
-    repeats: bool,
-}
+type Component = (CalendarId, String, Option<EventTime>);
+
+/// A duplicate component in two resources is ambiguous. Leave both read-only.
+type Sources = std::collections::HashMap<Component, Option<(EventTarget, bool)>>;
 
 /// One stored event file, read once. Kept until its etag or text changes.
 struct ParsedFile {
@@ -81,7 +80,7 @@ pub struct CalendarState {
     pub calendars: Vec<Calendar>,
     pub hidden: HashSet<CalendarId>,
     events: Vec<(CalendarId, VEvent)>,
-    sources: std::collections::HashMap<(CalendarId, String), Source>,
+    sources: Sources,
     /// Parsed event files by calendar and url, so a reload only reads changed files.
     parsed: std::collections::HashMap<(CalendarId, String), ParsedFile>,
     /// How many files the last reload had to read (for tests and the log).
@@ -152,8 +151,8 @@ impl CalendarState {
                         let key = (cal.id, url.clone());
                         let skip_blob = !etag.is_empty() && self.parsed.get(&key).is_some_and(|f| f.etag == etag);
                         if !skip_blob {
-                            let ics = match self.store.calendar_object(cal.id, &url) {
-                                Ok(Some((_, ics))) => ics,
+                            let (etag, ics) = match self.store.calendar_object(cal.id, &url) {
+                                Ok(Some(file)) => file,
                                 Ok(None) => continue,
                                 Err(e) => {
                                     warn!(calendar = cal.id.0, error = %e, "could not read event");
@@ -173,9 +172,18 @@ impl CalendarState {
                             }
                         }
                         let file = &self.parsed[&key];
-                        for e in &file.events {
-                            self.sources
-                                .insert((cal.id, e.uid.clone()), Source { url: url.clone(), repeats: file.repeats });
+                        if !cal.web {
+                            for e in &file.events {
+                                let key = (cal.id, e.uid.clone(), e.recurrence_id.clone());
+                                let target = EventTarget {
+                                    url: url.clone(),
+                                    etag: file.etag.clone(),
+                                    uid: e.uid.clone(),
+                                    recurrence_id: e.recurrence_id.clone(),
+                                };
+                                let source = Some((target, file.repeats));
+                                self.sources.entry(key).and_modify(|s| *s = None).or_insert(source);
+                            }
                         }
                         self.events.extend(file.events.iter().map(|e| (cal.id, e.clone())));
                         seen.insert(key);
@@ -243,7 +251,6 @@ impl CalendarState {
                 by_calendar.entry(*cal).or_default().push(ev.clone());
             }
         }
-        let web: HashSet<CalendarId> = self.calendars.iter().filter(|c| c.web).map(|c| c.id).collect();
         for (cal, events) in by_calendar {
             for occ in rustle_calendar::expand(&events, from, to, &self.zone) {
                 // An event shows on every day it covers. One that ends at midnight
@@ -251,13 +258,13 @@ impl CalendarState {
                 let last_moment = if occ.end > occ.start { occ.end - Duration::seconds(1) } else { occ.start };
                 let mut day = occ.start.date().max(first);
                 while day <= last_moment.date().min(last) {
-                    // Web calendars are read-only: no file to open in the form.
-                    let source = self.sources.get(&(cal, occ.uid.clone())).filter(|_| !web.contains(&cal));
+                    let key = (cal, occ.uid.clone(), occ.recurrence_id.clone());
+                    let source = self.sources.get(&key).and_then(Option::as_ref);
                     self.by_day.entry(day).or_default().push(DayEvent {
                         calendar: cal,
                         occurrence: occ.clone(),
-                        url: source.map(|s| s.url.clone()),
-                        repeats: source.is_some_and(|s| s.repeats),
+                        target: source.map(|(target, _)| Box::new(target.clone())),
+                        repeats: source.is_some_and(|(_, repeats)| *repeats),
                     });
                     day += Duration::days(1);
                 }
@@ -483,6 +490,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_moved_instance_carries_its_own_original_id_and_file_version() {
+        let (store, work, _) = store_with_events();
+        let file = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTART:20261214T090000Z\r\nSUMMARY:Daily\r\n\
+            RRULE:FREQ=DAILY;COUNT=3\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:u\r\nRECURRENCE-ID:20261215T090000Z\r\n\
+            DTSTART:20261215T110000Z\r\nSUMMARY:Moved\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        store.upsert_calendar_object(work, "https://x/work/moved.ics", "v1", file).unwrap();
+        let mut state = CalendarState::new(store.clone(), d(2026, 12, 12), BRUSSELS);
+        let saved = state.day(d(2026, 12, 15))[0].clone();
+        store.upsert_calendar_object(work, "https://x/work/moved.ics", "v2", file).unwrap();
+        state.reload();
+        let target = saved.target.unwrap();
+        assert_eq!(target.etag, "v1");
+        assert_eq!(target.recurrence_id, rustle_calendar::parse(file)[1].recurrence_id);
+        assert!(target.recurrence_id.is_some());
+        assert_eq!(state.day(d(2026, 12, 15))[0].target.as_ref().unwrap().etag, "v2");
+    }
+
+    #[test]
     fn grid_starts_on_monday_and_covers_the_month() {
         let (store, ..) = store_with_events();
         let s = CalendarState::new(store, d(2026, 12, 12), BRUSSELS);
@@ -511,10 +536,11 @@ pub(crate) mod tests {
         assert_eq!(s.day(d(2026, 12, 7))[0].calendar, work);
         assert_eq!(s.day(d(2026, 12, 24))[0].calendar, home);
         let standup = &s.day(d(2026, 12, 14))[0];
-        assert_eq!(standup.url.as_deref(), Some("https://x/work/1.ics"));
+        assert_eq!(standup.target.as_ref().unwrap().url, "https://x/work/1.ics");
+        assert_eq!(standup.target.as_ref().unwrap().etag, "e");
         assert!(standup.repeats);
         let holiday = &s.day(d(2026, 12, 24))[0];
-        assert_eq!(holiday.url.as_deref(), Some("https://x/home/2.ics"));
+        assert_eq!(holiday.target.as_ref().unwrap().url, "https://x/home/2.ics");
         assert!(!holiday.repeats);
     }
 

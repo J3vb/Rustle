@@ -21,10 +21,10 @@ impl Engine {
     }
 
     /// Tell the UI, then sync the calendar so it holds the server's copy.
-    pub(super) async fn after_event_write(&self, result: Result<AccountId, EngineError>, deleted: bool) {
+    pub(super) async fn after_event_write(&self, result: Result<AccountId, EngineError>, deleted: bool, request: u64) {
         match result {
             Ok(account) => {
-                let _ = self.events.send(Event::EventSaved { account, deleted }).await;
+                let _ = self.events.send(Event::EventSaved { account, deleted, request }).await;
                 // Closing: the change is saved; reading the calendar again waits for the next start.
                 if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
@@ -36,7 +36,8 @@ impl Engine {
             Err(e) => {
                 let needs_sign_in = e.needs_sign_in();
                 warn!(error = %e, needs_sign_in, "event change failed");
-                let _ = self.events.send(Event::EventFailed { error: e.to_string(), needs_sign_in }).await;
+                let failure = Event::EventFailed { error: e.to_string(), needs_sign_in, request };
+                let _ = self.events.send(failure).await;
             }
         }
     }
@@ -104,16 +105,16 @@ impl Engine {
     }
 
     /// Subscribe to a web calendar (`Command::SubscribeCalendar`; runs in the background).
-    pub(super) async fn subscribe_web_calendar(self: Arc<Self>, account: AccountId, url: String) {
+    pub(super) async fn subscribe_web_calendar(self: Arc<Self>, account: AccountId, url: String, request: u64) {
         let now = chrono::Utc::now().timestamp();
         let ev = match crate::webcal::subscribe(&self.cfg.store, self.cfg.backend.as_ref(), account, &url, now).await {
             Ok((_, name)) => {
                 let _ = self.events.send(Event::CalendarSynced { account, changed: true }).await;
-                Event::WebCalendarAdded { account, name }
+                Event::WebCalendarAdded { account, name, request }
             }
             Err(e) => {
                 warn!(%account, error = %e, "web calendar not added");
-                Event::WebCalendarFailed { error: e.to_string() }
+                Event::WebCalendarFailed { error: e.to_string(), request: Some(request) }
             }
         };
         let _ = self.events.send(ev).await;
@@ -127,27 +128,68 @@ impl Engine {
                 info!(calendar = calendar.0, "web calendar removed");
                 Event::CalendarSynced { account: cal.account_id, changed: true }
             }
-            Ok(_) => Event::WebCalendarFailed { error: "only web calendars can be removed here".into() },
+            Ok(_) => Event::WebCalendarFailed { error: "only web calendars can be removed here".into(), request: None },
             Err(e) => {
                 warn!(error = %e, "web calendar not removed");
-                Event::WebCalendarFailed { error: e.to_string() }
+                Event::WebCalendarFailed { error: e.to_string(), request: None }
             }
         };
         let _ = self.events.send(ev).await;
     }
 
-    /// After answering an invitation by mail: put the answer in the account's own
-    /// calendar (`Command::WriteInviteAnswer`; runs in the background).
+    async fn queue_reply(
+        &self,
+        account: AccountId,
+        invite: &str,
+        answer: rustle_calendar::Answer,
+        mut draft: rustle_domain::OutgoingDraft,
+    ) -> Result<rustle_domain::OutboxId, EngineError> {
+        let request = rustle_calendar::read_invite(invite)
+            .filter(|i| i.method == rustle_calendar::Method::Request)
+            .ok_or_else(|| EngineError::Invalid("not a meeting invitation".into()))?;
+        if draft.attachments_from.is_some() || !draft.files.is_empty() || draft.from.is_some() {
+            return Err(EngineError::Invalid("unexpected attachment or sender for a meeting reply".into()));
+        }
+        let sender = self.cfg.store.get_account(account)?.config.email;
+        draft.message_id = Some(rustle_protocol::smtp::message_id_for(&sender));
+        self.check_sender(account, &draft)?;
+        self.pool.check_outgoing(account, &draft).await?;
+        let choice = rustle_storage::InviteAnswer {
+            sequence: request.event.sequence,
+            answer: answer.as_str().into(),
+            answered_at: chrono::Utc::now().timestamp(),
+        };
+        self.cfg
+            .store
+            .queue_invite_answer(account, &draft, &request.event.uid, &choice)?
+            .ok_or_else(|| EngineError::Invalid("your previous answer is being sent, try again shortly".into()))
+    }
+
+    /// Keep the queue and calendar writes in order, even when the next answer
+    /// arrives as soon as the first one enters the outbox.
     pub(super) async fn write_invite_answer(
         self: Arc<Self>,
         account: AccountId,
         invite: String,
         answer: rustle_calendar::Answer,
+        draft: rustle_domain::OutgoingDraft,
     ) {
         let cfg = &self.cfg;
         let result = {
             let lock = self.calendar_lock(account);
             let _guard = lock.lock().await;
+            match self.queue_reply(account, &invite, answer, draft).await {
+                Ok(id) => {
+                    let _ = self.events.send(Event::SendQueued { account, id }).await;
+                    self.outbox_wake.notify_one();
+                }
+                Err(e) => {
+                    warn!(%account, error = %e, "invitation reply refused before queueing");
+                    let ev = Event::SendFailed { account, error: e.to_string(), kept: super::Kept::No };
+                    let _ = self.events.send(ev).await;
+                    return;
+                }
+            }
             crate::calendar::write_invite_answer(
                 &cfg.store,
                 cfg.backend.as_ref(),
