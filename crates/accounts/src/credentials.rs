@@ -123,7 +123,10 @@ impl StoredCredentials {
         tokens: TokenSet,
     ) -> Result<String, AccountsError> {
         let access_token = tokens.access_token.clone();
-        if self.tokens.lock().unwrap_or_else(PoisonError::into_inner).generation(account) != gen_before {
+        // Held across the check and the write of the rotated token: a sign-in or removal
+        // (which invalidates first) then either waits for this commit or makes it stale.
+        let mut cache = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.generation(account) != gen_before {
             debug!(%account, "discarding stale OAuth refresh after concurrent invalidation");
             return Err(AccountsError::OAuth(oauth::OAuthError::Token(
                 "account credentials changed during token refresh".into(),
@@ -134,19 +137,10 @@ impl StoredCredentials {
             && new_rt != old_refresh_token
         {
             let current = self.secrets.get(account, SecretKind::RefreshToken)?.map(zeroize::Zeroizing::new);
-            if current.as_deref().map(String::as_str) == Some(old_refresh_token)
-                && self.tokens.lock().unwrap_or_else(PoisonError::into_inner).generation(account) == gen_before
-            {
+            if current.as_deref().map(String::as_str) == Some(old_refresh_token) {
                 self.secrets.set(account, SecretKind::RefreshToken, new_rt)?;
                 debug!("refresh token rotated");
             }
-        }
-        let mut cache = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
-        if cache.generation(account) != gen_before {
-            debug!(%account, "skipping OAuth cache insert after concurrent invalidation");
-            return Err(AccountsError::OAuth(oauth::OAuthError::Token(
-                "account credentials changed during token refresh".into(),
-            )));
         }
         cache.insert(account, calendar, tokens);
         Ok(access_token)
@@ -312,6 +306,57 @@ mod tests {
             Some("new-rt-after-signin"),
             "stale refresh must not overwrite rotated secret after sign-in"
         );
+    }
+
+    /// Writes the rotated token slowly, and says when it starts, so a sign-in can try to get in between.
+    struct SlowRotation {
+        inner: MemorySecrets,
+        writing: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    impl SecretStore for SlowRotation {
+        fn get(&self, account: AccountId, kind: SecretKind) -> Result<Option<String>, AccountsError> {
+            self.inner.get(account, kind)
+        }
+        fn set(&self, account: AccountId, kind: SecretKind, value: &str) -> Result<(), AccountsError> {
+            if value == "rotated-rt"
+                && let Some(tx) = self.writing.lock().unwrap().take()
+            {
+                tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            self.inner.set(account, kind, value)
+        }
+        fn delete(&self, account: AccountId, kind: SecretKind) -> Result<(), AccountsError> {
+            self.inner.delete(account, kind)
+        }
+    }
+
+    #[test]
+    fn a_sign_in_during_a_token_rotation_keeps_the_new_token() {
+        let (tx, started) = std::sync::mpsc::channel();
+        let secrets =
+            Arc::new(SlowRotation { inner: MemorySecrets::default(), writing: std::sync::Mutex::new(Some(tx)) });
+        secrets.set(AccountId(1), SecretKind::RefreshToken, "old-rt").unwrap();
+        let src = Arc::new(StoredCredentials::new(secrets.clone(), OAuthClients::default()));
+        let gen_before = src.tokens.lock().unwrap().generation(AccountId(1));
+        let refreshing = {
+            let src = src.clone();
+            std::thread::spawn(move || {
+                let tokens = TokenSet {
+                    access_token: "access".into(),
+                    refresh_token: Some("rotated-rt".into()),
+                    expires_at: None,
+                };
+                let _ = src.commit_refreshed(AccountId(1), false, gen_before, "old-rt", tokens);
+            })
+        };
+        started.recv().unwrap();
+        // What a sign-in does: invalidate first, then save the new token.
+        src.invalidate(AccountId(1));
+        secrets.set(AccountId(1), SecretKind::RefreshToken, "signed-in-rt").unwrap();
+        refreshing.join().unwrap();
+        assert_eq!(secrets.get(AccountId(1), SecretKind::RefreshToken).unwrap().as_deref(), Some("signed-in-rt"));
     }
 
     #[test]
