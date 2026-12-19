@@ -183,9 +183,7 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
             // with both `href` and `xlink:href` goes where `href` says, so the other one goes.
             let in_mathml = &*name.ns == "http://www.w3.org/1998/Math/MathML";
             let has_plain_href = attrs.iter().any(|a| &*a.name.local == "href" && a.name.ns.is_empty());
-            attrs.retain(|a| {
-                &*a.name.local != "href" || !(in_mathml || (has_plain_href && !a.name.ns.is_empty()))
-            });
+            attrs.retain(|a| &*a.name.local != "href" || !(in_mathml || (has_plain_href && !a.name.ns.is_empty())));
             attrs.retain(|a| {
                 let key = str::to_ascii_lowercase(&a.name.local);
                 let bad_link_href =

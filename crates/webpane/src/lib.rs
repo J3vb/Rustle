@@ -294,8 +294,9 @@ pub enum FromPage {
     Hovered(Option<String>),
 }
 
-/// Longest link status text accepted from the web view (4 KiB).
-const MAX_HOVERED_LINK: usize = 4096;
+/// Longest link status text accepted from the web view (64 KiB). A cut address would not be
+/// found among the mail's links, and would lose a wrapped link's target at its end.
+const MAX_HOVERED_LINK: usize = 64 * 1024;
 
 /// The web view's status text (the address of the link under the mouse) as a link the
 /// app should say something about. `None` for no link, or one that leads nowhere.
@@ -527,7 +528,9 @@ mod tests {
         for status in ["", "  ", "http://rustle.localhost/mail#top", "http://rustle.localhost/x", "about:blank"] {
             assert_eq!(hovered_link(status), None, "{status:?}");
         }
-        let huge = format!("https://shop.example/{}", "a".repeat(5000));
+        let long = format!("https://shop.example/{}&url=https%3A%2F%2Fevil.example", "a".repeat(5000));
+        assert_eq!(hovered_link(&long).as_deref(), Some(long.as_str()), "a long address arrives whole");
+        let huge = format!("https://shop.example/{}", "a".repeat(70_000));
         let capped = hovered_link(&huge).unwrap();
         assert!(capped.len() <= MAX_HOVERED_LINK);
         assert!(capped.starts_with("https://shop.example/"));

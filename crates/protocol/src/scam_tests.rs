@@ -232,7 +232,9 @@ fn a_result_the_sender_wrote_or_a_dkim_pass_for_no_domain_does_not_clear_a_failu
     // Space around `=` is allowed: an aligned pass written that way still counts, an unaligned one not.
     let spaced = |d: &str| {
         mail(
-            &format!("Authentication-Results: mx.example.org; spf=fail; dkim=pass header.d = {d}\r\nFrom: Bank <alerts@bank.example>"),
+            &format!(
+                "Authentication-Results: mx.example.org; spf=fail; dkim=pass header.d = {d}\r\nFrom: Bank <alerts@bank.example>"
+            ),
             "<p>Hi</p>",
         )
     };
