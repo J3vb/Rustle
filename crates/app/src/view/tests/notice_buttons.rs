@@ -123,3 +123,29 @@ fn a_notice_without_details_has_no_delete(cx: &mut TestAppContext) {
     assert_eq!(shown[0].actions.len(), 1);
     assert!(shown[0].actions[0].id.starts_with(ACTION_READ));
 }
+
+#[gpui::test]
+fn deleting_open_mail_from_a_notice_opens_the_new_selection_immediately(cx: &mut TestAppContext) {
+    let store = store_with_mail_and_trash();
+    let account = store.list_accounts().unwrap()[0].id;
+    cx.update(crate::notify::identify);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    let mail = deliver_new(&store, 31, "Bart", "Quote");
+    rec.events.try_send(Event::NewMail { account, mail: vec![mail.clone()] }).unwrap();
+    cx.run_until_parked();
+    let shown = cx.shown_system_notifications();
+    let notice = &shown[0];
+    let button = notice.actions.iter().find(|a| a.id.starts_with(ACTION_DELETE)).unwrap();
+    view.update(cx, |v, cx| {
+        v.state.reload();
+        v.state.select_message(0);
+        v.after_selection(Some(0), cx);
+        assert_eq!(v.state.selected().unwrap().id, mail.message);
+        let next = v.state.messages[1].id;
+        rec.take();
+        assert!(v.mail_notice_button(notice.tag.as_ref(), Some(button.id.as_ref()), cx));
+        assert_eq!(v.state.selected().unwrap().id, next);
+        assert_eq!(v.state.body, BodyView::Loading(next));
+        assert_eq!(rec.take(), vec![Command::Delete(vec![mail.message]), Command::FetchBody(next)]);
+    });
+}

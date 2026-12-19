@@ -34,6 +34,7 @@ impl MailView {
         match self.state.store().set_aliases(account, list) {
             Ok(()) => {
                 self.state.status = Status::Ok("Send-as addresses saved".into());
+                self.state.reload();
                 if let Some(form) = &self.form {
                     form.update(cx, |f, cx| f.aliases_were_saved(cx));
                 }

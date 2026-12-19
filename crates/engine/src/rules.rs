@@ -4,14 +4,14 @@
 
 use std::collections::BTreeMap;
 
-use rustle_domain::{AccountId, FolderId, FolderRole, MessageId, MessageSummary, NewMail, RuleAction, actions_for};
+use rustle_domain::{AccountId, FolderId, FolderRole, MessageId, MessageSummary, NewMail, Rule, RuleAction, actions_for};
 use rustle_storage::Store;
 use tracing::{info, warn};
 
 use crate::actions::{FlagChange, SessionPool};
 
-/// The most mail one "run the rules on this folder" looks at.
-const FOLDER_LIMIT: u32 = 5_000;
+/// Keep only a batch of message summaries in memory while running manual rules.
+const RULE_BATCH: u32 = 500;
 
 /// What the rules did.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -33,6 +33,18 @@ pub struct RulesReport {
 }
 
 impl RulesReport {
+    fn include(&mut self, batch: Self) {
+        self.acted += batch.acted;
+        self.moved.extend(batch.moved);
+        self.read.extend(batch.read);
+        self.failed.extend(batch.failed);
+        self.retry.extend(batch.retry);
+        for folder in batch.refresh {
+            self.look_again(folder);
+        }
+        self.error = self.error.take().or(batch.error);
+    }
+
     fn look_again(&mut self, folder: FolderId) {
         if !self.refresh.contains(&folder) {
             self.refresh.push(folder);
@@ -40,32 +52,34 @@ impl RulesReport {
     }
 }
 
-/// Run the account's rules on `mail` (rows of one account). Failures are logged; the
-/// mail then stays where it is.
-async fn run(store: &Store, pool: &SessionPool, account: AccountId, mail: &[MessageSummary]) -> RulesReport {
-    let rules = match store.rules(account) {
-        Ok(r) => r,
-        Err(e) => {
-            warn!(%account, error = %e, "could not read the mail rules");
-            return RulesReport { error: Some(e.to_string()), ..Default::default() };
+/// Resolve Trash before matching. An unavailable destination must not stop later
+/// rules, and a Trash rule must never turn into a permanent delete.
+fn active_rules(store: &Store, account: AccountId) -> rustle_storage::Result<Vec<Rule>> {
+    let mut rules = store.rules(account)?;
+    rules.retain(|r| r.enabled);
+    if rules.iter().any(|r| r.action == RuleAction::Trash) {
+        let folders = store.list_folders(account)?;
+        if let Some(trash) = folders.iter().find(|f| f.role == Some(FolderRole::Trash) && f.selectable) {
+            for rule in rules.iter_mut().filter(|r| r.action == RuleAction::Trash) {
+                rule.action = RuleAction::Move(trash.id);
+            }
+        } else {
+            rules.retain(|r| r.action != RuleAction::Trash);
+            info!(%account, "skipped Trash rules because the account has no selectable Trash folder");
         }
-    };
-    if !rules.iter().any(|r| r.enabled) || mail.is_empty() {
+    }
+    Ok(rules)
+}
+
+/// Run the account's rules on a single batch of mail.
+async fn run(pool: &SessionPool, account: AccountId, rules: &[Rule], mail: &[MessageSummary]) -> RulesReport {
+    if rules.is_empty() || mail.is_empty() {
         return RulesReport::default();
     }
-    // A rule never deletes for good: without a Trash folder, "to Trash" does nothing.
-    let trash = match store.list_folders(account) {
-        Ok(f) => f.into_iter().find(|f| f.role == Some(FolderRole::Trash) && f.selectable).map(|f| f.id),
-        Err(e) => {
-            warn!(%account, error = %e, "could not read the folders for the mail rules");
-            return RulesReport { error: Some(e.to_string()), ..Default::default() };
-        }
-    };
     let (mut read, mut flag) = (Vec::new(), Vec::new());
     let mut moves: BTreeMap<FolderId, Vec<MessageId>> = BTreeMap::new();
-    let mut skipped_trash = 0;
     for m in mail {
-        for action in actions_for(&rules, m) {
+        for action in actions_for(rules, m) {
             let to = match action {
                 RuleAction::MarkRead if !m.flags.seen => {
                     read.push(m.id);
@@ -76,21 +90,12 @@ async fn run(store: &Store, pool: &SessionPool, account: AccountId, mail: &[Mess
                     continue;
                 }
                 RuleAction::Move(to) => Some(to),
-                RuleAction::Trash => {
-                    if trash.is_none() {
-                        skipped_trash += 1;
-                    }
-                    trash
-                }
                 _ => None,
             };
             if let Some(to) = to.filter(|to| *to != m.folder_id) {
                 moves.entry(to).or_default().push(m.id);
             }
         }
-    }
-    if skipped_trash > 0 {
-        info!(%account, mails = skipped_trash, "the account has no Trash folder, so a rule left mail where it is");
     }
     let mut report = RulesReport::default();
     let mut succeeded = std::collections::HashSet::new();
@@ -142,7 +147,7 @@ async fn run(store: &Store, pool: &SessionPool, account: AccountId, mail: &[Mess
     }
     report.acted = succeeded.len();
     if failed {
-        // The local rows may be gone or changed while the server said no: look again.
+        // A server error can leave part of the batch changed. Look again.
         for m in mail {
             report.look_again(m.folder_id);
         }
@@ -163,7 +168,13 @@ pub async fn on_new_mail(
         new.iter().filter_map(|n| store.message_summary(n.message).ok().flatten()).collect();
     let unread: std::collections::HashSet<_> =
         mail.iter().filter(|m| !m.flags.seen && !m.flags.deleted).map(|m| m.id).collect();
-    let report = run(store, pool, account, &mail).await;
+    let report = match active_rules(store, account) {
+        Ok(rules) => run(pool, account, &rules, &mail).await,
+        Err(e) => {
+            warn!(%account, error = %e, "could not read the mail rules");
+            RulesReport { error: Some(e.to_string()), ..Default::default() }
+        }
+    };
     let keep = new
         .into_iter()
         .filter(|n| {
@@ -184,8 +195,29 @@ pub async fn on_folder(store: &Store, pool: &SessionPool, folder: FolderId) -> R
         return Err(crate::EngineError::Invalid("Rules work on the Inbox only.".into()));
     }
     let account = f.account_id;
-    let mail = store.list_messages(folder, FOLDER_LIMIT, 0)?;
-    Ok(run(store, pool, account, &mail).await)
+    let rules = active_rules(store, account)?;
+    let mut report = RulesReport::default();
+    if rules.is_empty() {
+        return Ok(report);
+    }
+    let mut through = u32::MAX;
+    loop {
+        let mail = match store.rule_batch(&f, through, RULE_BATCH) {
+            Ok(mail) => mail,
+            Err(e) => {
+                // Earlier batches may have moved mail. Keep their counts and refresh requests.
+                warn!(%folder, error = %e, "could not read the next batch for mail rules");
+                report.error.get_or_insert_with(|| e.to_string());
+                break;
+            }
+        };
+        let Some(last) = mail.last() else { break };
+        report.include(run(pool, account, &rules, &mail).await);
+        let Some(next) = last.uid.checked_sub(1) else { break };
+        through = next;
+        tokio::task::yield_now().await;
+    }
+    Ok(report)
 }
 
 impl crate::runtime::Engine {

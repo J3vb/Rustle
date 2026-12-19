@@ -222,3 +222,46 @@ fn mail_found_while_the_rules_put_a_failed_move_right_goes_through_the_rules_too
     assert!(new_mail_subjects(&events).is_empty(), "no notice for mail the rules moved: {events:?}");
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn manual_rules_reach_the_oldest_message_even_when_the_first_batch_moves() {
+    let s = setup();
+    s.server.add_folder("Archive", Some(FolderRole::Archive));
+    let oldest = s.server.deliver("INBOX", "Flag this", "a@example.org", 1);
+    for date in 2..=5_000 {
+        s.server.deliver("INBOX", "Other mail", "a@example.org", date);
+    }
+    s.server.deliver("INBOX", "Move this", "a@example.org", 5_001);
+    s.sync_with(&SyncOptions { initial_window: 5_001, ..Default::default() }).await;
+    let inbox = s.inbox().id;
+    assert_eq!(s.store.count_messages(inbox).unwrap(), 5_001);
+    let archive = s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == "Archive").unwrap().id;
+    rule(&s, RuleField::Subject, "Move this", RuleAction::Move(archive));
+    rule(&s, RuleField::Subject, "Flag this", RuleAction::Flag);
+    let report = rustle_engine::rules::on_folder(&s.store, &s.pool(), inbox).await.unwrap();
+    assert_eq!(report.error, None);
+    assert_eq!(report.acted, 2);
+    assert_eq!(report.moved.len(), 1);
+    assert_eq!(report.refresh, [archive]);
+    assert!(s.server.flags("INBOX", oldest).unwrap().flagged);
+}
+
+#[tokio::test]
+async fn an_unavailable_trash_does_not_stop_later_rules() {
+    for unselectable in [false, true] {
+        let s = setup();
+        let uid = s.server.deliver("INBOX", "Offer", "shop@example.org", 1);
+        s.sync().await;
+        if unselectable {
+            s.store.upsert_folder(s.account.id, "Trash", Some("/"), Some(FolderRole::Trash)).unwrap();
+            s.store.set_folder_selectable(s.account.id, "Trash", false).unwrap();
+        }
+        rule(&s, RuleField::Subject, "offer", RuleAction::Trash);
+        rule(&s, RuleField::Subject, "offer", RuleAction::Flag);
+        let report = rustle_engine::rules::on_folder(&s.store, &s.pool(), s.inbox().id).await.unwrap();
+        assert_eq!(report.error, None);
+        assert_eq!(report.acted, 1);
+        assert!(report.moved.is_empty());
+        assert!(s.server.flags("INBOX", uid).unwrap().flagged);
+    }
+}

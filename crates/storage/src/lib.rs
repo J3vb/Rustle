@@ -370,6 +370,17 @@ impl Store {
             tx.query_row("SELECT uid_validity FROM folders WHERE id = ?1", [folder.0], |r| r.get(0))?;
         let reset = matches!(old, Some(v) if v as u32 != uid_validity);
         if reset {
+            // Only renumbering needs restoration. An ordinary removal (including a
+            // server-side move) ends the snooze no matter which folder syncs first.
+            tx.execute(
+                "INSERT INTO snoozed_kept (folder_id, message_id_header, until)
+                 SELECT m.folder_id, m.message_id_header, max(s.until)
+                 FROM snoozed s JOIN messages m ON m.id = s.message_id
+                 WHERE m.folder_id = ?1 AND m.message_id_header IS NOT NULL
+                 GROUP BY m.folder_id, m.message_id_header
+                 ON CONFLICT (folder_id, message_id_header) DO UPDATE SET until = excluded.until",
+                [folder.0],
+            )?;
             let n = tx.execute("DELETE FROM messages WHERE folder_id = ?1", [folder.0])?;
             tx.execute(
                 "UPDATE folders SET uid_validity = ?2, highest_seen_uid = NULL, last_synced = NULL,

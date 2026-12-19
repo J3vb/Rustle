@@ -20,7 +20,9 @@ impl MailState {
                 let folders = self.store.list_folders(account.id).unwrap_or_default();
                 let folders = arrange(&account.config.email, folders, &self.order);
                 let needs_sign_in = old_flags.iter().any(|(id, f)| *id == account.id && *f);
-                AccountTree { account, folders, needs_sign_in }
+                // The list renders and sorts many rows. Read aliases once per account.
+                let aliases = self.store.aliases(account.id).unwrap_or_default();
+                AccountTree { account, aliases, folders, needs_sign_in }
             })
             .collect();
         // Stable: accounts without a chosen place keep the order they were added in, after the others.

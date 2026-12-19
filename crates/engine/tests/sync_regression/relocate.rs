@@ -414,3 +414,22 @@ async fn hiding_mail_for_a_move_preserves_its_body_on_failure_or_restart() {
     drop(hidden);
     assert_eq!(s.first_inbox_message().id, mail.id);
 }
+
+#[tokio::test]
+async fn external_move_ends_a_snooze_even_when_source_syncs_first() {
+    let s = with_trash();
+    let uid = s.server.deliver("INBOX", "Quote", "a@example.org", 100);
+    s.sync().await;
+    let original = s.first_inbox_message();
+    s.store.snooze(&[original.id], i64::MAX).unwrap();
+    // Two syncs make the source-first ordering independent of the server folder order.
+    s.server.expunge("INBOX", uid);
+    s.sync().await;
+    // The fake server generates a Message-ID from the UID and date.
+    assert_eq!(s.server.deliver("Archive", "Quote", "a@example.org", 100), uid);
+    s.sync().await;
+    let archived = s.store.list_messages(folder(&s, "Archive").id, 10, 0).unwrap();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].message_id_header, original.message_id_header);
+    assert!(s.store.snoozed().unwrap().is_empty());
+}

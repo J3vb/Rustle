@@ -133,3 +133,55 @@ fn empty_needs_a_fresh_warning_after_refresh_or_status_change() {
     assert_eq!(s.messages.len(), 2);
     assert_eq!(s.empty_folder(), [Command::EmptyFolder(junk)]);
 }
+
+#[test]
+fn mixed_search_results_offer_actions_in_both_orders_and_skip_mail_already_there() {
+    for role in [FolderRole::Archive, FolderRole::Junk] {
+        for date in [5, 50] {
+            let (store, acc, inbox, _) = store_with_mail();
+            let target = with_folder(&store, acc, "Target", role);
+            store.upsert_messages(target, &[headers(1, date)]).unwrap();
+            let mut s = MailState::new(store);
+            s.set_search("s1");
+            s.select_all();
+            assert_eq!(s.selection_len(), 2);
+            assert_eq!(s.messages[0].folder_id, if date > 10 { target } else { inbox });
+            let id = s.messages.iter().find(|m| m.folder_id == inbox).unwrap().id;
+            let targets = s.move_targets();
+            assert!(targets.iter().any(|f| f.id == inbox));
+            assert!(targets.iter().any(|f| f.id == target));
+            let commands = if role == FolderRole::Archive {
+                assert_eq!(s.archive_target(), Some(target));
+                s.archive_selected()
+            } else {
+                assert_eq!(s.spam_action(), Some(SpamAction::Spam(target)));
+                s.toggle_spam()
+            };
+            assert_eq!(commands, vec![Command::Move { messages: vec![id], to: target }]);
+            assert_eq!(s.messages.len(), 1);
+            assert_eq!(s.messages[0].folder_id, target);
+        }
+    }
+}
+
+#[test]
+fn aliases_show_the_recipient_only_outside_incoming_folders() {
+    let (store, acc, inbox, _) = store_with_mail();
+    let archive = with_folder(&store, acc, "Archive", FolderRole::Archive);
+    let junk = with_folder(&store, acc, "Junk", FolderRole::Junk);
+    let custom = store.upsert_folder(acc, "Custom", Some("/"), None).unwrap();
+    let mut s = MailState::new(store.clone());
+    let mut mail = s.messages[0].clone();
+    mail.folder_id = archive;
+    assert!(!s.is_outgoing(&mail));
+    store.set_aliases(acc, &[Address { name: None, email: "A@B.C".into() }]).unwrap();
+    s.reload();
+    for folder in [archive, custom] {
+        mail.folder_id = folder;
+        assert!(s.is_outgoing(&mail));
+    }
+    for folder in [inbox, junk] {
+        mail.folder_id = folder;
+        assert!(!s.is_outgoing(&mail));
+    }
+}

@@ -72,7 +72,15 @@ const TO_NAME: &str = "CASE WHEN json_valid(to_json) THEN \
 /// never mail of the Inbox or Junk, and elsewhere mail the account itself sent.
 const WHO_IS_OUTGOING: &str = "(SELECT CASE WHEN f.role IN ('sent', 'drafts') THEN 1
                                             WHEN f.role IN ('inbox', 'junk') THEN 0
-                                            ELSE lower(coalesce(messages.from_email, '')) = lower(a.email) END
+                                            ELSE lower(messages.from_email) = lower(a.email)
+                                              OR EXISTS (
+                                                SELECT 1
+                                                FROM json_each(CASE WHEN json_valid(a.aliases) THEN a.aliases
+                                                               ELSE '[]' END) AS alias
+                                                WHERE CASE WHEN alias.type = 'object'
+                                                      THEN lower(json_extract(alias.value, '$.email'))
+                                                           = lower(messages.from_email) ELSE 0 END
+                                              ) END
                                 FROM folders f JOIN accounts a ON a.id = f.account_id
                                 WHERE f.id = messages.folder_id)";
 
@@ -498,6 +506,25 @@ mod tests {
             let (store, folder) = store_with_mail(None);
             assert_eq!(subjects(&store, folder, SortBy::Who, true), ["four", "two", "three", "one"]);
             assert_eq!(subjects(&store, folder, SortBy::Who, false), ["one", "three", "two", "four"]);
+        }
+
+        #[test]
+        fn correspondents_sort_alias_mail_by_recipient_except_in_incoming_folders() {
+            for role in [None, Some(FolderRole::Archive), Some(FolderRole::Inbox), Some(FolderRole::Junk)] {
+                let (store, folder) = store_with_mail(role);
+                let account = store.folder(folder).unwrap().account_id;
+                let aliases = [person("Other", "CARL@example.be"), person("Work", "DIRK@example.be")];
+                store.set_aliases(account, &aliases).unwrap();
+                let sorted = subjects(&store, folder, SortBy::Who, true);
+                if matches!(role, Some(FolderRole::Inbox | FolderRole::Junk)) {
+                    assert_eq!(sorted, ["three", "one", "four", "two"]);
+                } else {
+                    // Carl has no recipient and Dirk wrote to Zoe. They sort first and last.
+                    assert_eq!(sorted, ["three", "four", "two", "one"]);
+                    store.conn().execute("UPDATE accounts SET aliases = 'broken'", []).unwrap();
+                    assert_eq!(subjects(&store, folder, SortBy::Who, true), ["four", "two", "three", "one"]);
+                }
+            }
         }
 
         /// Review: one row with an unreadable list of people made the whole folder look

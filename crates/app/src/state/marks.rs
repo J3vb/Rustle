@@ -171,7 +171,10 @@ impl MailState {
         match role {
             Some(FolderRole::Sent | FolderRole::Drafts) => true,
             Some(FolderRole::Inbox | FolderRole::Junk) => false,
-            _ => m.from.as_ref().is_some_and(|a| a.email.eq_ignore_ascii_case(&tree.account.config.email)),
+            _ => m.from.as_ref().is_some_and(|a| {
+                a.email.eq_ignore_ascii_case(&tree.account.config.email)
+                    || tree.aliases.iter().any(|alias| a.email.eq_ignore_ascii_case(&alias.email))
+            }),
         }
     }
 

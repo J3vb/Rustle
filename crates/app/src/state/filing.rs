@@ -107,7 +107,8 @@ impl MailState {
         }
         let target =
             roles.iter().find_map(|role| tree.folders.iter().find(|f| f.role == Some(*role) && f.selectable))?;
-        (target.id != from).then_some(target.id)
+        // Search results can include mail already there. move_messages skips those rows.
+        (!self.selection_all(|m| m.folder_id == target.id)).then_some(target.id)
     }
 
     /// Where "Archive" puts the selection: the Archive folder, or "All Mail" without one.
@@ -174,10 +175,11 @@ impl MailState {
         if !self.selection_all(|m| same_account(m.folder_id) == same_account(current)) {
             return Vec::new();
         }
+        let mixed = !self.selection_all(|m| m.folder_id == current);
         self.accounts
             .iter()
             .find(|t| t.folders.iter().any(|f| f.id == current))
-            .map(|t| t.folders.iter().filter(|f| f.id != current && f.selectable).cloned().collect())
+            .map(|t| t.folders.iter().filter(|f| (mixed || f.id != current) && f.selectable).cloned().collect())
             .unwrap_or_default()
     }
 

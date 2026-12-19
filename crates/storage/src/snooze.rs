@@ -217,37 +217,45 @@ mod tests {
         store.snooze(&[ids[0]], until).unwrap();
         assert!(store.set_uid_validity(inbox, 2).unwrap(), "the folder starts over");
         assert!(store.snoozed().unwrap().is_empty());
+        let acc = store.folder(inbox).unwrap().account_id;
+        let copy = store.upsert_folder(acc, "Copy", Some("/"), None).unwrap();
+        store.upsert_messages(copy, &[mail(1, 3)]).unwrap();
+        assert_eq!(subjects(&store, copy), vec!["Mail 3"]);
         store.upsert_messages(inbox, &[mail(11, 1), mail(12, 2), mail(13, 3)]).unwrap();
         let back: Vec<_> = store.snoozed().unwrap().into_iter().map(|(m, t)| (m.subject, t)).collect();
         assert_eq!(back, vec![("Mail 3".to_string(), until)]);
         assert_eq!(subjects(&store, inbox), vec!["Mail 2", "Mail 1"]);
     }
 
-    /// Audit M7: a move that failed (or a move by another program) took the snooze along.
     #[test]
-    fn a_snooze_follows_its_mail_back_but_not_into_trash() {
-        let (store, inbox, ids) = store_with_three();
-        let acc = store.folder(inbox).unwrap().account_id;
-        let archive = store.upsert_folder(acc, "Archive", Some("/"), Some(FolderRole::Archive)).unwrap();
-        let trash = store.upsert_folder(acc, "Trash", Some("/"), Some(FolderRole::Trash)).unwrap();
-        let until = later();
-        store.snooze(&[ids[0], ids[1]], until).unwrap();
-        store.delete_uids(inbox, &[2, 3]).unwrap();
-        store.upsert_messages(trash, &[mail(1, 2)]).unwrap();
-        store.upsert_messages(archive, &[mail(1, 3)]).unwrap();
-        let back: Vec<_> = store.snoozed().unwrap().into_iter().map(|(m, _)| (m.folder_id, m.subject)).collect();
-        assert_eq!(back, vec![(archive, "Mail 3".to_string())], "hidden in Archive, shown in Trash");
-        // Each kept snooze is used once.
-        store.delete_uids(trash, &[1]).unwrap();
-        store.upsert_messages(inbox, &[mail(20, 2)]).unwrap();
-        assert_eq!(store.snoozed().unwrap().len(), 1);
+    fn a_move_ends_a_snooze_in_either_sync_order() {
+        for destination_first in [false, true] {
+            let (store, inbox, ids) = store_with_three();
+            let acc = store.folder(inbox).unwrap().account_id;
+            let archive = store.upsert_folder(acc, "Archive", Some("/"), Some(FolderRole::Archive)).unwrap();
+            store.snooze(&[ids[0]], later()).unwrap();
+            if destination_first {
+                store.upsert_messages(archive, &[mail(1, 3)]).unwrap();
+            }
+            store.delete_uids(inbox, &[3]).unwrap();
+            if !destination_first {
+                store.upsert_messages(archive, &[mail(1, 3)]).unwrap();
+            }
+            assert_eq!(subjects(&store, archive), vec!["Mail 3"]);
+            assert!(store.snoozed().unwrap().is_empty());
+            // Moving it back later must not revive the snooze either.
+            store.delete_uids(archive, &[1]).unwrap();
+            store.upsert_messages(inbox, &[mail(4, 3)]).unwrap();
+            assert!(store.snoozed().unwrap().is_empty());
+        }
     }
 
     #[test]
     fn a_kept_snooze_whose_time_passed_is_dropped() {
         let (store, inbox, ids) = store_with_three();
+        store.set_uid_validity(inbox, 1).unwrap();
         store.snooze(&[ids[0]], 5_000).unwrap();
-        store.delete_uids(inbox, &[3]).unwrap();
+        store.set_uid_validity(inbox, 2).unwrap();
         store.take_due_snoozes(5_000).unwrap();
         store.upsert_messages(inbox, &[mail(30, 3)]).unwrap();
         assert!(store.snoozed().unwrap().is_empty());

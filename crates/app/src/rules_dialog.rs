@@ -65,6 +65,21 @@ pub struct RulesDialog {
     focus: FocusHandle,
 }
 
+/// Use the same decoded full path for the choices and the saved rule.
+fn rule_targets(folders: &[Folder]) -> Vec<(FolderId, String)> {
+    folders
+        .iter()
+        .filter(|f| {
+            f.selectable
+                && !matches!(
+                    f.role,
+                    Some(FolderRole::Inbox | FolderRole::Trash | FolderRole::Drafts | FolderRole::Sent)
+                )
+        })
+        .map(|f| (f.id, f.display_path()))
+        .collect()
+}
+
 impl EventEmitter<RulesEvent> for RulesDialog {}
 
 impl RulesDialog {
@@ -79,17 +94,7 @@ impl RulesDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let text = cx.new(|cx| TextInput::new("Text to look for, like shop.example", 1, cx));
-        let targets = folders
-            .iter()
-            .filter(|f| {
-                f.selectable
-                    && !matches!(
-                        f.role,
-                        Some(FolderRole::Inbox | FolderRole::Trash | FolderRole::Drafts | FolderRole::Sent)
-                    )
-            })
-            .map(|f| (f.id, f.display_name()))
-            .collect();
+        let targets = rule_targets(folders);
         let inbox = folders.iter().find(|f| f.role == Some(FolderRole::Inbox)).map(|f| f.id);
         let mut dialog = Self {
             store,
@@ -362,7 +367,6 @@ impl Render for RulesDialog {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
                             .when(!rule.enabled, |d| d.text_color(Theme::muted()))
                             .child(if rule.enabled { line } else { format!("{line} (off)") }),
                     )
@@ -465,6 +469,34 @@ impl Focusable for RulesDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rule_destinations_show_decoded_parent_paths_in_the_editor_and_saved_rule() {
+        let folder = |id, path: &str| Folder {
+            id: FolderId(id),
+            account_id: AccountId(1),
+            path: path.into(),
+            delimiter: Some("/".into()),
+            role: None,
+            uid_validity: None,
+            unread: 0,
+            total: 0,
+            selectable: true,
+        };
+        let targets = rule_targets(&[folder(1, "Klant A/Facturen"), folder(2, "Verk&APY-ft/Facturen")]);
+        assert_eq!(targets[0].1, "Klant A/Facturen");
+        assert_eq!(targets[1].1, "Verköft/Facturen");
+        let rule = Rule {
+            id: None,
+            account: AccountId(1),
+            field: RuleField::Subject,
+            contains: "sale".into(),
+            action: RuleAction::Move(FolderId(2)),
+            enabled: true,
+        };
+        let line = describe(&rule, |id| targets.iter().find(|t| t.0 == id).unwrap().1.clone());
+        assert!(line.ends_with("move to Verköft/Facturen"));
+    }
 
     #[test]
     fn a_rule_reads_as_one_plain_line() {

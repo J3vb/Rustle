@@ -1,9 +1,9 @@
 //! Mail rules of each account (see `rustle_domain::Rule`), in the order they run.
 
 use rusqlite::params;
-use rustle_domain::{AccountId, FolderId, Rule, RuleAction, RuleField, RuleId};
+use rustle_domain::{AccountId, Folder, FolderId, MessageSummary, Rule, RuleAction, RuleField, RuleId};
 
-use crate::{Result, Store, StoreError};
+use crate::{Result, SUMMARY_COLUMNS, Store, StoreError, summary_row};
 
 fn action_parts(action: RuleAction) -> (&'static str, Option<i64>) {
     match action {
@@ -25,6 +25,29 @@ fn action_from(name: &str, folder: Option<i64>) -> Option<RuleAction> {
 }
 
 impl Store {
+    /// Manual rules walk the visible mail in descending UID order. An offset would
+    /// skip rows after an earlier batch moved mail out of this folder.
+    pub fn rule_batch(&self, folder: &Folder, through: u32, limit: u32) -> Result<Vec<MessageSummary>> {
+        let conn = self.conn();
+        // UIDs from another incarnation of this Inbox cannot continue the same run.
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM folders
+             WHERE id = ?1 AND account_id = ?2 AND uid_validity IS ?3 AND role = 'inbox')",
+            params![folder.id.0, folder.account_id.0, folder.uid_validity],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(StoreError::NotFound("Inbox changed while applying mail rules".into()));
+        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SUMMARY_COLUMNS} FROM messages
+             WHERE folder_id = ?1 AND uid <= ?2
+               AND NOT EXISTS (SELECT 1 FROM snoozed s WHERE s.message_id = messages.id)
+             ORDER BY uid DESC LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(params![folder.id.0, through, limit], summary_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The account's rules, in the order they run.
     pub fn rules(&self, account: AccountId) -> Result<Vec<Rule>> {
         let conn = self.conn();
@@ -105,6 +128,18 @@ mod tests {
     use super::*;
     use crate::tests::sample_config;
     use rustle_domain::{Rule, RuleAction, RuleField};
+
+    #[test]
+    fn a_manual_rule_batch_stops_if_the_inbox_was_renumbered() {
+        let store = Store::open_in_memory().unwrap();
+        let acc = store.insert_account(&sample_config("me@example.com")).unwrap();
+        let inbox = store.upsert_folder(acc, "INBOX", Some("/"), Some(rustle_domain::FolderRole::Inbox)).unwrap();
+        store.set_uid_validity(inbox, 1).unwrap();
+        let folder = store.folder(inbox).unwrap();
+        assert!(store.rule_batch(&folder, u32::MAX, 10).unwrap().is_empty());
+        store.set_uid_validity(inbox, 2).unwrap();
+        assert!(store.rule_batch(&folder, u32::MAX, 10).is_err());
+    }
 
     #[test]
     fn rules_keep_their_order_change_in_place_and_go_with_their_folder() {

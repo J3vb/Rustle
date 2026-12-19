@@ -72,6 +72,7 @@ pub struct Picture {
 
 pub struct AccountTree {
     pub account: Account,
+    aliases: Vec<rustle_domain::Address>,
     pub folders: Vec<Folder>,
     pub needs_sign_in: bool,
 }
