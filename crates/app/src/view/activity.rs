@@ -131,7 +131,8 @@ impl MailView {
         if self.state.update_card().is_some() {
             return None;
         }
-        let (label, clickable) = match &self.state.update {
+        let shown = self.state.update.clone();
+        let (label, clickable) = match &shown {
             crate::state::Update::None => return None,
             crate::state::Update::Available(v) => (format!("Rustle {v} is available · Download"), true),
             crate::state::Update::Downloading(v) => (format!("Downloading Rustle {v}…"), false),
@@ -147,23 +148,37 @@ impl MailView {
                 .when(clickable, |d| {
                     d.cursor_pointer()
                         .hover(|s| s.bg(Theme::hover()))
-                        .on_click(cx.listener(|this, _, _, cx| this.update_clicked(cx)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.update_clicked(&shown, cx)))
                 })
                 .child(label)
                 .into_any_element(),
         )
     }
 
-    pub(super) fn update_clicked(&mut self, cx: &mut Context<Self>) {
-        match self.state.update.clone() {
+    pub(super) fn update_install_failed(&mut self, version: &str, error: &anyhow::Error, cx: &mut Context<Self>) {
+        self.updating = false;
+        if error.is::<crate::installer::InvalidDownload>()
+            && matches!(&self.state.update, crate::state::Update::Ready { version: v, .. } if v == version)
+        {
+            self.state.update = crate::state::Update::Available(version.into());
+            self.state.update_check.card_closed = None;
+            self.settings_see_update(cx);
+        }
+        self.state.status = Status::Error(format!("Update: {error}"));
+        cx.notify();
+    }
+
+    pub(super) fn update_clicked(&mut self, shown: &crate::state::Update, cx: &mut Context<Self>) {
+        // A release may change between painting a button and handling its click.
+        if shown != &self.state.update || self.updating {
+            return;
+        }
+        match shown.clone() {
             crate::state::Update::Available(_) => {
                 let cmds = self.state.download_update();
                 self.send_all(cmds);
             }
             crate::state::Update::Ready { path, version } => {
-                if self.updating {
-                    return;
-                }
                 let reader_editing = self.readers.iter().any(|(_, w)| {
                     w.read(cx).is_ok_and(|r| {
                         r.compose.as_deref().is_some_and(|c| {
@@ -190,20 +205,14 @@ impl MailView {
                         let replaced = cx
                             .background_spawn({
                                 let version = version.clone();
-                                async move {
-                                    crate::installer::replace_binary(&path, &version).map_err(|e| e.to_string())
-                                }
+                                async move { crate::installer::replace_binary(&path, &version) }
                             })
                             .await;
                         let exe = match replaced {
                             Ok(exe) => exe,
                             Err(e) => {
                                 tracing::error!(error = %e, "update install failed");
-                                let _ = this.update(cx, |view, cx| {
-                                    view.updating = false;
-                                    view.state.status = Status::Error(format!("Update: {e}"));
-                                    cx.notify();
-                                });
+                                let _ = this.update(cx, |view, cx| view.update_install_failed(&version, &e, cx));
                                 return;
                             }
                         };

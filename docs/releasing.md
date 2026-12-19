@@ -2,15 +2,20 @@
 
 ## Publish a new version
 
-1. Raise `version` in the root `Cargo.toml` (for example `0.2.0`) and merge that to `main`.
-2. Tag it and push the tag:
+1. Raise `workspace.package.version` in the root `Cargo.toml` (for example to `0.4.0`).
+2. Run `cargo update --workspace` to refresh the workspace package versions in `Cargo.lock`. Review the diff for unexpected dependency changes.
+3. Run `cargo test --locked --workspace` and `cargo build --locked --release -p rustle-app` on Windows. The release workflow also uses `--locked` and cannot repair a stale lockfile.
+4. Commit both `Cargo.toml` and `Cargo.lock` and merge them to `main`.
+5. On the merged commit, tag the exact version and push the tag.
 
    ```
-   git tag v0.2.0
-   git push origin v0.2.0
+   git tag v0.4.0
+   git push origin v0.4.0
    ```
 
 The **Release** workflow builds `rustle.exe` on Windows, runs the tests, signs it, and publishes a GitHub Release with three files: `rustle.exe`, `rustle.exe.minisig` (the signature) and `rustle.exe.sha256` (for copies from before signing). It stops if the tag doesn't match `Cargo.toml`. No Gmail or Outlook sign-in ids go in: every user brings their own ([oauth-setup.md](oauth-setup.md)).
+
+The standalone executable includes Rustle’s MIT license and both bundled fonts’ SIL Open Font License texts, including their copyright notices. Check **Settings → About → Show licenses** offline in the release build.
 
 ## The release key
 
@@ -25,9 +30,16 @@ Updates are signed with [minisign](https://jedisct1.github.io/minisign/). The ke
 ## How the app updates
 
 - At startup and then once a day, Rustle asks GitHub for the latest release. Pre-releases and drafts are skipped.
-- If it is newer, the status bar shows **Rustle 0.2.0 is available · Download**. Nothing is downloaded until you click.
+- A newer release appears on an update card. **Download** checks that the offered version is still current. A replacement needs another click and a withdrawn offer disappears.
 - The download goes to `%LOCALAPPDATA%\Rustle\data\updates\` and must carry a good signature by the release key, made for exactly that version; otherwise it is thrown away. A release without a signature is never offered. A file already in that folder is checked again before it is offered again.
-- Then the status bar shows **Restart to update**. Clicking it swaps `rustle.exe` for the new one and starts it. With an unsent message open it asks you to send or discard it first.
+- **Restart now** checks the downloaded files again. If a file is missing or invalid, use **Download** again. Rustle asks you to finish open edits before installing. After swapping `rustle.exe`, it shuts down the old engine before launching the new copy.
 - Only release builds on Windows check for updates. Set `RUSTLE_NO_UPDATE=1` to turn it off.
 
 The exe is not code-signed, so Windows SmartScreen may warn the first time a new download runs.
+
+## Updating from 0.1.0 or 0.2.0
+
+Wait for the Outbox to finish sending before clicking **Restart** in either older version. Both installers can launch the new copy while the old one is still closing. The new Windows app waits for its previous process when it can identify that launch. If Windows cannot report the parent process, only the usual single-instance check is available.
+
+- **0.1.0** may still hold the single-instance lock. If no window appears, wait for the old copy to exit and open Rustle again.
+- **0.2.0** can release the lock while a send is still finishing. If a message looks interrupted, check **Sent** and confirm delivery before manually retrying. Retrying a delivered message can send a duplicate.

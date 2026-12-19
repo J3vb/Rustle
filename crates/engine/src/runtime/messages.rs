@@ -18,7 +18,7 @@ use crate::sync::SyncReport;
 pub enum Command {
     SyncAll,
     /// Download the newer version that `UpdateAvailable` announced.
-    DownloadUpdate,
+    DownloadUpdate(String),
     /// Look for a newer Rustle now. Answered with `UpdateAvailable`, `UpToDate` or `UpdateCheckFailed`.
     CheckUpdate,
     /// Turn the daily look for a newer Rustle on or off.
@@ -146,7 +146,7 @@ impl Command {
     pub fn summary(&self) -> String {
         match self {
             Command::SyncAll => "SyncAll".into(),
-            Command::DownloadUpdate => "DownloadUpdate".into(),
+            Command::DownloadUpdate(_) => "DownloadUpdate".into(),
             Command::CheckUpdate => "CheckUpdate".into(),
             Command::SetUpdateCheck(on) => format!("SetUpdateCheck {on}"),
             Command::SyncAccount(a) => format!("SyncAccount {a}"),
@@ -222,6 +222,7 @@ pub enum Event {
         path: std::path::PathBuf,
     },
     UpdateFailed {
+        version: String,
         error: String,
     },
     /// A look for a newer Rustle found none: this is the newest.

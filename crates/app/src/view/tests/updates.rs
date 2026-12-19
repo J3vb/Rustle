@@ -34,13 +34,13 @@ fn update_card_downloads_only_when_clicked_then_offers_restart(cx: &mut TestAppC
     assert!(card.center().x > size.width / 2. && card.center().y > size.height / 2., "bottom right");
 
     click(cx, "update-card-go");
-    assert_eq!(rec.take(), vec![Command::DownloadUpdate]);
+    assert_eq!(rec.take(), vec![Command::DownloadUpdate("0.9.0".into())]);
     view.read_with(cx, |v, _| assert_eq!(v.state.update, Update::Downloading("0.9.0".into())));
     assert!(card_title(cx), "the card stays while it downloads");
     assert!(cx.debug_bounds("update-card-go").is_none(), "nothing to click while it downloads");
     assert!(view.update(cx, |v, _| v.state.download_update()).is_empty(), "no second download while one runs");
 
-    rec.events.try_send(Event::UpdateFailed { error: "HTTP 503".into() }).unwrap();
+    rec.events.try_send(Event::UpdateFailed { version: "0.9.0".into(), error: "HTTP 503".into() }).unwrap();
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
         assert_eq!(v.state.update, Update::Available("0.9.0".into()), "can try again");
@@ -48,6 +48,8 @@ fn update_card_downloads_only_when_clicked_then_offers_restart(cx: &mut TestAppC
     });
     assert!(cx.debug_bounds("update-card-go").is_some());
 
+    click(cx, "update-card-go");
+    assert_eq!(rec.take(), vec![Command::DownloadUpdate("0.9.0".into())]);
     let path = std::path::PathBuf::from("rustle-0.9.0.exe");
     rec.events.try_send(Event::UpdateReady { version: "0.9.0".into(), path: path.clone() }).unwrap();
     cx.run_until_parked();
@@ -57,6 +59,75 @@ fn update_card_downloads_only_when_clicked_then_offers_restart(cx: &mut TestAppC
     rec.events.try_send(Event::UpdateAvailable { version: "0.9.0".into() }).unwrap();
     cx.run_until_parked();
     view.read_with(cx, |v, _| assert!(matches!(v.state.update, Update::Ready { .. })));
+    rec.events.try_send(Event::UpToDate).unwrap();
+    cx.run_until_parked();
+    assert!(!card_title(cx));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.update, Update::None);
+        assert_eq!(v.state.status, Status::Idle);
+    });
+}
+
+#[gpui::test]
+fn withdrawal_clears_the_offer_even_if_a_download_later_fails(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    open_about(&view, cx);
+    let version = "0.9.0".to_string();
+    for downloading in [false, true] {
+        rec.events.try_send(Event::UpdateAvailable { version: version.clone() }).unwrap();
+        cx.run_until_parked();
+        if downloading {
+            click(cx, "about-update-button");
+            assert_eq!(rec.take(), vec![Command::DownloadUpdate(version.clone())]);
+        }
+        rec.events.try_send(Event::UpToDate).unwrap();
+        rec.events.try_send(Event::UpdateFailed { version: version.clone(), error: "HTTP 404".into() }).unwrap();
+        rec.events.try_send(Event::UpdateReady { version: version.clone(), path: "old.exe".into() }).unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert_eq!(v.state.update, Update::None));
+        assert!(about_status(&view, cx).starts_with("● You have the newest version"));
+    }
+}
+
+#[gpui::test]
+fn missing_install_files_restore_the_download_button_in_about(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    open_about(&view, cx);
+    let version = "0.9.0".to_string();
+    rec.events.try_send(Event::UpdateAvailable { version: version.clone() }).unwrap();
+    cx.run_until_parked();
+    click(cx, "about-update-button");
+    rec.take();
+    rec.events.try_send(Event::UpdateReady { version: version.clone(), path: "missing.exe".into() }).unwrap();
+    cx.run_until_parked();
+    assert!(about_status(&view, cx).contains("Restart"));
+    view.update(cx, |v, cx| {
+        let dir = tempfile::tempdir().unwrap();
+        let err = crate::installer::verified_download(&dir.path().join("missing.exe"), &version).unwrap_err();
+        v.update_install_failed(&version, &err, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(about_status(&view, cx), "Rustle 0.9.0 is available.");
+    click(cx, "about-update-button");
+    assert_eq!(rec.take(), vec![Command::DownloadUpdate(version)]);
+}
+
+#[gpui::test]
+fn a_new_offer_needs_a_fresh_click(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    rec.events.try_send(Event::UpdateAvailable { version: "0.9.0".into() }).unwrap();
+    cx.run_until_parked();
+    click(cx, "update-card-go");
+    rec.take();
+    rec.events.try_send(Event::UpdateAvailable { version: "0.9.1".into() }).unwrap();
+    cx.run_until_parked();
+    view.update(cx, |v, cx| v.update_clicked(&Update::Available("0.9.0".into()), cx));
+    assert!(rec.take().is_empty());
+    click(cx, "update-card-go");
+    assert_eq!(rec.take(), vec![Command::DownloadUpdate("0.9.1".into())]);
+    rec.events.try_send(Event::UpdateFailed { version: "0.9.0".into(), error: "HTTP 503".into() }).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert_eq!(v.state.update, Update::Downloading("0.9.1".into())));
 }
 
 #[gpui::test]
@@ -73,7 +144,7 @@ fn later_moves_the_offer_to_the_status_bar_until_the_download_is_ready(cx: &mut 
     assert!(cx.debug_bounds("update-card").is_none());
 
     click(cx, "update");
-    assert_eq!(rec.take(), vec![Command::DownloadUpdate], "the status bar line still downloads");
+    assert_eq!(rec.take(), vec![Command::DownloadUpdate("0.9.0".into())], "the status bar line still downloads");
     rec.events
         .try_send(Event::UpdateReady { version: "0.9.0".into(), path: std::path::PathBuf::from("r.exe") })
         .unwrap();
@@ -143,7 +214,7 @@ fn about_shows_the_version_and_check_for_updates_asks_the_engine(cx: &mut TestAp
     cx.run_until_parked();
     assert_eq!(about_status(&view, cx), "Rustle 0.9.0 is available.");
     click(cx, "about-update-button");
-    assert_eq!(rec.take(), vec![Command::DownloadUpdate], "the button now downloads it");
+    assert_eq!(rec.take(), vec![Command::DownloadUpdate("0.9.0".into())], "the button now downloads it");
 }
 
 #[gpui::test]
@@ -168,6 +239,19 @@ fn the_daily_check_can_be_turned_off_and_the_links_open(cx: &mut TestAppContext)
             crate::about::NEW_ISSUE_URL.to_string(),
         ]
     );
+}
+
+#[gpui::test]
+fn the_app_and_font_licenses_open_in_about_without_a_browser(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    open_about(&view, cx);
+    assert!(cx.debug_bounds("about-license-text").is_none());
+    click(cx, "about-licenses");
+    assert!(cx.debug_bounds("about-license-text").is_some());
+    assert!(rec.take().is_empty());
+    assert!(view.read_with(cx, |v, _| v.opened_links.as_ref().is_none_or(Vec::is_empty)));
+    click(cx, "about-licenses");
+    assert!(cx.debug_bounds("about-license-text").is_none());
 }
 
 #[gpui::test]

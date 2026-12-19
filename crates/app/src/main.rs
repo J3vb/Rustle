@@ -120,6 +120,13 @@ fn main() -> Result<()> {
     });
     tracing::info!(demo, db = %paths.db_path().display(), "starting Rustle");
 
+    // Legacy updaters start their replacement without arguments, before shutdown.
+    // Wait before taking the mutex or opening the outbox, even if the mutex is free.
+    #[cfg(windows)]
+    if std::env::args_os().len() == 1 && !installer::previous::wait_for_previous() {
+        return Ok(());
+    }
+
     let slot: Arc<dyn KeySlot> = Arc::new(KeyringKeySlot::for_db(paths.db_path()));
     // Two copies would fight over the database: a second start shows the first copy and stops.
     let second_starts = if demo {

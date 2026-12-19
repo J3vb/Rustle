@@ -55,8 +55,9 @@ impl MailState {
     pub fn download_update(&mut self) -> Vec<Command> {
         let Update::Available(v) = &self.update else { return Vec::new() };
         info!(version = %v, "update download requested");
-        self.update = Update::Downloading(v.clone());
-        vec![Command::DownloadUpdate]
+        let version = v.clone();
+        self.update = Update::Downloading(version.clone());
+        vec![Command::DownloadUpdate(version)]
     }
 
     /// The user clicked "Check for updates". One look at a time.

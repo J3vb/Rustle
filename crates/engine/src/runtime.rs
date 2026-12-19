@@ -128,8 +128,6 @@ pub struct Engine {
     pub(super) reading: Mutex<tokio::task::JoinSet<()>>,
     /// Look for a newer Rustle by itself every day (Settings › About).
     update_check_on: Arc<std::sync::atomic::AtomicBool>,
-    /// True while an update download is in progress so duplicate clicks coalesce.
-    downloading_update: Arc<std::sync::atomic::AtomicBool>,
     /// Per-account mutex serializing calendar sync and calendar writes (Save/Delete/InviteAnswer).
     pub(super) calendar_locks: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
     /// Serializes `AccountSetup::sign_in` commit against `RemoveAccount` so secrets never orphan.
@@ -180,7 +178,6 @@ impl Engine {
                     setup_attempt: std::sync::atomic::AtomicU64::new(0),
                     update_check_on: Arc::new(std::sync::atomic::AtomicBool::new(cfg_check_by_itself)),
                     reading: Mutex::new(tokio::task::JoinSet::new()),
-                    downloading_update: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     calendar_locks: Mutex::new(HashMap::new()),
                     setup_lock: Arc::new(tokio::sync::Mutex::new(())),
                 });
@@ -214,12 +211,18 @@ impl Engine {
             warn!(error = %e, "could not recover moves interrupted by shutdown");
         }
         let indexing = self.start_indexing();
+        // Keep release answers in order. A slow daily check must not reinstate
+        // an offer that a later check or download found had been withdrawn.
+        let update_work = Arc::new(tokio::sync::Mutex::new(()));
+        let downloads = Arc::new(Mutex::new(HashSet::new()));
         if let Some(updates) = self.cfg.updates.clone() {
             let events = self.events.clone();
             let on = self.update_check_on.clone();
+            let work = update_work.clone();
             self.spawn_reading(async move {
                 loop {
                     if on.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _work = work.lock().await;
                         let _ = events.send(crate::update::check(&crate::update::WebGet, &updates).await).await;
                     }
                     tokio::time::sleep(updates.interval).await;
@@ -279,7 +282,9 @@ impl Engine {
                 }
                 Command::CheckUpdate => {
                     let me = self.clone();
+                    let work = update_work.clone();
                     self.spawn_reading(async move {
+                        let _work = work.lock().await;
                         let ev = match &me.cfg.updates {
                             None => Event::UpdateCheckFailed { error: UPDATES_OFF.into() },
                             Some(cfg) => crate::update::check(&crate::update::WebGet, cfg).await,
@@ -291,33 +296,22 @@ impl Engine {
                     info!(on, "daily update check switched");
                     self.update_check_on.store(on, std::sync::atomic::Ordering::SeqCst);
                 }
-                Command::DownloadUpdate => {
-                    if self
-                        .downloading_update
-                        .compare_exchange(
-                            false,
-                            true,
-                            std::sync::atomic::Ordering::SeqCst,
-                            std::sync::atomic::Ordering::SeqCst,
-                        )
-                        .is_err()
-                    {
+                Command::DownloadUpdate(version) => {
+                    // Duplicate clicks coalesce, but a newly offered version gets its own request.
+                    if !downloads.lock().unwrap_or_else(PoisonError::into_inner).insert(version.clone()) {
                         debug!("update download already in progress; skipped duplicate request");
                         continue;
                     }
                     let me = self.clone();
+                    let work = update_work.clone();
+                    let slot = DownloadSlot { downloads: downloads.clone(), version };
                     self.spawn_reading(async move {
-                        let _slot = DownloadSlot { flag: me.downloading_update.clone() };
+                        let _work = work.lock().await;
                         let ev = match &me.cfg.updates {
-                            None => Event::UpdateFailed { error: UPDATES_OFF.into() },
-                            Some(cfg) => match crate::update::download(&crate::update::WebGet, cfg).await {
-                                Ok(r) => Event::UpdateReady { version: r.version, path: r.path },
-                                Err(e) => {
-                                    warn!(error = %e, "update download failed");
-                                    Event::UpdateFailed { error: e.to_string() }
-                                }
-                            },
+                            None => Event::UpdateFailed { version: slot.version.clone(), error: UPDATES_OFF.into() },
+                            Some(cfg) => crate::update::download(&crate::update::WebGet, cfg, &slot.version).await,
                         };
+                        drop(slot);
                         let _ = me.events.send(ev).await;
                     });
                 }
@@ -893,13 +887,14 @@ impl Drop for SyncSlot<'_> {
     }
 }
 
-/// Clears `downloading_update` whenever the download task completes, fails, or is aborted.
+/// Release this version whenever its download completes, fails, or is aborted.
 struct DownloadSlot {
-    flag: Arc<std::sync::atomic::AtomicBool>,
+    downloads: Arc<Mutex<HashSet<String>>>,
+    version: String,
 }
 
 impl Drop for DownloadSlot {
     fn drop(&mut self) {
-        self.flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.downloads.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.version);
     }
 }

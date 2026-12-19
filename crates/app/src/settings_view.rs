@@ -56,7 +56,7 @@ pub enum SettingsEvent {
     /// Look for a newer Rustle now.
     CheckUpdate,
     /// The update button once a newer Rustle is known: download it, or restart into it.
-    UpdateButton,
+    UpdateButton(crate::state::Update),
     /// Open one of Rustle's own pages (About tab) in the browser.
     OpenLink(String),
     Close,
@@ -105,6 +105,7 @@ pub struct SettingsView {
     pub about: AboutUpdate,
     /// "Copy version info" was clicked.
     version_copied: bool,
+    show_licenses: bool,
     /// The boxes for the user's own Gmail and Outlook sign-in ids (not in the demo).
     pub sign_in: Option<sign_in::SignInFields>,
     search: Entity<TextInput>,
@@ -177,6 +178,7 @@ impl SettingsView {
             bundle_note: None,
             about: AboutUpdate::default(),
             version_copied: false,
+            show_licenses: false,
             sign_in: None,
             search,
             tab: 0,

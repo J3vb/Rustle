@@ -3,6 +3,18 @@
 use super::*;
 
 impl MailState {
+    fn restart_status(version: &str) -> Status {
+        Status::Ok(format!("Rustle {version} is downloaded. Restart to update."))
+    }
+
+    fn clear_restart_status(&mut self) {
+        if let Update::Ready { version, .. } = &self.update
+            && self.status == Self::restart_status(version)
+        {
+            self.status = Status::Idle;
+        }
+    }
+
     pub fn is_syncing(&self, account: AccountId) -> bool {
         self.syncing.contains(&account)
     }
@@ -37,16 +49,26 @@ impl MailState {
                 self.update_check.checking = false;
                 self.update_check.last = Some(chrono::Local::now());
                 self.update_check.error = None;
-                // A newer check never undoes a download in progress or done.
-                if matches!(self.update, Update::None | Update::Available(_)) {
+                // Keep progress or the restart button only for this exact offer.
+                let same = matches!(
+                    &self.update,
+                    Update::Downloading(v) | Update::Ready { version: v, .. } if v == version
+                );
+                if !same {
+                    self.clear_restart_status();
                     self.update = Update::Available(version.clone());
                 }
             }
             Event::UpdateReady { version, path } => {
-                self.update = Update::Ready { version: version.clone(), path: path.clone() };
-                self.status = Status::Ok(format!("Rustle {version} is downloaded. Restart to update."));
+                if matches!(&self.update, Update::Downloading(v) if v == version) {
+                    self.update = Update::Ready { version: version.clone(), path: path.clone() };
+                    self.status = Self::restart_status(version);
+                }
             }
             Event::UpToDate => {
+                self.clear_restart_status();
+                self.update = Update::None;
+                self.update_check.card_closed = None;
                 self.update_check.checking = false;
                 self.update_check.last = Some(chrono::Local::now());
                 self.update_check.error = None;
@@ -56,11 +78,11 @@ impl MailState {
                 self.update_check.checking = false;
                 self.update_check.error = Some(error.clone());
             }
-            Event::UpdateFailed { error } => {
-                if let Update::Downloading(v) = &self.update {
-                    self.update = Update::Available(v.clone());
+            Event::UpdateFailed { version, error } => {
+                if matches!(&self.update, Update::Downloading(v) if v == version) {
+                    self.update = Update::Available(version.clone());
+                    self.status = Status::Error(format!("Update: {error}"));
                 }
-                self.status = Status::Error(format!("Update: {error}"));
             }
             Event::CalendarSynced { .. }
             | Event::ContactsSynced { .. }

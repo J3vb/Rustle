@@ -59,6 +59,7 @@ impl MailView {
             ),
         };
         let notes = crate::about::release_url(&version);
+        let shown = self.state.update.clone();
         let card = div()
             .id("update-card")
             .debug_selector(|| "update-card".into())
@@ -131,7 +132,7 @@ impl MailView {
                     })))
                     .children(go.map(|go| {
                         button("update-card-go", go, true)
-                            .on_click(cx.listener(|this, _, _, cx| this.update_clicked(cx)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.update_clicked(&shown, cx)))
                     })),
             );
         Some(div().absolute().right(px(16.)).bottom(scaled(STATUS_BAR_H + 12.)).child(card).into_any_element())

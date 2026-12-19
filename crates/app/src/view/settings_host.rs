@@ -68,8 +68,8 @@ impl MailView {
                 this.send_all(cmds);
                 this.settings_see_update(cx);
             }
-            SettingsEvent::UpdateButton => {
-                this.update_clicked(cx);
+            SettingsEvent::UpdateButton(shown) => {
+                this.update_clicked(shown, cx);
                 this.settings_see_update(cx);
             }
             SettingsEvent::OpenLink(url) => this.open_web_link(url, cx),

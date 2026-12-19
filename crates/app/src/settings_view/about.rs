@@ -97,10 +97,11 @@ impl SettingsView {
             .font_weight(FontWeight::SEMIBOLD)
             .child(label);
         go = if active {
-            go.bg(Theme::accent()).text_color(Theme::bg()).cursor_pointer().on_click(cx.listener(|t, _, _, cx| {
-                let event = match t.about.update {
+            let shown = self.about.update.clone();
+            go.bg(Theme::accent()).text_color(Theme::bg()).cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
+                let event = match &shown {
                     Update::None => SettingsEvent::CheckUpdate,
-                    _ => SettingsEvent::UpdateButton,
+                    _ => SettingsEvent::UpdateButton(shown.clone()),
                 };
                 cx.emit(event);
             }))
@@ -160,6 +161,43 @@ impl SettingsView {
             .child(go)
     }
 
+    fn about_footer(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let copy_label: SharedString = if self.version_copied { "Copied".into() } else { "Copy version info".into() };
+        let licenses = if self.show_licenses { "Hide licenses" } else { "Show licenses" };
+        let footer = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .py(px(11.))
+            .border_t_1()
+            .border_color(Theme::row_border())
+            .text_xs()
+            .text_color(Theme::muted())
+            .child(div().flex_1().min_w(relative(0.3)).child("MIT license · Made with Rust and GPUI"))
+            .child(chip("about-licenses".into(), licenses, self.show_licenses).on_click(cx.listener(|t, _, _, cx| {
+                t.show_licenses = !t.show_licenses;
+                cx.notify();
+            })))
+            .child(chip("about-copy-version".into(), copy_label, self.version_copied).on_click(cx.listener(
+                |t, _, _, cx| {
+                    crate::view::write_clipboard(crate::about::version_line(), cx);
+                    t.version_copied = true;
+                    cx.notify();
+                },
+            )));
+        div().flex().flex_col().child(footer).when(self.show_licenses, |d| {
+            d.child(
+                div()
+                    .debug_selector(|| "about-license-text".into())
+                    .text_color(Theme::text())
+                    .text_sm()
+                    .py_2()
+                    .child(crate::about::LICENSES),
+            )
+        })
+    }
+
     pub(super) fn about_entries(&self, about: &'static str, cx: &mut Context<Self>) -> Vec<Entry> {
         let hero = self.about_hero(cx);
         let on = self.settings.check_updates;
@@ -189,25 +227,6 @@ impl SettingsView {
                 link_tile("about-report", "Report a problem", "Opens a GitHub issue")
                     .on_click(open(crate::about::NEW_ISSUE_URL.into())),
             );
-        let copy_label: SharedString = if self.version_copied { "Copied".into() } else { "Copy version info".into() };
-        let footer = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_3()
-            .py(px(11.))
-            .border_t_1()
-            .border_color(Theme::row_border())
-            .text_xs()
-            .text_color(Theme::muted())
-            .child(div().flex_1().min_w(relative(0.3)).child("MIT license · Made with Rust and GPUI"))
-            .child(chip("about-copy-version".into(), copy_label, self.version_copied).on_click(cx.listener(
-                |t, _, _, cx| {
-                    crate::view::write_clipboard(crate::about::version_line(), cx);
-                    t.version_copied = true;
-                    cx.notify();
-                },
-            )));
         vec![
             Entry {
                 group: about,
@@ -233,8 +252,8 @@ impl SettingsView {
             Entry {
                 group: about,
                 name: "License",
-                help: "license mit copy version info",
-                element: footer,
+                help: "licenses mit fonts SIL OFL Atkinson Hyperlegible OpenDyslexic copy version info",
+                element: self.about_footer(cx),
                 setting: true,
             },
         ]

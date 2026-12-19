@@ -223,12 +223,29 @@ pub async fn check(http: &dyn HttpGet, cfg: &UpdateConfig) -> crate::Event {
     }
 }
 
-/// Download the newest version and check it. Returns it once it is on disk and
-/// its signature is good; a version downloaded earlier is not fetched again.
-pub async fn download(http: &dyn HttpGet, cfg: &UpdateConfig) -> Result<ReadyUpdate, EngineError> {
-    let Some(offer) = find(http, cfg).await? else {
-        return Err(EngineError::Invalid("no newer version found".into()));
+/// Recheck the version on the button before fetching either asset. A different
+/// release needs its own click. A withdrawn release removes the offer entirely.
+pub async fn download(http: &dyn HttpGet, cfg: &UpdateConfig, requested: &str) -> crate::Event {
+    let result = match find(http, cfg).await {
+        Ok(None) => return crate::Event::UpToDate,
+        Ok(Some(offer)) if offer.version != requested => {
+            info!(%requested, offered = %offer.version, "release changed before download");
+            return crate::Event::UpdateAvailable { version: offer.version };
+        }
+        Ok(Some(offer)) => download_offer(http, cfg, offer).await,
+        Err(e) => Err(e),
     };
+    match result {
+        Ok(r) => crate::Event::UpdateReady { version: r.version, path: r.path },
+        Err(e) => {
+            warn!(error = %e, "update download failed");
+            crate::Event::UpdateFailed { version: requested.into(), error: e.to_string() }
+        }
+    }
+}
+
+/// A version downloaded earlier is reused only after checking its signature again.
+async fn download_offer(http: &dyn HttpGet, cfg: &UpdateConfig, offer: Offer) -> Result<ReadyUpdate, EngineError> {
     let sig = http.get(&offer.sig_url, MAX_SIG_BYTES).await?;
     let path = cfg.dir.join(format!("rustle-{}.exe", offer.version));
     let sig_path = sig_path_for(&path);
@@ -462,6 +479,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_changed_or_withdrawn_offer_never_downloads_assets() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = key(KeyAlgorithm::Ed25519);
+        let cfg = cfg(dir.path(), "0.1.0", &keys);
+        for (latest, expected) in [
+            ("v0.1.0", crate::Event::UpToDate),
+            ("v0.3.0", crate::Event::UpdateAvailable { version: "0.3.0".into() }),
+        ] {
+            let w = web(latest, b"x", &keys, b"x", "rustle 0.3.0");
+            assert_eq!(download(&w, &cfg, "0.2.0").await, expected);
+            assert_eq!(*w.asked.lock().unwrap(), [cfg.releases_url.as_str()]);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    async fn ready_update(w: &FakeWeb, cfg: &UpdateConfig) -> ReadyUpdate {
+        match download(w, cfg, "0.2.0").await {
+            crate::Event::UpdateReady { version, path } => ReadyUpdate { version, path },
+            event => panic!("expected a verified download, got {event:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_repairs_a_missing_executable_or_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = key(KeyAlgorithm::Ed25519);
+        let cfg = cfg(dir.path(), "0.1.0", &keys);
+        let w = web("v0.2.0", b"exe", &keys, b"exe", "rustle 0.2.0");
+        let ready = ready_update(&w, &cfg).await;
+        let sig_path = sig_path_for(&ready.path);
+        for missing in [&sig_path, &ready.path] {
+            std::fs::remove_file(missing).unwrap();
+            assert_eq!(ready_update(&w, &cfg).await, ready);
+            let exe = std::fs::read(&ready.path).unwrap();
+            let sig = std::fs::read(&sig_path).unwrap();
+            check_signature(&exe, &sig, &ready.version, &cfg.signing_key).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn newer_version_is_downloaded_once() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("rustle-0.1.5.exe"), b"old").unwrap();
@@ -475,7 +532,7 @@ mod tests {
         let offer = find(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap().unwrap();
         assert_eq!(offer.version, "0.2.0");
         assert_eq!(*w.asked.lock().unwrap(), ["https://api.example.com/latest"], "finding downloads nothing else");
-        let ready = download(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap();
+        let ready = ready_update(&w, &cfg(dir.path(), "0.1.0", &keys)).await;
         assert_eq!(ready.version, "0.2.0");
         assert_eq!(std::fs::read(&ready.path).unwrap(), b"new exe");
         assert!(sig_path_for(&ready.path).exists(), "sidecar signature saved for install-time verification");
@@ -484,7 +541,7 @@ mod tests {
         assert!(own_part.exists(), "in-flight .part files from this process are preserved");
         assert!(!foreign_part.exists(), "stale .part files from older processes are cleaned up");
         w.asked.lock().unwrap().clear();
-        let again = download(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap();
+        let again = ready_update(&w, &cfg(dir.path(), "0.1.0", &keys)).await;
         assert_eq!(again, ready);
         assert!(
             !w.asked.lock().unwrap().contains(&"https://releases.example.com/rustle.exe".to_string()),
@@ -515,8 +572,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let keys = key(KeyAlgorithm::Ed25519);
         let w = web("v0.2.0", b"tampered", &keys, b"the real exe", "rustle 0.2.0");
-        let err = download(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap_err().to_string();
-        assert!(err.contains("not signed"), "{err}");
+        let event = download(&w, &cfg(dir.path(), "0.1.0", &keys), "0.2.0").await;
+        let crate::Event::UpdateFailed { version, error } = event else { panic!("expected failed download") };
+        assert_eq!(version, "0.2.0");
+        assert!(error.contains("not signed"), "{error}");
         assert_eq!(std::fs::read_dir(dir.path()).map(|d| d.count()).unwrap_or(0), 0, "nothing saved");
     }
 
@@ -526,7 +585,7 @@ mod tests {
         std::fs::write(dir.path().join("rustle-0.2.0.exe"), b"swapped on disk").unwrap();
         let keys = key(KeyAlgorithm::Ed25519);
         let w = web("v0.2.0", b"new exe", &keys, b"new exe", "rustle 0.2.0");
-        let ready = download(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap();
+        let ready = ready_update(&w, &cfg(dir.path(), "0.1.0", &keys)).await;
         assert_eq!(std::fs::read(&ready.path).unwrap(), b"new exe", "the signed exe replaced it");
     }
 
