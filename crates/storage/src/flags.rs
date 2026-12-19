@@ -11,7 +11,26 @@ use crate::{Result, Store, write_tx};
 /// change made in another mail app still arrives with the next sync.
 pub const LOCAL_FLAGS_WIN: i64 = 60;
 
+// While offline a snooze can already have returned unread locally. Keep
+// its read bit until STORE succeeds, while syncing all the other bits.
+const SYNC_FLAGS: &str = "UPDATE messages SET flags = CASE
+    WHEN id IN (SELECT message_id FROM pending_wakes) THEN (?3 & ~1) | (flags & 1)
+    ELSE ?3 END WHERE folder_id = ?1 AND uid = ?2 AND flags != ?3 AND flags_changed_at <= ?4
+    AND ((flags & ~1) != (?3 & ~1) OR id NOT IN (SELECT message_id FROM pending_wakes))";
+
 impl Store {
+    /// Upper bound for the mail deliberately left on the server by the first
+    /// sync. Never include a delivery made after the last known UID.
+    pub fn older_uid_limit(&self, folder: FolderId) -> Result<Option<u32>> {
+        Ok(self.conn().query_row(
+            "SELECT CASE WHEN older_on_server > 0
+                THEN coalesce((SELECT min(uid) - 1 FROM messages WHERE folder_id = ?1), highest_seen_uid)
+             END FROM folders WHERE id = ?1",
+            [folder.0],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Make "read" and "flagged" of the folder's mail match the server's lists of
     /// unread and flagged UIDs. Other flags stay. Returns how many messages changed.
     /// `keep_after`: see [`Store::update_flags`].
@@ -34,10 +53,7 @@ impl Store {
                 stmt.query_map(params![folder.0, keep_after], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<rusqlite::Result<_>>()?
             };
-            let mut upd = tx.prepare(
-                "UPDATE messages SET flags = ?3
-                 WHERE folder_id = ?1 AND uid = ?2 AND flags != ?3 AND flags_changed_at <= ?4",
-            )?;
+            let mut upd = tx.prepare(SYNC_FLAGS)?;
             for (uid, bits) in rows {
                 let old = Flags::from_bits(bits);
                 let new = Flags { seen: !unseen.contains(&uid), flagged: flagged.contains(&uid), ..old };
@@ -59,10 +75,7 @@ impl Store {
         let tx = write_tx(&mut conn)?;
         let mut changed = 0;
         {
-            let mut stmt = tx.prepare(
-                "UPDATE messages SET flags = ?3
-                 WHERE folder_id = ?1 AND uid = ?2 AND flags != ?3 AND flags_changed_at <= ?4",
-            )?;
+            let mut stmt = tx.prepare(SYNC_FLAGS)?;
             for (uid, f) in flags {
                 changed += stmt.execute(params![folder.0, *uid as i64, f.to_bits(), keep_after])?;
             }
@@ -87,6 +100,29 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Propagate only flags the server acknowledged, preserving independent
+    /// changes already visible on the source message and on its label copies.
+    pub fn apply_label_flags(&self, ids: &[MessageId], set: i64, clear: i64) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        let mut changed = 0;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE messages SET flags = (flags & ~?3) | ?2, flags_changed_at = unixepoch()
+                 WHERE id != ?1 AND message_id_header IS NOT NULL
+                   AND message_id_header = (SELECT message_id_header FROM messages WHERE id = ?1)
+                   AND flags != ((flags & ~?3) | ?2)
+                   AND folder_id IN (SELECT id FROM folders WHERE account_id =
+                       (SELECT f.account_id FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1))",
+            )?;
+            for id in ids {
+                changed += stmt.execute(params![id.0, set, clear])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// Copy flags across Gmail label copies for many messages in one transaction.

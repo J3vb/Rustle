@@ -897,6 +897,9 @@ impl Engine {
             self.hurry_outbox(account, false);
             self.retry_server_drafts(account);
             self.ensure_watching(account);
+            if let Err(e) = self.pool.retry_wakes(account).await {
+                warn!(%account, error = %e, "snoozed mail still waits to be marked unread");
+            }
             let outlook = self
                 .cfg
                 .store

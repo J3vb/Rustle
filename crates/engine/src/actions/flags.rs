@@ -319,6 +319,14 @@ impl FlagChange {
         self
     }
 
+    /// A later click can already be visible locally. Only share the bits
+    /// confirmed by this STORE with other copies of the same Gmail message.
+    fn share(&self, store: &rustle_storage::Store, ids: &[MessageId]) -> rustle_storage::Result<usize> {
+        let all = Flags::from_bits(-1);
+        let clear = all.to_bits() & !self.apply(all).to_bits();
+        store.apply_label_flags(ids, self.apply(Flags::default()).to_bits(), clear)
+    }
+
     fn imap_lists(&self) -> (Vec<&'static str>, Vec<&'static str>) {
         let (mut add, mut remove) = (Vec::new(), Vec::new());
         for (change, name) in [(self.seen, "\\Seen"), (self.flagged, "\\Flagged"), (self.answered, "\\Answered")] {
@@ -338,6 +346,15 @@ impl FlagChange {
 }
 
 impl SessionPool {
+    /// Before moving a message, finish the account's earlier flag changes while
+    /// its source UID still exists. Keep the queue lock out of the network wait.
+    pub(super) async fn wait_for_flags(&self, account: AccountId) {
+        let barrier = self.flag_change_on_its_way(FlagChange::default());
+        barrier.goes_to(vec![account]);
+        barrier.shown();
+        barrier.my_turn().await;
+    }
+
     /// A new flag change, numbered in the order they were asked for. Its mails are added
     /// one by one.
     fn flag_change_on_its_way(&self, change: FlagChange) -> OnItsWay {
@@ -438,7 +455,10 @@ impl SessionPool {
                 };
                 on_its_way.forget_local(&[message]);
                 let gmail_like = self.store.has_folder_with_role(loc.account, FolderRole::All)?;
-                let copies = if gmail_like { self.store.copy_flags_to_label_copies(message)? } else { 0 };
+                if change.seen.is_some() {
+                    self.store.finish_wakes(&[message])?;
+                }
+                let copies = if gmail_like { change.share(&self.store, &[message])? } else { 0 };
                 debug!(message_id = message.0, ?after, copies, "flags updated");
                 Ok(after)
             }
@@ -571,7 +591,8 @@ impl SessionPool {
                 let (before, loc) = (*before, loc.clone());
                 let after = change.apply(before);
                 let differs = after != before;
-                if !differs && !OnItsWay::same_flag_on_its_way_locked(&all, number, *id, change) {
+                let wake = change.seen == Some(false) && self.store.has_pending_wake(*id).unwrap_or(false);
+                if !differs && !wake && !OnItsWay::same_flag_on_its_way_locked(&all, number, *id, change) {
                     continue;
                 }
                 added.push((*id, loc.folder, before));
@@ -597,6 +618,63 @@ impl SessionPool {
         groups
     }
 
+    /// A sync can follow an offline wake, including after a restart. Read the
+    /// queue again in turn, so a newer explicit mark-read takes precedence.
+    pub(crate) async fn retry_wakes(&self, account: AccountId) -> Result<(), EngineError> {
+        if self.store.pending_wakes(account)?.is_empty() {
+            return Ok(());
+        }
+        let on_its_way = self.flag_change_on_its_way(FlagChange { seen: Some(false), ..Default::default() });
+        on_its_way.goes_to(vec![account]);
+        on_its_way.show_turn().await;
+        on_its_way.my_turn().await;
+        let mails = BulkMails::These(self.store.pending_wakes(account)?);
+        let report = self.send_flags_many(StartedBulkFlags { on_its_way, mails }).await;
+        report.error.map_or(Ok(()), Err)
+    }
+
+    /// Mark mail outside the local window in the same queue slot as the cached
+    /// unread messages. This excludes local snoozes and the next delivery.
+    async fn mark_older_read(&self, folder: rustle_domain::Folder, limit: u32, report: &mut BulkFlagReport) {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        let account = folder.account_id;
+        if !report.accounts.contains(&account) {
+            report.accounts.push(account);
+        }
+        let count = Arc::new(AtomicUsize::new(0));
+        let result = self
+            .run_once(account, |s| {
+                let folder = folder.clone();
+                let store = self.store.clone();
+                let count = count.clone();
+                Box::pin(async move {
+                    let status = s.open_write(&folder.path).await?;
+                    let current = store.folder(folder.id)?;
+                    if status.uid_validity == 0
+                        || Some(status.uid_validity) != folder.uid_validity
+                        || current.uid_validity != folder.uid_validity
+                        || current.path != folder.path
+                        || current.account_id != account
+                    {
+                        return Err(EngineError::Invalid("Folder changed. Sync again first.".into()));
+                    }
+                    let mut older = s.search_uids("UNSEEN").await?;
+                    older.retain(|uid| *uid <= limit);
+                    for chunk in older.chunks(UIDS_PER_COMMAND) {
+                        s.store_flags(chunk, &["\\Seen"], &[]).await?;
+                        count.fetch_add(chunk.len(), SeqCst);
+                    }
+                    Ok(())
+                })
+            })
+            .await;
+        report.changed += count.load(SeqCst);
+        if let Err(e) = result {
+            report.error = Some(e);
+        }
+    }
+
     /// The second half of [`Self::set_flags_many`].
     pub async fn send_flags_many(&self, started: StartedBulkFlags) -> BulkFlagReport {
         let StartedBulkFlags { mut on_its_way, mails } = started;
@@ -605,21 +683,30 @@ impl SessionPool {
         async {
             on_its_way.show_turn().await;
             let mut error = None;
+            let mut older = None;
             let messages = match mails {
                 BulkMails::These(ids) => ids,
                 // A mail shown read only because a "read" is still on its way is in it
                 // too: should that one fail, this one still makes it read.
-                BulkMails::UnreadIn(folder) => match on_its_way.unread_with_pending(&self.store, folder) {
-                    Ok(ids) => ids,
-                    Err(e) => {
+                BulkMails::UnreadIn(folder) => {
+                    let read = self.store.older_uid_limit(folder).and_then(|limit| {
+                        if let Some(limit) = limit {
+                            older = Some((self.store.folder(folder)?, limit));
+                        }
+                        on_its_way.unread_with_pending(&self.store, folder)
+                    });
+                    read.unwrap_or_else(|e| {
                         error = Some(e.into());
                         Vec::new()
-                    }
-                },
+                    })
+                }
             };
             let groups = self.show_flags_many(&mut on_its_way, &messages, &mut error);
             on_its_way.shown();
             let mut accounts: Vec<AccountId> = groups.iter().map(|(loc, _)| loc.account).collect();
+            if let Some((folder, _)) = &older {
+                accounts.push(folder.account_id);
+            }
             accounts.sort_unstable();
             accounts.dedup();
             let here = tracing::Span::current();
@@ -635,7 +722,7 @@ impl SessionPool {
             on_its_way.my_turn().await;
             for (loc, list) in groups {
                 let uids: Vec<u32> = list.iter().map(|c| c.1).collect();
-                // How many of `uids`, from the start, the server took in this try.
+                // The acknowledged prefix survives replacing a lost connection.
                 let sent_uids = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let result = match on_its_way.unreachable(loc.account) {
                     // An earlier folder of this account (or a change before this one) found
@@ -653,10 +740,9 @@ impl SessionPool {
                                 let sent_uids = sent_uids.clone();
                                 Box::pin(async move {
                                     use std::sync::atomic::Ordering::SeqCst;
-                                    sent_uids.store(0, SeqCst);
                                     let status = s.open_write(&loc.folder_path).await?;
                                     check_validity(&loc, status.uid_validity)?;
-                                    for chunk in uids.chunks(UIDS_PER_COMMAND) {
+                                    for chunk in uids[sent_uids.load(SeqCst)..].chunks(UIDS_PER_COMMAND) {
                                         s.store_flags(chunk, &add, &remove).await?;
                                         sent_uids.fetch_add(chunk.len(), SeqCst);
                                     }
@@ -696,6 +782,15 @@ impl SessionPool {
                 }
                 on_its_way.forget_local(&ids);
             }
+            if report.error.is_none()
+                && let Some((folder, limit)) = older
+            {
+                if let Some(error) = on_its_way.unreachable(folder.account_id) {
+                    report.error = Some(error);
+                } else {
+                    self.mark_older_read(folder, limit, &mut report).await;
+                }
+            }
             on_its_way.sent();
             report
         }
@@ -726,9 +821,14 @@ impl SessionPool {
             }
             OnItsWay::remove_in_flight_locked(&mut all, on_its_way.number, &ids);
         }
+        if on_its_way.change.seen.is_some()
+            && let Err(e) = self.store.finish_wakes(&ids)
+        {
+            warn!(error = %e, "could not confirm snooze return");
+        }
         let gmail_like = self.store.has_folder_with_role(loc.account, FolderRole::All).unwrap_or(false);
         if gmail_like {
-            let _ = self.store.copy_flags_to_label_copies_many(&ids);
+            let _ = on_its_way.change.share(&self.store, &ids);
         }
         debug!(folder = %folder_label(&loc.folder_path), count = list.len(), "flags updated");
     }

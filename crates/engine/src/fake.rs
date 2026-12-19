@@ -46,6 +46,7 @@ struct State {
     fail_actions: bool,
     /// Flag changes the server still takes before it refuses the rest (`None`: no limit).
     stores_before_failing: Option<usize>,
+    stores_before_lost: Option<usize>,
     /// The next move fails, and a mail with this (subject, sender) lands in INBOX meanwhile.
     pub(super) arrives_on_failed_move: Option<(String, String)>,
     fail_as_not_understood: bool,
@@ -389,6 +390,11 @@ impl FakeBackend {
     /// Make body fetches and flag changes fail, to test error handling.
     pub fn fail_actions(&self, fail: bool) {
         self.state.lock().unwrap().fail_actions = fail;
+    }
+
+    /// A pooled session breaks during STORE and its replacement cannot open the folder.
+    pub fn lose_store_then_fail_open(&self, count: usize) {
+        self.state.lock().unwrap().stores_before_lost = Some(count);
     }
 
     /// The server takes `count` more flag change commands, then refuses every later one.

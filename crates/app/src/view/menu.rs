@@ -132,7 +132,8 @@ impl MailView {
             }
             MenuAbout::Folder(id) => {
                 let Some(f) = self.state.folder(id) else { return items };
-                if f.selectable && f.unread > 0 {
+                let older = self.state.store().older_on_server(id).unwrap_or_default();
+                if f.selectable && (f.unread > 0 || older > 0) {
                     items.push((MenuItem::MarkFolderRead(id), "menu-mark-all-read", "Mark all read"));
                 }
                 items.push((MenuItem::NewFolder(f.account_id, Some(id)), "menu-new-folder", "New folder inside…"));

@@ -251,7 +251,9 @@ async fn backfill_after_emptying_the_local_window_is_not_new_mail() {
     s.pool().move_messages(&ids, folder_id(&s, "Sent")).await.unwrap();
     s.server.deliver("INBOX", "new", "x@example.com", 5);
     let report = s.sync_with(&opts).await;
-    assert_eq!(report.new_messages, 2);
+    assert_eq!(report.new_messages, 4, "two in Inbox and the two moved to Sent");
+    assert_eq!(s.store.list_uids(s.inbox().id).unwrap(), [2, 5]);
+    assert_eq!(s.store.list_uids(folder_id(&s, "Sent")).unwrap(), [1, 2]);
     assert_eq!(report.new_mail.len(), 1);
     assert_eq!(report.new_mail[0].subject, "new");
 }

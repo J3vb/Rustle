@@ -2,11 +2,54 @@
 //! this PC; the server and other mail programs still show it.
 
 use rusqlite::params;
-use rustle_domain::{MessageId, MessageSummary};
+use rustle_domain::{AccountId, MessageId, MessageSummary};
 
 use crate::{Result, Store, write_tx};
 
+/// Make the wake visible and durable in the same transaction that consumes
+/// the timer. A failed STORE will restore this unread state.
+fn wake(tx: &rusqlite::Transaction<'_>, ids: &[MessageId]) -> Result<()> {
+    let mut pending = tx.prepare("INSERT OR IGNORE INTO pending_wakes (message_id) VALUES (?1)")?;
+    let mut unread =
+        tx.prepare("UPDATE messages SET flags = flags & ~1, flags_changed_at = unixepoch() WHERE id = ?1")?;
+    for id in ids {
+        pending.execute([id.0])?;
+        unread.execute([id.0])?;
+    }
+    Ok(())
+}
+
 impl Store {
+    /// Messages waiting for the server to confirm that they came back unread.
+    pub fn pending_wakes(&self, account: AccountId) -> Result<Vec<MessageId>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT p.message_id FROM pending_wakes p JOIN messages m ON m.id = p.message_id
+             JOIN folders f ON m.folder_id = f.id WHERE f.account_id = ?1 AND (m.flags & 1) = 0",
+        )?;
+        let rows = stmt.query_map([account.0], |r| r.get(0).map(MessageId))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn has_pending_wake(&self, id: MessageId) -> Result<bool> {
+        let sql = "SELECT EXISTS(SELECT 1 FROM pending_wakes WHERE message_id = ?1)";
+        Ok(self.conn().query_row(sql, [id.0], |r| r.get(0))?)
+    }
+
+    /// Either the wake succeeded or the user explicitly marked this mail read.
+    pub fn finish_wakes(&self, ids: &[MessageId]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM pending_wakes WHERE message_id = ?1")?;
+            for id in ids {
+                stmt.execute([id.0])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Hide these messages until `until` (Unix seconds). Snoozing again moves the time.
     pub fn snooze(&self, ids: &[MessageId], until: i64) -> Result<()> {
         let mut conn = self.conn();
@@ -16,7 +59,9 @@ impl Store {
                 "INSERT INTO snoozed (message_id, until) VALUES (?1, ?2)
                  ON CONFLICT (message_id) DO UPDATE SET until = ?2",
             )?;
+            let mut cancel = tx.prepare("DELETE FROM pending_wakes WHERE message_id = ?1")?;
             for id in ids {
+                cancel.execute([id.0])?;
                 stmt.execute(params![id.0, until])?;
             }
         }
@@ -31,15 +76,18 @@ impl Store {
         }
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
-        let mut done = 0;
+        let mut done = Vec::new();
         {
             let mut stmt = tx.prepare("DELETE FROM snoozed WHERE message_id = ?1")?;
             for id in ids {
-                done += stmt.execute([id.0])?;
+                if stmt.execute([id.0])? > 0 {
+                    done.push(*id);
+                }
             }
         }
+        wake(&tx, &done)?;
         tx.commit()?;
-        Ok(done)
+        Ok(done.len())
     }
 
     /// The snoozed messages whose time has come (at `now`, Unix seconds), oldest
@@ -52,6 +100,9 @@ impl Store {
             let rows = stmt.query_map([now], |r| r.get(0).map(MessageId))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
+        if !due.is_empty() {
+            wake(&tx, &due)?;
+        }
         tx.execute("DELETE FROM snoozed WHERE until <= ?1", [now])?;
         // A kept snooze (migration 35) whose time passed has nothing left to hide.
         tx.execute("DELETE FROM snoozed_kept WHERE until <= ?1", [now])?;

@@ -844,6 +844,7 @@ impl SessionPool {
         account: AccountId,
         target: impl Fn(&MessageLocation) -> Target,
     ) -> Result<AccountId, EngineError> {
+        self.wait_for_flags(account).await;
         let mut groups: Vec<(MessageLocation, Vec<u32>)> = Vec::new();
         for id in ids {
             let loc = self.store.message_location(*id)?;

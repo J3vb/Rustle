@@ -11,14 +11,18 @@ impl MailState {
         self.search.as_ref().map_or(self.selected_folder, |_| None).and_then(|id| self.folder(id))
     }
 
-    /// True when the open folder has unread mail, so "mark all read" makes sense.
+    /// Older mail left on the server may still be unread.
     pub fn can_mark_all_read(&self) -> bool {
-        self.open_folder().is_some_and(|f| f.unread > 0)
+        self.open_folder().is_some_and(|f| f.unread > 0 || self.older_on_server > 0)
     }
 
     /// Mark every message of the open folder as read, also the ones the list has not loaded.
     pub fn mark_all_read(&mut self) -> Vec<Command> {
-        let Some(folder) = self.open_folder().filter(|f| f.unread > 0).map(|f| f.id) else { return Vec::new() };
+        let Some(folder) = self.open_folder() else { return Vec::new() };
+        if folder.unread == 0 && self.older_on_server == 0 {
+            return Vec::new();
+        }
+        let folder = folder.id;
         // Sent answers shown inside conversations live in another folder and stay as they are.
         for m in self.loaded_mut().filter(|m| m.folder_id == folder) {
             m.flags.seen = true;

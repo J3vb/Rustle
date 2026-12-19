@@ -184,6 +184,14 @@ impl MailSession for FakeSession {
     async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), EngineError> {
         let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
         let mut st = self.state.lock().unwrap();
+        if st.stores_before_lost == Some(0) {
+            st.stores_before_lost = None;
+            st.lose_on.push((path, 1));
+            return Err(EngineError::Lost("simulated STORE connection loss".into()));
+        }
+        if let Some(left) = st.stores_before_lost.as_mut() {
+            *left -= 1;
+        }
         if st.fail_actions || st.stores_before_failing == Some(0) {
             return Err(st.failure("simulated store failure"));
         }

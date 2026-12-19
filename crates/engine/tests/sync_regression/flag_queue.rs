@@ -301,3 +301,108 @@ async fn a_click_right_after_mark_folder_read_has_the_last_word() {
     assert!(!s.server.flags("INBOX", uid).unwrap().seen, "the last click was unread");
     assert!(!s.store.message_flags(m.id).unwrap().seen);
 }
+
+#[tokio::test]
+async fn a_move_waits_for_a_flag_requested_before_it() {
+    let s = setup();
+    s.server.add_folder("Archive", Some(FolderRole::Archive));
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let pool = s.pool();
+    let ids = [s.first_inbox_message().id];
+    let flag = pool.start_flags(ids[0], rustle_engine::FlagChange { flagged: Some(true), ..Default::default() });
+    let moving = pool.move_messages(&ids, folder_id(&s, "Archive"));
+    let (moved, flagged) = tokio::join!(biased; moving, pool.send_flags(flag));
+    flagged.unwrap();
+    moved.unwrap();
+    assert!(s.server.flags("Archive", 1).unwrap().flagged);
+}
+
+#[tokio::test]
+async fn only_acknowledged_flags_reach_other_gmail_labels() {
+    let s = setup();
+    s.server.add_folder("All", Some(FolderRole::All));
+    for path in ["INBOX", "All"] {
+        s.server.deliver(path, "A", "a@example.com", 100);
+    }
+    s.sync().await;
+    s.server.slow_open(Some(Duration::from_millis(20)));
+    s.server.fail_stores_after(1);
+    let pool = s.pool();
+    let id = s.first_inbox_message().id;
+    let first = pool.start_flags(id, read());
+    let second = pool.start_flags(id, rustle_engine::FlagChange { flagged: Some(true), ..Default::default() });
+    let (seen, rejected) = tokio::join!(pool.send_flags(first), pool.send_flags(second));
+    seen.unwrap();
+    assert!(rejected.is_err());
+    let copy = s.store.list_messages(folder_id(&s, "All"), 1, 0).unwrap();
+    assert!(copy[0].flags.seen && !copy[0].flags.flagged);
+    assert_eq!(copy[0].flags, s.store.message_flags(id).unwrap());
+}
+
+#[tokio::test]
+async fn mark_folder_read_includes_older_mail_and_leaves_snoozes_and_new_deliveries_alone() {
+    let s = setup();
+    for date in 1..=5 {
+        s.server.deliver("INBOX", "A", "a@example.com", date);
+    }
+    s.sync_with(&SyncOptions { initial_window: 2, ..Default::default() }).await;
+    let inbox = s.inbox().id;
+    let snoozed = s.first_inbox_message();
+    s.store.snooze(&[snoozed.id], i64::MAX).unwrap();
+    let later = s.server.deliver("INBOX", "After the sync", "a@example.com", 6);
+    let report = s.pool().mark_folder_read(inbox).await;
+    assert!(report.error.is_none());
+    assert_eq!(report.changed, 4);
+    assert_eq!(s.store.list_uids(inbox).unwrap(), [4, 5]);
+    for uid in 1..=5 {
+        assert_eq!(s.server.flags("INBOX", uid).unwrap().seen, uid != snoozed.uid);
+    }
+    assert!(!s.server.flags("INBOX", later).unwrap().seen);
+    s.server.set_flags("INBOX", 1, Flags::default());
+    assert_eq!(s.inbox().unread, 0);
+    assert_eq!(s.pool().mark_folder_read(inbox).await.changed, 1, "no local unread mail");
+    assert!(s.server.flags("INBOX", 1).unwrap().seen);
+}
+
+#[test]
+fn an_offline_wake_returns_unread_once_and_retries_after_restarting() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "A", "a@example.com", 100);
+    let read = Flags { seen: true, ..Default::default() };
+    s.server.set_flags("INBOX", uid, read);
+    rt.block_on(s.sync());
+    let id = s.first_inbox_message().id;
+    s.store.snooze(&[id], 100).unwrap();
+    s.server.unreachable(true);
+    let due = s.store.take_due_snoozes(100).unwrap();
+    assert_eq!(due, [id]);
+    assert!(s.store.take_due_snoozes(101).unwrap().is_empty());
+    assert!(rt.block_on(s.pool().set_flags_many(&due, unread())).error.is_some());
+    assert!(s.store.has_pending_wake(id).unwrap());
+    assert!(!s.store.message_flags(id).unwrap().seen);
+    s.store.update_flags(s.inbox().id, &[(uid, read)], i64::MAX).unwrap();
+    assert!(!s.store.message_flags(id).unwrap().seen, "a stale server answer must not undo the wake");
+
+    s.server.unreachable(false);
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    wait_until("the server confirmed the wake", || !s.store.has_pending_wake(id).unwrap());
+    assert!(!s.server.flags("INBOX", uid).unwrap().seen);
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn explicit_mark_read_supersedes_a_pending_wake() {
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let id = s.first_inbox_message().id;
+    s.store.snooze(&[id], 100).unwrap();
+    s.store.unsnooze(&[id]).unwrap();
+    assert!(s.store.has_pending_wake(id).unwrap());
+    s.pool().set_flags(id, read()).await.unwrap();
+    assert!(s.server.flags("INBOX", uid).unwrap().seen);
+    assert!(!s.store.has_pending_wake(id).unwrap());
+}
