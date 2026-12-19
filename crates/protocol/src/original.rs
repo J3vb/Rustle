@@ -321,6 +321,12 @@ fn normalize_css_for_scan(css: &str) -> String {
                 i = next_i;
                 continue;
             }
+            // Kept as written, whole: an escaped quote or slash is part of a name, and must
+            // not start a string or a comment here when it does not in the browser.
+            let end = next_i.max(i + 1);
+            out.push_str(&css[i..end]);
+            i = end;
+            continue;
         }
         let Some(ch) = css[i..].chars().next() else { break };
         out.push(ch);

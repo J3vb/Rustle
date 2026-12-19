@@ -304,3 +304,21 @@ fn the_mail_cannot_hide_or_restyle_the_printed_header() {
     let ours = printed.find("<h1>Real</h1>").unwrap();
     assert!(ours < printed.find("From: bank").unwrap(), "our header comes first");
 }
+
+#[test]
+fn an_escaped_quote_or_slash_outside_a_string_does_not_switch_off_the_css_checks() {
+    for prefix in ["--x:\\\";", "--x:\\';", "--x:\\/;"] {
+        let html = format!(
+            "<style>a{{{prefix}position:\\66ixed;top:0;background:\\75rl(data:image/svg+xml;base64,PHN2Zz4=)}}</style>\
+             <p style=\"--y:\\';position:\\66ixed\">y</p><p style='--z:\\\";position:\\66ixed'>z</p>"
+        );
+        let (page, _) = safe_page(&html);
+        let lower = page.to_ascii_lowercase();
+        assert!(!lower.contains("\\66ixed") && !lower.contains("position:fixed"), "{prefix}: {page}");
+        assert!(!lower.contains("data:image/svg"), "{prefix}: {page}");
+    }
+    let html = "<p><img src=\"https://track.example/a.gif\" style=\"--a:\\';\\64isplay:none\">\
+        <img src=\"https://track.example/b.gif\" style=\"--a:\\';width:\\31px;height:1px\"></p>";
+    let (_, pictures) = safe_page(html);
+    assert!(pictures.is_empty(), "{pictures:?}");
+}
