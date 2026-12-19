@@ -215,6 +215,26 @@ fn deleting_account_cascades_to_folders_and_messages() {
 }
 
 #[test]
+fn ids_of_deleted_mail_and_accounts_are_not_given_out_again() {
+    let (store, acc, inbox) = setup();
+    let first = store.upsert_messages(inbox, &[msg(1, 100, false), msg(2, 200, false)]).unwrap();
+    let newest = first.iter().map(|(_, id)| id.0).max().unwrap();
+    store.delete_uids(inbox, &[2]).unwrap();
+    let again = store.upsert_messages(inbox, &[msg(3, 300, false)]).unwrap();
+    assert!(again[0].1.0 > newest, "a deleted mail's id came back: {again:?}");
+    // Also when the mail goes with its whole account (folders and mail cascade).
+    let other = store.insert_account(&sample_config("other@example.com")).unwrap();
+    let f = store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    let gone = store.upsert_messages(f, &[msg(1, 100, false)]).unwrap()[0].1.0;
+    store.delete_account(other).unwrap();
+    let back = store.insert_account(&sample_config("new@example.com")).unwrap();
+    assert!(back.0 > other.0, "a removed account's id came back");
+    let f = store.upsert_folder(back, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    assert!(store.upsert_messages(f, &[msg(1, 100, false)]).unwrap()[0].1.0 > gone);
+    assert!(store.list_accounts().unwrap().iter().any(|a| a.id == acc));
+}
+
+#[test]
 fn delete_missing_account_is_not_found() {
     let store = Store::open_in_memory().unwrap();
     assert!(matches!(store.delete_account(AccountId(99)), Err(StoreError::NotFound(_))));

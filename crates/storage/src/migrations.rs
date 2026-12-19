@@ -467,4 +467,19 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE INDEX messages_folder_tagged_uid ON messages(folder_id, uid) WHERE ((flags >> 8) & 511) != 0;
     DROP INDEX IF EXISTS messages_folder_date;
     "#,
+    // 34: ids of deleted mail and accounts are never given out again. SQLite hands the
+    // highest id back after a delete, and a forward in the outbox, a draft or a sync still
+    // running for a removed account could then reach the new mail or account under it.
+    r#"
+    CREATE TABLE id_floors (name TEXT PRIMARY KEY, last INTEGER NOT NULL) WITHOUT ROWID;
+    INSERT INTO id_floors (name, last) VALUES
+        ('messages', (SELECT coalesce(max(id), 0) FROM messages)),
+        ('accounts', (SELECT coalesce(max(id), 0) FROM accounts));
+    CREATE TRIGGER messages_id_floor AFTER DELETE ON messages BEGIN
+        UPDATE id_floors SET last = OLD.id WHERE name = 'messages' AND last < OLD.id;
+    END;
+    CREATE TRIGGER accounts_id_floor AFTER DELETE ON accounts BEGIN
+        UPDATE id_floors SET last = OLD.id WHERE name = 'accounts' AND last < OLD.id;
+    END;
+    "#,
 ];

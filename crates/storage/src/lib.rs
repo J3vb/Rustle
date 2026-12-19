@@ -178,9 +178,11 @@ impl Store {
     pub fn insert_account(&self, cfg: &AccountConfig) -> Result<AccountId> {
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO accounts (display_name, email, provider, username, auth,
+            // Never the id of a removed account (migration 34).
+            "INSERT INTO accounts (id, display_name, email, provider, username, auth,
                 imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             VALUES ((SELECT max(coalesce((SELECT max(id) FROM accounts), 0), last) + 1 FROM id_floors
+                WHERE name = 'accounts'), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 cfg.display_name,
                 cfg.email,
@@ -443,8 +445,10 @@ impl Store {
             )?;
             let mut known = tx.prepare("SELECT 1 FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
             let mut stmt = tx.prepare(
-                "INSERT INTO messages (folder_id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header, has_attachments)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                // Never the id of a deleted mail (migration 34).
+                "INSERT INTO messages (id, folder_id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header, has_attachments)
+                 VALUES ((SELECT max(coalesce((SELECT max(id) FROM messages), 0), last) + 1 FROM id_floors WHERE name = 'messages'),
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT (folder_id, uid) DO UPDATE SET
                     subject = excluded.subject, from_name = excluded.from_name,
                     from_email = excluded.from_email, to_json = excluded.to_json,
